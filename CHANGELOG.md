@@ -11,6 +11,12 @@ view of the same history going forward.
 
 ### Changed
 
+- **`llm-api-proxy proxy` closes unused client connections.** The proxy
+  closes a connection that has had no request it serves open for 120
+  seconds, and one that sends no request within 10 seconds; streamed answers
+  and WebSockets last as long as they need. Over HTTP/1.1, `/health`, the
+  admin routes and every refused request answer `connection: close`. See
+  [Remote LLM Proxy](specs/Remote-LLM-Proxy.md#forwarding-proxy-listener-bounds).
 - **Run at startup is now a setting.** Installing Agent Harbor registers the
   per-user startup service. That service starts the daemon at login only
   when `daemon.autostart` is `true` (`ah server autostart enable`), and

@@ -521,10 +521,57 @@ and the JSON code `client_auth_required` (no credential) or
 route stays `403` `admin_token_not_a_session_credential`, decided before the
 client check; a client token never opens the admin surface.
 
+<a id="forwarding-proxy-listener-bounds"></a>**Listener bounds.** The
+proxy's port limits what connections can hold of it, in every mode, with the
+values of the `serve-remote` listener
+([LLM-Request-Capture.md](LLM-Request-Capture.md#remote-proxy-listener-bounds))
+where both have the bound. A request is admitted when it passes the client
+check (without `--client-auth`, when it is for any route but the admin ones
+and `/health`). Each request is judged on its own: a connection stays open for
+its admitted requests, whatever else it carried.
+
+- Until its first admitted request a connection holds one of 256 slots. It
+  must send its first request head within 10 seconds, and is closed at the
+  latest 30 seconds after that head.
+- After that, a connection is closed once it has had no admitted request open
+  for 120 seconds. While one is open, from its admission to the end of its
+  answer, its connection has no deadline, so a streamed answer lasts as long as
+  it needs; a WebSocket keeps its request open until it closes.
+- A request that is not admitted (a refusal, `/health`, an admin route) moves
+  no deadline. Over HTTP/1.1 it is answered `connection: close`, on any
+  connection.
+- A request's body must arrive within 120 seconds of its head, or the request
+  is answered `408`.
+- All connections together, WebSockets included, hold at most 4096 slots.
+
+Both numbers of slots are the listener's, shared by all its clients, and count
+connections: the requests that one HTTP/2 connection carries at once share its
+slot. At start the proxy raises its soft descriptor limit (`RLIMIT_NOFILE`)
+to two descriptors for each slot and 128 more, as far as the hard limit
+allows. Where that is too low, it keeps the 128 and holds as many slots as
+fit in the rest, at most half of them for connections without an admitted
+request, and logs WARN `llm_proxy_slots_lowered` once.
+
+Known limitation: the caps are global, not per client, so a single client can
+use them up and lock every other client out. A cap per client is a planned
+follow-up.
+
+A connection over either number of slots is closed at accept, and a deadline
+that passes with no request to answer closes the connection without one. The
+bounds have no option of their own. They do not cover the separate
+`--admin-listen` socket. A client that stops reading its answer keeps that
+request open, and with it the connection and its slot, until it reads on or
+disconnects.
+
+Client tokens are read once, at start: adding or removing one takes a restart
+of the proxy, which also ends every prepared session. A prepared session can
+be ended at any time (`/end-session`).
+
 The listener is plain HTTP, so on a non-loopback `--host` a token mode logs a
 WARN that tokens cross the network in clear; use it on a trusted network or
-behind TLS termination. Without `--client-auth` a loopback proxy behaves as
-it always has, which is what `ah` and the in-repository launchers rely on.
+behind TLS termination. Within the listener bounds, a loopback proxy without
+`--client-auth` serves every local client without a token, which is what `ah`
+and the in-repository launchers rely on.
 
 ## Observability: the admin surface
 
@@ -1273,6 +1320,17 @@ separate network namespaces, decision Q16):
   manager's unit tests drive concurrent prepares, lookups, ends and sweeps. Unit tests cover the
   mode parsing, the credential decision and the listener check
   (`crates/llm-api-proxy/src/client_auth.rs`).
+- **Listener bounds of the forwarding proxy**: the real `proxy` binary closes
+  a silent connection at its head deadline, caps connections that are not
+  admitted while an admitted client is served, closes a connection on a
+  refused request, and fits its slots to a low descriptor limit
+  (`crates/llm-api-proxy/tests/proxy_listener_bounds_cli.rs`). With short
+  limits, a slow head, an idle connection, a stalled body and connections over
+  each cap are ended, while a streamed answer, a slow handler and a quiet
+  WebSocket or HTTP/2 tunnel outlive every limit; an HTTP/2
+  connection carries refused and admitted requests side by side, and one whose
+  session has ended is closed after its idle time like any other
+  (`crates/llm-api-proxy/tests/proxy_listener_bounds.rs`).
 - **The admin surface** (Q110, `crates/llm-api-proxy/tests/admin_surface.rs`,
   the real binary on both commands): with no `--admin-auth` the status and
   metrics routes answer `404` while liveness is public; a device token (every

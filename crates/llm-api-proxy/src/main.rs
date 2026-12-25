@@ -6655,6 +6655,11 @@ async fn run_proxy_server(
     // public `/health`) are merged after that layer, outside the traffic
     // capture and CORS, so they are judged by the admin authentication alone.
     let app = app
+        // Inside the client authentication: what it lets through is an
+        // admitted request (`llm_api_proxy::listener_bounds`).
+        .layer(axum::middleware::from_fn(
+            llm_api_proxy::listener_bounds::admit_request,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             llm_api_proxy::client_auth::ClientGate {
                 auth: client_auth.clone(),
@@ -6719,10 +6724,12 @@ async fn run_proxy_server(
     }
 
     // Run the server, with each connection's peer address (a refused client
-    // is logged with it, `llm_proxy_request_refused`).
-    axum::serve(
+    // is logged with it, `llm_proxy_request_refused`) and within the
+    // listener's bounds.
+    llm_api_proxy::listener_bounds::serve(
         listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
+        app,
+        llm_api_proxy::listener_bounds::ForwardingLimits::default().within_descriptor_limit(),
     )
     .await?;
 

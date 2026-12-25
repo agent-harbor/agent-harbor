@@ -334,6 +334,10 @@ The proxy spends its provider key and its local backends for whoever it serves, 
 - `--client-auth token-file:<PATH>` (one token in an owner-only `0600` file) or `--client-auth token-hashes:<PATH>` (`<sha256-hex> <label>` lines) requires a client token on every route but `/health`: `Proxy-Authorization: Bearer <token>`, `Authorization: Bearer <token>` or `x-api-key: <token>`. Every copy of the token, in any header, is removed before the request is forwarded, so it reaches no provider or backend. A session key prepared through `/prepare-session` (which itself needs the token, and refuses a key below an estimated 128 bits) also admits that session's requests, WebSocket turns included, until the session ends, stays unused for `--session-idle-timeout` seconds (default three days) or reaches `--session-max-lifetime` seconds (default thirty days). A request naming an ended or expired session is refused, never served with the proxy's own key.
 - `--client-auth none` serves every client without authentication, on a loopback `--host` only; with a non-loopback `--host` it refuses to start. A proxy reachable from other machines always needs a token mode.
 
+Client tokens are read once, at start: restart the proxy to add or remove one (this also ends every prepared session).
+
+The listener closes a connection that sends no request head within 10 seconds or has no request it serves open for 120 seconds, and holds at most 256 connections that have not authenticated and 4096 in all, fewer (with a WARN at start) where the process's descriptor limit cannot be raised far enough. Streamed answers and WebSockets last as long as they need. Over HTTP/1.1, `/health`, the admin routes and every refused request answer `connection: close` (see `specs/Remote-LLM-Proxy.md`, "Listener bounds").
+
 The listener is plain HTTP, so a token sent to a non-loopback `--host` crosses the network in clear: use a trusted network, or put TLS termination in front of the proxy.
 
 ```bash
