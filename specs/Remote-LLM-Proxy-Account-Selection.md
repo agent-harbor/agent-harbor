@@ -176,7 +176,13 @@ In order; the first that applies wins:
      live session (a runtime switch's choice of alternate and its re-bind, a
      lost-account move, an operator switch) takes the same turn, so
      concurrent openings and moves count each other and neither the cap nor
-     the alternates' admission is overrun under concurrency;
+     the alternates' admission is overrun under concurrency on this host.
+     Across the proxy hosts and devices that hold one account, the
+     account's admission owner, where one exists, serializes the openings
+     in the same way (🚧 proposed, MRP8); where none exists, each site
+     admits from its own snapshot with the margin or share of
+     [Credentials-Management.md § Placement](Credentials-Management.md#mas-placement)
+     (`OD-13`);
    - `select_assignments` ranks them (`SelectionStrategy::Auto`): the hard
      per-account cap `[credentials.selection] max-concurrent-per-account`
      of the proxy host's configuration (default 2, as locally), the
