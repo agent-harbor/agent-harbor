@@ -380,12 +380,59 @@ pub fn is_agent_harbor_hook_command(command: &[u8]) -> bool {
 /// an `eval` is read the same way, since Claude Code's tools wrap every
 /// command in one (`… && eval '<command>' < /dev/null && pwd -P …`).
 ///
+/// In a shell Claude Code's tools started ([`claude_code_command`]) only the
+/// command it was given is read: what Claude Code runs before it is its own.
+///
 /// A shell that also runs anything else (`ah agent notifications & cargo
 /// test`), or that only mentions the channel (`grep 'ah agent monitor'
 /// log`), is not the channel's: what else it runs may be a command the agent
 /// waits on.
 pub fn runs_agent_harbor_notifications(command: &[u8]) -> bool {
-    shell_runs_only_notifications(&String::from_utf8_lossy(command), 0) == Some(true)
+    let text = String::from_utf8_lossy(command);
+    let runs_only_channel = match claude_code_command(&text) {
+        // One `eval` deep: the wrapper's own.
+        Some(command) => shell_runs_only_notifications(&command, 1),
+        None => shell_runs_only_notifications(&text, 0),
+    };
+    runs_only_channel == Some(true)
+}
+
+/// The command a tool of Claude Code was given, from the command string of
+/// the shell the tool runs it in; `None` when the string is not such a shell's.
+///
+/// Claude Code sources the snapshot it took of the user's shell, runs a
+/// prelude of its own that changes between versions (options, `unalias`, an
+/// `LD_LIBRARY_PATH` clean-up, a guard program for `rm`), and then the
+/// command as the quoted argument of an `eval`:
+/// `source …/shell-snapshots/snapshot-….sh … && eval '<command>' < /dev/null
+/// && pwd -P >| <file>`. The end is read from the last word backwards, so a
+/// command whose own text looks like it stays inside its quoted word.
+fn claude_code_command(text: &str) -> Option<String> {
+    const SNAPSHOT: &str = "/shell-snapshots/snapshot-";
+    let words = shell_words::split(text).ok()?;
+    let [source, snapshot, ..] = words.as_slice() else {
+        return None;
+    };
+    if source != "source" || !snapshot.contains(SNAPSHOT) {
+        return None;
+    }
+    let end = words.len().checked_sub(10)?;
+    let tail: Vec<&str> = words[end..].iter().map(String::as_str).collect();
+    match tail[..] {
+        [
+            "&&",
+            "eval",
+            command,
+            "<",
+            "/dev/null",
+            "&&",
+            "pwd",
+            "-P",
+            ">|",
+            _,
+        ] => Some(command.to_owned()),
+        _ => None,
+    }
 }
 
 /// The commands a tool's wrapper runs around the command it was given, and
@@ -576,6 +623,77 @@ mod tests {
         ] {
             assert!(internal(argv).is_some(), "{argv:?}");
         }
+    }
+
+    /// What Claude Code 2.1.358 puts before the command in every tool shell:
+    /// the user's shell snapshot, a clean-up of `LD_LIBRARY_PATH` inside an
+    /// `eval` of its own, and a guard program for `rm`. Read from a Bash tool
+    /// shell on Linux on 2026-12-24, with the paths shortened.
+    const CLAUDE_CODE_PRELUDE: &str =
+        include_str!("../tests/fixtures/claude-code-shell-prelude.txt");
+
+    /// The parts of [`CLAUDE_CODE_PRELUDE`] that run something other than
+    /// shell setup start here; the second also ends the first.
+    const LIBRARY_PATH_PART: &str = " && { 'eval' ";
+    const RM_GUARD_PART: &str = " && { { \\builtin test -x ";
+
+    /// The command string Claude Code runs `command` in, behind `prelude`.
+    fn claude_code_shell(prelude: &str, command: &str) -> String {
+        format!(
+            "{} && eval {} < /dev/null && pwd -P >| /tmp/claude-1-cwd",
+            prelude.trim_end(),
+            shell_words::quote(command)
+        )
+    }
+
+    /// The channel is recognised whatever Claude Code itself runs before the
+    /// command: its prelude is not something the agent waits on.
+    #[test]
+    fn the_channel_is_recognised_behind_claude_codes_prelude() {
+        let library_path = CLAUDE_CODE_PRELUDE.find(LIBRARY_PATH_PART).expect("library path part");
+        let rm_guard = CLAUDE_CODE_PRELUDE.find(RM_GUARD_PART).expect("rm guard part");
+        assert!(library_path < rm_guard);
+        let without_rm_guard = &CLAUDE_CODE_PRELUDE[..rm_guard];
+        let without_library_path = format!(
+            "{}{}",
+            &CLAUDE_CODE_PRELUDE[..library_path],
+            &CLAUDE_CODE_PRELUDE[rm_guard..]
+        );
+        for prelude in [
+            CLAUDE_CODE_PRELUDE,
+            without_rm_guard,
+            without_library_path.as_str(),
+        ] {
+            for command in [
+                "ah agent notifications --session=s",
+                "AH_SESSION_ID=s /nix/store/x-ah/bin/.ah-wrapped agent monitor '--session=s'",
+                "cd /w\nah agent notifications --since 3",
+            ] {
+                let shell = claude_code_shell(prelude, command);
+                assert!(internal(&["/bin/zsh", "-c", &shell]).is_some(), "{shell}");
+            }
+        }
+    }
+
+    /// Behind the same prelude, a command that is not only the channel stays
+    /// a command, and so does a shell that is not Claude Code's own.
+    #[test]
+    fn other_commands_behind_claude_codes_prelude_stay_commands() {
+        for command in [
+            "cargo test",
+            "ah agent notifications & cargo test",
+            "cargo test\nah agent monitor",
+            "grep 'ah agent monitor' notes.txt",
+            "ah agent monitor | tee monitor.log",
+            // The end of a wrapper inside the command is the command's text.
+            "cargo test && eval 'ah agent notifications' < /dev/null && pwd -P >| /tmp/x",
+        ] {
+            let shell = claude_code_shell(CLAUDE_CODE_PRELUDE, command);
+            assert_eq!(internal(&["/bin/zsh", "-c", &shell]), None, "{shell}");
+        }
+        // The wrapper's end alone does not make a shell Claude Code's.
+        let shell = claude_code_shell("cargo test", "ah agent notifications");
+        assert_eq!(internal(&["/bin/bash", "-c", &shell]), None, "{shell}");
     }
 
     /// Only a shell that runs the channel: one that merely mentions it, or

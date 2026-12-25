@@ -123,3 +123,10 @@
   detection deadline reads =Instant::now()= (=monitor.rs=), not the
   injected clock, so the test needs a short deadline as the existing tests
   use, or the deadline moved onto the clock.
+
+* Update (2026-12-24)
+
+  Release 0.6.28 contains 64ea64f8f8 and still flagged the channel: Claude
+  Code's newer wrapper hid it from the name match. Fixed in
+  [[file:2026-12-24-claude-codes-new-shell-prelude-hides-ah-agent-notifications-from-the-anti-halting-exemption.org]].
+  This issue stays open for the declared-wait proposal.

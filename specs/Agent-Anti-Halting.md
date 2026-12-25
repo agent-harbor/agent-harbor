@@ -2644,7 +2644,10 @@ relays every trace notification to it, so no bridge shadows another.
     design. A word for each is in the shell's command string. For the channel, the
     program has to start a command, and it may also be in the argument of an `eval`,
     which is how Claude Code's tools wrap every command
-    (`… && eval '<command>' < /dev/null && pwd -P …`). So the shell is recognised at its start,
+    (`… && eval '<command>' < /dev/null && pwd -P …`). In such a shell, which starts by sourcing
+    Claude Code's snapshot of the user's shell, only that `eval`'s argument is read: what Claude
+    Code runs before it (its prelude) changes between versions and is its own, not the
+    command's. So the shell is recognised at its start,
     from its parent's spawn report,
     even when the shell itself runs untraced (`/bin/zsh` on macOS has no drop-in replacement)
     and the channel it starts is never reported;
