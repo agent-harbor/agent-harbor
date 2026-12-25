@@ -84,6 +84,21 @@
   at startup, and amend the retention rule to bound it. The first keeps
   the retention rule as it is.
 
+  2026-12-20: the operator chose "Acknowledge after dispatch"; the
+  retention rule ("never written to disk by ingestion or dispatch") stays.
+  The commit "docs(specs): inbound email is acknowledged only after
+  dispatch" states it in =specs/Communication-Channels.md= (§ "Verification
+  order" step 6, § "Retries and replays", § "The dispatch seam", the Email
+  Channel handoff). What remains is code: the =inbound_email= sink reports
+  when every recipient has an outcome, the handler answers =202= and
+  completes the claim only then, a pending claim older than ten minutes is
+  taken over (each claim with its own token), a failed handler is not
+  acknowledged, and the adapters' request timeouts cover dispatch time.
+  Not yet decided: whether a retry after a failed handler skips the
+  recipients already settled. The plan is
+  =milestones/2026-10-15-Inbound-Email.milestones.org= (dormant); the test
+  under "Confirmation" judges against step 6 as now written.
+
 * Related
 
   - [[file:../specs/Communication-Channels.md][Communication-Channels.md]] § "Inbound email: agent mailboxes".
