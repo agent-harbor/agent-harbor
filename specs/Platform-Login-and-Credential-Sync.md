@@ -672,9 +672,15 @@ directory entries (the members and refresher of a sharing team) and team
 objects (the versioned ciphertext shared with a team). Each record
 has exactly one of the two owner kinds this spec defines: **a user** (the
 personal vault) or **an organization** (a vault inside an org, whose team
-directory belongs to a team in that org). The bearer token selects the vault:
-a token with no organization claim reaches the caller's personal vault, a
-token scoped to an organization reaches that organization's vault.
+directory belongs to a team in that org). A vault request names its vault in
+the path: `/api/v1/vault/personal/…` or `/api/v1/vault/orgs/{org_id}/…`. The
+server resolves an organization against the caller's live `org_members` row
+and that organization's `access_epoch` before it signs the transaction; a
+caller who is not an active member is refused, and no request falls back to
+the personal vault. No token claim selects the vault, so one token serves every
+vault its holder may reach. Not yet: the vault-sync client and server routes
+still select the vault by a token claim (gap:
+`issues/2026-11-29-hosted-vault-storage-selects-the-vault-by-an-organization-claim-that-the-normative-identity-contract-says-no-human-token-carries.org`).
 
 **Storage.** Each kind of
 record is stored in **two relation families**, split by owner kind, and no row
@@ -727,10 +733,10 @@ organization relations as class R, the personal relations as class S
 refuses to start when it drifts.
 
 **Request transaction.** `ah-vault-sync` runs each request in one transaction
-signed for its scope (`begin_vault_tx`). For an organization token the
-membership guard runs first, inside that transaction: the caller needs an
+signed for its scope (`begin_vault_tx`). For a request under
+`/api/v1/vault/orgs/{org_id}/` the membership guard runs first, inside that transaction: the caller needs an
 **active** membership in an **active** organization, so a removed member's
-unexpired token is refused (`403`). Each audit row commits with the request's
+unexpired token is refused (`403`) for that organization's vault. Each audit row commits with the request's
 transaction
 ([Audit in the request transaction](Hosted-Tenant-Isolation.md#audit-in-the-request-transaction)):
 an organization-vault event's `audit_events` row is inserted inside it, and a
