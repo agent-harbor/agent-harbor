@@ -536,6 +536,14 @@ Nim, Rust and TypeScript in this workspace meets one design three times.
   name, and stay out of its key, as in IsoNim. Two `tn` literals without `id` that differ
   only in the variable names `vars` declares would have one key and two source messages,
   so they are refused, the error naming both sites and suggesting a `ctx` for one of them.
+  In Rust the extractor refuses two `t!` or two `tn!` calls without `id` that differ
+  only in those names, since one catalog entry cannot declare both sets; the error names
+  both places (project-management ruling, 2026-12-25). Two `tn`, two `tn!` or two `t!`
+  literals with the same `id` that declare different variable names are refused as well,
+  since one ID has one source message; the [catalog checker](#catalog-checker) reports
+  both places. `vars` may name neither the count nor `__n`, the local that TypeScript's
+  generated message selects on: `tn` and `tn!` both refuse such a name at compile time,
+  with an error that names the variable.
 - **Keys.** A message's key is 64 bits, the same derivation in Nim, Rust and TypeScript:
   - the first eight bytes of SHA-256, read as a big-endian unsigned integer, over the
     UTF-8 bytes of `"l10n-msg-1" 0x00 domain 0x00 …`;
@@ -1031,9 +1039,10 @@ and `l10n` files, and `l10n/locales.toml`. The fleet milestones extend it to Sli
    comment, is exempt);
 4. a first-wave locale whose directory exists lacks a namespace file English has;
 5. a glossary term of an English message is missing from its translation;
-6. two literals anywhere in a tree have the same key but different text or context, or a
-   template (`templates/*.pot`) or a Rust `en/*.literals.ftl` differs from what
-   `just l10n-extract` writes from the current sources.
+6. two literals anywhere in a tree have the same key but different text or context, or,
+   for two `tn`, two `tn!` or two `t!`, declare different `vars` names (the error names
+   both places), or a template (`templates/*.pot`) or a Rust `en/*.literals.ftl` differs
+   from what `just l10n-extract` writes from the current sources.
 
 Fuzzy entries are never shown: the Vite plugin and `ah-l10n`'s build helper leave them
 out of the compiled catalogs, and the `files` and `overrides` providers refuse them. That

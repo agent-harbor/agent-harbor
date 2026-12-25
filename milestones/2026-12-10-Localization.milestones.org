@@ -98,7 +98,7 @@
     - [ ] The TypeScript message API of spec § Message API: the branded =Msg= type, =verbatim=, the =t= tag and =tn=, the Vite/Vitest plugin that rewrites tags into keys (§ Message API, Keys), generates =msg= typed IDs from the =en= catalogs, fails the build on a non-static tag, a non-identifier interpolation, an unknown argument or a key collision, and selects the providers of spec § Catalog providers (=static=, =assets=, =overrides=, =source=); =vars= and =.input= declarations for gender selection in the source-text form.
     - [ ] =just l10n-extract= for TypeScript sources (=<tree>/templates/<namespace>.pot=, PO merge with =#, fuzzy= carry-forward) and =just l10n-xliff-export= / =l10n-xliff-import= (XLIFF 2); checker rules 1 to 6 over PO and MessageFormat 2.
     - [ ] =l10n/key-vectors.toml= and =l10n/pseudo-vectors.toml= are written by =l10n/tools/l10n_vectors.py= (landed with L10N.T5); IsoNim keeps byte-identical copies written by the same script; the WebUI tests read them and no TypeScript code writes them.
-    - [ ] The refusals of spec § Message format and message IDs that =transform.ts= and =po.ts= lack: =ctx: ""= in =t= and =tn=; a PO entry with an empty =msgctxt=. A =t= literal without =id= that has the shape =tn= generates is refused today only by the general check for braces and a leading dot (=checkText=), whose error suggests a typed ID; the refusal must stay when that check admits a literal's own declarations, and its error says to write =tn=. The shape test and =pluralParts= (=po.ts=) are one function, which accepts exactly an =one= and a =*= variant (today a message of that shape with an added =few= variant is read back as a =tn= literal), and =tn= refuses texts or a count name that it would not read back unchanged. =tn= honours =id= and =vars=, which it accepts and ignores today: the =vars= declarations go before the generated message and stay out of the key, =pluralParts= skips them, and two =tn= literals without =id= that differ only in the variable names =vars= declares are refused (spec § Message API).
+    - [ ] The refusals of spec § Message format and message IDs that =transform.ts= and =po.ts= lack: =ctx: ""= in =t= and =tn=; a PO entry with an empty =msgctxt=. A =t= literal without =id= that has the shape =tn= generates is refused today only by the general check for braces and a leading dot (=checkText=), whose error suggests a typed ID; the refusal must stay when that check admits a literal's own declarations, and its error says to write =tn=. The shape test and =pluralParts= (=po.ts=) are one function, which accepts exactly an =one= and a =*= variant (today a message of that shape with an added =few= variant is read back as a =tn= literal), and =tn= refuses texts or a count name that it would not read back unchanged. =tn= honours =id= and =vars=, which it accepts and ignores today: the =vars= declarations go before the generated message and stay out of the key, =pluralParts= skips them, and two =tn= literals without =id= that differ only in the variable names =vars= declares are refused, as are two with the same =id= that declare different names, and =vars= that names the count or =__n= (spec § Message API). Rule 6 reports both places of a conflicting pair, from the extraction that =just l10n-check= runs over the sources, since a catalog holds one entry per key.
 
 *** Verification
     - test_name: l10n_negotiation_table_webui
@@ -112,7 +112,7 @@
       description: The TypeScript transforms reproduce every vector of l10n/pseudo-vectors.toml, placeables untouched.
       status: pending
     - test_name: l10n_checker_rules
-      description: One failing fixture per checker rule over PO and over Fluent (syntax, MessageFormat 2 syntax, ID prefix, extra or missing message, unknown variable, text argument used as a number, an empty =msgctxt=, a fuzzy entry counted as missing, untranslated text, missing namespace file, dropped glossary term, colliding literals, a stale template) and one passing fixture; same-as-source marker honoured.
+      description: One failing fixture per checker rule over PO and over Fluent (syntax, MessageFormat 2 syntax, ID prefix, extra or missing message, unknown variable, text argument used as a number, an empty =msgctxt=, a fuzzy entry counted as missing, untranslated text, missing namespace file, dropped glossary term, colliding literals, a pair of source files whose tn literals of one key declare different vars names, with both places reported, a stale template) and one passing fixture; same-as-source marker honoured.
       falsifying_mutation: Disabling any one rule turns its fixture green.
       status: pending
     - test_name: l10n_lint_literal_strings
@@ -126,7 +126,7 @@
       vacuity_guard: The de fixture texts differ from en, so a runtime that ignores the locale fails.
       status: pending
     - test_name: l10n_ts_compile_errors
-      description: tsc and the Vite plugin reject, each with a named message, a string passed to a Msg-typed component prop, a misspelt msg argument, t applied to a non-static template, an interpolation that is not a bare identifier, an empty ctx in t and in tn, a t literal of the shape tn generates, a tn text and a tn count name that would not be read back unchanged, two tn literals that differ only in the variable names vars declares, and two literals forced to collide through the plugin's test-only key truncation; each case has a corrected twin that builds.
+      description: tsc and the Vite plugin reject, each with a named message, a string passed to a Msg-typed component prop, a misspelt msg argument, t applied to a non-static template, an interpolation that is not a bare identifier, an empty ctx in t and in tn, a t literal of the shape tn generates, a tn text and a tn count name that would not be read back unchanged, two tn literals that differ only in the variable names vars declares, two tn literals with the same id that declare different names, a tn whose vars name the count and one whose vars name __n (the error naming the variable), and two literals forced to collide through the plugin's test-only key truncation; each case has a corrected twin that builds.
       falsifying_mutation: Comparing only keys and not the stored text in the plugin's registry must let the forced collision build.
       status: pending
     - test_name: l10n_keys_cross_language
@@ -162,7 +162,7 @@
     - [ ] The providers of spec § Catalog providers as Cargo features (=static= default, =files=, =overrides=; a build without =static= is =source=), layered in the fixed order =overrides=, =files=, =static=; load-time refusal with reasons; fuzzy entries left out of compiled catalogs and refused at load.
     - [ ] The =l10n.dir= key declared with scope =invocation=, admitting only built-in, system, managed and user files (spec § Catalog providers; Configuration.md § Key scopes), read at start.
     - [ ] The =syn= scanner behind =just l10n-extract= for Rust sources.
-    - [ ] =t!= and =tn!= refuse =ctx = ""= (=shared/args.rs=), as spec § Message API requires. The =tn=-shape refusal does not apply while Rust's catalogs are Fluent; it comes with MessageFormat 2.
+    - [ ] =t!= and =tn!= refuse =ctx = ""= (=shared/args.rs=), as spec § Message API requires; =vars= that names the count or =__n= is refused already. The extractor refuses two =tn!= calls or two =t!= calls of one key, with or without =id=, that declare different =vars= names, reporting both places. The =tn=-shape refusal does not apply while Rust's catalogs are Fluent; it comes with MessageFormat 2.
 
 *** Verification
     - test_name: ah_l10n_negotiation_table
@@ -182,8 +182,12 @@
       vacuity_guard: The de fixture texts differ from en, and the key test asserts it compared every vector.
       status: pending
     - test_name: ah_l10n_compile_fail
-      description: trybuild cases fail with named messages for a &str passed where Msg is required, a misspelt argument to t! and to a generated msg function, an empty ctx in t! and in tn!, and t! applied to a non-literal; each has a passing twin.
+      description: trybuild cases fail with named messages for a &str passed where Msg is required, a misspelt argument to t! and to a generated msg function, an empty ctx in t! and in tn!, tn! whose vars name the count or __n, and t! applied to a non-literal; each has a passing twin.
       falsifying_mutation: Adding impl From<&str> for Msg must make the first case compile and fail the test.
+      status: pending
+    - test_name: ah_l10n_extract_vars_conflict
+      description: Extraction over a fixture crate fails and names both locations for each of four pairs that declare different vars names: two tn! calls and two t! calls, each pair once with a shared id and once without id; each pair's twin, with the same names and different values, is extracted as one entry with both locations.
+      falsifying_mutation: Leaving vars out of the extractor's comparison must make all four pairs succeed and fail the test.
       status: pending
     - test_name: ah_l10n_provider_layering
       description: With features static, files and overrides, a de override beats a de data file, which beats the compiled de catalog, which beats the en text; a data-file entry with an unknown variable, and a fuzzy one, are refused with their reasons; a build without the files feature contains no file loader symbol; a build without static renders English.
