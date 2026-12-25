@@ -4702,83 +4702,69 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 *** Verification
     - test_name: records_config_refuses_bad_configurations_and_names_the_key
-      file: crates/ah-journaled-session/tests/records_config.rs
-      description: Slice 1. A path outside the repository, a missing resource or journal directory, a journal inside a resource directory, an unknown key, and a threshold not above the tails' sum are each refused with the key at fault. A valid configuration parses to the declared order.
+      description: Slice 1. A path outside the repository, a missing resource or journal directory, a journal inside a resource directory, an unknown key, and a threshold not above the tails' sum are each refused with the key at fault. A valid configuration parses to the declared order. Planned file: =crates/ah-journaled-session/tests/records_config.rs= (not created yet).
       status: pending
       allowed_mocks: none (a temporary git repository on the real filesystem)
       negative_control: the valid example of Journaled-Sessions.md § The records configuration is accepted
     - test_name: the_manager_records_config_reproduces_the_manager_seed_byte_for_byte
-      file: crates/ah-manager-agent/tests/journaled_manager_seed_parity.rs
-      description: Slice 1. For the FM2 scoped-seed fixtures and a journal with entries and index and Behavior File deltas, the seed built from the Manager's derived RecordsConfig equals the seed seed.rs built before the change, byte for byte, except that standing-state.org moves from the per-spawn part to a resource after the Workspace Index (its rewrites as diffs), for the fleet scope and a campaign scope. With slice 1c the fixtures add [REPO-COMMIT] items of a second repository from a recorded workspace feed, and the two seeds still match.
+      description: Slice 1. For the FM2 scoped-seed fixtures and a journal with entries and index and Behavior File deltas, the seed built from the Manager's derived RecordsConfig equals the seed seed.rs built before the change, byte for byte, except that standing-state.org moves from the per-spawn part to a resource after the Workspace Index (its rewrites as diffs), for the fleet scope and a campaign scope. With slice 1c the fixtures add [REPO-COMMIT] items of a second repository from a recorded workspace feed, and the two seeds still match. Planned file: =crates/ah-manager-agent/tests/journaled_manager_seed_parity.rs= (not created yet).
       status: pending
       allowed_mocks: none (real git fixture repositories)
       falsifying_mutation: swap the order of the Workspace Index and the Behavior Files in the derived config; the test must go red
     - test_name: a_feed_places_records_commits_at_their_log_position
-      file: crates/ah-journaled-session/tests/feeds.rs
-      description: Slice 1c. A records configuration with [[feeds]] feed = "workspace" over a git store and a recorded feed log interleaving the records repository's commits with another repository's: the delta part holds each records commit's entries and resource edits at its log position and the other commits' [REPO-COMMIT] items between them, and a reset leaves none of the feed's items in the seed. A feed with store = "directory" is refused, naming =feeds=.
+      description: Slice 1c. A records configuration with [[feeds]] feed = "workspace" over a git store and a recorded feed log interleaving the records repository's commits with another repository's: the delta part holds each records commit's entries and resource edits at its log position and the other commits' [REPO-COMMIT] items between them, and a reset leaves none of the feed's items in the seed. A feed with store = "directory" is refused, naming =feeds=. Planned file: =crates/ah-journaled-session/tests/feeds.rs= (not created yet).
       status: pending
       allowed_mocks: none (real git fixture repositories and a recorded feed log)
       falsifying_mutation: order the delta part by the records repository's first-parent walk and append the feed's items after it; the test must go red
       negative_control: the same configuration without [[feeds]] gives the first-parent order and no [REPO-COMMIT] item
     - test_name: the_base_context_loads_resources_in_full_and_each_journal_tail
-      file: crates/ah-journaled-session/tests/base_context.rs
-      description: Slice 1. Resources appear in full in configured order with the charter first, and each journal contributes its newest entries within tail-tokens after a line stating the cut.
+      description: Slice 1. Resources appear in full in configured order with the charter first, and each journal contributes its newest entries within tail-tokens after a line stating the cut. Planned file: =crates/ah-journaled-session/tests/base_context.rs= (not created yet).
       status: pending
       allowed_mocks: none
       vacuity_guard: the fixture's journal holds more entries than fit tail-tokens, so the cut is exercised
     - test_name: deltas_append_in_commit_order_and_never_rewrite_the_seed
-      file: crates/ah-journaled-session/tests/delta_notifications.rs
-      description: Slice 1. Commits adding entries to two journals and editing a resource yield entries verbatim and resource diffs in first-parent commit order; the base context after each commit has the previous one as a byte prefix; an edit to a committed entry is reported by ah lint.
+      description: Slice 1. Commits adding entries to two journals and editing a resource yield entries verbatim and resource diffs in first-parent commit order; the base context after each commit has the previous one as a byte prefix; an edit to a committed entry is reported by ah lint. Planned file: =crates/ah-journaled-session/tests/delta_notifications.rs= (not created yet).
       status: pending
       allowed_mocks: none
       falsifying_mutation: rewrite the resource in place instead of appending a diff; the prefix assertion must go red
     - test_name: a_directory_store_orders_by_entry_timestamp_and_survives_a_restart
-      file: crates/ah-journaled-session/tests/directory_store.rs
-      description: Slice 1b. Entries written out of name order are delivered in file-name timestamp order; a resource edit between two forks becomes one diff against the content last delivered; after the store is reopened from its change log the next base context is byte-identical; an entry edited after delivery produces no notification.
+      description: Slice 1b. Entries written out of name order are delivered in file-name timestamp order; a resource edit between two forks becomes one diff against the content last delivered; after the store is reopened from its change log the next base context is byte-identical; an entry edited after delivery produces no notification. Planned file: =crates/ah-journaled-session/tests/directory_store.rs= (not created yet).
       status: pending
       allowed_mocks: none (a temporary directory on the real filesystem)
       negative_control: the same records in a git store order by commit, not by file name
     - test_name: a_reset_at_the_threshold_folds_deltas_and_keeps_each_tail
-      file: crates/ah-journaled-session/tests/context_reset.rs
-      description: Slice 2. When the delta part would pass reset.threshold-tokens, the new base holds each resource as it stands after the folded deltas and each journal's tail within tail-tokens; the reset point is recomputed identically from the history alone.
+      description: Slice 2. When the delta part would pass reset.threshold-tokens, the new base holds each resource as it stands after the folded deltas and each journal's tail within tail-tokens; the reset point is recomputed identically from the history alone. Planned file: =crates/ah-journaled-session/tests/context_reset.rs= (not created yet).
       status: pending
       allowed_mocks: none
       negative_control: one commit below the threshold leaves the base unchanged
     - test_name: a_session_enters_journaled_mode_and_keeps_its_id_and_handle
-      file: crates/ah-rest-server/tests/journaled_session_enter.rs
-      description: Slices 3 and 4. A session calls ah agent journaled enter with committed records; after its turn ends its id and handle are unchanged, its stream shows the transition lineage, and the next prompt is answered by a child fork <handle>.f1 whose prompt starts with the seed built from the records and not the setup history. Uncommitted records and a second enter are refused with their exit statuses.
+      description: Slices 3 and 4. A session calls ah agent journaled enter with committed records; after its turn ends its id and handle are unchanged, its stream shows the transition lineage, and the next prompt is answered by a child fork <handle>.f1 whose prompt starts with the seed built from the records and not the setup history. Uncommitted records and a second enter are refused with their exit statuses. Planned file: =crates/ah-rest-server/tests/journaled_session_enter.rs= (not created yet).
       status: pending
       allowed_mocks: ScriptedLlm for the agent's replies (no model call is needed to test routing); the real server, store and git repository
       negative_control: a session that never called enter answers a prompt with an ordinary turn
     - test_name: each_input_gets_its_own_fork_and_the_handle_never_moves
-      file: crates/ah-rest-server/tests/journaled_session_answering.rs
-      description: Slice 3. Two events arriving together are answered by two forks at fork-ttl 0; @handle resolves to the journaled session throughout, never to a fork; a conversation turn within stickiness reuses its fork and after a new journal entry gets a fresh one.
+      description: Slice 3. Two events arriving together are answered by two forks at fork-ttl 0; @handle resolves to the journaled session throughout, never to a fork; a conversation turn within stickiness reuses its fork and after a new journal entry gets a fresh one. Planned file: =crates/ah-rest-server/tests/journaled_session_answering.rs= (not created yet).
       status: pending
       allowed_mocks: ScriptedLlm; a manual clock
       falsifying_mutation: batch the two events into one fork; the test must go red
     - test_name: journal_add_writes_exclusively_and_commits_one_path
-      file: crates/ah-cli/tests/agent_journal_add.rs
-      description: Slice 4. Two adds with one slug in one second produce -2, each entry validates against the schema, and each commit touches exactly the entry's path.
+      description: Slice 4. Two adds with one slug in one second produce -2, each entry validates against the schema, and each commit touches exactly the entry's path. Planned file: =crates/ah-cli/tests/agent_journal_add.rs= (not created yet).
       status: pending
       allowed_mocks: none
     - test_name: session_new_records_and_prompt_reach_a_journaled_session
-      file: crates/ah-cli/tests/session_new_journaled.rs
-      description: Slice 5. ah session new --records starts a journaled session; ah session prompt @handle prints the main conversation's answer; --inline and --btw are refused; --records with --journaled is a usage error; stop and relaunch with --replace give the same seed.
+      description: Slice 5. ah session new --records starts a journaled session; ah session prompt @handle prints the main conversation's answer; --inline and --btw are refused; --records with --journaled is a usage error; stop and relaunch with --replace give the same seed. Planned file: =crates/ah-cli/tests/session_new_journaled.rs= (not created yet).
       status: pending
       allowed_mocks: ScriptedLlm
     - test_name: a_bound_chat_message_reaches_the_journaled_sessions_main_conversation
-      file: crates/ah-rest-server/tests/journaled_session_channel_dispatch.rs
-      description: Slice 6b. A private-chat binding targeting @handle dispatches a message as a turn of the session's main conversation through the turn router (no task is created); a thread-style unit gets its own conversation; the reply is delivered by the channel's delivery loop in seq order and held as a draft under approval = draft; a redelivered webhook delivers no second turn.
+      description: Slice 6b. A private-chat binding targeting @handle dispatches a message as a turn of the session's main conversation through the turn router (no task is created); a thread-style unit gets its own conversation; the reply is delivered by the channel's delivery loop in seq order and held as a draft under approval = draft; a redelivered webhook delivers no second turn. Planned file: =crates/ah-rest-server/tests/journaled_session_channel_dispatch.rs= (not created yet).
       status: pending
       allowed_mocks: the chat network adapter's Mock impl (External-Conversation-Routing.md § Testing strategy); ScriptedLlm
       negative_control: a binding targeting an execution profile still creates one task per message
     - test_name: acp_offers_an_ad_hoc_journaled_session_by_handle
-      file: crates/ah-acp-bridge/tests/journaled_session_agents.rs
-      description: Slice 6. Pinned mode (--session) lists only that session's conversations; manager mode offers every journaled session the caller may prompt as <handle>/<model>, and refuses none it may prompt; an unknown or unpromptable --session fails before ACP starts. The ACP host lists an ad-hoc journaled session as an agent named by its handle; session/new starts a conversation of it and session/prompt is routed by its turn router.
+      description: Slice 6. Pinned mode (--session) lists only that session's conversations; manager mode offers every journaled session the caller may prompt as <handle>/<model>, and refuses none it may prompt; an unknown or unpromptable --session fails before ACP starts. The ACP host lists an ad-hoc journaled session as an agent named by its handle; session/new starts a conversation of it and session/prompt is routed by its turn router. Planned file: =crates/ah-acp-bridge/tests/journaled_session_agents.rs= (not created yet).
       status: pending
       allowed_mocks: ScriptedLlm
     - test_name: bash tests/journaled-session-live/run.sh
-      file: tests/journaled-session-live/run.sh
-      description: Slice 8. The real Claude Code over the proxy-fed baseline: --journaled setup, enter, two answers from two forks whose usage shows the base read from cache, and a reset forced by a low threshold.
+      description: Slice 8. The real Claude Code over the proxy-fed baseline: --journaled setup, enter, two answers from two forks whose usage shows the base read from cache, and a reset forced by a low threshold. Planned file: =tests/journaled-session-live/run.sh= (not created yet).
       status: pending
       allowed_mocks: none (live provider; run by hand, not in CI)
