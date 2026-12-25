@@ -199,9 +199,14 @@ In order; the first that applies wins:
    - 🚧 Proposed: before every stage below, an entitlement gate (`MAS-AREQ6`) removes the candidates whose
      current plan does not grant the agent or the requested `model`, or whose entitlement is unknown
      for a need that requires a known one, reading the proxy host's own custody store and limit book
-     (never a device's claim). Named, affinity and hint bindings (steps 1 to 3) are explained, not
-     gated. An interactive opening is never stranded: the device runs the confirm-or-name escalation
-     of [Credentials-Management.md § Entitlement gating](Credentials-Management.md#mas-entitlement),
+     (never a device's claim). A named binding (step 1) is explained, not gated. An affinity or
+     hint (steps 2 and 3) whose account the gate removes is not honored as a preference: a hint
+     that starts a new session leaves the opening to the next step, and the opening's answer lists
+     that account in `selection_excluded` with its reason; the continuing affinity of a live
+     session is re-bound with reason `entitlement_lost` by the runtime-switch path (`OD-21`;
+     interactive: with confirmation). An interactive opening is never stranded: the device runs
+     the confirm-or-name escalation of
+     [Credentials-Management.md § Entitlement gating](Credentials-Management.md#mas-entitlement),
      and a named account then binds at step 1 with a `selection_warning`.
    - ✓ Implemented (`ah_credentials::admission` and `ah_credentials::selection_admission`, applied at
      the proxy host by `candidate_order_admitted`; the deferral is `remote_proxy_admission_deferred`):

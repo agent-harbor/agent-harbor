@@ -2898,8 +2898,13 @@ when a gating host has nothing but `not_entitled` accounts it receives
 (`--account` is the way through). That code is not `remote_proxy_no_account`, so
 `unserved-agents = "direct"` never turns it into a direct launch on the device's own login, and a
 device that does not know the code fails the launch with it
-([Remote-LLM-Proxy-Launch.md](Remote-LLM-Proxy-Launch.md), "What never falls back"). Named, affinity and hint
-bindings (steps 1 to 3) are not gated by this stage but are explained as above.
+([Remote-LLM-Proxy-Launch.md](Remote-LLM-Proxy-Launch.md), "What never falls back"). A named
+binding (step 1) is not gated by this stage and is explained as above. An affinity or hint binding
+(steps 2 and 3) whose account this stage removes is not honored as a preference (the event table
+above): a hint that starts a new session leaves the opening to the next step, and the answer lists
+that account in `selection_excluded` with its reason; the continuing affinity of a live session is
+re-bound with reason `entitlement_lost` by the runtime-switch path (`OD-21`; interactive: with
+confirmation).
 
 **Review-bench hook**
 
