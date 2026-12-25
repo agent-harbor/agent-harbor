@@ -239,12 +239,53 @@ fn initialize_shim() {
     hide_preload_env_if_requested(decisions);
 }
 
-/// Remove `LD_PRELOAD` from this process's environment when the wrapper-chain
-/// skip count has reached zero. Matches the macOS `DYLD_INSERT_LIBRARIES`
-/// hide path so transparent capture launches behave consistently. The shim
-/// remains mapped in this process (the env removal only affects how the
-/// kernel propagates the variable to descendants spawned via execve from
-/// here forward).
+/// Remove ONLY this shim's own entry from `LD_PRELOAD` (preserving every
+/// other preloaded library such as an isolation shim). The shim remains
+/// mapped in this process; the environment update affects only descendants
+/// spawned via `exec*` from here forward.
+pub(crate) fn remove_own_shim_from_ld_preload_env() {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::os::unix::fs::MetadataExt;
+
+    let Some(current) = std::env::var_os("LD_PRELOAD") else {
+        return;
+    };
+    let Some(own_path) = stackable_hooks::auto_propagation::own_library_path_bytes() else {
+        return;
+    };
+    let own_id = std::fs::metadata(std::ffi::OsStr::from_bytes(own_path))
+        .ok()
+        .map(|m| (m.dev(), m.ino()));
+    let kept: Vec<&[u8]> = current
+        .as_bytes()
+        .split(|&b| b == b':' || b == b' ')
+        .filter(|part| !part.is_empty())
+        .filter(|part| {
+            if *part == own_path {
+                return false;
+            }
+            if let (Some(own), Ok(meta)) =
+                (own_id, std::fs::metadata(std::ffi::OsStr::from_bytes(part)))
+            {
+                return (meta.dev(), meta.ino()) != own;
+            }
+            true
+        })
+        .collect();
+    if kept.is_empty() {
+        std::env::remove_var("LD_PRELOAD");
+    } else {
+        let mut joined = Vec::new();
+        for (i, part) in kept.iter().enumerate() {
+            if i > 0 {
+                joined.push(b':');
+            }
+            joined.extend_from_slice(part);
+        }
+        std::env::set_var("LD_PRELOAD", std::ffi::OsString::from_vec(joined));
+    }
+}
+
 fn hide_preload_env_if_requested(decisions: core::InitDecisions) {
     if std::env::var_os(core::ENV_HIDE_PRELOAD).is_none() {
         return;
@@ -257,7 +298,7 @@ fn hide_preload_env_if_requested(decisions: core::InitDecisions) {
         return;
     }
     if decisions.hide_preload {
-        std::env::remove_var("LD_PRELOAD");
+        remove_own_shim_from_ld_preload_env();
         std::env::remove_var(core::ENV_HIDE_PRELOAD_SKIP_COUNT);
     }
 }

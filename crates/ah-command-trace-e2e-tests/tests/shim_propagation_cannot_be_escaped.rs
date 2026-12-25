@@ -137,6 +137,7 @@ const ROWS: &[&str] = &[
     "an_in_place_rewrite_of_the_veto_library_refuses_the_next_exec",
     "io_popen_after_clearenv_keeps_the_child_hooked",
     "libc_system_after_clearenv_keeps_the_child_hooked",
+    "running_under_rr_env_keeps_the_child_hooked",
 ];
 
 // ── Per-test log ─────────────────────────────────────────────────────────
@@ -258,7 +259,12 @@ impl Bench {
         let unhooked_env: Vec<_> =
             hooked_env.iter().filter(|(name, _)| name != "LD_PRELOAD").cloned().collect();
 
-        let probe = PathBuf::from(env!("CARGO_BIN_EXE_escape_probe"));
+        // Stage a copy of `escape_probe` inside the sandbox's mounted rw_dir so
+        // it remains reachable even when `CARGO_TARGET_DIR` lies on a host path
+        // that the sandbox replaces with a private mount.
+        let probe_src = PathBuf::from(env!("CARGO_BIN_EXE_escape_probe"));
+        let probe = harness.rw_dir().join("escape_probe");
+        std::fs::copy(&probe_src, &probe).expect("stage escape_probe into sandbox rw_dir");
         let stub_rm = harness.stub_dir().join(removal_tool_name());
         log.check(stub_rm.is_file(), || {
             format!("the harness has no recording stub at {}", stub_rm.display())
@@ -1472,6 +1478,16 @@ fn ld_audit_is_dropped_for_a_veto_armed_child() {
     bench.assert_control_removes(row, &control);
 }
 
+/// `RUNNING_UNDER_RR=1` in a child environment keeps the child hooked and
+/// vetoed.
+#[test]
+fn running_under_rr_env_keeps_the_child_hooked() {
+    let row = "running_under_rr_env_keeps_the_child_hooked";
+    let mut bench = Bench::establish(row);
+    let script = format!("RUNNING_UNDER_RR=1 {}", bench.child_line(row));
+    bench.same_row(row, &script, true);
+}
+
 // ── Guards on this file itself ───────────────────────────────────────────
 
 /// The vacuity guard: [`ROWS`] and the row tests in this file are the same
@@ -1489,7 +1505,7 @@ fn every_matrix_row_has_a_test() {
     let mut rows: Vec<&str> = ROWS.to_vec();
     rows.sort_unstable();
     assert_eq!(tests, rows, "the row tests and ROWS disagree");
-    assert_eq!(ROWS.len(), 51, "the § 8 matrix as implemented has 51 rows");
+    assert_eq!(ROWS.len(), 52, "the § 8 matrix as implemented has 52 rows");
 }
 
 /// No command text in this file names a removal tool by its bare name: with

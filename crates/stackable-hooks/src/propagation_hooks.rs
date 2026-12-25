@@ -138,13 +138,15 @@ fn share_exec_image_observations_with_forked_children() {
 /// with pointer authentication enabled (`/usr/bin/env`, `git`, `ls`, … —
 /// but not the shells, which run with it disabled and load the libraries),
 /// or a Node.js single executable application (`crate::image_compat`). For
-/// such a target the propagated environment is replaced by `envp` with the
-/// registered libraries removed: the child runs untraced instead of being
-/// killed. `search`: `target` is a `posix_spawnp` file, looked up in `PATH`
-/// as that call does; otherwise it is the path the kernel is given
-/// (`execve`, `posix_spawn`: a bare name is relative to the working
-/// directory). Returns the environment to use and free (NULL: use `envp`
-/// unchanged).
+/// such a target the propagated environment is replaced by `envp` with
+/// registered libraries removed (or with only this library and any loaded
+/// copies of it removed when `cfg(ah_shim_own_strip_macos)` is enabled;
+/// default builds keep standard macOS behavior): the child runs untraced
+/// instead of being killed.
+/// `search`: `target` is a `posix_spawnp` file, looked up in `PATH` as that
+/// call does; otherwise it is the path the kernel is given (`execve`,
+/// `posix_spawn`: a bare name is relative to the working directory). Returns
+/// the environment to use and free (NULL: use `envp` unchanged).
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 unsafe fn withhold_from_incompatible_image(
     target: *const libc::c_char,

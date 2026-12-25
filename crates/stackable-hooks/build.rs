@@ -39,4 +39,7 @@ fn main() {
     // Let the library itself know that it should export dispatcher symbols.
     println!("cargo:rustc-cfg=stackable_hooks_internal_export");
     println!("cargo:rustc-check-cfg=cfg(stackable_hooks_internal_export)");
+    // macOS own-library stripping is gated behind cfg(ah_shim_own_strip_macos);
+    // default builds keep standard macOS behavior.
+    println!("cargo:rustc-check-cfg=cfg(ah_shim_own_strip_macos)");
 }
