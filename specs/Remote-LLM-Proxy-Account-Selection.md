@@ -428,11 +428,13 @@ re-binds it. The binding is durable on the proxy host:
   records nothing. It is written when a capture session first receives the
   conversation and again on its next request after the session's account
   changed, so it follows runtime switches (a request detoured or replayed on
-  another account moves it only with the binding). The header is the
-  agent's, so the record is bounded: a capture session records at most 64
-  conversations, and a record not written for 24 hours (longer than any
-  provider prompt cache lives) is removed when the proxy opens its state
-  and at most hourly when a new record is written. Two live capture sessions
+  another account moves it only with the binding), and rewritten on a
+  request more than an hour after its last write, so a conversation in use
+  keeps its record. The header is the agent's, so the record is bounded: a
+  capture session records at most 64 conversations, and a record not
+  written for 24 hours (longer than any provider prompt cache lives) is
+  removed when the proxy opens its state and at most hourly when a new
+  record is written. Two live capture sessions
   of one conversation on different accounts leave the record on whichever
   wrote last. A launch whose passthrough arguments continue a
   conversation (`--resume U`, `--resume U --fork-session`, `codex exec resume
