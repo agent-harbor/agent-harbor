@@ -6800,8 +6800,9 @@ history).
     already entered its inherited conversation history
     ($\text{GovernedRepos}(S) = \text{RemainingRepos}(S) \cup \text{HistoryExposedRepos}(S)$).
   - _Rationale_: Narrowing a workspace for a fresh implementation session must unlock repository-specific
-    accounts, while sessions carrying prior transcript history must never leak previously ingested
-    code to an account forbidden by an earlier repository.
+    accounts (on an executor that enforces the narrowed selection), while sessions carrying prior
+    transcript history must never leak previously ingested code to an account forbidden by an
+    earlier repository.
   - _Observation_: Verified by Manager workspace reduction and fork taint tests (`RAR3`, `RAR4`).
 - **`RAR-AREQ4` — Enforcement at session start, runtime credential switching, and auxiliary LLM calls**:
   - _Outcome_: Repository provider and account restrictions are enforced when selecting credentials
@@ -6946,7 +6947,10 @@ _Serves: `RAR-AREQ3`, `RAR-AREQ4`, `RAR-AREQ5`_
 > repository's policy), and backs `resolve_contract` admission, the CLI launch and the
 > `ah manager run` Manager launch (`ah_cli::agent::repo_llm_policy`, which keys workspace
 > members by their `.agents/projects.toml` membership ids). A parked repository is never
-> restored in place.
+> restored in place. Not yet: on an executor whose selection is focus-only, `session_policy`
+> still drops parked repositories from $\text{RemainingRepos}(S)$ instead of keeping them
+> governed and refusing as item 4 says (gap:
+> `issues/2026-11-29-on-a-developer-machine-parking-a-repository-unlocks-accounts-its-policy-forbids-while-its-live-checkout-stays-readable.org`).
 
 When a task starts in a multi-repository workspace, it is typically received first by a
 [Manager session](Manager-Agent.md), which may reduce the set of repositories in the workspace
@@ -6958,7 +6962,13 @@ repositories are parked in `<session-root>/.ah-parked/<repo-id>` and hidden by t
 For any session $S$, let:
 
 - $\text{RemainingRepos}(S)$ be the non-empty set of repositories visible in $S$'s active workspace
-  view; and
+  view. Parking a repository removes it from this set only where the narrowed selection is
+  enforced (`selection_isolation = "enforced"`, a hosted executor). On an executor where the
+  selection is a focus aid (`selection_isolation = "focus"`, a developer's own machine), the
+  parked repository stays readable at the live checkout, so it stays in
+  $\text{RemainingRepos}(S)$ and governs the session
+  ([Workspace-Repositories.md § Full workspace starting points and session subsets](Workspace-Repositories.md#full-workspace-starting-points-and-session-subsets));
+  and
 - $\text{HistoryExposedRepos}(S)$ be the cumulative set of repositories whose code or files have
   already entered $S$'s conversation transcript (empty for a fresh session or a sub-session spawned
   without parent transcript inheritance; inherited from $\text{GovernedRepos}(S_{\text{parent}})$
@@ -7020,13 +7030,21 @@ _Approved 2026-12-07 by ZK (record 23)._
      ($\text{HistoryExposedRepos}(S_{\text{impl}}) = \emptyset$) and a reduced workspace view
      $\text{RemainingRepos}(S_{\text{impl}}) = \{r_2\}$, which resolves cleanly to
      $\text{EffectiveAccounts}(S_{\text{impl}}) = \{\text{company-a}\}$.
+     On a focus-only executor the parked $r_1$ stays readable and governs, so this
+     hand-off is refused (item 4).
 4. **Fail-closed on empty intersection**: If $\text{EffectiveProviders}(S) = \emptyset$ or no
    configured account satisfies both $\text{EffectiveProviders}(S)$ and
    $\text{EffectiveAccounts}(S)$ (and the session is not a Manager entering manifest-only triage
    mode), session admission **fails closed** with `DisjointRepositoryLlmPolicy`
    (wire code `disjoint-repository-llm-policy`), naming each restricting repository
    $r \in \text{GovernedRepos}(S)$, its allowed set, and the configuration scope/rule that
-   introduced the restriction.
+   introduced the restriction. On an executor whose selection is focus-only, a launch whose
+   intersection would be non-empty only with its parked repositories excluded (an
+   implementation sub-session over a reduced view) is refused the same way, and the
+   diagnosis names the focus-only limit: the parked repositories govern because they stay
+   readable, and the launch needs an executor that enforces the selection. This matches the
+   path-subset rule of
+   [Named-Starting-Points.md → NSP-AREQ11](Named-Starting-Points.md#nsp-areq11-monorepo-path-subsets-are-focus-only-in-version-1).
 
 ### Enforcement at Session Start, Runtime Switching, and Auxiliary Calls ✓
 
