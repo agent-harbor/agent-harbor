@@ -538,8 +538,16 @@ add a third variant, which does not exist in the code yet:
 All endpoints are tenant-scoped: the tenant comes from the request's
 tenant context, and an `org_id` in a request body is ignored. A task
 or run of another tenant answers `404`, the same as an unknown id.
-Role-based authorization (`scheduled_task.admin` to CRUD,
-`scheduled_task.read` for list / get / runs) is not enforced yet.
+Authorization (☐ planned) uses the org-context request categories
+`scheduled_task.read` (list, get, runs) and `scheduled_task.admin` (every
+change: create, update, pause, resume, trigger, cancel a run, delete)
+([Organizational-Context.md § Request categories](Organizational-Context.md#request-categories)),
+in addition to membership of the schedule's team
+([Organizations-and-Teams.md § Membership and Access](Organizations-and-Teams.md#membership-and-access)).
+A schedule with no team needs only the grant. A refused call on another
+team's schedule answers `404`, as an unknown id does. The Manager-Agent
+tools (§ Manager-Agent tool surface) apply the same check for the
+principal the Manager acts for.
 
 All field names on this surface are snake_case.
 
