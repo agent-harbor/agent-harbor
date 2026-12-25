@@ -1520,6 +1520,13 @@ export interface InboxItem {
   explanation: string;
   /** When the agent stopped (ISO 8601). */
   enteredAt: string;
+  /**
+   * Whether the item is a question a running agent is blocked on now. Such an
+   * item ranks above every other one (specs/Inbox-Prioritization.md § "Live
+   * blocking questions"). The server always sends it; absent from an older
+   * server, which means `false`.
+   */
+  blockingLive?: boolean;
   /** The question's text, for a blocked question. */
   question?: string;
   cacheWarmth?: SessionCacheWarmth;
