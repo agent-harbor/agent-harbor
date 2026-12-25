@@ -593,7 +593,10 @@ for each session file:
   - Sessions whose recording the server ingests from the running session
     (`recording_generation` `NULL`: live, direct and continuation sessions)
     are not affected: their recording routes neither require nor read the
-    header and take no lock across a request.
+    header and take no lock across a request. Their recording is a sequence
+    of segments instead, one per run of the session, and a reader returns
+    the segments in order as one recording
+    ([Auto-Daemonization.md § AHR streaming upstream](Auto-Daemonization.md#ahr-streaming-upstream) item 3).
   - The HTTP routes above are the only upload path of a session under
     recording generations.
     The QUIC ingest helper (`quic_recording_ingest::ingest_recording_stream`,
