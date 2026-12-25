@@ -309,6 +309,16 @@ mutations are additionally encrypted and queued for sync.
   ciphertext, wrapping blobs, public keys, and membership metadata, and may be
   malicious. It must not be able to decrypt any secret, nor forge a credential
   that a client will accept as authentic.
+- **Hosted login mail.** A hosted login mailbox
+  ([Email-Login-Link-Forwarding.md](Email-Login-Link-Forwarding.md)) runs in an
+  AgentHarborOS instance in a confidential VM
+  ([Sensitive-Store-Key-Custody.md § An AgentHarborOS confidential VM as holder](Sensitive-Store-Key-Custody.md#an-agentharboros-confidential-vm-as-holder)).
+  The instance receives the provider's mail itself, so the sign-in link or code
+  exists in the clear only inside it, and it seals each message on arrival to
+  the mailbox owner's public key. The platform's operators and the cloud host
+  cannot read it, and the owner's client verifies the instance's attestation
+  against the published measurement log before registering the mailbox. The
+  claim above therefore holds for login mail too.
 - **Network attacker.** Defeated by TLS plus the E2E layer; the E2E layer is the
   real boundary.
 - **Lost device / removed team member.** A removed member retains any plaintext
