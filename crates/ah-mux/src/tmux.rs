@@ -6,6 +6,7 @@
 //! Implements the Multiplexer trait for tmux using its command-line interface.
 //! Based on the tmux integration guide in specs/Terminal-Multiplexers/tmux.md
 
+use crate::utils::sanitize_args_for_logging;
 #[cfg(not(windows))]
 use crate::utils::{TimedCommandError, command_output_with_timeout};
 use ah_mux_core::TestMultiplexer;
@@ -325,35 +326,6 @@ fn command_failed_indicates_stale_socket(error: &MuxError) -> bool {
         MuxError::CommandFailed(message) => tmux_stderr_indicates_dead_server(message),
         _ => false,
     }
-}
-
-fn redact_tmux_args(args: &[&str]) -> Vec<String> {
-    let mut redacted: Vec<String> = Vec::with_capacity(args.len());
-    let mut redact_next_env = false;
-
-    for arg in args {
-        if redact_next_env {
-            redact_next_env = false;
-            let mut parts = arg.splitn(2, '=');
-            let key = parts.next().unwrap_or("");
-            if key.is_empty() {
-                redacted.push("<redacted>".to_string());
-            } else {
-                redacted.push(format!("{key}=<redacted>"));
-            }
-            continue;
-        }
-
-        if *arg == "-e" {
-            redact_next_env = true;
-            redacted.push(arg.to_string());
-            continue;
-        }
-
-        redacted.push(arg.to_string());
-    }
-
-    redacted
 }
 
 /// Maximum combined byte length for `-e` arguments passed to `tmux new-session`.
@@ -971,9 +943,9 @@ impl TmuxMultiplexer {
     }
 
     /// Run a tmux command and return its output
-    #[instrument(skip(self), fields(component = "ah_mux", operation = "run_tmux_command", session = %self.session_name))]
+    #[instrument(skip(self, args), fields(component = "ah_mux", operation = "run_tmux_command", session = %self.session_name))]
     fn run_tmux_command(&self, args: &[&str]) -> Result<String, MuxError> {
-        let args_redacted = redact_tmux_args(args);
+        let args_redacted = sanitize_args_for_logging(args);
         debug!(args = ?args_redacted, socket = %self.socket, "Executing tmux command");
 
         #[cfg(windows)]
@@ -1326,7 +1298,7 @@ impl Multiplexer for TmuxMultiplexer {
         let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
 
         // Run the command and capture output
-        debug!(args = ?redact_tmux_args(&args_str), "Running tmux new-window command");
+        debug!(args = ?sanitize_args_for_logging(&args_str), "Running tmux new-window command");
         let output = self.run_tmux_command(&args_str)?;
 
         // new-window -P returns session:window.pane, but we need session:window as WindowId
@@ -1431,7 +1403,7 @@ impl Multiplexer for TmuxMultiplexer {
         let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
 
         // Run the command and capture the new pane ID
-        debug!(args = ?redact_tmux_args(&args_str), "Running tmux split-window command");
+        debug!(args = ?sanitize_args_for_logging(&args_str), "Running tmux split-window command");
         let output = self.run_tmux_command(&args_str)?;
         let mut pane_id = output.trim().to_string();
 
@@ -2588,8 +2560,8 @@ mod tests {
 
     #[test]
     #[serial_test::parallel(env)]
-    fn redact_tmux_args_redacts_env_values() {
-        let mut log = TestLog::new("redact_tmux_args_redacts_env_values");
+    fn tmux_args_are_logged_without_env_values() {
+        let mut log = TestLog::new("tmux_args_are_logged_without_env_values");
         let args = [
             "new-window",
             "-P",
@@ -2601,7 +2573,7 @@ mod tests {
             "ah:",
         ];
 
-        let redacted = redact_tmux_args(&args);
+        let redacted = sanitize_args_for_logging(&args);
         let _ = writeln!(log.file, "args: {args:?}");
         let _ = writeln!(log.file, "redacted: {redacted:?}");
         assert!(redacted.contains(&"-e".to_string()));

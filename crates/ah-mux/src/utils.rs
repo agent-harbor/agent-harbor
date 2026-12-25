@@ -108,7 +108,7 @@ fn receive_pipe_output(
 /// let cmd = build_env_wrapped_command("echo hello", Some(&[("MY_VAR", "value")]));
 /// // Returns: "env PATH=/usr/bin:... MY_VAR=value bash -c 'echo hello'"
 /// ```
-#[instrument(skip(env))]
+#[instrument(skip(cmd, env))]
 pub fn build_env_wrapped_command(cmd: &str, env: Option<&[(&str, &str)]>) -> String {
     let path = std::env::var("PATH").unwrap_or_default();
     // Escape spaces with backslash so bash sees a single PATH element.
@@ -121,7 +121,8 @@ pub fn build_env_wrapped_command(cmd: &str, env: Option<&[(&str, &str)]>) -> Str
 
     if let Some(env_slice) = env {
         if !env_slice.is_empty() {
-            debug!("Adding environment variables: {:?}", env_slice);
+            let names: Vec<&str> = env_slice.iter().map(|(name, _)| *name).collect();
+            debug!("Adding environment variables: {:?}", names);
             for (k, v) in env_slice {
                 env_vars.push(format!("{}={}", k, v));
             }
@@ -137,29 +138,25 @@ pub fn build_env_wrapped_command(cmd: &str, env: Option<&[(&str, &str)]>) -> Str
     format!("env {} bash -c '{}'", env_string, cmd)
 }
 
-/// Sanitize command arguments for logging by replacing PATH values with placeholders
+/// Command arguments as they may be logged: without the values of the
+/// environment variables they carry.
 ///
-/// This function replaces actual PATH values with $PATH placeholder for cleaner logging
-/// while preserving the structure of the command for debugging purposes.
-///
-/// # Arguments
-///
-/// * `args` - Command arguments to sanitize
-///
-/// # Returns
-///
-/// A vector of sanitized argument strings suitable for logging
+/// - A value given with a flag (tmux's `-e NAME=value`, kitty's
+///   `--env NAME=value`) is replaced, its name is kept.
+/// - A command line of [`build_env_wrapped_command`] is replaced by
+///   `env PATH=$PATH bash -c '...'`. The command in it can set variables of
+///   its own (WezTerm's `export` lines), so none of it is kept.
 pub fn sanitize_args_for_logging(args: &[&str]) -> Vec<String> {
+    let mut follows_env_flag = false;
     args.iter()
         .map(|&arg| {
-            if arg.starts_with("env PATH=") || arg.starts_with("env ") && arg.contains("PATH=") {
-                // Replace the actual PATH value with $PATH placeholder
-                let after_equals = arg.find('=').map(|i| &arg[i + 1..]).unwrap_or("");
-                if let Some(bash_pos) = after_equals.find(" bash ") {
-                    format!("env PATH=$PATH {}", &after_equals[bash_pos..])
-                } else {
-                    "env PATH=$PATH bash -c '...'".to_string()
+            if std::mem::replace(&mut follows_env_flag, matches!(arg, "-e" | "--env")) {
+                if let Some((name, _)) = arg.split_once('=') {
+                    return format!("{name}=<redacted>");
                 }
+            }
+            if arg.starts_with("env ") && arg.contains("PATH=") {
+                "env PATH=$PATH bash -c '...'".to_string()
             } else {
                 arg.to_string()
             }
@@ -167,52 +164,16 @@ pub fn sanitize_args_for_logging(args: &[&str]) -> Vec<String> {
         .collect()
 }
 
-/// Sanitize a Command struct for logging by replacing PATH values with placeholders
-///
-/// This is a convenience wrapper around `sanitize_args_for_logging` that works with
-/// `std::process::Command` structs, extracting the program and arguments and formatting
-/// them for logging.
-///
-/// # Arguments
-///
-/// * `cmd` - The Command struct to sanitize
-///
-/// # Returns
-///
-/// A formatted string suitable for logging, with PATH values replaced
-///
-/// # Example
-///
-/// ```rust,ignore
-/// use std::process::Command;
-/// use ah_mux::utils::sanitize_command_for_logging;
-///
-/// let mut cmd = Command::new("wezterm");
-/// cmd.arg("cli").arg("--prefer-mux");
-/// let sanitized = sanitize_command_for_logging(&cmd);
-/// // Returns: "\"wezterm\" [\"cli\", \"--prefer-mux\"]"
-/// ```
+/// The program and the arguments of `cmd` as they may be logged; see
+/// [`sanitize_args_for_logging`].
 pub fn sanitize_command_for_logging(cmd: &std::process::Command) -> String {
-    let program = cmd.get_program().to_string_lossy();
-    let args: Vec<String> = cmd
-        .get_args()
-        .map(|arg| {
-            let arg_str = arg.to_string_lossy();
-            if arg_str.starts_with("env PATH=") {
-                // Replace the actual PATH value with $PATH placeholder
-                let after_equals = arg_str.find('=').map(|i| &arg_str[i + 1..]).unwrap_or("");
-                if let Some(bash_pos) = after_equals.find(" bash ") {
-                    format!("env PATH=$PATH {}", &after_equals[bash_pos..])
-                } else {
-                    "env PATH=$PATH bash -c '...'".to_string()
-                }
-            } else {
-                arg_str.to_string()
-            }
-        })
-        .collect();
-
-    format!("{:?} {:?}", program, args)
+    let args: Vec<_> = cmd.get_args().map(|arg| arg.to_string_lossy()).collect();
+    let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
+    format!(
+        "{:?} {:?}",
+        cmd.get_program().to_string_lossy(),
+        sanitize_args_for_logging(&args)
+    )
 }
 
 /// Run an availability or version probe of an installed tool (`tmux -V`,
@@ -631,6 +592,39 @@ mod tests {
         );
         assert_eq!(sanitized[2], "--title");
         assert_eq!(sanitized[3], "test");
+    }
+
+    /// Variables are logged by name, however the command line carries them.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn sanitized_args_keep_names_and_drop_values() {
+        let args = [
+            "launch",
+            "--env",
+            "ONE=a b",
+            "-e",
+            "TWO=c=d",
+            "env PATH=/bin THREE='e bash f' bash -c 'export FOUR=g; true'",
+            "ONE=a b",
+        ];
+        assert_eq!(
+            sanitize_args_for_logging(&args),
+            [
+                "launch",
+                "--env",
+                "ONE=<redacted>",
+                "-e",
+                "TWO=<redacted>",
+                "env PATH=$PATH bash -c '...'",
+                "ONE=a b",
+            ]
+        );
+        let mut command = Command::new("kitty");
+        command.args(&args[..3]);
+        assert_eq!(
+            sanitize_command_for_logging(&command),
+            r#""kitty" ["launch", "--env", "ONE=<redacted>"]"#
+        );
     }
 
     /// Test sanitization with various PATH formats

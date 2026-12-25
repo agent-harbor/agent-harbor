@@ -36,7 +36,7 @@
 //!
 //! See: <https://sw.kovidgoyal.net/kitty/remote-control/>
 
-use crate::utils::{TimedCommandError, command_output_with_timeout};
+use crate::utils::{TimedCommandError, command_output_with_timeout, sanitize_args_for_logging};
 use ah_mux_core::TestMultiplexer;
 use ah_mux_core::*;
 use std::ffi::OsStr;
@@ -158,7 +158,7 @@ impl KittyMultiplexer {
     /// Uses socket connection if socket_path is set, otherwise uses stdio (for commands within kitty).
     ///
     /// See: https://sw.kovidgoyal.net/kitty/remote-control/
-    #[instrument(skip(self), fields(component = "ah_mux", operation = "run_kitty_command", socket_path = ?self.socket_path, args = ?args))]
+    #[instrument(skip(self, args), fields(component = "ah_mux", operation = "run_kitty_command", socket_path = ?self.socket_path, args = ?sanitize_args_for_logging(args)))]
     fn run_kitty_command(&self, args: &[&str]) -> Result<String, MuxError> {
         self.run_kitty_program_command(OsStr::new("kitty"), args, kitty_command_timeout())
     }
@@ -825,7 +825,7 @@ impl Multiplexer for KittyMultiplexer {
         let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
 
         // Run the command and capture the pane ID
-        debug!(args = ?args_str, "Running kitty launch command for pane split");
+        debug!(args = ?sanitize_args_for_logging(&args_str), "Running kitty launch command for pane split");
         let output = self.run_kitty_command(&args_str)?;
         let pane_id = self.parse_pane_id_from_output(&output)?;
 

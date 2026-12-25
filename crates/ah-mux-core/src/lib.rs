@@ -139,6 +139,23 @@ pub struct WindowOptions<'a> {
     pub env: Option<&'a [(&'a str, &'a str)]>,
 }
 
+/// Environment variables as `Debug` output shows them: the names without the
+/// values.
+struct EnvNames<'n>(&'n [(&'n str, &'n str)]);
+
+impl std::fmt::Debug for EnvNames<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<{} vars: ", self.0.len())?;
+        for (index, (key, _)) in self.0.iter().enumerate() {
+            if index > 0 {
+                write!(f, ", ")?;
+            }
+            write!(f, "{key}")?;
+        }
+        write!(f, " (values elided)>")
+    }
+}
+
 /// `Debug` is written by hand, not derived, because these options are recorded
 /// in tracing spans and error messages.
 ///
@@ -160,19 +177,6 @@ impl std::fmt::Debug for WindowOptions<'_> {
                 write!(f, "<{} bytes elided>", self.0)
             }
         }
-        struct Names<'n>(&'n [(&'n str, &'n str)]);
-        impl std::fmt::Debug for Names<'_> {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, "<{} vars: ", self.0.len())?;
-                for (index, (key, _)) in self.0.iter().enumerate() {
-                    if index > 0 {
-                        write!(f, ", ")?;
-                    }
-                    write!(f, "{key}")?;
-                }
-                write!(f, " (values elided)>")
-            }
-        }
 
         f.debug_struct("WindowOptions")
             .field("title", &self.title)
@@ -183,15 +187,26 @@ impl std::fmt::Debug for WindowOptions<'_> {
                 &self.init_command.map(|command| Elided(command.len())),
             )
             .field("focus", &self.focus)
-            .field("env", &self.env.map(Names))
+            .field("env", &self.env.map(EnvNames))
             .finish()
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct CommandOptions<'a> {
     pub cwd: Option<&'a std::path::Path>,
     pub env: Option<&'a [(&'a str, &'a str)]>,
+}
+
+/// Written by hand for the same reason as [`WindowOptions`]'s: backends record
+/// these options in spans, and `env` is shown by name only.
+impl std::fmt::Debug for CommandOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommandOptions")
+            .field("cwd", &self.cwd)
+            .field("env", &self.env.map(EnvNames))
+            .finish()
+    }
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -821,7 +836,7 @@ mod tests {
 
 #[cfg(test)]
 mod window_options_debug_tests {
-    use super::WindowOptions;
+    use super::{CommandOptions, WindowOptions};
 
     /// The launcher script must never be reproduced in a debug rendering.
     ///
@@ -889,6 +904,22 @@ mod window_options_debug_tests {
         assert!(
             rendered.contains("2 vars"),
             "the count should be reported: {rendered}"
+        );
+    }
+
+    #[test]
+    fn command_options_debug_keeps_env_names_and_elides_values() {
+        let rendered = format!(
+            "{:?}",
+            CommandOptions {
+                cwd: Some(std::path::Path::new("/work")),
+                env: Some(&[("AH_FIRST", "one"), ("AH_SECOND", "two")]),
+            }
+        );
+        assert_eq!(
+            rendered,
+            "CommandOptions { cwd: Some(\"/work\"), \
+             env: Some(<2 vars: AH_FIRST, AH_SECOND (values elided)>) }"
         );
     }
 

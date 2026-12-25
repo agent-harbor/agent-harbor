@@ -209,8 +209,8 @@ impl Multiplexer for TilixMultiplexer {
         initial_cmd: Option<&str>,
     ) -> Result<PaneId, MuxError> {
         info!(
-            "Splitting pane in direction: {:?}, with initial_cmd: {:?}, cwd: {:?}, env: {:?}",
-            dir, initial_cmd, opts.cwd, opts.env
+            "Splitting pane in direction: {:?}, with initial_cmd: {:?}, options: {:?}",
+            dir, initial_cmd, opts
         );
 
         // Tilix uses actions to split panes within the current session
@@ -269,7 +269,7 @@ impl Multiplexer for TilixMultiplexer {
     #[instrument(skip(opts))]
     fn run_command(&self, pane: &PaneId, cmd: &str, opts: &CommandOptions) -> Result<(), MuxError> {
         debug!("Attempting to run command in pane {}: {}", pane, cmd);
-        debug!("Command options: cwd={:?}, env={:?}", opts.cwd, opts.env);
+        debug!("Command options: {:?}", opts);
 
         warn!(
             "Run command not supported for Tilix (pane: {}, cmd: {}): \
