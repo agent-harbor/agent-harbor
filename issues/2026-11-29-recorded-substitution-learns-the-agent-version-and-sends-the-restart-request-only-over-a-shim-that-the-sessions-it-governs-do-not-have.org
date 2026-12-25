@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (awaiting decision)
+  :status: open (awaiting decision: which shim carries the version and restart)
   :recorded: 2026-11-29
   :observed_in: agent-harbor @ 7243c538f
   :area: specs/3rd-Party-Agents/Credential-Switching.md, specs/3rd-Party-Agents/Credential-Switching-Shim.md
@@ -109,6 +109,22 @@
   =version discovery=). The only related record is
   =issues/2026-11-17-the-operator-initiated-switch-does-not-say-how-a-session-with-a-credential-shim-gets-the-new-account.org=,
   which concerns sessions that have a shim.
+
+* Suggested direction
+
+  2026-12-19: the operator chose none of the listed answers and wrote:
+  "The shim and the proxy are mandatory. Besides credential management,
+  they are used for AHR event fusions, for our active proxy features, for
+  anti halting, etc". So the answer "keep the shim; refuse such launches"
+  is out: every remote session runs with the shim and the proxy. Two points
+  stay open before the specs change: the specs describe two shims (the
+  command-trace shim that event fusion and anti-halting use, which has no
+  link to the proxy, and the credential shim, whose relay link is the only
+  channel to it), and which one carries the version report and the
+  stop-and-resume request is not decided; and several placements run no
+  credential shim today (=specs/3rd-Party-Agents/Credential-Switching-Shim.md=
+  § "Sandboxes"), and what they do until they can is not decided. Both are
+  with the operator; nothing in the specs changes until they are answered.
 
 * Related
 
