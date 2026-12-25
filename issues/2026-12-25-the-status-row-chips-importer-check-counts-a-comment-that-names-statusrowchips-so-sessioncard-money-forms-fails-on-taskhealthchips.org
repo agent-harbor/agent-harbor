@@ -1,0 +1,73 @@
+#+TITLE: The status-row chips importer check counts a comment that names StatusRowChips, so SessionCard.money-forms fails on TaskHealthChips
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 715daf468d
+  :area: webui/app/src/components/task-feed/session/SessionCard.money-forms.test.tsx, webui/shared/src/components/task-details/TaskHealthChips.tsx
+  :observed_with: a full WebUI unit suite run on the unchanged base; the cause confirmed by a read of the sources the test reads, at 715daf468d
+  :owner: the WebUI money-forms guard (WUI-AREQ1)
+  :spec: [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]] (WUI-AREQ1)
+  :END:
+
+* Observed
+
+  =SessionCard.money-forms.test.tsx=, "the status-row chips are drawn by the
+  task details page only > no other module imports them", fails on the
+  unchanged base. The test lists six modules (L163-170) and finds seven:
+
+  #+begin_example
+  app/src/pages/task-details/TaskDetailsPageView.tsx
+  app/src/pages/task-details/services.ts
+  app/src/pages/task-details/session-models.ts
+  app/src/pages/task-details/task-details-page-vm.ts
+  app/src/stand-ins/task-details.ts
+  shared/src/components/task-details/StatusRowChips.tsx
+  shared/src/components/task-details/TaskHealthChips.tsx
+  #+end_example
+
+  The seventh, =TaskHealthChips.tsx=, imports neither =StatusRowChips= nor
+  =status-chips-vm=. It names =StatusRowChips= once, in its header comment
+  (L23): "The popup follows the other status-row popups (=StatusRowChips=;
+  =specs/Design-System/WebUI/modals-and-popups.md= POP-11, POP-12)". The test
+  counts any file whose text matches =/StatusRowChips|status-chips-vm/=
+  (L160), not files that import them, so the comment makes it an "importer".
+
+* Expected
+
+  The test's own statement (L14-17): the status-row chips and their cost
+  popup "are imported by the task details page only, so no card, row, inbox
+  item or other surface draws the popup's API-rate figures by accident"
+  (WUI-AREQ1, [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]]). A module that
+  only names them in a comment draws nothing, so the check should pass at
+  715daf468d: it should look for an import of =StatusRowChips= or
+  =status-chips-vm=, not for the name anywhere in the text.
+
+* Evidence
+
+  - =webui/app/src/components/task-feed/session/SessionCard.money-forms.test.tsx=
+    L145-172: the file walk (=app/src= and =shared/src=; no =node_modules=,
+    =__tests__=, tests or stories), the text match at L160, and the six-entry
+    list at L163-170.
+  - The walk and the match, applied by hand to the sources at 715daf468d, give
+    the seven paths above. The failure output of the suite run is not quoted
+    here.
+  - =webui/shared/src/components/task-details/TaskHealthChips.tsx= L23: the
+    comment. L31-45: its imports (=solid-js=, =solid-js/web=, =../../l10n=,
+    =popup-position=, =halts-popup-vm=, =task-health-chips-vm=); no
+    =StatusRowChips= or =status-chips-vm=. The name occurs once in the file.
+
+* Suggested direction
+
+  Match an import (=from '...StatusRowChips'= or =from '...status-chips-vm'=)
+  rather than the bare name, so a comment or a doc link does not count. Keep
+  the six-entry list as the allowed importers. Rewording the comment would
+  also pass the test, but would leave the check as easy to trip.
+
+* Related
+
+  - =issues/2026-12-10-most-anchored-popups-are-placed-by-call-site-absolute-offsets-not-the-shared-popup-helper.org=:
+    lists =TaskHealthChips= among the popups placed by call-site offsets; the
+    comment that trips this test (L23-25) describes it as placed by the shared
+    =anchoredPopupPosition= now.
