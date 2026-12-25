@@ -109,6 +109,35 @@ pub async fn probe(
     }
 }
 
+/// The executable a native-CLI launch of `software` with `environment` runs:
+/// the agent's own resolution ([`launch_resolution`]: its override variable,
+/// the user's preferred directories, `PATH`), read in the launch's
+/// environment. `None` for an agent not launched from a local executable or
+/// one that resolves nothing. [`probe_native_cli`] probes exactly this file,
+/// and an adapter that records the agent executable a launch ran
+/// (`specs/Live-Upgrades.md` § Which Binaries a Restart Uses, "Recorded agent
+/// executable") records it.
+pub fn launch_executable(
+    software: AgentSoftware,
+    environment: &LaunchEnvironment,
+) -> Option<PathBuf> {
+    let resolution = launch_resolution(software)?;
+    resolve_launch_executable(
+        &resolution,
+        environment.var(resolution.override_env_var),
+        environment.var("HOME").map(PathBuf::from),
+        environment.var("PATH"),
+    )
+}
+
+/// The variable a launch of `software` reads its executable from before any
+/// other lookup ([`launch_resolution`]'s override), or `None` for an agent
+/// not launched from a local executable. A relaunch that must run the
+/// recorded agent executable sets it to that executable's path.
+pub fn launch_executable_override_variable(software: AgentSoftware) -> Option<&'static str> {
+    launch_resolution(software).map(|resolution| resolution.override_env_var)
+}
+
 /// Probe a native CLI with its declared version command: resolve the
 /// executable its launch would run, digest it, run the command bounded by
 /// `timeout`, and return the exact output.
@@ -139,12 +168,7 @@ pub async fn probe_native_cli(
             resolution.binary
         ));
     }
-    let Some(executable) = resolve_launch_executable(
-        &resolution,
-        environment.var(resolution.override_env_var),
-        environment.var("HOME").map(PathBuf::from),
-        environment.var("PATH"),
-    ) else {
+    let Some(executable) = launch_executable(software, environment) else {
         return failed(format!("`{program}` was not found for the launch"));
     };
     // A `zcode` that is the ZCode desktop app opens its GUI for any argument,

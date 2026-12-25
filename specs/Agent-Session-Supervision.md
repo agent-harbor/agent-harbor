@@ -403,8 +403,8 @@ different boot or executor to recover it without relying on lost memory:
 Secrets are stored only as references to the existing secret system. Logs,
 events, API projections, and recovery messages never expose secret values.
 
-**Launch capsules.** _Manager decision 2026-12-10, pending the operator's
-review._ A launch capsule is a record of its own, one per profile generation
+**Launch capsules.** _Manager decision 2026-12-10, approved by the operator
+on 2026-12-18._ A launch capsule is a record of its own, one per profile generation
 and execution epoch of the obligation, immutable once written; the
 obligation names its current capsule, and "the launch capsule" elsewhere in
 this specification means that one. A target launch writes the capsule of its
@@ -412,8 +412,8 @@ generation and epoch before it spawns (SS-1); no capsule is rewritten. The
 one replacement is the first launch's: its provisional capsule is replaced
 by the final one exactly once (§3.1 rule 7).
 
-**`ContinuationLaunchSpec`.** _Manager decision 2026-12-10, pending the
-operator's review._ What a target launch consumes: a recovery relaunch (crash,
+**`ContinuationLaunchSpec`.** _Manager decision 2026-12-10, approved by the
+operator on 2026-12-18._ What a target launch consumes: a recovery relaunch (crash,
 OOM, host reboot, maintenance, dormant resume) and the target launch of an
 admitted profile or version transition (§7.5). It is read from the ledger,
 never from the launching process's configuration:
@@ -1941,6 +1941,16 @@ obligation and by the registry's typed refusals.
   the capsule's policy settings `capabilitySelection = selected` and
   `agentExecutableDigest = <digest>`. The capsule's `executable_identity`
   remains the Agent Harbor runtime that starts the agent.
+  _Amendment (2026-12-09, approved by the operator on 2026-12-18)._ A
+  native-CLI launch also records `agentExecutablePath = <canonical path>` of
+  the executable its resolution found, but only when the digest of the file at
+  that path is the probed `agentExecutableDigest`; otherwise it records no
+  path. The two settings are the "recorded agent executable" of
+  [Live-Upgrades.md § Which Binaries a Restart Uses](Live-Upgrades.md#which-binaries-a-restart-uses).
+  A relaunch that runs the recorded executable points the agent's own
+  resolution at that path and is held to the digest by its own probe; a
+  capsule recorded without a path is still read, and its relaunch can only
+  compare the digest of what it resolves.
 - Supervision is promised only by an entry that is `Supported` and names its
   evidence test. A generated capability report or matrix cell renders every
   other entry (`Unproven`, `Blocked`, or `Supported` without a test) as not

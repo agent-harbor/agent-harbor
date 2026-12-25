@@ -43,6 +43,10 @@ use crate::{Database, Error, Result};
 // "Transition and fork evidence"): the recovery-evidence ledger and the typed
 // records of the continuation races.
 mod recovery_evidence;
+// M4 deliverable 8 (Agent Session Supervision §3 "Launch capsules"): one
+// immutable launch capsule record per profile generation and execution epoch.
+mod launch_capsules;
+pub use launch_capsules::{LaunchCapsuleKey, LaunchCapsuleRecord};
 pub use recovery_evidence::{
     COMMIT_TERMINAL_EVIDENCE_SOURCE, NewRecoveryEvidence, StoredRecoveryEvidence, TerminalCommit,
 };
@@ -71,7 +75,7 @@ const SESSION_OBLIGATION_SELECT: &str = "obligation_id, CAST(org_id AS TEXT) AS 
     CAST(blocked_retryable AS TEXT) AS blocked_retryable_text, \
     CAST(blocked_attempts_exhausted AS TEXT) AS blocked_attempts_exhausted_text, \
     prerequisite_digest, prerequisite_ready_generation, admitted_at, updated_at, \
-    last_event_id, revision";
+    last_event_id, revision, current_capsule_generation, current_capsule_epoch";
 
 const RECOVERY_ATTEMPT_SELECT: &str = "recovery_attempt_id, session_id, execution_epoch, \
     attempt_number, cause, state, effect_idempotency_key, instruction_id, request_disposition, \
@@ -93,13 +97,15 @@ pub const MAX_RECOVERY_LEASE_SECONDS: i64 = 3_600;
 /// components share this one list: `ah-migrate` converges their forced-RLS
 /// posture, and the real-hosted `ah-rest-server` boot refuses to start when
 /// that posture drifts.
-pub const HOSTED_SESSION_SUPERVISION_LEDGER_TABLES: [&str; 5] = [
+pub const HOSTED_SESSION_SUPERVISION_LEDGER_TABLES: [&str; 6] = [
     "session_obligations",
     "session_continuation_operations",
     "session_recovery_attempts",
     "executor_session_assignments",
     // M3 deliverable 1: the append-only recovery-evidence ledger (§5).
     "session_recovery_evidence",
+    // M4 deliverable 8: the launch capsule records (§3 "Launch capsules").
+    "session_launch_capsules",
 ];
 
 const MAX_REDACTION_DOCUMENT_BYTES: usize = 1_048_576;
@@ -748,6 +754,11 @@ pub struct SessionObligation {
     pub updated_at: String,
     pub last_event_id: Option<String>,
     pub revision: u64,
+    /// The launch capsule record the obligation names as its current one
+    /// (§3 "Launch capsules"; [`LaunchCapsuleRecord`]). `None` for an
+    /// obligation admitted before those records existed or by an older
+    /// build: its current capsule is [`Self::launch_capsule`].
+    pub current_capsule: Option<LaunchCapsuleKey>,
 }
 
 impl SessionObligation {
@@ -1474,6 +1485,7 @@ impl SessionObligationStore {
             ("session_continuation_operations", "org_id"),
             ("executor_session_assignments", "org_id"),
             ("session_recovery_evidence", "org_id"),
+            ("session_launch_capsules", "org_id"),
         ] {
             let sql = format!(
                 "SELECT DISTINCT {column} AS org_id FROM {table} WHERE lower({column}) IN (?, ?, ?, ?)"
@@ -1692,6 +1704,15 @@ impl SessionObligationStore {
         if changed != 1 {
             return Err(cas_lost("bind launch capsule", &admission.session_id));
         }
+        // The capsule record is replaced with the column, once (§3.1 rule 7).
+        launch_capsules::bind_launch_capsule_record_in_tx(
+            &mut tx,
+            org_id.as_str(),
+            &current,
+            provisional_revision,
+            &admission.launch_capsule,
+        )
+        .await?;
         let bound = get_obligation_in_tx(&mut tx, org_id.as_str(), &admission.session_id)
             .await?
             .ok_or_else(|| Error::generic("obligation vanished after capsule binding"))?;
@@ -6285,7 +6306,9 @@ async fn insert_managed_obligation(
         .bind(&admission.last_event_id)
         .execute(&mut **tx)
         .await?;
-    Ok(())
+    // The first launchs capsule is its own record of the admissions
+    // generation and epoch, named current (§3 "Launch capsules").
+    launch_capsules::record_admission_capsule_in_tx(tx, org_id, &admission.session_id).await
 }
 
 async fn get_payload_release_authority_in_tx(
@@ -6494,6 +6517,21 @@ fn row_to_obligation(row: &sqlx::any::AnyRow) -> Result<SessionObligation> {
             ));
         }
     }
+    let current_capsule = match (
+        row.try_get::<Option<i64>, _>("current_capsule_generation")?,
+        row.try_get::<Option<i64>, _>("current_capsule_epoch")?,
+    ) {
+        (Some(generation), Some(epoch)) => Some(LaunchCapsuleKey {
+            profile_generation: as_u64(generation, "current_capsule_generation")?,
+            execution_epoch: as_u64(epoch, "current_capsule_epoch")?,
+        }),
+        (None, None) => None,
+        _ => {
+            return Err(Error::generic(
+                "the current launch capsule generation and epoch must appear together",
+            ));
+        }
+    };
     Ok(SessionObligation {
         obligation_id: row.try_get("obligation_id")?,
         org_id: row.try_get("org_id_text")?,
@@ -6561,6 +6599,7 @@ fn row_to_obligation(row: &sqlx::any::AnyRow) -> Result<SessionObligation> {
         updated_at: row.try_get("updated_at")?,
         last_event_id: row.try_get("last_event_id")?,
         revision: as_u64(row.try_get("revision")?, "revision")?,
+        current_capsule,
     })
 }
 
