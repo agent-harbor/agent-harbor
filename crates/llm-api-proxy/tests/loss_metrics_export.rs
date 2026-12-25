@@ -3,8 +3,9 @@
 
 //! The unspent-limits-loss series on the proxy's exporter (milestone LSM2 of
 //! `milestones/2026-11-15-Loss-Metrics.milestones.org`; LOSS-T-6, LOSS-INV3 of
-//! `specs/Loss-Metrics.md`) and the at-risk gauges (milestone LSM3; LOSS-T-7,
-//! LOSS-T-8).
+//! `specs/Loss-Metrics.md`), the at-risk gauges (milestone LSM3; LOSS-T-7,
+//! LOSS-T-8) and what a weekly window counts as (milestone LSM9; the exporter's
+//! half of LOSS-T-30 to LOSS-T-33).
 //!
 //! The test drives the **real** exporter code: `LossFeed` computes the totals
 //! with the real detector of `ah_credentials::unspent_loss`, and
@@ -25,9 +26,10 @@
 //! - **The health record** of one account is built by hand: the real episode
 //!   is made by live `403` traffic, which `remote_org_refusal_recheck.rs`
 //!   already covers end to end. Here it supplies the fault span that makes a
-//!   window `unreachable` while no standing source exists.
+//!   window `unreachable` when the account has no standing record.
 //! - **`ScriptedHub`** (the zero-born and pruned-history tests) is the same
-//!   stand-in with histories the test edits between scrapes: the hub's
+//!   stand-in with histories the test edits between scrapes (the LSM9 tests
+//!   too, whose histories span weeks): the hub's
 //!   pruning (AL18) is the thing under test, and a real hub cannot be told to
 //!   prune on cue. Its rows are the fixture's rows shifted by whole weeks.
 //! - **`prom_increase`** reimplements, in a dozen lines, what Prometheus'
@@ -54,13 +56,15 @@ use ah_credentials::account_health::{
     AccountHealthRecord, HealthState, SecondChannelOutcome, SecondChannelResult, UnhealthyCause,
 };
 use ah_credentials::unspent_loss::{
-    EndedWindow, LimitHistorySource, LossLedger, LossTotals, MAX_SERIES, Outcome, WindowClass,
+    EndedWindow, LimitHistorySource, LossLedger, LossTotals, MAX_SERIES, Outcome,
+    RESET_TOLERANCE_MS, RecordedStandings, StandingState, WindowClass,
 };
-use ah_rest_api_contract::AccountLimitHistory;
+use ah_rest_api_contract::{AccountLimitHistory, AccountLimitHistoryRow};
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
+use llm_api_proxy::remote::injection::ServedAccounts;
 use llm_api_proxy::remote::loss_metrics::{
-    AT_RISK_PROMQL_24H, LossFeed, LossInputs, LossStatus, REFRESH_INTERVAL_MS,
+    AT_RISK_PROMQL_24H, LossFeed, LossInputs, LossStatus, REFRESH_INTERVAL_MS, REGISTRY_WAIT,
 };
 use llm_api_proxy::remote::observability::{
     AccountStatus, CaStatus, RemoteStatus, SessionsStatus, SwitchingStatus, TrafficStatus,
@@ -331,6 +335,7 @@ async fn test_exporter_serves_the_loss_series_with_bounded_labels() {
         .refresh_now(&LossInputs {
             accounts: &accounts,
             health: &health,
+            standings: Ok(&RecordedStandings::default()),
             now_ms,
         })
         .await;
@@ -434,6 +439,7 @@ async fn test_exporter_serves_the_loss_series_with_bounded_labels() {
     feed.refresh_now(&LossInputs {
         accounts: &accounts,
         health: &health,
+        standings: Ok(&RecordedStandings::default()),
         now_ms: now_ms + 1_000,
     })
     .await;
@@ -450,6 +456,7 @@ async fn test_exporter_serves_the_loss_series_with_bounded_labels() {
         .refresh_now(&LossInputs {
             accounts: &accounts,
             health: &health,
+            standings: Ok(&RecordedStandings::default()),
             now_ms: now_ms + REFRESH_INTERVAL_MS + 1,
         })
         .await;
@@ -475,6 +482,7 @@ async fn test_without_a_history_source_the_families_are_described_and_empty() {
         .refresh_now(&LossInputs {
             accounts: &fleet(0),
             health: &[],
+            standings: Ok(&RecordedStandings::default()),
             now_ms: 0,
         })
         .await;
@@ -566,6 +574,7 @@ async fn test_at_risk_gauge_tracks_the_remaining_share() {
                 .refresh_now(&LossInputs {
                     accounts: &accounts,
                     health: &[],
+                    standings: Ok(&RecordedStandings::default()),
                     now_ms,
                 })
                 .await;
@@ -773,6 +782,8 @@ fn prom_increase(before: &[Sample], after: &[Sample]) -> BTreeMap<String, f64> {
 /// removes from it later.
 struct ScriptedHub {
     histories: std::sync::Mutex<BTreeMap<String, AccountLimitHistory>>,
+    /// The rows of the last weekly history served.
+    weekly_rows_served: AtomicUsize,
 }
 
 impl ScriptedHub {
@@ -806,7 +817,68 @@ impl ScriptedHub {
             .collect();
         Self {
             histories: histories.into(),
+            weekly_rows_served: AtomicUsize::new(0),
         }
+    }
+
+    /// The hub of one account with the weekly `readings`, each `(observed at,
+    /// used share, reset)`.
+    fn of_readings(account: &str, readings: &[(i64, f64, i64)]) -> Self {
+        let history = AccountLimitHistory {
+            now_ms: 0,
+            account_id: format!("claude:{account}"),
+            window_kind: "weekly".to_string(),
+            scope: String::new(),
+            limit: 5000,
+            truncated: false,
+            rows: Vec::new(),
+            view: None,
+        };
+        let hub = Self {
+            histories: BTreeMap::from([(history.account_id.clone(), history)]).into(),
+            weekly_rows_served: AtomicUsize::new(0),
+        };
+        hub.add_readings(account, readings);
+        hub
+    }
+
+    /// More weekly readings of `account` arrive.
+    fn add_readings(&self, account: &str, readings: &[(i64, f64, i64)]) {
+        self.add_rows(&format!("claude:{account}"), readings);
+    }
+
+    /// The first 5-hour `readings` of `account`, kept under a key of their own.
+    fn add_five_hour_readings(&self, account: &str, readings: &[(i64, f64, i64)]) {
+        let weekly = format!("claude:{account}");
+        let mut history = self.histories.lock().unwrap()[&weekly].clone();
+        history.window_kind = "rolling_5h".to_string();
+        history.rows.clear();
+        let key = five_hour_key(&weekly);
+        self.histories.lock().unwrap().insert(key.clone(), history);
+        self.add_rows(&key, readings);
+    }
+
+    fn add_rows(&self, key: &str, readings: &[(i64, f64, i64)]) {
+        let mut all = self.histories.lock().unwrap();
+        let rows = &mut all.get_mut(key).unwrap().rows;
+        rows.extend(
+            readings.iter().map(|(at_ms, used, reset_ms)| AccountLimitHistoryRow {
+                observed_at_ms: *at_ms,
+                label: None,
+                used_percent: Some(used * 100.0),
+                used: None,
+                limit_value: None,
+                unit: None,
+                status: "ok".to_string(),
+                reset_at_ms: Some(*reset_ms),
+                window_seconds: None,
+                source: "proxy_header".to_string(),
+                source_detail: None,
+                device_id: "device-invented".to_string(),
+                observation_id: format!("obs-{at_ms}"),
+                future_skew: false,
+            }),
+        );
     }
 
     /// The hub prunes the oldest window of `account` (AL18 retention).
@@ -816,11 +888,26 @@ impl ScriptedHub {
         history.rows.retain(|row| row.reset_at_ms == Some(reset_ms));
     }
 
+    /// The hub thins its history (AL18): the weekly reading of `account` at
+    /// `at_ms` goes.
+    fn drop_reading(&self, account: &str, at_ms: i64) {
+        let mut all = self.histories.lock().unwrap();
+        let rows = &mut all.get_mut(&format!("claude:{account}")).unwrap().rows;
+        let before = rows.len();
+        rows.retain(|row| row.observed_at_ms != at_ms);
+        assert_eq!(rows.len() + 1, before, "one reading goes");
+    }
+
     /// The hub prunes everything of `account`.
     fn prune_all(&self, account: &str) {
         let mut all = self.histories.lock().unwrap();
         all.get_mut(&format!("claude:{account}")).unwrap().rows.clear();
     }
+}
+
+/// Where [`ScriptedHub`] keeps the 5-hour history of `account_id`.
+fn five_hour_key(account_id: &str) -> String {
+    format!("{account_id} rolling_5h")
 }
 
 impl LimitHistorySource for ScriptedHub {
@@ -832,7 +919,13 @@ impl LimitHistorySource for ScriptedHub {
         Box::pin(async move {
             let all = self.histories.lock().unwrap();
             match all.get(account_id) {
-                Some(history) if window_kind == "weekly" => Ok(history.clone()),
+                Some(history) if window_kind == "weekly" => {
+                    self.weekly_rows_served.store(history.rows.len(), Ordering::SeqCst);
+                    Ok(history.clone())
+                }
+                Some(_) if all.contains_key(&five_hour_key(account_id)) => {
+                    Ok(all[&five_hour_key(account_id)].clone())
+                }
                 Some(history) => Ok(AccountLimitHistory {
                     window_kind: window_kind.to_string(),
                     rows: Vec::new(),
@@ -894,6 +987,7 @@ async fn scrape_now(feed: &LossFeed, accounts: &[AccountStatus], now_ms: i64) ->
         .collect(&LossInputs {
             accounts,
             health: &[],
+            standings: Ok(&RecordedStandings::default()),
             now_ms,
         })
         .await;
@@ -922,10 +1016,12 @@ async fn test_a_stalled_hub_never_delays_the_loss_render() {
     feed.refresh_now(&LossInputs {
         accounts: &accounts,
         health: &[],
+        standings: Ok(&RecordedStandings::default()),
         now_ms: reset - HOUR_MS,
     })
     .await;
-    assert_eq!(hub.entered.load(Ordering::SeqCst), 1);
+    // The weekly and the 5-hour history of the account (LOSS-AREQ7).
+    assert_eq!(hub.entered.load(Ordering::SeqCst), 2);
     let before = scrape_now(&feed, &accounts, reset - HOUR_MS).await;
     assert_eq!(
         find(&before, ULL_FAMILIES[0], "acct-stall", expired),
@@ -949,7 +1045,7 @@ async fn test_a_stalled_hub_never_delays_the_loss_render() {
     );
     // Vacuity guard: the background refresh is running, held by the hub.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while hub.entered.load(Ordering::SeqCst) < 2 {
+    while hub.entered.load(Ordering::SeqCst) < 4 {
         assert!(
             std::time::Instant::now() < deadline,
             "no background refresh started"
@@ -964,7 +1060,7 @@ async fn test_a_stalled_hub_never_delays_the_loss_render() {
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert_eq!(
         hub.entered.load(Ordering::SeqCst),
-        2,
+        4,
         "one refresh at a time, however many scrapes"
     );
 
@@ -982,7 +1078,7 @@ async fn test_a_stalled_hub_never_delays_the_loss_render() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
-    assert_eq!(hub.entered.load(Ordering::SeqCst), 2);
+    assert_eq!(hub.entered.load(Ordering::SeqCst), 4);
 }
 
 /// The sample of the refresh families (LOSS-AREQ6) in `text`.
@@ -1023,14 +1119,15 @@ async fn test_a_stalled_history_read_times_out_and_is_skipped() {
         feed.refresh_now(&LossInputs {
             accounts: &accounts,
             health: &[],
+            standings: Ok(&RecordedStandings::default()),
             now_ms,
         }),
     )
     .await
     .expect("a stalled read must not hold the refresh");
     let took = started.elapsed();
-    // Vacuity guard: both reads reached the hub.
-    assert_eq!(hub.entered.load(Ordering::SeqCst), 2);
+    // Vacuity guard: both accounts' weekly and 5-hour reads reached the hub.
+    assert_eq!(hub.entered.load(Ordering::SeqCst), 4);
     assert!(
         took >= READ_TIMEOUT && took < READ_TIMEOUT * 2,
         "the refresh took {took:?}"
@@ -1054,8 +1151,8 @@ async fn test_a_stalled_history_read_times_out_and_is_skipped() {
             &format!("ah_llm_proxy_loss_history_reads_total{{result=\"{result}\"}}"),
         )
     };
-    assert_eq!(reads(&text, "ok"), Some(1.0));
-    assert_eq!(reads(&text, "timeout"), Some(1.0));
+    assert_eq!(reads(&text, "ok"), Some(2.0));
+    assert_eq!(reads(&text, "timeout"), Some(2.0));
     assert_eq!(reads(&text, "failed"), Some(0.0));
     let stamp = "ah_llm_proxy_loss_last_refresh_timestamp_seconds";
     assert_eq!(refresh_sample(&text, stamp), Some(now_ms as f64 / 1000.0));
@@ -1068,21 +1165,22 @@ async fn test_a_stalled_history_read_times_out_and_is_skipped() {
         feed.refresh_now(&LossInputs {
             accounts: &accounts,
             health: &[],
+            standings: Ok(&RecordedStandings::default()),
             now_ms: later,
         }),
     )
     .await
     .expect("refresh");
     let text = exposition(loss, accounts, later);
-    assert_eq!(reads(&text, "ok"), Some(1.0));
-    assert_eq!(reads(&text, "timeout"), Some(2.0));
-    assert_eq!(reads(&text, "failed"), Some(1.0));
+    assert_eq!(reads(&text, "ok"), Some(2.0));
+    assert_eq!(reads(&text, "timeout"), Some(4.0));
+    assert_eq!(reads(&text, "failed"), Some(2.0));
     assert_eq!(
         refresh_sample(&text, stamp),
         Some(now_ms as f64 / 1000.0),
         "a refresh that read nothing must not advance the timestamp"
     );
-    // The counters keep their last values (the ledger's maximum).
+    // The counters keep their last values (the ledger's windows).
     assert!(
         (find(&samples(&text), ULL_FAMILIES[0], "acct-ok", expired)
             .copied()
@@ -1101,12 +1199,33 @@ fn weekly_account(name: &str, now_ms: i64) -> AccountStatus {
     account
 }
 
-/// One scrape: collect and render.
+/// One scrape: collect and render, no account having a standing record.
 async fn scrape(feed: &LossFeed, accounts: &[AccountStatus], now_ms: i64) -> Vec<Sample> {
+    scrape_with(feed, accounts, Ok(&RecordedStandings::default()), now_ms).await
+}
+
+/// The answer of a registry that holds `acct-w` and these standing records, or
+/// this error of reading it.
+fn served(standings: Result<&RecordedStandings, &str>) -> ServedAccounts {
+    ServedAccounts {
+        accounts: vec![(ah_credentials::AgentSoftware::Claude, "acct-w".to_string())],
+        standings: standings.cloned().map_err(str::to_string),
+    }
+}
+
+/// One scrape with these standing records, or this error of reading them.
+async fn scrape_with(
+    feed: &LossFeed,
+    accounts: &[AccountStatus],
+    standings: Result<&RecordedStandings, &str>,
+    now_ms: i64,
+) -> Vec<Sample> {
+    let registry = feed.read_registry(async { served(standings) }).await;
     let loss = feed
         .refresh_now(&LossInputs {
             accounts,
             health: &[],
+            standings: registry.standings.as_ref().map_err(String::as_str),
             now_ms,
         })
         .await;
@@ -1374,33 +1493,39 @@ async fn test_a_pruned_history_never_lowers_an_exported_counter() {
     assert_eq!(find(&fresh, ULL_FAMILIES[0], "acct-b", expired), Some(&0.0));
 }
 
-/// The ledger keeps the `claimed` and the `expired` series apart and keeps
-/// both, and the outcome counts, when a recomputation holds less (LOSS-T-5).
+/// The ledger keeps the `claimed` and the `expired` series apart, and keeps
+/// every window it counted when a later history holds less (LOSS-T-5) or
+/// judges it otherwise (LOSS-AREQ7).
 #[test]
 fn test_the_ledger_keeps_the_claimed_and_expired_split_monotone() {
-    let window = |outcome, unspent, claimed| EndedWindow {
+    let window = |week: i64, outcome, unspent, claimed| EndedWindow {
         agent: "claude".to_string(),
         account: "acct-x".to_string(),
         window: WindowClass::Weekly,
-        reset_at_ms: 0,
-        ended_at_ms: 0,
-        known_at_ms: 0,
+        reset_at_ms: week * WEEK_MS,
+        ended_at_ms: week * WEEK_MS,
+        known_at_ms: week * WEEK_MS,
         u_end: Some(1.0 - unspent),
         unspent: Some(unspent),
         outcome,
         claimed,
         standing: None,
     };
-    let big = LossTotals::from_windows(&[
-        window(Outcome::Loss, 0.4, false),
-        window(Outcome::Loss, 0.2, false),
-        window(Outcome::Spent, 0.5, true),
-    ]);
-    let small = LossTotals::from_windows(&[window(Outcome::Loss, 0.2, false)]);
     let ledger = LossLedger::default();
-    let first = ledger.absorb(&big);
-    let second = ledger.absorb(&small);
-    assert_eq!(first, second, "a smaller recomputation lowered something");
+    let count = |kind: &str, ended: &[EndedWindow]| {
+        ledger.absorb(kind, ended, WEEK_MS);
+        ledger.totals()
+    };
+    let first = count(
+        "weekly",
+        &[
+            window(1, Outcome::Loss, 0.4, false),
+            window(2, Outcome::Loss, 0.2, false),
+            window(3, Outcome::Spent, 0.5, true),
+        ],
+    );
+    let second = count("weekly", &[window(2, Outcome::Loss, 0.2, false)]);
+    assert_eq!(first, second, "a smaller history lowered something");
     let x =
         |totals: &LossTotals, cause| totals.ratio("claude", "acct-x", WindowClass::Weekly, cause);
     assert!((x(&second, "expired") - 0.6).abs() < 1e-9);
@@ -1410,7 +1535,27 @@ fn test_the_ledger_keeps_the_claimed_and_expired_split_monotone() {
         2
     );
     // The series an emptied history no longer has survive too.
-    assert_eq!(first, ledger.absorb(&LossTotals::default()));
+    assert_eq!(first, count("weekly", &[]));
+
+    // The same window a little later in the provider's report and judged
+    // otherwise is still counted once; the same reset of another window kind
+    // is a window of its own, also when both kinds have the class `other`.
+    let mut rejudged = window(2, Outcome::Unknown, 0.2, false);
+    rejudged.reset_at_ms += RESET_TOLERANCE_MS;
+    assert_eq!(first, count("weekly", &[rejudged.clone()]));
+    rejudged.window = WindowClass::Rolling5h;
+    let other_class = count("rolling_5h", &[rejudged.clone()]);
+    assert_eq!(
+        other_class.ended("claude", "acct-x", WindowClass::Rolling5h, Outcome::Unknown),
+        1
+    );
+    rejudged.window = WindowClass::Other;
+    count("usage_daily", &[rejudged.clone()]);
+    let two_kinds = count("usage_monthly", &[rejudged]);
+    assert_eq!(
+        two_kinds.ended("claude", "acct-x", WindowClass::Other, Outcome::Unknown),
+        2
+    );
 }
 
 /// Zero-born series respect the 1000-series bound (LOSS-INV3): the fleet of
@@ -1474,7 +1619,7 @@ async fn test_an_account_with_no_window_read_is_on_both_loss_families() {
     assert!(feed.set_history_source(hub));
     let mut accounts = fleet(now);
     let mut unread = accounts[0].clone();
-    unread.account = "acct-unread".to_string();
+    unread.account = "acct-33".to_string();
     unread.windows.clear();
     accounts.push(unread);
     let found = scrape(&feed, &accounts, now).await;
@@ -1483,9 +1628,7 @@ async fn test_an_account_with_no_window_read_is_on_both_loss_families() {
             let series: Vec<f64> = found
                 .iter()
                 .filter(|(name, labels, _)| {
-                    name == family
-                        && labels["account"] == "acct-unread"
-                        && labels["window"] == window
+                    name == family && labels["account"] == "acct-33" && labels["window"] == window
                 })
                 .map(|(_, _, value)| *value)
                 .collect();
@@ -1541,6 +1684,477 @@ async fn test_a_growing_fleet_keeps_its_series_and_the_bound() {
             == 14),
         "the accounts of the first scrape lost or gained series"
     );
+}
+
+// ---------------------------------------------------------------------------
+// LSM9: what a weekly window counts as, and when the gauge speaks
+// ---------------------------------------------------------------------------
+
+const DAY_MS: i64 = 24 * HOUR_MS;
+
+/// The announced reset the LSM9 histories are built around, an arbitrary
+/// instant.
+const RESET: i64 = 1_794_837_600_000;
+
+/// A feed over `hub` in a process that started at `started_ms`.
+fn feed_from(hub: &Arc<ScriptedHub>, started_ms: i64) -> LossFeed {
+    let feed = LossFeed::default();
+    assert!(feed.set_history_source(hub.clone()));
+    assert!(feed.count_from(started_ms));
+    feed
+}
+
+/// The `window` windows of `acct-w` counted in `found`, by outcome, without
+/// the outcomes at 0.
+fn outcomes(found: &[Sample], window: &str) -> BTreeMap<String, f64> {
+    found
+        .iter()
+        .filter(|(family, labels, value)| {
+            family == ULL_FAMILIES[1]
+                && labels["account"] == "acct-w"
+                && labels["window"] == window
+                && *value != 0.0
+        })
+        .map(|(_, labels, value)| (labels["outcome"].clone(), *value))
+        .collect()
+}
+
+fn counts<const N: usize>(expected: [(&str, f64); N]) -> BTreeMap<String, f64> {
+    expected
+        .into_iter()
+        .map(|(outcome, count)| (outcome.to_string(), count))
+        .collect()
+}
+
+/// The weekly loss of `acct-w`, in fractions of one window.
+fn weekly_loss(found: &[Sample]) -> f64 {
+    *find(found, ULL_FAMILIES[0], "acct-w", ("cause", "expired")).expect("the loss series")
+}
+
+/// LOSS-T-30, the exporter's half (issue 728): readings of 26 other resets
+/// arrive in the hub between two refreshes and the account then reads its first
+/// reset again. No weekly counter moves, neither at once nor once an early end
+/// would have been certain, and the reset counts one window.
+#[tokio::test]
+async fn test_a_phantom_burst_moves_no_exported_counter() {
+    let burst_ms = RESET - 4 * DAY_MS;
+    let hub = Arc::new(ScriptedHub::of_readings(
+        "acct-w",
+        &[
+            (burst_ms - 2 * DAY_MS, 0.1, RESET),
+            (burst_ms - HOUR_MS, 0.3, RESET),
+        ],
+    ));
+    let feed = feed_from(&hub, burst_ms - DAY_MS);
+    let accounts = vec![weekly_account("acct-w", RESET)];
+    let before = scrape(&feed, &accounts, burst_ms - HOUR_MS / 2).await;
+    assert_eq!(outcomes(&before, "weekly"), counts([]));
+    assert_eq!(hub.weekly_rows_served.load(Ordering::SeqCst), 2);
+
+    let mut burst: Vec<_> = (0..26)
+        .map(|index| {
+            let hours = if index < 13 { index - 13 } else { index - 12 };
+            (burst_ms + index * 60_000, 0.0, RESET + hours * HOUR_MS)
+        })
+        .collect();
+    burst.push((burst_ms + 2 * HOUR_MS, 0.31, RESET));
+    // Vacuity guard: 26 resets besides the standing one.
+    let resets: BTreeSet<i64> = burst.iter().map(|(_, _, reset)| *reset).collect();
+    assert_eq!(resets.len(), 27);
+    hub.add_readings("acct-w", &burst);
+
+    for hours in [3, 8] {
+        let after = scrape(&feed, &accounts, burst_ms + hours * HOUR_MS).await;
+        // Vacuity guard: this refresh read the burst.
+        assert_eq!(
+            hub.weekly_rows_served.load(Ordering::SeqCst),
+            2 + burst.len()
+        );
+        assert_eq!(after, before, "{hours} h after the burst a counter moved");
+    }
+
+    hub.add_readings("acct-w", &[(RESET - HOUR_MS, 0.6, RESET)]);
+    let ended = scrape(&feed, &accounts, RESET + 14 * HOUR_MS).await;
+    assert_eq!(outcomes(&ended, "weekly"), counts([("loss", 1.0)]));
+    assert!((weekly_loss(&ended) - 0.4).abs() < 1e-9, "{ended:?}");
+}
+
+/// The standing record of `acct-w`, disabled since `since_ms`.
+fn disabled_since(since_ms: i64) -> RecordedStandings {
+    standing_since(StandingState::Disabled, since_ms)
+}
+
+/// The standing record of `acct-w`, in `state` since `since_ms`.
+fn standing_since(state: StandingState, since_ms: i64) -> RecordedStandings {
+    RecordedStandings::new([(
+        "claude".to_string(),
+        "acct-w".to_string(),
+        ah_credentials::AccountStanding {
+            state,
+            since_ms,
+            ..Default::default()
+        },
+    )])
+}
+
+/// LOSS-T-31, the exporter's half (rule D): the window of an account disabled
+/// before it ended is unreachable, once, also after the account has left the
+/// registry; a record that began after the end changes nothing.
+#[tokio::test]
+async fn test_a_disabled_accounts_window_is_unreachable_and_counted_once() {
+    let hub = Arc::new(ScriptedHub::of_readings(
+        "acct-w",
+        &[(RESET - HOUR_MS, 0.25, RESET)],
+    ));
+    let accounts = vec![weekly_account("acct-w", RESET)];
+    let now_ms = RESET + HOUR_MS;
+
+    // Vacuity guard: without a record the window is a loss of 0.75, and so it
+    // is when the record began after the end.
+    for standings in [
+        RecordedStandings::default(),
+        disabled_since(RESET + HOUR_MS / 2),
+    ] {
+        let feed = feed_from(&hub, RESET - DAY_MS);
+        let found = scrape_with(&feed, &accounts, Ok(&standings), now_ms).await;
+        assert_eq!(outcomes(&found, "weekly"), counts([("loss", 1.0)]));
+        assert!((weekly_loss(&found) - 0.75).abs() < 1e-9, "{found:?}");
+    }
+
+    let feed = feed_from(&hub, RESET - DAY_MS);
+    let disabled = disabled_since(RESET - DAY_MS);
+    let found = scrape_with(&feed, &accounts, Ok(&disabled), now_ms).await;
+    assert_eq!(outcomes(&found, "weekly"), counts([("unreachable", 1.0)]));
+    assert_eq!(weekly_loss(&found), 0.0);
+    // A later refresh, the record gone from the registry: counted once.
+    let enabled = scrape(&feed, &accounts, now_ms + HOUR_MS).await;
+    assert_eq!(enabled, found, "the window was counted again");
+}
+
+/// Each change of a standing record begins it anew. One made between a window's
+/// end and the refresh that judges it hides no earlier record this process has
+/// read (LOSS-INV5): the account stays unreachable at that end.
+#[tokio::test]
+async fn test_a_standing_changed_after_the_end_keeps_the_window_unreachable() {
+    let hub = Arc::new(ScriptedHub::of_readings(
+        "acct-w",
+        &[(RESET - HOUR_MS, 0.25, RESET)],
+    ));
+    let accounts = vec![weekly_account("acct-w", RESET)];
+    let changed_ms = RESET + 120_000;
+    for state in [StandingState::Active, StandingState::PaymentExpired] {
+        let changed = standing_since(state, changed_ms);
+
+        // Vacuity guard: the changed record alone says nothing of the end.
+        let late = feed_from(&hub, RESET - DAY_MS);
+        let found = scrape_with(&late, &accounts, Ok(&changed), RESET + HOUR_MS).await;
+        assert_eq!(outcomes(&found, "weekly"), counts([("loss", 1.0)]));
+
+        let feed = feed_from(&hub, RESET - DAY_MS);
+        let disabled = disabled_since(RESET - DAY_MS);
+        let open = scrape_with(&feed, &accounts, Ok(&disabled), RESET - HOUR_MS / 2).await;
+        assert_eq!(outcomes(&open, "weekly"), counts([]));
+        let found = scrape_with(&feed, &accounts, Ok(&changed), RESET + HOUR_MS).await;
+        assert_eq!(outcomes(&found, "weekly"), counts([("unreachable", 1.0)]));
+    }
+
+    // A record that only a scrape between two refreshes read is kept too.
+    let feed = feed_from(&hub, RESET - DAY_MS);
+    let active = RecordedStandings::default();
+    scrape_with(&feed, &accounts, Ok(&active), RESET - 60_000).await;
+    let disabled = disabled_since(RESET - 30_000);
+    hub.weekly_rows_served.store(0, Ordering::SeqCst);
+    let between = scrape_with(&feed, &accounts, Ok(&disabled), RESET - 1).await;
+    assert_eq!(outcomes(&between, "weekly"), counts([]));
+    // Vacuity guard: that scrape was no refresh.
+    assert_eq!(hub.weekly_rows_served.load(Ordering::SeqCst), 0);
+    let changed = standing_since(StandingState::Active, changed_ms);
+    let found = scrape_with(&feed, &accounts, Ok(&changed), RESET + HOUR_MS).await;
+    assert_eq!(outcomes(&found, "weekly"), counts([("unreachable", 1.0)]));
+
+    // An account gone from the registry keeps the records read before.
+    let feed = feed_from(&hub, RESET - DAY_MS);
+    let disabled = disabled_since(RESET - DAY_MS);
+    scrape_with(&feed, &accounts, Ok(&disabled), RESET - HOUR_MS / 2).await;
+    let found = scrape_with(&feed, &accounts, Ok(&active), RESET + HOUR_MS).await;
+    assert_eq!(outcomes(&found, "weekly"), counts([("unreachable", 1.0)]));
+
+    // Enabled before the end: the earlier record does not reach it.
+    let feed = feed_from(&hub, RESET - DAY_MS);
+    let disabled = disabled_since(RESET - DAY_MS);
+    scrape_with(&feed, &accounts, Ok(&disabled), RESET - HOUR_MS).await;
+    let enabled = standing_since(StandingState::Active, RESET - HOUR_MS / 2);
+    let found = scrape_with(&feed, &accounts, Ok(&enabled), RESET + HOUR_MS).await;
+    assert_eq!(outcomes(&found, "weekly"), counts([("loss", 1.0)]));
+}
+
+/// Two scrapes overlap while the standing record changes twice. They read the
+/// registry one after the other, so the records are kept in order and the one in
+/// force at the window's end is not lost (LOSS-INV5).
+#[tokio::test(start_paused = true)]
+async fn test_overlapping_scrapes_keep_the_standing_records_in_order() {
+    let hub = Arc::new(ScriptedHub::of_readings(
+        "acct-w",
+        &[(RESET - HOUR_MS, 0.25, RESET)],
+    ));
+    let accounts = vec![weekly_account("acct-w", RESET)];
+    let feed = feed_from(&hub, RESET - DAY_MS);
+    let disabled = disabled_since(RESET - DAY_MS);
+    scrape_with(&feed, &accounts, Ok(&disabled), RESET - HOUR_MS / 2).await;
+
+    let enabled = standing_since(StandingState::Active, RESET + 60_000);
+    let expired = standing_since(StandingState::PaymentExpired, RESET + 120_000);
+    let reading = AtomicUsize::new(0);
+    let slow = feed.read_registry(async {
+        reading.store(1, Ordering::SeqCst);
+        tokio::time::sleep(REGISTRY_WAIT / 10).await;
+        reading.store(0, Ordering::SeqCst);
+        served(Ok(&enabled))
+    });
+    let fast = async {
+        // Vacuity guard: the first scrape is reading when this one begins.
+        assert_eq!(reading.load(Ordering::SeqCst), 1);
+        feed.read_registry(async { served(Ok(&expired)) }).await
+    };
+    let (first, second) = tokio::join!(biased; slow, fast);
+    assert!(first.standings.is_ok() && second.standings.is_ok());
+
+    let found = scrape_with(&feed, &accounts, Ok(&expired), RESET + HOUR_MS).await;
+    assert_eq!(outcomes(&found, "weekly"), counts([("unreachable", 1.0)]));
+}
+
+/// A registry that cannot be read is not one in which nothing changed
+/// (LOSS-INV5): no window is counted until it is read again, whether or not
+/// records were read before.
+#[tokio::test]
+async fn test_an_unreadable_registry_never_makes_an_account_active() {
+    let hub = Arc::new(ScriptedHub::of_readings(
+        "acct-w",
+        &[(RESET - HOUR_MS, 0.25, RESET)],
+    ));
+    let accounts = vec![weekly_account("acct-w", RESET)];
+    // Disabled after the first scrape of `known` and before the window's end.
+    let disabled = disabled_since(RESET - 60_000);
+    let unreadable = Err("the registry is locked");
+
+    let known = feed_from(&hub, RESET - DAY_MS);
+    let active = RecordedStandings::default();
+    let open = scrape_with(&known, &accounts, Ok(&active), RESET - HOUR_MS / 2).await;
+    assert_eq!(outcomes(&open, "weekly"), counts([]));
+    let unknown = feed_from(&hub, RESET - DAY_MS);
+    for feed in [known, unknown] {
+        let found = scrape_with(&feed, &accounts, unreadable, RESET + HOUR_MS).await;
+        assert_eq!(outcomes(&found, "weekly"), counts([]));
+        let found = scrape_with(&feed, &accounts, Ok(&disabled), RESET + 2 * HOUR_MS).await;
+        assert_eq!(outcomes(&found, "weekly"), counts([("unreachable", 1.0)]));
+    }
+}
+
+/// A scrape waits a bounded time for another one that hangs in the registry
+/// read. It is still told the accounts; the standing records count as unread. A
+/// read that is only slow lets the next scrape go ahead, and counts as unread too.
+#[tokio::test(start_paused = true)]
+async fn test_a_hung_registry_read_does_not_hold_the_next_scrape() {
+    let feed = LossFeed::default();
+    let disabled = disabled_since(RESET);
+    let mut hung = Box::pin(feed.read_registry(std::future::pending()));
+    assert!(futures::poll!(&mut hung).is_pending());
+
+    let started = tokio::time::Instant::now();
+    let answer = tokio::time::timeout(
+        REGISTRY_WAIT * 2,
+        feed.read_registry(async { served(Ok(&disabled)) }),
+    )
+    .await
+    .expect("the wait is bounded");
+    assert!(started.elapsed() >= REGISTRY_WAIT);
+    assert_eq!(answer.accounts.len(), 1);
+    assert!(answer.standings.is_err());
+
+    // Vacuity guard: once the hung scrape is gone the same read is taken.
+    drop(hung);
+    let answer = feed.read_registry(async { served(Ok(&disabled)) }).await;
+    assert!(answer.standings.is_ok());
+
+    let slow = feed.read_registry(async {
+        tokio::time::sleep(REGISTRY_WAIT * 3).await;
+        served(Ok(&disabled))
+    });
+    let next = async {
+        tokio::time::sleep(REGISTRY_WAIT + REGISTRY_WAIT / 2).await;
+        feed.read_registry(async { served(Ok(&disabled)) }).await
+    };
+    let (slow, next) = tokio::join!(biased; slow, next);
+    assert_eq!(slow.accounts.len(), 1);
+    assert!(slow.standings.is_err());
+    assert!(next.standings.is_ok());
+}
+
+/// A restart in the six hours before an early provider reset is certain
+/// (LOSS-AREQ1, LOSS-AREQ7): the process running when it becomes certain counts
+/// the window at its next refresh, and the other does not.
+#[tokio::test]
+async fn test_a_restart_in_the_six_hour_wait_counts_the_window_once() {
+    let early_ms = RESET - 4 * DAY_MS;
+    let hub = Arc::new(ScriptedHub::of_readings(
+        "acct-w",
+        &[
+            (early_ms - HOUR_MS, 0.4, RESET),
+            (early_ms, 0.01, early_ms + WEEK_MS),
+        ],
+    ));
+    let accounts = vec![weekly_account("acct-w", RESET)];
+    let counted = counts([("unknown", 1.0)]);
+
+    // Restarted two hours after the early end: the first process saw it happen
+    // but could not tell, the second counts it.
+    let first = feed_from(&hub, early_ms - DAY_MS);
+    let found = scrape(&first, &accounts, early_ms + HOUR_MS).await;
+    assert_eq!(outcomes(&found, "weekly"), counts([]), "too early to tell");
+    let second = feed_from(&hub, early_ms + 2 * HOUR_MS);
+    let found = scrape(&second, &accounts, early_ms + 3 * HOUR_MS).await;
+    assert_eq!(outcomes(&found, "weekly"), counts([]), "too early to tell");
+    let found = scrape(&second, &accounts, early_ms + 7 * HOUR_MS).await;
+    assert_eq!(outcomes(&found, "weekly"), counted);
+    assert_eq!(weekly_loss(&found), 0.0);
+
+    // Restarted after it was certain: the first process counted it already.
+    let found = scrape(&first, &accounts, early_ms + 7 * HOUR_MS).await;
+    assert_eq!(outcomes(&found, "weekly"), counted);
+    let third = feed_from(&hub, early_ms + 7 * HOUR_MS);
+    let found = scrape(&third, &accounts, early_ms + 8 * HOUR_MS).await;
+    assert_eq!(outcomes(&found, "weekly"), counts([]));
+
+    // The account returns to the old reset only now, too late to undo the
+    // reported end: that reset passes and no process counts the window again.
+    hub.add_readings(
+        "acct-w",
+        &[
+            (early_ms + 9 * HOUR_MS, 0.5, RESET),
+            (RESET - HOUR_MS, 0.7, RESET),
+        ],
+    );
+    let fourth = feed_from(&hub, early_ms + 10 * HOUR_MS);
+    for (feed, expected) in [
+        (&first, counted),
+        (&third, counts([])),
+        (&fourth, counts([])),
+    ] {
+        let found = scrape(feed, &accounts, RESET + HOUR_MS).await;
+        assert_eq!(outcomes(&found, "weekly"), expected);
+    }
+}
+
+/// The hub thins its history (AL18), which can take the reading that dated the
+/// moment an early end became certain. A process started after that moment has
+/// seen the window by then and does not count it (LOSS-AREQ7).
+#[tokio::test]
+async fn test_a_thinned_history_counts_no_window_of_the_process_before() {
+    let early_ms = RESET - 4 * DAY_MS;
+    let later_ms = early_ms + 45 * 60_000;
+    let hub = Arc::new(ScriptedHub::of_readings(
+        "acct-w",
+        &[
+            (early_ms - HOUR_MS, 0.4, RESET),
+            (early_ms, 0.01, early_ms + WEEK_MS),
+            (later_ms, 0.02, early_ms + WEEK_MS),
+        ],
+    ));
+    let accounts = vec![weekly_account("acct-w", RESET)];
+    let restarted_ms = early_ms + 6 * HOUR_MS + 15 * 60_000;
+
+    let before = feed_from(&hub, early_ms - DAY_MS);
+    let found = scrape(&before, &accounts, early_ms + 6 * HOUR_MS + 60_000).await;
+    assert_eq!(outcomes(&found, "weekly"), counts([("unknown", 1.0)]));
+    let after = feed_from(&hub, restarted_ms);
+    let found = scrape(&after, &accounts, restarted_ms + 60_000).await;
+    assert_eq!(outcomes(&found, "weekly"), counts([]));
+
+    hub.drop_reading("acct-w", early_ms);
+    let now_ms = early_ms + 3 * DAY_MS;
+    // Vacuity guard: the history now dates the certainty after the restart, so
+    // a process that had not seen the window would count it.
+    let unseen = feed_from(&hub, restarted_ms);
+    let found = scrape(&unseen, &accounts, now_ms).await;
+    assert_eq!(outcomes(&found, "weekly"), counts([("unknown", 1.0)]));
+    let found = scrape(&after, &accounts, now_ms).await;
+    assert_eq!(outcomes(&found, "weekly"), counts([]));
+}
+
+/// LOSS-T-32 (rule C): the unspent gauge speaks only for the window its
+/// reading was taken in. A reading that names no reset is shown for one window
+/// length.
+#[test]
+fn test_the_unspent_gauge_is_nan_after_the_reset_until_the_next_reading() {
+    let gauges = |kind: &str, used: f64, observed_at_ms: i64, reset_at_ms, now_ms: i64| {
+        let mut account = weekly_account("acct-w", now_ms);
+        account.windows = vec![WindowStatus {
+            window_kind: kind.to_string(),
+            scope: String::new(),
+            status: "ok".to_string(),
+            utilization: Some(used),
+            reset_at_ms,
+            observed_at_ms,
+        }];
+        let text = exposition(LossStatus::default(), vec![account], now_ms);
+        let found = samples_of(&text, &[UNSPENT, HOURS]);
+        let value = |family| gauge(&found, family, "acct-w", kind).expect("the account's series");
+        (value(UNSPENT), value(HOURS))
+    };
+
+    let used_up = |now_ms| gauges("weekly", 1.0, RESET - 3 * DAY_MS, Some(RESET), now_ms);
+    // Vacuity guard: just before the reset the gauge is 0, not NaN.
+    assert_eq!(used_up(RESET - 1).0, 0.0);
+    for now_ms in [RESET, RESET + 6 * DAY_MS] {
+        let (unspent, hours) = used_up(now_ms);
+        assert!(unspent.is_nan(), "the last window's {unspent} is shown");
+        assert_eq!(hours, 0.0);
+    }
+    let read_ms = RESET + 6 * DAY_MS;
+    let (unspent, hours) = gauges("weekly", 0.1, read_ms, Some(RESET + WEEK_MS), read_ms);
+    assert!((unspent - 0.9).abs() < 1e-9, "{unspent}");
+    assert_eq!(hours, 24.0);
+
+    for (kind, length_ms) in [("weekly", WEEK_MS), ("rolling_5h", 5 * HOUR_MS)] {
+        let (unspent, hours) = gauges(kind, 0.25, RESET, None, RESET + length_ms - 1);
+        assert_eq!(unspent, 0.75, "{kind}");
+        assert!(hours.is_nan(), "{kind}: an invented reset: {hours}");
+        let (unspent, _) = gauges(kind, 0.25, RESET, None, RESET + length_ms);
+        assert!(unspent.is_nan(), "{kind}: {unspent}");
+    }
+}
+
+/// LOSS-T-33 (rule C): the weeks after a read weekly window in which nobody
+/// read the account are `unknown` windows, also in a process that has seen no
+/// traffic of it; no 5-hour window is assumed.
+#[tokio::test]
+async fn test_a_weekly_window_nobody_read_is_counted_unknown() {
+    let hub = Arc::new(ScriptedHub::of_readings(
+        "acct-w",
+        &[(RESET - HOUR_MS, 0.4, RESET)],
+    ));
+    hub.add_five_hour_readings("acct-w", &[(RESET - HOUR_MS, 0.2, RESET)]);
+    let feed = feed_from(&hub, RESET - DAY_MS);
+    // As after a restart: the account is served, no window of it was observed.
+    let mut account = weekly_account("acct-w", RESET);
+    account.windows.clear();
+    let accounts = vec![account];
+
+    // Vacuity guard: the read window of each kind has its own outcome first.
+    let found = scrape(&feed, &accounts, RESET + HOUR_MS).await;
+    assert_eq!(outcomes(&found, "weekly"), counts([("loss", 1.0)]));
+    assert_eq!(outcomes(&found, "rolling_5h"), counts([("loss", 1.0)]));
+
+    let expected = counts([("loss", 1.0), ("unknown", 2.0)]);
+    let found = scrape(&feed, &accounts, RESET + 15 * DAY_MS).await;
+    assert_eq!(outcomes(&found, "weekly"), expected);
+    assert_eq!(outcomes(&found, "rolling_5h"), counts([("loss", 1.0)]));
+
+    hub.add_readings("acct-w", &[(RESET + 16 * DAY_MS, 0.1, RESET + 3 * WEEK_MS)]);
+    let found = scrape(&feed, &accounts, RESET + 17 * DAY_MS).await;
+    assert_eq!(hub.weekly_rows_served.load(Ordering::SeqCst), 2);
+    assert_eq!(outcomes(&found, "weekly"), expected);
+    assert_eq!(outcomes(&found, "rolling_5h"), counts([("loss", 1.0)]));
 }
 
 // ---------------------------------------------------------------------------
@@ -1616,9 +2230,14 @@ impl Hub {
 
 /// The proxy's own client for `token`, as `serve-remote` builds it.
 fn proxy_client(hub: &Hub, token: &str) -> Arc<llm_api_proxy::remote::ServerClient> {
+    proxy_client_at(&hub.url(), token)
+}
+
+/// The same client for the server at `url`.
+fn proxy_client_at(url: &str, token: &str) -> Arc<llm_api_proxy::remote::ServerClient> {
     Arc::new(
         llm_api_proxy::remote::ServerClient::without_connection_reuse(
-            &hub.url(),
+            url,
             llm_api_proxy::remote::ServiceToken::new(token).expect("service token"),
             None,
             std::time::Duration::from_secs(5),
@@ -1727,6 +2346,7 @@ async fn test_a_write_only_proxy_token_is_refused_the_history_read() {
         .refresh_now(&LossInputs {
             accounts: &accounts,
             health: &[],
+            standings: Ok(&RecordedStandings::default()),
             now_ms,
         })
         .await;
@@ -1767,6 +2387,7 @@ async fn test_a_read_scoped_proxy_token_fills_the_loss_counters_from_the_hub() {
         .refresh_now(&LossInputs {
             accounts: &accounts,
             health: &[],
+            standings: Ok(&RecordedStandings::default()),
             now_ms,
         })
         .await;
@@ -1789,6 +2410,69 @@ async fn test_a_read_scoped_proxy_token_fills_the_loss_counters_from_the_hub() {
         (ratio - 0.60).abs() < 1e-9,
         "unspent share {ratio}: {found:?}"
     );
+}
+
+/// LSM9 (LOSS-AREQ6, LOSS-AREQ7): the histories of every served account are
+/// read, so also of one the hub knows nothing of. The real hub answers `404`
+/// for it, which is "no history" and an `ok` read; a read the hub refuses still
+/// counts as `failed`, and so does any other `404` (a server without the
+/// route). A bare listener answers that one, because the real hub has the route.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_an_account_without_history_is_not_a_failed_read() {
+    let hub = Hub::start().await;
+    let (status, token) = hub.mint(&["account-limits:write", "account-limits:read"]).await;
+    assert_eq!(status, 201, "mint a service token with the read scope");
+    let reader = proxy_client(&hub, &token);
+    let now_ms = Utc::now().timestamp_millis();
+    report_a_rollover(&reader, now_ms).await;
+    // Vacuity guard: the hub does answer 404 for the account it never saw.
+    let path = "/api/v1/account-limits/claude%3Aaccount-B/history?window_kind=weekly";
+    assert_eq!(hub.get_status(path, &token).await, 404);
+
+    let (status, token) = hub.mint(&["account-limits:write"]).await;
+    assert_eq!(status, 201, "mint a write-only service token");
+    let writer = proxy_client(&hub, &token);
+
+    let accounts = vec![
+        hub_account(now_ms),
+        weekly_account("account-B", now_ms + DAY_MS),
+    ];
+    for (client, ok, failed) in [(reader, 4, 0), (writer, 0, 4)] {
+        let feed = LossFeed::default();
+        assert!(feed.set_history_source(client));
+        let loss = feed
+            .refresh_now(&LossInputs {
+                accounts: &accounts,
+                health: &[],
+                standings: Ok(&RecordedStandings::default()),
+                now_ms,
+            })
+            .await;
+        // `ok`, `timeout`, `failed`, of two accounts with two windows each.
+        assert_eq!(loss.reads, Some([ok, 0, failed]));
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    let router = axum::Router::new().fallback(|| async {
+        (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({"detail": "no such route"})),
+        )
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let feed = LossFeed::default();
+    assert!(feed.set_history_source(proxy_client_at(&url, &token)));
+    let loss = feed
+        .refresh_now(&LossInputs {
+            accounts: &accounts,
+            health: &[],
+            standings: Ok(&RecordedStandings::default()),
+            now_ms,
+        })
+        .await;
+    server.abort();
+    assert_eq!(loss.reads, Some([0, 0, 4]), "a 404 that names no account");
 }
 
 /// LSM2b: the read scope opens the history route and nothing else. The same

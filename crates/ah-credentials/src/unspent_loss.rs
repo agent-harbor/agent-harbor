@@ -15,10 +15,10 @@
 //! | `limited`     | a limit was recorded in the window, however long ago                        |
 //! | `spent`       | the last reading leaves at most [`LOSS_THRESHOLD`] unspent, however old     |
 //! | `loss`        | the last reading leaves more, and is at most [`READING_FRESHNESS_MS`] old   |
-//! |               | (`spent` when a claim ended the window: not a loss; `unknown` when the      |
-//! |               | window hardly stood, see below)                                             |
+//! |               | (`spent` when a claim ended the window: not a loss; `unknown` when another  |
+//! |               | reset cut it short, see below)                                              |
 //! | `unknown`     | anything else: an older reading that leaves more, no reading, or a window   |
-//! |               | that hardly stood (LOSS-INV1)                                               |
+//! |               | that another reset cut short (LOSS-INV1)                                    |
 //!
 //! A used-up window needs no late reading, because utilization only rises
 //! within a window: an account at its limit gets no requests, so its last
@@ -46,8 +46,19 @@
 //! first reading of the next reset that did stand. This too goes by what was
 //! read before the displaced window's end was certain, so a reset first read in
 //! the last hours of a window and displaced after that window's reset is
-//! reported, as one short window. It hardly stood, and may never have: where its
-//! readings would make it a `loss` it is `unknown`, so no loss is invented.
+//! reported, as one short window.
+//!
+//! # Another reset is no proof of a loss
+//!
+//! One stray reading of another account's reset, followed by six hours without a
+//! reading, looks the same as an early provider reset. So a window is never a
+//! `loss` when another reset ended it more than [`RESET_TOLERANCE_MS`] before its
+//! own, nor when it displaced a window that way and lasted no longer than
+//! [`READING_FRESHNESS_MS`] or an ended window's reset was read again
+//! meanwhile: it is `unknown` unless it was limited or used up.
+//! Quota lost to a real early reset is therefore not counted. A claim is an event
+//! of its own and proves the end, so this does not touch a claimed window or the
+//! one after it.
 //!
 //! After a weekly window has ended, each further seven days without a reading of
 //! a weekly window, up to the first reading of the next one, is one ended window
@@ -66,14 +77,19 @@
 //! ([`last_ended_window`]) and the EWS2 backtest over the recorded fixture
 //! (`replay::Recording::loss_history`, which reuses [`RESET_TOLERANCE_MS`]).
 //!
-//! # Counters never decrease
+//! # Each window is counted once
 //!
-//! [`LossTotals`] is a function of the history the hub still holds, and the
-//! hub prunes history (AL18). A window pruned away would lower a recomputed
-//! total, so the process-lifetime [`LossLedger`] keeps the per-series maximum:
-//! within one process a counter never decreases. Across a restart the counter
-//! is recomputed from the retained history, which Prometheus reads as a counter
-//! reset (`rate()` and `increase()` handle it).
+//! [`LossTotals`] is a function of the history the hub still holds, and that
+//! history changes: the hub prunes it (AL18), a reading arrives late, an
+//! account's standing record is cleared. The process-lifetime [`LossLedger`]
+//! therefore remembers the windows it saw, by account, window kind and reset
+//! time within [`RESET_TOLERANCE_MS`]. Each counts with the outcome it had when
+//! it was first seen, or not at all when its end was certain before the process
+//! started (LOSS-AREQ7). The totals are the sum over them, so no
+//! counter decreases and no window has two outcomes. Across a restart the
+//! counters start again, which Prometheus reads as a counter reset (`rate()`
+//! and `increase()` handle it); [`EndedWindow::known_at_ms`] says which
+//! process a window belongs to.
 //!
 //! # Standing
 //!
@@ -81,13 +97,14 @@
 //! [`RecordedStandings`] answers from the accounts' standing records
 //! (`MAS-AREQ8`, written by `ah accounts disable`). A record holds the present
 //! state and since when, so it speaks only for a non-active state that had
-//! begun by the window's end. Where the source has no answer
+//! begun by the window's end; a process that reads the records repeatedly keeps
+//! the earlier ones ([`RecordedStandings::following`]). Where the source has no answer
 //! ([`NoStandingSource`] never has one), a window is unreachable when an
 //! observed account fault (a 403 account-suspended or an organization refusal,
 //! confirmed by the second channel) held the account back at its end
 //! ([`FaultSpan`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -231,35 +248,70 @@ impl StandingSource for NoStandingSource {
 
 /// The accounts' standing records (`MAS-AREQ8`) as a standing source.
 ///
-/// A record holds the present state and since when, not the earlier ones. It
-/// answers for a moment only when its state is not active and had begun by
-/// then; otherwise it says nothing about that moment, and the observed fault
-/// spans decide.
+/// A record holds the present state and since when, not the earlier ones, and
+/// every change of it, of its detail alone too, begins it anew. A process that
+/// reads the records again and again keeps the earlier ones with
+/// [`RecordedStandings::following`].
+///
+/// The record in force at a moment is the last one that had begun by then. It
+/// answers when its state is not active; otherwise nothing is said about that
+/// moment, and the observed fault spans decide.
 #[derive(Debug, Clone, Default)]
 pub struct RecordedStandings {
-    /// `(agent, account)` of each account not in good standing, with its state
-    /// and when that began, Unix ms.
-    blocked: BTreeMap<(String, String), (StandingState, i64)>,
+    /// The known records of each `(agent, account)`, oldest first: when the
+    /// state began, Unix ms, and the state. Never empty.
+    records: BTreeMap<(String, String), Vec<(i64, StandingState)>>,
 }
 
 impl RecordedStandings {
     /// The source over `(agent, account, record)` entries, one per account.
     pub fn new(entries: impl IntoIterator<Item = (String, String, StandingRecord)>) -> Self {
-        let blocked = entries
+        let records = entries
             .into_iter()
-            .filter(|(_, _, record)| !record.is_active())
-            .map(|(agent, account, record)| ((agent, account), (record.state, record.since_ms)))
+            .map(|(agent, account, record)| {
+                ((agent, account), vec![(record.since_ms, record.state)])
+            })
             .collect();
-        Self { blocked }
+        Self { records }
+    }
+
+    /// These records, just read, with what `earlier` knew of the same accounts
+    /// before each of them began. A record that is not newer than the known one
+    /// (the registry was replaced) stands alone. An account that is no longer
+    /// among them keeps what was known: its last window is still to be judged.
+    #[must_use]
+    pub fn following(mut self, earlier: &Self) -> Self {
+        for (account, records) in &mut self.records {
+            let Some(known) = earlier.records.get(account) else {
+                continue;
+            };
+            let (Some(last), Some(first)) = (known.last(), records.first()) else {
+                continue;
+            };
+            if last == first {
+                records.clone_from(known);
+            } else if last.0 < first.0 {
+                let mut all = known.clone();
+                all.append(records);
+                *records = all;
+            }
+        }
+        for (account, known) in &earlier.records {
+            self.records.entry(account.clone()).or_insert_with(|| known.clone());
+        }
+        self
     }
 }
 
 impl StandingSource for RecordedStandings {
     fn standing_at(&self, agent: &str, account: &str, at_ms: i64) -> Option<StandingState> {
-        self.blocked
-            .get(&(agent.to_string(), account.to_string()))
-            .filter(|(_, since_ms)| *since_ms <= at_ms)
-            .map(|(state, _)| *state)
+        self.records
+            .get(&(agent.to_string(), account.to_string()))?
+            .iter()
+            .rev()
+            .find(|(since_ms, _)| *since_ms <= at_ms)
+            .map(|(_, state)| *state)
+            .filter(|state| !state.is_active())
     }
 }
 
@@ -405,7 +457,7 @@ pub struct EndedWindow {
 
 impl EndedWindow {
     /// The window in one short phrase for `ah credentials status`
-    /// (`38% unspent, lost`, `3% unspent`, `limited`, `no late reading`,
+    /// (`38% unspent, lost`, `3% unspent`, `limited`, `unspent share unknown`,
     /// `unreachable (suspended)`); a claim is named.
     pub fn describe(&self) -> String {
         let percent = |share: f64| format!("{:.0}%", share * 100.0);
@@ -418,9 +470,9 @@ impl EndedWindow {
             (Outcome::Loss, Some(unspent)) => format!("{} unspent, lost", percent(unspent)),
             (_, Some(unspent)) if self.claimed => format!("{} unspent, claimed", percent(unspent)),
             (_, Some(unspent)) => format!("{} unspent", percent(unspent)),
-            // `unknown`: never read, last read too long before the end, or a
-            // window that hardly stood.
-            (_, None) => "no late reading".to_string(),
+            // `unknown`: never read, last read too long before the end, or cut
+            // short by another reset.
+            (_, None) => "unspent share unknown".to_string(),
         }
     }
 }
@@ -521,9 +573,11 @@ struct Span {
     known_ms: i64,
     reset_ms: i64,
     claimed: bool,
-    /// It displaced a standing window and was itself displaced, before its own
-    /// reset, within [`READING_FRESHNESS_MS`] of its first reading.
-    hardly_stood: bool,
+    /// Another reset ended it before its own; or it ended a window that way, and
+    /// lasted no longer than [`READING_FRESHNESS_MS`] or an ended window's reset
+    /// was read again meanwhile. Stray readings of another account's reset look the
+    /// same, so this is no evidence of a loss.
+    doubtful: bool,
 }
 
 /// The weekly windows nobody read since the last one that was.
@@ -545,8 +599,11 @@ struct Timeline<'a> {
     standing: &'a dyn StandingSource,
     /// The window that stands.
     window: Option<Instance<'a>>,
-    /// Whether `window` displaced one that stood.
+    /// Whether `window` cut short the one before it.
     displaced_one: bool,
+    /// When the reset of a settled window was last read again, too late to undo
+    /// that end.
+    late_return_ms: i64,
     /// The readings of other resets since the last reading of `window`.
     pending: Vec<&'a LimitObservation>,
     unread: Option<Unread>,
@@ -565,6 +622,7 @@ impl<'a> Timeline<'a> {
             standing,
             window: None,
             displaced_one: false,
+            late_return_ms: i64::MIN,
             pending: Vec::new(),
             unread: None,
             settled: Vec::new(),
@@ -595,6 +653,7 @@ impl<'a> Timeline<'a> {
                 continue;
             };
             if self.settled.iter().any(|settled| same_reset(*settled, reset_ms)) {
+                self.late_return_ms = reading.at_ms;
                 continue;
             }
             self.latest_ms = reading.at_ms;
@@ -641,19 +700,21 @@ impl<'a> Timeline<'a> {
         // was not read again covered no time, and is no window.
         let is_window = end_ms > start_ms;
         if is_window {
+            let cut_short = !claimed && !same_reset(end_ms, reset_ms);
             let span = Span {
                 start_ms,
                 end_ms,
                 known_ms,
                 reset_ms,
                 claimed,
-                hardly_stood: self.displaced_one
-                    && !claimed
-                    && end_ms < reset_ms
-                    && end_ms - start_ms < READING_FRESHNESS_MS,
+                doubtful: cut_short
+                    || (self.displaced_one
+                        && (self.late_return_ms >= start_ms
+                            || end_ms - start_ms <= READING_FRESHNESS_MS)),
             };
             self.ended.push(classify(self.history, self.standing, &span, &window.seen));
             self.settled.push(reset_ms);
+            self.displaced_one = cut_short;
         }
         self.latest_ms = known_ms;
         match &next {
@@ -665,7 +726,6 @@ impl<'a> Timeline<'a> {
                 });
             }
         }
-        self.displaced_one = is_window && next.is_some();
         self.window = next;
         true
     }
@@ -692,7 +752,7 @@ impl<'a> Timeline<'a> {
             known_ms,
             reset_ms: end_ms,
             claimed: false,
-            hardly_stood: false,
+            doubtful: false,
         };
         self.ended.push(classify(self.history, self.standing, &span, &[]));
         self.latest_ms = known_ms;
@@ -822,7 +882,7 @@ fn classify(
         _ if limited => Outcome::Limited,
         None => Outcome::Unknown,
         Some(used) if used_up(used) || span.claimed => Outcome::Spent,
-        Some(_) if span.hardly_stood => Outcome::Unknown,
+        Some(_) if span.doubtful => Outcome::Unknown,
         Some(_) => Outcome::Loss,
     };
     if window.outcome == Outcome::Unknown {
@@ -956,35 +1016,61 @@ impl LossTotals {
     pub fn series_count(&self) -> usize {
         self.ratio.len() + self.ended.len()
     }
-
-    /// Raise every series to at least the value `other` holds: a counter that
-    /// never decreases.
-    pub fn raise_to(&mut self, other: &Self) {
-        for (key, value) in &other.ratio {
-            let slot = self.ratio.entry(key.clone()).or_insert(0.0);
-            *slot = slot.max(*value);
-        }
-        for (key, count) in &other.ended {
-            let slot = self.ended.entry(key.clone()).or_insert(0);
-            *slot = (*slot).max(*count);
-        }
-    }
 }
 
-/// The totals a process has exported: each recomputation is merged by
-/// [`LossTotals::raise_to`], so a window the hub pruned from its history never
-/// lowers a counter while the process runs.
+/// The windows a process has seen, and the totals of those it counts
+/// (LOSS-AREQ7).
 #[derive(Debug, Default)]
 pub struct LossLedger {
-    totals: Mutex<LossTotals>,
+    counted: Mutex<CountedWindows>,
+}
+
+#[derive(Debug, Default)]
+struct CountedWindows {
+    /// The reset times of the windows seen of each account and window kind, as
+    /// the hub names it: several kinds share the class `other`.
+    resets: BTreeMap<(String, String, String), BTreeSet<i64>>,
+    totals: LossTotals,
 }
 
 impl LossLedger {
-    /// Merge a recomputation and return the totals to export.
-    pub fn absorb(&self, recomputed: &LossTotals) -> LossTotals {
-        let mut totals = self.totals.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        totals.raise_to(recomputed);
-        totals.clone()
+    /// Take the ended windows of the kind `window_kind`. One not seen before
+    /// counts when its end became certain at or after `counted_from_ms`, and is
+    /// remembered either way: the hub thins its history, which can move the
+    /// moment an end became certain past the start of this process. One seen
+    /// before changes nothing, whatever `ended` says of it now, and one missing
+    /// from `ended` stays counted.
+    pub fn absorb<'a>(
+        &self,
+        window_kind: &str,
+        ended: impl IntoIterator<Item = &'a EndedWindow>,
+        counted_from_ms: i64,
+    ) {
+        let mut counted = self.counted.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let CountedWindows { resets, totals } = &mut *counted;
+        for window in ended {
+            let of_account = resets
+                .entry((
+                    window.agent.clone(),
+                    window.account.clone(),
+                    window_kind.to_string(),
+                ))
+                .or_default();
+            let same_window = window.reset_at_ms.saturating_sub(RESET_TOLERANCE_MS)
+                ..=window.reset_at_ms.saturating_add(RESET_TOLERANCE_MS);
+            if of_account.range(same_window).next().is_none() {
+                of_account.insert(window.reset_at_ms);
+                if window.known_at_ms >= counted_from_ms {
+                    totals.record(window);
+                }
+            }
+        }
+    }
+
+    /// The totals to export.
+    pub fn totals(&self) -> LossTotals {
+        let counted = self.counted.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        counted.totals.clone()
     }
 }
 
@@ -992,7 +1078,9 @@ impl LossLedger {
 /// the daemon database), never the proxy's own memory (LOSS-INV2).
 pub trait LimitHistorySource: Send + Sync {
     /// The stored history of the account-wide window `window_kind` of
-    /// `account_id` (`<agent>:<name>`), oldest first.
+    /// `account_id` (`<agent>:<name>`), oldest first. An account or a window
+    /// the hub holds nothing of has an empty history; an error is a read that
+    /// failed.
     fn history<'a>(
         &'a self,
         account_id: &'a str,

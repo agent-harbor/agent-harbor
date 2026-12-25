@@ -418,7 +418,12 @@ impl crate::account_limits::IngestPoster for ServerClient {
 /// read", milestone LSM2b). Without the scope the server answers `403` and the
 /// error names the scope to add; a token it does not know, or one revoked or
 /// expired, is `401` and the error says so. Either way the read fails and
-/// `super::loss_metrics` skips the window and logs it.
+/// `super::loss_metrics` skips the window and logs it. A `404` whose detail is
+/// [`ACCOUNT_LIMITS_NO_SUCH_ACCOUNT`](ah_rest_api_contract::ACCOUNT_LIMITS_NO_SUCH_ACCOUNT)
+/// is an answer: the hub knows no reading of the account, so its history is
+/// empty. Any other `404` means the server does not serve the route, a failure.
+/// (An account the hub knows, with no row of this window, is a `200` with no
+/// rows.)
 impl ah_credentials::unspent_loss::LimitHistorySource for ServerClient {
     fn history<'a>(
         &'a self,
@@ -462,6 +467,26 @@ impl ah_credentials::unspent_loss::LimitHistorySource for ServerClient {
                      this proxy's service token is not active (revoked, expired or unknown)"
                 ),
                 _ => {}
+            }
+            if status == reqwest::StatusCode::NOT_FOUND {
+                let problem: serde_json::Value = response.json().await.unwrap_or_default();
+                let detail = problem.get("detail").and_then(serde_json::Value::as_str);
+                if detail == Some(ah_rest_api_contract::ACCOUNT_LIMITS_NO_SUCH_ACCOUNT) {
+                    return Ok(ah_rest_api_contract::AccountLimitHistory {
+                        now_ms: chrono::Utc::now().timestamp_millis(),
+                        account_id: account_id.to_string(),
+                        window_kind: window_kind.to_string(),
+                        scope: String::new(),
+                        limit: ah_rest_api_contract::ACCOUNT_LIMIT_HISTORY_MAX_LIMIT,
+                        truncated: false,
+                        rows: Vec::new(),
+                        view: None,
+                    });
+                }
+                anyhow::bail!(
+                    "the Agent Harbor server answered HTTP {status} to the limit history read; it \
+                     does not serve the limit history"
+                );
             }
             if !status.is_success() {
                 anyhow::bail!(

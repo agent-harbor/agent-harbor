@@ -601,7 +601,10 @@ impl RemoteStatus {
         // Every account the vault holds, from the moment it is added
         // (Remote-LLM-Proxy.md#every-account-on-every-series): each has a status and a live-load
         // row, at 0 while idle, so every per-account series names it.
-        let served = accounts.source.served_accounts().await;
+        let super::injection::ServedAccounts {
+            accounts: served,
+            standings,
+        } = sources.loss.read_registry(accounts.source.served_accounts()).await;
         let live = accounts.sessions.live_bindings(now);
         let mut live_load = live_load_rows(&live, &accounts.sessions.live_idle_bindings(now));
         seed_live_load(&mut live_load, &served);
@@ -753,6 +756,7 @@ impl RemoteStatus {
             .collect(&super::loss_metrics::LossInputs {
                 accounts: &statuses,
                 health: &accounts.book.health().records(),
+                standings: standings.as_ref().map_err(String::as_str),
                 now_ms,
             })
             .await;

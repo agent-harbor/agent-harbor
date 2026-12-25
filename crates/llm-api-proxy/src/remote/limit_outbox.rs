@@ -227,8 +227,8 @@ struct WindowKey {
     scope: String,
 }
 
-/// One reset instance of a window, as the loss detector groups readings
-/// (`unspent_loss::instances`); `reset_ms` is `None` for the readings that
+/// One reset instance of a window, by the tolerance with which the loss
+/// detector (`unspent_loss::detect_windows`) tells resets apart; `reset_ms` is `None` for the readings that
 /// announce no reset after their own time, which the detector does not
 /// group (the hub keeps the newest of them as the latest row).
 #[derive(Debug)]

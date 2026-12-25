@@ -119,6 +119,7 @@ use ah_credentials::provider_headers::{
     provider_headers,
 };
 use ah_credentials::routing::ConfiguredAccount;
+use ah_credentials::unspent_loss::RecordedStandings;
 use ah_credentials::{
     Account, AccountRegistry, AccountStatus, CredentialKind, CredentialsConfig,
     NoPermittedAccountError,
@@ -1609,6 +1610,39 @@ enum Ranked {
     },
 }
 
+/// The accounts an [`UpstreamCredentialSource`] serves, from one read of its
+/// registry.
+#[derive(Debug, Clone)]
+pub struct ServedAccounts {
+    /// Every account, as (the account's own agent, name); empty when the
+    /// registry could not be read.
+    pub accounts: Vec<(AgentSoftware, String)>,
+    /// The accounts' standing records (`MAS-AREQ8`), or why the registry could
+    /// not be read. The error is kept apart from "no record", which would make
+    /// every account read as active.
+    pub standings: Result<RecordedStandings, String>,
+}
+
+impl Default for ServedAccounts {
+    /// No account, and so no record.
+    fn default() -> Self {
+        Self {
+            accounts: Vec::new(),
+            standings: Ok(RecordedStandings::default()),
+        }
+    }
+}
+
+impl ServedAccounts {
+    /// The answer when the registry could not be read.
+    fn unreadable(error: impl std::fmt::Display) -> Self {
+        Self {
+            accounts: Vec::new(),
+            standings: Err(error.to_string()),
+        }
+    }
+}
+
 /// Resolves a device's account selection to an upstream credential.
 ///
 /// Implementations must fail closed: an error is a refusal, never a reason
@@ -1643,9 +1677,10 @@ pub trait UpstreamCredentialSource: Send + Sync {
 
     /// Every account this source serves, as (the account's own agent, name),
     /// whatever its status: the agents and accounts the metrics export at 0
-    /// before their first event (OBS-AREQ17). The default knows none.
-    fn served_accounts(&self) -> BoxFuture<'_, Vec<(AgentSoftware, String)>> {
-        Box::pin(async { Vec::new() })
+    /// before their first event (OBS-AREQ17), with their standing records
+    /// from the same read. The default knows none.
+    fn served_accounts(&self) -> BoxFuture<'_, ServedAccounts> {
+        Box::pin(async { ServedAccounts::default() })
     }
 
     /// The plan of every account this source serves, as this host records
@@ -3113,21 +3148,31 @@ impl UpstreamCredentialSource for RegistryCredentialSource {
         Box::pin(self.permitted_impl(request, book))
     }
 
-    fn served_accounts(&self) -> BoxFuture<'_, Vec<(AgentSoftware, String)>> {
+    fn served_accounts(&self) -> BoxFuture<'_, ServedAccounts> {
         Box::pin(async move {
-            let Ok(config) = self.load_config() else {
-                return Vec::new();
+            let config = match self.load_config() {
+                Ok(config) => config,
+                Err(error) => return ServedAccounts::unreadable(format!("{error:#}")),
             };
             let registry = AccountRegistry::new(config);
-            if registry.load().await.is_err() {
-                return Vec::new();
+            if let Err(error) = registry.load().await {
+                return ServedAccounts::unreadable(error);
             }
-            registry
-                .all_accounts()
-                .await
-                .into_iter()
-                .map(|account| (account.agent, account.name))
-                .collect()
+            let accounts = registry.all_accounts().await;
+            let standings = RecordedStandings::new(accounts.iter().map(|account| {
+                (
+                    account.agent.cli_arg().to_string(),
+                    account.name.clone(),
+                    ah_credentials::standing::standing_of(account),
+                )
+            }));
+            ServedAccounts {
+                accounts: accounts
+                    .into_iter()
+                    .map(|account| (account.agent, account.name))
+                    .collect(),
+                standings: Ok(standings),
+            }
         })
     }
 
