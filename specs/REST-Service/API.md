@@ -5515,6 +5515,7 @@ them identically:
 
   Optional request headers:
   - `X-AH-Frame-Count`: integer count of frames in this batch. Used as a sanity check; the server may reject mismatched batches with `400 Bad Request`.
+  - `X-AH-Recording-Segment`: the segment of a live, direct or continuation session's recording the batch belongs to (decimal `u32`, from 1; [Auto-Daemonization.md § AHR streaming upstream](../Auto-Daemonization.md#ahr-streaming-upstream) item 3 has the segment model). Absent means segment 1. An append to segment `n + 1` when segment `n` is finalized opens it; an append to a finalized segment, or to a segment more than one past the last finalized one, is `409 Conflict` with `{"error": "recording segment finalized" | "recording segment out of order", "segment": <sent>, "open_segment": <the one the server takes>}`, and nothing is written. Sequence numbers run on across segments. A session under recording generations has one segment and ignores the header.
   - `X-AH-Recording-Generation`: required for a session whose recording only its origin uploads, under recording generations (`sessions.recording_generation` set, [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow) "Session properties"; today an _imported_ session, `POST /api/v1/sessions/import` below), ignored for any other (live, direct and continuation sessions): the `recording_generation` of the registration the upload belongs to. Without it the append is `400`; naming another generation than the stored one (an upload a re-import superseded) it is `409 Conflict` with `{"error": "stale recording generation", "recording_generation": <stored>, "received_recording_generation": <sent>}`, and nothing is written. The client registers again. [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow), "Recording generation", has the serialization with the re-import's truncation.
 
   Earlier drafts of this endpoint accepted a JSON body with `frames` (base64-encoded) and `lastEventSeq` fields. That encoding has been retired in favor of the raw binary upload because (a) AHR frames are already a binary format on disk, so base64 inflates the upload by ~33% with no benefit, and (b) the JSON envelope forces both leader and server to allocate the entire batch in memory before parsing. Servers MAY accept the legacy JSON body indefinitely for backward compatibility — when received, it MUST behave identically to a binary upload of the decoded `frames` bytes with `lastEventSeq` moved into the `X-AH-Last-Event-Seq` header.
@@ -5531,13 +5532,17 @@ them identically:
 
 - `POST /api/v1/sessions/{id}/recording/finalize`
 
-  Marks the end of the recording stream and writes an `events.finalized` sidecar so consumers know the file is complete. Idempotent.
+  Marks the end of a recording segment, or of the whole recording, and writes an `events.finalized` sidecar for the latter so consumers know the file is complete. Idempotent.
 
   Request:
 
   ```json
-  { "finalEventSeq": 4287 }
+  { "finalEventSeq": 4287, "end": "segment" }
   ```
+
+  `end` is `"segment"` (a run of the session ended and the session continues under the same id: the segment named by `X-AH-Recording-Segment`, as on `recording/append`, is finalized and the server takes the next one) or `"session"` (the session ended: its last segment and the recording are finalized). Absent means `"session"`. After a `"session"` finalize every append is `409` with `"recording segment finalized"`.
+
+  A resuming run whose predecessor left segment `n` open (a crash) first sends `{"finalEventSeq": <acknowledged_seq>, "end": "segment"}` with `X-AH-Recording-Segment: n`, which finalizes it at the server's acknowledged sequence, then appends to `n + 1`.
 
   Response `200 OK`:
 
