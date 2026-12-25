@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (awaiting decision)
+  :status: open
   :recorded: 2026-11-29
   :observed_in: agent-harbor @ 1281895a2
   :area: specs/Session-Leadership-Migration.md, specs/Auto-Daemonization.md, crates/ah-cli/src/agent/command.rs, crates/ah-rest-server/src/handlers/recording.rs
@@ -120,23 +120,37 @@
   recording is finalized once, when the session ends. Linux is enough for
   the server half; the migration itself crosses operating systems.
 
-* Decision needed
+* Decision
 
-  Does a migration finalize the session's server recording?
+  The operator chose recording segments (2026-12-18) and widened it: a
+  segment is created every time a session is resumed, and =switch-os= is
+  one case. =specs/Auto-Daemonization.md= § AHR streaming upstream, item 3,
+  owns the model: a session's server recording is an ordered sequence of
+  segments under its id, one per run; every resume of the same id (a
+  =switch-os= migration, a live-upgrade hand-off, an adoption) opens the
+  next one; a run that ended without finalizing its segment (a crash before
+  a recovery relaunch) leaves it open, and the run that resumes the session
+  first finalizes it at the server's acknowledged sequence; sequence numbers
+  run on; the recording is complete when the last segment is finalized at
+  session end. =REST-Service/API.md= gives
+  the wire form (=X-AH-Recording-Segment=, the finalize's =end=), and
+  =Session-Leadership-Migration.md= step 1, =Live-Upgrades.md=,
+  =Fleet-Session-Archive.md= and =Agent-Session-Supervision.md= § 7.4
+  point to it.
 
-  - *No (proposed).* Step 1 flushes and blocks until acknowledged, and does
-    not finalize; the recording is finalized once, when the session ends,
-    wherever it ends. Document change: step 1 and the reused-primitives
-    row of =Session-Leadership-Migration.md=. Code change: drop the
-    =finalize= call from the =switch-os= flush in
-    =crates/ah-cli/src/agent/command.rs=.
-  - *Yes, in segments.* Each executor's run of the session is its own
-    recording segment, finalized when that run ends, under a stable session
-    id with a stated order between segments. Document change: a segment
-    model in =Auto-Daemonization.md= and =Fleet-Session-Archive.md=
-    (generations today are for imports only). Code change: the recordings
-    index, the append and finalize routes and every reader of a session's
-    recording.
+  Work: the recordings index keeps the open segment; =recording/append=
+  and =recording/finalize= (=crates/ah-rest-server/src/handlers/recording.rs=)
+  take the segment header and =end=; the daemon's uploader and the
+  =switch-os= flush (=crates/ah-cli/src/agent/command.rs=) finalize a
+  segment, not the session, and the next run uploads into the next
+  segment; the live-upgrade hand-off and adoption do the same; readers
+  return the segments in order.
 
-  The order of authority does not settle it: each document is consistent
-  on its own, and neither names the other's case.
+  Test: =a_resumed_session_appends_to_its_next_recording_segment= in
+  =crates/ah-rest-server/tests/recording_append_m4.rs=, on the branch
+  =provisional/a-resumed-session-appends-to-its-next-recording-segment= (one
+  commit on =agents=), expected to fail today at the segment-2 append
+  (=409 session finalized=); control: an append after a session-end finalize
+  is refused. Not yet run. Still owed: the same through =ah agent switch-os=
+  beside =switch_os_handoff.rs=, and a reader returning segments 1 and 2 in
+  order (the test checks only that segment 2 is stored after segment 1).
