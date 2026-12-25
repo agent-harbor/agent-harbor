@@ -107,10 +107,14 @@ network result replaces the cached copy only when it differs.
 - _Rationale:_ the operator asked for "an in-memory client cache so revisits and
   Next are instant." TDP-AREQ1 already keeps warm pages mounted; this covers
   the pages that were not warm.
-- _Design:_ one cache owned by the app's session services, keyed by session id
-  and query. Entries hold the body, its ETag and the time it was read. The cache
-  is bounded (least recently used) and is cleared on sign-out. A cache miss is
-  the same request as today.
+- _Design:_ one cache owned by the app's session services, keyed by viewer,
+  session id and query, so one viewer's entries never paint for another.
+  Entries hold the body, its ETag and the time it was read. The cache is
+  bounded (least recently used) and is cleared on sign-out; a `403` or an
+  unanswered step-up challenge removes the refused workspace's entries
+  (TDP-AREQ12 in
+  [WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md#tdp-areq12-the-sessions-sidebar-never-silently-empties)).
+  A cache miss is the same request as today.
 - _Observed:_ a Playwright test visits session A, then B, then A again and
   asserts that the second visit to A paints its header within one frame and
   issues exactly one conditional request for A.
