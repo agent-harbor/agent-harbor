@@ -41,14 +41,14 @@ fn init_tracing() {
     static INIT: Once = Once::new();
 
     INIT.call_once(|| {
-        // Only initialize if RUST_LOG is set (user wants logging)
-        if std::env::var("RUST_LOG").is_ok() {
-            tracing_subscriber::fmt()
-                .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-                .with_test_writer()
-                .try_init()
-                .ok(); // Ignore errors if already initialized
-        }
+        // Without RUST_LOG, warnings: they say why a multiplexer did not start.
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_test_writer()
+            .try_init()
+            .ok(); // Ignore errors if already initialized
     });
 }
 
