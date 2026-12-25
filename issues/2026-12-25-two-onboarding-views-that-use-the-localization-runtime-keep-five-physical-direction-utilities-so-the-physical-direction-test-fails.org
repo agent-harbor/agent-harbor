@@ -1,0 +1,80 @@
+#+TITLE: Two onboarding views that use the localization runtime keep five physical-direction utilities, so the physical-direction architecture test fails
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 715daf468d
+  :area: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx, webui/app/src/pages/onboarding/OnboardingPageView.tsx, webui/app/src/architecture/physical-direction.test.ts
+  :observed_with: a full WebUI unit suite run on the unchanged base; the cause confirmed by a read of the sources the test reads, at 715daf468d
+  :owner: the WebUI onboarding views
+  :spec: [[file:../specs/Localization.md][Localization.md]] (L10N-AREQ1, § Right-to-left layouts, § Source-code checks)
+  :END:
+
+* Observed
+
+  =physical-direction.test.ts=, "files that use the localization runtime lay
+  out with logical utilities", fails on the unchanged base. The test reads
+  every production source of =webui/app/src= and =webui/shared/src= that
+  imports the localization runtime and reports each physical-direction
+  utility in it. At 715daf468d it reports five, in two files:
+
+  #+begin_example
+  webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx: pl-13.5   (L271)
+  webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx: ml-3      (L287)
+  webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx: pl-4      (L287)
+  webui/app/src/pages/onboarding/OnboardingPageView.tsx: right-4            (L28)
+  webui/app/src/pages/onboarding/OnboardingPageView.tsx: left-1/2           (L36)
+  #+end_example
+
+  Both files import =format= and =t= from =@agent-harbor/webui-shared/l10n=
+  (=AdvancedSettingsDialog.tsx= L19, =OnboardingPageView.tsx= L15), so the
+  rule is on for them.
+
+* Expected
+
+  [[file:../specs/Localization.md][Localization.md]] L10N-AREQ1 is observed when
+  "no file that uses the localization runtime keeps a physical-direction
+  layout utility"; § Right-to-left layouts: "Layout uses Tailwind 4's logical
+  utilities: =ms-=/=me-= for =ml-=/=mr-=, =ps-=/=pe-= for =pl-=/=pr-=,
+  =start-=/=end-= for =left-=/=right-= ... =border-s=/=border-e=". A file that
+  imports the runtime lays out with those, and the test passes.
+
+* Evidence
+
+  - The offenders above: the test's own regular expression
+    (=physical-direction.test.ts= L31-37) and file walk (L51-67, L101-111),
+    applied by hand to the sources at 715daf468d, report exactly these five and
+    no others. The regular expression was first checked against the test's own
+    examples (L72-80, L96-98), which it reproduces. The failure output of the
+    suite run is not quoted here.
+  - =AdvancedSettingsDialog.tsx= L271:
+    =<p class="m-0 pl-13.5 text-xs leading-relaxed text-pretty text-secondary">=;
+    L287: =<div class="ml-3 border-l border-bdr pl-4">=.
+  - =OnboardingPageView.tsx= L28: =<div class="fixed top-4 right-4 z-40">=;
+    L36: =class="fixed top-4 left-1/2 z-40 w-full max-w-lg -translate-x-1/2 ..."=.
+  - =specs/Localization.md= L50-55 (L10N-AREQ1, observed by), L941-947
+    (logical utilities), L1050-1056 (the architecture test; it applies to every
+    file that imports the localization module).
+
+  Also physical, but not reported by the test: =border-l= on L287 of
+  =AdvancedSettingsDialog.tsx=. The test's border pattern
+  (=border-[lr]-<suffix>=, L34) needs a suffix, so a bare =border-l= is not
+  matched, though the spec's list includes =border-s=/=border-e=.
+
+* Suggested direction
+
+  The first four are a direct swap: =pl-13.5= to =ps-13.5=, =ml-3= to =ms-3=,
+  =pl-4= to =ps-4=, =right-4= to =end-4=; and =border-l= to =border-s=.
+
+  =left-1/2= with =-translate-x-1/2= centres the error banner. Inferred, not
+  shown: a plain swap to =start-1/2= would not stay centred right to left,
+  because the translation still moves left; a centring that names no side
+  (for example =inset-x-0 mx-auto=) avoids that.
+
+  Whether the test should also match a bare =border-l= / =border-r= is a
+  separate choice.
+
+* Related
+
+  None.
