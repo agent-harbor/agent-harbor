@@ -208,11 +208,12 @@ In order; the first that applies wins:
      with `retry_after_ms`. The request type rejects unknown fields today, so a device sends the
      added fields (`model`, `launch_class`, `deferral_age_ms`, `burn_hint`) only to a proxy host
      that advertises them, and only a device that sends a non-interactive `launch_class` can
-     receive the `409`; a repeated opening of one AH session id is answered by step 2 and adds no
-     load. A named binding (step 1) and the continuing affinity of step 2 skip admission and
-     the concurrency bound but count as load; the other hints of steps 2 and 3 skip the
-     ranking but are honoured only below their account's bound and when admission did not
-     refuse it, and step 5 binds only below the bound and keeps its reason.
+     receive the `409`; a repeated opening of one AH session id is answered by step 2 and is not
+     refused for load (step 3 says how it counts). A named binding (step 1) and the continuing
+     affinity of step 2 skip admission and the concurrency bound but count as load; the other
+     hints of steps 2 and 3 skip the ranking but are honoured only below their account's bound
+     and when admission did not refuse it, and step 5 binds only below the bound and keeps its
+     reason.
    - ✓ Implemented, inactive until a claim owner is configured (VAR-AREQ3, decisions Q120 and Q121
      of [Vault-Account-Credentials.md](Vault-Account-Credentials.md#pooled-credentials-admission-and-central-assignment-var-areq3)):
      the pool's admission hook (`ah_credentials::pool_admission`, `held_after_pool`) acts on the

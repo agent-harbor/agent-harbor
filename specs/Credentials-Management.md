@@ -4832,11 +4832,11 @@ reading makes the gate `Unavailable` (the cap), a missing estimate rung 4, a mis
 current `Auto` for holds, and none of the three affects the others.
 
 **Opening protocol.** An opening is idempotent on `(agent, ah_session_id)`: the proxy's affinity
-record (step 2) answers a repeat with the same account and adds no load, and a `409` creates no
-state except the gate row and an audit event, so a retry is a fresh test that carries
-`deferral_age_ms`. The proxy rejects unknown request fields today (`deny_unknown_fields` on
-`CaptureSessionRequest`), so a device sends `model`, `launch_class`, `deferral_age_ms` and
-`burn_hint` only to a proxy host that advertises them
+record (step 2) answers a repeat with the same account and is not refused for load (its capture
+session counts as live load while it is used, step 3), and a `409` creates no state except the gate
+row and an audit event, so a retry is a fresh test that carries `deferral_age_ms`. The proxy rejects
+unknown request fields today (`deny_unknown_fields` on `CaptureSessionRequest`), so a device sends
+`model`, `launch_class`, `deferral_age_ms` and `burn_hint` only to a proxy host that advertises them
 ([question 27](#data-contract-questions-for-account-limits)); a proxy answers `409` only to an
 opening whose `launch_class` is not `interactive`, and only a device that understands the answer
 sends one. The error code follows the `remote_proxy_*` family:
