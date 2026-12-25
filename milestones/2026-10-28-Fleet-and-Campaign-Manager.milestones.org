@@ -1312,7 +1312,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       evidence: 2026-12-04, slice FM2-R16: passed before the change (the red harness run) and after it (the green run, 5 of 5).
     - test_name: just test-rust-package-focused llm-api-proxy --test monitor_bootstrap
       file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
-      description: Record 16 leaves the proxy's re-arm unchanged: it already resumes with =--since <monitor-delivered>= (asserted there as =<bound command> --since 41=) and repeats the bound command exactly without the database. Run for regressions. Run as the whole test binary, for regressions.
+      description: Record 16 leaves the proxy's re-arm unchanged: it already resumes with =--since <monitor-delivered>= (asserted there as =<bound command> --since 41=) and repeats the bound command exactly without the database. Run as the whole test binary, for regressions.
       status: passed
       evidence: 2026-12-04, slice FM2-R16: =just test-rust-package-focused llm-api-proxy --test monitor_bootstrap= exit 0, 13 of 13.
     - test_name: cargo clippy --locked -p ah-agents -p ah-cli --lib --tests
@@ -1357,7 +1357,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       evidence: 2026-12-05, slice FM2-R17c: exit 0; no warning in the changed files.
     - test_name: just test-rust-package-focused ah-cli --lib -E 'test(session_seed)'
       file: crates/ah-cli/src/session_seed.rs
-      description: Record 22. The test's second half: a recording that carries no handoff is refused with =no_account_handoff("parent-session")=, exact text, and no plan is made. The other seed tests' recordings now carry an empty handoff first (=with_handoff=); =test_seed_refuses_a_recording_with_no_completed_turn= keeps none and still gets =NO_COMPLETED_TURN=, which pins that the cut is judged before the handoff. The test is =test_a_seed_takes_the_parents_handoff_from_its_recording_as_of_the_cut= in =crates/ah-cli/src/session_seed.rs= (its record 22 half; the first half is the entry above).
+      description: Record 22. The test's second half: a recording that carries no handoff is refused with =no_account_handoff("parent-session")=, exact text, and no plan is made. The other seed tests' recordings now carry an empty handoff first (=with_handoff=); =test_seed_refuses_a_recording_with_no_completed_turn= keeps none and still gets =NO_COMPLETED_TURN=, which pins that the cut is judged before the handoff. The test is =test_a_seed_takes_the_parents_handoff_from_its_recording_as_of_the_cut= in =crates/ah-cli/src/session_seed.rs= (its record 22 half; the first half is the entry above). In the evidence, "the test below" is the record 22 test =test_a_seed_from_an_imported_recording_without_a_handoff_is_refused=, now folded into the =test_a_seed_from_an_imported_recording_takes_its_handoff= entry.
       status: passed
       falsifying_mutation: Taking an empty handoff for a recording that carries none (=recorded_handoff(&events).unwrap_or_default()=) fails it ("a recording without an account handoff is refused: SeedPlan { … }")
       evidence: 2026-12-05, slice FM2-R22, the working tree on =cfd68fa6d8= (fm2-r22): red (before the change, the caller's described affinity kept): =just test-rust-package-focused ah-cli --lib -E 'test(session_seed)'= exit 100, 10 of 11 passed, this test failing on =expect_err=; green exit 0, 12 of 12 (with the test below); the mutation exit 100, 10 of 12 (this test and the one below).
@@ -1529,7 +1529,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       evidence: 2026-12-07, slice FM2-R23b, the working tree on =e73a21160e= (fm2-r23b): red exit 100 (in the 0 of 7 above); green in the 197 of 197; Mb exit 100 (in the 0 of 4 above).
     - test_name: test_a_seed_from_an_imported_recording_takes_its_handoff
       file: crates/ah-cli/src/session_seed.rs
-      description: Record 24: a recording the production importer converts from a Claude Code transcript carries the account-less handoff with empty facts, the seed plan takes it, and the seeded affinity is empty (no account, no exposure, no facts). Record 22, kept: a non-imported recording without a handoff is still refused with =no_account_handoff=. Renamed from =test_a_seed_from_an_imported_recording_without_a_handoff_is_refused=, which record 22 added on 2026-12-05 (slice FM2-R22) to pin the opposite behaviour, a refusal; record 24 changed the behaviour and the name, so that entry is folded into this one. The record 22 half, =test_a_seed_takes_the_parents_handoff_from_its_recording_as_of_the_cut=, has its own entries above and passed in this run too.
+      description: Record 24: a recording the production importer converts from a Claude Code transcript carries the account-less handoff with empty facts, the seed plan takes it, and the seeded affinity is empty (no account, no exposure, no facts). Record 22, kept: a non-imported recording without a handoff is still refused with =no_account_handoff=. Renamed from =test_a_seed_from_an_imported_recording_without_a_handoff_is_refused=, which record 22 added on 2026-12-05 (slice FM2-R22) to pin the opposite behaviour, a refusal; record 24 changed the behaviour and the name, so that entry is folded into this one. The record 22 half, =test_a_seed_takes_the_parents_handoff_from_its_recording_as_of_the_cut=, has its own entries above and passed in this run too. The folded entry's negative control read: added after the implementation (the coordinator asked for it once the open question surfaced); its falsification is the mutation.
       status: passed
       falsifying_mutation: Mc, taking an empty affinity instead of refusing a recording without a handoff, fails the second ("a recording without an account handoff is refused")
       evidence: 2026-12-07, slice FM2-R23b, the working tree on =e73a21160e= (fm2-r23b): red (no frame 2) exit 100, left =None=; green in the 197 of 197; Mc exit 100 (in the 0 of 4 above).
@@ -2633,9 +2633,9 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: passing
       allowed_mocks: LLM API Proxy scenario mock for the LLM only
       negative_control: The same seed whose Read names a missing file records manager_seed_failed, forwards nothing and refuses the next turn
-    - test_name: just test-rust-package-focused llm-api-proxy --lib -E 'test(manager_seed_tests)'
+    - test_name: just test-rust-package-focused llm-api-proxy --lib -E 'test(manager_seed::tests)'
       file: crates/llm-api-proxy/src/manager_seed_tests.rs
-      description: Step selection from the request (first turn, step k results, retries, side requests), failure on an error or missing result or an absent tool or an interruption, hand-off then the fixed reply, strict id parsing, wire bytes stable and the stream reassembling to the JSON turn. The module's unit tests as one run (was named "seed script stage unit tests").
+      description: Step selection from the request (first turn, step k results, retries, side requests), failure on an error or missing result or an absent tool or an interruption, hand-off then the fixed reply, strict id parsing, wire bytes stable and the stream reassembling to the JSON turn. The module's unit tests as one run (was named "seed script stage unit tests"). The file is included as =mod tests= of =manager_seed= (=#[path = "manager_seed_tests.rs"]=), so its tests are named =manager_seed::tests::<fn>=.
       status: passing
 
     - test_name: e2e_fleet_proxy_plays_the_seed_for_the_real_claude_code
