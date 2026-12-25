@@ -1355,8 +1355,10 @@ its session's capture session.
 [crates/llm-api-proxy/tests/remote_account_selection.rs](../crates/llm-api-proxy/tests/remote_account_selection.rs),
 against the real `serve-remote` binary and simulated providers:
 
-- `twelve_sessions_spread_over_three_accounts_within_the_cap`: 12 sessions,
-  3 accounts, cap 4: four each; a 13th takes the load fallback.
+- `twelve_sessions_spread_over_three_accounts_within_the_cap`: 12 interactive
+  sessions, 3 accounts, cap 4, no 5-hour reading (bound 2): two each by
+  `policy`, then two each by `cap_override`; a 13th is still served,
+  `cap_override`.
 - `concurrent_openings_stay_within_the_cap`: the same 12 sessions opened at
   once still spread four each.
 - `a_session_keeps_its_account_across_requests_restart_and_continuations`:
@@ -1470,6 +1472,9 @@ The index of every decision is in
   book; `default-accounts` becomes a preference tier. Load never refuses
   (load fallback). Rationale: one default per agent concentrates every
   device on one account, and no rollover is possible without a choice.
+  _Amended by `OD-25` (2026-11-14):_ load never refuses an interactive
+  opening; an opening of another class that finds every account at its
+  bound is deferred (step 5).
 - **Q34. Affinity key and precedence.** _Resolved:_ named account, then the
   proxy's affinity record for `(agent, ah_session_id)`, then the device's
   `associated_account` hint, then selection. Rationale: the AH session id is
