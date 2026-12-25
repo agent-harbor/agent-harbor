@@ -1166,10 +1166,19 @@ in
           start, and a reload of that firewall does not remove it. If the rule
           cannot be loaded, or the unit stops, the hub does not run.
 
-          If that unit stops by itself (its process was killed, for example),
-          the hub stops with it and stays stopped: systemd restarts neither.
-          `systemctl start ah-fleet-hub.service`, run as root, starts both.
-          `journalctl -u ah-hub-proxy-address` shows why a rule was not loaded.
+          If that unit's process dies, the hub stops, and systemd starts both
+          again once the rule is loaded. If the process dies, or the rule
+          fails to load, several times within two minutes, the unit stays
+          failed and the hub down.
+          `journalctl -u ah-hub-proxy-address` shows why a rule was not loaded;
+          once that is fixed, run
+          `systemctl reset-failed ah-hub-proxy-address.service` and start the
+          hub.
+
+          Every start of the unit starts the hub too, also one the operator has
+          stopped. Stopping the unit keeps both down until the next boot or
+          `nixos-rebuild switch`; `systemctl start ah-fleet-hub.service` starts
+          both.
 
           What is not: whatever runs as nginx's user can use the address, other
           nginx virtual hosts included, and root can stop the unit, which stops
@@ -1457,6 +1466,15 @@ in
         assertion =
           !tlsCfg.enable || !(config.systemd.services.ah-fleet-hub.environment ? AH_MANAGED_CONFIG);
         message = "services.agent-harbor.fleet-hub.environment: AH_MANAGED_CONFIG would point the hub away from /etc/${managedConfigName}, which names the address of its proxy (tls.proxyAddress); add your settings to ${cfg.stateDir}/config.toml instead";
+      }
+      {
+        # The owner flag of `proxyAddressRules`. A container runs on the kernel
+        # of its host, which this configuration does not know.
+        assertion =
+          !tlsCfg.enable
+          || config.boot.isContainer
+          || lib.versionAtLeast config.boot.kernelPackages.kernel.version "5.12";
+        message = "services.agent-harbor.fleet-hub.tls.enable needs Linux 5.12 or newer: the rule that reserves tls.proxyAddress for nginx is an nftables table with an owner. boot.kernelPackages is Linux ${config.boot.kernelPackages.kernel.version}; choose a newer one";
       }
       {
         assertion = !tlsCfg.enable || tlsMode != "acme" || tlsCfg.publicDomain != null;
@@ -1815,7 +1833,20 @@ in
       # A restart then restarts the hub with it, where a separate stop and start
       # would leave the hub down in between.
       stopIfChanged = false;
+      # When the process dies, the hub stops (BindsTo=) and systemd starts this
+      # unit again, which brings the hub back once the rule is loaded. Wants=
+      # acts when this unit starts; Upholds= would start a hub the operator has
+      # stopped at once, while this unit just runs.
+      wants = [ "ah-fleet-hub.service" ];
+      # A rule that cannot be loaded takes about 11 s to fail
+      # (`proxyAddressCheck`); the unit then ends as failed instead of trying
+      # for ever. The hub's start, which Wants= requests with each retry,
+      # requests this unit too and counts as well: about three tries.
+      startLimitBurst = 5;
+      startLimitIntervalSec = 120;
       serviceConfig = {
+        Restart = "always";
+        RestartSec = 1;
         ExecStart = proxyAddressScript;
         ExecStartPost = proxyAddressCheck;
         # The prompts of interactive nft; its errors go to the journal.

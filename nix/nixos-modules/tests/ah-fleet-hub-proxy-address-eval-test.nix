@@ -13,11 +13,13 @@
 #   2. the managed configuration sets nothing else, so an operator's other
 #      `[webui]` keys keep their values;
 #   3. the hub is bound to and ordered after the unit that restricts the
-#      address, and nginx is ordered after it;
+#      address, nginx is ordered after it, and that unit is started again when
+#      its process dies and then starts the hub;
 #   4. without `tls.enable` none of this exists;
 #   5. the refusals: a backend nginx cannot reach from an IPv4 loopback address
-#      (`::1`, `localhost`), an unusable `tls.proxyAddress`, and an environment
-#      that points the hub away from the managed configuration.
+#      (`::1`, `localhost`), an unusable `tls.proxyAddress`, an environment that
+#      points the hub away from the managed configuration, and a kernel without
+#      nftables table owners.
 #
 # What it cannot show, and `ah-fleet-hub-proxy-address-test` (a VM) does: that
 # the hub and the kernel act on it.
@@ -149,6 +151,7 @@ let
         trusted = settings.webui.trusted-proxies or [ ];
         sources = sourceAddresses config;
         hub = config.systemd.services.ah-fleet-hub;
+        rule = config.systemd.services.ah-hub-proxy-address or { };
       in
       check (p "nginx has no location that proxies to the hub (the check is vacuous)") (sources != [ ])
       ++ check (p "the trusted addresses are not nginx's source address") (
@@ -169,6 +172,13 @@ let
       )
       ++ check (p "the hub is not bound to and ordered after that unit") (
         lib.elem ruleUnit hub.bindsTo && lib.elem ruleUnit hub.after
+      )
+      ++ check (p "that unit does not come back, and the hub with it, when its process dies") (
+        (rule.serviceConfig.Restart or "") == "always"
+        && lib.elem "ah-fleet-hub.service" (rule.wants or [ ])
+      )
+      ++ check (p "that unit starts a hub the operator has stopped") (
+        !(lib.elem "ah-fleet-hub.service" (rule.upholds or [ ]))
       )
       ++ check (p "nginx is not ordered after that unit") (
         lib.elem ruleUnit config.systemd.services.nginx.after
@@ -214,6 +224,41 @@ let
     );
   withTls = attrs: evaluate (lib.recursiveUpdate { tls.enable = true; } attrs) { };
 
+  # A kernel of which only the version is read; nothing is built. NixOS passes
+  # its patches with `kernel.override`, which has to keep the version.
+  onKernel =
+    version: hubAttrs: extra:
+    evaluate hubAttrs {
+      imports = [ extra ];
+      boot.kernelPackages = lib.mkForce (
+        pkgs.linuxPackages.extend (
+          _: previous:
+          let
+            kernel = previous.kernel // {
+              inherit version;
+              override = _: kernel;
+            };
+          in
+          {
+            inherit kernel;
+          }
+        )
+      );
+    };
+  kernelNeedle = "needs Linux 5.12 or newer";
+  accepted =
+    name: config:
+    check "kernel: ${name} was refused" (
+      !(lib.any (a: !a.assertion && lib.hasInfix kernelNeedle a.message) config.assertions)
+    );
+  kernelProblems =
+    refused "Linux 5.11.22" (onKernel "5.11.22" { tls.enable = true; } { }) kernelNeedle
+    ++ accepted "Linux 5.12" (onKernel "5.12" { tls.enable = true; } { })
+    ++ accepted "Linux 5.11.22 without tls" (onKernel "5.11.22" { } { })
+    ++ accepted "Linux 5.11.22 in a container" (
+      onKernel "5.11.22" { tls.enable = true; } { boot.isContainer = true; }
+    );
+
   refusalProblems =
     refused "a backend on ::1" (withTls { rest.host = "::1"; }) "set rest.host to 127.0.0.1"
     ++ refused "a backend on localhost" (withTls {
@@ -241,7 +286,8 @@ let
         ]
     );
 
-  evalProblems = configurationProblems ++ optionProblems ++ tlslessProblems ++ refusalProblems;
+  evalProblems =
+    configurationProblems ++ optionProblems ++ tlslessProblems ++ refusalProblems ++ kernelProblems;
 in
 pkgs.runCommand "ah-fleet-hub-proxy-address-eval-test"
   {

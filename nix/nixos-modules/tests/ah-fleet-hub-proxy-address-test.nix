@@ -17,7 +17,9 @@
 #     that flushes the whole ruleset;
 #   - an operator's `[webui]` keys keep their values, and a `trusted-proxies`
 #     among them does not widen the trust;
-#   - the hub runs only while the rule is loaded.
+#   - the hub runs only while the rule is loaded: it restarts with the rule's
+#     unit, comes back with it when the unit's process dies, and stays down when
+#     the unit is stopped or cannot load the rule.
 #
 # Machines: `hub` has the nftables firewall with `flushRuleset`, the setting
 # that deletes every other table on a reload; `iptableshub` has the default
@@ -143,6 +145,7 @@ pkgs.testers.runNixOSTest {
       PROBE_PORT = ${toString probePort}
       VOL = "${volume}"
       RULE = "ah-hub-proxy-address.service"
+      HUB_UNIT = "ah-fleet-hub.service"
       SIGN_IN = "/api/v1/auth/password/session"
       PASSWORD = "correct horse battery staple"
       WRONG = "not the password at all"
@@ -227,6 +230,30 @@ pkgs.testers.runNixOSTest {
 
       def hub_state(machine):
           return machine.succeed("systemctl show -p ActiveState --value ah-fleet-hub.service").strip()
+
+      def started(machine, unit):
+          """When the unit's main process started, in microseconds of uptime; 0 for none."""
+          return int(machine.succeed(
+              f"systemctl show -p ExecMainStartTimestampMonotonic --value {unit}"
+          ))
+
+      def hub_follows_the_rule(machine, action):
+          """`action` replaces the rule's process: a new hub starts after it."""
+          rule_before, hub_before = started(machine, RULE), started(machine, HUB_UNIT)
+          assert 0 < rule_before < hub_before, (rule_before, hub_before)
+          action()
+          machine.wait_until_succeeds(
+              f"test $(systemctl show -p ExecMainStartTimestampMonotonic --value {HUB_UNIT})"
+              f" -gt {hub_before} && systemctl is-active {HUB_UNIT} && systemctl is-active {RULE}",
+              timeout=120,
+          )
+          rule_after, hub_after = started(machine, RULE), started(machine, HUB_UNIT)
+          assert rule_before < rule_after < hub_after, (rule_before, rule_after, hub_after)
+          wait_for_hub(machine)
+          only_nginx_uses_the_address(machine)
+          got = sign_in(bob, HUB, PASSWORD)
+          expect(204, got, "bob signs in")
+          assert "secure" in cookie_attributes(got[1]), got[1]
 
       def wait_for_hub(machine):
           machine.wait_until_succeeds(
@@ -324,9 +351,27 @@ pkgs.testers.runNixOSTest {
           expect(204, got, "a local process signs in")
           assert "secure" not in cookie_attributes(got[1]), got[1]
 
-      with check("the hub stops when the rule is gone, and stays stopped"):
-          # The unit's process dies by itself, and the rule with it.
-          hub.execute(f"systemctl kill --signal=KILL {RULE}")
+      with check("a restart of the rule's unit restarts the hub behind it"):
+          hub_follows_the_rule(hub, lambda: hub.succeed(f"systemctl restart {RULE}"))
+
+      with check("when the rule's process dies, the hub comes back behind a new rule"):
+          hub_follows_the_rule(hub, lambda: hub.succeed(f"systemctl kill --signal=KILL {RULE}"))
+
+      with check("a hub the operator stopped stays stopped while the rule is loaded"):
+          hub.succeed(f"systemctl is-active {HUB_UNIT}")
+          try:
+              hub.succeed(f"systemctl stop {HUB_UNIT}")
+              time.sleep(5)
+              # `failed`: its process ended badly at the stop. It is down too.
+              assert hub_state(hub) in ("inactive", "failed"), hub_state(hub)
+              hub.succeed(f"systemctl is-active {RULE}")
+          finally:
+              # The next checks need a running hub, whatever this one found.
+              hub.succeed(f"systemctl start {HUB_UNIT}")
+              wait_for_hub(hub)
+
+      with check("the hub stops when the rule's unit is stopped, and stays stopped"):
+          hub.succeed(f"systemctl is-active {HUB_UNIT}", f"systemctl stop {RULE}")
           hub.wait_until_fails("systemctl is-active ah-fleet-hub.service", timeout=120)
           time.sleep(15)
           assert hub_state(hub) in ("inactive", "failed"), hub_state(hub)
@@ -353,6 +398,20 @@ pkgs.testers.runNixOSTest {
           assert state in ("inactive", "failed"), state
           assert not connects(iptableshub, "mallory", "127.0.0.1", REST_PORT), "the hub listens"
           iptableshub.succeed(f"journalctl -u {RULE} --no-pager | grep -q 'was not loaded'")
+          # It is tried again a few times and then stays failed, where an
+          # operator sees it.
+          iptableshub.wait_until_succeeds(f"systemctl is-failed {RULE}", timeout=180)
+          time.sleep(5)
+          iptableshub.succeed(f"systemctl is-failed {RULE}")
+          assert hub_state(iptableshub) in ("inactive", "failed"), hub_state(iptableshub)
+
+      # Not a finding of this test, but it must not go unseen either.
+      for machine in (hub, iptableshub):
+          _, dumps = machine.execute(
+              f"journalctl -u {HUB_UNIT} --no-pager -o short-monotonic | grep 'code=dumped'"
+          )
+          for line in dumps.splitlines():
+              print(f"HUB CRASHED on {machine.name}: {line}")
 
       assert not failures, "failed checks:\n" + "\n".join(failures)
     '';
