@@ -2454,7 +2454,7 @@ Serves: CRED-AREQ4, CRED-AREQ8.
 
 A forwarded login link or OTP is a **bearer credential**: anyone who could inject a forged login
 email or read the raw link could hijack a sign-in. The implementation enforces six mandatory
-controls:
+controls; a seventh, hosted custody, is planned and is marked ☐ below:
 
 - **Address secrecy and rotation:** `InboundAddress` tokens are 128-bit+ cryptographically random
   values, never logged in cleartext, and rotatable on demand (`InboundAddress::rotate`) or on
@@ -2480,10 +2480,17 @@ controls:
   account's pending login.
 - **Discard after use:** the raw message is never persisted and its buffer is wiped after
   dispatch. The extracted text of an accepted login mail is held, sealed under the deployment's
-  login mail key (`AH_INBOUND_LOGIN_MAIL_KEY`, which no database holds), in the server database
-  only until its request is consumed (deleted in the consuming transaction), closed, or expired
-  (deleted at the next login-mailbox operation); in memory it is wiped when dropped. The login
-  registry stores a SHA-256 of each token, never the token or the address.
+  login mail key (`AH_INBOUND_LOGIN_MAIL_KEY`, which no database holds) (on the hosted platform
+  it is sealed to the mailbox owner's public key instead: hosted custody, below), in the server
+  database only until its request is consumed (deleted in the consuming transaction), closed, or
+  expired (deleted at the next login-mailbox operation); in memory it is wiped when dropped. The
+  login registry stores a SHA-256 of each token, never the token or the address.
+- **Hosted custody** (☐ planned: the instance is not built yet): on the hosted platform the mailbox
+  runs in an attested AgentHarborOS instance that receives the mail itself and seals each held mail
+  to the owner's public key, so neither the platform's operators nor the cloud host can read a link
+  or code ([Platform-Login-and-Credential-Sync.md § Threat
+  model](Platform-Login-and-Credential-Sync.md#threat-model), [Communication-Channels.md § Email
+  Channel](Communication-Channels.md#email-channel)).
 - **Agent isolation:** Both `EmailLinkAuthenticator` and `ForwardingSetupSession` run inside the
   trusted credential broker outside the coding LLM agent's sandbox. A task coding agent never sees
   the inbound address, raw emails, or login links. The interactive Tier-2 setup agent's model
@@ -2604,7 +2611,8 @@ Runtime flow:
 4. The driver polls `take`. The replica serving the poll builds `EmailLinkAuthenticator` for the
    mailbox over `LoginMailboxes` and calls `resolve`. That replica takes the held mail and
    consumes the login in one transaction, audits the take, and returns the link or code to the
-   driver.
+   driver. On the hosted platform the replica returns the held mail still sealed to the owner's
+   public key, and the driver's client or executor opens it and extracts the link or code.
 5. The driver follows the link (or enters the code) in its own browser and seals the new soft
    credential, as in [Runtime Login-Link Flow](#runtime-login-link-flow). On timeout or failure
    it calls `close`.
@@ -2649,9 +2657,11 @@ browser in this flow.
   token and unregisters the previous one in one transaction. Mail to the old address is then
   `unknown_login_address`.
 - **Autonomy.** Registering a mailbox is the owner's explicit opt-in to the `PlusEmail` rung for
-  that account on this server. The take handler builds the authenticator with an `AutonomyPolicy`
-  that grants `PlusEmail` to that `mailbox_id` only. The client-side autonomy dial decides whether
-  a driver uses the channel at all.
+  that account on this server. On the hosted platform the client verifies the login-mail instance's
+  attestation before `setup` and refuses to register a mailbox with an instance that fails it (§
+  Threat Model and Security Invariants, hosted custody). The take handler builds the authenticator
+  with an `AutonomyPolicy` that grants `PlusEmail` to that `mailbox_id` only. The client-side
+  autonomy dial decides whether a driver uses the channel at all.
 
 ### REST API
 
@@ -2661,18 +2671,18 @@ configures inbound mailboxes (`mail-domain` or `address-template`). Otherwise ev
 convention of [REST-Service/API.md](REST-Service/API.md). Every response carries
 `Cache-Control: no-store`.
 
-| Method and path                                               | Body                     | Success                                                        | Notes                                                                                                                                                                      |
-| ------------------------------------------------------------- | ------------------------ | -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `POST /login-mailboxes`                                       | `{account, slug?}`       | `201 {account, slug, address, registeredAt}`                   | Mints and registers. `address` appears only here and in `rotate`. `409 login-mailbox-exists` if the account already has one; `409 login-mailbox-limit` at the per-user cap |
-| `GET /login-mailboxes`                                        | —                        | `200 [{account, slug, registeredAt, rotatedAt, pendingLogin}]` | Metadata only, never an address or token. `pendingLogin` is `{nonce, profile, expiresAt}` or `null`                                                                        |
-| `GET /login-mailboxes/{account}`                              | —                        | `200` (one item)                                               |                                                                                                                                                                            |
-| `POST /login-mailboxes/{account}/rotate`                      | —                        | `200 {account, slug, address, registeredAt}`                   | Closes any open pending login (held mail deleted)                                                                                                                          |
-| `DELETE /login-mailboxes/{account}`                           | —                        | `204`                                                          | Unregisters the address, closes the pending login, deletes the owner row, all in one transaction                                                                           |
-| `POST /login-mailboxes/{account}/pending-logins`              | `{profile, ttlSeconds?}` | `201 {nonce, profile, senderDomains, expiresAt}`               | Supersedes (closes) any other open login of the mailbox                                                                                                                    |
-| `POST /login-mailboxes/{account}/pending-logins/{nonce}/take` | —                        | `200 {nonce, senderDomain, link?, code?, consumedAt}`          | `204` while nothing is held yet. `410 pending-login-gone` once the login is consumed, closed, superseded or expired                                                        |
-| `DELETE /login-mailboxes/{account}/pending-logins/{nonce}`    | —                        | `204`                                                          | Close. `410` if it is no longer open                                                                                                                                       |
-| `GET /login-mailboxes/{account}/arrivals?since=`              | —                        | `200 [{arrivedAt, senderDomain, authenticated, outcome}]`      | M23 part T2A: the mailbox's arrival record since an RFC 3339 time (default 24 hours ago), metadata only; rows older than 24 hours are pruned                               |
-| `POST /login-mailboxes/{account}/activate`                    | the verification record  | `200` (the mailbox, `channelState: active`)                    | M23 part T2A: `pending-verification` -> `active` after the Tier-2 gate ([§ 5](#tier-2-scope-and-delivery-verification-gate)); `400`, `404`, `409` as there                 |
+| Method and path                                               | Body                     | Success                                                                                                                                                                                                                              | Notes                                                                                                                                                                      |
+| ------------------------------------------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /login-mailboxes`                                       | `{account, slug?}`       | `201 {account, slug, address, registeredAt}`                                                                                                                                                                                         | Mints and registers. `address` appears only here and in `rotate`. `409 login-mailbox-exists` if the account already has one; `409 login-mailbox-limit` at the per-user cap |
+| `GET /login-mailboxes`                                        | —                        | `200 [{account, slug, registeredAt, rotatedAt, pendingLogin}]`                                                                                                                                                                       | Metadata only, never an address or token. `pendingLogin` is `{nonce, profile, expiresAt}` or `null`                                                                        |
+| `GET /login-mailboxes/{account}`                              | —                        | `200` (one item)                                                                                                                                                                                                                     |                                                                                                                                                                            |
+| `POST /login-mailboxes/{account}/rotate`                      | —                        | `200 {account, slug, address, registeredAt}`                                                                                                                                                                                         | Closes any open pending login (held mail deleted)                                                                                                                          |
+| `DELETE /login-mailboxes/{account}`                           | —                        | `204`                                                                                                                                                                                                                                | Unregisters the address, closes the pending login, deletes the owner row, all in one transaction                                                                           |
+| `POST /login-mailboxes/{account}/pending-logins`              | `{profile, ttlSeconds?}` | `201 {nonce, profile, senderDomains, expiresAt}`                                                                                                                                                                                     | Supersedes (closes) any other open login of the mailbox                                                                                                                    |
+| `POST /login-mailboxes/{account}/pending-logins/{nonce}/take` | —                        | `200 {nonce, senderDomain, link?, code?, consumedAt}`; on the hosted platform `200 {nonce, senderDomain, sealedMail, consumedAt}`, where `sealedMail` is the held mail sealed to the owner's public key and `link`/`code` are absent | `204` while nothing is held yet. `410 pending-login-gone` once the login is consumed, closed, superseded or expired                                                        |
+| `DELETE /login-mailboxes/{account}/pending-logins/{nonce}`    | —                        | `204`                                                                                                                                                                                                                                | Close. `410` if it is no longer open                                                                                                                                       |
+| `GET /login-mailboxes/{account}/arrivals?since=`              | —                        | `200 [{arrivedAt, senderDomain, authenticated, outcome}]`                                                                                                                                                                            | M23 part T2A: the mailbox's arrival record since an RFC 3339 time (default 24 hours ago), metadata only; rows older than 24 hours are pruned                               |
+| `POST /login-mailboxes/{account}/activate`                    | the verification record  | `200` (the mailbox, `channelState: active`)                                                                                                                                                                                          | M23 part T2A: `pending-verification` -> `active` after the Tier-2 gate ([§ 5](#tier-2-scope-and-delivery-verification-gate)); `400`, `404`, `409` as there                 |
 
 - **Slug.** The slug defaults to the account name lowercased, with `_` mapped to `-`. The caller may
   override it within the `UserSlug` rules. A slug that would push the local part past 64 octets
@@ -2785,7 +2795,9 @@ or the code. Dispatch audit (`inbound_email_dispatch`) is unchanged.
   types redact them in `Debug`, tracing spans carry `mailbox_id` only, and no request-body or
   response-body logging covers these routes.
 - The link or code is returned only by `take`, only to the owner, and only once: the take consumes
-  the login in the same transaction. The CLI prints it only with `--reveal`.
+  the login in the same transaction. The CLI prints it only with `--reveal`. On the hosted
+  platform `take` returns the held mail still sealed to the owner's public key, and the owner's
+  client or executor opens it.
 - What a mailbox accepts is fixed by product or deployment profiles, never by a client. It accepts
   mail only while one owner-initiated login is open, for at most 15 minutes.
 - An opaque, deployment-unique `mailbox_id` keys every tenant-less row, so no account name
