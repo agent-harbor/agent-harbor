@@ -2467,8 +2467,11 @@ The handoff source is an immutable, content-addressed
 For a current-head operation, AH first quiesces acceptance of new agent effects,
 drains the recorder/uploader until the durable AHR sink acknowledges the cut,
 captures the filesystem at the same fence, and commits the checkpoint before
-stopping or replacing the source. It checkpoints an append-only prefix; it does
-not falsely finalize the logical session's ongoing AHR recording. A historical
+stopping or replacing the source. It checkpoints an append-only prefix and
+finalizes only the source's recording segment, never the logical session's
+recording: a target that continues the same session appends to its next segment,
+and a target that is a new session starts its own segment 1
+([Auto-Daemonization.md § AHR streaming upstream](Auto-Daemonization.md#ahr-streaming-upstream) item 3). A historical
 fork reuses or creates the equivalent checkpoint at the selected moment.
 
 The target is reconstructed from the checkpoint's canonical AHR content. A
