@@ -16,6 +16,15 @@ use ah_mux_core::{
     CommandOptions, Multiplexer, MuxError, PaneId, SplitDirection, WindowId, WindowOptions,
 };
 
+/// `value` as a Vim script expression.
+///
+/// Only a quote is special in Vim's literal strings, but a line of a script
+/// ends at a newline, so newlines come from strings of the other kind.
+fn vim_string(value: &str) -> String {
+    let literal = value.replace('\'', "''").replace('\n', r#"' . "\n" . '"#);
+    format!("'{literal}'")
+}
+
 /// Vim multiplexer implementation supporting both Vim and Neovim
 #[derive(Debug)]
 pub struct VimMultiplexer {
@@ -176,14 +185,17 @@ impl Multiplexer for VimMultiplexer {
         let mut script = format!(
             r#"
 tabnew
-file {}
+execute 'file' fnameescape({})
 "#,
-            title
+            vim_string(title)
         );
 
         if let Some(cwd) = opts.cwd {
             debug!("Setting working directory to: {}", cwd.display());
-            script.push_str(&format!("cd {}\n", cwd.to_string_lossy()));
+            script.push_str(&format!(
+                "call chdir({})\n",
+                vim_string(&cwd.to_string_lossy())
+            ));
         }
 
         self.execute_vimscript(&script)?;
@@ -223,7 +235,18 @@ file {}
         _opts: &CommandOptions,
     ) -> Result<(), MuxError> {
         debug!("Running command in Vim pane {}: {}", _pane, cmd);
-        let script = format!("terminal {}\n", cmd);
+        // `:terminal` would read `%`, `#` and `<cword>` as names of files.
+        let cmd = vim_string(cmd);
+        let script = if self.use_neovim {
+            format!(
+                "call nvim_cmd({{'cmd': 'terminal', 'args': [{cmd}], \
+                 'magic': {{'file': v:false, 'bar': v:false}}}}, {{}})\n"
+            )
+        } else {
+            // Unlike Neovim's, Vim's `:terminal` starts a program without a
+            // shell, which would leave the quotes in its arguments.
+            format!("call term_start([&shell] + split(&shellcmdflag) + [{cmd}])\n")
+        };
         self.execute_vimscript(&script)?;
         info!("Command executed in pane {}", _pane);
         Ok(())
@@ -235,10 +258,7 @@ file {}
         // For Vim/Neovim, we can use chansend to send text to terminal buffers
         // This is a simplified version - in practice, we'd need to track terminal buffer IDs
         if self.use_neovim {
-            let script = format!(
-                "call chansend(b:terminal_job_id, \"{}\")\n",
-                text.escape_default()
-            );
+            let script = format!("call chansend(b:terminal_job_id, {})\n", vim_string(text));
             self.execute_vimscript(&script)?;
             info!("Text sent to pane {}", _pane);
             Ok(())

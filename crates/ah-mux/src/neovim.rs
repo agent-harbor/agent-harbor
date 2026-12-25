@@ -14,6 +14,27 @@ use ah_mux_core::{
     CommandOptions, Multiplexer, MuxError, PaneId, SplitDirection, WindowId, WindowOptions,
 };
 
+/// `value` as a Lua string, by the rules of `string.format("%q")`. A newline
+/// is written as `\n`, because the code is one Ex command.
+fn lua_string(value: &str) -> String {
+    let escaped = value
+        .replace('\\', r"\\")
+        .replace('"', r#"\""#)
+        .replace('\n', r"\n")
+        .replace('\r', r"\r");
+    format!("\"{escaped}\"")
+}
+
+/// Lua code that runs an Ex command with one argument, which is taken as it
+/// is: `%`, `#` and `|` in it are not special.
+fn ex_command(command: &str, argument: &str) -> String {
+    format!(
+        "vim.api.nvim_cmd({{ cmd = \"{command}\", args = {{ {} }}, \
+         magic = {{ file = false, bar = false }} }}, {{}})",
+        lua_string(argument)
+    )
+}
+
 /// Neovim multiplexer implementation with RPC support
 #[derive(Debug)]
 pub struct NeovimMultiplexer;
@@ -122,9 +143,9 @@ impl Multiplexer for NeovimMultiplexer {
         let lua_code = format!(
             r#"
 vim.cmd("tabnew")
-vim.cmd("file {}")
+{}
 "#,
-            title
+            ex_command("file", title)
         );
 
         self.execute_lua(&lua_code)?;
@@ -164,7 +185,7 @@ vim.cmd("file {}")
         _opts: &CommandOptions,
     ) -> Result<(), MuxError> {
         debug!("Running command in Neovim pane {}: {}", _pane, cmd);
-        let lua_code = format!(r#"vim.cmd("terminal {}")"#, cmd);
+        let lua_code = ex_command("terminal", cmd);
         self.execute_lua(&lua_code)?;
         info!("Command executed in pane {}", _pane);
         Ok(())
@@ -177,10 +198,10 @@ vim.cmd("file {}")
         let lua_code = format!(
             r#"
 if vim.b.terminal_job_id then
-    vim.fn.chansend(vim.b.terminal_job_id, "{}")
+    vim.fn.chansend(vim.b.terminal_job_id, {})
 end
 "#,
-            text
+            lua_string(text)
         );
 
         self.execute_lua(&lua_code)?;
