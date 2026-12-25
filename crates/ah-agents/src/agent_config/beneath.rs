@@ -1379,11 +1379,9 @@ mod sys {
         pub fn remove_empty_dir(&self, name: &OsStr) -> Result<(), DeliveryError> {
             let path = self.path.join(name);
             refuse_link(&path)?;
-            match std::fs::read_dir(&path) {
-                Ok(mut entries) if entries.next().is_none() => {
-                    std::fs::remove_dir(&path).map_err(|error| io_error(path, error))
-                }
-                Ok(_) => Ok(()),
+            match std::fs::read_dir(&path).map(|mut entries| entries.next().is_none()) {
+                Ok(true) => std::fs::remove_dir(&path).map_err(|error| io_error(path, error)),
+                Ok(false) => Ok(()),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(error) => Err(io_error(path, error)),
             }
