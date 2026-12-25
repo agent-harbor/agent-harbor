@@ -2816,6 +2816,9 @@ mod tests {
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", home.path())
+            // The script calls tmux: no server is there, and the user's is not
+            // reached.
+            .env("TMUX_TMPDIR", home.path())
             .status()
             .expect("run the launcher script");
         let seen = std::fs::read_to_string(&out).unwrap_or_default();
