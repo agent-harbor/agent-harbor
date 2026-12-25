@@ -701,7 +701,10 @@ that fails or panics costs only its own recipient:
   mail); any other server seals with a key of its own process, which suffices
   for one process on SQLite (held mail then does not outlive a restart, and its
   login expires); when inbound mailboxes are configured it logs a warning
-  naming the variable at startup. A held mail that does not open with the
+  naming the variable at startup. On the hosted platform no server holds
+  login mail under this key: the login-mail instance (§ Adapters) seals each
+  held mail to the mailbox owner's X25519 public key, and only the owner's
+  client or executor opens it. A held mail that does not open with the
   server's key is left in place and expires with its login; until then the
   account's authenticator reports the key mismatch instead of taking a later
   held mail of the same account.
@@ -770,6 +773,17 @@ message so that a retry or a replay deduplicates, and posts it to the inbound
 message API. It deletes the stored copy on `202` and keeps it on `401`, `403`,
 `404` or exhausted retries, which go to a failure queue for replay. The
 implementation lives in the `agent-harbor/infra` repository.
+
+Login mail is the exception: SES never receives it. The hosted login-mail
+domain's MX is the AgentHarborOS login-mail instance, an attested confidential
+VM ([Sensitive-Store-Key-Custody.md § An AgentHarborOS confidential VM as holder](Sensitive-Store-Key-Custody.md#an-agentharboros-confidential-vm-as-holder)).
+It terminates SMTP itself (STARTTLS ends inside the TEE, and an MTA-STS policy
+in `enforce` mode makes senders require TLS to it), runs the login-mail steps
+of the pipeline (DKIM and DMARC, correlation, extraction) inside the instance,
+and seals each held mail to its owner's public key (§ "Held mail is
+encrypted"). Apart from the owner's own client or executor, which opens it,
+nothing outside the instance sees a login link or code in the clear
+([Platform-Login-and-Credential-Sync.md § Threat model](Platform-Login-and-Credential-Sync.md#threat-model)).
 
 Cloudflare Email Routing does not fit the hosted shape: its rules match either
 one literal address or, with the catch-all, every address of the zone, and the
