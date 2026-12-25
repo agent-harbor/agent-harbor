@@ -1085,16 +1085,22 @@ It is attributed to no capture session and to no device. Its outcome:
 
 - **`refused`**: a `401` or `403` that is the organization refusal
   (`is_organization_refusal`). The mark stays; the record counts the check.
-- **`restored`**: a status below 400, or a `429` that is not the refusal
-  (the provider authenticated the account and answered with a limit). The
-  mark ends with the recovery cause `recheck` at once: the account is
-  selectable again (a `429` marks it limited as any limit does), and the
-  proxy logs `account_recovered` (reason `recheck`) with the episode's
-  duration.
-- **`inconclusive`**: anything else (another `401`/`403`, a `5xx`, a
-  timeout, a credential the proxy cannot load or refresh). The mark stays;
-  the next check runs at the next interval. A check never refreshes the
-  stored login beyond what a request on it would.
+- **`restored`** (🚧 proposed, [issue](../issues/2026-12-25-an-organization-refusal-re-check-ends-the-mark-on-a-redirect-or-after-a-newer-refusal.org)):
+  a `2xx` from the Messages API, or a `429` whose headers or body identify
+  the account's own usage limit (the provider authenticated the account and
+  answered with its limit). The mark ends with the recovery cause `recheck`
+  at once: the account is selectable again (a `429` marks it limited as any
+  limit does), and the proxy logs `account_recovered` (reason `recheck`)
+  with the episode's duration.
+- **`inconclusive`**: anything else (a `3xx`, a `429` that names no limit of
+  the account, another `401`/`403`, a `5xx`, a timeout, a credential the
+  proxy cannot load or refresh). The mark stays; the next check runs at the
+  next interval. A check never refreshes the stored login beyond what a
+  request on it would.
+
+🚧 Proposed (the same issue): a check whose request started before the
+account's latest refusal (`unhealthy_at_ms`) ends nothing, whatever it
+answered: the later refusal is the newer evidence.
 
 The proxy looks for checks that fall due every 30 seconds, so a check starts
 at most that late; it goes to the host the proxy routes `api.anthropic.com`
