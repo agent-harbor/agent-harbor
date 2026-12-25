@@ -109,7 +109,9 @@ the server performs the executor management.
 
 1. **Flush AHR to the server (block until acked).** The local recorder/uploader force-drains
    the event spool to `POST /api/v1/sessions/{id}/recording/append` and the command **blocks
-   until the server's `acknowledged_seq` covers all frames** (then `recording/finalize`). This
+   until the server's `acknowledged_seq` covers all frames** (then it finalizes the source's
+   recording segment, `recording/finalize` with `end: "segment"`; the target opens the session's
+   next segment under the same id, [Auto-Daemonization.md § AHR streaming upstream](Auto-Daemonization.md#ahr-streaming-upstream)). This
    guarantees the server holds the session's complete history before any handoff. (The
    append/ack/finalize pipeline and resumable uploader exist; the synchronous
    flush-and-block-until-acked trigger is the new piece.) At this **migration fence** the
@@ -269,7 +271,7 @@ everything already present.
 
 | Step                              | Reused primitive                                                                                                                                                                                             |
 | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Flush AHR                         | event spool → `POST /recording/append` → ack → `finalize`; resumable uploader (`ah-daemon`)                                                                                                                  |
+| Flush AHR                         | event spool → `POST /recording/append` → ack → segment `finalize`; resumable uploader (`ah-daemon`)                                                                                                          |
 | Provision target                  | durable instance leases + the provisioning orchestrator (`instance_leases`, `executor_orchestrator`)                                                                                                         |
 | Snapshot identity & presence-skip | content-addressed snapshot store: BLAKE3 canonical Merkle `SnapshotId` / `AgentHarborFsSnapshotIdentifier`, `BlobStore::has_blob`, verified import/prefetch (`agentharborfs-cas`, `agentharborfs_snapshots`) |
 | Working-tree transfer             | VCS workspace-delta compute/apply + `POST /api/v1/delta/apply`; clean-clone materialization (`ah-starting-point`)                                                                                            |
