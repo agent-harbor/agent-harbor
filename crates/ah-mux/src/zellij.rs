@@ -1814,9 +1814,9 @@ impl TestMultiplexer for ZellijMultiplexer {
 #[cfg(all(test, not(windows)))]
 #[allow(clippy::disallowed_methods)]
 mod tests {
-    use ah_process_output::ReliableOutput;
     use ci_skip_tracker::{skip_in_ci, skip_void};
     use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
     use std::{env, thread, time::Duration};
 
     use super::*;
@@ -1867,7 +1867,8 @@ mod tests {
         }
     }
 
-    /// Set up an isolated Zellij socket directory for a test.
+    /// Set up an isolated Zellij socket directory for a test. The test's
+    /// servers inherit an environment with only what they need.
     ///
     /// Sets `ZELLIJ_TEST_SOCKET_DIR` in the current process so that all
     /// subsequent `zellij_command()` calls target the isolated server, and
@@ -1891,67 +1892,70 @@ mod tests {
         // directory.
         let socket_dir = format!("/tmp/zt-{}-{}", std::process::id(), counter);
         let _ = std::fs::create_dir_all(&socket_dir);
+        crate::test_env::basic_environment::keep_only_basic_variables();
+        // Not the user's shell with its configuration.
+        std::env::set_var("SHELL", "/bin/sh");
         // Set in current process so zellij_command() picks it up.
         std::env::set_var("ZELLIJ_TEST_SOCKET_DIR", &socket_dir);
-        ZellijTestServers {
-            socket_dir: Some(socket_dir),
-        }
+        ZellijTestServers { socket_dir }
     }
 
-    /// Stops, when dropped, every `zellij --server` this test process started.
-    ///
-    /// `delete-session --force` (what [`kill_zellij_session`] runs) is a CLI
-    /// request the server may not get to on a loaded machine, and a test that
-    /// panics never reaches it; either way the server stayed behind. The
-    /// servers a test starts are found by their socket path: every one of
-    /// them binds under a socket directory named after this process
-    /// (`/tmp/zt-<pid>-<n>` from [`setup_test_socket_dir`], `/tmp/zt-<pid>`,
-    /// or `/tmp/zt-nx-<pid>` under nextest, see `resolve_zellij_socket_dir`),
-    /// so no server of the user's, or of another test process, is ever
-    /// matched. The zellij tests are `file_serial`, so no other test of this
-    /// process has a server running meanwhile. They are stopped by PID
-    /// (SIGTERM, then SIGKILL), never by name.
-    #[must_use = "the servers are stopped when the guard is dropped"]
+    /// Ends, when dropped, the zellij servers of one test, also of a test that
+    /// panics, and removes their socket directory.
+    #[must_use = "the servers are ended when the guard is dropped"]
     struct ZellijTestServers {
-        /// The socket directory to remove once its servers are gone.
-        socket_dir: Option<String>,
-    }
-
-    impl ZellijTestServers {
-        /// A guard for a test that starts servers without
-        /// [`setup_test_socket_dir`] (an auto-created session, which binds
-        /// under the nextest socket directory).
-        fn of_this_process() -> Self {
-            Self { socket_dir: None }
-        }
+        socket_dir: String,
     }
 
     impl Drop for ZellijTestServers {
         fn drop(&mut self) {
-            let pids = own_zellij_server_pids();
-            for &pid in &pids {
-                // SAFETY: `kill` takes no pointers; the PID is a server this
-                // process started (see the type's documentation).
-                unsafe {
-                    libc::kill(pid, libc::SIGTERM);
-                }
-            }
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let mut remaining = pids;
-            while !remaining.is_empty() && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(100));
-                remaining.retain(|pid| process_alive(*pid));
-            }
-            for pid in remaining {
-                // SAFETY: as above.
-                unsafe {
-                    libc::kill(pid, libc::SIGKILL);
-                }
-            }
-            if let Some(dir) = &self.socket_dir {
-                let _ = std::fs::remove_dir_all(dir);
-            }
+            end_zellij_servers(&self.socket_dir);
         }
+    }
+
+    /// The sockets of the sessions under `socket_dir`. zellij keeps them in a
+    /// subdirectory named after its protocol version.
+    fn zellij_sockets(socket_dir: &str) -> Vec<PathBuf> {
+        use std::os::unix::fs::FileTypeExt;
+
+        let entries = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten();
+        entries(Path::new(socket_dir))
+            .flat_map(|version| entries(&version.path()).collect::<Vec<_>>())
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_socket()))
+            .map(|entry| entry.path())
+            .collect()
+    }
+
+    /// The pid of the server listening on `socket`, or `None` if none does.
+    fn zellij_server_pid(socket: &Path) -> Option<libc::pid_t> {
+        use std::os::fd::AsRawFd;
+
+        #[cfg(target_os = "linux")]
+        let (level, option) = (libc::SOL_SOCKET, libc::SO_PEERCRED);
+        #[cfg(target_os = "linux")]
+        // SAFETY: `ucred` is three integers, for which zero is a value.
+        let mut peer: libc::ucred = unsafe { std::mem::zeroed() };
+        #[cfg(target_os = "macos")]
+        let (level, option) = (libc::SOL_LOCAL, libc::LOCAL_PEERPID);
+        #[cfg(target_os = "macos")]
+        let mut peer: libc::pid_t = 0;
+
+        let stream = std::os::unix::net::UnixStream::connect(socket).ok()?;
+        let mut length = std::mem::size_of_val(&peer) as libc::socklen_t;
+        // SAFETY: the descriptor is open, and `peer` and `length` describe a
+        // buffer of the option's type.
+        let status = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                level,
+                option,
+                std::ptr::from_mut(&mut peer).cast(),
+                &mut length,
+            )
+        };
+        #[cfg(target_os = "linux")]
+        let peer = peer.pid;
+        (status == 0 && peer > 1).then_some(peer)
     }
 
     /// Whether `pid` still exists (and is not a zombie we could reap: the
@@ -1961,71 +1965,141 @@ mod tests {
         unsafe { libc::kill(pid, 0) == 0 }
     }
 
-    /// The PIDs of the `zellij --server <socket>` processes whose socket lies
-    /// under a socket directory named after this process.
-    fn own_zellij_server_pids() -> Vec<libc::pid_t> {
-        let pid = std::process::id();
-        let prefixes = [
-            format!("/tmp/zt-{pid}-"),
-            format!("/tmp/zt-{pid}/"),
-            format!("/tmp/zt-nx-{pid}/"),
-        ];
-        // `ps` rather than `/proc`, so this also works on macOS.
-        // SAFETY: `getuid` takes no arguments and cannot fail.
-        let uid = unsafe { libc::getuid() };
-        let Ok(output) = std::process::Command::new("ps")
-            .args(["-U", &uid.to_string(), "-o", "pid=", "-o", "args="])
-            .reliable_output()
-        else {
-            return Vec::new();
-        };
-        parse_own_zellij_servers(&String::from_utf8_lossy(&output.stdout), &prefixes)
-    }
+    /// End every session under `socket_dir` through zellij, wait for their
+    /// servers to exit, and remove the directory. A server that does not obey
+    /// is signalled while its socket still names it.
+    fn end_zellij_servers(socket_dir: &str) {
+        let servers: Vec<(PathBuf, libc::pid_t)> = zellij_sockets(socket_dir)
+            .into_iter()
+            .filter_map(|socket| zellij_server_pid(&socket).map(|pid| (socket, pid)))
+            .collect();
+        for (socket, _) in &servers {
+            let session = socket.file_name().unwrap_or_default();
+            // Shows that the test had a real server.
+            eprintln!("ending the zellij session {}", session.display());
+            let mut command = Command::new("zellij");
+            command
+                .env("ZELLIJ_SOCKET_DIR", socket_dir)
+                .arg("delete-session")
+                .arg(session)
+                .arg("--force");
+            let _ = zellij_output(command, "delete-session --force");
+        }
 
-    /// The PIDs in a `ps -o pid= -o args=` listing that run `zellij --server`
-    /// on a socket starting with one of `prefixes`.
-    fn parse_own_zellij_servers(listing: &str, prefixes: &[String]) -> Vec<libc::pid_t> {
-        listing
-            .lines()
-            .filter_map(|line| {
-                let line = line.trim_start();
-                let (pid, args) = line.split_once(char::is_whitespace)?;
-                let mut words = args.split_whitespace();
-                let program = words.next()?;
-                if program.rsplit('/').next() != Some("zellij") {
-                    return None;
-                }
-                let socket = words.skip_while(|word| *word != "--server").nth(1)?;
-                prefixes
-                    .iter()
-                    .any(|prefix| socket.starts_with(prefix.as_str()))
-                    .then(|| pid.parse().ok())
-                    .flatten()
+        let all_exit_within = |timeout| {
+            poll_until(timeout, || {
+                (!servers.iter().any(|(_, pid)| process_alive(*pid))).then_some(())
             })
-            .collect()
+            .is_some()
+        };
+        for signal in [libc::SIGTERM, libc::SIGKILL] {
+            if all_exit_within(Duration::from_secs(5)) {
+                break;
+            }
+            for (socket, pid) in &servers {
+                if zellij_server_pid(socket) == Some(*pid) {
+                    // SAFETY: `kill` takes no pointers; the pid is that of the
+                    // server that has just accepted a connection.
+                    unsafe { libc::kill(*pid, signal) };
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(socket_dir);
     }
 
-    /// Only servers on this process's socket directories are matched.
+    /// The cleanup of one test's servers leaves a server alone that runs
+    /// under another socket directory.
     #[test]
-    #[serial_test::parallel(env)]
-    fn test_own_zellij_servers_are_matched_by_socket_dir() {
-        let prefixes = ["/tmp/zt-42-".to_string(), "/tmp/zt-nx-42/".to_string()];
-        let listing = "\
-            100 /nix/store/x-zellij/bin/zellij --server /tmp/zt-42-0/contract_version_1/s\n\
-            101 zellij --server /tmp/zt-nx-42/contract_version_1/t\n\
-            102 zellij --server /tmp/zt-420-0/contract_version_1/other-process\n\
-            103 zellij --server /run/user/1000/zellij/contract_version_1/users-own\n\
-            104 zellij attach --create-background /tmp/zt-42-0\n\
-            105 vim --server /tmp/zt-42-0/not-zellij\n";
-        assert_eq!(parse_own_zellij_servers(listing, &prefixes), vec![100, 101]);
+    #[serial_test::serial(env)]
+    #[serial_test::file_serial]
+    fn test_cleanup_leaves_servers_of_other_directories_running() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        skip_in_ci!("zellij not available in CI environment");
+
+        // The same name: only the directory tells the sessions apart.
+        let name = format!("test-cleanup-{}", std::process::id());
+        let (_, other) = start_zellij_session(&name).expect("zellij is required");
+        let (_, own) = start_zellij_session(&name).expect("zellij is required");
+        let own_dir = own.socket_dir.clone();
+        let pid_in = |socket_dir: &str| {
+            zellij_sockets(socket_dir).iter().find_map(|socket| zellij_server_pid(socket))
+        };
+        let other_pid = pid_in(&other.socket_dir).expect("the other server");
+        let own_pid = pid_in(&own_dir).expect("the test's server");
+        assert_ne!(own_pid, other_pid);
+
+        drop(own);
+        assert!(!process_alive(own_pid), "the test's server was not ended");
+        assert!(!Path::new(&own_dir).exists());
+        assert_eq!(
+            pid_in(&other.socket_dir),
+            Some(other_pid),
+            "the other server was ended"
+        );
     }
 
-    /// Clean up the isolated Zellij socket directory for a test.
+    /// A pane's shell inherits only the variables a test's servers need.
+    #[test]
+    #[serial_test::serial(env)]
+    #[serial_test::file_serial]
+    fn test_servers_inherit_only_basic_variables() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        skip_in_ci!("zellij not available in CI environment");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shell = dir.path().join("shell");
+        ah_test_process_tree::write_executable(
+            &shell,
+            format!(
+                "#!/bin/sh\ncd '{}' || exit\n\
+                 [ -z \"${{AH_CANARY+x}}\" ] || : >leaked\n: >started\nexec sleep 60\n",
+                dir.path().display()
+            ),
+        )
+        .expect("write the shell");
+        crate::test_env::basic_environment::set_canary();
+        let name = format!("test-variables-{}", std::process::id());
+        let _servers = setup_test_socket_dir(&name);
+        env::set_var("SHELL", &shell);
+        let mut command = zellij_command();
+        command.args(["attach", "--create-background", &name]);
+        let started = zellij_output(command, "attach --create-background");
+        assert!(started.is_ok_and(|output| output.status.success()));
+        poll_until(Duration::from_secs(60), || {
+            dir.path().join("started").exists().then_some(())
+        })
+        .expect("the pane's shell started");
+        assert!(!dir.path().join("leaked").exists());
+    }
+
+    /// A test that panics leaves no server behind.
+    #[test]
+    #[serial_test::serial(env)]
+    #[serial_test::file_serial]
+    fn test_a_panicking_test_leaves_no_server_running() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        skip_in_ci!("zellij not available in CI environment");
+
+        let name = format!("test-panic-{}", std::process::id());
+        let server = std::sync::Mutex::new(None);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (_, servers) = start_zellij_session(&name).expect("zellij is required");
+            let pid = zellij_sockets(&servers.socket_dir)
+                .iter()
+                .find_map(|socket| zellij_server_pid(socket));
+            *server.lock().expect("lock") = pid.map(|pid| (pid, servers.socket_dir.clone()));
+            panic!("simulated test failure");
+        }));
+        assert!(result.is_err());
+        let (pid, socket_dir) = server.into_inner().expect("lock").expect("a server ran");
+        assert!(!process_alive(pid), "the server was not ended");
+        assert!(!Path::new(&socket_dir).exists());
+    }
+
+    /// End the test's servers and clean up its isolated socket directory.
     fn cleanup_test_socket_dir() {
         if let Ok(dir) = std::env::var("ZELLIJ_TEST_SOCKET_DIR") {
-            let _ = std::fs::remove_dir_all(&dir);
-        } else if std::env::var("NEXTEST").is_ok() {
-            let _ = std::fs::remove_dir_all(nextest_zellij_socket_dir());
+            end_zellij_servers(&dir);
         }
         std::env::remove_var("ZELLIJ_TEST_SOCKET_DIR");
     }
@@ -2034,7 +2108,8 @@ mod tests {
     ///
     /// Automatically sets up an isolated socket directory so the test session
     /// never interacts with the user's running Zellij instance.
-    /// Returns None if Zellij is not available or fails to start.
+    /// Returns None only where zellij is not installed (and on Windows). An
+    /// installed zellij whose session does not start or appear fails the test.
     fn start_zellij_session(name: &str) -> Option<(String, ZellijTestServers)> {
         #[cfg(windows)]
         {
@@ -2045,101 +2120,108 @@ mod tests {
         // Set up isolation BEFORE any zellij commands
         let servers = setup_test_socket_dir(name);
 
-        // 1) Check if zellij is runnable at all
         let mut version_command = zellij_command();
         version_command.arg("--version");
-        let version_output = zellij_output(version_command, "--version").ok()?;
-        debug!(
-            "zellij --version: status={:?}, stdout={}, stderr={}",
-            version_output.status,
-            String::from_utf8_lossy(&version_output.stdout),
-            String::from_utf8_lossy(&version_output.stderr),
-        );
-        if !version_output.status.success() {
-            error!("zellij --version failed, treating zellij as unavailable");
-            cleanup_test_socket_dir();
-            return None;
+        match zellij_output(version_command, "--version") {
+            Ok(output) => assert!(
+                output.status.success(),
+                "zellij --version: {}",
+                output.status
+            ),
+            Err(MuxError::NotAvailable(_)) => {
+                cleanup_test_socket_dir();
+                return None;
+            }
+            Err(error) => panic!("{error}"),
         }
 
-        // 2) Start a detached background session. This is the same
+        // Start a detached background session. This is the same
         // no-controlling-terminal creation path used by production
         // auto-create operations, and avoids racing an interactive Zellij
         // client that was spawned without a PTY.
         let mut start_command = zellij_command();
         start_command.args(["attach", "--create-background", name]);
-        let start_output = zellij_output(start_command, "attach --create-background");
-
-        match start_output {
-            Ok(output) if output.status.success() => {
-                debug!("zellij background session '{}' created", name);
-            }
-            Ok(output) => {
-                error!(
-                    "zellij attach --create-background '{}' failed: status={:?}, stdout={}, stderr={}",
-                    name,
-                    output.status,
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr),
-                );
-                cleanup_test_socket_dir();
-                return None;
-            }
-            Err(e) => {
-                error!("Failed to start zellij session '{}': {}", name, e);
-                cleanup_test_socket_dir();
-                return None;
-            }
-        }
-
-        // 3) Verify the session exists by listing sessions
-        // Try multiple times with delays as session creation might take time
-        for attempt in 1..=5 {
-            thread::sleep(Duration::from_millis(300));
-
-            let mut list_command = zellij_command();
-            list_command.arg("list-sessions");
-            let ls_output = zellij_output_with_timeout(
-                list_command,
-                "list-sessions",
-                ZELLIJ_SESSION_PROBE_TIMEOUT,
-            )
-            .ok()?;
-            debug!(
-                "zellij list-sessions (attempt {}): status={:?}, stdout={}, stderr={}",
-                attempt,
-                ls_output.status,
-                String::from_utf8_lossy(&ls_output.stdout),
-                String::from_utf8_lossy(&ls_output.stderr),
-            );
-
-            if !ls_output.status.success() {
-                error!("`zellij list-sessions` failed, treating zellij as unavailable");
-                cleanup_test_socket_dir();
-                return None;
-            }
-
-            let stdout = String::from_utf8_lossy(&ls_output.stdout);
-            for line in stdout.lines() {
-                if line.contains(name) {
-                    debug!("Found session '{}' in list-sessions output", name);
-                    return Some((name.to_string(), servers));
-                }
-            }
-
-            if attempt < 5 {
-                debug!(
-                    "Session '{}' not found yet (attempt {}), retrying...",
-                    name, attempt
-                );
-            }
-        }
-
-        error!(
-            "zellij session '{}' not found in `zellij list-sessions` output after 5 attempts, treating as unavailable",
-            name
+        let output = zellij_output(start_command, "attach --create-background")
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert!(
+            output.status.success(),
+            "zellij attach --create-background '{name}': {}; stderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
         );
-        cleanup_test_socket_dir();
-        None
+
+        // A listing may fail, time out or lack the session at first.
+        if let Err(error) = ZellijMultiplexer.wait_for_session_ready(name) {
+            let mut command = zellij_command();
+            command.args(["list-sessions", "--short"]);
+            let last = zellij_output(command, "list-sessions --short").map(|output| {
+                let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+                (output.status, stderr)
+            });
+            panic!("{error}; now: {last:?}");
+        }
+        Some((name.to_string(), servers))
+    }
+
+    /// Put a stand-in `zellij` first on `PATH`: a shell script whose body
+    /// starts with `script`. The directory it is in.
+    fn put_stand_in_first(script: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        ah_test_process_tree::write_executable(
+            dir.path().join("zellij"),
+            format!("#!/bin/sh\n{script}\n"),
+        )
+        .expect("write the stand-in");
+        let path = env::var_os("PATH").unwrap_or_default();
+        let paths = std::iter::once(dir.path().to_path_buf()).chain(env::split_paths(&path));
+        env::set_var("PATH", env::join_paths(paths).expect("PATH"));
+        dir
+    }
+
+    /// Beside a live session, zellij's first `list-sessions` can say that there
+    /// is none and exit with status 1.
+    #[test]
+    #[serial_test::serial(env)]
+    #[serial_test::file_serial]
+    fn test_a_session_is_found_after_a_listing_that_failed() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        skip_in_ci!("zellij not available in CI environment");
+
+        let path = env::var_os("PATH").unwrap_or_default();
+        let zellij = env::split_paths(&path)
+            .map(|dir| dir.join("zellij"))
+            .find(|file| file.is_file())
+            .expect("zellij is required");
+        let stand_in = put_stand_in_first(&format!(
+            r#"if [ "$1" = list-sessions ] && mkdir "${{0%/*}}/listed" 2>/dev/null; then
+  echo 'No active zellij sessions found.' >&2
+  exit 1
+fi
+exec '{}' "$@""#,
+            zellij.display()
+        ));
+        let name = format!("test-listing-{}", std::process::id());
+        let session = start_zellij_session(&name);
+        assert!(
+            stand_in.path().join("listed").exists(),
+            "nothing was listed"
+        );
+        assert_eq!(session.map(|(found, _servers)| found), Some(name));
+    }
+
+    /// Only a missing zellij lets the tests skip.
+    #[test]
+    #[serial_test::serial(env)]
+    #[serial_test::file_serial]
+    fn test_a_session_that_does_not_start_is_no_reason_to_skip() {
+        let _env = crate::test_env::EnvSnapshot::take();
+
+        let stand_in = put_stand_in_first(r#"[ "$1" = --version ]"#);
+        let started = std::panic::catch_unwind(|| start_zellij_session("a-session").is_some());
+        assert!(started.is_err(), "no failure: {started:?}");
+
+        env::set_var("PATH", stand_in.path().join("missing"));
+        assert!(start_zellij_session("a-session").is_none());
     }
 
     /// Helper to count panes in a Zellij session using dump-layout
@@ -2197,17 +2279,7 @@ mod tests {
     }
 
     /// Helper to kill the Zellij session and clean up the isolated socket dir.
-    fn kill_zellij_session(name: &str) {
-        let mut command = zellij_command();
-        command.args(["delete-session", name, "--force"]);
-        let _ = zellij_output(command, "delete-session --force");
-        // Give the daemon a moment to exit and release its socket
-        // before we wipe the socket directory underneath it.  Without
-        // this pause the next test's setup occasionally races a stale
-        // server still binding the socket path, surfacing as
-        // `test_split_pane_auto_creates_target_session` failing to
-        // observe the new session.
-        thread::sleep(Duration::from_millis(150));
+    fn kill_zellij_session(_name: &str) {
         cleanup_test_socket_dir();
     }
 
@@ -3509,7 +3581,7 @@ esac"#
         env::remove_var("ZELLIJ_SESSION_NAME");
 
         let session_name = format!("test-auto-create-send-{}", std::process::id());
-        let _servers = ZellijTestServers::of_this_process();
+        let _servers = setup_test_socket_dir(&session_name);
 
         if let Ok(mux) = ZellijMultiplexer::new() {
             // Use a pane ID that will derive to the session name.
@@ -4080,10 +4152,7 @@ esac"#
             .unwrap()
             .as_millis();
         let session_name = format!("test-ss-zj-{}", ts);
-        let _servers = ZellijTestServers::of_this_process();
-
-        // Ensure clean slate.
-        kill_zellij_session(&session_name);
+        let _servers = setup_test_socket_dir(&session_name);
 
         let name_for_thread = session_name.clone();
         let handle = thread::spawn(move || {
@@ -4377,7 +4446,7 @@ esac
     fn test_socket_dir_cleanup_after_panic() {
         let _env = crate::test_env::EnvSnapshot::take();
         let servers = setup_test_socket_dir("panic-regression");
-        let socket_dir = servers.socket_dir.clone().expect("a socket directory");
+        let socket_dir = servers.socket_dir.clone();
         assert!(
             std::path::Path::new(&socket_dir).exists(),
             "setup_test_socket_dir should create the dir"
