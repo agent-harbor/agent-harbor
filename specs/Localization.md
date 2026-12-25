@@ -428,12 +428,16 @@ Serves: L10N-AREQ1, L10N-AREQ4.
   implementation for JavaScript). They are stored in gettext PO files with this mapping,
   which IsoNim uses too (isonim-pm `spec/isonim-i18n.md` §5):
   - a source-text message: `msgctxt` is its context (absent when it has none), `msgid`
-    its source text; a context may not start with `id:`. A `tn` literal's `msgid` is the
+    its source text; a context may not start with `id:` and may not be empty, since a key
+    does not tell an empty context from none while PO does. A `tn` literal's `msgid` is the
     whole MessageFormat 2 message it compiles to (`.local $__n = {$count :number}`,
     `.match $__n`, its `one` and `*` variants), from which the tooling reads back the
-    count name, singular and plural that its key hashes;
-  - a typed ID: `msgctxt` is `id:` followed by the ID, `msgid` its English source
-    message;
+    count name, singular and plural that its key hashes. A `t` literal without `id` whose
+    text has exactly that shape is refused, because the tooling would read it back under
+    the `tn` key, and `tn` refuses texts or a count name that the tooling would not read
+    back unchanged;
+  - a typed ID, or a literal with `id`: `msgctxt` is `id:` followed by the ID, `msgid` its
+    English source message;
   - `msgstr` is the translation, itself a MessageFormat 2 pattern;
   - plurals and selects are written inside the pattern with `.match`, never with PO's
     `msgid_plural` and `Plural-Forms`, which carry gettext's C plural expressions instead
@@ -502,7 +506,8 @@ Nim, Rust and TypeScript in this workspace meets one design three times.
   of WebUI code runs that plugin and resolves `@agent-harbor/webui-shared` to its sources
   as the app does, the service worker's notes bundle included: a tag the plugin did not
   rewrite throws at run time. Options:
-  `ctx` (gettext's `msgctxt`), `comment` (a translator note), `id` (an explicit key for a
+  `ctx` (gettext's `msgctxt`; it may not be empty, since a key does not tell an empty
+  context from none), `comment` (a translator note), `id` (an explicit key for a
   message whose wording will change), `vars` (arguments the source does not render but a
   translation may select on).
 - **Arguments.** Placeholders are `{$name}`, bound by named arguments. A placeholder with
