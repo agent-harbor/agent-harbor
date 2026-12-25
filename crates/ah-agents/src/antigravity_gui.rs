@@ -1111,6 +1111,10 @@ exit $status"#;
         ""
     };
     let mut cmd = tokio::process::Command::new("/bin/sh");
+    // Built like the other launches: the environment goes through
+    // ah_proc_contain::server_secrets first; the launch's own variables
+    // are set after it, so they stay.
+    ah_proc_contain::server_secrets::scrub_tokio(&mut cmd);
     cmd.arg("-c")
         .arg(SCRIPT)
         .arg("ah-antigravity-session")
@@ -1961,8 +1965,8 @@ mod tests {
                 &[PROBE_SECRET_ENV, PROBE_PLAIN_ENV, "HOME"],
             ),
             // A binary that IS agentapi (no `agy` prefix) takes the command
-            // directly.
-            "agentapi" => presence_writer(
+            // directly; the session's command runs it the same way.
+            "agentapi" | "session" => presence_writer(
                 dir.path(),
                 "stand-in-agentapi",
                 &[PROBE_SECRET_ENV, PROBE_PLAIN_ENV, "ANTIGRAVITY_CSRF_TOKEN"],
@@ -2061,6 +2065,19 @@ mod tests {
                     .await
                     .expect("the stand-in agentapi runs");
             }
+            "session" => {
+                // The session's command as `prepare_launch` makes it: built
+                // by `session_command`, then given the handshake. The
+                // application's language server is a process that has
+                // already ended, so the command does not wait.
+                let mut ended = std::process::Command::new("true").spawn().unwrap();
+                let ended_pid = ended.id();
+                ended.wait().unwrap();
+                let mut cmd = session_command(&child, "conversation", ended_pid);
+                cmd.env("ANTIGRAVITY_CSRF_TOKEN", "made-up-handshake");
+                cmd.stdin(std::process::Stdio::null());
+                cmd.status().await.expect("the session's command runs");
+            }
             other => panic!("unknown probe site {other}"),
         }
     }
@@ -2099,6 +2116,31 @@ mod tests {
         let seen = run_scrub_probe("agentapi");
         assert_eq!(
             seen.get(PROBE_PLAIN_ENV).map(String::as_str),
+            Some("yes"),
+            "{seen:?}"
+        );
+        assert_eq!(
+            seen.get(PROBE_SECRET_ENV).map(String::as_str),
+            Some("no"),
+            "a variable outside the launch environment reached the child: {seen:?}"
+        );
+    }
+
+    /// The session's command (`session_command`) gets the launch
+    /// environment: the made-up name is removed; what it inherits otherwise
+    /// and the handshake its caller sets after it is built stay.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_session_command_gets_the_launch_environment() {
+        let seen = run_scrub_probe("session");
+        assert_eq!(
+            seen.get(PROBE_PLAIN_ENV).map(String::as_str),
+            Some("yes"),
+            "{seen:?}"
+        );
+        assert_eq!(
+            seen.get("ANTIGRAVITY_CSRF_TOKEN").map(String::as_str),
             Some("yes"),
             "{seen:?}"
         );
