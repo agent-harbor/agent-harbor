@@ -5,7 +5,7 @@
 **Status:** ☐ Planned. Partly implemented: the access fragment of the shipped `github-release`
 implementation is rendered by `crates/ah-cloud-sessions/src/access.rs` (CENV-M3); the rest is not.
 Three authoritative
-requirements (CPAF-AREQ1 to CPAF-AREQ3); CPAF-D1 and CPAF-D2 are decided, CPAF-D3 is open. The design revisions of
+requirements (CPAF-AREQ1 to CPAF-AREQ3); CPAF-D1 and CPAF-D2 are decided, CPAF-D3 is assumed, open. The design revisions of
 2026-12-15 (the service set, the transport in Reprobuild, the signed `latest` pointer, one
 workspace file) follow decisions CENV-D1 to CENV-D6 of [Cloud-Environments.md](Cloud-Environments.md),
 approved by Zahary Karadjov (operator) on 2026-12-16. The evidence is the
@@ -29,7 +29,7 @@ first shipped route uploads to GitHub release assets and gives each service's se
 read-only GitHub App credential in the way that service handles best.
 
 Which private trees a bundle may contain, and so which sessions may receive them, is a separate
-decision (the campaign's D-X-5).
+decision (D-X-5).
 
 ## Authoritative Requirements
 
@@ -136,7 +136,7 @@ repository, refused with 403 or 404, shows.
 
 ### CPAF-D3: One artifact-reader App, or one per service
 
-> **Decision Needed:** CPAF-D3. _Proposed, awaiting the owner; recommendation: A._ Do all services
+> **Decision Needed:** CPAF-D3. _Assumed, open: the design assumes the recommended A; the operator has not decided._ Do all services
 > share the one artifact-reader GitHub App, each with its own private keys, or does each service
 > get an App of its own?
 >
@@ -193,7 +193,7 @@ Serves: CPAF-AREQ2.
   setup and names the part. The setup text reads the family's `latest` manifest rather than pinning
   its digest, so a publish needs no rewrite of any environment's setup text (CENV-D3);
   the integrity anchor is the artifact host over `https://` until `latest.json` is signed
-  (reprobuild-pm `spec/Workspace-Bundles.md` §11).
+  (a step in Reprobuild's workspace-bundle design).
 - **The transport is Reprobuild's.** create, upload and access of the dev-shell bundle are `repro
 bundle create`, `repro bundle publish` and `restore.sh` / `repro bundle restore`; access passes the
   token to the restore through the environment or a file descriptor (CENV-D1; reprobuild
@@ -233,12 +233,12 @@ provision runs, and reach only the service.
 
 Serves: CPAF-AREQ2.
 
-| Operation | Implementation    | What it does                                                                                                                                                                |
-| --------- | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| create    | `devshell-bundle` | builds a workspace project's dev shells and packs the closure and the sources (`metacraft-labs/infra` `scripts/devshell-bundles/build-bundle.sh`, or `repro bundle create`) |
-| upload    | `github-release`  | one release per artifact id in the named repository, its parts and manifest as assets, and a `latest-<family>` release whose asset is the current manifest                  |
-| access    | `github-release`  | reads the `latest-<family>` manifest asset, then each part, through `GET /repos/{owner}/{repo}/releases/assets/{id}` with `Accept: application/octet-stream` and the token  |
-| provision | per service       | see [Provisioning per service](#provisioning-per-service)                                                                                                                   |
+| Operation | Implementation    | What it does                                                                                                                                                               |
+| --------- | ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| create    | `devshell-bundle` | builds a workspace project's dev shells and packs the closure and the sources (the organization's bundle build script, or `repro bundle create`)                           |
+| upload    | `github-release`  | one release per artifact id in the named repository, its parts and manifest as assets, and a `latest-<family>` release whose asset is the current manifest                 |
+| access    | `github-release`  | reads the `latest-<family>` manifest asset, then each part, through `GET /repos/{owner}/{repo}/releases/assets/{id}` with `Accept: application/octet-stream` and the token |
+| provision | per service       | see [Provisioning per service](#provisioning-per-service)                                                                                                                  |
 
 The GitHub release API answers an asset request with a redirect to a short-lived signed download
 URL on GitHub's asset host; access follows it without forwarding the token to that host. Releases
@@ -367,7 +367,7 @@ Serves: CPAF-AREQ1, CPAF-AREQ3.
 | Rotation                                                          | Every 30 minutes, by the fleet, through the API; no person                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | None needed (CPAF-AREQ3); a key is replaced only when revoked                                                                                                                                                                                                                                                                                                                                    |
 | Revocation                                                        | Stop provisioning and revoke the last token with `DELETE /installation/token` (a stateless token: unverified, else within the hour)                                                                                                                                                                                                                                                                                                                                                                                                               | Delete that environment's key in the App's settings; the next mint fails; no other service is affected; nothing is republished. Suspending the App stops every service at once (CPAF-D3)                                                                                                                                                                                                         |
 | A leak goes unnoticed                                             | Bounded by the hour                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | GitHub logs no event per mint and cannot attribute a mint to a key. A token's requests are recorded only where the enterprise has opted into API-request audit events, and only for security-relevant endpoints; where they are, they name the App, not a service or an environment (CPAF-D3 B would name the service). An alert on such access is a later addition                              |
-| The fleet's provisioning host is compromised                      | It holds the refreshed tier's App key (scoped mints of the artifact repository) and the credentials that write each service's secrets and setup scripts: the `gh` login with the `repo` and `workflow` scopes that Copilot's apply needs, the Codex login, Cursor's API key, the Antigravity credentials, and the browser profiles provision drives. With those an attacker can replace a setup script or a secret, which runs with the setup phase's privileges (root on most services; the agent user on Codex) in every environment it reaches | The same write credentials reach the long-lived environments' setup scripts. The host is therefore to carry the MS-1 milestones (`metacraft-dev-guidelines` `policies/deployment-security-architecture.md`) and to hold each write credential at the narrowest scope its service offers; neither is in place today, and the `gh` scopes above are broader than reading the artifact repository   |
+| The fleet's provisioning host is compromised                      | It holds the refreshed tier's App key (scoped mints of the artifact repository) and the credentials that write each service's secrets and setup scripts: the `gh` login with the `repo` and `workflow` scopes that Copilot's apply needs, the Codex login, Cursor's API key, the Antigravity credentials, and the browser profiles provision drives. With those an attacker can replace a setup script or a secret, which runs with the setup phase's privileges (root on most services; the agent user on Codex) in every environment it reaches | The same write credentials reach the long-lived environments' setup scripts. The host is therefore to carry the security milestones that rule MS-1 of the organization's deployment security policy requires, and to hold each write credential at the narrowest scope its service offers; neither is in place today, and the `gh` scopes above are broader than reading the artifact repository |
 | A substituted or truncated artifact                               | The per-part digests in the manifest; the manifest itself is the family's `latest` pointer (CENV-D3), anchored by its signature (U5 of Cloud-Environments.md). Until U5 lands, the artifact host over `https://` is the only anchor, so a writer of the artifact repository can substitute the manifest and its parts together; CENV-D3 therefore makes U5 a prerequisite of CENV-M2                                                                                                                                                              | Same                                                                                                                                                                                                                                                                                                                                                                                             |
 | The setup script fetched from the store is replaced               | The setup text carries the access fragment itself. With the `latest` pointer (CENV-D3) it runs the `restore.sh` the artifact host serves, so a writer of the artifact repository could run code in setup; `latest.json` and `restore.sh` are therefore signed and verified before anything runs (U5 of Cloud-Environments.md, a prerequisite of CENV-M2)                                                                                                                                                                                          | Same                                                                                                                                                                                                                                                                                                                                                                                             |
 
@@ -388,8 +388,8 @@ The operations admit more implementations without changing the other two:
 
 - **upload:** R2 or S3 behind a private bucket.
 - **access:** an artifact gateway that issues five-minute pre-signed URLs, authenticating Cursor
-  and Copilot by their OIDC tokens (research note §4.2); it needs the MS-1 security milestones of
-  `metacraft-dev-guidelines` `policies/deployment-security-architecture.md` before it holds a
+  and Copilot by their OIDC tokens (research note §4.2); it needs the security milestones that
+  rule MS-1 of the organization's deployment security policy requires before it holds a
   private bucket.
 
 ## Related documents

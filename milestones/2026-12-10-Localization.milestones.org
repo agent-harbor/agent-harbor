@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: 2026-12-11 (second round): D-L10N-4 decided as C (L10N-AREQ4: MessageFormat 2 in PO for TypeScript, Rust on Fluent until an MF2 crate exists); the cloud-land-4 review of the first round is folded in. L10N.T6 and L10N.T5 build the message API and providers, their executors reading spec § Message API, § Catalog providers and § Message format first. Queue l10n-T6 and l10n-T7 (they can start now), then l10n-T5 after T6; the owner answers D-L10N-2, D-L10N-3, D-L10N-5 and D-L10N-6; L10N.T8 and L10N.F5 stay blocked until D-L10N-2 is answered (B or C), and L10N.T9 until a later marketing-copy decision.
-  :last_updated: 2026-12-11
+  :next_steps: 2026-12-11 (second round): D-L10N-4 decided as C (L10N-AREQ4: MessageFormat 2 in PO for TypeScript, Rust on Fluent until an MF2 crate exists); the landing review of the first round is folded in. L10N.T6 and L10N.T5 build the message API and providers, their executors reading spec § Message API, § Catalog providers and § Message format first. Queue l10n-T6 and l10n-T7 (they can start now), then l10n-T5 after T6; D-L10N-2, D-L10N-3, D-L10N-5 and D-L10N-6 are assumed, open (option A each); L10N.T8 and L10N.F5 stay blocked until D-L10N-2 is answered (B or C), and L10N.T9 until a later marketing-copy decision.
+  :last_updated: 2026-12-25
   :current_milestone: L10N.T6
   :executive_summary: Plan for L10N-AREQ1 to L10N-AREQ4: eight languages and RTL-ready layouts, source-text and typed-ID messages, build-time providers, MessageFormat 2 in PO (Rust on Fluent).
   :END:
@@ -17,8 +17,8 @@
   The product is defined in [[file:../specs/Localization.md][Localization.md]]; each
   milestone names its work and how it is verified, and links there for the behaviour.
 
-  *Open decisions.* D-L10N-2, D-L10N-3, D-L10N-5 and D-L10N-6 are proposals the
-  operator has not answered. Deliverables that depend on one say so
+  *Open decisions.* D-L10N-2, D-L10N-3, D-L10N-5 and D-L10N-6 are assumed, open:
+  proposals the operator has not decided. Deliverables that depend on one say so
   (=assumes D-L10N-3 A=); D-L10N-4 is decided
   (option C, spec L10N-AREQ4), so nothing assumes it any more. Before starting a
   milestone, its executor reads the decision blocks in the spec: if the operator chose
@@ -98,7 +98,7 @@
     - [ ] The TypeScript message API of spec § Message API: the branded =Msg= type, =verbatim=, the =t= tag and =tn=, the Vite/Vitest plugin that rewrites tags into keys (§ Message API, Keys), generates =msg= typed IDs from the =en= catalogs, fails the build on a non-static tag, a non-identifier interpolation, an unknown argument or a key collision, and selects the providers of spec § Catalog providers (=static=, =assets=, =overrides=, =source=); =vars= and =.input= declarations for gender selection in the source-text form.
     - [ ] =just l10n-extract= for TypeScript sources (=<tree>/templates/<namespace>.pot=, PO merge with =#, fuzzy= carry-forward) and =just l10n-xliff-export= / =l10n-xliff-import= (XLIFF 2); checker rules 1 to 6 over PO and MessageFormat 2.
     - [ ] =l10n/key-vectors.toml= and =l10n/pseudo-vectors.toml= are written by =l10n/tools/l10n_vectors.py= (landed with L10N.T5); IsoNim keeps byte-identical copies written by the same script; the WebUI tests read them and no TypeScript code writes them.
-    - [ ] The refusals of spec § Message format and message IDs that =transform.ts= and =po.ts= lack: =ctx: ""= in =t= and =tn=; a PO entry with an empty =msgctxt=. A =t= literal without =id= that has the shape =tn= generates is refused today only by the general check for braces and a leading dot (=checkText=), whose error suggests a typed ID; the refusal must stay when that check admits a literal's own declarations, and its error says to write =tn=. The shape test and =pluralParts= (=po.ts=) are one function, which accepts exactly an =one= and a =*= variant (today a message of that shape with an added =few= variant is read back as a =tn= literal), and =tn= refuses texts or a count name that it would not read back unchanged. =tn= honours =id= and =vars=, which it accepts and ignores today.
+    - [ ] The refusals of spec § Message format and message IDs that =transform.ts= and =po.ts= lack: =ctx: ""= in =t= and =tn=; a PO entry with an empty =msgctxt=. A =t= literal without =id= that has the shape =tn= generates is refused today only by the general check for braces and a leading dot (=checkText=), whose error suggests a typed ID; the refusal must stay when that check admits a literal's own declarations, and its error says to write =tn=. The shape test and =pluralParts= (=po.ts=) are one function, which accepts exactly an =one= and a =*= variant (today a message of that shape with an added =few= variant is read back as a =tn= literal), and =tn= refuses texts or a count name that it would not read back unchanged. =tn= honours =id= and =vars=, which it accepts and ignores today: the =vars= declarations go before the generated message and stay out of the key, =pluralParts= skips them, and two =tn= literals without =id= that differ only in the variable names =vars= declares are refused (spec § Message API).
 
 *** Verification
     - test_name: l10n_negotiation_table_webui
@@ -126,7 +126,7 @@
       vacuity_guard: The de fixture texts differ from en, so a runtime that ignores the locale fails.
       status: pending
     - test_name: l10n_ts_compile_errors
-      description: tsc and the Vite plugin reject, each with a named message, a string passed to a Msg-typed component prop, a misspelt msg argument, t applied to a non-static template, an interpolation that is not a bare identifier, an empty ctx in t and in tn, a t literal of the shape tn generates, a tn text and a tn count name that would not be read back unchanged, and two literals forced to collide through the plugin's test-only key truncation; each case has a corrected twin that builds.
+      description: tsc and the Vite plugin reject, each with a named message, a string passed to a Msg-typed component prop, a misspelt msg argument, t applied to a non-static template, an interpolation that is not a bare identifier, an empty ctx in t and in tn, a t literal of the shape tn generates, a tn text and a tn count name that would not be read back unchanged, two tn literals that differ only in the variable names vars declares, and two literals forced to collide through the plugin's test-only key truncation; each case has a corrected twin that builds.
       falsifying_mutation: Comparing only keys and not the stored text in the plugin's registry must let the forced collision build.
       status: pending
     - test_name: l10n_keys_cross_language
@@ -137,7 +137,7 @@
       description: The WebUI test build with providers ['static'] and with ['assets'] renders the same de text for every fixture message; with assets, switching to de fetches only de assets; with ['source'] it renders English.
       status: pending
     - test_name: l10n_ts_extract_roundtrip
-      description: just l10n-extract over a fixture namespace writes the golden template; rewording a literal moves its de translation to the new key with #, fuzzy and its previous msgid; the compiled de module omits the fuzzy entry, so the English text renders; XLIFF export then import leaves the catalogs byte-identical; the key derived from each template entry equals the key its literal registered, and an entry with =one=, =few= and =*= variants is not read back as a tn literal.
+      description: just l10n-extract over a fixture namespace writes the golden template; rewording a literal moves its de translation to the new key with #, fuzzy and its previous msgid; the compiled de module omits the fuzzy entry, so the English text renders; XLIFF export then import leaves the catalogs byte-identical; the key derived from each template entry equals the key its literal registered, a tn literal with vars included, whose key is that of the same literal without them; and an entry with =one=, =few= and =*= variants is not read back as a tn literal.
       vacuity_guard: The fuzzy case first asserts the de catalog holds the carried translation, so a merge that drops it cannot pass as "omitted".
       falsifying_mutation: Compiling fuzzy entries into the module must fail the fuzzy case.
       status: pending
@@ -591,7 +591,7 @@
 
 *** Deliverables
     - [ ] The TUI's text through =ah-l10n=: =t!= literals extracted to =crates/ah-tui/l10n/en/tui.literals.ftl=, typed IDs in =crates/ah-tui/l10n/en/tui.ftl= (Fluent, L10N-AREQ4); the =KeyboardLocalization= stub in =crates/ah-tui/src/settings.rs= replaced; the spinner's =Alt= text a =tui= message (spec § TUI, § Message API).
-      Progress (2026-12-12): the runtime (=ah_tui::l10n=, initialised by =main.rs= for every command), the stub replaced and the 131 keyboard-operation descriptions landed (775840c356); the rest of the TUI's text is extracted by the fleet lanes tui-a to tui-f; the spinner's =Alt= text is open (no spinner has an =Alt= yet).
+      Progress (2026-12-12): the runtime (=ah_tui::l10n=, initialised by =main.rs= for every command), the stub replaced and the 131 keyboard-operation descriptions landed (775840c356); the rest of the TUI's text is extracted by separate tasks; the spinner's =Alt= text is open (no spinner has an =Alt= yet).
     - [ ] Cell-width layout for double-width text; mirrored panel order and alignment under a right-to-left locale.
     - [ ] The =tui= namespace in the seven first-wave locales (assumes D-L10N-3 A).
 
@@ -617,7 +617,7 @@
 
 *** Deliverables
     - [ ] =@tr()= in =crates/ah-background/ui/*.slint= with bundled =.po= catalogs; the Rust side's text in =crates/ah-background/l10n/= (namespace =launcher=); translation selected from =ah-l10n='s locale; a direction property where Slint does not mirror (spec § Slint launcher; Slint's =.po= is platform-mandated, the Rust side Fluent under L10N-AREQ4).
-      Progress (2026-12-12, l10n-ah/launcher): the 32 =@tr()= strings with German and generated pseudo-locale catalogs, the tray menu's fixed items, selection when the window is created, and the =Locale.right-to-left= global are done. Open: no =.slint= layout reads the global yet (=ar-XB= is not mirrored); the tray's changing rows, tooltips and notifications are English; the launcher reads =AH_LOCALE= but no configuration file.
+      Progress (2026-12-12): the 32 =@tr()= strings with German and generated pseudo-locale catalogs, the tray menu's fixed items, selection when the window is created, and the =Locale.right-to-left= global are done. Open: no =.slint= layout reads the global yet (=ar-XB= is not mirrored); the tray's changing rows, tooltips and notifications are English; the launcher reads =AH_LOCALE= but no configuration file.
     - [ ] The checker extended to Slint's =.po= files; the seven first-wave locales (assumes D-L10N-3 A).
 
 *** Verification

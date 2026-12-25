@@ -19,10 +19,10 @@ it or links to it ([Related documents](#related-documents)).
 The operator chose the target languages on 2026-12-10 (D-L10N-1 A, L10N-AREQ1), and on
 2026-12-11 the message API (L10N-AREQ2, L10N-AREQ3) and the message format (D-L10N-4 C,
 L10N-AREQ4). Four decisions are open: scope, quality bar, where the shared rules live,
-and translation management. Each is recorded below as a proposal for the operator to
-approve. The design is written on the proposed options, and every design element that
-depends on one says so (`Assumes: D-L10N-2 A`). When the operator answers, only the
-elements that name that decision change.
+and translation management. Each is recorded below as assumed, open: a proposal the
+operator has not decided. The design is written on the proposed options, and every
+design element that depends on one says so (`Assumes: D-L10N-2 A`). When the operator
+answers, only the elements that name that decision change.
 
 The decision IDs `D-L10N-2` to `D-L10N-6` are shared with the localization specs of
 the other products written from the same decision record, so one answer from the
@@ -80,8 +80,7 @@ procuces an ID derived from the system. Type standard type checking and overload
 can handle this easily by giving the IDs a dystinct type".
 
 _Why:_ gettext's simplicity in every language with the safety of typed IDs, and an API
-that covers what the established systems cover (the message API survey of 2026-12-11,
-isonim-pm `research/2026-12-11-message-api-survey.md`).
+that covers what the established systems cover (the message API survey of 2026-12-11).
 
 _Observed by:_ in `ah-l10n` and in the WebUI module, one test program uses both forms,
 including a plural and a gender selection in the source-text form, and renders both in
@@ -92,14 +91,14 @@ whose keys collide; and the extractor lists every literal with its text, context
 location ([Message API](#message-api-source-text-and-typed-ids)).
 
 "An ID derived from the system" is read as derived from the source text plus its optional
-context, as in isonim-pm `spec/isonim-i18n.md` §1.2.
+context, as in IsoNim's localization spec.
 
 Reusing a literal at several call sites does not make it a typed ID: the source-text
 key already makes it one message, which is what "the string literal just produces an
 ID" asks for. A typed ID is for meaning kept in sync independently of the English
 wording, long or structured text, and key letters; different meanings of one English
 text get different contexts ([Which form where](#message-api-source-text-and-typed-ids)).
-_Source: the campaign manager's ruling D-L10N-REUSE, 2026-12-12, under the operator's
+_Source: project-management ruling D-L10N-REUSE, 2026-12-12, under the operator's
 delegation of this spec's approval._
 
 Platform-format surfaces keep their platforms' own APIs, several of which are already
@@ -109,7 +108,7 @@ serve.
 
 ### L10N-AREQ3: One message API, with catalog backends selected at build time `[status:approved]`
 
-_Source: operator, 2026-12-11; the second quote relayed by the campaign manager._ ☐
+_Source: operator, 2026-12-11; the second quote relayed by project management._ ☐
 Not implemented.
 
 The localization runtimes define the message API application code conforms to. Which
@@ -122,7 +121,7 @@ never in application code.
 
 The operator's words: "The backends can be plugable/configurable to some extend,
 allowing compile-time generated tables, loading from run-time data files, etc" and, relayed
-by the campaign manager, "Otherwise, the localization framework should be a bit like
+by project management, "Otherwise, the localization framework should be a bit like
 chronicles and the GRIP's logging framework in the sense that it defines the API the
 application code must conform to. This API can be handled by different backends selected
 at compile-time."
@@ -164,8 +163,8 @@ WebUI's bundle.
 
 ### L10N-AREQ5: Pseudo-locales behave the same in every product `[status:approved]`
 
-_Source: the campaign manager's ruling D-L10N-PSEUDO, 2026-12-11, approved under the
-operator's delegation of this spec's approval to the campaign manager ("You can consider
+_Source: project-management ruling D-L10N-PSEUDO, 2026-12-11, approved under the
+operator's delegation of this spec's approval to project management ("You can consider
 the spec approved after your own review")._ ◐ Implemented in `ah-l10n` and the Slint
 launcher.
 
@@ -194,14 +193,14 @@ fails when the committed file is not what the script writes.
 
 ## Decisions Needed
 
-D-L10N-4 is decided and records its answer. The four other blocks are open, and each
-marks its proposal **Proposed**. Nothing in this section is a requirement until the
-operator decides it; the decided option then becomes an areq of this spec, and the block
-records the answer and its date.
+D-L10N-4 is decided and records its answer. The four other blocks are assumed, open:
+the design assumes the option each marks **Proposed**. Nothing in this section is a
+requirement until the operator decides it; the decided option then becomes an areq of
+this spec, and the block records the answer and its date.
 
 ### D-L10N-2: Scope
 
-> **Decision Needed:** D-L10N-2. _Proposed, awaiting the owner (D-L10N-2); recommendation: A._ What gets translated now?
+> **Decision Needed:** D-L10N-2. _Assumed, open: the design assumes the recommended A; the operator has not decided (D-L10N-2)._ What gets translated now?
 >
 > - **A (Proposed):** the UI chrome now; docs and marketing copy later; the CLIs,
 >   `--json` output, logs and `repro` stay English.
@@ -229,7 +228,7 @@ records the answer and its date.
 
 ### D-L10N-3: Quality bar
 
-> **Decision Needed:** D-L10N-3. _Proposed, awaiting the owner (D-L10N-3); recommendation: A._ Do AI translations ship as they are, marked "beta", or
+> **Decision Needed:** D-L10N-3. _Assumed, open: the design assumes the recommended A; the operator has not decided (D-L10N-3)._ Do AI translations ship as they are, marked "beta", or
 > after native review?
 >
 > - **A (Proposed):** ship marked "beta" with a feedback link; native review for `bg`
@@ -254,7 +253,7 @@ records the answer and its date.
 > (split format) until an MF2 crate exists", B being MessageFormat 2 messages in PO files
 > with XLIFF 2 export. The answer is L10N-AREQ4 ([Authoritative Requirements](#authoritative-requirements));
 > the options it chose among were A (Fluent everywhere), B (MessageFormat 2 in PO, XLIFF 2
-> export) and C, as the campaign manager's decision record of 2026-12-11 posed them, not
+> export) and C, as the decision record of 2026-12-11 posed them, not
 > this block's earlier A and B (B was ICU MessageFormat). Design elements that assumed A
 > now serve L10N-AREQ4:
 > [Message format and message IDs](#message-format-and-message-ids),
@@ -266,9 +265,9 @@ records the answer and its date.
 
 ### D-L10N-5: Where the shared rules live
 
-> **Decision Needed:** D-L10N-5. _Proposed, awaiting the owner (D-L10N-5); recommendation: A._ Where do the rules shared by the products live?
+> **Decision Needed:** D-L10N-5. _Assumed, open: the design assumes the recommended A; the operator has not decided (D-L10N-5)._ Where do the rules shared by the products live?
 >
-> - **A (Proposed):** a metacraft-dev-guidelines policy (locale list, glossary,
+> - **A (Proposed):** a shared organization policy (locale list, glossary,
 >   never-localized outputs) that each product spec links.
 > - **B:** each product spec alone.
 >
@@ -284,7 +283,7 @@ records the answer and its date.
 
 ### D-L10N-6: Translation management
 
-> **Decision Needed:** D-L10N-6. _Proposed, awaiting the owner (D-L10N-6); recommendation: A._ How are translations managed?
+> **Decision Needed:** D-L10N-6. _Assumed, open: the design assumes the recommended A; the operator has not decided (D-L10N-6)._ How are translations managed?
 >
 > - **A (Proposed):** catalogs in the repositories only for now, in a layout a
 >   translation management system (Weblate, Crowdin) can read later.
@@ -426,16 +425,17 @@ Serves: L10N-AREQ1, L10N-AREQ4.
   [Unicode MessageFormat 2](https://www.unicode.org/reports/tr35/tr35-messageFormat.html)
   patterns, formatted by the `messageformat` package (version 4, the MessageFormat 2
   implementation for JavaScript). They are stored in gettext PO files with this mapping,
-  which IsoNim uses too (isonim-pm `spec/isonim-i18n.md` §5):
+  which IsoNim uses too:
   - a source-text message: `msgctxt` is its context (absent when it has none), `msgid`
     its source text; a context may not start with `id:` and may not be empty, since a key
     does not tell an empty context from none while PO does. A `tn` literal's `msgid` is the
     whole MessageFormat 2 message it compiles to (`.local $__n = {$count :number}`,
     `.match $__n`, its `one` and `*` variants), from which the tooling reads back the
-    count name, singular and plural that its key hashes. A `t` literal without `id` whose
-    text has exactly that shape is refused, because the tooling would read it back under
-    the `tn` key, and `tn` refuses texts or a count name that the tooling would not read
-    back unchanged;
+    count name, singular and plural that its key hashes, after any leading
+    `.input {$name :string}` lines, the form `vars` writes. A `t` literal without `id` whose
+    text has exactly that shape, after any such lines, is refused, because the tooling would
+    read it back under the `tn` key, and `tn` refuses texts or a count name that the tooling
+    would not read back unchanged;
   - a typed ID, or a literal with `id`: `msgctxt` is `id:` followed by the ID, `msgid` its
     English source message;
   - `msgstr` is the translation, itself a MessageFormat 2 pattern;
@@ -451,7 +451,7 @@ charset=UTF-8` and `X-L10N-Format: messageformat-2`, and has no `Plural-Forms`;
   translation carries the comment `# fuzzy: was <key>` above it. When Rust moves to
   MessageFormat 2, its catalogs convert to PO; plain literals keep their keys, since
   `{$name}` reads the same in both, and `tn!` keys do not depend on the syntax
-  (§ Message API, Keys). A literal with `vars` changes its key, since its MessageFormat 2
+  (§ Message API, Keys). A `t!` literal with `vars` changes its key, since its MessageFormat 2
   form hashes the declarations that the Rust form leaves out of its text.
 - **Platform formats** where the platform mandates one: VS Code NLS for the extension,
   `.po` for Slint's `@tr()` (Slint's own gettext use, not MessageFormat 2), `.xcstrings`
@@ -482,7 +482,7 @@ charset=UTF-8` and `X-L10N-Format: messageformat-2`, and has no `Plural-Forms`;
 Serves: L10N-AREQ2, L10N-AREQ4.
 
 Both runtimes offer the two forms of L10N-AREQ2 over one message value. The model is
-the IsoNim message API (isonim-pm `spec/isonim-i18n.md` §7), so a developer who writes
+the IsoNim message API, so a developer who writes
 Nim, Rust and TypeScript in this workspace meets one design three times.
 
 |                            | Rust (`ah-l10n`)                                                                     | TypeScript (WebUI module)                                                             |
@@ -531,21 +531,24 @@ Nim, Rust and TypeScript in this workspace meets one design three times.
     IsoNim's declared variables do.
 - **Plurals.** `tn` and `tn!` are for a source-text message whose only variation is
   plural; a message with more than one selector is a typed ID instead, while one written
-  at several call sites stays one literal (§ Which form where, ruling D-L10N-REUSE).
-- **Keys.** A message's key is 64 bits, the same derivation in Nim, Rust and TypeScript
-  (isonim-pm `spec/isonim-i18n.md` §7.4):
+  at several call sites stays one literal (§ Which form where, ruling D-L10N-REUSE). In
+  TypeScript `tn`'s `vars` declarations go before the message it generates, sorted by
+  name, and stay out of its key, as in IsoNim. Two `tn` literals without `id` that differ
+  only in the variable names `vars` declares would have one key and two source messages,
+  so they are refused, the error naming both sites and suggesting a `ctx` for one of them.
+- **Keys.** A message's key is 64 bits, the same derivation in Nim, Rust and TypeScript:
   - the first eight bytes of SHA-256, read as a big-endian unsigned integer, over the
     UTF-8 bytes of `"l10n-msg-1" 0x00 domain 0x00 …`;
   - a literal: domain `lit`, then `ctx 0x00 text` (an absent context is the empty
     string); a typed ID, or a literal with `id`: domain `id`, then the ID; a plural
     helper: domain `tn`, then `ctx 0x00 count-argument-name 0x00 singular 0x00 plural`,
-    so its key does not depend on the message syntax it generates;
+    so its key depends neither on the message syntax it generates nor on `vars`;
   - `text` is NFC with each CR LF turned into LF, and nothing else is normalized;
     TypeScript writes each `${name}` of a template as `{$name}` before hashing, so
     `` t`${user} replied` `` and `t!("{$user} replied", …)` share a key; in TypeScript a
-    literal with declarations, its own or from `vars`, is hashed in its complete form, the
+    `t` literal with declarations, its own or from `vars`, is hashed in its complete form, the
     declarations followed by the quoted `{{…}}` pattern, while in Rust `vars` is not part
-    of the text, so a literal with `vars` has different keys in the two;
+    of the text, so a `t` literal with `vars` has different keys in the two;
   - spelled in catalogs as `t-` followed by the key as an unsigned integer in base 32,
     most significant digit first, left-padded with `0` to 13 digits, in the lower-case
     Crockford alphabet `0123456789abcdefghjkmnpqrstvwxyz`.
@@ -713,7 +716,7 @@ A view-model in `viewmodel/` belongs to the namespace of the area that renders i
 file by file in `webui/l10n/namespaces.json`; one rendered by several areas belongs to
 the one area other than `app` that renders it, else to `app`. View-models build their
 text outside JSX, where the literal count cannot see it, so an extraction task's review
-reads them. _Source: the campaign manager's ruling D-L10N-VIEWMODEL, 2026-12-12, under
+reads them. _Source: project-management ruling D-L10N-VIEWMODEL, 2026-12-12, under
 the operator's delegation; `configure-credentials-vm` is rendered only by
 `components/portal`, so it is `portal`'s by the same rule._
 
