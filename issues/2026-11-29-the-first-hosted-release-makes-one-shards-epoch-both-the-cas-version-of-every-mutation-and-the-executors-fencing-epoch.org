@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (awaiting decision)
+  :status: open
   :recorded: 2026-11-29
   :observed_in: agent-harbor @ 1281895a2
   :area: specs/Durable-Execution-State-and-HA.md, crates/ah-rest-server/src/executor_routing.rs, crates/ah-local-db/src/shards.rs
@@ -123,23 +123,34 @@
   command (queued at the old epoch) is delivered, and the executor's
   =ExecutorEpochStore::check_and_record= must still accept A's command.
 
-* Decision needed
+* Decision
 
-  What does the executor fence on, and what does a mutation compare and
-  swap?
+  The operator chose separate generations (2026-12-18).
+  =specs/Durable-Execution-State-and-HA.md= § 4 now states it once, under
+  "Versions and epochs (first release)", and the first-release bullet and
+  the deployment-mode matrix point to it:
 
-  - *Ownership and execution generations (proposed).* The shard epoch
-    advances only when ownership of the shard moves (cutover, split,
-    merge); a session's commands also carry its execution epoch
-    (=SessionEpochStore=); optimistic concurrency of an API mutation uses
-    the row's own =version=. This is close to what the code does (one
-    session per shard, epoch fixed). Document change: the three § 4
-    statements become one, and the matrix row points to it; the milestone
-    item follows. Code change: none for today's per-session shards.
-  - *The CAS version is the fence.* Keep the text, and say that a shard
-    holds one session in the first release, so no unrelated mutation can
-    raise the fence. Document change: § 4 "Team/session ownership" and the
-    first-release bullets. Code change: none.
+  #+begin_quote
+  An API mutation's optimistic concurrency compares and swaps the row's
+  own `version`. The shard epoch (`shards.epoch`) advances only when
+  ownership of the shard moves (cutover, split, merge) and is the only
+  epoch the executor fences shard ownership on [...] A mutation of one
+  session never advances the epoch another session's commands carry.
+  #+end_quote
 
-  The order of authority does not settle it: the statements are all
-  design, in one document, and none is marked as governing.
+  The document contradiction is closed. What remains is the code:
+
+  - No session-workflow row carries a =version= that a mutation compares
+    and swaps; the only CAS is =ShardStore::cas_bump_epoch=, which the
+    test =db_claimed_workflow_optimistic_cas_rejects_conflict= uses as the
+    workflow CAS.
+  - The durable per-session command sequence is not shown to order two
+    commands of one session within one execution epoch.
+
+  Tests owed, in =crates/ah-cli/tests/= beside =durable_execution_m4.rs=:
+  (1) two sessions on one shard; a mutation of B (its row =version=
+  advanced) before A's queued command is delivered; the executor's
+  =ExecutorEpochStore::check_and_record= accepts A's command. Control: a
+  shard cutover (=shards.epoch= advanced) makes the same queued command
+  stale. (2) two commands of one session, one execution epoch, delivered in
+  reverse order over separate streams, are applied in sequence order.
