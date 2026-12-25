@@ -321,7 +321,8 @@ X-AH-Signature: keyid=<id>, ts=<unix>, nonce=<random>, sig=<hex>
   window and replayed nonces. Each adapter has its own key, stored only in that
   adapter's secret store and the server's runtime secrets, never in
   infrastructure state.
-- Responses: `202` accepted for processing; `400` malformed; `401` signature
+- Responses: `202` accepted, once dispatch has settled every recipient (step 6
+  below); `400` malformed; `401` signature
   failure; `413` over the size limit; `5xx` retryable (adapters retry with
   backoff; the nonce makes retries safe to deduplicate). A `429` from the
   server's front-door rate limiting is retryable like a `5xx`.
@@ -435,7 +436,11 @@ request is authenticated:
 5. The body must parse as an RFC 5322 message with a header section (`400`);
    the sender is verified (below) and the recipients routed through the address
    model.
-6. The message is handed to the dispatch seam: `202 {"status":"accepted"}`.
+6. The message is handed to the dispatch seam, and `202 {"status":"accepted"}`
+   is answered once dispatch has settled every recipient; until then the nonce
+   claim is pending, so a retry after the claim is taken over is processed,
+   not answered `duplicate`. An adapter's request timeout covers that dispatch
+   time.
 
 Every `401` has the same body (`{"error":"unauthorized"}`); the reason is
 logged with the key id, never the secret. `400`, `413` and `503` bodies carry a
@@ -454,16 +459,25 @@ of when it was signed:
 - the same nonce with a different digest (other body, recipients, sender or
   receipt time) is a replayed nonce: `401`;
 - the same nonce and digest while the first request is still being processed
-  is `503` (retry later);
+  (its claim pending) is `503` (retry later);
 - a request answered `5xx` releases its claim, so the retry is processed; one
   refused `400`/`401`/`413` before the claim never consumes the nonce. A claimed
   request is processed to completion even if the adapter disconnects, so its
-  claim is always settled.
+  claim is always settled while its server runs. A pending claim carries its
+  own token (the time it was written); one older than ten minutes (its process
+  stopped before dispatch settled) is taken over by the next retry, which is
+  processed, and completing or releasing a claim acts only while the row is
+  still that claim's, as for the Email Channel handoff below. The dispatch of a
+  claimed message is bounded below the takeover time, and an adapter's request
+  timeout covers that bound.
 
-A claim expires `signature-window-seconds` after the later of `ts` and its
-arrival — past the last instant a request with that `ts` could pass step 2 —
-and expired claims are pruned on later claims, so the store stays bounded by
-the request rate times the window. A retry after expiry needs a fresh `ts` and
+A completed claim expires `signature-window-seconds` after the later of `ts`
+and its arrival — past the last instant a request with that `ts` could pass
+step 2 — and expired claims are pruned on later claims, so the store stays
+bounded by the request rate times the window. A pending claim does not expire:
+it is completed, released or taken over (above), so a retry re-signed with a
+fresh `ts` while the first request is still dispatching is answered `503`,
+never processed a second time. A retry after expiry needs a fresh `ts` and
 is processed again; dispatch of credential-bearing purposes is single-use
 anyway. Claims live in the server database (`inbound_email_nonces`), so
 replicas that share the hosted PostgreSQL share replay protection, and a
@@ -594,8 +608,13 @@ names no original recipient), envelope sender, receipt time,
 adapter key id, nonce and the authentication result — is handed to an
 `InboundMessageSink`. The server's sink is a bounded in-process queue whose
 receiver purpose dispatch takes once at startup; a full queue is `503`. Purpose
-dispatch consumes the queue and is not part of ingestion. Logs carry recipient
-counts, never addresses, because login addresses are secrets.
+dispatch consumes the queue and is not part of ingestion, but ingestion waits
+for it: the sink reports when every recipient of the message has an outcome
+(handled or dropped; a `handler_failed` recipient is not settled, "Email
+Channel handoff" below), and only then is the `202` answered and the claim
+completed (step 6). The message never waits on disk for dispatch: until the
+`202`, the adapter's own copy is the one that survives a restart. Logs carry
+recipient counts, never addresses, because login addresses are secrets.
 
 **Purpose dispatch.** The server (`ah-rest-server`, and the `ah` daemon,
 which runs the same server) starts the dispatcher when it starts; it drains the
@@ -631,12 +650,13 @@ that fails or panics costs only its own recipient:
   is mallory's to `mailparse` and alice's to `mail-parser` — is therefore not
   a pass for either, and acts for nobody bound. A transient key failure on
   this second verification fails the handler (`handler_failed`): the message
-  was already accepted. _Proposed 2026-12-11 (security fix)_: the handler
-  runs after the inbound API has answered `202` (the message is queued for
-  purpose dispatch), so it has no status to make the adapter retry with; the
-  message is then not dispatched to the Email Channel at all — lost for that
-  recipient, never dispatched twice — and the `handler_failed` audit record
-  is what an operator sees. The gate fetched the same key moments earlier, so
+  has passed ingestion. The failure is temporary, so it is not acknowledged:
+  the request is answered `5xx`, which releases its claim, and the adapter
+  keeps its copy and retries until the message is dispatched; the
+  `handler_failed` audit record is what an operator sees. Not yet decided:
+  whether that retry dispatches again the message's other recipients, which
+  were already settled; the replay store holds one claim per request, not one
+  per recipient. The gate fetched the same key moments earlier, so
   this needs DNS to fail between the two lookups. The handoff deduplicates as
   the relay webhook does ("Delivery dedup"), and takes commands from the
   `Subject:` and the body by the same rules ("Commands from the `Subject:`",
@@ -784,6 +804,8 @@ and seals each held mail to its owner's public key (§ "Held mail is
 encrypted"). Apart from a device or executor where the owner is logged in, which
 opens it, nothing outside the instance sees a login link or code in the clear
 ([Platform-Login-and-Credential-Sync.md § Threat model](Platform-Login-and-Credential-Sync.md#threat-model)).
+The instance answers the sender's `250` only once the mail is sealed and
+dispatched, so a sender's retry is safe: delivery is at least once.
 
 Cloudflare Email Routing does not fit the hosted shape: its rules match either
 one literal address or, with the catch-all, every address of the zone, and the
