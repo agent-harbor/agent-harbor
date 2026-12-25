@@ -1,0 +1,143 @@
+#+TITLE: ah branch keeps its base snapshot alive for the branch's whole life, pinning stale files; dropping the snapshot after creation does not free them
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-24
+  :observed_in: a fleet host whose home is one ZFS dataset, and another fleet host; =zfs_root/root/home=, =ah branch= with =cow-overlay=
+  :area: ah branch (ZFS, Btrfs and AgentHarborFS providers), fleet disk space
+  :spec: specs/FS-Snapshots/FS-Snapshots-Overview.md (Build-Cache Warmth, FSS-AREQ-WARM1..3); specs/CLI/snapshot.md (ah branch delete/rm)
+  :END:
+
+* Observed
+
+  On a fleet host whose home is one ZFS dataset (about 3.4 TB),
+  =ah branch= with =cow-overlay= snapshots and clones that whole dataset, so
+  each branch's snapshot keeps alive every block the live home later rewrites
+  or deletes: cargo targets, caches and every other workspace, not only the
+  branch's repositories. =ah branch list= showed abandoned retained snapshots
+  51 days old on =zfs_root/root/home=. The same cost was recorded on
+  another fleet host: two branches pinned 440 GB in two days, and one branch
+  pinned 410 GB in three days
+  (=issues/2026-11-25-two-ah-branch-clones-pin-440-gb-of-snapshots-on-nixos-ci-bare-002.org=).
+
+* Expected
+
+  Not specified. Proposed: a branch costs disk space in proportion to the
+  workspace it was made from, for as long as a session uses it. The files the
+  rest of the host rewrites or deletes in the meantime become free space, and
+  what a branch still keeps alive is shown to the person who owns the host.
+  =specs/FS-Snapshots/FS-Snapshots-Overview.md= (FSS-AREQ-WARM1..3) requires a
+  warm build cache in a new branch, but sets no bound on the space a branch may
+  keep alive.
+
+* Evidence
+
+  - =ah branch list= on the first host: abandoned retained snapshots 51 days
+    old on =zfs_root/root/home=.
+  - The second host's figures are in
+    =issues/2026-11-25-two-ah-branch-clones-pin-440-gb-of-snapshots-on-nixos-ci-bare-002.org=.
+  - Why a snapshot cannot be dropped is read from the providers' documentation
+    and from =specs/CLI/snapshot.md=, cited under "What holds the snapshot, per
+    provider". That dropping it would not free the space is inferred from those
+    documents; no snapshot was promoted or destroyed to test it.
+
+* Related
+
+  =issues/2026-11-25-two-ah-branch-clones-pin-440-gb-of-snapshots-on-nixos-ci-bare-002.org=,
+  =issues/2026-10-11-expired-retained-zfs-snapshots-are-never-reaped.org=,
+  =issues/2026-10-18-zfs-branch-snapshots-with-no-branch-workspace-row-are-never-reaped.org=.
+
+* Question (operator, 2026-12-24)
+
+  The operator chose to keep =ah branch= for per-session campaign workspaces on
+  ZFS hosts, and asked:
+
+  #+begin_quote
+  I think we should optimize the branching logic, so it doesn't cause this
+  long-term pinning of stale files. Branching requires creating a snapshot,
+  but can't this snapshot be dropped once the branch is created? Would this
+  solve the problems?
+  #+end_quote
+
+* What holds the snapshot, per provider
+
+  - *ZFS.* A branch is a clone, and a clone depends on its origin snapshot:
+    the snapshot cannot be destroyed while the clone exists ("a clone can
+    only be created from a snapshot … the snapshot cannot be destroyed while
+    the clone exists",
+    https://openzfs.github.io/openzfs-docs/man/master/8/zfs-clone.8.html,
+    https://openzfs.github.io/openzfs-docs/man/master/8/zfs-destroy.8.html).
+    =zfs promote= reverses the dependency: the clone becomes the origin, and
+    the old dataset becomes a clone of the (now the clone's) snapshot
+    (https://openzfs.github.io/openzfs-docs/man/master/8/zfs-promote.8.html).
+    The snapshot still exists after a promote, holding the same blocks; only
+    whose =usedbysnapshots= they count against changes. Agent Harbor already
+    uses promote, but only to hand a deleted parent's snapshot to its child
+    branch (=specs/CLI/snapshot.md= § delete).
+  - *Btrfs.* A Btrfs snapshot /is/ the branch: a writable subvolume sharing
+    extents with its source. There is no separate snapshot object to drop;
+    old extents stay allocated while either subvolume references them
+    (https://btrfs.readthedocs.io/en/latest/Subvolumes.html).
+  - *AgentHarborFS.* A branch is an upper layer over a snapshot of its
+    source, and snapshots are materialized by reflink
+    (=specs/AgentHarborFS/AgentHarborFS-Backing-Storage-Lifecycle.md=). The
+    branch reads every unmodified file through that snapshot, so the snapshot
+    has to live as long as the branch. A snapshot a child was made from
+    survives as an orphan until its last dependent is deleted
+    (=specs/CLI/snapshot.md= § delete). On APFS a reflink (=clonefile=)
+    shares blocks per file, so a stale source file stays pinned only while
+    the branch's copy of it still shares its blocks
+    (https://www.manpagez.com/man/2/clonefile/).
+  - *Git worktree fallback.* It holds no snapshot (git objects are shared
+    through the repository), so nothing is pinned, but builds start cold
+    (FSS-AREQ-WARM1 cannot be met).
+
+* Would dropping the snapshot once the branch exists solve it?
+
+  No, not by itself. What pins space is not the snapshot object but the
+  *sharing*: the branch still references the base's old blocks, and every
+  block the base rewrites or deletes after the branch point stays allocated
+  for as long as anything references the old version. On ZFS the only way to
+  "drop" the origin snapshot is a promote, which keeps the same snapshot alive
+  under the other dataset, or a full independent copy (=zfs send | zfs recv=),
+  which costs the whole dataset's size and gives up the zero-copy warm build
+  cache the branches exist for (FSS-AREQ-WARM1). Btrfs has no separate
+  snapshot to drop. AgentHarborFS reads through its snapshot. In every CoW
+  provider the pinned amount is bounded by how far base and branch diverge
+  while both live, so what can be changed is *what* is shared and *for how
+  long*, not whether a snapshot is listed.
+
+* What would help
+
+  1. *Snapshot only what the branch needs (largest effect).* Give each
+     workspace its own dataset (or subvolume), so a branch pins only that
+     workspace's own churn instead of the whole home. On a single-dataset host
+     like that one, a dedicated workspace dataset is the precondition. Keep the
+     high-churn build cache in a child dataset (a ZFS clone never includes its
+     children, =specs/CLI/snapshot.md= § "What is bound is the dataset"), and
+     re-derive warmth from it at branch creation if FSS-AREQ-WARM1 still has to
+     hold. Trade-off: a host migration, and warmth needs a deliberate design.
+  2. *Short-lived branches.* Destroy a branch at its session's close, and
+     re-cut a branch held by a live session for more than a day (a fresh
+     snapshot, the old one released), as the 2026-11-25 issue already asks.
+     Pinning then is at most a day's churn of the base. Trade-off: the
+     re-cut has to carry the branch's uncommitted state over.
+  3. *Bound and show the cost.* Show each branch's pinned space in
+     =ah branch list=, warn past a per-branch limit, and refuse a new branch
+     when the dataset's snapshot space is over a host budget.
+  4. *Reap abandoned snapshots sooner.* The abandoned rule flags a branch after
+     7 idle days (=DEFAULT_ABANDONED_AFTER_DAYS=), and retained snapshots were
+     seen 51 days old. Reap not-live branches and expired retained snapshots
+     automatically (=issues/2026-10-11-expired-retained-zfs-snapshots-are-never-reaped.org=,
+     =issues/2026-10-18-zfs-branch-snapshots-with-no-branch-workspace-row-are-never-reaped.org=).
+  5. *Promote-then-destroy is NOT a fix* for this cost. It moves the snapshot's
+     charge, which is useful only when the branch is meant to outlive the base.
+
+* Recommendation
+
+  Answer the operator: dropping the snapshot does not free the stale files,
+  because the branch itself keeps sharing the old blocks. Do (1) for hosts
+  whose home is one dataset, and (2) + (3) everywhere; (4) is existing work to
+  finish. Record (5) in =specs/FS-Snapshots/FS-Snapshots-Overview.md= as the
+  reason the provider does not try to drop the origin snapshot.
