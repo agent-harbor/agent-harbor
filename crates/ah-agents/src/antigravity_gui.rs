@@ -779,7 +779,12 @@ impl IsolatedInstance {
         user_data_dir: &Path,
         extra_args: &[String],
     ) -> std::io::Result<Self> {
-        let child = std::process::Command::new(executable)
+        let mut command = std::process::Command::new(executable);
+        // Built like the other launches: the environment goes through
+        // ah_proc_contain::server_secrets first; the launch's own variables
+        // are set after it, so they stay.
+        ah_proc_contain::server_secrets::scrub_std(&mut command);
+        let child = command
             .arg(format!("--user-data-dir={}", user_data_dir.display()))
             .arg("--use-mock-keychain")
             .arg("--password-store=basic")
@@ -1335,6 +1340,10 @@ impl AntigravityGuiAgent {
             })?;
 
         let mut cmd = tokio::process::Command::new(&binary);
+        // Built like the other launches: the environment goes through
+        // ah_proc_contain::server_secrets first; the launch's own variables
+        // are set after it, so they stay.
+        ah_proc_contain::server_secrets::scrub_tokio(&mut cmd);
         // A wrapper named `agy` needs the `agentapi` subcommand; a binary that
         // IS agentapi takes the command directly. Tests substitute the latter.
         if binary
@@ -1892,5 +1901,225 @@ mod tests {
         register(&link);
         assert_eq!(module.find_project(&link).as_deref(), Some("p"));
         assert_eq!(module.lookup_project(&real), ProjectLookup::NoProject);
+    }
+
+    // ---------------------------------------------------------------------
+    // The two launches get the launch environment.
+    //
+    // A made-up name the scrub covers is set only in a helper process: this
+    // test binary run again (`--exact <probe>`), never `set_var` in the
+    // shared binary. The helper starts the real launch with a stand-in child
+    // that writes, for each name it is asked about, only `name=yes` or
+    // `name=no`; no value is ever printed or compared.
+    // ---------------------------------------------------------------------
+
+    /// A name the launch environment removes by the `AH_*` rule (it
+    /// contains `TOKEN`); made up.
+    const PROBE_SECRET_ENV: &str = "AH_SCRUB_PROBE_FAKE_TOKEN";
+    /// A name no rule covers; it must reach the child, which shows that the
+    /// child sees inherited variables at all (so a `no` above is not vacuous).
+    const PROBE_PLAIN_ENV: &str = "AH_SCRUB_PROBE_PLAIN";
+    /// Set only in the helper process: which launch to run, the stand-in
+    /// child it starts, and the folder it may use.
+    const PROBE_SITE_ENV: &str = "AH_SCRUB_PROBE_SITE";
+    const PROBE_CHILD_ENV: &str = "AH_SCRUB_PROBE_CHILD";
+    const PROBE_DIR_ENV: &str = "AH_SCRUB_PROBE_DIR";
+
+    /// A stand-in child at `dir/<file_name>` that writes `name=yes|no` for
+    /// each of `names` to `dir/seen`, and nothing else.
+    #[cfg(unix)]
+    fn presence_writer(dir: &Path, file_name: &str, names: &[&str]) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let seen = dir.join("seen");
+        let mut script = String::from("#!/bin/sh\n: > '");
+        script.push_str(&seen.display().to_string());
+        script.push_str("'\n");
+        for name in names {
+            script.push_str(&format!(
+                "if [ -n \"${{{name}+x}}\" ]; then echo '{name}=yes'; else echo '{name}=no'; fi >> '{}'\n",
+                seen.display()
+            ));
+        }
+        let path = dir.join(file_name);
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// Run the probe for `site` in a helper process with the made-up name
+    /// and the plain name set in it, and return what the launched child saw
+    /// (`name -> yes|no`). The helper's output goes to a log file of its own,
+    /// whose path is in every failure message.
+    #[cfg(unix)]
+    fn run_scrub_probe(site: &str) -> std::collections::BTreeMap<String, String> {
+        let dir = tempdir().unwrap();
+        // The stand-in for each launch, and the names it is asked about.
+        let child = match site {
+            "spawn" => presence_writer(
+                dir.path(),
+                "application",
+                &[PROBE_SECRET_ENV, PROBE_PLAIN_ENV, "HOME"],
+            ),
+            // A binary that IS agentapi (no `agy` prefix) takes the command
+            // directly.
+            "agentapi" => presence_writer(
+                dir.path(),
+                "stand-in-agentapi",
+                &[PROBE_SECRET_ENV, PROBE_PLAIN_ENV, "ANTIGRAVITY_CSRF_TOKEN"],
+            ),
+            other => panic!("unknown probe site {other}"),
+        };
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-agents-antigravity-scrub-{site}-{}.log",
+            std::process::id()
+        ));
+        let exe = std::env::current_exe().expect("the test binary");
+        let output = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "antigravity_gui::tests::scrub_probe_helper",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(PROBE_SITE_ENV, site)
+            .env(PROBE_CHILD_ENV, &child)
+            .env(PROBE_DIR_ENV, dir.path())
+            // Where `agentapi` finds its binary; set in the helper only.
+            .env("AH_AGENTAPI_PATH", &child)
+            .env(PROBE_SECRET_ENV, "made-up-value-for-the-scrub-probe")
+            .env(PROBE_PLAIN_ENV, "1")
+            .stdin(std::process::Stdio::null())
+            .reliable_output()
+            .expect("run the helper");
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        std::fs::write(&log_path, &text).unwrap();
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "the {site} probe did not run and pass; log {} ({} bytes)",
+            log_path.display(),
+            text.len()
+        );
+        let seen = std::fs::read_to_string(dir.path().join("seen")).unwrap_or_else(|why| {
+            panic!(
+                "the {site} child wrote nothing ({why}); log {}",
+                log_path.display()
+            )
+        });
+        let _ = std::fs::remove_file(&log_path);
+        seen.lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(name, answer)| (name.to_string(), answer.to_string()))
+            .collect()
+    }
+
+    /// The helper: does nothing unless the probe started it. It checks that
+    /// the made-up name is really set here and really one the scrub covers,
+    /// then runs the one launch named by [`PROBE_SITE_ENV`].
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scrub_probe_helper() {
+        let Ok(site) = std::env::var(PROBE_SITE_ENV) else {
+            return;
+        };
+        let dir = PathBuf::from(std::env::var_os(PROBE_DIR_ENV).expect("the probe dir"));
+        let child = PathBuf::from(std::env::var_os(PROBE_CHILD_ENV).expect("the stand-in"));
+        assert!(
+            std::env::var_os(PROBE_SECRET_ENV).is_some(),
+            "the made-up name is set in the helper"
+        );
+        assert!(
+            ah_proc_contain::server_secrets::is_server_secret(PROBE_SECRET_ENV),
+            "the made-up name is one the scrub removes"
+        );
+        assert!(
+            !ah_proc_contain::server_secrets::is_server_secret(PROBE_PLAIN_ENV),
+            "the plain name is one the scrub keeps"
+        );
+        match site.as_str() {
+            "spawn" => {
+                let home = dir.join("home");
+                let user_data = dir.join("user-data");
+                std::fs::create_dir_all(&home).unwrap();
+                std::fs::create_dir_all(&user_data).unwrap();
+                let mut instance = IsolatedInstance::spawn(&child, &home, &user_data, &[])
+                    .expect("start the stand-in application");
+                instance.child.wait().expect("the stand-in application exits");
+            }
+            "agentapi" => {
+                let home = dir.join("home");
+                std::fs::create_dir_all(&home).unwrap();
+                let agent = AntigravityGuiAgent::new(&home);
+                let discovery = DiscoveryResult {
+                    ls_http_addr: "http://127.0.0.1:9".to_string(),
+                    csrf_token: "made-up-handshake".to_string(),
+                    app_version: "0".to_string(),
+                    pid: 0,
+                };
+                agent
+                    .agentapi(&discovery, "project", &["get-conversation-metadata", "c"])
+                    .await
+                    .expect("the stand-in agentapi runs");
+            }
+            other => panic!("unknown probe site {other}"),
+        }
+    }
+
+    /// The isolated application (`spawn`) gets the launch environment: the
+    /// made-up name is removed; what it inherits otherwise and what the
+    /// launch sets itself (`HOME`) stay.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_isolated_application_gets_the_launch_environment() {
+        let seen = run_scrub_probe("spawn");
+        assert_eq!(
+            seen.get(PROBE_PLAIN_ENV).map(String::as_str),
+            Some("yes"),
+            "{seen:?}"
+        );
+        assert_eq!(
+            seen.get("HOME").map(String::as_str),
+            Some("yes"),
+            "{seen:?}"
+        );
+        assert_eq!(
+            seen.get(PROBE_SECRET_ENV).map(String::as_str),
+            Some("no"),
+            "a variable outside the launch environment reached the child: {seen:?}"
+        );
+    }
+
+    /// `agy agentapi` gets the launch environment: the made-up name is
+    /// removed; what it inherits otherwise stays.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn agentapi_gets_the_launch_environment() {
+        let seen = run_scrub_probe("agentapi");
+        assert_eq!(
+            seen.get(PROBE_PLAIN_ENV).map(String::as_str),
+            Some("yes"),
+            "{seen:?}"
+        );
+        assert_eq!(
+            seen.get(PROBE_SECRET_ENV).map(String::as_str),
+            Some("no"),
+            "a variable outside the launch environment reached the child: {seen:?}"
+        );
+    }
+
+    /// The handshake the launch sets itself survives the scrub:
+    /// `ANTIGRAVITY_CSRF_TOKEN` reaches the `agentapi` child.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn agentapi_keeps_the_handshake_token_the_launch_sets() {
+        let seen = run_scrub_probe("agentapi");
+        assert_eq!(
+            seen.get("ANTIGRAVITY_CSRF_TOKEN").map(String::as_str),
+            Some("yes"),
+            "{seen:?}"
+        );
     }
 }
