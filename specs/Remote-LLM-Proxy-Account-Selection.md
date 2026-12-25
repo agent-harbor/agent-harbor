@@ -949,10 +949,16 @@ healthy ----------> suspect -- or the second channel confirms -----> unhealthy
   account, not one this request was sent on): a **detour**
   (`request_detoured`, `from_account` the suspect account, reason
   `suspect_401`). A detour's own fault is recorded (its limit marked, its
-  `401` counted) and its answer goes to the agent: a request is detoured at
-  most once (a detour its organization refuses excepted, § The organization
-  refusal). With no alternate (a named session, a single permitted
-  account) the `401` goes to the agent. A suspect account's first `401` is
+  `401` counted). A `429` it meets rolls over within this request as any
+  `429` does ([§ Runtime switching and wait-out](#runtime-switching-and-wait-out),
+  roll-over bound): as on any roll-over, the session is switched to the
+  account that serves the request (`account_switched`, reason
+  `rate_limit`), and the request reaches the agent with a `429` only when
+  no permitted account is left untried and unlimited. Any other answer of
+  the detour goes to the agent: a request is detoured at most once (a
+  detour its organization refuses excepted, § The organization refusal).
+  With no alternate (a named session, a single permitted account) the
+  `401` goes to the agent. A suspect account's first `401` is
   logged as `account_suspect` (reason: the class) on the session that met
   it. The detoured request's line in `requests.jsonl` names the account
   that served it (the alternate), and its limit headers and its success

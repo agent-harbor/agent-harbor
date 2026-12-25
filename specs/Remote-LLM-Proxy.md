@@ -611,7 +611,6 @@ Prometheus' `rate()` absorbs):
   | `no_permitted_alternate` | an unnamed session's limit could not be held within the agent's hold limit and no permitted account was left untried and unlimited (every account limited, or the policy or health excludes them) |
   | `named`                  | a named session's limit could not be held within the agent's hold limit (a named session never switches, Q37)                                                                                     |
   | `replay_bound`           | the request had reached its safety bound of upstream attempts (Q94)                                                                                                                               |
-  | `detour`                 | the `429` answered the one detour of a request after a `401` (Q95)                                                                                                                                |
   | `not_classified`         | the `429` was not classified as a limit (an overload, or neither a rejected window nor a usage-limit body) and was passed on untouched                                                            |
 
   Each is also logged at `info` ("passed a 429 on to the agent", with the
