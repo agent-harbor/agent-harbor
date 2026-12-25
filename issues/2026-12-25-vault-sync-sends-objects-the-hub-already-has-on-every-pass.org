@@ -1,0 +1,76 @@
+#+TITLE: The daemon's vault sync sends every object on every pass, and the hub rejects almost all of them
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: a fleet hub reporting ah 0.6.18, with clients of several versions; code read at agent-harbor @ 715daf468d
+  :area: crates/ah-cli/src/credentials/sync.rs (sync_pass), crates/ah-vault-sync-client (push, push_objects)
+  :kind: defect
+  :severity: medium
+  :source: the hub's request counters, 2026-12-03 to 2026-12-25, the version numbers in client ledgers, and reading
+  :END:
+
+* Observed
+
+  On one fleet hub, =PUT /api/v1/vault/objects/{id}= is about 15% of all
+  requests, and nearly every one is answered with a 4xx
+  (=ah_hub_http_requests_total=, which has the status class, not the code):
+
+  | Day (UTC)  | PUTs    | 4xx     | share |
+  |------------+---------+---------+-------|
+  | 2026-12-04 | 215,859 | 146,204 |   68% |
+  | 2026-12-06 | 202,164 | 176,779 |   87% |
+  | 2026-12-09 | 237,143 | 235,218 |   99% |
+  | 2026-12-15 | 181,449 | 180,961 |  100% |
+  | 2026-12-24 | 323,368 | 320,561 |   99% |
+
+  - The other PUTs fell from about 70,000 on 2026-12-04 to between 0 and 3,000 a
+    day from 2026-12-09 on. The number of rejected ones did not fall.
+  - In the busiest minute there were 560 PUTs and 554 GETs of
+    =/vault/objects/{id}=, so nearly every PUT is followed by a GET.
+  - The hub reported the same version during the whole time.
+
+* Expected
+
+  A pass, the daemon's or =ah credentials push='s, sends only what the platform
+  does not hold as it is here (=specs/Self-Hosted-Fleet.md= § 3.6.2, "What a
+  pass pushes"). With nothing changed it makes no PUT.
+
+* Evidence
+
+  By reading, not by a reproduction:
+
+  - =VaultSyncClient::push= selects the objects that changed since the last sync
+    or that the platform does not list (07b98c6f0a of 2026-12-02, first released
+    in 0.6.18). The daemon does not call it. Its pass (=run_background_pass=)
+    calls =sync_pass=, which gives nearly every object of the ledger to
+    =VaultSyncClient::push_objects=, and that has no such selection.
+    =ah credentials sync= uses the same =sync_pass=.
+  - An unchanged object is sent at the version the hub already holds and gets a
+    409. =resolve_conflict= then reads the hub's copy, finds the same plaintext
+    and sends nothing more: one PUT, one GET. This branch is also from
+    07b98c6f0a. Before it, the object was sent again at the next version, which
+    fits the fall of the accepted PUTs while the rejected ones stayed.
+  - The amount fits. The daemon runs a pass every 300 seconds, 288 a day. The
+    client ledgers that were read hold about 175 objects: that is 50,000 PUTs a
+    day for each daemon that syncs with an unlocked vault, so the days in the
+    table need four to seven of them.
+  - The counter does not show that the rejections are 409s, and no object was
+    opened.
+
+* Suggested direction
+
+  1. Let =sync_pass= use the same selection as =push=, through one shared
+     function, and keep its own exceptions: single-holder logins, stored
+     handover objects, =--account=, and what the pass has uploaded already.
+  2. A test that runs =run_background_pass= twice over an unchanged vault
+     against a real server: the second pass makes no PUT. The test that exists,
+     =test_an_unchanged_object_is_not_pushed_again=, runs =sync_once= and does not
+     reach =sync_pass=.
+
+* Related
+
+  - 07b98c6f0a, "fix(vault-sync): push only what the platform does not hold as
+    it is here".
+  - [[file:2026-12-01-two-concurrent-vault-object-puts-at-one-version-can-both-succeed.org][2026-12-01-two-concurrent-vault-object-puts-at-one-version-can-both-succeed]]
