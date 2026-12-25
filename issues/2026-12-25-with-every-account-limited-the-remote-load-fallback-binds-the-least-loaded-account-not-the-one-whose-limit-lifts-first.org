@@ -1,0 +1,88 @@
+#+TITLE: With every account limited, the remote load fallback binds the least-loaded account, not the one whose limit lifts first
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 2b6689751f
+  :area: crates/ah-credentials/src/selection.rs, specs/Remote-LLM-Proxy-Account-Selection.md
+  :kind: divergence
+  :severity: medium
+  :source: specification review of Remote-LLM-Proxy-Account-Selection.md (account-selection policy), 2026-12-25
+  :END:
+
+* Observed
+
+  =rank_load_fallback= (=crates/ah-credentials/src/selection.rs=) orders the
+  load-fallback candidates by five keys, in this order: limited before not,
+  live load, preference tier, counted weekly reset, name. Its doc comment:
+
+  #+begin_quote
+  The reset is a tie-break only: it never moves an account ahead of a
+  less-loaded one
+  #+end_quote
+
+  The function receives only =limited: &[bool]=: it has no input for when a
+  limited account's limit lifts. Among limited accounts the least-loaded one
+  therefore wins, whatever its release time.
+
+  Example: A has no session and a weekly limit lifting in six days; B has one
+  session, room under its bound, and a five-hour limit lifting in two minutes.
+  Both are permitted and limited, no account is free. The fallback binds A.
+
+* Expected
+
+  =specs/Credentials-Management.md= § "Accounts known to be at a limit", rule 1,
+  which applies to "the remote proxy host" as well as local launches:
+
+  #+begin_quote
+  When **every** permitted account is at a limit, the launch is not refused: the
+  account whose limit lifts first is chosen (`SelectionReason::AllAtLimit`)
+  #+end_quote
+
+  =specs/Remote-LLM-Proxy-Account-Selection.md= § Decisions, Q98: "With every
+  account at a limit, the one whose limit lifts first is chosen." Step 5 of
+  § "Which account a session gets" now says the same: "Among limited accounts
+  the one whose limit lifts first comes first; load, then preference tier,
+  then earliest weekly reset, then name break its ties". In the example, B.
+
+* Evidence
+
+  Inferred from reading the specifications and the code at =agents=
+  2b6689751f; nothing was built or run. An independent reader checked the
+  claim against the same commit and upheld the step-5-versus-Q98 part; it
+  found that the affinity part of the original claim agrees with rule 2 and
+  dropped it. Step 5's text was brought in line with Q98 in the same change
+  that filed this record, so the remaining gap is the code.
+
+  #+begin_src sh
+  git show origin/agents:crates/ah-credentials/src/selection.rs | grep -n -A30 'pub fn rank_load_fallback'
+  #+end_src
+
+* Suggested direction
+
+  Pass each candidate's release time (the limit book's =limited_until=, or
+  the custodian's view where it is later) into the ranking and compare it
+  first among limited accounts. The order of accounts that are not limited
+  stays as it is (=MAS-INV28=).
+
+* Related
+
+  - =specs/Credentials-Management.md= § "Accounts known to be at a limit" (FC10, Q98)
+  - =issues/2026-11-04-a-launch-with-every-account-at-its-limit-hangs-blank-and-never-says-why.org=
+    (the local launch path, which already chooses by release)
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a unit test beside the
+  existing =rank_load_fallback= tests in =crates/ah-credentials/src/selection.rs=,
+  or an integration test in =crates/llm-api-proxy/tests/remote_account_selection.rs=
+  against =serve-remote= and the simulated provider, with two accounts both
+  limited (A: no session, weekly reset in 6 days; B: one session below its
+  bound, five-hour reset in 2 minutes) and an unnamed opening. Assert that the
+  opening binds B with reason =load_fallback=; today it binds A. Run it with
+  and without an affinity record for A (with every account limited the record
+  may still win at step 2; this test pins step 5 only). The unit form needs
+  the ranking to take a release time, which the fix adds, so the integration
+  form is the one that can be written first. Exact comparison of the bound
+  account; all platforms.
