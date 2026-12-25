@@ -2444,13 +2444,31 @@ AD-AREQ5):
    server); the local file is kept until session finalization for
    diff-recovery. After finalization + ack by every connected server,
    the daemon deletes the local file unless
-   `daemon.recordings.keepLocalCopy` is true. A finalized recording is
-   complete, and the server takes no more of it. So a session that only
-   a daemon's start stopped (§ Foreground reconnection, "Adoption") is
-   not finalized during an adoption window of 10 minutes after that
-   stop. Its stop is registered, and if its recorder returns within the
-   window the session is registered `running` again and its records keep
-   uploading. Past the window it is finalized like any ended session.
+   `daemon.recordings.keepLocalCopy` is true. A session's server recording
+   is an ordered sequence of **segments** under the session's id. Every
+   run of the session writes one segment: the first launch opens segment
+   1, and every resume of the same session id (a `switch-os` migration,
+   [Session-Leadership-Migration.md](Session-Leadership-Migration.md); a
+   live-upgrade hand-off, [Live-Upgrades.md § Stop and resume](Live-Upgrades.md#stop-and-resume);
+   an adoption, below) opens the next one. A resume that starts a new
+   session (a continuation, `continues_from`) starts that session's
+   segment 1. Event sequence numbers run on across segments, so the
+   segments in order are one recording. A finalized segment is complete,
+   and the server takes no more of it; a run that ended without
+   finalizing its segment (a crash before a recovery relaunch) leaves it
+   open, and the run that resumes the session first finalizes that
+   segment at the server's acknowledged sequence, then opens the next;
+   the session's recording is complete when its last segment is
+   finalized at session end. The wire
+   form (the segment header and the finalize's `end`) is in
+   [REST-Service/API.md](REST-Service/API.md) under `recording/append`. So a
+   session that only a daemon's start stopped (§ Foreground reconnection,
+   "Adoption") ends its segment with that stop, and the session is not
+   finalized during an adoption window of 10 minutes after it. Its stop is
+   registered, and if its recorder returns within the window the session
+   is registered `running` again and its records upload into the next
+   segment. Past the window the session is finalized like any ended
+   session.
 4. On daemon restart, and on every reconnect, any unfinalized
    session's local `events.ahr` is replayed to the upstream from the
    last acknowledged offset, after any registration still owed
