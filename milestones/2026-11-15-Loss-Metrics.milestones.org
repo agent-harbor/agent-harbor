@@ -71,6 +71,7 @@
   | nixos-ci-bare-001 (lsm-b, fresh)| LSM4                      | the proxy-side cache loss; independent of the limit chain |
   | (manager)                      | LSM1, LSM7                | spec text and the operator's confirmation; landing through infra and agent-upgrades |
   | nixos-ci-bare-003 (selmetrics@selection-and-accounts) | LSM2b, LSM8 | the proxy's read of the hub's history; the loss metrics end to end (assigned 2026-11-25), branch =selmetrics= |
+  | the LSM9 driver | LSM9 | the loss metrics tell the truth about weekly windows (assigned 2026-12-24) |
 
 * Milestones
 
@@ -1552,7 +1553,8 @@
       reading with at most 5% unspent at any age, then the six-hour rule.
     - [ ] D2. One window stands at a time (LOSS-AREQ1, LD-15; issue 728): a return to the first
       reset cancels the readings in between; an early end is counted after six hours, and a
-      reset displaced sooner than that is no window.
+      reset displaced sooner than that is no window. What was read before an end was certain
+      decides it, so a reported window never changes (LOSS-T-34, LOSS-T-35).
     - [ ] D3. One outcome per window in a process (LOSS-AREQ7): =LossLedger= keeps the windows
       it counted, not the per-series maximum.
     - [ ] D4. Rule C: the unspent gauge is NaN once its reading's window has passed; weekly
@@ -1568,45 +1570,122 @@
     - test_name: test_an_exhausted_window_with_an_old_last_reading_is_spent
       file: crates/ah-credentials/tests/unspent_limits_loss.rs
       description: LOSS-T-26 (rule A). A last reading four days before the reset leaves 2% unspent: =spent=, share 0.02, no loss; exactly 5% unspent too.
-      status: pending
+      status: passing 2026-12-25 (nextest, ah-credentials: 31 tests run, 31 passed; LOSS-MUT-21 red)
       allowed_mocks: none (the real detector over synthetic histories in the hub's shape; =FixedClock=)
       falsifying_mutation: LOSS-MUT-21 (the six-hour rule applied to it): red at the outcome.
       vacuity_guard: the last reading's age is asserted to be over six hours.
     - test_name: test_a_part_used_window_with_an_old_last_reading_stays_unknown
       file: crates/ah-credentials/tests/unspent_limits_loss.rs
       description: LOSS-T-27 (rule A's other side). The same history at 40% used is =unknown= with no share; the same reading five hours before the reset is a =loss= of 0.60.
-      status: pending
+      status: passing 2026-12-25 (nextest, ah-credentials: 31 tests run, 31 passed; LOSS-MUT-22 red)
       allowed_mocks: none (the real detector over synthetic histories in the hub's shape; =FixedClock=)
       falsifying_mutation: LOSS-MUT-22 (no freshness rule): red at =unknown=.
       vacuity_guard: the fresh variant is a loss, so only the age differs.
     - test_name: test_a_recorded_limit_without_a_fresh_reading_is_limited
       file: crates/ah-credentials/tests/unspent_limits_loss.rs
       description: LOSS-T-28 (rule B). A limit recorded four days before the reset (a =limited= reading, and separately =limited_ms=), the last reading 40% used and as old, or absent: =limited=. A limit recorded in the previous window does not count.
-      status: pending
+      status: passing 2026-12-25 (nextest, ah-credentials: 31 tests run, 31 passed; LOSS-MUT-23 red)
       allowed_mocks: none (the real detector over synthetic histories in the hub's shape; =FixedClock=)
       falsifying_mutation: LOSS-MUT-23 (freshness before the limit check): red at =limited=.
       vacuity_guard: the same history without the limit is =unknown=.
     - test_name: test_an_early_provider_reset_ends_the_window_there
       file: crates/ah-credentials/tests/unspent_limits_loss.rs
       description: LOSS-T-29 (rule A's check). Read at 98% used, then a later reset announced while the window stood: ended at that reading, =spent=; the new window, 40% used with a fresh last reading, is a =loss= of 0.60 at its own reset; at 40% used the first window is a =loss= at the early end; nothing is reported until the new reset has stood six hours.
-      status: pending
+      status: passing 2026-12-25 (nextest, ah-credentials: 31 tests run, 31 passed; LOSS-MUT-24 red)
       allowed_mocks: none (the real detector over synthetic histories in the hub's shape; =FixedClock=)
       falsifying_mutation: LOSS-MUT-24 (the early reset ignored): red at the end time.
       vacuity_guard: the announced reset is asserted to lie days after the early end.
     - test_name: test_a_return_to_the_first_reset_means_the_window_never_ended
       file: crates/ah-credentials/tests/unspent_limits_loss.rs
       description: LOSS-T-30, the detector's half (issue 728). Readings of 26 other resets between readings of one standing window: no ended window before its reset, exactly one after it.
-      status: pending
+      status: passing 2026-12-25 (nextest, ah-credentials: 31 tests run, 31 passed; LOSS-MUT-25 red)
       allowed_mocks: none (the real detector over synthetic histories in the hub's shape; =FixedClock=)
       falsifying_mutation: LOSS-MUT-25 (a return ignored): red at the count.
       vacuity_guard: the history is asserted to hold 27 distinct resets, and the same history without the returning reading does report an early end.
     - test_name: test_resets_that_never_stood_are_no_windows
       file: crates/ah-credentials/tests/unspent_limits_loss.rs
       description: LOSS-T-30, a burst with no return. A standing window, then 26 other resets read minutes apart, the last one standing: one ended window, the first, at the last reset's first reading. A reset that stood seven hours before it was displaced is a window, and a displaced 5-hour reset is none. A reset read inside the first window and again inside the next is none, and the first window ends at the next one's first reading.
-      status: pending
+      status: passing 2026-12-25 (nextest, ah-credentials: 31 tests run, 31 passed; LOSS-MUT-30 red)
       allowed_mocks: none (the real detector over synthetic histories in the hub's shape; =FixedClock=)
       falsifying_mutation: LOSS-MUT-30 (a reset displaced within six hours counts): red at the count.
       vacuity_guard: the history holds 27 distinct resets, none read again after the next one, and the seven-hour variant counts two ends.
+    - test_name: test_a_reading_after_the_reset_changes_no_reported_window
+      file: crates/ah-credentials/tests/unspent_limits_loss.rs
+      description: LOSS-T-34. A window resets with a second reset first read an hour before; a third is read half an hour after. The first window is the same loss at its reset, 31 minutes later and once the second has ended as one short window of its own, the limit of the rule: =unknown= with a fresh reading of 0% used, =spent= and =limited= as any window, never a loss.
+      status: passing 2026-12-25 (nextest, ah-credentials: 31 tests run, 31 passed; LOSS-MUT-31 and LOSS-MUT-35 red)
+      allowed_mocks: none (the real detector over synthetic histories in the hub's shape; =FixedClock=)
+      falsifying_mutation: LOSS-MUT-31 (the history is judged only at its end, so a displacement after the reset counts): red at the second look. LOSS-MUT-35 (the short window judged like any other): red at =unknown=.
+      vacuity_guard: the third reset read before the first one's reset does remove the second and makes the first =unknown=; without the first window the short one is a loss of 1.0.
+    - test_name: test_a_return_counts_only_before_the_end_is_certain
+      file: crates/ah-credentials/tests/unspent_limits_loss.rs
+      description: LOSS-T-35. A return one millisecond before the early end is certain: one window at its reset, 0.30 unspent. At that moment, and an hour later: the reported end stays, and no second window has that reset.
+      status: passing 2026-12-25 (nextest, ah-credentials: 31 tests run, 31 passed; LOSS-MUT-32 red)
+      allowed_mocks: none (the real detector over synthetic histories in the hub's shape; =FixedClock=)
+      falsifying_mutation: LOSS-MUT-32 (a late return counts): red at the number of windows.
+      vacuity_guard: the same history with the return in time reports no early end.
+    - test_name: test_a_reported_window_is_the_same_at_every_later_moment
+      file: crates/ah-credentials/tests/unspent_limits_loss.rs
+      description: LOSS-T-34 and LOSS-INV2. 60 histories from a fixed seed with bursts, moved resets, returns, claims, silent weeks and two resets at one moment, each judged at every reading and around every certain end with only what was read by then: what was reported stays, nothing is reported early or late, no reset ends twice, and no short window kept by the rule is a loss.
+      status: passing 2026-12-25 (nextest, ah-credentials: 31 tests run, 31 passed; LOSS-MUT-31, LOSS-MUT-32, LOSS-MUT-34 and LOSS-MUT-35 red)
+      allowed_mocks: none (the real detector over synthetic histories in the hub's shape; =FixedClock=)
+      falsifying_mutation: LOSS-MUT-31, LOSS-MUT-32 and LOSS-MUT-35: each red.
+      vacuity_guard: each kind of trouble is counted from the judged histories, and at least three hold each, the short window whose fresh reading leaves quota among them.
+    - test_name: test_unread_weeks_are_counted_for_at_most_a_year
+      file: crates/ah-credentials/tests/unspent_limits_loss.rs
+      description: LOSS-T-36. 52 unread weeks are counted, no more at a clock 10 weeks later or at the end of time; two more after a new reading.
+      status: passing 2026-12-25 (nextest, ah-credentials: 31 tests run, 31 passed; LOSS-MUT-33 red)
+      allowed_mocks: none (the real detector over synthetic histories in the hub's shape; =FixedClock=)
+      falsifying_mutation: LOSS-MUT-33 (no bound): red at the count 10 weeks later.
+      vacuity_guard: one millisecond before the 52nd week ends 51 are counted.
+    - test_name: test_an_unread_week_stays_counted_when_the_next_window_began_in_it
+      file: crates/ah-credentials/tests/unspent_limits_loss.rs
+      description: LOSS-T-36. An unread week is counted at its end; the next window, read a day later, announces a reset less than seven days after that end. The week stays.
+      status: passing 2026-12-25 (nextest, ah-credentials: 31 tests run, 31 passed; LOSS-MUT-34 red)
+      allowed_mocks: none (the real detector over synthetic histories in the hub's shape; =FixedClock=)
+      falsifying_mutation: LOSS-MUT-34 (the next window's start ends the unread weeks): red at the count.
+      vacuity_guard: the next window is asserted to have begun before the week was over.
+    - test_name: test_a_claimed_window_is_reported_without_the_six_hour_wait
+      file: crates/ah-credentials/tests/unspent_limits_loss.rs
+      description: LOSS-T-5 and LOSS-AREQ1. A claim ends the window at once: =spent=, claimed, reported a minute later.
+      status: passing 2026-12-25 (nextest, ah-credentials: 31 tests run, 31 passed; the mutation red)
+      allowed_mocks: none (the real detector over synthetic histories in the hub's shape; =FixedClock=)
+      falsifying_mutation: a claim waits for six hours like an early provider reset: red at the number of windows.
+      vacuity_guard: the window is asserted to be the claimed one, with its end at the claim.
+    - test_name: test_weekly_windows_nobody_read_are_counted_unknown
+      file: crates/ah-credentials/tests/unspent_limits_loss.rs
+      description: LOSS-T-33, the detector's half. Every full week without a reading is one more =unknown= window; none for a 5-hour window or an account never read; a disabled standing, a fault and a recorded limit give =unreachable= and =limited=.
+      status: passing 2026-12-25 (nextest, ah-credentials: 31 tests run, 31 passed; LOSS-MUT-29 red)
+      allowed_mocks: none (the real detector over synthetic histories in the hub's shape; =FixedClock=)
+      falsifying_mutation: LOSS-MUT-29 (unread windows not counted): red at the count.
+      vacuity_guard: one millisecond before the week is over it is not counted.
+    - test_name: test_a_reading_in_the_third_week_changes_no_unread_window
+      file: crates/ah-credentials/tests/unspent_limits_loss.rs
+      description: LOSS-T-33. A reading in the third week changes neither week counted before it, for a reset on the old schedule, at both ends of the tolerance, and seven days after the reading.
+      status: passing 2026-12-25 (nextest, ah-credentials: 31 tests run, 31 passed; LOSS-MUT-29 red)
+      allowed_mocks: none (the real detector over synthetic histories in the hub's shape; =FixedClock=)
+      falsifying_mutation: LOSS-MUT-29: red at the two unread weeks.
+      vacuity_guard: the two weeks are asserted to be counted just before the reading.
+    - test_name: test_a_week_in_which_the_next_window_was_read_is_not_unread
+      file: crates/ah-credentials/tests/unspent_limits_loss.rs
+      description: LOSS-T-33. A window read in the week after the reset, or already before it, leaves no unread week, although its own reset lies more than seven days away.
+      status: passing 2026-12-25 (nextest, ah-credentials: 31 tests run, 31 passed; the mutation red)
+      allowed_mocks: none (the real detector over synthetic histories in the hub's shape; =FixedClock=)
+      falsifying_mutation: the unread weeks are counted from the last end whether or not a window stands: red at the extra week.
+      vacuity_guard: without the next window's readings the same week is counted.
+    - test_name: test_a_recorded_standing_makes_a_window_unreachable_from_its_start_on
+      file: crates/ah-credentials/tests/unspent_limits_loss.rs
+      description: LOSS-T-31, the detector's half. Every state but active, begun at or before the end, makes the window =unreachable=; one begun later, an active record or another account's record does not, and an observed fault then still decides.
+      status: passing 2026-12-25 (nextest, ah-credentials: 31 tests run, 31 passed; the mutation red)
+      allowed_mocks: none (the real detector over synthetic histories in the hub's shape; =FixedClock=)
+      falsifying_mutation: the record speaks whenever it began: red for the record that began after the end.
+      vacuity_guard: without a record and without a fault the window is a loss.
+    - test_name: test_a_reset_read_inside_two_windows_is_no_window
+      file: crates/ah-credentials/tests/unspent_limits_loss.rs
+      description: LOSS-T-30. A reset read once inside one window and again inside the next is no window; of two resets read at one moment the one that stands is the window, in either stored order, with and without a window before them, also after every reset has passed.
+      status: passing 2026-12-25 (nextest, ah-credentials: 31 tests run, 31 passed; LOSS-MUT-25 red)
+      allowed_mocks: none (the real detector over synthetic histories in the hub's shape; =FixedClock=)
+      falsifying_mutation: LOSS-MUT-25 (a return ignored): red at the count.
+      vacuity_guard: the first window is asserted to end at the next one's first reading.
     - test_name: test_a_phantom_burst_moves_no_exported_counter
       file: crates/llm-api-proxy/tests/loss_metrics_export.rs
       description: LOSS-T-30, the exporter's half: the burst arrives in the hub between two refreshes; no weekly counter moves then, and after the reset the account's outcomes rise by one in total.
@@ -1645,9 +1724,9 @@
     - test_name: replay_visits_the_47_windows_and_finds_4_loss_windows
       file: crates/ah-credentials/src/loss_backtest.rs
       description: LOSS-T-13 stays 47 windows, 4 losses, 0.76 account-weeks. The one figure expected to change: acct-011, limited early with its last reading 54 hours before the reset, moves from =unknown= to =limited= by rule B (39 to 40 limited, 1 to 0 unknown), the EWS2 baseline's own 40.
-      status: pending
+      status: passing 2026-12-25 (nextest, ah-credentials: 31 tests run, 31 passed; LOSS-MUT-21 and LOSS-MUT-23 together red)
       allowed_mocks: none (the recorded fixture)
-      falsifying_mutation: LOSS-MUT-23: red at 40 limited.
+      falsifying_mutation: LOSS-MUT-21 and LOSS-MUT-23 together: red at 40 limited. Neither alone turns it red.
       vacuity_guard: every window is asserted observed for a day.
 
 *** Key Source Files
@@ -1656,6 +1735,7 @@
     - =crates/ah-cli/src/credentials/status.rs=
 
 *** Notes
+    - *Executor.* The LSM9 driver, assigned 2026-12-24.
     - *Causes (2026-12-24, read in the code and in Prometheus).*
       - Items 1 and 3: =detect_windows= returns =unknown= for a stale reading before it looks at
         the recorded limits, and nothing calls =LossFeed::set_standing_source=.
@@ -1670,5 +1750,11 @@
         first reading. Which device or source wrote those readings is not known: it needs the
         hub's rows of that day, asked of the manager. The 14-day rule counts the counters
         correctly; the burst leaves its range on 2026-12-27.
+    - *Mutations of the detector (2026-12-25).* LOSS-MUT-21 to LOSS-MUT-25, LOSS-MUT-29 to
+      LOSS-MUT-35 and the three mutations without a number were applied one at a time to the
+      detector of this plan, and each turned the tests that name it red. The backtest entry needs
+      LOSS-MUT-21 and LOSS-MUT-23 together (red, 39 limited windows): LOSS-MUT-23 alone left that
+      test green, because the last reading of acct-011 is limited and used up, and either rule
+      keeps its window =limited=.
     - *Not settled here.* A provider that says no weekly window is open (nothing used, no reset)
       for a whole week: such a window is =unknown=, though the quota was probably wasted.

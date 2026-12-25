@@ -102,7 +102,7 @@ confirmation; `unknown` stays `unknown` until they do.
   the hub's history are unchanged ([LOSS-INV2](#loss-invs)); the exported counters count from 0 in each process
   ([LOSS-AREQ7](#loss-areq7)). A running `serve-remote` whose service token may read the hub's history exports
   both families from it ([LOSS-T-19](#loss-tests)). The rules of
-  the outcome table hold one by one ([LOSS-T-26 to LOSS-T-31, LOSS-T-33](#loss-tests)).
+  the outcome table hold one by one ([LOSS-T-26 to LOSS-T-31, LOSS-T-33 to LOSS-T-36](#loss-tests)).
 - _Rationale_: quota unspent at the boundary is lost, and the loss concentrates in the last day or two of a
   window; without a count the expiry preference of MAS-AREQ7 cannot be shown to work.
 - _Observation_: `ah_llm_proxy_account_unspent_limit_loss_ratio_total{agent,account,window,cause}` (counter, in
@@ -115,13 +115,13 @@ confirmation; `unknown` stays `unknown` until they do.
 **Outcome of a window.** The first row that applies decides. The end is the reset, or earlier when a claim or
 the provider ended the window.
 
-| #   | At the window's end                                                                    | Outcome                                                                 |
-| --- | -------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| 1   | The account's standing was not good                                                    | `unreachable`                                                           |
-| 2   | A limit was recorded in the window, however long ago                                   | `limited`                                                               |
-| 3   | The last reading leaves at most 5% unspent, however old it is                          | `spent`                                                                 |
-| 4   | The last reading leaves more than 5% unspent and is at most six hours old              | `loss`, or `spent` with `cause="claimed"` when a claim ended the window |
-| 5   | Anything else: an older reading with more than 5% unspent, or no reading of the window | `unknown`                                                               |
+| #   | At the window's end                                                                                                                | Outcome                                                                 |
+| --- | ---------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| 1   | The account's standing was not good                                                                                                | `unreachable`                                                           |
+| 2   | A limit was recorded in the window, however long ago                                                                               | `limited`                                                               |
+| 3   | The last reading leaves at most 5% unspent, however old it is                                                                      | `spent`                                                                 |
+| 4   | The last reading leaves more than 5% unspent and is at most six hours old, and the window is not a short extra one (below)         | `loss`, or `spent` with `cause="claimed"` when a claim ended the window |
+| 5   | Anything else: an older reading with more than 5% unspent, no reading of the window, or a short extra window that row 4 leaves out | `unknown`                                                               |
 
 - _The last reading, not the highest._ Rows 3 and 4 read the last utilization before the end. A provider that
   gives quota back without moving the reset shows as a lower later reading, and that reading decides.
@@ -132,14 +132,31 @@ the provider ended the window.
 - _One window stands at a time._ A reading that returns to the first reset proves that the window never ended:
   the readings of other resets in between are not windows and count nothing. That holds for each reading, so a
   reset whose every reading lies between two readings of some other reset is no window. (A real window can be
-  missed this way when stale readings surround two early resets in a row: the rule may undercount, and never
-  invents a loss.) An early end is therefore counted
+  missed this way when stale readings surround two early resets in a row: this rule may undercount, and
+  invents no loss.) An early end is therefore counted
   only once the new reset has stood for six hours, or the old reset has passed, without such a return.
   Without a return either, a reset that displaced a standing window and was itself displaced within six hours
   of its first reading, before it passed, never stood: it is not a window and counts nothing, unless a claim
   ended it. The window it displaced ends at the first reading of the next reset that did stand.
+- _A reported window is final._ Only what was read before a window's end became certain decides that end and
+  the outcome: a displacement shows that a reset never stood only when it comes before the reset of the window
+  that was displaced, and a return counts only when it is read before the window it returns to was certain to
+  have ended. The end is certain at the reset, at a claim, or six hours into an early provider reset, if that is
+  before the old reset. Later readings may add later windows; they never change, move or remove a reported one,
+  so a restart judges every window as before ([LOSS-INV2](#loss-invs)). Of several readings taken at one moment,
+  that of the standing window counts last.
+- _The limit of that rule._ A reset first read in the last six hours of a window, and displaced only after that
+  window's reset, is reported as one short extra window (under six hours) although it may never have stood. It
+  is never a `loss`: `limited` and `spent` apply to it as to any window, and where its readings leave more than
+  5% unspent it is `unknown`, with no share. So the rule may undercount and may add one ended window, and
+  invents no loss. After a late return the account's readings of the
+  old reset belong to no window, and the window that displaced it is judged without them, as a rule `unknown`.
 - _A weekly window nobody read._ After a weekly window has ended, each further seven days without a reading of
-  a weekly window, up to the first reading of the next one, is one ended window, outcome by the same table (`unknown`, or `unreachable` by row 1). A
+  a weekly window, up to the first reading of the next one, is one ended window, with its outcome by the same
+  table: `unreachable` by row 1, `limited` by row 2 when the account's own record holds a limit in that week,
+  else `unknown`. A week once counted stays counted, also when the next window turns out to have begun before
+  the week was over. At most 52 such weeks in a row are counted: an account nobody has read for longer adds no
+  more windows until it is read again. A
   5-hour window starts only with a request, so none is assumed. An account never read has no window to count
   from; its gauges are NaN ([LOSS-AREQ2](#loss-areq2)).
 
@@ -474,6 +491,9 @@ interleaved conversation is a new prefix and not a loss.
 | LOSS-T-31 | The standing record of an account disabled before the window's end makes the window `unreachable` with cause `disabled` through the running `serve-remote`; a record that began after the end does not; an account enabled again after the window was counted adds no second outcome.                                                                                                                                                                           | the real registry, the real `serve-remote` binary and hub in process; the real exporter over scripted history |
 | LOSS-T-32 | After the reset the unspent gauge is NaN until a reading of the new window arrives, then one minus it; a reading without a reset turns NaN after one window length.                                                                                                                                                                                                                                                                                             | fake clock, the real exporter                                                                                 |
 | LOSS-T-33 | An account with one read weekly window and then no reading for two weeks counts two more `unknown` weekly windows and no 5-hour window; a reading in the third week does not change them; the account is read although this process saw no traffic of it.                                                                                                                                                                                                       | scripted hub history, the real exporter                                                                       |
+| LOSS-T-34 | A window that resets an hour after a second reset was first read keeps its end and outcome when a third reset is read after its reset. Over histories generated from a fixed seed, judged at every reading and around every certain end with only what was read by then, a window once reported is the same at every later moment.                                                                                                                              | generated and hand-made histories, fake clock                                                                 |
+| LOSS-T-35 | A return to the first reset read before the early end was certain: one window, ended at its reset. Read at that moment or later: the reported end stays, and no second window with that reset appears.                                                                                                                                                                                                                                                          | hand-made history, fake clock                                                                                 |
+| LOSS-T-36 | After the last read weekly window 52 unread weeks are counted, and no more however late the clock is; a reading starts the count again. An unread week stays counted when the next window began in it.                                                                                                                                                                                                                                                          | same                                                                                                          |
 
 **Falsifying mutations.** Each test names one that must turn it red.
 
@@ -509,3 +529,8 @@ interleaved conversation is a new prefix and not a loss.
 | LOSS-MUT-28 | The gauge does not compare the reading's reset with the clock.                                   | LOSS-T-32            |
 | LOSS-MUT-29 | Weekly windows without a reading are not counted.                                                | LOSS-T-33            |
 | LOSS-MUT-30 | A reset displaced within six hours of its first reading counts as a window.                      | LOSS-T-30            |
+| LOSS-MUT-31 | A displacement read after the displaced window's reset still shows that a reset never stood.     | LOSS-T-34            |
+| LOSS-MUT-32 | A return read after the end was certain still counts.                                            | LOSS-T-35, LOSS-T-34 |
+| LOSS-MUT-33 | Unread weeks are counted without a bound.                                                        | LOSS-T-36            |
+| LOSS-MUT-34 | The next window's start, not its first reading, ends the unread weeks.                           | LOSS-T-36            |
+| LOSS-MUT-35 | A short extra window is judged by its readings like any other, so it can be a loss.              | LOSS-T-34            |
