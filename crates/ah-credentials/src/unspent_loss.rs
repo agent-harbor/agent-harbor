@@ -15,8 +15,10 @@
 //! | `limited`     | a limit was recorded in the window, however long ago                        |
 //! | `spent`       | the last reading leaves at most [`LOSS_THRESHOLD`] unspent, however old     |
 //! | `loss`        | the last reading leaves more, and is at most [`READING_FRESHNESS_MS`] old   |
-//! |               | (`spent` when a claim ended the window: not a loss)                         |
-//! | `unknown`     | anything else: an older reading that leaves more, or no reading (LOSS-INV1) |
+//! |               | (`spent` when a claim ended the window: not a loss; `unknown` when the      |
+//! |               | window hardly stood, see below)                                             |
+//! | `unknown`     | anything else: an older reading that leaves more, no reading, or a window   |
+//! |               | that hardly stood (LOSS-INV1)                                               |
 //!
 //! A used-up window needs no late reading, because utilization only rises
 //! within a window: an account at its limit gets no requests, so its last
@@ -30,17 +32,27 @@
 //! stands, and does not return to the first one. A return proves that the
 //! window never ended, so a reset whose every reading lies between two readings
 //! of some other reset is no window. An early provider reset is therefore
-//! reported only once the new reset has stood for [`READING_FRESHNESS_MS`] or
-//! the old one has passed.
+//! certain, and reported, only once the new reset has stood for
+//! [`READING_FRESHNESS_MS`] or the old one has passed.
+//!
+//! Only what was read before a window's end was certain decides that end and
+//! the outcome. Later readings may add later windows; they never change, move
+//! or remove a reported one. So a return after that moment undoes nothing: a
+//! reading of a reported window's reset belongs to no window.
 //!
 //! A reset that displaced a standing window and was itself displaced, before it
 //! passed, within [`READING_FRESHNESS_MS`] of its first reading never stood: it
 //! is no window, unless a claim ended it. The window it displaced ends at the
-//! first reading of the next reset that did stand.
+//! first reading of the next reset that did stand. This too goes by what was
+//! read before the displaced window's end was certain, so a reset first read in
+//! the last hours of a window and displaced after that window's reset is
+//! reported, as one short window. It hardly stood, and may never have: where its
+//! readings would make it a `loss` it is `unknown`, so no loss is invented.
 //!
 //! After a weekly window has ended, each further seven days without a reading of
 //! a weekly window, up to the first reading of the next one, is one ended window
-//! too. A 5-hour window starts only with a request, so none is assumed.
+//! too, for at most [`MAX_UNREAD_WEEKS`] in a row. A 5-hour window starts only
+//! with a request, so none is assumed.
 //!
 //! # Where the numbers come from
 //!
@@ -76,7 +88,6 @@
 //! ([`FaultSpan`]).
 
 use std::collections::BTreeMap;
-use std::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -103,6 +114,12 @@ pub const RESET_TOLERANCE_MS: i64 = 300_000;
 
 /// The length of a weekly window.
 const WEEK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// The most weekly windows nobody read that are counted after the last one that
+/// was: a year of them. The weeks beyond are not counted, until a reading starts
+/// a window again. The bound keeps the work and the result finite for any
+/// history and clock.
+pub const MAX_UNREAD_WEEKS: usize = 52;
 
 /// The most series the ULL families may export (LOSS-INV3).
 pub const MAX_SERIES: usize = 1000;
@@ -366,9 +383,15 @@ pub struct EndedWindow {
     /// When it ended: its reset, or earlier when a claim or the provider ended
     /// it, Unix ms.
     pub ended_at_ms: i64,
+    /// When the end became certain, Unix ms: for an early provider reset, six
+    /// hours after the end or the reset the window had announced, whichever is
+    /// earlier; else the end. Never earlier than the reading that settled it. No
+    /// history shows the window as ended before it, and no later reading changes
+    /// the window.
+    pub known_at_ms: i64,
     /// The last utilization before the end, when it holds to the end: it is
     /// fresh, or it leaves at most [`LOSS_THRESHOLD`] unspent. Never set for an
-    /// unreachable window.
+    /// unreachable or an unknown window.
     pub u_end: Option<f64>,
     /// `1 - u_end`, in `[0, 1]`, when `u_end` is known.
     pub unspent: Option<f64>,
@@ -395,54 +418,83 @@ impl EndedWindow {
             (Outcome::Loss, Some(unspent)) => format!("{} unspent, lost", percent(unspent)),
             (_, Some(unspent)) if self.claimed => format!("{} unspent, claimed", percent(unspent)),
             (_, Some(unspent)) => format!("{} unspent", percent(unspent)),
-            // `unknown`: never read, or last read too long before the end.
+            // `unknown`: never read, last read too long before the end, or a
+            // window that hardly stood.
             (_, None) => "no late reading".to_string(),
         }
     }
 }
 
-/// One window instance: the current readings that announce one reset.
-struct Instance {
+/// The readings of one reset, in the order they were taken; never empty.
+struct Instance<'a> {
+    /// The reset its latest reading announced.
     reset_ms: i64,
-    /// When its readings were taken, in order; never empty.
-    seen_ms: Vec<i64>,
-    /// `(at, utilization)` of the readings with a utilization, time-ordered.
-    utilization: Vec<(i64, f64)>,
-    /// When the provider reported the window limited.
-    limited_ms: Vec<i64>,
+    /// Each reading with its position among the readings it was grouped from.
+    seen: Vec<(usize, &'a LimitObservation)>,
 }
 
-impl Instance {
+impl<'a> Instance<'a> {
+    fn new(position: usize, reset_ms: i64, reading: &'a LimitObservation) -> Self {
+        Self {
+            reset_ms,
+            seen: vec![(position, reading)],
+        }
+    }
+
+    /// Whether `reset_ms` is this one's reset, within [`RESET_TOLERANCE_MS`].
+    fn announces(&self, reset_ms: i64) -> bool {
+        same_reset(self.reset_ms, reset_ms)
+    }
+
+    fn push(&mut self, position: usize, reset_ms: i64, reading: &'a LimitObservation) {
+        self.reset_ms = reset_ms;
+        self.seen.push((position, reading));
+    }
+
     fn first_seen_ms(&self) -> i64 {
-        self.seen_ms[0]
+        self.seen[0].1.at_ms
     }
 
-    fn last_seen_ms(&self) -> i64 {
-        self.seen_ms[self.seen_ms.len() - 1]
+    fn last_position(&self) -> usize {
+        self.seen[self.seen.len() - 1].0
     }
 
-    /// Whether `at_ms` lies strictly between two readings of this one.
-    fn encloses(&self, at_ms: i64) -> bool {
-        self.first_seen_ms() < at_ms && at_ms < self.last_seen_ms()
+    /// Whether the reading at `position` was taken between two of this one.
+    fn encloses(&self, position: usize) -> bool {
+        self.seen[0].0 < position && position < self.last_position()
     }
 
     /// When any of the `later` instances was first read after this one's last
     /// reading.
     fn taken_over_ms(&self, later: &[Self]) -> Option<i64> {
-        let last_seen_ms = self.last_seen_ms();
+        let last = self.last_position();
         later
             .iter()
-            .filter_map(|next| next.seen_ms.iter().copied().find(|at| *at > last_seen_ms))
+            .filter_map(|next| next.seen.iter().find(|(position, _)| *position > last))
+            .map(|(_, reading)| reading.at_ms)
             .min()
     }
 }
 
-/// Validates and orders the readings, then groups the current ones (reset
-/// after the sample time, as `replay::LimitReading::is_current`) into
-/// instances by reset within [`RESET_TOLERANCE_MS`].
-fn instances(history: &WindowHistory) -> Result<Vec<Instance>, LossError> {
-    let mut readings: Vec<&LimitObservation> = history.readings.iter().collect();
-    for reading in &readings {
+/// Whether two reset times are the same window's.
+fn same_reset(a_ms: i64, b_ms: i64) -> bool {
+    a_ms.saturating_sub(b_ms).saturating_abs() <= RESET_TOLERANCE_MS
+}
+
+/// The reset `reading` announces, when that lies after it (as
+/// `replay::LimitReading::is_current`).
+fn current_reset(reading: &LimitObservation) -> Option<i64> {
+    reading.reset_at_ms.filter(|reset| *reset > reading.at_ms)
+}
+
+/// The readings of `history` taken by `now_ms` that announce a current reset,
+/// in time order. Every reading is validated. Readings of one moment are
+/// ordered by their reset, so the result does not depend on the order stored.
+fn current_readings(
+    history: &WindowHistory,
+    now_ms: i64,
+) -> Result<Vec<&LimitObservation>, LossError> {
+    for reading in &history.readings {
         if reading.used_ratio.is_some_and(|ratio| !ratio.is_finite() || ratio < 0.0) {
             return Err(LossError::InvalidReading {
                 account: history.account.clone(),
@@ -451,133 +503,276 @@ fn instances(history: &WindowHistory) -> Result<Vec<Instance>, LossError> {
             });
         }
     }
-    readings.sort_by_key(|reading| reading.at_ms);
-    let mut instances: Vec<Instance> = Vec::new();
-    for reading in readings {
-        let Some(reset) = reading.reset_at_ms.filter(|reset| *reset > reading.at_ms) else {
-            continue;
-        };
-        let found = instances
-            .iter_mut()
-            .find(|instance| (instance.reset_ms - reset).abs() <= RESET_TOLERANCE_MS);
-        let instance = match found {
-            Some(instance) => instance,
-            None => {
-                instances.push(Instance {
-                    reset_ms: reset,
-                    seen_ms: Vec::new(),
-                    utilization: Vec::new(),
-                    limited_ms: Vec::new(),
-                });
-                instances.last_mut().expect("just pushed")
-            }
-        };
-        instance.reset_ms = reset;
-        instance.seen_ms.push(reading.at_ms);
-        if let Some(ratio) = reading.used_ratio {
-            instance.utilization.push((reading.at_ms, ratio));
-        }
-        if reading.limited {
-            instance.limited_ms.push(reading.at_ms);
-        }
-    }
-    Ok(instances)
-}
-
-/// The windows among `instances`, ordered by their last reading. One window
-/// stands at a time, so two kinds of instance are no windows:
-///
-/// - one whose every reading lies between two readings of some other, not
-///   necessarily the same one for each: the return to the other's reset proves
-///   that the other had not ended at that reading. All are judged against the
-///   original set, so nested ones go too;
-/// - one that [never stood](never_stood).
-fn standing_windows(history: &WindowHistory, instances: Vec<Instance>) -> Vec<Instance> {
-    let returned_from: Vec<bool> = instances
+    let mut readings: Vec<&LimitObservation> = history
+        .readings
         .iter()
-        .enumerate()
-        .map(|(index, instance)| {
-            let others = instances.iter().enumerate().filter(|(other, _)| *other != index);
-            instance
-                .seen_ms
-                .iter()
-                .all(|at| others.clone().any(|(_, other)| other.encloses(*at)))
-        })
+        .filter(|reading| reading.at_ms <= now_ms && current_reset(reading).is_some())
         .collect();
-    let mut windows = keep_unless(instances, returned_from);
-    windows.sort_by_key(Instance::last_seen_ms);
-
-    let mut previous: Option<&Instance> = None; // the last one kept
-    let mut displaced = Vec::with_capacity(windows.len());
-    for (index, instance) in windows.iter().enumerate() {
-        let drop = previous.is_some_and(|previous| {
-            never_stood(history, previous, instance, &windows[index + 1..])
-        });
-        if !drop {
-            previous = Some(instance);
-        }
-        displaced.push(drop);
-    }
-    keep_unless(windows, displaced)
+    readings.sort_by_key(|reading| (reading.at_ms, reading.reset_at_ms));
+    Ok(readings)
 }
 
-/// The `instances` whose flag in `dropped` is not set.
-fn keep_unless(instances: Vec<Instance>, dropped: Vec<bool>) -> Vec<Instance> {
-    instances
-        .into_iter()
-        .zip(dropped)
-        .filter_map(|(instance, dropped)| (!dropped).then_some(instance))
-        .collect()
-}
-
-/// Whether `instance` displaced the standing window `previous` and was itself
-/// displaced by one of `later`, before its own reset, within
-/// [`READING_FRESHNESS_MS`] of its first reading. A claim is an event of its
-/// own: `previous` did not stand any more when one had ended it, and an
-/// `instance` that one ended was a window.
-fn never_stood(
-    history: &WindowHistory,
-    previous: &Instance,
-    instance: &Instance,
-    later: &[Instance],
-) -> bool {
-    let first_ms = instance.first_seen_ms();
-    let displaced_standing = first_ms < previous.reset_ms
-        && first_claim(
-            history,
-            previous.first_seen_ms()..first_ms.saturating_add(1),
-        )
-        .is_none();
-    displaced_standing
-        && instance
-            .taken_over_ms(later)
-            .filter(|at| *at < instance.reset_ms)
-            .filter(|at| at.saturating_sub(first_ms) < READING_FRESHNESS_MS)
-            .is_some_and(|at| first_claim(history, first_ms..at).is_none())
-}
-
-/// The first banked-reset claim in `span`.
-fn first_claim(history: &WindowHistory, span: Range<i64>) -> Option<i64> {
-    history.claims_ms.iter().copied().filter(|at| span.contains(at)).min()
-}
-
-/// The span of one ended window and how it ended.
+/// How a window ended: its span in time and what ended it.
 struct Span {
     /// When it was first read, or for an unread window when it began.
     start_ms: i64,
     end_ms: i64,
+    /// When the end became certain ([`EndedWindow::known_at_ms`]).
+    known_ms: i64,
     reset_ms: i64,
     claimed: bool,
+    /// It displaced a standing window and was itself displaced, before its own
+    /// reset, within [`READING_FRESHNESS_MS`] of its first reading.
+    hardly_stood: bool,
 }
 
-/// The outcome of the window that covered `span`, from its readings
-/// (`instance`, `None` for a window nobody read): the table of the module
-/// documentation, in its order.
+/// The weekly windows nobody read since the last one that was.
+struct Unread {
+    /// The end of the last window counted.
+    from_ms: i64,
+    /// How many were counted since the last window that was read.
+    weeks: usize,
+}
+
+/// The one pass over a history, forward in time.
+///
+/// A window is settled at the moment its end is certain, with what had been
+/// read by then, and is not looked at again. So the windows settled by some
+/// moment are the same whatever is read later (LOSS-INV2): judging the history
+/// again, in this process or the next, only adds windows.
+struct Timeline<'a> {
+    history: &'a WindowHistory,
+    standing: &'a dyn StandingSource,
+    /// The window that stands.
+    window: Option<Instance<'a>>,
+    /// Whether `window` displaced one that stood.
+    displaced_one: bool,
+    /// The readings of other resets since the last reading of `window`.
+    pending: Vec<&'a LimitObservation>,
+    unread: Option<Unread>,
+    /// The resets of the settled windows. A reading that announces one of them
+    /// again came too late to undo its end, and belongs to no window.
+    settled: Vec<i64>,
+    /// The latest reading taken or window settled: nothing is certain earlier.
+    latest_ms: i64,
+    ended: Vec<EndedWindow>,
+}
+
+impl<'a> Timeline<'a> {
+    fn new(history: &'a WindowHistory, standing: &'a dyn StandingSource) -> Self {
+        Self {
+            history,
+            standing,
+            window: None,
+            displaced_one: false,
+            pending: Vec::new(),
+            unread: None,
+            settled: Vec::new(),
+            latest_ms: i64::MIN,
+            ended: Vec::new(),
+        }
+    }
+
+    /// Settles every window whose end is certain by `to_ms`.
+    fn advance(&mut self, to_ms: i64) {
+        while self.settle_window(to_ms) || self.settle_unread_week(to_ms) {}
+    }
+
+    /// Takes the readings of one moment; [`Self::advance`] has come to it.
+    /// Those of the standing window count last: a window read at a moment
+    /// stands at that moment.
+    fn read(&mut self, moment: &[&'a LimitObservation]) {
+        let stands = |reading: &LimitObservation| {
+            self.window
+                .as_ref()
+                .zip(current_reset(reading))
+                .is_some_and(|(window, reset_ms)| window.announces(reset_ms))
+        };
+        let (standing, others): (Vec<_>, Vec<_>) =
+            moment.iter().copied().partition(|reading| stands(reading));
+        for reading in others.into_iter().chain(standing) {
+            let Some(reset_ms) = current_reset(reading) else {
+                continue;
+            };
+            if self.settled.iter().any(|settled| same_reset(*settled, reset_ms)) {
+                continue;
+            }
+            self.latest_ms = reading.at_ms;
+            self.unread = None;
+            match &mut self.window {
+                Some(window) if window.announces(reset_ms) => {
+                    // A return: the window never ended.
+                    window.push(0, reset_ms, reading);
+                    self.pending.clear();
+                }
+                Some(_) => self.pending.push(reading),
+                None => {
+                    self.window = Some(Instance::new(0, reset_ms, reading));
+                    self.displaced_one = false;
+                }
+            }
+        }
+    }
+
+    /// Ends the standing window when that is certain by `to_ms`; whether it
+    /// did. The reset that displaced it stands next.
+    fn settle_window(&mut self, to_ms: i64) -> bool {
+        let Some(window) = &self.window else {
+            return false;
+        };
+        let (start_ms, reset_ms) = (window.first_seen_ms(), window.reset_ms);
+        let next = self.successor();
+        let claim = self.first_claim(start_ms, reset_ms).filter(|at| *at <= to_ms);
+        let takeover = next.as_ref().map(Instance::first_seen_ms);
+        let end_ms = [claim, takeover].into_iter().flatten().fold(reset_ms, i64::min);
+        let claimed = claim == Some(end_ms);
+        // A claim and a passed reset are certain at once. Of an early provider
+        // reset the account may still return, until the old reset has passed.
+        let certain_ms = if claimed {
+            end_ms
+        } else {
+            end_ms.saturating_add(READING_FRESHNESS_MS).min(reset_ms)
+        };
+        let known_ms = certain_ms.max(self.latest_ms);
+        if known_ms > to_ms {
+            return false; // still open, or too early to tell
+        }
+        // Two resets first read at one moment, with none standing: the one that
+        // was not read again covered no time, and is no window.
+        let is_window = end_ms > start_ms;
+        if is_window {
+            let span = Span {
+                start_ms,
+                end_ms,
+                known_ms,
+                reset_ms,
+                claimed,
+                hardly_stood: self.displaced_one
+                    && !claimed
+                    && end_ms < reset_ms
+                    && end_ms - start_ms < READING_FRESHNESS_MS,
+            };
+            self.ended.push(classify(self.history, self.standing, &span, &window.seen));
+            self.settled.push(reset_ms);
+        }
+        self.latest_ms = known_ms;
+        match &next {
+            Some(next) => drop(self.pending.drain(..=next.last_position())),
+            None => {
+                self.unread = (self.history.window == WindowClass::Weekly).then_some(Unread {
+                    from_ms: end_ms,
+                    weeks: 0,
+                });
+            }
+        }
+        self.displaced_one = is_window && next.is_some();
+        self.window = next;
+        true
+    }
+
+    /// Ends the next weekly window nobody read when its seven days are over by
+    /// `to_ms`; whether it did.
+    fn settle_unread_week(&mut self, to_ms: i64) -> bool {
+        let Some(unread) = &mut self.unread else {
+            return false;
+        };
+        let start_ms = unread.from_ms;
+        let end_ms = start_ms.saturating_add(WEEK_MS);
+        let known_ms = end_ms.max(self.latest_ms);
+        if unread.weeks == MAX_UNREAD_WEEKS || known_ms > to_ms {
+            return false;
+        }
+        *unread = Unread {
+            from_ms: end_ms,
+            weeks: unread.weeks + 1,
+        };
+        let span = Span {
+            start_ms,
+            end_ms,
+            known_ms,
+            reset_ms: end_ms,
+            claimed: false,
+            hardly_stood: false,
+        };
+        self.ended.push(classify(self.history, self.standing, &span, &[]));
+        self.latest_ms = known_ms;
+        true
+    }
+
+    /// The reset that displaced the standing window, going by the readings
+    /// since the last one of it. Two kinds of reset did not:
+    ///
+    /// - one whose every reading lies between two readings of some other, not
+    ///   necessarily the same one for each: the return to the other proves that
+    ///   it stood at that reading. All are judged against the same set, so
+    ///   nested ones go too;
+    /// - one that [never stood](Self::never_stood).
+    fn successor(&self) -> Option<Instance<'a>> {
+        let mut instances: Vec<Instance<'a>> = Vec::new();
+        for (position, reading) in self.pending.iter().copied().enumerate() {
+            let Some(reset_ms) = current_reset(reading) else {
+                continue;
+            };
+            match instances.iter_mut().find(|instance| instance.announces(reset_ms)) {
+                Some(instance) => instance.push(position, reset_ms, reading),
+                None => instances.push(Instance::new(position, reset_ms, reading)),
+            }
+        }
+        let returned_from: Vec<bool> = instances
+            .iter()
+            .map(|instance| {
+                // No instance encloses its own first reading.
+                instance.seen.iter().all(|(position, _)| {
+                    instances.iter().any(|other| {
+                        !other.announces(instance.reset_ms) && other.encloses(*position)
+                    })
+                })
+            })
+            .collect();
+        let mut stood = instances
+            .into_iter()
+            .zip(returned_from)
+            .filter_map(|(instance, returned_from)| (!returned_from).then_some(instance))
+            .collect::<Vec<_>>();
+        stood.sort_by_key(Instance::last_position);
+        let first = (0..stood.len())
+            .find(|index| !self.never_stood(&stood[*index], &stood[index + 1..]))?;
+        Some(stood.swap_remove(first))
+    }
+
+    /// Whether `instance`, which displaced the standing window, was itself
+    /// displaced by one of `later`, before its own reset, within
+    /// [`READING_FRESHNESS_MS`] of its first reading. A claim is an event of its
+    /// own: an `instance` that one ended was a window. Only what was read before
+    /// the standing window's end became certain is here to be judged.
+    fn never_stood(&self, instance: &Instance<'_>, later: &[Instance<'_>]) -> bool {
+        let first_ms = instance.first_seen_ms();
+        instance
+            .taken_over_ms(later)
+            .filter(|at| *at < instance.reset_ms)
+            .filter(|at| at.saturating_sub(first_ms) < READING_FRESHNESS_MS)
+            .is_some_and(|at| self.first_claim(first_ms, at).is_none())
+    }
+
+    /// The first banked-reset claim after `after_ms` and before `before_ms`.
+    fn first_claim(&self, after_ms: i64, before_ms: i64) -> Option<i64> {
+        self.history
+            .claims_ms
+            .iter()
+            .copied()
+            .filter(|at| after_ms < *at && *at < before_ms)
+            .min()
+    }
+}
+
+/// The outcome of the window that covered `span`, from its readings (`seen`,
+/// empty for a window nobody read): the table of the module documentation, in
+/// its order.
 fn classify(
     history: &WindowHistory,
     standing: &dyn StandingSource,
     span: &Span,
-    instance: Option<&Instance>,
+    seen: &[(usize, &LimitObservation)],
 ) -> EndedWindow {
     let end_ms = span.end_ms;
     let mut window = EndedWindow {
@@ -586,6 +781,7 @@ fn classify(
         window: history.window,
         reset_at_ms: span.reset_ms,
         ended_at_ms: end_ms,
+        known_at_ms: span.known_ms,
         u_end: None,
         unspent: None,
         outcome: Outcome::Unknown,
@@ -612,84 +808,47 @@ fn classify(
     // utilization only rises, so a used-up window stays used up, and any other
     // reading holds for six hours (LOSS-INV1).
     let used_up = |used: f64| 1.0 - used <= LOSS_THRESHOLD + THRESHOLD_EPSILON;
-    window.u_end = instance
-        .and_then(|instance| instance.utilization.iter().rev().find(|(at, _)| *at < end_ms))
+    let before_end = || seen.iter().map(|(_, reading)| *reading).filter(|r| r.at_ms < end_ms);
+    window.u_end = before_end()
+        .filter_map(|reading| Some((reading.at_ms, reading.used_ratio?)))
+        .next_back()
         .filter(|(at, used)| used_up(*used) || end_ms - at <= READING_FRESHNESS_MS)
-        .map(|(_, used)| *used);
+        .map(|(_, used)| used);
     window.unspent = window.u_end.map(|used| (1.0 - used).clamp(0.0, 1.0));
 
-    let limited = instance.is_some_and(|i| i.limited_ms.iter().any(|at| *at < end_ms))
+    let limited = before_end().any(|reading| reading.limited)
         || history.limited_ms.iter().any(|at| (span.start_ms..end_ms).contains(at));
     window.outcome = match window.u_end {
         _ if limited => Outcome::Limited,
         None => Outcome::Unknown,
         Some(used) if used_up(used) || span.claimed => Outcome::Spent,
+        Some(_) if span.hardly_stood => Outcome::Unknown,
         Some(_) => Outcome::Loss,
     };
+    if window.outcome == Outcome::Unknown {
+        (window.u_end, window.unspent) = (None, None); // no share is invented
+    }
     window
 }
 
 /// The windows of `history` that have ended at `clock.now_ms()`, oldest end
-/// first. See the module documentation for the rules; each window is reported
-/// once, because the result is a function of the history.
+/// first. See the module documentation for the rules. Each window is reported
+/// once, and a window reported at one moment is reported the same at every
+/// later one, whatever was read since.
 pub fn detect_windows(
     history: &WindowHistory,
     standing: &dyn StandingSource,
     clock: &dyn Clock,
 ) -> Result<Vec<EndedWindow>, LossError> {
     let now_ms = clock.now_ms();
-    let windows = standing_windows(history, instances(history)?);
-    let mut ended = Vec::new();
-    for (index, instance) in windows.iter().enumerate() {
-        let later = &windows[index + 1..];
-        let reset_ms = instance.reset_ms;
-        let start_ms = instance.first_seen_ms();
-        let claim = first_claim(history, start_ms..reset_ms);
-        let takeover = instance.taken_over_ms(later);
-        let end_ms = [claim, takeover].into_iter().flatten().fold(reset_ms, i64::min);
-        let claimed = claim == Some(end_ms);
-        // A claim and a passed reset are certain at once. Of an early provider
-        // reset the account may still return, until the old reset has passed.
-        let certain_ms = if claimed {
-            end_ms
-        } else {
-            end_ms.saturating_add(READING_FRESHNESS_MS).min(reset_ms)
-        };
-        if now_ms < certain_ms {
-            continue; // still open, or too early to tell
-        }
-        let span = Span {
-            start_ms,
-            end_ms,
-            reset_ms,
-            claimed,
-        };
-        ended.push(classify(history, standing, &span, Some(instance)));
-
-        // The weekly windows nobody read, up to the start of the next one or
-        // its first reading, whichever is earlier: a window may announce a
-        // reset more than seven days away.
-        if history.window == WindowClass::Weekly {
-            let until_ms = later.first().map_or(now_ms, |next| {
-                next.reset_ms.saturating_sub(WEEK_MS - RESET_TOLERANCE_MS).min(now_ms)
-            });
-            let until_ms = takeover.map_or(until_ms, |at| at.min(until_ms));
-            let mut start_ms = end_ms;
-            while start_ms + WEEK_MS <= until_ms {
-                let end_ms = start_ms + WEEK_MS;
-                let span = Span {
-                    start_ms,
-                    end_ms,
-                    reset_ms: end_ms,
-                    claimed: false,
-                };
-                ended.push(classify(history, standing, &span, None));
-                start_ms = end_ms;
-            }
-        }
+    let readings = current_readings(history, now_ms)?;
+    let mut timeline = Timeline::new(history, standing);
+    for moment in readings.chunk_by(|a, b| a.at_ms == b.at_ms) {
+        timeline.advance(moment[0].at_ms);
+        timeline.read(moment);
     }
-    ended.sort_by_key(|window| window.ended_at_ms);
-    Ok(ended)
+    timeline.advance(now_ms);
+    Ok(timeline.ended)
 }
 
 /// The window of `history` that ended last (for `ah credentials status`), or

@@ -1384,6 +1384,7 @@ fn test_the_ledger_keeps_the_claimed_and_expired_split_monotone() {
         window: WindowClass::Weekly,
         reset_at_ms: 0,
         ended_at_ms: 0,
+        known_at_ms: 0,
         u_end: Some(1.0 - unspent),
         unspent: Some(unspent),
         outcome,

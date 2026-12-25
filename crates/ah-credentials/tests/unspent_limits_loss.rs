@@ -29,8 +29,9 @@ use ah_credentials::AccountStanding;
 use ah_credentials::test_utils::TestLog;
 use ah_credentials::unspent_loss::{
     Clock, EndedWindow, FaultSpan, FixedClock, LimitObservation, LossLedger, LossTotals,
-    NoStandingSource, Outcome, READING_FRESHNESS_MS, RESET_TOLERANCE_MS, RecordedStandings,
-    StandingSource, StandingState, WindowClass, WindowHistory, detect_windows, last_ended_window,
+    MAX_UNREAD_WEEKS, NoStandingSource, Outcome, READING_FRESHNESS_MS, RESET_TOLERANCE_MS,
+    RecordedStandings, StandingSource, StandingState, WindowClass, WindowHistory, detect_windows,
+    last_ended_window,
 };
 use ah_rest_api_contract::AccountLimitHistory;
 use serde::Deserialize;
@@ -1228,14 +1229,400 @@ fn test_a_reset_read_inside_two_windows_is_no_window() {
     assert_share(&windows[0], 0.60);
 
     // Two resets last read at the same moment: the one first read later ended
-    // the window, because it was read first after the window's last reading.
-    let windows = ended(&[
+    // the window, because it was read first after the window's last reading. The
+    // other never becomes a window, in either stored order.
+    let mut tied = vec![
         at(-110, 0.3, RESET),
         at(-105, 0.0, stray),
         at(-100, 0.4, RESET),
         at(-99, 0.0, next),
         at(-8, 0.0, stray),
         at(-8, 0.1, next),
+    ];
+    for _ in 0..2 {
+        assert_eq!(ends(&ended(&tied)), [(-99 * HOUR_MS, Outcome::Loss)]);
+        let all = detect(&log, &weekly(&tied), &NoStandingSource, RESET + 3 * DAY_MS);
+        assert_eq!(
+            ends(&all),
+            [
+                (-99 * HOUR_MS, Outcome::Loss),
+                (3 * DAY_MS, Outcome::Unknown)
+            ]
+        );
+        tied.reverse();
+    }
+
+    // The same with no window standing yet: the reset read again is the window.
+    for (window, other) in [(stray, next), (next, stray)] {
+        let readings = [at(-8, 0.0, other), at(-8, 0.0, window), at(-7, 0.1, window)];
+        let all = detect(
+            &log,
+            &weekly(&readings),
+            &NoStandingSource,
+            RESET + 3 * DAY_MS,
+        );
+        assert_eq!(ends(&all), [(window - RESET, Outcome::Unknown)]);
+    }
+}
+
+/// LOSS-T-34: what was read after a window's end became certain does not change
+/// it. The first window resets with a second reset read an hour before; a third,
+/// read half an hour after, shows that the second hardly stood.
+#[test]
+fn test_a_reading_after_the_reset_changes_no_reported_window() {
+    let log = TestLog::new("a_reading_after_the_reset_changes_no_reported_window");
+    let (second, third) = (RESET + 2 * DAY_MS, RESET + 7 * DAY_MS);
+    let displaced_ms = RESET + 30 * 60_000;
+    let history = weekly(&[
+        reading(RESET - 6 * HOUR_MS - 30 * 60_000, 0.4, RESET),
+        reading(RESET - HOUR_MS, 0.0, second),
+        reading(displaced_ms, 0.0, third),
     ]);
-    assert_eq!(ends(&windows), [(-99 * HOUR_MS, Outcome::Loss)]);
+    let first = (-HOUR_MS, Outcome::Loss);
+    let at_the_reset = detect(&log, &history, &NoStandingSource, RESET);
+    assert_eq!(ends(&at_the_reset), [first]);
+    assert_share(&at_the_reset[0], 0.60);
+    let certain_ms = displaced_ms + READING_FRESHNESS_MS;
+    for now_ms in [RESET + 31 * 60_000, certain_ms - 1] {
+        let later = detect(&log, &history, &NoStandingSource, now_ms);
+        assert_eq!(later, at_the_reset);
+    }
+
+    // The limit of the rule: the second reset is one short window of its own. It
+    // may never have stood, so a fresh reading that leaves quota makes it no loss;
+    // a used-up or limited one keeps its outcome.
+    for (used, limited, outcome, unspent) in [
+        (0.0, false, Outcome::Unknown, None),
+        (1.0, false, Outcome::Spent, Some(0.0)),
+        (0.5, true, Outcome::Limited, Some(0.5)),
+    ] {
+        let mut short = history.clone();
+        (short.readings[1].used_ratio, short.readings[1].limited) = (Some(used), limited);
+        let all = detect(&log, &short, &NoStandingSource, certain_ms);
+        assert_eq!(all[..1], at_the_reset[..]);
+        assert_eq!(ends(&all[1..]), [(displaced_ms - RESET, outcome)]);
+        assert_eq!(all[1].unspent, unspent);
+    }
+    // Vacuity guard: with no window before it the same short window is a loss.
+    let mut alone = history.clone();
+    alone.readings.remove(0);
+    let window = the_one(&log, &alone, certain_ms);
+    assert_eq!(window.outcome, Outcome::Loss);
+    assert_share(&window, 1.0);
+
+    // Vacuity guard: the same third reset read before the first one's reset
+    // does show that the second never stood, and the first window then ends at
+    // it, too long after its last reading.
+    let mut before = history;
+    before.readings[2].at_ms = RESET - 1;
+    assert_eq!(
+        ends(&detect(&log, &before, &NoStandingSource, RESET + DAY_MS)),
+        [(-1, Outcome::Unknown)]
+    );
+}
+
+/// LOSS-T-35: a return to the first reset proves that the window stands only
+/// when it is read before the window's early end was certain. A later one does
+/// not undo the reported end, and starts no second window with that reset.
+#[test]
+fn test_a_return_counts_only_before_the_end_is_certain() {
+    let log = TestLog::new("a_return_counts_only_before_the_end_is_certain");
+    let left_ms = RESET - 4 * DAY_MS;
+    let second = RESET + DAY_MS;
+    let returned_at = |at_ms: i64| {
+        weekly(&[
+            reading(left_ms - HOUR_MS, 0.4, RESET),
+            reading(left_ms, 0.0, second),
+            reading(at_ms, 0.5, RESET),
+            reading(RESET - HOUR_MS, 0.7, RESET),
+        ])
+    };
+    let certain_ms = left_ms + READING_FRESHNESS_MS;
+
+    // Before: one window, which ends at its reset with its last share.
+    let in_time = returned_at(certain_ms - 1);
+    for now_ms in [certain_ms, RESET - 1] {
+        assert_eq!(ends(&detect(&log, &in_time, &NoStandingSource, now_ms)), []);
+    }
+    let window = the_one(&log, &in_time, RESET + 2 * DAY_MS);
+    assert_eq!((window.ended_at_ms, window.outcome), (RESET, Outcome::Loss));
+    assert_share(&window, 0.30);
+
+    // At that moment or after: the reported end stays as it is.
+    for at_ms in [certain_ms, certain_ms + HOUR_MS] {
+        let late = returned_at(at_ms);
+        let reported = detect(&log, &late, &NoStandingSource, certain_ms);
+        assert_eq!(ends(&reported), [(left_ms - RESET, Outcome::Loss)]);
+        assert_share(&reported[0], 0.60);
+        for now_ms in [at_ms, at_ms + 1, RESET - 1, RESET, second - 1] {
+            let later = detect(&log, &late, &NoStandingSource, now_ms);
+            assert_eq!(later, reported);
+        }
+        let all = detect(&log, &late, &NoStandingSource, second);
+        assert_eq!(all[..1], reported[..]);
+        assert_eq!(ends(&all[1..]), [(DAY_MS, Outcome::Unknown)]);
+    }
+}
+
+/// LOSS-T-33: a week counted as unread stays counted when the next window turns
+/// out to have begun before that week was over.
+#[test]
+fn test_an_unread_week_stays_counted_when_the_next_window_began_in_it() {
+    let log = TestLog::new("an_unread_week_stays_counted");
+    let mut history = one_read_window(WindowClass::Weekly);
+    let before = detect(&log, &history, &NoStandingSource, RESET + WEEK_MS);
+    assert_eq!(
+        ends(&before),
+        [(0, Outcome::Loss), (WEEK_MS, Outcome::Unknown)]
+    );
+    let next_reset = RESET + 13 * DAY_MS;
+    assert!(next_reset - WEEK_MS < RESET + WEEK_MS, "vacuity guard");
+    history.readings.push(reading(RESET + 8 * DAY_MS, 0.1, next_reset));
+    let after = detect(&log, &history, &NoStandingSource, RESET + 9 * DAY_MS);
+    assert_eq!(after, before);
+}
+
+/// LOSS-T-36: at most a year of unread weeks is counted after the last window
+/// that was read, whatever the clock says; a reading starts the count again.
+#[test]
+fn test_unread_weeks_are_counted_for_at_most_a_year() {
+    let log = TestLog::new("unread_weeks_are_counted_for_at_most_a_year");
+    let mut history = one_read_window(WindowClass::Weekly);
+    let bound = i64::try_from(MAX_UNREAD_WEEKS).expect("a small number");
+    let unread = |now_ms: i64, history: &WindowHistory| {
+        let ended = detect(&log, history, &NoStandingSource, now_ms);
+        ended.iter().filter(|w| w.outcome == Outcome::Unknown).count()
+    };
+    // Vacuity guard: the week before the bound is counted as every other.
+    let last_counted_ms = RESET + bound * WEEK_MS;
+    assert_eq!(unread(last_counted_ms - 1, &history), MAX_UNREAD_WEEKS - 1);
+    for now_ms in [last_counted_ms, last_counted_ms + 10 * WEEK_MS, i64::MAX] {
+        assert_eq!(unread(now_ms, &history), MAX_UNREAD_WEEKS);
+    }
+
+    let read_ms = last_counted_ms + 5 * WEEK_MS;
+    let next_reset = read_ms + HOUR_MS;
+    history.readings.push(reading(read_ms, 0.1, next_reset));
+    assert_eq!(unread(next_reset, &history), MAX_UNREAD_WEEKS);
+    assert_eq!(
+        unread(next_reset + 2 * WEEK_MS, &history),
+        MAX_UNREAD_WEEKS + 2
+    );
+}
+
+/// A small deterministic generator (SplitMix64,
+/// <https://prng.di.unimi.it/splitmix64.c>), so that every run judges the same
+/// histories.
+struct Seeded(u64);
+
+impl Seeded {
+    /// A number in `0..below`.
+    fn below(&mut self, below: i64) -> i64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        i64::try_from(z % below.unsigned_abs()).expect("below an i64")
+    }
+}
+
+/// A history of about three weeks from `start_ms` on: a standing window with
+/// readings, into which every step puts one of the troubles the detector has
+/// rules for.
+fn troubled_history(random: &mut Seeded, start_ms: i64) -> WindowHistory {
+    let mut history = weekly(&[]);
+    let mut now_ms = start_ms;
+    let mut standing = now_ms + (1 + random.below(6 * 24)) * HOUR_MS;
+    let mut previous = standing;
+    while now_ms < start_ms + 21 * DAY_MS {
+        if now_ms >= standing {
+            previous = standing;
+            standing = now_ms + (1 + random.below(7 * 24)) * HOUR_MS;
+        }
+        let used = random.below(101) as f64 / 100.0;
+        let mut read = |at_ms: i64, reset_ms: i64| {
+            history.readings.push(LimitObservation {
+                limited: used > 0.97,
+                ..reading(at_ms, used, reset_ms)
+            });
+        };
+        let other = now_ms + (1 + random.below(9 * 24)) * HOUR_MS;
+        match random.below(12) {
+            // A burst of other resets, minutes apart.
+            0 => {
+                for index in 0..2 + random.below(5) {
+                    read(now_ms + index * 60_000, other + index * HOUR_MS);
+                }
+            }
+            // The provider moves the reset.
+            1 => (previous, standing) = (standing, other),
+            // A return to the reset before, in time or too late.
+            2 => read(now_ms, previous),
+            // Two resets at one moment.
+            3 => {
+                read(now_ms, standing);
+                read(now_ms, other);
+            }
+            4 => history.claims_ms.push(now_ms),
+            // Nobody reads for up to two weeks.
+            5 if random.below(3) == 0 => now_ms += random.below(14 * 24) * HOUR_MS,
+            // The provider reports the same reset some seconds apart.
+            6 => read(now_ms, standing + random.below(60) * 1000),
+            // Another reset, first read in the last hours of the window and
+            // displaced after its reset: the short window the rule keeps.
+            7 => {
+                now_ms = now_ms.max(standing - (10 + random.below(150)) * 60_000);
+                read(now_ms, standing);
+                let displaced_ms = standing + (10 + random.below(150)) * 60_000;
+                let short = displaced_ms + (1 + random.below(72)) * HOUR_MS;
+                read(now_ms + 60_000, short);
+                now_ms = displaced_ms;
+                (previous, standing) = (short, short + (1 + random.below(72)) * HOUR_MS);
+                read(now_ms, standing);
+            }
+            _ => read(now_ms, standing),
+        }
+        now_ms += [5 * 60_000, HOUR_MS, 3 * HOUR_MS, 7 * HOUR_MS, 20 * HOUR_MS]
+            [usize::try_from(random.below(5)).expect("an index")]
+            // No two events fall together by the grid of the steps alone.
+            + random.below(60_000);
+    }
+    history
+}
+
+/// LOSS-T-34 and LOSS-INV2 over many histories: judged at every reading and
+/// around every moment at which an end became certain, with only what had been
+/// read by then, a window once reported is reported the same ever after.
+#[test]
+fn test_a_reported_window_is_the_same_at_every_later_moment() {
+    let log = TestLog::new("a_reported_window_is_the_same_at_every_later_moment");
+    let mut random = Seeded(20_261_225);
+    // What the histories were seen to hold: the guard against an empty test.
+    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+    for number in 0..60 {
+        let history = troubled_history(&mut random, RESET);
+        let judge = |history: &WindowHistory, now_ms: i64| {
+            detect_windows(history, &NoStandingSource, &FixedClock::new(now_ms))
+                .expect("a valid history")
+        };
+        let read_by = |now_ms: i64| {
+            let mut read = history.clone();
+            read.readings.retain(|reading| reading.at_ms <= now_ms);
+            read.claims_ms.retain(|at_ms| *at_ms <= now_ms);
+            read
+        };
+        let end_ms = RESET + 60 * DAY_MS;
+        let all = judge(&history, end_ms);
+
+        let mut moments: BTreeSet<i64> = history.readings.iter().map(|r| r.at_ms).collect();
+        moments.extend(all.iter().flat_map(|w| [w.known_at_ms - 1, w.known_at_ms]));
+        moments.extend(history.readings.iter().filter_map(|r| r.reset_at_ms));
+        moments.extend(moments.clone().into_iter().map(|at_ms| at_ms + 60_000));
+        let mut reported: Vec<EndedWindow> = Vec::new();
+        for now_ms in moments.into_iter().filter(|at_ms| *at_ms <= end_ms) {
+            let windows = judge(&read_by(now_ms), now_ms);
+            let same = windows.starts_with(&reported);
+            if !same {
+                log.append(format!("history {number}: {history:#?}"));
+                log.append(format!("before: {reported:#?}\nnow: {windows:#?}"));
+            }
+            assert!(
+                same,
+                "history {number}, at reset{:+} ms: a reported window changed",
+                now_ms - RESET
+            );
+            assert!(
+                windows.iter().all(|w| w.known_at_ms <= now_ms),
+                "history {number}: reported before its end was certain"
+            );
+            let due = all.iter().filter(|w| w.known_at_ms <= now_ms).count();
+            assert_eq!(windows.len(), due, "history {number}: reported late");
+            reported = windows;
+        }
+        assert_eq!(reported, all[..reported.len()]);
+        let resets: BTreeSet<_> = all.iter().map(|w| w.reset_at_ms).collect();
+        assert_eq!(resets.len(), all.len(), "history {number}: one end each");
+
+        let mut saw = |kind, held: bool| *seen.entry(kind).or_insert(0) += usize::from(held);
+        let unread = |w: &EndedWindow| {
+            !history.readings.iter().any(|r| {
+                r.reset_at_ms
+                    .is_some_and(|reset| (reset - w.reset_at_ms).abs() <= RESET_TOLERANCE_MS)
+            })
+        };
+        let at = |reading: &LimitObservation, w: &EndedWindow| {
+            reading.reset_at_ms.is_some_and(|reset| {
+                reset > reading.at_ms && (reset - w.reset_at_ms).abs() <= RESET_TOLERANCE_MS
+            })
+        };
+        saw("a claimed window", all.iter().any(|w| w.claimed));
+        saw("an unread week", all.iter().any(unread));
+        saw(
+            "a late return",
+            all.iter()
+                .any(|w| history.readings.iter().any(|r| r.at_ms >= w.known_at_ms && at(r, w))),
+        );
+        saw(
+            "a return in time",
+            all.iter().any(|w| {
+                let mine = |r: &&LimitObservation| r.at_ms < w.ended_at_ms && at(r, w);
+                let first = history.readings.iter().filter(mine).map(|r| r.at_ms).min();
+                let last = history.readings.iter().filter(mine).map(|r| r.at_ms).max();
+                first.zip(last).is_some_and(|(first, last)| {
+                    history.readings.iter().any(|r| first < r.at_ms && r.at_ms < last && !at(r, w))
+                })
+            }),
+        );
+        saw(
+            "a reset that never stood",
+            history.readings.iter().any(|r| {
+                r.reset_at_ms.is_some_and(|reset| reset > r.at_ms) && !all.iter().any(|w| at(r, w))
+            }),
+        );
+        let mut kept_short = all
+            .windows(2)
+            .filter(|pair| {
+                pair[0].known_at_ms == pair[0].reset_at_ms
+                    && pair[0].ended_at_ms < pair[0].reset_at_ms
+                    && pair[1].ended_at_ms >= pair[0].reset_at_ms
+                    && pair[1].ended_at_ms - pair[0].ended_at_ms < READING_FRESHNESS_MS
+                    && pair[1].ended_at_ms < pair[1].reset_at_ms
+                    && !pair[1].claimed
+            })
+            .peekable();
+        saw(
+            "a short window kept by the rule",
+            kept_short.peek().is_some(),
+        );
+        // Judged by its readings alone, such a window would be a loss.
+        saw(
+            "a kept short window with a fresh reading that leaves quota",
+            kept_short.clone().any(|pair| {
+                let mine = |r: &&LimitObservation| r.at_ms < pair[1].ended_at_ms && at(r, &pair[1]);
+                let last = history.readings.iter().filter(mine).max_by_key(|r| r.at_ms);
+                !history.readings.iter().filter(mine).any(|r| r.limited)
+                    && last.is_some_and(|r| {
+                        pair[1].ended_at_ms - r.at_ms <= READING_FRESHNESS_MS
+                            && r.used_ratio.is_some_and(|used| used < 0.95)
+                    })
+            }),
+        );
+        assert!(
+            kept_short.all(|pair| pair[1].outcome != Outcome::Loss),
+            "history {number}: a loss was invented: {all:?}"
+        );
+        saw(
+            "two resets at one moment",
+            history.readings.windows(2).any(|pair| {
+                pair[0].at_ms == pair[1].at_ms && pair[0].reset_at_ms != pair[1].reset_at_ms
+            }),
+        );
+    }
+    log.append(format!("histories that hold: {seen:#?}"));
+    assert_eq!(seen.len(), 8);
+    assert!(
+        seen.values().all(|histories| *histories >= 3),
+        "the histories do not hold enough of each trouble: {seen:?}"
+    );
 }
