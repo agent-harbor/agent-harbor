@@ -743,7 +743,9 @@ switching shows one and hides the other.
 
 ### TDP-AREQ12: The sessions sidebar never silently empties
 
-✓ Implemented (see the adoption table below for how each is checked).
+◐ Implemented except the removal on a `403` or an unanswered step-up challenge
+(gap: `issues/2026-11-29-the-sessions-sidebar-keeps-showing-sessions-after-a-403-or-step-up-refusal-and-its-401-rule-disagrees-with-the-sign-in-gate.org`);
+see the adoption table below for how each is checked.
 
 The sidebar that lists the sessions keeps the last good list when a refresh
 fails, and says the list is stale.
@@ -754,13 +756,21 @@ fails, and says the list is stale.
   weird too."
 - _Design:_ the list is read through one resource whose state is `{ items,
 status }`, where `status` is `fresh`, `refreshing` or `stale(reason)`. A
-  response that is not a success (401, 403, 429, a step-up challenge such as
-  "Confirm it is you to keep reading your history", a network error or a
-  timeout) never replaces `items`: the previous list stays, `status` becomes
-  `stale` with the reason, and the sidebar shows a one-line notice with a Retry
-  button (for a 429, the retry-after time; for a step-up challenge, a link that
-  starts the confirmation). On a server that requires sign-in, a 401 instead
-  replaces the page with the sign-in page
+  failure that says nothing about the viewer's access (429, a 5xx, a network
+  error or a timeout, and, proposed, a 401 on a server that does not require
+  sign-in) never replaces `items`: the previous list stays, `status` becomes
+  `stale` with the reason, and the sidebar shows a one-line notice with a
+  Retry button (for a 429, the retry-after time). A `403`, or a step-up
+  challenge the viewer has not answered (such as "Confirm it is you to keep
+  reading your history"), is the server withdrawing access, not an outage:
+  it removes the refused workspace's sessions from `items`, their details
+  from the session cache
+  ([WebUI-Task-Page-Load-Budget.md → PLB-AREQ4](WebUI-Task-Page-Load-Budget.md#plb-areq4-an-in-memory-client-cache-makes-revisits-and-next-instant))
+  and (proposed) their warm pages (TDP-AREQ1, whose terminal followers close),
+  and the focused session, and shows the refusal in their place (for a
+  step-up challenge, with a link that starts the confirmation). A later
+  success restores them. On a server that requires sign-in, a 401 replaces the
+  page with the sign-in page
   ([WebUI-PRD.md → WSIGN-AREQ1](WebUI-PRD.md#wsign-areq1-any-page-signed-out-leads-to-sign-in-and-back-statusproposed)).
   A successful response replaces the items. Only a
   successful response with no sessions renders the empty state. Rapid Next
@@ -768,13 +778,18 @@ status }`, where `status` is `fresh`, `refreshing` or `stale(reason)`. A
   coalesce into one trailing read. The currently focused session is always
   shown in the list even when it is missing from the response (it is added, and
   marked "not in list yet"), so the list is never empty while a session is
-  open.
+  open, unless a refusal removed it.
 - _Observed:_ a unit test of the list state machine over the response kinds
-  (success, empty success, 401, 403, 429 with retry-after, step-up, network
-  error) asserting `items` survives every failure; a component test that the
-  stale notice and Retry render; a Playwright test that presses Next 50 times
-  rapidly, with the list endpoint failing intermittently, and asserts the list
-  is never empty and never shorter than the last good list.
+  (success, empty success, 401 without required sign-in, 429 with
+  retry-after, 5xx, network error) asserting `items` survives each of them,
+  and over 403 and an unanswered step-up asserting the refused workspace's
+  sessions and cache entries are gone; a component test that the stale notice
+  and Retry render; a Playwright test that presses Next 50 times rapidly, with
+  the list endpoint failing intermittently with 503, and asserts the list is
+  never empty and never shorter than the last good list; an end-to-end test
+  against a real server with two members of one workspace, in which removing
+  one member makes the next refresh of that member's sidebar show the refusal
+  and no session of the workspace, and a revisit paint no cached detail.
 
 ### TDP-AREQ13: The highlighted session is the focused session
 
@@ -1705,22 +1720,22 @@ and ViewModel be shared by production and Storybook
 WTA-AREQ3 to WTA-AREQ9). What the `Pages/TaskDetailsPage` story already shows,
 checked in `stories/Pages.stories.tsx` on 2026-11-05:
 
-| Requirement                                         | In the story on 2026-11-05          | Status on 2026-11-06                                                                                                                                                                                                                                                          |
-| --------------------------------------------------- | ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| TDP-AREQ1 instant Next                              | No inbox strip or Next              | **Closed.** Warm pages, hidden and inert, mounted beside the page on screen; passes in a real browser (one frame, no request, same element). The warm terminal follows and takes input when shown                                                                             |
-| TDP-AREQ2 one top bar                               | One header row                      | **Closed.** One control row and one info row, one breadcrumb, no global navbar on the page                                                                                                                                                                                    |
-| TDP-AREQ3 story is the reference                    | It is the reference                 | **Closed.** The story renders the production View; a parity test fails if they differ                                                                                                                                                                                         |
-| TDP-AREQ4 no card under the terminal                | No terminal                         | **Closed.** The card is hidden and inert in Terminal and back in Activity, a question is answered in the terminal, and the terminal's bottom edge is the footer's top edge (real daemon)                                                                                      |
-| TDP-AREQ5 priority light                            | No priority control                 | **Closed.** The light, its menu and the keys 1 to 4 are in the shared header                                                                                                                                                                                                  |
-| TDP-AREQ6, 8 menu                                   | No hamburger                        | **Closed.** The hamburger menu holds every destination in the shared header; the portal navigation spec follows it                                                                                                                                                            |
-| TDP-AREQ7 activity strip                            | No timeline scrubber                | **Mostly closed.** The strip replaces the scrubber; idle spans, nearest event, popup, links and keyboard are tested in component tests. Open: the hover and link test on the live page and `activity-<event id>` anchors in the feed for the diff, summary and question links |
-| TDP-AREQ9 chip overlap                              | The overlap was in the story itself | **Closed.** No header control overlaps at 360, 768, 1280 and 1920 px, checked on the story in a real browser                                                                                                                                                                  |
-| TDP-AREQ10 sidebars and the terminal                | No terminal                         | **Closed.** The font is fixed, the pane follows its column, the viewer's cols by rows are reported; checked on a real session                                                                                                                                                 |
-| TDP-AREQ11 view switch                              | No terminal                         | **Closed.** Same xterm, socket and timeline nodes in a component test, and in a real browser three round trips create no WebSocket and bring back the same nodes                                                                                                              |
-| TDP-AREQ12 sessions list never empties              | No live session list                | **Closed.** The last good list survives refused and failed reads with a stale notice and Retry (component tests), and after fifty rapid Next presses the sidebar still lists its sessions (real app)                                                                          |
-| TDP-AREQ13 highlight follows the route              | No live session list                | **Closed.** The highlight is derived from the route parameter and moves with it (component test); after fifty presses the current item is the one the URL names (real app)                                                                                                    |
-| TDP-AREQ14 Next is a route change                   | No Next                             | **Closed.** Next is a client-side route change: forty presses are one document load, checked in a real app                                                                                                                                                                    |
-| TDP-AREQ15 no infinite animation under the terminal | No terminal                         | **Open.** The scoped CSS rule is in; the terminal cursor blink and the bench job with the 15 ms budget are the terminal work's                                                                                                                                                |
+| Requirement                                         | In the story on 2026-11-05          | Status on 2026-11-06                                                                                                                                                                                                                                                                             |
+| --------------------------------------------------- | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| TDP-AREQ1 instant Next                              | No inbox strip or Next              | **Closed.** Warm pages, hidden and inert, mounted beside the page on screen; passes in a real browser (one frame, no request, same element). The warm terminal follows and takes input when shown                                                                                                |
+| TDP-AREQ2 one top bar                               | One header row                      | **Closed.** One control row and one info row, one breadcrumb, no global navbar on the page                                                                                                                                                                                                       |
+| TDP-AREQ3 story is the reference                    | It is the reference                 | **Closed.** The story renders the production View; a parity test fails if they differ                                                                                                                                                                                                            |
+| TDP-AREQ4 no card under the terminal                | No terminal                         | **Closed.** The card is hidden and inert in Terminal and back in Activity, a question is answered in the terminal, and the terminal's bottom edge is the footer's top edge (real daemon)                                                                                                         |
+| TDP-AREQ5 priority light                            | No priority control                 | **Closed.** The light, its menu and the keys 1 to 4 are in the shared header                                                                                                                                                                                                                     |
+| TDP-AREQ6, 8 menu                                   | No hamburger                        | **Closed.** The hamburger menu holds every destination in the shared header; the portal navigation spec follows it                                                                                                                                                                               |
+| TDP-AREQ7 activity strip                            | No timeline scrubber                | **Mostly closed.** The strip replaces the scrubber; idle spans, nearest event, popup, links and keyboard are tested in component tests. Open: the hover and link test on the live page and `activity-<event id>` anchors in the feed for the diff, summary and question links                    |
+| TDP-AREQ9 chip overlap                              | The overlap was in the story itself | **Closed.** No header control overlaps at 360, 768, 1280 and 1920 px, checked on the story in a real browser                                                                                                                                                                                     |
+| TDP-AREQ10 sidebars and the terminal                | No terminal                         | **Closed.** The font is fixed, the pane follows its column, the viewer's cols by rows are reported; checked on a real session                                                                                                                                                                    |
+| TDP-AREQ11 view switch                              | No terminal                         | **Closed.** Same xterm, socket and timeline nodes in a component test, and in a real browser three round trips create no WebSocket and bring back the same nodes                                                                                                                                 |
+| TDP-AREQ12 sessions list never empties              | No live session list                | **Closed.** The last good list survives refused and failed reads with a stale notice and Retry (component tests), and after fifty rapid Next presses the sidebar still lists its sessions (real app) (before the 2026-12-19 decision; refused reads now remove the refused sessions, TDP-AREQ12) |
+| TDP-AREQ13 highlight follows the route              | No live session list                | **Closed.** The highlight is derived from the route parameter and moves with it (component test); after fifty presses the current item is the one the URL names (real app)                                                                                                                       |
+| TDP-AREQ14 Next is a route change                   | No Next                             | **Closed.** Next is a client-side route change: forty presses are one document load, checked in a real app                                                                                                                                                                                       |
+| TDP-AREQ15 no infinite animation under the terminal | No terminal                         | **Open.** The scoped CSS rule is in; the terminal cursor blink and the bench job with the 15 ms budget are the terminal work's                                                                                                                                                                   |
 
 So adoption closes the header composition (`AREQ2`, `AREQ3`) and removes the
 second implementation that let the designs drift; everything the story does not

@@ -262,9 +262,11 @@ Top workflows:
   The empty workspace (`components-workspacesidebar--empty`) still shows the
   header block, the three headings and New Conversation as the obvious
   next step.
-- **LSB-26** **Error / stale** (TDP-AREQ12): the last good list stays; a
-  one-line notice with **Retry** (≥ 24 px) sits at the top of the scroll
-  area; the error banner uses error-tone tokens (not `red-300` on
+- **LSB-26** **Error / stale** (TDP-AREQ12): for a failure that says nothing
+  about access the last good list stays; a 403 or an unanswered step-up
+  instead removes the refused workspace's sessions and shows the refusal card
+  in their place; a one-line notice with **Retry** (≥ 24 px) sits at the top
+  of the scroll area; the error banner uses error-tone tokens (not `red-300` on
   `red-500/10`, which fails in light). The sign-in-required and step-up
   notices are cards in the same family as the stale notice (same radius,
   padding, type).
