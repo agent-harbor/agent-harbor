@@ -2067,16 +2067,28 @@ mod tests {
             }
             "session" => {
                 // The session's command as `prepare_launch` makes it: built
-                // by `session_command`, then given the handshake. The
-                // application's language server is a process that has
-                // already ended, so the command does not wait.
-                let mut ended = std::process::Command::new("true").spawn().unwrap();
-                let ended_pid = ended.id();
-                ended.wait().unwrap();
-                let mut cmd = session_command(&child, "conversation", ended_pid);
+                // by `session_command`, then given the handshake. It waits
+                // while the application's language server lives, so the
+                // stand-in for that server is a live child of this test that
+                // stays unreaped (its pid cannot be reused) until the
+                // command has reported and been ended.
+                let mut language_server = std::process::Command::new("sleep")
+                    .arg("300")
+                    .spawn()
+                    .expect("the language server stand-in starts");
+                let mut cmd = session_command(&child, "conversation", language_server.id());
                 cmd.env("ANTIGRAVITY_CSRF_TOKEN", "made-up-handshake");
                 cmd.stdin(std::process::Stdio::null());
-                cmd.status().await.expect("the session's command runs");
+                let mut session = cmd.spawn().expect("the session's command starts");
+                let seen = dir.join("seen");
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                while !seen.exists() && std::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                let _ = session.kill().await;
+                let _ = language_server.kill();
+                let _ = language_server.wait();
+                assert!(seen.exists(), "the session's command never ran agentapi");
             }
             other => panic!("unknown probe site {other}"),
         }
@@ -2149,6 +2161,33 @@ mod tests {
             Some("no"),
             "a variable outside the launch environment reached the child: {seen:?}"
         );
+    }
+
+    /// The variables the Antigravity launches set themselves are not ones
+    /// the launch environment removes, wherever that happens.
+    #[test]
+    fn the_variables_the_launches_set_are_kept_by_the_launch_environment() {
+        for name in [
+            "ANTIGRAVITY_LS_ADDRESS",
+            "ANTIGRAVITY_CSRF_TOKEN",
+            "ANTIGRAVITY_PROJECT_ID",
+            "AH_ANTIGRAVITY_CONVERSATION_ID",
+        ] {
+            assert!(
+                !ah_proc_contain::server_secrets::is_server_secret(name),
+                "the launch environment would remove {name}"
+            );
+        }
+    }
+
+    /// The session's command, as built, has the launch environment applied
+    /// (read from the command itself, without a child process).
+    #[test]
+    fn the_session_command_is_built_with_the_launch_environment() {
+        let cmd = session_command(Path::new("/bin/true"), "conversation", 1);
+        assert!(ah_proc_contain::server_secrets::command_is_scrubbed(
+            cmd.as_std()
+        ));
     }
 
     /// The handshake the launch sets itself survives the scrub:
