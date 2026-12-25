@@ -17,15 +17,46 @@
   sandboxed hook and monitor can reach the daemon's session-queue route over
   the sandbox's network uplink to the host's loopback.
 
-  The two suites that cover the route do not cross that uplink. Both run the
-  readers as processes marked sandboxed, outside a sandbox. The real sandbox
-  in =sds3_keying_end_to_end= holds a direct launch, which has no daemon
-  route. A break in the uplink, or in how an executor launch hands the route
-  to its workload, would not be caught.
+  The two suites that run the real hook and monitor over the route do not
+  cross that uplink. Both run the readers as processes marked sandboxed,
+  outside a sandbox. A break in the uplink, or in how an executor launch hands
+  the route to its workload, would not be caught for these readers.
 
 * Expected
 
-  A test launches a session through the daemon's executor in the real Linux
-  sandbox, with a stand-in agent. Its =ah agent notification-hook= and its
-  =ah agent monitor= each deliver a queued event through the session-queue
-  route, and neither opens the daemon database.
+  =specs/Encrypted-Chat-History-Database.md= § "Who loads the daemon key",
+  item 9: a sandboxed hook and monitor use their launch's endpoint first and,
+  when it is absent or unreachable, the daemon's session-queue route. They
+  never open the database.
+
+  Proposed: a test launches a session through the daemon's executor in the real
+  Linux sandbox, with a stand-in agent. Its =ah agent notification-hook= and
+  its =ah agent notifications= each deliver a queued event through the
+  session-queue route, and neither opens the daemon database. The test makes
+  the launch's own endpoints unavailable to both, so that the route is what
+  delivers.
+
+* Evidence
+
+  Read at the commit above:
+
+  - =crates/ah-cli/tests/sds3_sandboxed_daemon_routes.rs= (module
+    documentation, "Why the marker and not the real Linux sandbox"): the
+    readers are marked with =AH_AGENT_SANDBOX=1=, because the static sandbox of
+    the existing suites has no network.
+  - =crates/ah-cli/tests/sds3_keying_end_to_end.rs= (module documentation, "Why
+    the daemon routes are reached by marked processes"): its real sandbox holds
+    a direct launch, which has no daemon route.
+  - =crates/ah-cli/tests/sandbox_repository_boundary.rs=
+    (=e2e_sandboxed_agent_reaches_granted_source_only_through_daemon=) does
+    cross the uplink from the real sandbox, but for a chat history search, not
+    for the session queue, and not in a session the executor launched.
+
+  Searched for others under =crates/= and =tests/=: none runs these readers
+  over the uplink.
+
+* Related
+
+  - =issues/2026-11-26-a-direct-launch-gets-no-browser-session-because-the-launch-registered-its-session-first.org=:
+    why a direct launch cannot stand in for an executor session here.
+  - =specs/Agent-Notification-Channel.md= § "The drain endpoint".

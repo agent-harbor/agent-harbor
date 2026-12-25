@@ -1,22 +1,64 @@
-#+TITLE: A Gemini notification hook in strict sanitization mode delivers nothing when its launch bound no endpoint
+#+TITLE: A sandboxed Gemini notification hook in strict sanitization mode delivers nothing when its launch bound no endpoint
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: open (read in the code, not demonstrated; see Confirmation)
   :recorded: 2026-12-24
   :observed_in: agent-harbor @ 73c4d10d1c
-  :area: =crates/ah-agents/src/notification_capability/hook.rs=, =crates/ah-cli/src/notification_drain.rs=
-  :kind: missing-feature
+  :area: =crates/ah-cli/src/agent/notification_hook.rs=, =crates/ah-cli/src/notification_drain.rs=
+  :kind: missing-test
   :severity: low
   :source: SDS3 evidence check (=milestones/2026-10-16-Sensitive-Data-Sources.milestones.org=)
   :END:
 
 * Observed
 
-  Read in the code, not run: a Gemini notification hook in strict
-  sanitization mode, whose launch bound no drain endpoint, delivers nothing.
+  In an agent's sandbox, a Gemini notification hook in strict sanitization
+  mode, whose launch bound no drain endpoint, delivers nothing. This was read
+  in the code, not run.
 
-* Missing
+* Expected
 
-  A test of the hook in strict sanitization mode, with and without the
-  endpoint.
+  =specs/Agent-Notification-Channel.md= § "The drain endpoint" gives a hook in
+  an agent's sandbox its endpoint first, and says that with no route it
+  delivers nothing. It does not speak of strict sanitization mode.
+
+  Proposed: a test runs the hook in an agent's sandbox in strict sanitization
+  mode, with and without the endpoint. With it, the hook delivers a queued
+  event.
+
+* Evidence
+
+  Read at the commit above:
+
+  - =crates/ah-cli/src/agent/start.rs= (=bind_notification_drain_endpoint=,
+    =reuse_inherited_drain_endpoint=): the hook is bound to an endpoint only
+    when the launch binds or inherits one.
+  - =crates/ah-cli/src/agent/notification_hook.rs=: without an endpoint, the
+    next route of a hook in a sandbox is the daemon's session-queue route.
+  - =specs/Sensitive-Data-Sources.md= § "The sandbox removes every other path":
+    the sandbox hides the daemon database.
+
+  That neither route serves the hook in strict mode, so that it delivers
+  nothing, is inferred, not measured.
+
+  One test runs the hook in that mode:
+  =test_gemini_strict_sanitization_keeps_the_session_binding= in
+  =tests/e2e-tests/acp-client-runs-scenario/notification_hook_matrix.rs=. It
+  runs outside a sandbox, without an endpoint, and the event arrives through
+  the database. Searched for others under =crates/= and =tests/=: none runs the
+  hook in that mode in a sandbox.
+
+* Related
+
+  - =specs/Agent-Notification-Channel.md= § "Hook-mediated delivery
+    (=native-hook=)" and § "The drain endpoint".
+  - =milestones/2026-10-16-Sensitive-Data-Sources.milestones.org= (SDS3).
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a test that runs
+  =ah agent notification-hook --format gemini= in a real sandbox, in the
+  environment strict sanitization mode leaves it, with one queued event.
+  Without an endpoint the hook answers ={}= and the event stays queued. With
+  one it delivers the event.

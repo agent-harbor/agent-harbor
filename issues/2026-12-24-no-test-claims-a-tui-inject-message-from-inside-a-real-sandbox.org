@@ -13,26 +13,45 @@
 
 * Observed
 
-  A sandboxed recorder claims its messages only through its launch's
-  =tui-inject= drain endpoint; the daemon route serves that reader's wait
-  alone. =test_a_tui_inject_endpoint_claims_for_its_own_reader= claims
-  through the endpoint from the test process, outside any sandbox.
-
-  The other two-phase reader has the missing case:
-  =test_a_statically_sandboxed_proxy_delivers_its_note_through_the_hosted_endpoint=
-  runs =proxy-inject= in a static sandbox, with a control that shows the
-  database is out of reach there.
-
-  The idle backstop's missing endpoint form is a separate defect:
-  =issues/2026-12-11-the-idle-backstop-cannot-claim-through-the-tui-inject-drain-endpoint-so-a-sandboxed-recorder-without-the-database-never-types-it.org=.
-
-  Related, also separate: in seven cells of the TUI injection matrix the
-  recorder never sees the turn end, so it types nothing and never reaches the
-  claim (=issues/2026-11-28-the-tui-injection-matrixs-turn-hook-cells-time-out-because-the-hooks-report-to-a-nested-recorder.org=).
-  A sandboxed test driven by those hooks would stop at the same point.
+  A sandboxed recorder claims its messages through its launch's =tui-inject=
+  drain endpoint, and tries the database only when that is unreachable. The
+  daemon route serves that reader's wait alone. The one test of a claim
+  through that endpoint claims from the test process, outside any sandbox.
 
 * Expected
 
-  A recorder in a static sandbox that =ah sandbox --session-id= hosts types a
-  queued message through the endpoint and claims it once. The control
-  declares no session, so nothing is typed and the message stays queued.
+  =specs/Agent-Notification-Channel.md= § "TUI injection": a recorder inside a
+  sandbox, for which an enclosing =ah sandbox --session-id= hosts endpoints,
+  claims through the =tui-inject= drain endpoint.
+
+  Proposed: a test in which a recorder inside a sandbox that
+  =ah sandbox --session-id= hosts types a queued message through the endpoint
+  and claims it once. Its control declares no session, so nothing is typed and
+  the message stays queued. The same section says that the static posture runs
+  no recorder, because it cannot allocate its socket there (§ "The drain
+  endpoint"), so the test needs another posture or a writable place for that
+  socket.
+
+* Evidence
+
+  Read at the commit above:
+
+  - =crates/ah-cli/tests/notification_drain_endpoint.rs=
+    (=test_a_tui_inject_endpoint_claims_for_its_own_reader=) is the only
+    integration test under =crates/= and =tests/= that claims through a
+    =tui-inject= endpoint. It builds the =InjectionClaimer= in the test process.
+  - The same file has the missing case for the other two-phase reader:
+    =test_a_statically_sandboxed_proxy_delivers_its_note_through_the_hosted_endpoint=
+    runs =proxy-inject= in a static sandbox, with a control that lacks the
+    hosted endpoint and delivers nothing.
+  - =crates/ah-notification-routing/src/session_reader.rs= (module
+    documentation): the daemon's route serves =tui-inject='s wait alone.
+
+* Related
+
+  - =issues/2026-12-11-the-idle-backstop-cannot-claim-through-the-tui-inject-drain-endpoint-so-a-sandboxed-recorder-without-the-database-never-types-it.org=:
+    a separate defect, the idle backstop's missing endpoint form.
+  - =issues/2026-11-28-the-tui-injection-matrixs-turn-hook-cells-time-out-because-the-hooks-report-to-a-nested-recorder.org=:
+    also separate. In seven cells of the matrix the recorder never sees the
+    turn end, so it never reaches the claim. A sandboxed test driven by those
+    hooks would stop at the same point.
