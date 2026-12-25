@@ -5256,6 +5256,8 @@ days))`, and `O` the time from the target to the reset. While the account still 
   [Remote-LLM-Proxy-Account-Selection.md § Which account a session gets](Remote-LLM-Proxy-Account-Selection.md#which-account-a-session-gets))
   breaks ties among the least-loaded accounts by preference tier, then earliest weekly reset, then
   name, where it broke them by tier and name. This is the fallback ordering and decides only ties.
+  Among limited accounts the release comes first (rule 1 of
+  [§ Accounts known to be at a limit](#accounts-known-to-be-at-a-limit)).
 - **Admission is the dynamic cap.** There is no fixed concurrency ceiling: the operator rejected
   it (2026-11-14: "We don't need such a cap. The admission rules aim to provide a more dynamically
   determined cap. If there is a hard cap, it should be very conservative."). The admission stage

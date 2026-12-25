@@ -227,7 +227,14 @@ In order; the first that applies wins:
    while no account that is not limited is merely at its bound: an account
    that cannot serve the session is no way around the cap; ties:
    preference tier, then earliest weekly reset, then name; the decision reason
-   says when the reset decided, not on the wire), reason `load_fallback`. The
+   says when the reset decided, not on the wire), reason `load_fallback`.
+   Among limited accounts the one whose limit lifts first comes first;
+   load, then preference tier, then earliest weekly reset, then name break
+   its ties (🚧 proposed,
+   [issue](../issues/2026-12-25-with-every-account-limited-the-remote-load-fallback-binds-the-least-loaded-account-not-the-one-whose-limit-lifts-first.org);
+   decision Q98,
+   [Credentials-Management.md § Accounts known to be at a limit](Credentials-Management.md#accounts-known-to-be-at-a-limit)
+   rule 1). The
    fallback never binds an account at its bound or one the gate refused (the
    manager's direction of 2026-11-17: the fail-safe cap holds at every binding
    path). When every remaining account is at its bound, the opening takes the
