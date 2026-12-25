@@ -1,0 +1,67 @@
+#+TITLE: The Rust localization extractor keeps only the first call's comment and vars when calls share a key
+
+* Issue
+  :PROPERTIES:
+  :status: provisional (read in the code; no test shows it yet)
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 9d677e8488
+  :area: crates/ah-l10n/src/extract.rs
+  :spec: [[file:../specs/Localization.md][Localization.md]] (§ Message API, § Catalog checker)
+  :END:
+
+* Observed
+
+  Read in the code, not run. The extractor merges =t!= and =tn!= calls that
+  have the same key. It compares only their entry and context. If those
+  agree, it adds the second call's source location and drops the rest of
+  that call:
+
+  - When two calls differ in their =comment=, the catalog shows translators
+    only the first call's =# comment:= line, or none if the first call has
+    no comment.
+  - When two calls declare different =vars= names, the catalog shows only
+    the first call's =# vars:= line, and nothing is reported. A translator
+    may then select on a variable that the second call does not pass, or not
+    learn of a variable that only the second call passes; a translation that
+    uses that one is refused.
+
+  Which call is first depends on the order in which the files are scanned.
+
+* Expected
+
+  Not specified. Proposed: the comments of all calls with one key are kept in
+  the entry, each once, as the TypeScript extractor does.
+
+  The =vars= half is specified: =specs/Localization.md= § Message API refuses
+  calls with one key that declare different =vars= names, with or without
+  =id=, and the error names both places. That refusal is the work of
+  milestone L10N.T5, not of this issue.
+
+* Evidence
+
+  Read at 9d677e8488:
+
+  - =crates/ah-l10n/src/extract.rs=: the merge of the scanned calls compares
+    =entry= and =ctx= and then only inserts the location;
+    =render_literals= writes =# comment:= and =# vars:= from the one call
+    that was kept.
+  - =crates/ah-l10n/src/catalog.rs= (=check_entry=): refuses a translation
+    that uses a variable the English entry does not declare.
+  - =webui/shared/src/l10n/tooling/extract.ts= (=templateEntries=): adds a
+    later call's comment to the entry when it is a new one.
+
+* Suggested direction
+
+  Fix this after the refusal in L10N.T5. What then remains here is the lost
+  comments.
+
+* Related
+
+  - =milestones/2026-12-10-Localization.milestones.org= (L10N.T5).
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a test that extracts a
+  fixture crate with two =t!= calls of one text and two different
+  =comment= options, and finds both comments in the rendered entry. It
+  should fail today, with only the first comment there.
