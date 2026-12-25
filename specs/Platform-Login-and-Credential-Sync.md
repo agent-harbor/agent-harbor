@@ -461,8 +461,9 @@ the UMK wrapped to its public key:
   keys, and the revoking device rotates the vault so that the revoked device,
   which may have cached the UMK, every personal DEK and the identity private
   keys, can decrypt nothing written afterwards and sign nothing accepted:
-  - a new UMK, wrapped to the remaining devices and to every recovery path
-    (recovery key, org escrow); the wraps of the old UMK are deleted;
+  - a new UMK, wrapped to the remaining devices and to the recovery key; the
+    wraps of the old UMK are deleted (organizational escrow holds Team Keys,
+    not the UMK, so it needs no new wrap);
   - every personal secret re-encrypted under a fresh DEK (re-wrapping the old
     DEK is not enough, since the revoked device may hold it);
   - new X25519 and Ed25519 identity keypairs, published as the user's keys, with
@@ -485,10 +486,15 @@ All recovery paths preserve zero-knowledge — none let the server decrypt:
   _n_ shares with threshold _k_ (Shamir Secret Sharing); shares are encrypted to
   trusted contacts' public keys. Any _k_ reconstruct; no single custodian learns
   anything.
-- **Organizational escrow (opt-in policy).** For teams, the UMK may additionally
-  be wrapped to an **org recovery public key** so an admin can re-grant access.
-  This _changes the trust model_ (the admin becomes a decryption path) and is
-  therefore opt-in per org policy and surfaced explicitly.
+- **Organizational escrow (opt-in, per organization).** A user may wrap the
+  Team Keys they hold in an organization's teams to that organization's **org
+  recovery public key**, so its admin can re-grant access to those teams.
+  Escrow never wraps the UMK, the user's identity private keys or personal
+  objects, and one organization's escrow reaches no other organization's Team
+  Keys. The admin becomes a decryption path for that organization's team
+  secrets only, which `ah credentials recovery org-escrow-enable` states when it
+  asks for consent. When an escrowed Team Key rotates, the member who rotates it
+  wraps the new key to the same org recovery public key.
 
 ## Team Sharing Model
 
