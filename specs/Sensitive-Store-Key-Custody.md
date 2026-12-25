@@ -314,6 +314,10 @@ For users who want hosted storage without trusting the vendor (KC-AREQ3):
 - Requester identity: the holder authenticates the client by its paired
   device key, as for a phone holder. Optionally the client attests too, where
   the platform supports it.
+- **Other uses of the same holder.** The hosted login mailbox runs in such an
+  instance: it receives a provider's sign-in mail itself and seals each message
+  to the mailbox owner's public key
+  ([Communication-Channels.md § Email Channel](Communication-Channels.md#email-channel)).
 
 ### Client attestation, where available
 
