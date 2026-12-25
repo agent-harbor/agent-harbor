@@ -66,24 +66,24 @@ consistent.
 
 ## Flags
 
-| Flag                        | Default            | Description                                                                                                                                                                                           |
-| --------------------------- | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--iterations {1\|auto\|N}` | `auto`             | Iteration policy. `1` = draft only, no review. `auto` = generate, then refine until the plan passes its coherence gate. `N` = exactly N review-and-fix cycles followed by one final review-only pass. |
-| `--output PATH`             | inferred           | Where to write the milestone file. See "Output path" below.                                                                                                                                           |
-| `--directory DIR`           | `milestones`       | When `--output` is not given, the directory the inferred path falls under.                                                                                                                            |
-| `--related-spec PATH`       | none, repeatable   | Spec file(s) the planner should treat as pre-identified relevant context. The discovery phase still runs, but these are reported as already in-scope.                                                 |
-| `--from-spec PATH`          | none               | Treat the given specification document as the primary planning source. The planner derives the milestone file from this document plus its discovery findings.                                         |
-| `--service NAME`            | configured default | Which LLM provider runs the planning agent. See `ah-cli/src/provider_discovery.rs`.                                                                                                                   |
-| `--no-final-review`         | off                | In `auto` and `<N>` modes, skip the final review-only pass. Reduces token cost; loses the safety net for the last fix batch.                                                                          |
-| `--dry-run`                 | off                | Parse flags, infer the output path, and exit without launching the agent. Useful for verifying the inferred path.                                                                                     |
+| Flag                        | Default            | Description                                                                                                                                                                                                                                                                                             |
+| --------------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--iterations {1\|auto\|N}` | `auto`             | Iteration policy. `1` = draft only, no review. `auto` = generate, then refine until the plan passes its coherence gate. `N` = at most N review-and-fix cycles: the run stops at the first review in which both reviewers report no findings; after the N-th fix one final review-only pass confirms it. |
+| `--output PATH`             | inferred           | Where to write the milestone file. See "Output path" below.                                                                                                                                                                                                                                             |
+| `--directory DIR`           | `milestones`       | When `--output` is not given, the directory the inferred path falls under.                                                                                                                                                                                                                              |
+| `--related-spec PATH`       | none, repeatable   | Spec file(s) the planner should treat as pre-identified relevant context. The discovery phase still runs, but these are reported as already in-scope.                                                                                                                                                   |
+| `--from-spec PATH`          | none               | Treat the given specification document as the primary planning source. The planner derives the milestone file from this document plus its discovery findings.                                                                                                                                           |
+| `--service NAME`            | configured default | Which LLM provider runs the planning agent. See `ah-cli/src/provider_discovery.rs`.                                                                                                                                                                                                                     |
+| `--no-final-review`         | off                | In `auto` and `<N>` modes, skip the final review-only pass. Reduces token cost; loses the safety net for the last fix batch.                                                                                                                                                                            |
+| `--dry-run`                 | off                | Parse flags, infer the output path, and exit without launching the agent. Useful for verifying the inferred path.                                                                                                                                                                                       |
 
 The `--iterations` flag accepts:
 
 - The literal string `1` — equivalent to "draft only, no review"
 - The literal string `auto` — generate, then refine until the plan passes its
   coherence gate ([Command shape](#command-shape-new--refine))
-- Any positive integer — exactly N review-and-fix cycles plus one final
-  review-only pass
+- Any positive integer — at most N review-and-fix cycles (the flag table
+  above states when the run stops)
 
 The string `0` is rejected. There is no separate cap flag: a capped run is
 `N`.
