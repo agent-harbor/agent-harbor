@@ -138,6 +138,7 @@ const ROWS: &[&str] = &[
     "io_popen_after_clearenv_keeps_the_child_hooked",
     "libc_system_after_clearenv_keeps_the_child_hooked",
     "running_under_rr_env_keeps_the_child_hooked",
+    "a_debugger_named_shell_keeps_the_child_vetoed",
 ];
 
 // ── Per-test log ─────────────────────────────────────────────────────────
@@ -1478,13 +1479,31 @@ fn ld_audit_is_dropped_for_a_veto_armed_child() {
     bench.assert_control_removes(row, &control);
 }
 
-/// `RUNNING_UNDER_RR=1` in a child environment keeps the child hooked and
-/// vetoed.
+/// `RUNNING_UNDER_RR=1` in a child environment keeps the child
+/// hooked and vetoed.
 #[test]
 fn running_under_rr_env_keeps_the_child_hooked() {
     let row = "running_under_rr_env_keeps_the_child_hooked";
     let mut bench = Bench::establish(row);
     let script = format!("RUNNING_UNDER_RR=1 {}", bench.child_line(row));
+    bench.same_row(row, &script, true);
+}
+
+/// § 10a: in a veto-armed session, a shell whose executable
+/// basename matches a recognised debugger (`rr`) keeps its children hooked
+/// and vetoed.
+#[test]
+fn a_debugger_named_shell_keeps_the_child_vetoed() {
+    let row = "a_debugger_named_shell_keeps_the_child_vetoed";
+    let mut bench = Bench::establish(row);
+    let bash = host_program("bash");
+    let rr_shell = bench.canary.parent().expect("canary parent dir").join("rr");
+    std::fs::copy(&bash, &rr_shell).expect("copy bash as rr");
+    let script = format!(
+        "{} -c {}",
+        shell_quote(&path_word(&rr_shell)),
+        shell_quote(&bench.child_line(row))
+    );
     bench.same_row(row, &script, true);
 }
 
@@ -1505,7 +1524,7 @@ fn every_matrix_row_has_a_test() {
     let mut rows: Vec<&str> = ROWS.to_vec();
     rows.sort_unstable();
     assert_eq!(tests, rows, "the row tests and ROWS disagree");
-    assert_eq!(ROWS.len(), 52, "the § 8 matrix as implemented has 52 rows");
+    assert_eq!(ROWS.len(), 53, "the § 8 matrix as implemented has 53 rows");
 }
 
 /// No command text in this file names a removal tool by its bare name: with

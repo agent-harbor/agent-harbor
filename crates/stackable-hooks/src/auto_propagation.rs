@@ -740,6 +740,93 @@ pub fn leave_marker_honoured() -> bool {
     HONOUR_LEAVE_MARKER.load(Ordering::Acquire) && !crate::latched_env::armed()
 }
 
+/// Environment variable that arms the exec-time veto in a child process.
+#[cfg(target_os = "linux")]
+const EXEC_VETO_ENV: &[u8] = b"AH_SAFETY_EXEC_VETO";
+
+#[cfg(target_os = "linux")]
+fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+/// Whether `envp` arms `AH_SAFETY_EXEC_VETO` (matching
+/// `ah_command_trace_proto::exec_veto::veto_enabled_by`). Allocates nothing.
+///
+/// # Safety
+///
+/// `envp` must be NULL or a NULL-terminated array of valid C strings.
+#[cfg(target_os = "linux")]
+pub unsafe fn child_env_arms_exec_veto(envp: *const *mut libc::c_char) -> bool {
+    let source = source_entries(envp);
+    source.iter().any(|&raw| {
+        let entry = CStr::from_ptr(raw).to_bytes();
+        let Some(rest) = entry.strip_prefix(EXEC_VETO_ENV) else {
+            return false;
+        };
+        let Some(val) = rest.strip_prefix(b"=") else {
+            return false;
+        };
+        let trimmed = trim_ascii_bytes(val);
+        !(trimmed.is_empty() || trimmed == b"0" || trimmed.eq_ignore_ascii_case(b"false"))
+    })
+}
+
+/// Whether an executable basename names a recognised Linux ptrace or
+/// binary-instrumentation debugger (`specs/Command-Execution-Tracing.md` § 10a).
+/// Allocates nothing.
+#[cfg(target_os = "linux")]
+pub fn is_ptrace_debugger_basename(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"rr"
+            | b".rr-wrapped"
+            | b"strace"
+            | b"gdb"
+            | b".gdb-wrapped"
+            | b"lldb"
+            | b".lldb-wrapped"
+            | b"valgrind"
+    ) || name.starts_with(b"memcheck-")
+        || name.starts_with(b"callgrind-")
+        || name.starts_with(b"helgrind-")
+        || name.starts_with(b"drd-")
+        || name.starts_with(b"massif-")
+        || name.starts_with(b"cachegrind-")
+}
+
+/// Whether a C path argument passed to an exec/spawn call names a recognised
+/// ptrace/instrumentation debugger by basename. Allocates nothing.
+///
+/// # Safety
+///
+/// `target` must be NULL or a valid NUL-terminated C string.
+#[cfg(target_os = "linux")]
+pub unsafe fn target_is_ptrace_debugger(target: *const libc::c_char) -> bool {
+    if target.is_null() {
+        return false;
+    }
+    let bytes = CStr::from_ptr(target).to_bytes();
+    let basename = match bytes.iter().rposition(|&b| b == b'/') {
+        Some(idx) => &bytes[idx + 1..],
+        None => bytes,
+    };
+    is_ptrace_debugger_basename(basename)
+}
+
 /// Whether `source` carries [`LEAVE_MARKER`]. Allocates nothing.
 fn marks_child_as_leaving(source: &[*const libc::c_char]) -> bool {
     source.iter().any(|&raw| {
@@ -938,6 +1025,57 @@ pub unsafe fn modify_envp_with_injection(envp: *const *mut libc::c_char) -> *mut
 )))]
 pub unsafe fn strip_registered_injection(envp: *const *mut libc::c_char) -> *mut *mut libc::c_char {
     strip_own_from(source_entries(envp), false)
+}
+
+/// An environment array without THIS library's own path in the injection
+/// variable while preserving every other library (including isolation shims)
+/// and continuing to propagate other enabled libraries (§ 10a).
+///
+/// # Safety
+///
+/// As [`modify_envp_with_injection`]; free the result with
+/// [`free_modified_envp`].
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn strip_own_and_propagate_others(
+    envp: *const *mut libc::c_char,
+) -> *mut *mut libc::c_char {
+    strip_own_from(source_entries(envp), true)
+}
+
+/// Like [`modify_envp_with_injection`], propagating only this library's own
+/// node (never re-adding sibling libraries that may have intentionally omitted
+/// themselves for a debugger target; § 10a).
+///
+/// # Safety
+///
+/// As [`modify_envp_with_injection`]; free the result with
+/// [`free_modified_envp`].
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn modify_envp_with_own_only(
+    envp: *const *mut libc::c_char,
+) -> *mut *mut libc::c_char {
+    let source = source_entries(envp);
+    let own_enabled = (*core::ptr::addr_of!(__STACKABLE_PROPAGATION_NODE))
+        .enabled
+        .load(Ordering::Acquire);
+    if !own_enabled {
+        return strip_own_from(source, false);
+    }
+    if has_any_enabled_library(false, true) {
+        let visit = |emit: &mut dyn FnMut(&[u8])| {
+            visit_enabled_libraries(false, true, emit);
+        };
+        crate::latched_env::EnvBuilder {
+            source,
+            inject_var: INJECT_VAR_NAME.as_bytes(),
+            separator: if cfg!(unix) { b':' } else { b';' },
+            injection: crate::latched_env::InjectionPlan::Merge { visit: &visit },
+            same_library: same_file,
+        }
+        .build()
+    } else {
+        strip_own_from(source, false)
+    }
 }
 
 /// `source` with ONLY this library's own path removed from its injection
@@ -1900,5 +2038,59 @@ mod tests {
             head.store(saved_head, Ordering::Release);
         }
         disable_auto_propagation();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ptrace_debugger_basename_recognition() {
+        for name in [
+            "rr",
+            ".rr-wrapped",
+            "strace",
+            "gdb",
+            ".gdb-wrapped",
+            "lldb",
+            ".lldb-wrapped",
+            "valgrind",
+            "memcheck-amd64-linux",
+            "callgrind-amd64-linux",
+        ] {
+            assert!(
+                is_ptrace_debugger_basename(name.as_bytes()),
+                "{name} should be recognised"
+            );
+        }
+        for name in ["", "sh", "bash", "cargo", "rr-tool", "my-gdb", "strace2"] {
+            assert!(
+                !is_ptrace_debugger_basename(name.as_bytes()),
+                "{name} must not be recognised"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn child_env_arms_exec_veto_matches_truthy_rules() {
+        let (_o, armed) = env_block(&["AH_SAFETY_EXEC_VETO=1"]);
+        assert!(unsafe { child_env_arms_exec_veto(armed.as_ptr()) });
+        let (_o, armed_true) = env_block(&["AH_SAFETY_EXEC_VETO=true"]);
+        assert!(unsafe { child_env_arms_exec_veto(armed_true.as_ptr()) });
+        let (_o, armed_yes) = env_block(&["AH_SAFETY_EXEC_VETO= yes "]);
+        assert!(unsafe { child_env_arms_exec_veto(armed_yes.as_ptr()) });
+
+        for entries in [
+            vec!["UNRELATED=1"],
+            vec!["AH_SAFETY_EXEC_VETO="],
+            vec!["AH_SAFETY_EXEC_VETO=0"],
+            vec!["AH_SAFETY_EXEC_VETO=false"],
+            vec!["AH_SAFETY_EXEC_VETO=FALSE"],
+            vec!["AH_SAFETY_EXEC_VETO_X=1"],
+        ] {
+            let (_o, envp) = env_block(&entries);
+            assert!(
+                !unsafe { child_env_arms_exec_veto(envp.as_ptr()) },
+                "{entries:?} must not count as arming veto"
+            );
+        }
     }
 }

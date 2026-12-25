@@ -141,6 +141,14 @@ mod tests {
     }
 }
 
+/// Whether `/proc/self/exe` names a recognised Linux ptrace or
+/// binary-instrumentation debugger (`specs/Command-Execution-Tracing.md` § 10a).
+fn current_executable_is_ptrace_debugger() -> bool {
+    current_executable_basename().is_some_and(|name| {
+        stackable_hooks::auto_propagation::is_ptrace_debugger_basename(name.as_bytes())
+    })
+}
+
 /// Initialize the shim on library load.
 ///
 /// Mirrors the macOS init flow so the three modes (full tracing, connect
@@ -167,6 +175,22 @@ fn initialize_shim() {
     crate::exec_veto::latch();
     crate::net_redirect::latch_config();
     stackable_hooks::declare_overridable(&[core::ENV_SOCKET]);
+
+    // Trace-only debugger pass-through (`specs/Command-Execution-Tracing.md` § 10a):
+    // only when this session's recorded policy has NO exec veto armed
+    // AND `/proc/self/exe` names a recognised ptrace/instrumentation debugger.
+    // Pass-through follows recorded session policy only; child environment
+    // variables are not consulted. Remove ONLY this shim's own entry from
+    // `LD_PRELOAD` (preserving any co-loaded isolation shim) so the debugger's
+    // recorded tracees do not load the command-trace shim either.
+    if crate::exec_veto::config().is_none() && current_executable_is_ptrace_debugger() {
+        remove_own_shim_from_ld_preload_env();
+        core::enable_zero_syscall_passthrough();
+        core::install_shim_state(ShimState::Disabled);
+        disable_auto_propagation();
+        stackable_hooks::bypass_propagation_hooks_in_process();
+        return;
+    }
 
     let is_node = current_executable_is_node();
     let is_sandboxed = current_executable_is_seccomp_sandboxed();

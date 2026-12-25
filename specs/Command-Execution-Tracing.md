@@ -1,10 +1,10 @@
 ---
 title: Command Execution Tracing Design Rationale
 status: Draft
-last_updated: 2026-11-24
+last_updated: 2026-12-24
 ---
 
-<!-- cspell:ignore libah conhost ptrauth tclsh SHSIZE sugid imgact putenv clearenv replacee replacees execl execle execlp fexecve wordexp spawni WRDE NOCMD addchdir addfchdir zmodload toybox ISFIFO pipefs vmsplice PIPESTATUS ahsbx -->
+<!-- cspell:ignore libah conhost ptrauth tclsh SHSIZE sugid imgact putenv clearenv replacee replacees execl execle execlp fexecve wordexp spawni WRDE NOCMD addchdir addfchdir zmodload toybox ISFIFO pipefs vmsplice PIPESTATUS ahsbx memcheck callgrind helgrind cachegrind -->
 
 # Command Execution Tracing Design Rationale
 
@@ -1045,6 +1045,47 @@ OpenSSH's pre-authentication child (`sshd-auth`) and `pasta` run under such filt
   filter is asked about and refused as any other, and where the filter keeps it from reaching the
   policy server, the exec does not happen (it is refused, or the kernel ends the process). Propagation
   into children, connect redirection and the exec rewrites are not recording and go on as well.
+
+### 10a. Ptrace and binary-instrumentation debuggers on Linux `☐ Proposed 2026-12-22`
+
+Preloading `libah_command_trace_shim.so` into `rr` interferes with recordings when shim hooks run
+recorder I/O or `getcwd` in `rr`'s pre-`execve` child, and preloading it into `strace`, `gdb`,
+`lldb`, or `valgrind` introduces extra recorder syscalls into traced targets.
+
+- **Trace-only sessions (no exec-time veto armed):**
+  - At load time (`#[ctor]`), when the session's recorded policy has no exec-time veto armed and
+    `/proc/self/exe` names a recognised ptrace or binary-instrumentation debugger (`rr`,
+    `.rr-wrapped`, `strace`, `gdb`, `.gdb-wrapped`, `lldb`, `.lldb-wrapped`, `valgrind`,
+    `memcheck-*`, `callgrind-*`, `helgrind-*`, `drd-*`, `massif-*`, `cachegrind-*`), the
+    command-trace shim removes only its own entry from `LD_PRELOAD` (preserving every other
+    preloaded library, including co-loaded isolation shims), latches pass-through mode so
+    its `exec*`, `fork`, `posix_spawn*`, `pidfd_spawn*`, `write`/`writev`, `prctl(PR_SET_SECCOMP)`
+    (§ 10; `rr` installs a filter itself) and `exit`/`_exit` trace hooks forward directly to `call_next!` without recorder I/O, `getcwd`, locks, or allocations,
+    installs `ShimState::Disabled`, disables its own auto-propagation, and bypasses its own
+    `stackable-hooks` propagation hooks in-process.
+  - When a traced parent process (with no exec-time veto armed and whose child environment does not
+    arm `AH_SAFETY_EXEC_VETO`) spawns a recognised debugger target path, `stackable-hooks` strips
+    only the command-trace shim's own entry from the child's `LD_PRELOAD` while preserving and
+    continuing to propagate all other enabled shims (including isolation shims). The
+    parent's own exec/wait hooks continue to trace the debugger invocation's `CommandStart` and
+    `CommandEnd`.
+  - Pass-through and preload removal follow recorded session policy only; untrusted child
+    environment variables (such as `RUNNING_UNDER_RR`) are never consulted.
+- **Veto-armed sessions (`AH_SAFETY_EXEC_VETO` armed in parent or child environment):**
+  - § 8 remains strictly fail-closed: debugger target paths and child environment variables never
+    suppress propagation or the exec-time veto.
+- **Disabled-state `getcwd` avoidance (all modes):**
+  - `emit_exec_command_start` short-circuits before calling `extract_command_info` / `getcwd`
+    whenever pass-through mode is active or no recorder socket is configured.
+- **Verification:** `crates/ah-command-trace-shim/tests/rr_debugger_compat.rs` and
+  `crates/ah-command-trace-e2e-tests/tests/shim_propagation_cannot_be_escaped.rs` verify direct and
+  shell-launched `rr record` + `rr replay -a` (in-session and out-of-session portability plus
+  `rr dump -p`), `strace` cleanliness, co-loaded isolation shim preservation across both
+  `LD_PRELOAD` orders and symlinked paths, child-armed veto preservation, small-stack
+  (`PTHREAD_STACK_MIN`) thread execution, untrusted `RUNNING_UNDER_RR=1` non-interference, and § 8
+  veto-armed controls. Because `rr` is not in the default devshell or CI image, real-`rr` and
+  real-`strace` verification runs as a per-landing gate with `AH_REQUIRE_REAL_DEBUGGER_TESTS=1`
+  (which fails loudly instead of skipping if either binary or hardware PMU support is unavailable).
 
 ## Verification Strategy
 

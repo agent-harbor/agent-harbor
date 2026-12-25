@@ -19,11 +19,16 @@
 #![allow(private_interfaces)]
 #![allow(static_mut_refs)]
 
-#[cfg(feature = "propagation-hooks-env-control")]
+#[cfg(any(target_os = "linux", feature = "propagation-hooks-env-control"))]
 use core::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use crate::auto_propagation::strip_registered_injection;
+#[cfg(target_os = "linux")]
+use crate::auto_propagation::{
+    child_env_arms_exec_veto, leave_marker_honoured, modify_envp_with_own_only,
+    strip_own_and_propagate_others, target_is_ptrace_debugger,
+};
 use crate::auto_propagation::{free_modified_envp, modify_envp_with_injection, rebuild_required};
 #[allow(unused_imports)]
 use crate::{call_next, hook};
@@ -37,6 +42,19 @@ use crate::sip_rewrite::SipRewriteState;
 // Use a low priority (high number) so these hooks run after application hooks
 const PROPAGATION_PRIORITY: i32 = 1000;
 
+/// Per-library in-process bypass latch (`specs/Command-Execution-Tracing.md` § 10a).
+/// Set only by a library's own constructor when trace-only policy determines
+/// this library must pass through untouched in the current process (never
+/// affects other co-loaded libraries).
+#[cfg(target_os = "linux")]
+static BYPASS_PROPAGATION_HOOKS: AtomicBool = AtomicBool::new(false);
+
+/// Bypass THIS library's propagation hooks in the current process.
+#[cfg(target_os = "linux")]
+pub fn bypass_propagation_hooks_in_process() {
+    BYPASS_PROPAGATION_HOOKS.store(true, Ordering::Release);
+}
+
 /// The environment block for a child of `envp`: NULL to pass `envp`
 /// unchanged, or a rebuilt block to pass and then free. `Err` when the block
 /// is required but could not be built ([`rebuild_required`]): the exec is
@@ -49,6 +67,45 @@ unsafe fn child_env(envp: *const *mut libc::c_char) -> Result<*mut *mut libc::c_
     } else {
         Ok(modified)
     }
+}
+
+/// Target-aware child environment on Linux: when spawning a recognised ptrace
+/// or binary-instrumentation debugger under a trace-only policy where the
+/// child's environment does NOT arm `AH_SAFETY_EXEC_VETO`, strip ONLY this
+/// library's own preload entry while preserving every other library (including
+/// isolation shims) (`specs/Command-Execution-Tracing.md` § 10a).
+#[cfg(target_os = "linux")]
+unsafe fn child_env_for_target(
+    target: *const libc::c_char,
+    envp: *const *mut libc::c_char,
+) -> Result<*mut *mut libc::c_char, ()> {
+    if !crate::latched_env::armed()
+        && target_is_ptrace_debugger(target)
+        && !child_env_arms_exec_veto(envp)
+    {
+        if leave_marker_honoured() {
+            return Ok(strip_own_and_propagate_others(envp));
+        }
+        // An unarmed sibling library that does not honour leave markers (such
+        // as an isolation shim) propagates only its own node so another library
+        // that omitted itself for the debugger target is not re-added.
+        let modified = modify_envp_with_own_only(envp);
+        return if modified.is_null() && rebuild_required() {
+            Err(())
+        } else {
+            Ok(modified)
+        };
+    }
+    child_env(envp)
+}
+
+#[cfg(not(target_os = "linux"))]
+#[inline(always)]
+unsafe fn child_env_for_target(
+    _target: *const libc::c_char,
+    envp: *const *mut libc::c_char,
+) -> Result<*mut *mut libc::c_char, ()> {
+    child_env(envp)
 }
 
 /// An `exec*` refused for want of a child environment: `ENOMEM`, as the
@@ -104,13 +161,28 @@ fn initialize_propagation_guard() {
 #[cfg(feature = "propagation-hooks-env-control")]
 #[inline]
 fn propagation_hooks_enabled() -> bool {
-    PROPAGATION_HOOKS_ACTIVE.load(Ordering::Acquire)
+    #[cfg(target_os = "linux")]
+    {
+        !BYPASS_PROPAGATION_HOOKS.load(Ordering::Acquire)
+            && PROPAGATION_HOOKS_ACTIVE.load(Ordering::Acquire)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        PROPAGATION_HOOKS_ACTIVE.load(Ordering::Acquire)
+    }
 }
 
 #[cfg(not(feature = "propagation-hooks-env-control"))]
 #[inline(always)]
 fn propagation_hooks_enabled() -> bool {
-    true
+    #[cfg(target_os = "linux")]
+    {
+        !BYPASS_PROPAGATION_HOOKS.load(Ordering::Acquire)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
 }
 
 /// macOS: create, at load and so before this process forks, the table the
@@ -182,7 +254,7 @@ hook! {
             return call_next!(pathname, argv, envp);
         }
         // Modify the environment to include library injection
-        let Ok(modified_envp) = child_env(envp) else {
+        let Ok(modified_envp) = child_env_for_target(pathname, envp) else {
             return refuse_exec();
         };
 
@@ -262,7 +334,9 @@ hook! {
             // start an unhooked child. So the environment is rebuilt here
             // and the real `execvpe` — the same `PATH` search and `ENOEXEC`
             // retry — is given it (Command-Execution-Tracing.md § 8).
-            return exec_with_rebuilt_environ(|envp| crate::call_real!(execvpe, file, argv, envp));
+            return exec_with_rebuilt_environ_for_target(file, |envp| {
+                crate::call_real!(execvpe, file, argv, envp)
+            });
         }
         #[cfg(not(target_os = "linux"))]
         call_next!(file, argv)
@@ -286,7 +360,9 @@ hook! {
         #[cfg(target_os = "linux")]
         {
             // As `execvp`: rebuilt here, then the real `execve`.
-            return exec_with_rebuilt_environ(|envp| crate::call_real!(execve, path, argv, envp));
+            return exec_with_rebuilt_environ_for_target(path, |envp| {
+                crate::call_real!(execve, path, argv, envp)
+            });
         }
         #[cfg(not(target_os = "linux"))]
         call_next!(path, argv)
@@ -308,7 +384,7 @@ hook! {
         if !propagation_hooks_enabled() {
             return call_next!(file, argv, envp);
         }
-        let Ok(modified_envp) = child_env(envp) else {
+        let Ok(modified_envp) = child_env_for_target(file, envp) else {
             return refuse_exec();
         };
 
@@ -351,7 +427,7 @@ hook! {
         if !propagation_hooks_enabled() {
             return call_next!(dirfd, pathname, argv, envp, flags);
         }
-        let Ok(modified_envp) = child_env(envp) else {
+        let Ok(modified_envp) = child_env_for_target(pathname, envp) else {
             return refuse_exec();
         };
 
@@ -392,7 +468,7 @@ hook! {
         if !propagation_hooks_enabled() {
             return call_next!(pid, path, file_actions, attrp, argv, envp);
         }
-        let Ok(modified_envp) = child_env(envp) else {
+        let Ok(modified_envp) = child_env_for_target(path, envp) else {
             return libc::ENOMEM;
         };
 
@@ -464,7 +540,7 @@ hook! {
         if !propagation_hooks_enabled() {
             return call_next!(pid, file, file_actions, attrp, argv, envp);
         }
-        let Ok(modified_envp) = child_env(envp) else {
+        let Ok(modified_envp) = child_env_for_target(file, envp) else {
             return libc::ENOMEM;
         };
 
@@ -533,17 +609,18 @@ hook! {
 // `system`, `popen`, `wordexp`) are in `exec_wrappers.c`
 // (Command-Execution-Tracing.md § 8).
 
-/// Run `exec` with the process environment rebuilt for a child, and release
+/// Run `exec` with the process environment rebuilt for `target`, and release
 /// the rebuilt block if `exec` returns. `errno` is what `exec` left.
 #[cfg(target_os = "linux")]
-unsafe fn exec_with_rebuilt_environ(
+unsafe fn exec_with_rebuilt_environ_for_target(
+    target: *const libc::c_char,
     exec: impl FnOnce(*const *mut libc::c_char) -> libc::c_int,
 ) -> libc::c_int {
     extern "C" {
         static mut environ: *mut *mut libc::c_char;
     }
     let current = environ as *const *mut libc::c_char;
-    let Ok(rebuilt) = child_env(current) else {
+    let Ok(rebuilt) = child_env_for_target(target, current) else {
         return refuse_exec();
     };
     let envp = if rebuilt.is_null() {
@@ -637,7 +714,7 @@ hook! {
         if !propagation_hooks_enabled() {
             return call_next!(pidfd, path, file_actions, attrp, argv, envp);
         }
-        let Ok(modified_envp) = child_env(envp) else {
+        let Ok(modified_envp) = child_env_for_target(path, envp) else {
             return libc::ENOMEM;
         };
         let final_envp = if modified_envp.is_null() { envp } else { modified_envp as *const _ };
@@ -669,7 +746,7 @@ hook! {
         if !propagation_hooks_enabled() {
             return call_next!(pidfd, file, file_actions, attrp, argv, envp);
         }
-        let Ok(modified_envp) = child_env(envp) else {
+        let Ok(modified_envp) = child_env_for_target(file, envp) else {
             return libc::ENOMEM;
         };
         let final_envp = if modified_envp.is_null() { envp } else { modified_envp as *const _ };
