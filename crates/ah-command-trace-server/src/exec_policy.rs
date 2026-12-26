@@ -117,9 +117,11 @@ use ah_command_trace_proto::exec_veto::{
     Classified, FIND_FLAGS, FIND_PREDICATES_WITH_A_VALUE, GitInvocation, OPAQUE_WRAPPER_REASON,
     RemovalOp, SET_ID_OPERANDS_REASON, UNFOLLOWED_LAUNCHER_REASON, WRAPPER_CHDIR_REASON, basename,
     bwrap_moved_read_only_sources, bwrap_named_paths, classify, environment_names,
-    environment_value, parse_find, parse_git, parse_rsync,
+    environment_sent_when_unset, environment_value, parse_find, parse_git, parse_rsync,
 };
-use ah_command_trace_proto::{ExecCheckRequest, ExecCheckResponse, Request, Response};
+use ah_command_trace_proto::{
+    ENVIRONMENT_HANDSHAKE_VERSION, ExecCheckRequest, ExecCheckResponse, Request, Response,
+};
 use serde::{Deserialize, Serialize};
 
 #[cfg(unix)]
@@ -230,7 +232,15 @@ use std::os::unix::ffi::OsStringExt;
 /// **10 -> 11.** A git pathspec whose path as git takes it resolves, through
 /// a link on it, to a refused path, or goes through a per-process tree,
 /// moves ALLOW -> DENY.
-pub const REMOVAL_POLICY_VERSION: u32 = 11;
+///
+/// **11 -> 12.** A git removal whose exec's environment carries `GIT_DIR`,
+/// `GIT_WORK_TREE` or `GIT_COMMON_DIR` is judged as with `--git-dir`,
+/// `--work-tree` or a `commondir` naming it, so one whose variable leads
+/// elsewhere, is empty or goes through a per-process tree, and one behind
+/// `sudo`, `doas` or `env` with any of them set, moves ALLOW -> DENY. A
+/// `--git-dir` beside a `--work-tree` that goes through a per-process tree
+/// moves ALLOW -> DENY.
+pub const REMOVAL_POLICY_VERSION: u32 = 12;
 
 /// Why a target is refused outright, whatever the operation.
 ///
@@ -796,6 +806,9 @@ impl RemovalPolicy {
         // the wrapper's payload when the exec was `env rm -rf /` and the
         // whole argv otherwise.
         let args = request.args.get(argv_offset..).unwrap_or(&[]);
+        // The wrappers before it, whose effect on the environment the
+        // removing command sees is judged where it matters.
+        let chain = request.args.get(..argv_offset).unwrap_or(&[]);
         // A path through a per-process kernel tree names what the process
         // that resolves it has (its directory, its descriptors): resolved
         // here it names what the server has, so it is refused, not
@@ -943,7 +956,15 @@ impl RemovalPolicy {
                 // it names. A second walk here is how
                 // `git clean -xdfe <pattern>` came to judge the exclusion
                 // pattern as a pathspec.
-                let clean = parse_git(args);
+                let mut clean = parse_git(args);
+                let common_dir = match git_exported_locations(&mut clean, environment, chain) {
+                    Ok(common_dir) => common_dir,
+                    Err(reason) => {
+                        return ExecDecision::Deny {
+                            reason: format!("git clean -x/-d: {reason}"),
+                        };
+                    }
+                };
                 if clean.pathspecs_from_file {
                     return ExecDecision::Deny {
                         reason: "git clean -x/-d: --pathspec-from-file takes its paths from a \
@@ -980,7 +1001,7 @@ impl RemovalPolicy {
                 // to, which `resolve_removal_target` would deliberately not
                 // see (it resolves only the parent, because a removal acts on
                 // the link itself).
-                let trees = match git_working_trees(&cwd, &clean) {
+                let trees = match git_working_trees(&cwd, &clean, common_dir.as_deref()) {
                     Ok(tree) => [tree],
                     Err(reason) => {
                         return ExecDecision::Deny {
@@ -1169,7 +1190,15 @@ impl RemovalPolicy {
             }
             RemovalOp::GitRm | RemovalOp::GitMv => {
                 // One parse, shared with the shim, as for `git clean`.
-                let git = parse_git(args);
+                let mut git = parse_git(args);
+                let common_dir = match git_exported_locations(&mut git, environment, chain) {
+                    Ok(common_dir) => common_dir,
+                    Err(reason) => {
+                        return ExecDecision::Deny {
+                            reason: format!("{}: {reason}", op.program()),
+                        };
+                    }
+                };
                 if git.pathspecs_from_file {
                     return ExecDecision::Deny {
                         reason: format!(
@@ -1200,7 +1229,7 @@ impl RemovalPolicy {
                         ),
                     };
                 }
-                let trees = match git_working_trees(&cwd, &git) {
+                let trees = match git_working_trees(&cwd, &git, common_dir.as_deref()) {
                     Ok(tree) => [tree],
                     Err(reason) => {
                         return ExecDecision::Deny {
@@ -1651,15 +1680,29 @@ fn is_plain_name_byte(byte: u8) -> bool {
 
 /// Serve the exec-time veto from `policy`, returning the response to send
 /// back. `None` for any other request, so the caller delegates to its own
-/// handler — the same shape as `handle_allowlist_request`.
-pub fn handle_exec_check_request(policy: &RemovalPolicy, request: &Request) -> Option<Response> {
+/// handler — the same shape as `handle_allowlist_request`. `peer_version` is
+/// the handshake version the connection's shim sent, if any.
+pub fn handle_exec_check_request(
+    policy: &RemovalPolicy,
+    request: &Request,
+    peer_version: Option<&[u8]>,
+) -> Option<Response> {
+    // A shim of this handshake sends every value a check needs, and a git
+    // removal with none of its variables set as the plain exec check.
+    let current_peer = peer_version == Some(ENVIRONMENT_HANDSHAKE_VERSION.as_bytes());
     let decision = match request {
         Request::ExecCheck(request) => match classify(&request.executable, &request.args) {
             // A check that needs values of its exec's environment and came
-            // without them: only a shim older than this server sends one.
-            Some(classified) if !environment_names(classified).is_empty() => ExecDecision::Deny {
-                reason: NO_ENVIRONMENT_REASON.to_string(),
-            },
+            // without them, from a shim that sends them when they are set
+            // only if its handshake is this one.
+            Some(classified)
+                if environment_sent_when_unset(classified)
+                    || (!current_peer && !environment_names(classified).is_empty()) =>
+            {
+                ExecDecision::Deny {
+                    reason: NO_ENVIRONMENT_REASON.to_string(),
+                }
+            }
             _ => policy.evaluate(request),
         },
         Request::ExecCheckWithEnvironment(with) => {
@@ -1672,6 +1715,58 @@ pub fn handle_exec_check_request(policy: &RemovalPolicy, request: &Request) -> O
         reason: decision.reason().unwrap_or_default().as_bytes().to_vec(),
         policy_version: policy.version,
     }))
+}
+
+/// The variables of the exec's environment that tell git where its
+/// repository, working tree and common directory are, merged into `git` as
+/// git takes them: `--git-dir` wins over `GIT_DIR` and `--work-tree` over
+/// `GIT_WORK_TREE`; otherwise the variable is read as the option would be,
+/// a relative value taken from where the `-C`s lead. Returns the
+/// `GIT_COMMON_DIR`, which no option spells. `Err` for an empty value,
+/// which names no place git can be shown to use, and for one set where a
+/// wrapper in `chain` may give git another environment than the exec's:
+/// `sudo` and `doas` drop these variables by default, and an `env` (one
+/// whose own exec is not checked, as a static one's is not) may unset them.
+/// Judged on the exec's values, such a command could be allowed for a tree
+/// git does not use.
+fn git_exported_locations(
+    git: &mut GitInvocation,
+    environment: &[Vec<u8>],
+    chain: &[Vec<u8>],
+) -> Result<Option<Vec<u8>>, String> {
+    if let Some(wrapper) =
+        chain.iter().find(|word| matches!(basename(word), b"sudo" | b"doas" | b"env"))
+    {
+        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"] {
+            if environment_value(environment, name)?.is_some() {
+                return Err(format!(
+                    "{name} is set in this command's environment, and {} before git may give git \
+                     another one, so where git looks cannot be judged",
+                    String::from_utf8_lossy(basename(wrapper))
+                ));
+            }
+        }
+    }
+    let value = |name: &str| -> Result<Option<Vec<u8>>, String> {
+        match environment_value(environment, name)? {
+            Some([]) => Err(format!(
+                "{name} in this command's environment is empty, so where git looks cannot be judged"
+            )),
+            value => Ok(value.map(<[u8]>::to_vec)),
+        }
+    };
+    if let Some(git_dir) = value("GIT_DIR")? {
+        if git.git_dirs.is_empty() {
+            git.git_dirs.push(git_dir);
+        }
+    }
+    if let Some(work_tree) = value("GIT_WORK_TREE")? {
+        if git.work_trees.is_empty() {
+            git.directories.push(work_tree.clone());
+            git.work_trees.push(work_tree);
+        }
+    }
+    value("GIT_COMMON_DIR")
 }
 
 /// Why an exec check that needs values of its exec's environment is refused
@@ -1727,14 +1822,28 @@ fn git_directory_after_chdirs(cwd: &Path, git: &GitInvocation) -> PathBuf {
 /// (`core.worktree`); a tree named there must hold the directory git runs in,
 /// where git then acts. `Err`: one that does not, or a configuration that is
 /// not in a shape git writes.
-fn git_working_trees(cwd: &Path, git: &GitInvocation) -> Result<(PathBuf, PathBuf), String> {
+fn git_working_trees(
+    cwd: &Path,
+    git: &GitInvocation,
+    common_dir: Option<&[u8]>,
+) -> Result<(PathBuf, PathBuf), String> {
     git_locations_through_process_tree(cwd, git)?;
     let tree = git_working_tree(cwd, git);
+    let here = git_directory_after_chdirs(cwd, git);
     if !git.work_trees.is_empty() {
+        // A given working tree wins over the configuration, which is not
+        // read; the repository and common directory are still judged as
+        // named ([`git_named_path`]).
+        if let Some(git_dir) = git.git_dirs.last() {
+            git_named_path(&here, git_dir)?;
+        }
+        if let Some(common) = common_dir {
+            git_named_path(&here, common)?;
+        }
         return Ok(tree);
     }
-    let here = git_directory_after_chdirs(cwd, git);
-    for configured in configured_work_trees(&here, git.git_dirs.last().map(Vec::as_slice))? {
+    let git_dir = git.git_dirs.last().map(Vec::as_slice);
+    for configured in configured_work_trees(&here, git_dir, common_dir)? {
         if !here.starts_with(&configured) {
             return Err(format!(
                 "the repository's configuration names the working tree {}, which does not hold \
@@ -1752,8 +1861,15 @@ fn git_working_trees(cwd: &Path, git: &GitInvocation) -> Result<(PathBuf, PathBu
 /// followed), and otherwise every git directory git may take on its way up
 /// from `here` ([`discovered_git_dirs`]). The key is read from each git
 /// directory's `config` and `config.worktree` and from its common
-/// directory's `config`; a relative value is taken from the git directory.
-fn configured_work_trees(here: &Path, git_dir: Option<&[u8]>) -> Result<Vec<PathBuf>, String> {
+/// directory's `config`; a relative value is taken from the git directory. A
+/// `GIT_COMMON_DIR` from the exec's environment (`common_dir`, taken from
+/// `here`) is a common directory of every one of them too.
+fn configured_work_trees(
+    here: &Path,
+    git_dir: Option<&[u8]>,
+    common_dir: Option<&[u8]>,
+) -> Result<Vec<PathBuf>, String> {
+    let exported_common = common_dir.map(|named| git_named_path(here, named)).transpose()?;
     let git_dirs = match git_dir {
         Some(directory) => {
             let named = git_named_path(here, directory)?;
@@ -1771,6 +1887,9 @@ fn configured_work_trees(here: &Path, git_dir: Option<&[u8]>) -> Result<Vec<Path
         let mut files = vec![git_dir.join("config"), git_dir.join("config.worktree")];
         if let Some(common) = read_git_link(&git_dir.join("commondir"), b"")? {
             files.push(git_named_path(&git_dir, &common)?.join("config"));
+        }
+        if let Some(common) = &exported_common {
+            files.push(common.join("config"));
         }
         for file in files {
             for value in core_worktree_values(&file)? {
@@ -4902,6 +5021,7 @@ mod tests {
                 &["rm".into(), "-rf".into(), "/".into()],
                 &tree.workspace,
             )),
+            Some(ENVIRONMENT_HANDSHAKE_VERSION.as_bytes()),
         );
         match deny {
             Some(Response::ExecCheck(response)) => {
@@ -4922,6 +5042,7 @@ mod tests {
                 &["rm".into(), "-rf".into(), "./build".into()],
                 &tree.workspace,
             )),
+            Some(ENVIRONMENT_HANDSHAKE_VERSION.as_bytes()),
         );
         match allow {
             Some(Response::ExecCheck(response)) => {
@@ -4937,6 +5058,7 @@ mod tests {
                 &Request::AllowlistMatchConsume(ah_command_trace_proto::AllowlistMatchConsume {
                     command: b"rm -rf /".to_vec(),
                 }),
+                Some(ENVIRONMENT_HANDSHAKE_VERSION.as_bytes()),
             )
             .is_none()
         );
@@ -6933,6 +7055,349 @@ mod tests {
         );
     }
 
+    /// The variables of the exec's environment that tell git where its
+    /// repository, working tree and common directory are judged as the
+    /// options git takes them as: a flag wins over its variable, a relative
+    /// value is taken from where the `-C`s lead, an empty one is refused, and
+    /// the other `GIT_*` variables move nothing.
+    #[test]
+    fn a_git_location_exported_in_the_environment_is_judged_as_its_option() {
+        const ELSEWHERE: &str = "which does not hold";
+        const OUTSIDE: &str = "outside the paths this session may write";
+        let session = move_tree();
+        let workspace = &session.tree.workspace;
+        let foreign = session.tree.foreign.display().to_string();
+        let worktree = |value: &str| format!("[core]\n\tworktree = {value}\n").into_bytes();
+        let repository = |name: &str, config: &[u8]| {
+            let git_dir = workspace.join(name).join(".git");
+            fs::create_dir_all(&git_dir).expect("git dir");
+            fs::write(git_dir.join("config"), config).expect("config");
+        };
+        repository("plain", b"[core]\n\tbare = false\n");
+        fs::create_dir_all(workspace.join("plain").join("sub")).expect("plain/sub");
+        repository("moved", &worktree(&foreign));
+        // A common directory whose configuration names another tree.
+        let common = workspace.join("common-moved");
+        fs::create_dir_all(&common).expect("common dir");
+        let mut common_config = b"[core]\n\trepositoryformatversion = 1\n".to_vec();
+        common_config.extend_from_slice(&worktree(&foreign));
+        common_config.extend_from_slice(b"[extensions]\n\tworktreeConfig = true\n");
+        fs::write(common.join("config"), common_config).expect("common config");
+        // A linked worktree, as its hooks see it: `GIT_DIR` names its git
+        // directory, whose `commondir` leads to the main repository.
+        repository("main", b"[core]\n\tbare = false\n");
+        let linked_git_dir = workspace.join("main").join(".git").join("worktrees").join("linked");
+        fs::create_dir_all(&linked_git_dir).expect("linked git dir");
+        fs::write(linked_git_dir.join("commondir"), "../..\n").expect("commondir");
+        fs::create_dir_all(workspace.join("linked")).expect("linked worktree");
+        fs::write(
+            workspace.join("linked").join(".git"),
+            format!("gitdir: {}\n", linked_git_dir.display()),
+        )
+        .expect("gitfile");
+        // A link from inside the tree into a per-process tree.
+        std::os::unix::fs::symlink("/proc/self", workspace.join("plain").join("held"))
+            .expect("a per-process link");
+
+        let plain = workspace.join("plain");
+        let linked = workspace.join("linked");
+        let main = workspace.join("main");
+        let linked_hook = [
+            format!("GIT_DIR={}", linked_git_dir.display()),
+            format!("GIT_INDEX_FILE={}", linked_git_dir.join("index").display()),
+        ];
+        let main_flags_hook = [
+            "GIT_DIR=.git".to_string(),
+            "GIT_INDEX_FILE=.git/index".to_string(),
+            "GIT_WORK_TREE=.".to_string(),
+        ];
+        let judge = |argv: &[&str], cwd: &Path, environment: &[String]| {
+            let argv: Vec<String> = argv.iter().map(|word| (*word).to_string()).collect();
+            let environment: Vec<Vec<u8>> =
+                environment.iter().map(|entry| entry.clone().into_bytes()).collect();
+            session
+                .policy
+                .evaluate_with_environment(&request(&argv[0], &argv, cwd), &environment)
+        };
+        let clean = ["git", "clean", "-xdf"];
+        let rows: Vec<(&str, ExecDecision, Option<&str>)> = vec![
+            (
+                "GIT_WORK_TREE names a tree the session may not write",
+                judge(&clean, &plain, &[format!("GIT_WORK_TREE={foreign}")]),
+                Some(OUTSIDE),
+            ),
+            (
+                "the same with no environment",
+                judge(&clean, &plain, &[]),
+                None,
+            ),
+            (
+                "GIT_WORK_TREE inside the workspace",
+                judge(
+                    &clean,
+                    workspace,
+                    &[format!("GIT_WORK_TREE={}", plain.display())],
+                ),
+                None,
+            ),
+            (
+                "a relative GIT_WORK_TREE is taken from where -C leads",
+                judge(
+                    &["git", "-C", "plain", "clean", "-xdf"],
+                    workspace,
+                    &["GIT_WORK_TREE=../..".to_string()],
+                ),
+                Some(OUTSIDE),
+            ),
+            (
+                "a relative GIT_WORK_TREE is not taken from the exec's directory",
+                judge(
+                    &["git", "-C", plain.to_str().expect("utf-8"), "clean", "-xdf"],
+                    &session.tree.foreign,
+                    &["GIT_WORK_TREE=sub".to_string()],
+                ),
+                None,
+            ),
+            (
+                "behind sudo, which drops GIT_WORK_TREE by default",
+                judge(
+                    &["sudo", "git", "clean", "-xdf"],
+                    &plain,
+                    &[format!("GIT_WORK_TREE={}", plain.display())],
+                ),
+                Some("before git may give git another one"),
+            ),
+            (
+                "behind env, which may unset it",
+                judge(
+                    &["env", "-u", "GIT_DIR", "git", "clean", "-xdf"],
+                    &plain,
+                    &["GIT_DIR=.git".to_string()],
+                ),
+                Some("before git may give git another one"),
+            ),
+            (
+                "behind nice, which passes the environment on",
+                judge(
+                    &["nice", "git", "clean", "-xdf"],
+                    &plain,
+                    &[format!("GIT_WORK_TREE={foreign}")],
+                ),
+                Some(OUTSIDE),
+            ),
+            (
+                "--work-tree wins over GIT_WORK_TREE",
+                judge(
+                    &["git", "--work-tree=plain", "clean", "-xdf"],
+                    workspace,
+                    &[format!("GIT_WORK_TREE={foreign}")],
+                ),
+                None,
+            ),
+            (
+                "GIT_DIR names a repository whose configuration names another tree",
+                judge(&clean, &plain, &["GIT_DIR=../moved/.git".to_string()]),
+                Some(ELSEWHERE),
+            ),
+            (
+                "git rm under that GIT_DIR",
+                judge(
+                    &["git", "rm", "file"],
+                    &plain,
+                    &["GIT_DIR=../moved/.git".to_string()],
+                ),
+                Some(ELSEWHERE),
+            ),
+            (
+                "git mv under that GIT_DIR",
+                judge(
+                    &["git", "mv", "a", "b"],
+                    &plain,
+                    &["GIT_DIR=../moved/.git".to_string()],
+                ),
+                Some(ELSEWHERE),
+            ),
+            (
+                "--git-dir wins over GIT_DIR",
+                judge(
+                    &["git", "--git-dir=.git", "clean", "-xdf"],
+                    &plain,
+                    &["GIT_DIR=../moved/.git".to_string()],
+                ),
+                None,
+            ),
+            (
+                "git submodule foreach's shape: GIT_DIR=.git where git runs",
+                judge(&clean, &plain, &["GIT_DIR=.git".to_string()]),
+                None,
+            ),
+            (
+                "a linked worktree's hook: GIT_DIR names its git directory",
+                judge(
+                    &clean,
+                    &linked,
+                    &[format!("GIT_DIR={}", linked_git_dir.display())],
+                ),
+                None,
+            ),
+            // What git 2.56 exports to a hook (measured; githooks(5) says only
+            // "GIT_DIR, GIT_WORK_TREE, etc."), which runs at the top of the
+            // tree: a git removal there on the same repository is allowed.
+            (
+                "a hook in an ordinary checkout: git clean",
+                judge(&clean, &main, &["GIT_INDEX_FILE=.git/index".to_string()]),
+                None,
+            ),
+            (
+                "a hook in an ordinary checkout: git rm --cached",
+                judge(
+                    &["git", "rm", "--cached", "a"],
+                    &main,
+                    &["GIT_INDEX_FILE=.git/index".to_string()],
+                ),
+                None,
+            ),
+            (
+                "a hook in a linked worktree: git clean",
+                judge(&clean, &linked, &linked_hook),
+                None,
+            ),
+            (
+                "a hook in a linked worktree: git rm --cached",
+                judge(&["git", "rm", "--cached", "a"], &linked, &linked_hook),
+                None,
+            ),
+            (
+                "a hook of a git run with --git-dir and --work-tree: git clean",
+                judge(&clean, &main, &main_flags_hook),
+                None,
+            ),
+            (
+                "a hook of a git run with --git-dir and --work-tree: git rm --cached",
+                judge(&["git", "rm", "--cached", "a"], &main, &main_flags_hook),
+                None,
+            ),
+            (
+                "GIT_COMMON_DIR names a common directory whose configuration names another tree",
+                judge(
+                    &clean,
+                    &plain,
+                    &[format!("GIT_COMMON_DIR={}", common.display())],
+                ),
+                Some(ELSEWHERE),
+            ),
+            (
+                "a relative GIT_COMMON_DIR is taken from where -C leads",
+                judge(
+                    &["git", "-C", "plain", "clean", "-xdf"],
+                    workspace,
+                    &["GIT_COMMON_DIR=../common-moved".to_string()],
+                ),
+                Some(ELSEWHERE),
+            ),
+            (
+                "an empty GIT_DIR",
+                judge(&clean, &plain, &["GIT_DIR=".to_string()]),
+                Some("is empty"),
+            ),
+            (
+                "GIT_DIR given twice",
+                judge(
+                    &clean,
+                    &plain,
+                    &[
+                        "GIT_DIR=.git".to_string(),
+                        "GIT_DIR=../moved/.git".to_string(),
+                    ],
+                ),
+                Some("appears more than once"),
+            ),
+            (
+                "GIT_WORK_TREE through a per-process tree",
+                judge(
+                    &clean,
+                    &plain,
+                    &["GIT_WORK_TREE=/proc/self/cwd".to_string()],
+                ),
+                Some(PROCESS_TREE_REASON),
+            ),
+            (
+                "GIT_COMMON_DIR through a per-process tree",
+                judge(
+                    &clean,
+                    &plain,
+                    &["GIT_COMMON_DIR=/proc/self/cwd".to_string()],
+                ),
+                Some(PROCESS_TREE_REASON),
+            ),
+            // With a working tree given, the repository and common directory
+            // are not read for one, and are still judged as named.
+            (
+                "GIT_DIR through a per-process tree beside --work-tree",
+                judge(
+                    &["git", "--work-tree=.", "clean", "-xdf"],
+                    &plain,
+                    &["GIT_DIR=/proc/self/cwd/.git".to_string()],
+                ),
+                Some(PROCESS_TREE_REASON),
+            ),
+            (
+                "GIT_COMMON_DIR through a per-process tree beside --work-tree",
+                judge(
+                    &["git", "--work-tree=.", "clean", "-xdf"],
+                    &plain,
+                    &["GIT_COMMON_DIR=/dev/fd/0".to_string()],
+                ),
+                Some(PROCESS_TREE_REASON),
+            ),
+            (
+                "--git-dir through a link from -C beside --work-tree",
+                judge(
+                    &[
+                        "git",
+                        "-C",
+                        "plain",
+                        "--work-tree=.",
+                        "--git-dir=held/.git",
+                        "clean",
+                        "-xdf",
+                    ],
+                    workspace,
+                    &[],
+                ),
+                Some(PROCESS_TREE_REASON),
+            ),
+            // git 2.56 took `core.worktree` from neither form of
+            // configuration from the environment (the command line's `-c
+            // core.worktree` is still refused, as it shows in the argv).
+            (
+                "the other GIT_* variables move nothing",
+                judge(
+                    &clean,
+                    &plain,
+                    &[
+                        format!("GIT_INDEX_FILE={foreign}/index"),
+                        format!("GIT_OBJECT_DIRECTORY={foreign}"),
+                        "GIT_CONFIG_COUNT=1".to_string(),
+                        "GIT_CONFIG_KEY_0=core.worktree".to_string(),
+                        format!("GIT_CONFIG_VALUE_0={foreign}"),
+                        format!("GIT_CONFIG_PARAMETERS='core.worktree={foreign}'"),
+                    ],
+                ),
+                None,
+            ),
+        ];
+        for (name, decision, expect) in rows {
+            match expect {
+                None => assert_eq!(decision, ExecDecision::Allow, "{name}"),
+                Some(phrase) => assert!(
+                    decision.reason().is_some_and(|reason| reason.contains(phrase)),
+                    "{name}: expected a refusal naming {phrase:?}, got {decision:?}"
+                ),
+            }
+        }
+    }
+
     /// A working tree named in the repository's own configuration
     /// (`core.worktree`, in `config`, `config.worktree` or the common
     /// directory's `config`, found through a `.git` directory, a `gitdir:` file
@@ -8020,6 +8485,7 @@ mod tests {
                     environment: vec![home_entry.clone()],
                 },
             ),
+            Some(ENVIRONMENT_HANDSHAKE_VERSION.as_bytes()),
         );
         match served {
             Some(Response::ExecCheck(response)) => {

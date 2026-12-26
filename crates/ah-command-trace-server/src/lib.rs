@@ -364,7 +364,9 @@ impl CommandTraceServer {
                     );
                 }
                 let response = match exec_policy.as_ref() {
-                    Some(policy) => handle_exec_check_request(policy, &request),
+                    Some(policy) => {
+                        handle_exec_check_request(policy, &request, peer_version.as_deref())
+                    }
                     None => Some(Response::ExecCheck(
                         ah_command_trace_proto::ExecCheckResponse {
                             allow: false,
@@ -838,6 +840,24 @@ mod exec_check_dispatch_tests {
     /// real socket, and return its answer: `None` when the server closed the
     /// connection without one.
     async fn answer_to(policy: Option<RemovalPolicy>, bytes: Vec<u8>) -> Option<Response> {
+        answer_after(policy, vec![bytes]).await
+    }
+
+    /// A handshake frame naming `version`, as a shim sends first.
+    fn handshake(version: &str) -> Vec<u8> {
+        encode_ssz(&Request::Handshake(
+            ah_command_trace_proto::HandshakeMessage {
+                version: version.as_bytes().to_vec(),
+                pid: 4242,
+                platform: b"linux".to_vec(),
+            },
+        ))
+    }
+
+    /// Send `frames` in order on one connection to a server built with
+    /// `policy` and return its first answer: `None` when the server closed
+    /// the connection without one. A handshake gets no answer.
+    async fn answer_after(policy: Option<RemovalPolicy>, frames: Vec<Vec<u8>>) -> Option<Response> {
         let dir = tempfile::tempdir().expect("a temporary directory for the socket");
         let socket = dir.path().join("v.sock");
         let mut server = CommandTraceServer::new(&socket);
@@ -862,11 +882,13 @@ mod exec_check_dispatch_tests {
                 }
             }
         };
-        stream
-            .write_all(&(bytes.len() as u32).to_le_bytes())
-            .await
-            .expect("send the request length");
-        stream.write_all(&bytes).await.expect("send the request");
+        for bytes in &frames {
+            stream
+                .write_all(&(bytes.len() as u32).to_le_bytes())
+                .await
+                .expect("send the request length");
+            stream.write_all(bytes).await.expect("send the request");
+        }
         stream.flush().await.expect("flush");
 
         let mut len = [0u8; 4];
@@ -992,22 +1014,71 @@ mod exec_check_dispatch_tests {
             }
             other => panic!("expected a refusal, got {other:?}"),
         }
-        // The same rsync as a plain exec check, which only an older shim
-        // sends: refused, saying to update, whatever the HOME holds.
+        // The same rsync as a plain exec check, which no shim of this
+        // handshake sends: refused, saying to update, whatever the HOME holds
+        // and whatever handshake came first.
         let without = encode_ssz(&Request::ExecCheck(check(
             "rsync",
             &["rsync", "-a", "src/", "dst/"],
             workspace.path(),
         )));
-        match answer_to(Some(policy()), without).await {
-            Some(Response::ExecCheck(response)) => {
-                assert!(!response.allow);
-                assert_eq!(
-                    String::from_utf8_lossy(&response.reason),
-                    crate::exec_policy::NO_ENVIRONMENT_REASON
-                );
+        for (peer, frames) in [
+            (
+                ENVIRONMENT_HANDSHAKE_VERSION,
+                vec![handshake(ENVIRONMENT_HANDSHAKE_VERSION), without.clone()],
+            ),
+            ("no handshake", vec![without]),
+        ] {
+            match answer_after(Some(policy()), frames).await {
+                Some(Response::ExecCheck(response)) => {
+                    assert!(!response.allow, "{peer}: a plain rsync check is refused");
+                    assert_eq!(
+                        String::from_utf8_lossy(&response.reason),
+                        crate::exec_policy::NO_ENVIRONMENT_REASON,
+                        "{peer}"
+                    );
+                }
+                other => panic!("{peer}: expected a refusal, got {other:?}"),
             }
-            other => panic!("expected a refusal, got {other:?}"),
+        }
+        // A git removal with none of its variables set is sent as the plain
+        // exec check by a shim of this handshake, and judged by the policy:
+        // not refused for the missing environment.
+        let plain_git = encode_ssz(&Request::ExecCheck(check(
+            "git",
+            &["git", "clean", "-xdf"],
+            workspace.path(),
+        )));
+        match answer_after(
+            Some(policy()),
+            vec![handshake(ENVIRONMENT_HANDSHAKE_VERSION), plain_git.clone()],
+        )
+        .await
+        {
+            Some(Response::ExecCheck(response)) => assert_ne!(
+                String::from_utf8_lossy(&response.reason),
+                crate::exec_policy::NO_ENVIRONMENT_REASON,
+                "a plain git check from a current shim is judged, not refused for its environment"
+            ),
+            other => panic!("expected an ExecCheck response, got {other:?}"),
+        }
+        // From a shim with an older handshake, or none, the same check is
+        // refused: such a shim does not send the variables when they are set.
+        for (peer, frames) in [
+            ("1.1", vec![handshake("1.1"), plain_git.clone()]),
+            ("no handshake", vec![plain_git]),
+        ] {
+            match answer_after(Some(policy()), frames).await {
+                Some(Response::ExecCheck(response)) => {
+                    assert!(!response.allow, "{peer}: a plain git check is refused");
+                    assert_eq!(
+                        String::from_utf8_lossy(&response.reason),
+                        crate::exec_policy::NO_ENVIRONMENT_REASON,
+                        "{peer}"
+                    );
+                }
+                other => panic!("{peer}: expected a refusal, got {other:?}"),
+            }
         }
     }
 

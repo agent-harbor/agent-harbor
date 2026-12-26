@@ -318,6 +318,17 @@ fn test_exec_check_denies_and_fails_closed() {
             "is longer than 4096 bytes",
         ),
         (
+            // Exported, as a hook or a dotfile manager has it: the argv
+            // names no other tree, the exec's `envp` does.
+            "a git clean whose exported GIT_WORK_TREE is a tree the session may not write",
+            workspace.clone(),
+            format!(
+                "export GIT_WORK_TREE={}; git clean -xdf",
+                shell_quote(harness.rw_dir())
+            ),
+            "outside the paths this session may write",
+        ),
+        (
             "mv whose destination replaces the workspace root",
             workspace.clone(),
             format!("mv -T movable {}", shell_quote(&workspace)),

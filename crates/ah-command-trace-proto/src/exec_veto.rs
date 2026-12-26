@@ -449,7 +449,12 @@ pub const MAX_ENVIRONMENT_VALUE_LEN: usize = 4096;
 
 /// The names whose values in the exec's own environment the check for
 /// `classified` needs, and the only ones the shim sends: `HOME` for an
-/// `rsync`, whose option aliases popt reads from `$HOME/.popt`.
+/// `rsync`, whose option aliases popt reads from `$HOME/.popt`, and for a git
+/// removal the variables that tell git which repository, common directory and
+/// working tree to use (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`). The other `GIT_*`
+/// variables do not move the tree a removal acts in: configuration from the
+/// environment is not where git reads `core.worktree`, and the index and
+/// object directory choose what git knows, not where it removes.
 #[must_use]
 pub fn environment_names(classified: Classified) -> &'static [&'static str] {
     match classified {
@@ -458,8 +463,27 @@ pub fn environment_names(classified: Classified) -> &'static [&'static str] {
             ..
         }
         | Classified::RsyncMayBeAliased { .. } => &["HOME"],
+        Classified::Removal {
+            op: RemovalOp::GitClean | RemovalOp::GitRm | RemovalOp::GitMv,
+            ..
+        } => &["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"],
         _ => &[],
     }
+}
+
+/// Whether the check for `classified` is sent with its environment even when
+/// none of [`environment_names`] is set. An rsync's is: an unset `HOME` is
+/// itself what the check judges. A git removal's is not: with none of the
+/// location variables set it is the exec check an older server reads too.
+#[must_use]
+pub fn environment_sent_when_unset(classified: Classified) -> bool {
+    matches!(
+        classified,
+        Classified::Removal {
+            op: RemovalOp::Rsync,
+            ..
+        } | Classified::RsyncMayBeAliased { .. }
+    )
 }
 
 /// The `NAME=VALUE` entries among `entries` (an exec's `envp`) whose name is
@@ -4417,8 +4441,32 @@ mod tests {
         let wrapped = classify(b"env", &argv(&["env", "rsync", "a", "b"])).expect("asked");
         assert_eq!(wrapped, Classified::RsyncMayBeAliased { argv_offset: 1 });
         assert_eq!(environment_names(wrapped), ["HOME"]);
+        assert!(environment_sent_when_unset(wrapped));
         let rm = classify(b"rm", &argv(&["rm", "x"])).expect("asked");
         assert!(environment_names(rm).is_empty());
+        let git_names = ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"];
+        for git in [
+            &["git", "clean", "-xdf"][..],
+            &["git", "rm", "file"],
+            &["git", "mv", "a", "b"],
+        ] {
+            let classified = classify(b"git", &argv(git)).expect("asked");
+            assert_eq!(environment_names(classified), git_names, "{git:?}");
+            assert!(!environment_sent_when_unset(classified), "{git:?}");
+        }
+        let git = |entries: &[&[u8]]| select_environment(entries.iter().copied(), &git_names);
+        assert_eq!(
+            git(&[
+                b"GIT_DIR=/r/.git",
+                b"GIT_INDEX_FILE=/i",
+                b"GIT_CONFIG_COUNT=1",
+                b"GIT_WORK_TREE=/w"
+            ]),
+            Ok(vec![
+                b"GIT_DIR=/r/.git".to_vec(),
+                b"GIT_WORK_TREE=/w".to_vec()
+            ])
+        );
 
         let read = |entries: &[&[u8]]| select_environment(entries.iter().copied(), &["HOME"]);
         assert_eq!(

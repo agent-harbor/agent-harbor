@@ -59,10 +59,11 @@ pub enum Request {
 /// frame starting with one of them still owes the waiting shim a refusal.
 pub const EXEC_CHECK_SELECTORS: [u8; 2] = [7, 9];
 
-/// The handshake version a client sends when it sends the environment an
-/// exec check needs ([`Request::ExecCheckWithEnvironment`]); a peer sending
-/// another version may not.
-pub const ENVIRONMENT_HANDSHAKE_VERSION: &str = "1.1";
+/// The handshake version a client sends when it sends the environment every
+/// exec check needs ([`Request::ExecCheckWithEnvironment`]), a git removal's
+/// included; a peer sending another version may not, and its checks that
+/// need the environment are refused.
+pub const ENVIRONMENT_HANDSHAKE_VERSION: &str = "1.2";
 
 /// Response union - each variant contains operation-specific response data
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]

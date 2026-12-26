@@ -57,7 +57,9 @@ use ah_command_trace_proto::exec_veto::{
     DEFAULT_EXEC_VETO_TIMEOUT, EXEC_VETO_ENV, EXEC_VETO_SESSION_ENV, EXEC_VETO_SOCKET_ENV,
     EXEC_VETO_TIMEOUT_ENV, classify, render_refusal_line, veto_enabled_by,
 };
-use ah_command_trace_proto::exec_veto::{environment_names, select_environment};
+use ah_command_trace_proto::exec_veto::{
+    environment_names, environment_sent_when_unset, select_environment,
+};
 use ah_command_trace_proto::{
     ENVIRONMENT_HANDSHAKE_VERSION, ExecCheckEnvironmentRequest, ExecCheckRequest,
     command_id_for_pid,
@@ -347,13 +349,16 @@ unsafe fn refuse_in(
     };
 
     // The values of the exec's own environment the check needs
-    // (`environment_names`: `HOME` for an rsync), read for that check alone;
-    // one that cannot be read is a refusal.
+    // (`environment_names`: `HOME` for an rsync, git's location variables
+    // for a git removal), read for that check alone; one that cannot be read
+    // is a refusal. A git removal with none of them set is the plain exec
+    // check, which an older server reads too.
     let names = environment_names(classified);
     let environment = if names.is_empty() {
         None
     } else {
         match unsafe { selected_environment(environment, names) } {
+            Ok(entries) if entries.is_empty() && !environment_sent_when_unset(classified) => None,
             Ok(entries) => Some(entries),
             Err(reason) => {
                 write_refusal(&args, &reason);
