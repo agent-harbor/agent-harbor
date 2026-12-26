@@ -336,7 +336,7 @@ The proxy spends its provider key and its local backends for whoever it serves, 
 
 Client tokens are read once, at start: restart the proxy to add or remove one (this also ends every prepared session).
 
-The listener closes a connection that sends no request head within 10 seconds or has no request it serves open for 120 seconds, and holds at most 256 connections that have not authenticated and 4096 in all, fewer (with a WARN at start) where the process's descriptor limit cannot be raised far enough. Streamed answers and WebSockets last as long as they need. Over HTTP/1.1, `/health`, the admin routes and every refused request answer `connection: close` (see `specs/Remote-LLM-Proxy.md`, "Listener bounds").
+The listener closes a connection that sends no request head within 10 seconds or has no request it serves open for 120 seconds, and holds at most 256 connections that have not authenticated and 4096 in all, fewer (with a WARN at start) where the process's descriptor limit cannot be raised far enough. Streamed answers and WebSockets last as long as they need. Over HTTP/1.1, `/health`, the admin routes and a request that the client check refuses answer `connection: close` (see `specs/Remote-LLM-Proxy.md`, "Listener bounds").
 
 The listener is plain HTTP, so a token sent to a non-loopback `--host` crosses the network in clear: use a trusted network, or put TLS termination in front of the proxy.
 

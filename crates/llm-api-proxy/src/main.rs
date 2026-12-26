@@ -14548,6 +14548,106 @@ timeline:
         );
     }
 
+    /// `/v1/responses` opens its WebSocket over HTTP/1.1 only. There it stays
+    /// open for longer than the listener's idle time. Over HTTP/2 the server
+    /// does not offer one (`SETTINGS_ENABLE_CONNECT_PROTOCOL`, RFC 8441,
+    /// section 3, <https://www.rfc-editor.org/rfc/rfc8441#section-3>), and
+    /// the route opens no tunnel. A build that offers it needs more than this
+    /// test changed: the route's handler must then keep the request's
+    /// [`llm_api_proxy::listener_bounds::HeldRequest`] while its WebSocket is
+    /// open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn responses_websockets_are_offered_over_http1_only() {
+        use llm_api_proxy::listener_bounds::{self, ForwardingLimits};
+        use std::time::Duration;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let (upstream, _received) = start_recording_responses_upstream().await;
+        let proxy = live_proxy_with_session(&upstream).await;
+        let app = Router::new()
+            .route(
+                "/v1/responses",
+                openai_responses_method_router(proxy.clone(), None, false),
+            )
+            .layer(axum::middleware::from_fn(listener_bounds::admit_request));
+        let limits = ForwardingLimits {
+            idle_timeout: Duration::from_secs(1),
+            ..ForwardingLimits::default()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            listener_bounds::serve(listener, app, limits).await.expect("serve");
+        });
+
+        // The control: over HTTP/1.1 the same route opens one and serves it.
+        let mut upgrade = format!("ws://{addr}/v1/responses")
+            .into_client_request()
+            .expect("websocket request");
+        upgrade.headers_mut().insert(
+            "authorization",
+            format!("Bearer {WS_SESSION_KEY}").parse().expect("authorization header"),
+        );
+        let (mut socket, _) =
+            tokio_tungstenite::connect_async(upgrade).await.expect("connect websocket");
+        tokio::time::sleep(limits.idle_timeout * 3).await;
+        let frames = ws_turn_frames(&mut socket, "ws-after-the-idle-time").await;
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let (requests, connection) = h2::client::handshake(tcp).await.expect("HTTP/2 handshake");
+        tokio::spawn(async move {
+            // It ends with the test; how is not asked.
+            let _ = connection.await;
+        });
+        let status_of = |method: &'static str, uri: &'static str| {
+            let requests = requests.clone();
+            async move {
+                let request = axum::http::Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("sec-websocket-version", "13")
+                    .header("authorization", format!("Bearer {WS_SESSION_KEY}"))
+                    .body(())
+                    .expect("request");
+                let mut requests = requests.ready().await.expect("ready");
+                let (response, _) = requests.send_request(request, true).expect("send");
+                tokio::time::timeout(Duration::from_secs(15), response)
+                    .await
+                    .expect("an answer in time")
+                    .expect("an answer")
+                    .status()
+                    .as_u16()
+            }
+        };
+        let get = status_of("GET", "http://localhost/v1/responses").await;
+        // An answer comes after the server's settings, so they are known now.
+        let offered = requests.is_extended_connect_protocol_enabled();
+        let connect = status_of("CONNECT", "localhost:80").await;
+        let log = write_unit_test_log(
+            "responses_websockets_are_offered_over_http1_only",
+            &format!(
+                "frames over HTTP/1.1: {frames:?}\nover HTTP/2: GET {get}, offered {offered}, CONNECT {connect}\n"
+            ),
+        );
+        assert_eq!(
+            frames.last().and_then(|frame| frame["type"].as_str()),
+            Some("response.completed"),
+            "over HTTP/1.1 it serves a turn after the idle time (log: {})",
+            log.display()
+        );
+        assert!(
+            !offered,
+            "over HTTP/2 the server offers no WebSocket; once it does, the handler of \
+             /v1/responses must hold the request's HeldRequest while its WebSocket is open \
+             (log: {})",
+            log.display()
+        );
+        assert!(
+            (400..500).contains(&connect),
+            "over HTTP/2 no tunnel opens: {connect} (log: {})",
+            log.display()
+        );
+    }
+
     /// A Cursor `RunSSE` turn that names a session which has ended is
     /// refused `401` before its stream opens and before any round is routed.
     #[tokio::test(flavor = "multi_thread")]

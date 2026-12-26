@@ -15,7 +15,8 @@ view of the same history going forward.
   closes a connection that has had no request it serves open for 120
   seconds, and one that sends no request within 10 seconds; streamed answers
   and WebSockets last as long as they need. Over HTTP/1.1, `/health`, the
-  admin routes and every refused request answer `connection: close`. See
+  admin routes and a request that the client check refuses answer
+  `connection: close`. See
   [Remote LLM Proxy](specs/Remote-LLM-Proxy.md#forwarding-proxy-listener-bounds).
 - **The LLM proxy refuses the key of an ended session.** `llm-api-proxy proxy`
   refuses a request, a Responses WebSocket upgrade or a Cursor `RunSSE` turn

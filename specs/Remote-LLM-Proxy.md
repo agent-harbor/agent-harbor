@@ -551,7 +551,8 @@ its admitted requests, whatever else it carried.
 - After that, a connection is closed once it has had no admitted request open
   for 120 seconds. While one is open, from its admission to the end of its
   answer, its connection has no deadline, so a streamed answer lasts as long as
-  it needs; a WebSocket keeps its request open until it closes.
+  it needs; a WebSocket, offered over HTTP/1.1 only, keeps its connection open
+  until it closes.
 - A request that is not admitted (a refusal, `/health`, an admin route) moves
   no deadline. Over HTTP/1.1 it is answered `connection: close`, on any
   connection.
@@ -1341,11 +1342,13 @@ separate network namespaces, decision Q16):
   refused request, and fits its slots to a low descriptor limit
   (`crates/llm-api-proxy/tests/proxy_listener_bounds_cli.rs`). With short
   limits, a slow head, an idle connection, a stalled body and connections over
-  each cap are ended, while a streamed answer, a slow handler and a quiet
-  WebSocket or HTTP/2 tunnel outlive every limit; an HTTP/2
+  each cap are ended, while a streamed answer, a slow handler, a WebSocket
+  and an HTTP/2 tunnel stay open for longer than the idle time; an HTTP/2
   connection carries refused and admitted requests side by side, and one whose
   session has ended is closed after its idle time like any other
-  (`crates/llm-api-proxy/tests/proxy_listener_bounds.rs`).
+  (`crates/llm-api-proxy/tests/proxy_listener_bounds.rs`). The command's own
+  `/v1/responses` route opens its WebSocket over HTTP/1.1 only
+  (`crates/llm-api-proxy/src/main.rs`).
 - **The admin surface** (Q110, `crates/llm-api-proxy/tests/admin_surface.rs`,
   the real binary on both commands): with no `--admin-auth` the status and
   metrics routes answer `404` while liveness is public; a device token (every
