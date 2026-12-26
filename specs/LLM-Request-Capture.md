@@ -2965,21 +2965,32 @@ compaction delivers each record once, live.
     the bound is reduced. It keeps the members pricing reads (`inference_geo`,
     `speed`, `cost`), so the request's price is the same, then as many of its
     other top-level members as fit, smallest first. A member is kept whole or
-    left out.
-  - **A reduced object says so.** It has the member `ah_reduced`, which a whole
-    object does not have: `original_bytes` (the size of the provider's object),
-    `omitted_count`, and `omitted` (the names of the largest omitted members, at
-    most 8, each cut to 64 bytes). A reader tells the two apart with
-    `ah_llm_cost::raw_usage_reduction`.
+    left out. One of the three over 1 KiB is no price input and is treated as
+    any other member, unless it is a text that fits 1 KiB without the whitespace
+    around it: that is kept without the whitespace, which pricing ignores. An
+    object that fits once the whitespace between its members is gone is whole,
+    not reduced. Of a document around the usage object, only the usage object is
+    kept.
+  - **A reduced object says so.** It has the member `ah_reduced`, which an
+    object as the provider sent it does not have (an object that kept every
+    member has it when the record gave up `modalityDetails`): `original_bytes`
+    (the size of the provider's object), `omitted_count`, and `omitted` (the
+    names of the largest omitted members, at most 8, each cut to 64 bytes). A
+    reader tells the two apart with `ah_llm_cost::raw_usage_reduction`.
   - **The record** (32 KiB). A record still over the bound gives up, in this
     order and only as far as needed: separate `modalityDetails` entries of one
     phase and modality (added together), the rest of the provider's object
-    except the priced members, `modalityDetails` as a whole
-    (`ah_reduced.omitted_modality_details` counts them), and the window headers.
+    except the priced members, and `modalityDetails` as a whole
+    (`ah_reduced.omitted_modality_details` counts them), which makes room for
+    more of the object again. What is then left, each part at its own bound, is
+    under 32 KiB.
   - **Window headers** (64 headers, 8 KiB). The plan windows
     (`anthropic-ratelimit-unified-*`, `x-codex-primary-*`,
     `x-codex-secondary-*`) are kept first, then the others, shortest first. The
-    entry `ah-omitted-headers` holds the number left out.
+    entry `ah-omitted-headers` holds the number left out. It marks the request
+    as served on a subscription plan, as a plan header does, so a record that
+    lost every plan header is not priced as an API key's
+    ([Real cost](#lrc-areq2)).
   - **Text fields** (256 bytes). An over-long `model`, `account`,
     `providerHost`, `role` or `source` is cut and ends in `…`, so it matches no
     price row and no account. An over-long `requestId` is replaced by
@@ -3418,7 +3429,8 @@ rate history is kept in 1-minute buckets over the session's life, for the
   cost ([Plan cost](Credentials-Management.md#mas-plan-cost)). The record says
   which it was by its window headers: a response served on a subscription
   plan carries the plan's windows (`anthropic-ratelimit-unified-*`,
-  `x-codex-*`), one served on an API key does not, so a proxy's record
+  `x-codex-*`, or `ah-omitted-headers` in place of those a record gave up,
+  LRC-AREQ1), one served on an API key does not, so a proxy's record
   without them is an API key's. A transcript record carries no headers and
   cannot tell. A request served on a subscription plan costs its plan cost,
   from its account's estimate for its model class and speed mode (operator

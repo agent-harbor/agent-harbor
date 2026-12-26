@@ -38,7 +38,9 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, NaiveDate};
 
-use crate::live_usage::{RequestRole, UsageLedger, UsageRecord, UsageSource};
+use crate::live_usage::{
+    OMITTED_HEADERS_ENTRY, RequestRole, UsageLedger, UsageRecord, UsageSource,
+};
 use crate::prices::{CostBreakdown, PriceTable, PricingModifiers, reported_cost_usd};
 use crate::usage::UsageBreakdown;
 use ah_domain_types::TokenUsage;
@@ -117,11 +119,15 @@ impl RealCostBasis {
     /// `x-codex-*` for a ChatGPT plan; LRC-AREQ1 keeps exactly those as the
     /// record's window headers), which a response served on an API key does
     /// not. A proxy's record without them was therefore served on an API
-    /// key. A transcript record has no headers at all, so it cannot tell.
+    /// key. A record that gave up some of them for the hub's bounds says so in
+    /// [`OMITTED_HEADERS_ENTRY`], which counts as one of them. A transcript
+    /// record has no headers at all, so it cannot tell.
     pub fn of(record: &UsageRecord) -> Self {
         let has_plan_windows = record.window_headers.as_ref().is_some_and(|headers| {
             headers.keys().any(|name| {
-                name.starts_with("anthropic-ratelimit-unified-") || name.starts_with("x-codex-")
+                name.starts_with("anthropic-ratelimit-unified-")
+                    || name.starts_with("x-codex-")
+                    || name == OMITTED_HEADERS_ENTRY
             })
         });
         if has_plan_windows {
