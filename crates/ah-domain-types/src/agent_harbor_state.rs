@@ -68,6 +68,22 @@ use std::path::{Path, PathBuf};
 /// The directory name Agent Harbor uses under each platform base directory.
 pub const APP_DIR_NAME: &str = "agent-harbor";
 
+/// The directory name of Agent Harbor's managed state root under the user's
+/// home, `~/.agent-harbor`: where `ah agent start` keeps the agents' managed
+/// homes (`agents/<agent>`) when `AH_HOME` is unset
+/// (`ah_cli::agent::start::ah_managed_state_root`).
+pub const MANAGED_STATE_DIR_NAME: &str = ".agent-harbor";
+
+/// The directories of a managed state root that hold what agents and sessions
+/// may not read of each other: the agents' managed homes, the sessions'
+/// agent-config directories and the projected host-home credentials
+/// (`ah_cli`'s `HOST_HOME_PROJECTIONS_DIR`). The Linux sandbox hides them in a
+/// root it cannot hide whole, carrying across what the launch grants inside
+/// them. They are not in [`SENSITIVE_STATE_DIR_NAMES`], whose consumers on
+/// every platform hide an entry without such an exception.
+pub const MANAGED_AGENT_DIR_NAMES: &[&str] =
+    &["agents", "agent-config/sessions", "host-home-credentials"];
+
 /// The daemon database's file name in its directory
 /// (`ah_local_db::Database::default_daemon_path`).
 pub const DAEMON_DATABASE_FILE_NAME: &str = "daemon.sqlite";
@@ -159,8 +175,10 @@ pub fn linux_daemon_socket_fallback_dir(env: EnvLookup<'_>) -> Option<PathBuf> {
 }
 
 /// The directories the Linux sandbox hides whole, resolved through `env`:
-/// every state root ([`agent_harbor_state_roots`]), the daemon's socket
-/// fallback directory ([`linux_daemon_socket_fallback_dir`]) and
+/// every state root ([`agent_harbor_state_roots`]), the managed state root
+/// `$HOME/.agent-harbor` ([`MANAGED_STATE_DIR_NAME`], whether or not
+/// `AH_HOME` names it), the daemon's socket fallback directory
+/// ([`linux_daemon_socket_fallback_dir`]) and
 /// `daemon_dir`, the directory of the daemon the launch belongs to (which
 /// the environment may no longer name). Each once, in that order.
 ///
@@ -181,6 +199,9 @@ pub fn linux_state_roots_to_hide(env: EnvLookup<'_>, daemon_dir: Option<&Path>) 
     let mut roots = Vec::new();
     for root in agent_harbor_state_roots(StatePlatform::Linux, env).state_roots {
         push_unique(&mut roots, root);
+    }
+    if let Some(home) = absolute_var(env, "HOME") {
+        push_unique(&mut roots, home.join(MANAGED_STATE_DIR_NAME));
     }
     if let Some(dir) = linux_daemon_socket_fallback_dir(env) {
         push_unique(&mut roots, dir);
@@ -1454,6 +1475,74 @@ mod tests {
             Some(PathBuf::from("/d/agentharbor"))
         );
         assert_eq!(linux_daemon_socket_fallback_dir(&|_| None), None);
+    }
+
+    /// The Linux whole-root set, for a `HOME` and an environment.
+    fn linux_roots(pairs: &[(&str, &str)]) -> Vec<PathBuf> {
+        let env = env_of(pairs);
+        linux_state_roots_to_hide(&|key| env.get(key).cloned(), None)
+    }
+
+    /// `AH_HOME` unset: the managed state root `~/.agent-harbor` is
+    /// in the Linux whole-root set.
+    #[test]
+    fn test_linux_roots_name_the_managed_root_without_ah_home() {
+        let roots = linux_roots(&[("HOME", "/srv/me")]);
+        assert!(
+            roots.contains(&PathBuf::from("/srv/me/.agent-harbor")),
+            "{roots:?}"
+        );
+    }
+
+    /// `AH_HOME` set elsewhere: both `$AH_HOME` and
+    /// `~/.agent-harbor` are in the set, each once.
+    #[test]
+    fn test_linux_roots_name_the_managed_root_beside_another_ah_home() {
+        let roots = linux_roots(&[("HOME", "/srv/me"), ("AH_HOME", "/srv/ah")]);
+        for root in ["/srv/ah", "/srv/me/.agent-harbor"] {
+            assert_eq!(
+                roots.iter().filter(|r| r.as_path() == Path::new(root)).count(),
+                1,
+                "{root} once in {roots:?}"
+            );
+        }
+    }
+
+    /// XDG overrides: they move the XDG roots, not the managed one,
+    /// which stays at `$HOME/.agent-harbor`.
+    #[test]
+    fn test_linux_roots_name_the_managed_root_under_xdg_overrides() {
+        let roots = linux_roots(&[
+            ("HOME", "/srv/me"),
+            ("XDG_STATE_HOME", "/xs"),
+            ("XDG_DATA_HOME", "/xd"),
+            ("XDG_CONFIG_HOME", "/xc"),
+        ]);
+        for root in [
+            "/xs/agent-harbor",
+            "/xd/agent-harbor",
+            "/srv/me/.agent-harbor",
+        ] {
+            assert!(roots.contains(&PathBuf::from(root)), "{root} in {roots:?}");
+        }
+    }
+
+    /// Control: without an absolute `HOME` there is no managed root to
+    /// name, and nothing relative or `.agent-harbor`-named is invented.
+    #[test]
+    fn test_linux_roots_name_no_managed_root_without_home() {
+        for pairs in [
+            &[][..],
+            &[("HOME", "")][..],
+            &[("HOME", "rel")][..],
+            &[("XDG_STATE_HOME", "/xs"), ("XDG_DATA_HOME", "/xd")][..],
+        ] {
+            let roots = linux_roots(pairs);
+            assert!(
+                roots.iter().all(|r| r.is_absolute() && !r.ends_with(".agent-harbor")),
+                "{pairs:?}: {roots:?}"
+            );
+        }
     }
 
     /// The UID that owns what this process creates.

@@ -210,6 +210,9 @@ struct LaunchOptions {
     /// [`ProcessManager::with_agent_harbor_daemon_dir`]); `None` resolves it
     /// from this process's environment.
     agent_harbor_daemon_dir: Option<std::path::PathBuf>,
+    /// Agent Harbor's managed state root, hidden whole (see
+    /// [`ProcessManager::with_agent_harbor_state_root`]).
+    agent_harbor_state_root: Option<std::path::PathBuf>,
     /// Opt-in process attribution marker for trusted pre-retirement reporting.
     observation_marker: Option<(String, String)>,
     /// Place the workload in a delegated cgroup subtree with its own cgroup
@@ -1510,6 +1513,16 @@ impl ProcessManager {
         self
     }
 
+    /// Name Agent Harbor's managed state root (`$AH_HOME`, else
+    /// `~/.agent-harbor`), which the sandbox hides whole beside the roots it
+    /// resolves from this process's environment. A launcher whose
+    /// environment no longer names it must: `ah agent start` removes `AH_HOME`
+    /// from its own environment before it launches. Must be absolute.
+    pub fn with_agent_harbor_state_root(mut self, root: Option<std::path::PathBuf>) -> Self {
+        self.launch_options.agent_harbor_state_root = root;
+        self
+    }
+
     /// Install the deny-risky seccomp filter (kernel keyring, `bpf`,
     /// `io_uring`, `ptrace`, the mount and namespace APIs, module loading,
     /// ...) on the workload immediately before it execs: the filter the
@@ -1879,6 +1892,13 @@ impl ProcessManager {
             && self.mount_namespace_scope == MountNamespaceScope::Sandbox
         {
             let daemon_dir = self.launch_options.agent_harbor_daemon_dir.as_deref();
+            let state_root = self.launch_options.agent_harbor_state_root.as_deref();
+            if let Some(root) = state_root.filter(|root| !root.is_absolute()) {
+                return Err(Error::Config(format!(
+                    "the Agent Harbor state root must be absolute, got {}",
+                    root.display()
+                )));
+            }
             if let Some(dir) = daemon_dir.filter(|dir| !dir.is_absolute()) {
                 return Err(Error::Config(format!(
                     "the Agent Harbor daemon directory must be absolute, got {}",
@@ -1896,6 +1916,13 @@ impl ProcessManager {
                     .as_deref()
                     .and_then(std::path::Path::parent),
             );
+            // The managed state root the launcher named, which its
+            // environment may no longer name.
+            if let Some(root) = state_root {
+                if !prepared.state_roots.iter().any(|r| r == root) {
+                    prepared.state_roots.push(root.to_path_buf());
+                }
+            }
         }
 
         Ok(prepared)
@@ -3429,6 +3456,13 @@ impl ProcessManager {
             workload_home,
             plan,
             protected,
+            mounted_overlays,
+        )?;
+        self.hide_agent_dirs_of_visible_roots(
+            state_roots,
+            &hidden_roots,
+            [user_home, workload_home],
+            plan,
             mounted_overlays,
         )?;
         let mut paths = agent_harbor_sensitive_paths_on_host(StatePlatform::Linux, &lookup);

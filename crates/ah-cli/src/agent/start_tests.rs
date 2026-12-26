@@ -257,6 +257,65 @@ fn ah_managed_state_root_prefers_an_explicit_ah_home() {
     );
 }
 
+/// A relative `AH_HOME` is resolved against the current directory: the agent's
+/// `HOME` and the sandbox's mounts are built from the root.
+#[test]
+#[serial_test::serial(env)]
+fn ah_managed_state_root_makes_a_relative_ah_home_absolute() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    std::env::set_var("AH_HOME", "relative-ah-home");
+    assert_eq!(
+        ah_managed_state_root().expect("resolve AH state root"),
+        std::env::current_dir().expect("current directory").join("relative-ah-home")
+    );
+}
+
+/// A `..` in `AH_HOME` is resolved, through the directory a link leads to:
+/// the sandbox refuses to bind a path that contains one.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial(env)]
+fn ah_managed_state_root_resolves_parent_components() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    let scratch = tempfile::tempdir().expect("scratch");
+    let base = scratch.path().canonicalize().expect("canonical scratch");
+    let inner = base.join("real").join("inner");
+    std::fs::create_dir_all(&inner).expect("fixture dir");
+    std::os::unix::fs::symlink(&inner, base.join("link")).expect("link");
+    for (ah_home, want) in [
+        ("real/../state", "state"),
+        ("link/../state", "real/state"),
+        ("missing/../state", "state"),
+    ] {
+        std::env::set_var("AH_HOME", base.join(ah_home));
+        assert_eq!(
+            ah_managed_state_root().expect("resolve AH state root"),
+            base.join(want),
+            "AH_HOME={ah_home}"
+        );
+    }
+}
+
+/// The directories the Linux sandbox hides in a state root it cannot hide
+/// whole (`MANAGED_AGENT_DIR_NAMES`) are the ones launches write.
+#[test]
+fn managed_agent_dir_names_cover_what_launches_write() {
+    let root = Path::new("/state-root");
+    for written in [
+        AgentStartArgs::managed_agent_home_path(root, AgentSoftware::Claude),
+        crate::agent_config_launch::session_dir(root),
+        root.join(super::host_home_projection::HOST_HOME_PROJECTIONS_DIR).join("one"),
+    ] {
+        assert!(
+            ah_domain_types::agent_harbor_state::MANAGED_AGENT_DIR_NAMES
+                .iter()
+                .any(|name| written.parent() == Some(root.join(name).as_path())),
+            "{} is in none of the hidden directories",
+            written.display()
+        );
+    }
+}
+
 /// An empty `AH_HOME` is not a directory. Taking it literally would root
 /// AH's state at the process cwd, which is how "my agent HOME appeared in
 /// the middle of my repo" bugs happen.
@@ -8645,6 +8704,7 @@ async fn test_mcp_config_tilde_expansion() {
         launch_affinity: Default::default(),
         proxy_note: None,
         agent_config_probed_version: Default::default(),
+        agent_config_session_dir: Default::default(),
         agent_config_experiment_flag: Default::default(),
         launch_prompt_recorder: None,
         notification_section_follow_up: None,
@@ -8806,6 +8866,7 @@ async fn test_mcp_config_absolute_path() {
         launch_affinity: Default::default(),
         proxy_note: None,
         agent_config_probed_version: Default::default(),
+        agent_config_session_dir: Default::default(),
         agent_config_experiment_flag: Default::default(),
         launch_prompt_recorder: None,
         notification_section_follow_up: None,
@@ -12662,6 +12723,7 @@ fn vm_orch_test_args(
         launch_affinity: Default::default(),
         proxy_note: None,
         agent_config_probed_version: Default::default(),
+        agent_config_session_dir: Default::default(),
         agent_config_experiment_flag: Default::default(),
         launch_prompt_recorder: None,
         notification_section_follow_up: None,
@@ -20464,4 +20526,184 @@ async fn under_refuse_the_monitor_bootstrap_check_does_not_open_a_running_daemon
         declined.is_none(),
         "the check cannot tell, so the bootstrap stays armed: {declined:?}"
     );
+}
+
+/// The session's own agent-config directory is bound only when it is
+/// a real directory owned by this user, strictly inside the managed state root.
+#[cfg(target_os = "linux")]
+mod own_session_dir_bind {
+    use super::own_session_dir_bindable;
+    use std::os::unix::fs::symlink;
+
+    fn fixture() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let root = scratch.path().join("root");
+        let sessions = root.join("agent-config").join("sessions");
+        std::fs::create_dir_all(&sessions).expect("sessions dir");
+        (scratch, root, sessions)
+    }
+
+    #[test]
+    fn test_own_session_dir_is_bindable() {
+        let (_scratch, root, sessions) = fixture();
+        let dir = sessions.join("own");
+        std::fs::create_dir(&dir).expect("session dir");
+        assert_eq!(own_session_dir_bindable(&dir, Some(&root)), Ok(()));
+    }
+
+    #[test]
+    fn test_symlinked_session_dir_is_refused() {
+        let (_scratch, root, sessions) = fixture();
+        let target = sessions.join("target");
+        std::fs::create_dir(&target).expect("target dir");
+        let link = sessions.join("linked");
+        symlink(&target, &link).expect("symlink");
+        let refused = own_session_dir_bindable(&link, Some(&root));
+        assert!(
+            refused.is_err(),
+            "a symlinked session dir must be refused: {refused:?}"
+        );
+    }
+
+    #[test]
+    fn test_session_dir_through_a_link_out_of_the_root_is_refused() {
+        let (scratch, root, _sessions) = fixture();
+        let outside = scratch.path().join("outside").join("sessions").join("s");
+        std::fs::create_dir_all(&outside).expect("outside dir");
+        let config = root.join("agent-config");
+        std::fs::remove_dir_all(&config).expect("drop agent-config");
+        symlink(scratch.path().join("outside"), &config).expect("agent-config link");
+        let dir = config.join("sessions").join("s");
+        assert!(
+            dir.is_dir(),
+            "the fixture path reaches the outside directory"
+        );
+        let refused = own_session_dir_bindable(&dir, Some(&root));
+        assert!(
+            refused.is_err(),
+            "a session dir outside the root must be refused: {refused:?}"
+        );
+    }
+
+    #[test]
+    fn test_foreign_owned_session_dir_is_refused() {
+        // A directory owned by another user: `/` is root's. Under root the
+        // case cannot be built without privileges this test does not take.
+        if nix::unistd::geteuid().is_root() {
+            return; // running as root: `/` is not foreign-owned
+        }
+        let refused =
+            own_session_dir_bindable(std::path::Path::new("/"), Some(std::path::Path::new("/")));
+        let reason = refused.expect_err("a foreign-owned directory must be refused");
+        assert!(
+            reason.contains("owned by uid"),
+            "refused for its owner: {reason}"
+        );
+    }
+
+    #[test]
+    fn test_the_root_itself_is_refused() {
+        let (_scratch, root, _sessions) = fixture();
+        let refused = own_session_dir_bindable(&root, Some(&root));
+        let reason = refused.expect_err("the root itself is never the session dir");
+        assert!(
+            reason.contains("strictly inside"),
+            "refused as the root: {reason}"
+        );
+    }
+
+    #[test]
+    fn test_session_dir_under_a_linked_root_is_bindable() {
+        // `~/.agent-harbor` may itself be a symlink to the real root.
+        let (scratch, root, sessions) = fixture();
+        std::fs::create_dir(sessions.join("own")).expect("session dir");
+        let link = scratch.path().join("linked-root");
+        symlink(&root, &link).expect("root link");
+        let dir = link.join("agent-config").join("sessions").join("own");
+        assert_eq!(own_session_dir_bindable(&dir, Some(&link)), Ok(()));
+    }
+
+    #[test]
+    fn test_session_dir_without_a_root_is_refused() {
+        let (_scratch, _root, sessions) = fixture();
+        let dir = sessions.join("own");
+        std::fs::create_dir(&dir).expect("session dir");
+        assert!(own_session_dir_bindable(&dir, None).is_err());
+    }
+}
+
+/// A managed home is bound into the sandbox only at its own place below the
+/// managed state root.
+#[cfg(target_os = "linux")]
+mod managed_home_place {
+    use super::check_managed_home;
+    use std::os::unix::fs::symlink;
+
+    fn fixture() -> (tempfile::TempDir, std::path::PathBuf) {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let root = scratch.path().join("root");
+        std::fs::create_dir_all(root.join("agents").join("codex")).expect("agents dir");
+        (scratch, root)
+    }
+
+    #[test]
+    fn test_a_real_or_missing_home_is_accepted() {
+        let (_scratch, root) = fixture();
+        let home = root.join("agents").join("claude");
+        check_managed_home(&home, Some(&root)).expect("a home the launch will create");
+        std::fs::create_dir(&home).expect("home");
+        check_managed_home(&home, Some(&root)).expect("a real home");
+    }
+
+    #[test]
+    fn test_a_home_under_a_linked_root_is_accepted() {
+        let (scratch, root) = fixture();
+        let link = scratch.path().join("linked-root");
+        symlink(&root, &link).expect("root link");
+        check_managed_home(&link.join("agents").join("codex"), Some(&link))
+            .expect("the root may be reached through a link");
+    }
+
+    #[test]
+    fn test_a_linked_home_is_refused() {
+        let (scratch, root) = fixture();
+        let agents = root.join("agents");
+        for (name, target) in [
+            ("to-root", root.clone()),
+            ("to-sibling", agents.join("codex")),
+            ("dangling", scratch.path().join("missing")),
+        ] {
+            let home = agents.join(name);
+            symlink(target, &home).expect("home link");
+            let refused = check_managed_home(&home, Some(&root)).expect_err(name).to_string();
+            assert!(
+                refused.contains("must be a directory of its own"),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_a_linked_agents_directory_is_refused() {
+        let (scratch, root) = fixture();
+        let elsewhere = scratch.path().join("elsewhere");
+        std::fs::rename(root.join("agents"), &elsewhere).expect("move agents");
+        symlink(&elsewhere, root.join("agents")).expect("agents link");
+        let home = root.join("agents").join("codex");
+        assert!(home.is_dir(), "the fixture path reaches a directory");
+        check_managed_home(&home, Some(&root)).expect_err("agents/ is a link");
+    }
+
+    #[test]
+    fn test_a_home_outside_the_root_is_refused() {
+        let (scratch, root) = fixture();
+        for (home, root) in [
+            (scratch.path().to_path_buf(), Some(root.as_path())),
+            (root.clone(), Some(root.as_path())),
+            (root.join("..").join("x"), Some(root.as_path())),
+            (root.join("agents").join("codex"), None),
+        ] {
+            check_managed_home(&home, root).expect_err("not strictly inside the root");
+        }
+    }
 }

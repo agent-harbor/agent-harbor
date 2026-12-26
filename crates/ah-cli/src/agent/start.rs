@@ -130,42 +130,12 @@ struct DirectSocketPrompt {
 const CLAUDE_PROJECTED_CREDENTIAL_PATH_ENV: &str = "AH_CLAUDE_CREDENTIALS_JSON_FILE";
 const CLAUDE_CREDENTIAL_PREFLIGHT_ERROR: &str = "The selected Claude credential is unavailable, invalid, expired, or could not be refreshed before launch. Re-authenticate Claude and re-import the credential, or select another Agent Harbor account, then retry.";
 
-/// Root of Agent Harbor's own on-disk state — `$AH_HOME`, or `~/.agent-harbor`.
-///
-/// This is a **write** root: AH-managed agent HOMEs hang off it
-/// ([`AgentStartArgs::managed_agent_home_path`]), and launching an agent
-/// materializes seeded configuration and projected credentials underneath —
-/// including `.claude.json`, `.codex/auth.json` and the agent's other native
-/// credential files.
-///
-/// The home therefore has to come from [`ah_core::resolve_effective_user_home`]
-/// and not from `dirs::home_dir()`. On Windows `dirs::home_dir()` is
-/// `SHGetKnownFolderPath(FOLDERID_Profile)`, which ignores `HOME` and
-/// `USERPROFILE`: a test that isolated itself by exporting those two variables
-/// would still have this function hand it the developer's real profile, and the
-/// launch would write agent state into it. That asymmetry is invisible on Linux,
-/// where `dirs::home_dir()` reads `$HOME` and the same test is genuinely
-/// isolated. See `ah_core::user_home` for the measured behavior, and
-/// `AgentStartArgs::build_agent_config` for the sibling `--home-isolation host`
-/// path that was fixed for the same reason after the 2026-07-17 incident.
-///
-/// An unresolvable home is an error rather than a `/tmp` guess: `/tmp` is not a
-/// real location on Windows, and quietly writing an agent HOME (with projected
-/// credentials in it) somewhere other than where the operator will look for it
-/// is worse than refusing to launch.
-pub(crate) fn ah_managed_state_root() -> anyhow::Result<PathBuf> {
-    if let Some(ah_home) = std::env::var_os("AH_HOME").filter(|value| !value.is_empty()) {
-        return Ok(PathBuf::from(ah_home));
-    }
-
-    let home = ah_core::resolve_effective_user_home().ok_or_else(|| {
-        anyhow::anyhow!(
-            "Could not determine a home directory for Agent Harbor state. Set AH_HOME to an \
-             explicit directory, or ensure HOME/USERPROFILE names an existing path."
-        )
-    })?;
-    Ok(home.join(".agent-harbor"))
-}
+// The managed state root, and the check on its own-session directory.
+#[path = "start_state_root.rs"]
+mod state_root;
+pub(crate) use state_root::ah_managed_state_root;
+#[cfg(target_os = "linux")]
+pub(crate) use state_root::{check_managed_home, own_session_dir_bindable};
 
 /// The executor that runs `agent` on this host, or `None` for the cloud agents,
 /// which are launched through ACP adapters rather than by `ah agent start`.
@@ -4500,6 +4470,11 @@ pub struct AgentStartArgs {
     /// instead of running the agent's `--version` a second time. Not a flag.
     #[arg(skip)]
     pub agent_config_probed_version: std::sync::OnceLock<Option<String>>,
+
+    /// The agent-config session directory this launch delivered; the Linux
+    /// sandbox grants it read-only under the hidden state root.
+    #[arg(skip)]
+    pub agent_config_session_dir: std::sync::OnceLock<PathBuf>,
 
     /// The report keys of the values for which the proxy turns agy's rule
     /// flag on (SAC-M16), for [`Self::agent_config_delivery_spec`]. Not a flag.
@@ -10112,6 +10087,9 @@ impl AgentStartArgs {
         } else {
             None
         };
+        // Before the daemon directory: it makes `AH_HOME` absolute.
+        #[cfg(target_os = "linux")]
+        let agent_harbor_state_root = self.state_root_to_hide()?;
         // SDS7 review: the directory of the daemon this launch belongs to,
         // resolved as the daemon resolves its database. It must be resolved
         // now: `scrub_internal_env_vars` removes `AH_HOME` and
@@ -12353,6 +12331,7 @@ impl AgentStartArgs {
                 // runs against the caller's real home, which is not ours to
                 // bind.
                 if self.home_isolation.enabled() && config.home_dir.is_dir() {
+                    check_managed_home(&config.home_dir, agent_harbor_state_root.as_deref())?;
                     tracing::info!(
                         home_dir = %config.home_dir.display(),
                         "Linux sandbox: binding the managed agent home read-write"
@@ -12430,11 +12409,29 @@ impl AgentStartArgs {
                 // writable areas are re-opened, so the workspace's own
                 // read-write bind does not re-open it, while `--mount-rw`
                 // paths outside it stay writable.
-                let read_only_paths = sandbox_read_only_paths(
+                let mut read_only_paths = sandbox_read_only_paths(
                     &self.directory_exposure.read_only,
                     self.read_only_workspace.then_some(config.working_dir.as_path()),
                     &self.mount_ro,
                 );
+                // Of the hidden state root, only this session's own
+                // agent-config directory is granted, read-only, once it passes
+                // [`own_session_dir_bindable`].
+                let own_session_dir: Option<PathBuf> = self.agent_config_session_dir.get().cloned();
+                if let Some(dir) = own_session_dir {
+                    match own_session_dir_bindable(&dir, agent_harbor_state_root.as_deref()) {
+                        Ok(()) => {
+                            if !read_only_paths.contains(&dir) {
+                                read_only_paths.push(dir);
+                            }
+                        }
+                        Err(reason) => tracing::warn!(
+                            dir = %dir.display(),
+                            reason,
+                            "the session's agent-config directory is not bound into the sandbox; what it delivered stays hidden from the agent"
+                        ),
+                    }
+                }
 
                 let mut sandbox = crate::sandbox::create_sandbox_from_args_with_cgroup_root(
                     extras_effective_allow_network,
@@ -12475,6 +12472,7 @@ impl AgentStartArgs {
                     self.sandbox_mode().into(),
                     agent_harbor_daemon_dir.as_deref(),
                 )?
+                .with_agent_harbor_state_root(agent_harbor_state_root.clone())
                 // The agent's sandbox never outlives this launcher, even when
                 // it is `SIGKILL`ed: the setup helper and the PID-namespace
                 // init die with it, and the init's death kills the whole
@@ -18184,10 +18182,13 @@ impl AgentStartArgs {
 
     /// Build the home directory path for the agent
     fn build_home_dir(&self, agent_software: AgentSoftware) -> anyhow::Result<PathBuf> {
-        Ok(Self::managed_agent_home_path(
-            &ah_managed_state_root()?,
-            agent_software,
-        ))
+        let root = ah_managed_state_root()?;
+        let home = Self::managed_agent_home_path(&root, agent_software);
+        #[cfg(target_os = "linux")]
+        if self.sandboxed_locally() {
+            check_managed_home(&home, Some(&root))?;
+        }
+        Ok(home)
     }
 
     async fn prepare_direct_acp_session_launch(

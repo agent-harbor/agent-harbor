@@ -95,6 +95,8 @@ pub struct Sandbox {
     egress_allowlist_networks: Vec<process::EgressNetwork>,
     /// See [`Sandbox::with_agent_harbor_daemon_dir`].
     agent_harbor_daemon_dir: Option<std::path::PathBuf>,
+    /// See [`Sandbox::with_agent_harbor_state_root`].
+    agent_harbor_state_root: Option<std::path::PathBuf>,
     /// See [`Sandbox::allowing_nested_sandboxes`].
     nested_sandboxes: bool,
     /// See [`Sandbox::with_namespace_creation_denied`].
@@ -164,6 +166,7 @@ impl Sandbox {
             egress_port_restrictions: Vec::new(),
             egress_allowlist_networks: Vec::new(),
             agent_harbor_daemon_dir: None,
+            agent_harbor_state_root: None,
             nested_sandboxes: false,
             deny_namespace_creation: false,
         }
@@ -205,6 +208,7 @@ impl Sandbox {
             egress_port_restrictions: Vec::new(),
             egress_allowlist_networks: Vec::new(),
             agent_harbor_daemon_dir: None,
+            agent_harbor_state_root: None,
             nested_sandboxes: false,
             deny_namespace_creation: false,
         }
@@ -419,6 +423,13 @@ impl Sandbox {
     /// (see [`process::ProcessManager::with_agent_harbor_daemon_dir`]).
     pub fn with_agent_harbor_daemon_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
         self.agent_harbor_daemon_dir = dir;
+        self
+    }
+
+    /// Name Agent Harbor's managed state root, hidden whole (see
+    /// [`process::ProcessManager::with_agent_harbor_state_root`]).
+    pub fn with_agent_harbor_state_root(mut self, root: Option<std::path::PathBuf>) -> Self {
+        self.agent_harbor_state_root = root;
         self
     }
 
@@ -665,6 +676,8 @@ impl Sandbox {
             process_manager.with_egress_allowlist_networks(self.egress_allowlist_networks.clone());
         process_manager =
             process_manager.with_agent_harbor_daemon_dir(self.agent_harbor_daemon_dir.clone());
+        process_manager =
+            process_manager.with_agent_harbor_state_root(self.agent_harbor_state_root.clone());
         if let Some(placement) = nested {
             process_manager = process_manager.with_nested_cgroup_delegation(placement);
         }

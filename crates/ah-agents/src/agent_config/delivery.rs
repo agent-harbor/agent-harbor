@@ -1051,6 +1051,11 @@ fn create_dirs(dir: &Path, created: &mut Vec<PathBuf>) -> Result<(), DeliveryErr
 }
 
 impl DeliveredAgentConfig {
+    /// The session directory the delivery wrote into, if it wrote one.
+    pub fn session_dir(&self) -> Option<&Path> {
+        self.session_dir.as_ref().map(|dir| dir.path.as_path())
+    }
+
     /// Remove what was delivered: the files, the directories delivery created
     /// (when empty), the session's exclude block, and the session directory.
     /// Each is reached from its delivery root without entering a symbolic

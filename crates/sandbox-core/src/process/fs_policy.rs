@@ -598,6 +598,65 @@ impl ProcessManager {
         Ok(mounted)
     }
 
+    /// In each of `roots` that is not in `hidden_roots` (one that
+    /// [`whole_root_hiding_blocker`] refused), hide the directories that hold
+    /// other agents' and other sessions' data
+    /// (`ah_domain_types::agent_harbor_state::MANAGED_AGENT_DIR_NAMES`),
+    /// carrying across what the launch grants inside them and the user's and
+    /// the workload's `homes`. Fails closed.
+    pub(super) fn hide_agent_dirs_of_visible_roots(
+        &self,
+        roots: &[PathBuf],
+        hidden_roots: &[PathBuf],
+        homes: [Option<&Path>; 2],
+        plan: &WritePlan,
+        mounted_overlays: &[PathBuf],
+    ) -> Result<()> {
+        let mut carry: Vec<PathBuf> = Vec::new();
+        for path in self
+            .sandbox_mount_targets()
+            .iter()
+            .chain(mounted_overlays)
+            .chain(&plan.readonly_paths)
+            .chain(&plan.writable)
+            .map(PathBuf::as_path)
+            .chain(self.config.working_dir.as_deref().map(Path::new))
+            .chain(
+                self.filesystem_config
+                    .iter()
+                    .filter_map(|fs| fs.working_dir.as_deref().map(Path::new)),
+            )
+            .chain(homes.into_iter().flatten())
+            .filter(|path| path.is_absolute())
+        {
+            for form in [path.to_path_buf(), resolved(path)] {
+                if !carry.contains(&form) {
+                    carry.push(form);
+                }
+            }
+        }
+        for root in roots.iter().filter(|root| root.is_absolute()).map(|root| resolved(root)) {
+            if hidden_roots.contains(&root) {
+                continue;
+            }
+            for name in ah_domain_types::agent_harbor_state::MANAGED_AGENT_DIR_NAMES {
+                let dir = resolved(&root.join(name));
+                if !dir.is_dir() {
+                    continue;
+                }
+                warn!(
+                    dir = %dir.display(),
+                    "hidden in an Agent Harbor state root that is not hidden whole; what the \
+                     launch does not grant there is unreadable, and writes to it are discarded"
+                );
+                self.hide_carrying(&dir, "0755", &carry).map_err(|e| {
+                    Error::Execution(format!("failed to hide {}: {e}", dir.display()))
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     /// Hide `path` behind an empty mount (a tmpfs for directories, `/dev/null`
     /// for anything else), carrying the given sandbox mounts across it.
     pub(super) fn hide_carrying(

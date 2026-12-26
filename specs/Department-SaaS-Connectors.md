@@ -3620,7 +3620,10 @@ task operations). _(Amended in M3: decision A.)_
 > limit § Credential withholding records),
 > `denied` is hidden from `tools/list` and refused, and `approval` is refused
 > with a tool error saying that holding reads is not built yet, never
-> forwarded. The code still starts a gateway without a session id, and that
+> forwarded. On Linux, under `--home-isolation host`, the default directory
+> lies inside a state root the agent's sandbox hides, so what the gateway
+> writes there does not reach the host.
+> The code still starts a gateway without a session id, and that
 > gateway forwards every read-tier call without consulting the policy and logs
 > it with no session and no revision. That is a defect, not a mode
 > (operator, 2026-11-27 (relayed by fm-mgr);
