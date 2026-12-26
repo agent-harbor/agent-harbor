@@ -1,0 +1,14 @@
+# Closure rows of Agent Harbor's pinned launcher template agent-harbor-prek-v1
+# (scripts/hooks/agent-harbor-prek-v1.sh; specs/Repository-Git-Hooks.md,
+# "Agent Harbor's facet"; read by scripts/hooks/pinned-launcher-lib.sh).
+#
+# One row per line, fields separated by single spaces:
+#   <system> <framework version> <absolute store path> <sha256>
+# <system> is x86_64-linux, aarch64-linux, x86_64-darwin or aarch64-darwin;
+# <sha256> is that of the launcher as written (the template with this store
+# path and its configuration path substituted), 64 lowercase hex digits.
+# Empty lines and lines beginning with `#` are ignored. Any other malformed
+# line, or two rows for one system and store path, rejects the whole file.
+#
+# Rows are append-only: never remove a row while a released installer may
+# have written a launcher that names it.

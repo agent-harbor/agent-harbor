@@ -463,7 +463,7 @@ repos:
         # earlier wrapper's pinned renderings are in scope.
         entry: python3 -m unittest scripts.test_install_git_hooks
         language: system
-        files: ^(?:\.pre-commit-config\.yaml|Justfile|nix/devshell\.nix|nix/git-hook-install-checks\.nix|scripts/hook_test_env\.py|scripts/install-git-hooks\.sh|scripts/nix-env\.sh|scripts/test_install_git_hooks\.py|scripts/hooks/facet-(?:dispatcher|bridge|superseded)-v1\.sh|scripts/fixtures/git-hook-facets/.*)$
+        files: ^(?:\.pre-commit-config\.yaml|Justfile|nix/devshell\.nix|nix/git-hook-install-checks\.nix|scripts/hook_test_env\.py|scripts/install-git-hooks\.sh|scripts/nix-env\.sh|scripts/test_install_git_hooks\.py|scripts/hooks/facet-(?:dispatcher|bridge|superseded)-v1\.sh|scripts/hooks/(?:agent-harbor-prek-v1|pinned-launcher-lib)\.sh|hook-launchers/.*|scripts/fixtures/git-hook-facets/.*)$
         pass_filenames: false
 
       - id: verify-cargo-lock-guard
@@ -1287,8 +1287,10 @@ repos:
         language: system
         files: \.(sh|bash)$
         # Rendered golden output is compared byte for byte (CENV-M3), and the
-        # vendored facet texts are checked against their listed sha256.
-        exclude: (^third_party/|^crates/ah-cloud-sessions/tests/golden/|^scripts/hooks/facet-(?:dispatcher|bridge|superseded)-v1\.sh$)
+        # vendored facet texts and the pinned launcher's template are checked
+        # against their listed sha256 (the template's `PREK=@PREK@` line must
+        # stay unindented inside its compound command).
+        exclude: (^third_party/|^crates/ah-cloud-sessions/tests/golden/|^scripts/hooks/facet-(?:dispatcher|bridge|superseded)-v1\.sh$|^scripts/hooks/agent-harbor-prek-v1\.sh$)
         types: [shell]
 
       # ========================================================================
