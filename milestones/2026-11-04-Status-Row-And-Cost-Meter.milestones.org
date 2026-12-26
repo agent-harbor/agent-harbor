@@ -1622,75 +1622,84 @@
 
 ** M2i: The capture directories of a host are bounded in total (LRC-AREQ9)
    :PROPERTIES:
-   :status: planned
-   :depends_on: M2h M9k
+   :status: in_progress
+   :depends_on: M2h
    :END:
 
    The operator's decision of 2026-12-11: a configurable host-wide total cap on request captures, evicting the oldest closed sessions' captures first, logged. LLM-Request-Capture.md LRC-AREQ9. The default is the operator's (DECISION NEEDED; proposed 10 GiB, the value =DEFAULT_CAPTURE_TOTAL_MAX_BYTES= holds until the decision).
 
+   Open: the operator's decision on the default cap (deliverable 1).
+
 *** Deliverables
     - [ ] 1. =llm-proxy.capture-total-max-bytes= (integer at least 1, default per the decision), applied only from the operator's layers, exported as =AH_REQUEST_CAPTURE_TOTAL_MAX_BYTES= like the other capture keys, with an =ah config= test.
-    - [ ] 2. =llm_api_proxy::capture_dir::enforce_total_cap(root, max_bytes, now)=, run by each launch, in local and in remote mode, after =remove_expired_session_dirs= and before it creates its directory: measures every session directory under the root and, while the total is over the cap, removes whole closed (unheld) sessions' directories, oldest last write first; a held directory is never removed; each removal is logged with its size and the totals.
-    - [ ] 3. =Configuration.md=, =configuration-keys-inventory.md= and the regenerated config schema carry the key.
-    - [ ] 4. Neither sweep (LRC-AREQ8's retention, LRC-AREQ9's cap) removes a live session's directory on Windows, or a starting one anywhere. On Windows the launch holds its directory with a handle that does not share deletion, and the sweep needs a handle for deletion before it removes anything. Both sweeps leave a directory written since they measured it, and the cap leaves one written in the last 15 minutes. A launch whose hold a sweep refuses tries again, and makes the directory again when it is gone.
-    - [ ] 5. One launch at a time sweeps a root, so launches that start together evict no more than the cap asks for. Both sweeps look only at directories a launch wrote. The cap counts allocated disk space on Unix, and what is left of a directory whose removal failed, which later sweeps still know for a launch's.
-    - [ ] 6. No test sweeps a developer's own captures: the suite script, the nextest configuration, the =ah-cli= unit tests' environment snapshot and the two integration tests that launch without that root name a scratch one.
+    - [X] 2. =llm_api_proxy::capture_dir::enforce_total_cap(root, max_bytes, now)=, run by each launch, in local and in remote mode, after =remove_expired_session_dirs= and before it creates its directory: measures every session directory under the root and, while the total is over the cap, removes whole closed (unheld) sessions' directories, oldest last write first; a held directory is never removed; each removal is logged with its size and the totals.
+    - [X] 3. =Configuration.md=, =configuration-keys-inventory.md= and the regenerated config schema carry the key.
+    - [X] 4. Neither sweep (LRC-AREQ8's retention, LRC-AREQ9's cap) removes a live session's directory on Windows, or a starting one anywhere. On Windows the launch holds its directory with a handle that does not share deletion, and the sweep needs a handle for deletion before it removes anything. Both sweeps leave a directory written since they measured it, and the cap leaves one written in the last 15 minutes. A launch whose hold a sweep refuses tries again, and makes the directory again when it is gone.
+    - [X] 5. One launch at a time sweeps a root, so launches that start together evict no more than the cap asks for. Both sweeps look only at directories a launch wrote. The cap counts allocated disk space on Unix, and what is left of a directory whose removal failed, which later sweeps still know for a launch's.
+    - [X] 6. No test sweeps a developer's own captures: the suite script, the nextest configuration, the =ah-cli= unit tests' environment snapshot and the two integration tests that launch without that root name a scratch one.
+    - [ ] 7. After the landing: the test of a sandboxed capture runs in CI, in the =sandbox-isolation= job, whose fresh guest has the systemd user manager that a sandboxed launch asks for its scope. =test-sandboxed-session-suites-linux= selects only =ah-cli= tests, so the job gets a step with a recipe of its own, =just test-sandboxed-capture-linux=, that runs exactly this test and fails when it finds none.
 
 *** Verification
-    - test_name: the oldest closed sessions are evicted to bring the total within the cap
+    - test_name: the_oldest_closed_sessions_are_evicted_to_bring_the_total_within_the_cap
       file: crates/llm-api-proxy/src/capture_dir.rs
       description: Several closed session directories of known sizes and ages, and a live one held by a launch, under a small cap: the oldest closed ones are removed until the total is within the cap, the newest closed and the live one are kept, and a cap the live session alone exceeds removes every closed one and keeps it.
-      status: pending
+      status: passing (Linux; evicting the newest first is caught)
       allowed_mocks: none
       falsifying_mutation: evicting the newest first, or evicting a held directory, fails it.
-    - test_name: a directory a launch just created is not evicted before it is held
+    - test_name: a_directory_a_launch_just_created_is_not_evicted_before_it_is_held
       file: crates/llm-api-proxy/src/capture_dir.rs
       description: Over the cap, a closed session's directory is evicted and one just created and written, which nothing holds, is kept with its CA copy; left unheld past the grace period, it is evicted.
-      status: pending
+      status: passing (Linux; the mutation is caught)
       allowed_mocks: none
       falsifying_mutation: dropping the grace period fails it.
-    - test_name: a directory written since the sweep measured it is kept
+    - test_name: a_directory_written_since_the_sweep_measured_it_is_kept
       file: crates/llm-api-proxy/src/capture_dir.rs
       description: A 40-day-old directory is measured, then written into, then swept: it is kept whole. Measured again and not written, it is removed.
-      status: pending
+      status: passing (Linux; the mutation is caught)
       allowed_mocks: none
       falsifying_mutation: dropping the second look at the last write fails it.
-    - test_name: a held directory with an open capture is kept whole
+    - test_name: a_held_directory_with_an_open_capture_is_kept_whole
       file: crates/llm-api-proxy/src/capture_dir.rs
       description: A session holds its directory and writes a capture file in it; the sweep removes nothing until the last hold is released. The module's sweep tests run on Windows too.
-      status: pending (Unix and Windows; on Windows it fails when the hold is a no-op)
+      status: passing (Linux; the mutation is caught; 2026-12-25, Windows, with commit fde423801f of agents, without which ah-agents does not compile there; a hold that shares deletion fails it)
       allowed_mocks: none
       falsifying_mutation: removing without the claim that a hold refuses fails it.
-    - test_name: launches sweeping together evict only what the cap requires
+    - test_name: launches_sweeping_together_evict_only_what_the_cap_requires
       file: crates/llm-api-proxy/src/capture_dir.rs
       description: Eight sweeps start at once on six sessions, one more than the cap allows: only the oldest goes. While one launch holds the root's sweep lock, another's sweeps remove nothing; a sweep whose measurement is older than another's removal evicts nothing in its place.
-      status: pending
+      status: passing (Linux; both mutations are caught)
       allowed_mocks: none
       falsifying_mutation: sweeping without the lock fails the second case; counting a directory that is gone fails the third.
-    - test_name: a directory no launch wrote is neither counted nor removed
+    - test_name: a_directory_no_launch_wrote_is_neither_counted_nor_removed
       file: crates/llm-api-proxy/src/capture_dir.rs
       description: The root holds an old, larger directory with other files beside the sessions; neither sweep removes it, and its size does not make the total exceed the cap.
-      status: pending
+      status: passing (Linux; the mutation is caught)
       allowed_mocks: none
       falsifying_mutation: taking every directory at that depth for a session fails it.
-    - test_name: what a failed removal leaves is still a launch's directory
+    - test_name: what_a_failed_removal_leaves_is_still_a_launchs_directory
       file: crates/llm-api-proxy/src/capture_dir.rs
       description: The removal of a directory fails at an entry that cannot be removed; the next sweep still knows what is left, and removes it once it can. Unix only, and not as root.
-      status: pending
+      status: passing (Linux; the mutation is caught)
       allowed_mocks: none
       falsifying_mutation: removing the files that mark a launch's directory in the order the file system lists them fails it.
-    - test_name: a hold refused for a moment is taken when the sweep lets go
+    - test_name: a_hold_refused_for_a_moment_is_taken_when_the_sweep_lets_go
       file: crates/llm-api-proxy/src/capture_dir.rs
       description: A launch asks for its directory while a sweep has it, then the sweep lets go, with and without having removed it: the launch holds the directory that is there.
-      status: pending
+      status: passing (Linux; the mutation is caught)
       allowed_mocks: none
       falsifying_mutation: trying once fails it.
-    - test_name: a launch removes a closed session's captures over the configured total
+    - test_name: a_launch_removes_a_closed_sessions_captures_over_the_configured_total
       file: crates/ah-cli/src/llm_proxy_client.rs
       description: The key is set in a user configuration file and exported as =ah= does at startup; the launch then built removes a closed session's directory over the cap, and removes nothing at the default cap.
-      status: pending
+      status: passing (Linux; the three mutations are caught)
       allowed_mocks: none
       falsifying_mutation: dropping the export, its parsing or the launch's sweep fails it.
+    - test_name: sandboxed_capture_reaches_the_recorder_through_the_notification_sink
+      file: crates/ah-command-trace-e2e-tests/tests/transparent_capture_ahr.rs
+      description: The real =ah claude= in its default sandbox, with a stand-in agent and provider: the request sent inside the sandbox is captured, with a capture root of the test's own, and reaches the recorder as one =LlmRequest= with its token usage. Runs in CI's =sandbox-isolation= job (deliverable 7).
+      status: pending (not run on this change: where it was tried there is no systemd user manager, and the launch ends before the capture starts)
+      allowed_mocks: the agent and the provider
+      falsifying_mutation: leaving the capture directory out of the sandbox's mounts must fail it; to be shown with the first run.
 
 ** M9h: Granted Extension intents reach the viewer, and M9d's end-to-end popup test
    :PROPERTIES:
