@@ -304,17 +304,22 @@ removal target where it resolves: allowed where a removal there would be,
 refused with the reason otherwise; a directory git empties on the way back
 up, beyond such a link or above such a path, is refused when it is critical.
 A tracked symbolic link is removed as the link and judged as its pathspec,
-so `git rm -rf .` in a tree with tracked links runs. A submodule's entry,
-whose directory git removes with all it holds, is allowed only as a
-directory of the tree that no link leads to, and judged with what it holds.
-Refused: an index that cannot be read or is not in a shape git reads, one in
-an object format git does not know, a split index (its shared part is
-another file), a sparse index (git takes the paths of a sparse directory
-from tree objects), one with an entry offset table or an end-of-index entry
-(git writes these only when told to read in blocks), and a directory on the
-way that cannot be looked at for a reason other than that nothing is there.
-The configuration is read for the object format only when it names
-`objectFormat`, and a CR before a line feed is part of the line end.
+so `git rm -rf .` in a tree with tracked links runs. An entry is a submodule
+or a sparse directory by the type bits of its mode, as git reads them,
+whatever its other bits. A submodule's entry, whose directory git removes
+with all it holds, is allowed only as a directory of the tree that no link
+leads to, and judged with what it holds. Refused: an index that cannot be
+read or is not in a shape git reads, one in an object format git does not
+know, a split index (its shared part is another file), a sparse index (git
+takes the paths of a sparse directory from tree objects), one with an entry
+offset table or an end-of-index entry (git writes these only when told to
+read in blocks), and a directory on the way that cannot be looked at for a
+reason other than that nothing is there. The configuration is read for the
+repository format only when it names `extensions`, and a CR before a line
+feed is part of the line end; one that names an extension git does not know
+in repository format version 1 (git ignores one in version 0), an object
+format outside version 1, or a version other than 0 and 1 is refused, as git
+refuses to work in such a repository (git 2.56, measured).
 With a
 `--work-tree` the repository's configuration is not read for a tree, and its
 `--git-dir` and common directory are still judged as named. A command that
@@ -783,11 +788,12 @@ the tree's top otherwise: every `git rm` pathspec as a removal target, every
 text, joined and normalized without following a link, with `lstat`: it moves
 into a directory there and otherwise replaces what is there with `-f`, a
 link to a directory included (git 2.56, measured), where `mv` follows every
-link, also one before a `..`. Where the two shapes differ, both are judged:
-the source lands in the workspace only where both put it, and what git
-replaces or creates at the destination's text is judged as well. A
-destination git cannot look at, for a reason other than that nothing is
-there, is refused. git joins the directory it runs
+link, also one before a `..`, and an empty destination is the directory git
+runs in (git 2.56, measured). Both are judged, whether their shapes differ
+or agree: the source lands in the workspace only where both put it, and what
+git replaces or creates at the destination's text is judged as well as what
+`mv` would. A destination git cannot look at, for a reason other than that
+nothing is there, is refused. git joins the directory it runs
 in and a pathspec as text and normalizes the result without following a
 link, so a link in the tree with `..` after it (`l/../x`) names one path to
 the kernel and another to git: every `git clean`, `git rm` and `git mv`

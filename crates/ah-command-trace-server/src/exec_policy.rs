@@ -260,7 +260,16 @@ use std::os::unix::ffi::OsStringExt;
 /// both shapes: one whose source would land outside the workspace, or whose
 /// path git replaces or creates may not be, moves ALLOW -> DENY, and so does
 /// one whose destination git cannot look at.
-pub const REMOVAL_POLICY_VERSION: u32 = 14;
+/// **14 -> 15.** A `git rm` whose index names a submodule or a sparse
+/// directory with a mode git reads as one (its type bits) is judged as one; one
+/// in a repository whose configuration names an extension git does not know
+/// in repository format version 1, or an object format outside it, moves
+/// ALLOW -> DENY. A `git mv` is judged where git's text puts the source and what it
+/// replaces even where git's shape and `mv`'s agree, and an empty destination
+/// as the directory git runs in, so one whose source would land outside the
+/// workspace there, or whose path there may not be replaced, moves ALLOW ->
+/// DENY.
+pub const REMOVAL_POLICY_VERSION: u32 = 15;
 
 /// Why a target is refused outright, whatever the operation.
 ///
@@ -1326,30 +1335,32 @@ impl RemovalPolicy {
                     let Some(moved) = move_operands(&operands) else {
                         return ExecDecision::Allow;
                     };
+                    // git takes an empty destination as the directory it runs in.
+                    let moved = if moved.destination.is_empty() {
+                        MoveOperands {
+                            destination: b".".to_vec(),
+                            ..moved
+                        }
+                    } else {
+                        moved
+                    };
                     // git takes the destination as text, joined and
                     // normalized without following a link
                     // ([`git_pathspec_text`]), with `lstat`: it moves into a
                     // directory there and otherwise replaces what is there
                     // (with `-f`), a link included, where `move_destinations`
                     // and `move_landing` take it as `mv` does, through every
-                    // link. Where the two shapes differ, both are judged.
+                    // link. Both are judged: the two may differ in shape, or
+                    // agree in shape and still name two places.
                     let as_text = git_pathspec_text(&base, &moved.destination);
-                    let git_moves_into = if moved.destination.is_empty() {
-                        false
-                    } else {
-                        match git_destination_is_a_directory(&as_text) {
-                            Ok(into) => into,
-                            Err(reason) => {
-                                return ExecDecision::Deny {
-                                    reason: format!("{}: {reason}", op.program()),
-                                };
-                            }
+                    let git_moves_into = match git_destination_is_a_directory(&as_text) {
+                        Ok(into) => into,
+                        Err(reason) => {
+                            return ExecDecision::Deny {
+                                reason: format!("{}: {reason}", op.program()),
+                            };
                         }
                     };
-                    let mv_moves_into = moved.destination_declared_a_directory
-                        || destination_is_a_directory(&base, &moved.destination);
-                    let both_shapes =
-                        !moved.replaces_destination && git_moves_into != mv_moves_into;
                     let as_git = |source: &[u8]| -> Option<Vec<u8>> {
                         if !git_moves_into {
                             return Some(as_text.clone());
@@ -1361,9 +1372,6 @@ impl RemovalPolicy {
                     };
                     let landing = |source: &[u8]| {
                         let as_mv = move_landing(&base, &moved, source);
-                        if !both_shapes {
-                            return as_mv;
-                        }
                         match as_git(source).and_then(|path| resolve_removal_target(&base, &path)) {
                             Some(landed) if self.is_in_workspace(&landed) => as_mv,
                             other => other,
@@ -1391,16 +1399,14 @@ impl RemovalPolicy {
                     if !verdict.is_allow() {
                         return verdict;
                     }
-                    if both_shapes {
-                        let mut as_git_moves: Vec<Vec<u8>> =
-                            moved.sources.iter().filter_map(|source| as_git(source)).collect();
-                        if as_git_moves.is_empty() {
-                            as_git_moves.push(as_text.clone());
-                        }
-                        let verdict = self.judge_git_pathspecs(op, &base, &as_git_moves);
-                        if !verdict.is_allow() {
-                            return verdict;
-                        }
+                    let mut as_git_moves: Vec<Vec<u8>> =
+                        moved.sources.iter().filter_map(|source| as_git(source)).collect();
+                    if as_git_moves.is_empty() {
+                        as_git_moves.push(as_text.clone());
+                    }
+                    let verdict = self.judge_git_pathspecs(op, &base, &as_git_moves);
+                    if !verdict.is_allow() {
+                        return verdict;
                     }
                 }
                 ExecDecision::Allow
@@ -1483,7 +1489,7 @@ impl RemovalPolicy {
                         spelled.display()
                     ));
                 }
-                let submodule = entry.mode == GITLINK_MODE;
+                let submodule = (entry.mode & MODE_TYPE_MASK) == GITLINK_MODE;
                 let refuse_submodule = |shape: &str| {
                     refuse(format!(
                         "the index names the submodule {} {shape}, and {INDEX_GITLINK_REASON}",
@@ -3033,7 +3039,8 @@ fn git_index_inputs(
 /// when it is `sha1` or unset. git reads it from the `config` of the common
 /// directory alone (the exec's `GIT_COMMON_DIR`, a relative one from `here`;
 /// the one `commondir` names; or `git_dir` itself), without includes. `Err`
-/// for a value git does not know, or a file not in a shape git writes.
+/// for a value git does not know, or a repository format git does not read
+/// ([`object_format_value`]).
 fn git_object_id_len(
     here: &Path,
     git_dir: &Path,
@@ -3058,21 +3065,43 @@ fn git_object_id_len(
     }
 }
 
+/// The repository extensions git knows; it refuses to work in a repository
+/// of format version 1 whose configuration names any other.
+const KNOWN_GIT_EXTENSIONS: [&str; 10] = [
+    "noop",
+    "noop-v1",
+    "preciousobjects",
+    "partialclone",
+    "worktreeconfig",
+    "objectformat",
+    "compatobjectformat",
+    "refstorage",
+    "relativeworktrees",
+    "submodulepathconfig",
+];
+
 /// The last `extensions.objectFormat` of the git configuration file `file`,
 /// as written (quotes and a trailing comment taken away); `None` when it has
-/// none. `Err` for a file not in a shape git writes, or a value with an escape.
+/// none. git reads the repository's format from this file, so `Err` for one
+/// it does not read: an extension it does not know in repository format
+/// version 1, an object format outside version 1, or a version other than 0
+/// and 1 beside an extension; and for a file not in a shape git writes, or a
+/// value with an escape.
 fn object_format_value(file: &Path) -> Result<Option<Vec<u8>>, String> {
     let Some(text) = read_git_file(file)? else {
         return Ok(None);
     };
-    // Only a file that may set it is read further; git takes the rest of
-    // the file as its other settings, which do not change the format.
-    let named = |word: &[u8]| word.eq_ignore_ascii_case(b"objectformat");
-    if !text.contains(&0) && !text.windows(b"objectformat".len()).any(named) {
+    // Only a file that may name an extension is read further; git takes the
+    // rest of the file as its other settings, which do not change the format.
+    let named = |word: &[u8]| word.eq_ignore_ascii_case(b"extensions");
+    if !text.contains(&0) && !text.windows(b"extensions".len()).any(named) {
         return Ok(None);
     }
     let text = text.strip_prefix(UTF8_BOM).unwrap_or(&text);
     let mut found = None;
+    let mut version: Option<Vec<u8>> = None;
+    let mut unknown: Option<Vec<u8>> = None;
+    let mut in_core = false;
     let mut in_extensions = false;
     for line in text.split(|byte| *byte == b'\n') {
         // git takes a CR before the LF as part of the line end.
@@ -3091,6 +3120,7 @@ fn object_format_value(file: &Path) -> Result<Option<Vec<u8>>, String> {
             if section.contains(&b']') || section.contains(&b'[') {
                 return Err(not_written_by_git(file));
             }
+            in_core = section.eq_ignore_ascii_case(b"core");
             in_extensions = section.eq_ignore_ascii_case(b"extensions");
             continue;
         }
@@ -3098,27 +3128,74 @@ fn object_format_value(file: &Path) -> Result<Option<Vec<u8>>, String> {
             Some(equals) => (line[..equals].trim_ascii(), Some(&line[equals + 1..])),
             None => (line, None),
         };
-        if !in_extensions || !key.eq_ignore_ascii_case(b"objectformat") {
+        if in_core && key.eq_ignore_ascii_case(b"repositoryformatversion") {
+            version = Some(git_config_plain_value(file, value)?);
             continue;
         }
-        let Some(value) = value else {
-            return Err(not_written_by_git(file));
-        };
-        let value = value
-            .split(|byte| matches!(byte, b'#' | b';'))
-            .next()
-            .unwrap_or_default()
-            .trim_ascii();
-        let value = value
-            .strip_prefix(b"\"")
-            .and_then(|inner| inner.strip_suffix(b"\""))
-            .unwrap_or(value);
-        if value.iter().any(|byte| matches!(*byte, b'"' | BACKSLASH)) {
-            return Err(not_written_by_git(file));
+        if !in_extensions {
+            continue;
         }
-        found = Some(value.to_vec());
+        if !KNOWN_GIT_EXTENSIONS
+            .iter()
+            .any(|known| key.eq_ignore_ascii_case(known.as_bytes()))
+        {
+            // git refuses one in repository format version 1 and ignores it
+            // in version 0.
+            unknown.get_or_insert_with(|| key.to_vec());
+            continue;
+        }
+        if !key.eq_ignore_ascii_case(b"objectformat") {
+            continue;
+        }
+        found = Some(git_config_plain_value(file, value)?);
+    }
+    let version = version.unwrap_or_else(|| b"0".to_vec());
+    if !matches!(version.as_slice(), b"0" | b"1") {
+        return Err(format!(
+            "{} names repository format version {}, which git does not read, so its index \
+             cannot be read",
+            file.display(),
+            String::from_utf8_lossy(&version)
+        ));
+    }
+    if let Some(key) = unknown.filter(|_| version == b"1") {
+        return Err(format!(
+            "{} names the repository extension {}, which git does not know, in repository \
+             format version 1, so its index cannot be read",
+            file.display(),
+            String::from_utf8_lossy(&key)
+        ));
+    }
+    if found.is_some() && version != b"1" {
+        return Err(format!(
+            "{} sets extensions.objectFormat outside repository format version 1, where git \
+             refuses it, so its index cannot be read",
+            file.display()
+        ));
     }
     Ok(found)
+}
+
+/// A value of a line of a git configuration file, as written: a trailing
+/// comment and the quotes around it taken away. `Err` for a key with no
+/// value, and for a value with an escape or a quote inside.
+fn git_config_plain_value(file: &Path, value: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    let Some(value) = value else {
+        return Err(not_written_by_git(file));
+    };
+    let value = value
+        .split(|byte| matches!(byte, b'#' | b';'))
+        .next()
+        .unwrap_or_default()
+        .trim_ascii();
+    let value = value
+        .strip_prefix(b"\"")
+        .and_then(|inner| inner.strip_suffix(b"\""))
+        .unwrap_or(value);
+    if value.iter().any(|byte| matches!(*byte, b'"' | BACKSLASH)) {
+        return Err(not_written_by_git(file));
+    }
+    Ok(value.to_vec())
 }
 
 /// The longest index [`RemovalPolicy::judge_git_index_links`] reads; git's
@@ -3233,10 +3310,14 @@ struct GitIndexEntry {
     mode: u32,
 }
 
-/// The mode of a submodule's entry (a gitlink).
+/// The bits of an index entry's mode that give its type; git reads the
+/// mode as written and tests only these.
+const MODE_TYPE_MASK: u32 = 0o170_000;
+
+/// The type of a submodule's entry (a gitlink).
 const GITLINK_MODE: u32 = 0o160_000;
 
-/// The mode of a sparse directory entry.
+/// The type of a sparse directory entry.
 const SPARSE_DIRECTORY_MODE: u32 = 0o040_000;
 
 /// The longest index path read: the system's `PATH_MAX`, which counts the
@@ -3323,7 +3404,7 @@ fn git_index_names_with(
         // ctime and mtime (8 bytes each), then dev, ino, mode, uid, gid and
         // size (4 each), the object id and 16 bits of flags.
         let mode = word(start + 24)?;
-        if mode == SPARSE_DIRECTORY_MODE {
+        if (mode & MODE_TYPE_MASK) == SPARSE_DIRECTORY_MODE {
             return Err(IndexUnread::Sparse);
         }
         let flags = half(start + 40 + object_id_len)?;
@@ -7826,6 +7907,10 @@ mod tests {
                 git_index(2, &["x", "sparse/"], 20, b""),
             ),
             (
+                "a sparse directory entry with other permission bits",
+                git_index_with_modes(2, &[("x", 0o100_644), ("sparse/", 0o040_755)], 20, b""),
+            ),
+            (
                 "the sparse index extension",
                 git_index(2, &["x"], 20, b"sdir\0\0\0\0"),
             ),
@@ -8020,9 +8105,42 @@ mod tests {
         let unknown_format = repository("unknown-format", &git_index(2, &["top"], 20, b""));
         fs::write(
             unknown_format.join(".git").join("config"),
-            "[extensions]\n\tobjectformat = \"sha3\" # not one git knows\n",
+            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = \"sha3\" # not one git knows\n",
         )
         .expect("an object format git does not know");
+        let configured = |name: &str, index: &[u8], config: &str| {
+            let top = repository(name, index);
+            fs::write(top.join(".git").join("config"), config).expect("config");
+            top
+        };
+        let unknown_extension = configured(
+            "unknown-extension",
+            &git_index(2, &["top"], 20, b""),
+            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tfoo = true\n",
+        );
+        let unknown_extension_v0 = configured(
+            "unknown-extension-v0",
+            &git_index(2, &["top"], 20, b""),
+            "[extensions]\n\tfoo = true\n",
+        );
+        let format_version_0 = configured(
+            "format-version-0",
+            &git_index(2, &all, 32, b""),
+            "[extensions]\n\tobjectformat = sha256\n",
+        );
+        let known_extensions = configured(
+            "known-extensions",
+            &git_index(2, &["top"], 20, b""),
+            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\trefStorage = files\n\tworktreeConfig = true\n",
+        );
+        // A submodule entry whose mode has other bits than git writes: git
+        // reads its type bits alone.
+        let odd_mode_submodule = repository(
+            "odd-mode-submodule",
+            &git_index_with_modes(2, &[("sub", 0o160_644), ("top", 0o100_644)], 20, b""),
+        );
+        std::os::unix::fs::symlink(&tree.foreign, odd_mode_submodule.join("sub"))
+            .expect("odd-mode sub");
         let submodule = |name: &str, path: &str| {
             repository(
                 name,
@@ -8196,6 +8314,31 @@ mod tests {
                 Some("— a mount point; the index names ../mnt/f"),
             ),
             (
+                "an extension git does not know",
+                judge(&["git", "rm", "-rf", "top"], &unknown_extension, &[]),
+                Some("which git does not know"),
+            ),
+            (
+                "an extension git does not know, in repository format version 0",
+                judge(&["git", "rm", "-rf", "top"], &unknown_extension_v0, &[]),
+                None,
+            ),
+            (
+                "an object format outside repository format version 1",
+                judge(&["git", "rm", "-rf", "."], &format_version_0, &[]),
+                Some("outside repository format version 1"),
+            ),
+            (
+                "extensions git knows, in repository format version 1",
+                judge(&["git", "rm", "-rf", "top"], &known_extensions, &[]),
+                None,
+            ),
+            (
+                "a submodule with a mode git reads as one",
+                judge(&["git", "rm", "-rf", "."], &odd_mode_submodule, &[]),
+                Some(INDEX_GITLINK_REASON),
+            ),
+            (
                 "a submodule whose directory is a link out of the writable set",
                 judge(&["git", "rm", "-rf", "."], &linked_submodule, &[]),
                 Some(INDEX_GITLINK_REASON),
@@ -8344,6 +8487,9 @@ mod tests {
         fs::create_dir_all(workspace.join("q")).expect("q");
         fs::write(workspace.join("q").join("c"), b"canary").expect("q/c");
         fs::write(workspace.join("r"), b"canary").expect("r");
+        // `up/../mnt` is `deep/mnt` to the system and the mount point `mnt`
+        // to git: both directories, moved into at two places.
+        fs::create_dir_all(workspace.join("deep").join("mnt")).expect("deep/mnt");
         let too_long = format!("up/../{}", "t".repeat(300));
         let policy = session
             .policy
@@ -8380,6 +8526,27 @@ mod tests {
                     &["git", "mv", "-f", "from/c", "r/c"],
                     workspace,
                     Expect::Allow,
+                ),
+                row(
+                    "a source from outside: both shapes move into it, at two places",
+                    "git",
+                    &["git", "mv", "-f", &report, "up/../mnt"],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "an empty destination from the workspace: a source from outside lands in it",
+                    "git",
+                    &["git", "mv", "-f", &report, ""],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "an empty destination is the directory git runs in",
+                    "git",
+                    &["git", "mv", "-f", "../from/c", ""],
+                    &workspace.join("q"),
+                    Expect::Deny(CANARY),
                 ),
                 row(
                     "nothing at either path",
