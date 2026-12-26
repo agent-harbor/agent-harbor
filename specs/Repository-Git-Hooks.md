@@ -206,13 +206,17 @@ Serves: RGH-REQ1.
 Serves: RGH-REQ1.
 
 ✓ Implemented: the installer writes it from the template and the rows, as
-below.
+below. ☐ Reprobuild's facet composition does not list the template yet. Its
+name, sha256 and configuration path, and Agent Harbor's state folder, are to
+be added to that section's list of launcher templates. Until then `repro
+health` reports each such launcher `warn` (closure rows unreadable) or
+`not listed`, never `ok`.
 
 - **The template.** Its name is `agent-harbor-prek-v1`, and it is vendored as
   `scripts/hooks/agent-harbor-prek-v1.sh`. It has two per-install lines: line
-  2, `# facet-config: <path>`, and `PREK=<store path>`. Its listed sha256 is
-  taken with those lines written as the placeholders `# facet-config: -` and
-  `PREK=@PREK@`:
+  2, `# facet-config: <path>`, and `PREK=<store path>`. Its sha256, the one to
+  be listed, is taken with those lines written as the placeholders
+  `# facet-config: -` and `PREK=@PREK@`:
   `65e6177f7c15577dfb96ae0628d3e0ae82f8bbf2ee56e3ab1305d8ed13a8a9de`. The
   one configuration path it may declare is `.pre-commit-config.yaml`.
   `scripts/hooks/pinned-launcher-lib.sh` holds the name, the sha256 and the
@@ -228,9 +232,9 @@ below.
   The `<sha256>` is that of the launcher as written with that store path. There
   is a row for `x86_64-linux`, `aarch64-linux`, `x86_64-darwin` and
   `aarch64-darwin`, each naming the out path of this flake's `pkgs.prek` for
-  that system. Rows are append-only. A prek update appends a row per system,
-  and the template's sha256 does not move. The installer uses the last row
-  listed for the host's system.
+  that system as of the commit that added it. Rows are append-only. A prek
+  update appends a row per system, and the template's sha256 does not move.
+  The installer uses the last row listed for the host's system.
 - **The installer's copy of the rows.** Agent Harbor's state folder is
   `${XDG_STATE_HOME:-$HOME/.local/state}/agent-harbor`. The installer keeps
   the rows it installs from at
@@ -239,11 +243,19 @@ below.
   `HEAD`. The rest is the rows file as committed in that commit: an
   uncommitted edit of the rows file is not used. A checker reads only this
   copy, never the rows of a work tree it checks.
+- **What the rows are trusted as.** The rows come from the installer's own
+  checkout, which is usually a tree the launcher then checks: a branch that
+  commits a row and runs its installer lists that row. They are trusted
+  exactly as far as the installer script itself, which is that tree's code
+  too. Ignoring uncommitted edits keeps the copy's revision line truthful; it
+  does not keep a branch from listing its own framework.
 - **One copy serves every checkout of the user**, whichever branch installs.
   Rows are append-only, so the installer never drops a row from it:
   - a copy in place that reads whole and already holds every row of this
     checkout is left as it is, its revision line included (an install from an
-    older branch);
+    older branch), and the launcher is written from the copy's last row for
+    the host's system, so the result does not depend on which checkout
+    installed last;
   - a copy that is missing, does not read whole, or lacks a row of this
     checkout while holding no row this checkout lacks is replaced (an install
     from a newer branch);
@@ -252,13 +264,16 @@ below.
     fails, naming both revisions. A launcher is then written only when its row
     is in the copy; otherwise nothing in the hooks directory changes.
 
-  The launcher is always written from this checkout's own row for the host's
-  system.
+  Otherwise the launcher is written from this checkout's own last row for the
+  host's system. Just before replacing the copy, the installer reads it again,
+  and keeps it, failing, if another checkout's install has added a row this
+  checkout lacks meanwhile.
 
 - **The garbage-collection root.** Before it writes a launcher, the installer
   registers an indirect root for the launcher's store path. The root is the
   symlink `<state folder>/gcroots/prek-<sha256 of the store path>`, made and
-  registered by `nix-store --realise <store path> --add-root <symlink>`. One
+  registered by `nix-store --realise <store path> --add-root <symlink>` (Nix
+  2.4 or later, which makes a root outside its own folder indirect). One
   root per store path serves every checkout. Every install re-asserts it. The
   installer never removes a root, its own included.
 - **A closure that is not on the host yet** is fetched by that same command.
@@ -357,7 +372,9 @@ Serves: RGH-REQ1.
 
 Only what the facet composition lets it delete, and of its own only:
 
-- its facet for an event it no longer installs;
+- its facet for an event it no longer installs, where one checkout runs the
+  hooks directory. In a shared one, each work tree's configuration names its
+  own events and the launcher serves them all, so no launcher is removed;
 - its migration leftovers (above);
 - its temporaries;
 - its registration, if any.
@@ -492,14 +509,21 @@ the real prek or python pre-commit also run in
     restores either when it is edited, retargeted or removed;
   - a listed closure not on the host is fetched, then rooted;
   - no row for the host's system, a closure that cannot be fetched, no Nix
-    store, a configuration path the template does not list, a malformed row
-    and a row whose sha256 is not its launcher's: from nothing installed and
+    store, a configuration path the template does not list, a malformed row,
+    a root that cannot be registered and a row whose sha256 is not its
+    launcher's: from nothing installed and
     from a listed launcher in place, no launcher is written, the reason is
     named, the hooks directory is unchanged, and the exit status is the one
     "The pinned launcher" gives;
   - report mode names the launcher and writes, registers and fetches nothing;
   - a hooks directory that is no longer shared gets the single-checkout body
     again;
+  - the launcher replaces the bridge of Agent Harbor's earlier wrapper, and
+    T5 removes the kept wrapper; after Reprobuild's T1, the wrapper at
+    `.repro-local` becomes the superseded stub; each check still runs once;
+  - an install whose configuration drops an event removes no launcher from
+    a shared directory; a kept copy gives the launcher its own newest row,
+    whichever branch installs;
   - Reprobuild's stub installer before and after ours, three rounds each: the
     same final bytes, and each check once, the work tree's own first;
   - with Reprobuild's earlier dispatcher in the slot, nothing is written for

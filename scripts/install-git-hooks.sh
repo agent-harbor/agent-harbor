@@ -49,7 +49,9 @@
 #   * the superseded stub over its earlier wrapper at `H/<event>.repro-local`
 #     (T3), once its facet is written.
 #
-# What it removes: only its own. Its facet for an event it no longer installs;
+# What it removes: only its own. Its facet for an event it no longer installs
+# (where one checkout runs H: in a shared H each work tree's configuration
+# names its own events, so no launcher is removed);
 # its migration leftovers (`H/<event>.agent-harbor-v0` once its facet replaced
 # the bridge, `.repro-dispatcher.saved` after Reprobuild's T1, the `.ah-wrap.*`
 # temporaries and `.ah-install.<pid>.XXXXXX` scratch directories and the
@@ -820,6 +822,24 @@ ah_hooks_launcher_failed() {
   ah_launcher_reason="$1"
 }
 
+# Whether rows file $2 holds a row that rows file $1 lacks (one row per line).
+# An empty $1 lacks every row; an empty $2 holds none. Guarded, because an
+# empty `grep -f` pattern file means different things to different greps.
+ah_hooks_rows_missing_from() {
+  [ -s "$2" ] || return 1
+  [ -s "$1" ] || return 0
+  grep -Fxv -f "$1" "$2" >/dev/null
+}
+
+# The last row for system $2 in rows text $1, as `<version> <path> <sha256>`.
+ah_hooks_last_row() {
+  local row_system version path sha last=""
+  while read -r row_system version path sha; do
+    [ "$row_system" != "$2" ] || last="$version $path $sha"
+  done <<<"$1"
+  printf '%s' "$last"
+}
+
 # Decide, writing nothing outside the scratch directory, whether this run can
 # write the launcher for configuration $1, and render it. The checks, in
 # order: the template lists the configuration; the host has a Nix store; its
@@ -828,7 +848,7 @@ ah_hooks_launcher_failed() {
 # launcher's as rendered; and, against the copy in place, that rows are never
 # dropped from it (`ah_launcher_copy_action`).
 ah_hooks_launcher_prepare() {
-  local config="$1" system rev rows row_system version path sha last="" body_sha
+  local config="$1" system rev rows version path sha last="" body_sha
   local target existing target_rev
   if ! ah_launcher_listed_config "$config"; then
     ah_hooks_launcher_unavailable "$config is not a configuration path the launcher template $AH_LAUNCHER_TEMPLATE_NAME lists ($AH_LAUNCHER_CONFIG_PATHS)"
@@ -863,9 +883,7 @@ ah_hooks_launcher_prepare() {
     return 0
   fi
   # The last row for this system: rows are append-only, so the newest prek.
-  while read -r row_system version path sha; do
-    [ "$row_system" != "$system" ] || last="$version $path $sha"
-  done <<<"$rows"
+  last="$(ah_hooks_last_row "$rows" "$system")"
   if [ -z "$last" ]; then
     ah_hooks_launcher_unavailable "the closure rows list no row for $system (hook-launchers/$AH_LAUNCHER_TEMPLATE_NAME.closures in $rev)"
     return 0
@@ -873,17 +891,21 @@ ah_hooks_launcher_prepare() {
   read -r version path sha <<<"$last"
   # The copy in place serves every checkout of this user. Rows are
   # append-only, so one that holds every row of this checkout is left (its
-  # revision line too), and one where each side holds a row the other lacks
+  # revision line too), and the launcher is written from ITS last row for
+  # this system, so that the hooks directory does not depend on which
+  # checkout installed last. One where each side holds a row the other lacks
   # is kept, and fails the run; a launcher is then written only from a row it
   # holds, or a checker would read that launcher as not listed.
   ah_launcher_copy_action=write
   target="$(ah_launcher_rows_copy)"
+  printf '%s' "$rows" >"$ah_hooks_scratch/rows.own"
   if existing="$(ah_launcher_read_rows "$target" copy 2>/dev/null)"; then
-    printf '%s' "$rows" >"$ah_hooks_scratch/rows.own"
     printf '%s' "$existing" >"$ah_hooks_scratch/rows.existing"
-    if ! grep -Fxv -f "$ah_hooks_scratch/rows.existing" "$ah_hooks_scratch/rows.own" >/dev/null; then
+    if ! ah_hooks_rows_missing_from "$ah_hooks_scratch/rows.existing" "$ah_hooks_scratch/rows.own"; then
       ah_launcher_copy_action=keep
-    elif grep -Fxv -f "$ah_hooks_scratch/rows.own" "$ah_hooks_scratch/rows.existing" >/dev/null; then
+      last="$(ah_hooks_last_row "$existing" "$system")"
+      read -r version path sha <<<"$last"
+    elif ah_hooks_rows_missing_from "$ah_hooks_scratch/rows.own" "$ah_hooks_scratch/rows.existing"; then
       ah_launcher_copy_action=diverged
       target_rev="$(sed -n '1s/^# revision //p' "$target")"
       ah_launcher_copy_conflict="the copy of the closure rows $target (revision $target_rev) and this checkout's rows (revision $rev) have diverged: each holds a row the other lacks. The copy is kept as it is; merge the two branches' rows (they are append-only) and install again"
@@ -916,9 +938,12 @@ ah_hooks_launcher_root() {
 }
 
 # Write file $2 from file $1, mode 0644, through a temporary beside it, only
-# when its bytes differ. Prints `written` when it wrote.
+# when its bytes differ; sets ah_hooks_state_written when it wrote. Called
+# directly, never in a subshell, so its temporary is removed on any exit.
+ah_hooks_state_written=""
 ah_hooks_put_state() {
   local source="$1" target="$2" temp
+  ah_hooks_state_written=""
   if [ -f "$target" ] && [ ! -L "$target" ] && cmp -s "$source" "$target"; then
     return 0
   fi
@@ -928,7 +953,7 @@ ah_hooks_put_state() {
     rm -f -- "$temp"
     return 1
   }
-  echo written
+  ah_hooks_state_written=1
 }
 
 # Before any launcher is written: the copy of the rows, then the root of the
@@ -952,9 +977,18 @@ ah_hooks_launcher_apply() {
     return 0
   fi
   if [ "$ah_launcher_copy_action" = write ]; then
-    case "$(ah_hooks_put_state "$ah_launcher_copy" "$copy")" in
-    written) say "wrote the copy of the closure rows $copy ($(sed -n 1p "$copy"))." ;;
-    esac
+    # Another checkout of this user may have installed since this run read
+    # the copy (the hooks directory's lock does not cover the state folder):
+    # read it again, and never replace a copy that now holds a row this
+    # checkout lacks. What is left is the window between this read and the
+    # rename.
+    if ah_launcher_read_rows "$copy" copy >"$ah_hooks_scratch/rows.now" 2>/dev/null &&
+      ah_hooks_rows_missing_from "$ah_hooks_scratch/rows.own" "$ah_hooks_scratch/rows.now"; then
+      ah_hooks_launcher_failed "the copy of the closure rows $copy gained a row this checkout lacks while this install ran (another checkout installed); it is kept. Install again"
+      return 0
+    fi
+    ah_hooks_put_state "$ah_launcher_copy" "$copy" || :
+    [ -z "$ah_hooks_state_written" ] || say "wrote the copy of the closure rows $copy ($(sed -n 1p "$copy"))."
     if ! cmp -s "$ah_launcher_copy" "$copy"; then
       ah_hooks_launcher_failed "cannot write the copy of the closure rows $copy"
       return 0
@@ -968,8 +1002,12 @@ ah_hooks_launcher_apply() {
     ah_hooks_launcher_failed "cannot fetch or root the pinned prek $ah_launcher_path (nix-store --realise --add-root $root): $(tr '\n' ' ' <"$err")"
     return 0
   fi
-  if [ "$(readlink "$root" 2>/dev/null)" != "$ah_launcher_path" ] || [ ! -x "$ah_launcher_path/bin/prek" ]; then
-    ah_hooks_launcher_failed "after nix-store --realise, the root $root does not name $ah_launcher_path, or $ah_launcher_path/bin/prek is not there"
+  # What nix itself says afterwards: the root names the path, and the path is
+  # valid in the store. (The launcher still checks its prek at run time, and
+  # fails closed when it is gone.)
+  if [ "$(readlink "$root" 2>/dev/null)" != "$ah_launcher_path" ] ||
+    ! nix-store --check-validity "$ah_launcher_path" >/dev/null 2>&1; then
+    ah_hooks_launcher_failed "after nix-store --realise, the root $root does not name $ah_launcher_path, or nix does not hold $ah_launcher_path as valid"
     return 0
   fi
 }
@@ -1946,8 +1984,11 @@ main() {
     fi
     if [ -z "$shared" ] || [ "$ah_launcher_state" = ready ]; then
       [ -n "$ah_hooks_report" ] || ah_hooks_remove_leftovers
+      # Only where one checkout runs H: in a shared one, each work tree's
+      # configuration names its own events, and the launcher serves them all,
+      # so one configuration's list never removes a launcher.
       # shellcheck disable=SC2086 # the event names are words.
-      [ -n "$ah_hooks_arg_hook_type" ] || ah_hooks_prune $ah_hooks_events
+      [ -n "$shared" ] || [ -n "$ah_hooks_arg_hook_type" ] || ah_hooks_prune $ah_hooks_events
     fi
   fi
   ah_hooks_registration

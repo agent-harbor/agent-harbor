@@ -1425,7 +1425,12 @@ class FacetConfigTests(HookFixture):
 
 
 class SharedHooksDirectoryTests(HookFixture):
-    """A hooks directory more than one checkout runs: nothing new is written."""
+    """A hooks directory more than one checkout runs, where the pinned
+    launcher cannot be written: this fixture commits no closure rows, so the
+    installer changes nothing there and says why. (LauncherInstallTests has
+    the installer write the launcher.)"""
+
+    NO_ROWS = "the closure rows are not committed"
 
     def add_worktree(self) -> Path:
         self.commit()
@@ -1459,18 +1464,22 @@ class SharedHooksDirectoryTests(HookFixture):
 
     @unittest.expectedFailure
     def test_pending_the_pinned_launcher_a_later_worktree_is_refused(self) -> None:
-        """The refusal the spec keeps for later, pending the pinned launcher.
+        """The refusal the spec keeps pending the developer's decision: where
+        no launcher could be written, whether a linked worktree's mismatch
+        blocks a commit instead of warning.
 
-        Expected to fail while the facet only warns: once the launcher is
-        listed and a mismatch blocks again, this passes, and unittest reports
-        the unexpected success so the decorator is removed with the change.
+        Expected to fail while the single-checkout body only warns: if the
+        decision makes it refuse, this passes, and unittest reports the
+        unexpected success so the decorator is removed with the change.
         """
         self.install()
         worktree = self.add_worktree()
         result = self.commit(cwd=worktree, expect=1)
         self.assertIn("shared", result.stderr, self.log.hint())
 
-    def test_a_later_worktree_is_left_by_the_installer(self) -> None:
+    def test_without_committed_rows_a_later_worktree_is_left_by_the_installer(
+        self,
+    ) -> None:
         self.install()
         worktree = self.add_worktree()
         before = self.snapshot()
@@ -1478,15 +1487,19 @@ class SharedHooksDirectoryTests(HookFixture):
             result = self.install(cwd=worktree)
             self.assertEqual(self.snapshot(), before, self.log.hint())
             self.assertIn("shared", result.stderr, self.log.hint())
+            self.assertIn(self.NO_ROWS, result.stderr, self.log.hint())
         self.install()
         self.assertEqual(self.snapshot(), before, "nor from the main checkout")
 
-    def test_a_fresh_install_into_a_shared_directory_writes_nothing(self) -> None:
+    def test_without_committed_rows_a_fresh_install_into_a_shared_directory_writes_nothing(
+        self,
+    ) -> None:
         self.add_worktree()
         before = self.snapshot()
         result = self.install()
         self.assertEqual(self.snapshot(), before, self.log.hint())
         self.assertIn("shared", result.stderr, self.log.hint())
+        self.assertIn(self.NO_ROWS, result.stderr, self.log.hint())
 
 
 class MovedCheckoutTests(HookFixture):
@@ -3233,6 +3246,51 @@ class LauncherInstallTests(WorktreeFixture):
         assert_copy_and_root(2)
         self.assert_launchers()
 
+    def test_the_launcher_replaces_the_bridge_of_its_earlier_wrapper(self) -> None:
+        """Agent Harbor's earlier wrapper (K5) in the slot of a shared hooks
+        directory: T2 keeps it behind the bridge, the launcher then replaces
+        the bridge, and T5 removes the kept wrapper. Each work tree's checks
+        run once."""
+        trees = self.add_worktrees()
+        for event in EVENTS:
+            self.plant(event, k5(event))
+        self.install()
+        self.assert_launchers()
+        for event in EVENTS:
+            self.assert_dispatcher(event)
+            self.assertFalse(self.hook(f"{event}.agent-harbor-v0").exists(), self.log.hint())
+        self.assert_commit_runs_own_checks(trees["wt1"])
+        self.assert_push_runs_own_checks(trees["wt2"])
+
+    def test_after_reprobuilds_t1_the_wrapper_behind_it_becomes_the_stub(self) -> None:
+        """Reprobuild's earlier dispatcher with Agent Harbor's wrapper chained
+        at `.repro-local`; once Reprobuild's installer has converted the slot
+        (T1), the launcher is written and the wrapper becomes the superseded
+        stub (T3): each check still runs once, the work tree's own first."""
+        trees = self.add_worktrees()
+        for event in EVENTS:
+            self.plant(event, k1(event))
+            self.plant(f"{event}.repro-local", k5(event))
+            self.plant(f"{event}.repro-managed", k2(event))
+        self.reprobuild()
+        self.install()
+        self.assert_launchers()
+        for event in EVENTS:
+            self.assertEqual(
+                sha256(self.hook(f"{event}.repro-local")), SUPERSEDED_SHA256, self.log.hint()
+            )
+        tree = trees["wt1"]
+        self.assertEqual(
+            self.marks_of(self.commit_in, tree),
+            [f"L1:pre-commit:{tree}", "managed:pre-commit", f"L1:post-commit:{tree}"],
+            self.log.hint(),
+        )
+        self.assertEqual(
+            self.marks_of(self.push_from, tree),
+            [f"L1:pre-push:{tree}", "managed:pre-push"],
+            self.log.hint(),
+        )
+
     # --- one copy of the rows for every checkout ---------------------------------
 
     def other_row(self, name: str, hash_char: str) -> str:
@@ -3306,6 +3364,48 @@ class LauncherInstallTests(WorktreeFixture):
         self.install()
         self.assertEqual((self.snapshot(), self.state()), before, self.log.hint())
 
+    def test_a_kept_copy_gives_its_own_newest_row_whichever_branch_installs(
+        self,
+    ) -> None:
+        """A newer branch lists a newer prek for this host; an install from an
+        older branch afterwards keeps the copy and writes the launcher from
+        the copy's newest row for this host, so the hooks directory does not
+        depend on which worktree installed last."""
+        self.add_worktrees()
+        newer = store_path("prek-0.4.0", "c")
+        self.nix_mark(newer, "substitutable")
+        self.commit_rows([*self.good_rows, self.row(newer)])
+        self.install()
+        self.assert_launchers(newer)
+        before = (self.snapshot(), self.state())
+        self.commit_rows(self.good_rows)
+        self.install()
+        self.assertEqual((self.snapshot(), self.state()), before, self.log.hint())
+
+    def test_an_event_one_configuration_does_not_install_keeps_its_launcher(
+        self,
+    ) -> None:
+        """Each work tree's configuration names its own events, and the
+        launcher serves them all: an install whose configuration drops an
+        event removes no launcher from a shared hooks directory."""
+        self.add_worktrees()
+        self.install()
+        self.assert_launchers()
+        config = self.repo / ".pre-commit-config.yaml"
+        config.write_text(
+            config.read_text(encoding="utf-8").replace(
+                "default_install_hook_types: [pre-commit, pre-push, post-commit]",
+                "default_install_hook_types: [pre-commit, pre-push]",
+            ),
+            encoding="utf-8",
+        )
+        self.assertIn(
+            "default_install_hook_types: [pre-commit, pre-push]\n",
+            config.read_text(encoding="utf-8"),
+        )
+        self.install()
+        self.assert_launchers()
+
     def test_a_listed_closure_not_on_the_host_is_fetched_then_rooted(self) -> None:
         self.nix_reset()
         self.nix_mark(self.prek, "substitutable")
@@ -3368,6 +3468,8 @@ class LauncherInstallTests(WorktreeFixture):
              [".pre-commit-config.yml is not a configuration path the launcher template"], False),
             ("a malformed row", [*self.good_rows, f"{self.system} not-a-row"], [], {},
              ["rejecting the file"], True),
+            ("a root that cannot be registered", None, [], {"AH_TEST_NIX_ROOT_STATUS": "1"},
+             ["cannot fetch or root the pinned prek", "cannot add indirect root"], True),
             ("a row whose sha256 is not the launcher's",
              [*self.good_rows, self.row(store_path("prek-0.4.3", "g"), sha="0" * 64)],
              [], {}, ["is not that of the launcher it names"], True),

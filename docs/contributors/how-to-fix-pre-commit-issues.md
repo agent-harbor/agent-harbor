@@ -69,7 +69,8 @@ What the installer and the report print, and what to do:
   `the check <id> could not start: its tool <tool> is not on PATH` and
   `enter the repository's dev shell and run the commit again`. Do that; do not
   bypass the hook with `--no-verify`.
-- **`no pinned launcher for this shared hooks directory: <reason>`**, followed
+- **`no pinned launcher for this shared hooks directory (...): <reason>`**,
+  followed
   by **`left as it is: the hooks directory is shared by several checkouts`**:
   the launcher could not be written, so nothing in `.git/hooks` was changed,
   and whatever `50-agent-harbor` was there stays. The reasons, and what to do:
@@ -81,15 +82,18 @@ What the installer and the report print, and what to do:
     `the closure rows are not committed`: this checkout's
     `hook-launchers/agent-harbor-prek-v1.closures` names no prek for your
     system at `HEAD`. Update the checkout.
-  - `FAIL: ... rejecting the file`, or
-    `... is not that of the launcher it names`: the committed rows are
+  - `FAIL: ... were rejected (above)`, after the reader's own line naming the
+    bad line and saying `rejecting the file`; or
+    `FAIL: ... is not that of the launcher it names`: the committed rows are
     malformed. Fix them on the branch.
   - `FAIL: ... cannot fetch or root the pinned prek <path>`: no substituter
     gave nix that store path (the message has nix's reason: no substituter
     holds it, an untrusted signature, the network). Fix that and install again.
   - `FAIL: ... have diverged`: your copy of the rows and this checkout's rows
     each hold a row the other lacks (two branches each added one). The copy is
-    kept; merge the two branches' rows and install from the result.
+    kept; merge the two branches' rows and install from the result. (When the
+    copy also holds this checkout's row for your system, the launcher is still
+    written and only the `FAIL` line is printed.)
 
   With no launcher written, a `50-agent-harbor` an install wrote before the
   worktrees existed still names one work tree. A commit or push in another
@@ -102,8 +106,12 @@ What the installer and the report print, and what to do:
   `scripts/install-git-hooks.sh` in it.)
 
 - **An install from an older branch** leaves your copy of the rows as it is
-  when it already holds every row of that branch, so a launcher a newer
-  branch wrote stays listed.
+  when it already holds every row of that branch, and writes the launcher
+  from the copy's newest row for your system, so a launcher a newer branch
+  wrote stays as it is.
+- **An install whose configuration installs fewer events** removes no
+  launcher from a shared `.git/hooks`: other worktrees' configurations may
+  still use them.
 - **`left as it is: Reprobuild's earlier dispatcher (K1) holds the slot`**:
   Reprobuild's installer converts that slot (`repro hooks ensure`), after which
   the next install writes the facet and turns the wrapper Agent Harbor left at
