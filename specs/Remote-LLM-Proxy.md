@@ -568,9 +568,7 @@ allows. Where that is too low, it keeps the 128 and holds as many slots as
 fit in the rest, at most half of them for connections without an admitted
 request, and logs WARN `llm_proxy_slots_lowered` once.
 
-Known limitation: the caps are global, not per client, so a single client can
-use them up and lock every other client out. A cap per client is a planned
-follow-up.
+The caps hold for the proxy as a whole, not for each client.
 
 A connection over either number of slots is closed at accept, and a deadline
 that passes with no request to answer closes the connection without one. The

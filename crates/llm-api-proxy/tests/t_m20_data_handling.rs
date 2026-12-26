@@ -689,11 +689,50 @@ fn sweep(root: &Path, sentinel: &str, depth: usize, budget: &mut SweepBudget) ->
 /// output directory and the process temporary directory — and requires both to be
 /// byte-for-byte unchanged across the bind.
 ///
+/// # Why the body runs in a child process
+///
+/// The process temporary directory is shared by every test that runs at the same
+/// time, and their directories come and go in it. So the test runs itself again with
+/// a temporary directory of its own: there, only this test creates anything. The
+/// environment is set on the child alone, never in the process other tests share.
+///
 /// `PlaintextRecorder::new` calls `create_dir_all` **at bind time**, before any
 /// exchange, which is what makes the snapshot sufficient and lets this test avoid
 /// standing up an upstream.
 #[tokio::test]
 async fn t_binding_without_a_resolved_directory_creates_nothing() {
+    const NAME: &str = "t_binding_without_a_resolved_directory_creates_nothing";
+    /// Set on the child only: the temporary directory it was given.
+    const OWN_TEMP: &str = "AH_TEST_BIND_CREATES_NOTHING_TEMP";
+
+    let Some(own_temp) = std::env::var_os(OWN_TEMP) else {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut child = Command::new(std::env::current_exe().expect("test executable"));
+        child
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(OWN_TEMP, temp.path());
+        // Unix reads the first, Windows the other two.
+        for variable in ["TMPDIR", "TMP", "TEMP"] {
+            child.env(variable, temp.path());
+        }
+        let out = child.reliable_output().expect("the test executable runs");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        // A name that matches no test also exits 0, so the count is asserted too.
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "the test in its own temporary directory: {}\n{stdout}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    };
+    // Without this, a child that still used the shared directory would go unnoticed.
+    assert_eq!(
+        std::env::temp_dir(),
+        Path::new(&own_temp),
+        "the child must use the temporary directory it was given"
+    );
+
     use llm_api_proxy::mitm::{
         MitmRoute, TlsMitmConfig, TlsMitmProxy, generate_ca, write_ca_to_dir,
     };
