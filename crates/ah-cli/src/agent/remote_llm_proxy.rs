@@ -3008,6 +3008,7 @@ mod tests {
             usage_retention_days: None,
             capture_dir: None,
             capture_max_bytes: None,
+            capture_total_max_bytes: None,
             capture_retention_days: None,
             request_fixtures: false,
             direct_agents: Vec::new(),

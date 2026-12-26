@@ -25,12 +25,18 @@
 //!
 //! A closed session's directory is removed once its last write is older
 //! than the retention period (LRC-AREQ8, `llm-proxy.capture-retention-days`),
-//! by the next launch ([`remove_expired_session_dirs`]).
+//! by the next launch ([`remove_expired_session_dirs`]). Every session's
+//! directory together is then capped for the host (LRC-AREQ9,
+//! `llm-proxy.capture-total-max-bytes`): over the cap, the same launch
+//! removes the oldest closed sessions' directories ([`enforce_total_cap`]).
 //!
 //! The process that creates the directory is not the one that holds it: the
 //! launcher creates it and writes into it, and the proxy it then starts takes
-//! the hold. The sweep therefore leaves a directory written since it measured
-//! it. It does not look at one that no launch wrote ([`LAUNCH_ARTIFACTS`]).
+//! the hold. Both sweeps therefore leave a directory written since they
+//! measured it, and the cap leaves one written within [`LAUNCH_GRACE`].
+//!
+//! One sweep removes directories at a time under a root (`claim_sweep`), and
+//! neither looks at a directory that no launch wrote ([`LAUNCH_ARTIFACTS`]).
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -45,7 +51,7 @@ pub const CAPTURE_LOG_FILE_NAME: &str = "captures.ndjson";
 /// writes them, directly in it. In local mode the capture log; in remote mode
 /// what `ah` and the device relay write before the agent starts. The root is
 /// the operator's to choose (`llm-proxy.capture-dir`), so a directory with none
-/// of them is taken for someone else's and is not removed.
+/// of them is taken for someone else's: it is neither counted nor removed.
 pub const LAUNCH_ARTIFACTS: [&str; 5] = [
     CAPTURE_LOG_FILE_NAME,
     "remote-proxy-ca.pem",
@@ -53,6 +59,10 @@ pub const LAUNCH_ARTIFACTS: [&str; 5] = [
     "relay-tunnels.jsonl",
     "capture-session-request.json",
 ];
+
+/// The file directly under the root whose lock a sweep holds while it removes
+/// directories (`claim_sweep`). It stays there, empty.
+const SWEEP_LOCK_FILE_NAME: &str = ".sweep.lock";
 
 /// Create `dir` and every missing directory above it, each owner-only
 /// (`0700`), and make the existing directories of this user from
@@ -136,6 +146,14 @@ pub struct LaunchDirHold {
     /// The held directory. Closing it releases the hold.
     _dir: std::fs::File,
 }
+
+/// How long after its last write [`enforce_total_cap`] leaves a directory
+/// that no launch holds. The launcher creates the directory, and writes the
+/// CA copy and a held login's placeholder into it, before the proxy it starts
+/// takes the hold; in between, a second launch's sweep would see a closed
+/// session. It covers a slow start (a sandbox prepared, a cold binary), and a
+/// session closed this recently is evicted by a later launch instead.
+pub const LAUNCH_GRACE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 /// How long [`hold_launch_dir_or_warn`] waits for a sweep to let go of the
 /// launch's directory. A sweep keeps its claim while it looks at the last
@@ -314,6 +332,42 @@ fn launch_dirs(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The claim to remove directories under `root`, kept while the returned file
+/// lives. `None` when another launch's sweep has it, which then does the work,
+/// or when it cannot be taken, which is logged. Two sweeps at once would each
+/// remove directories until the total each of them measured is within the cap,
+/// and so remove more than the cap asks for.
+fn claim_sweep(root: &Path) -> Option<std::fs::File> {
+    let path = root.join(SWEEP_LOCK_FILE_NAME);
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let error = match options.open(&path) {
+        Ok(lock) => match lock.try_lock() {
+            Ok(()) => return Some(lock),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                tracing::debug!(
+                    root = %root.display(),
+                    "another launch is sweeping the capture directories"
+                );
+                return None;
+            }
+            Err(std::fs::TryLockError::Error(error)) => error,
+        },
+        Err(error) => error,
+    };
+    tracing::warn!(
+        lock = %path.display(),
+        %error,
+        "cannot lock the capture directories for a sweep; none is removed"
+    );
+    None
+}
+
 /// Remove every launch's directory under `root` (`<root>/<agent>/<session>/`)
 /// whose last write is at least `retention` before `now`, and that no launch
 /// holds ([`hold_launch_dir`]): LRC-AREQ8's retention, run by each launch
@@ -327,7 +381,8 @@ fn launch_dirs(root: &Path) -> Vec<PathBuf> {
 /// It also leaves one written since the sweep measured it, which a launch is
 /// taking up again. A directory no launch wrote ([`LAUNCH_ARTIFACTS`]) is
 /// left, and a symbolic link is never followed or removed. One that cannot be
-/// removed is logged and left; the launch goes on either way.
+/// removed is logged and left, and nothing is removed while another launch
+/// sweeps the same root; the launch goes on either way.
 pub fn remove_expired_session_dirs(
     root: &Path,
     retention: std::time::Duration,
@@ -342,6 +397,12 @@ pub fn remove_expired_session_dirs(
             (age >= retention).then_some((dir, written, age))
         })
         .collect();
+    if expired.is_empty() {
+        return removed;
+    }
+    let Some(_sweep) = claim_sweep(root) else {
+        return removed;
+    };
     for (dir, written, age) in expired {
         match remove_if_closed(&dir, written) {
             Ok(true) => {
@@ -353,7 +414,7 @@ pub fn remove_expired_session_dirs(
                 removed.push(dir);
             }
             Ok(false) => {}
-            // Another launch's sweep has removed it.
+            // Another launch's sweep removed it before this one had the claim.
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => tracing::warn!(
                 dir = %dir.display(),
@@ -363,6 +424,186 @@ pub fn remove_expired_session_dirs(
         }
     }
     removed
+}
+
+/// Bring every launch's directory under `root` (`<root>/<agent>/<session>/`)
+/// together within `max_bytes`: LRC-AREQ9's host-wide cap, run by each launch
+/// after [`remove_expired_session_dirs`] and before it creates its own
+/// directory. Returns the directories removed, in the order removed.
+///
+/// Every launch's directory is measured (`dir_size`). While the total is
+/// over the cap, whole session directories are removed, the oldest last
+/// write (`last_write`) first. A directory a launch holds
+/// ([`hold_launch_dir`]) is a live session's and is never removed: it is
+/// skipped, and when the live ones alone exceed the cap the sweep removes
+/// every closed one, stops, and logs that the cap is still exceeded. A
+/// directory written less than [`LAUNCH_GRACE`] before `now`, or since the
+/// sweep measured it, is skipped too: its launch may not hold it yet. Each
+/// removal is logged with its directory, size, last write and the totals
+/// before and after.
+///
+/// One launch at a time removes directories under a root: a launch that finds
+/// another one at it removes nothing and does not wait. A directory no launch
+/// wrote ([`LAUNCH_ARTIFACTS`]) is
+/// neither counted nor removed, and a symbolic link is never followed or
+/// removed. One that cannot be removed is logged and left, and what is left of
+/// it counts; the launch goes on either way.
+pub fn enforce_total_cap(root: &Path, max_bytes: u64, now: std::time::SystemTime) -> Vec<PathBuf> {
+    enforce_total_cap_by(root, max_bytes, now, &dir_size)
+}
+
+/// [`enforce_total_cap`] with the measure of a directory given: how much disk
+/// a file takes depends on the file system, and the tests need known sizes.
+fn enforce_total_cap_by(
+    root: &Path,
+    max_bytes: u64,
+    now: std::time::SystemTime,
+    size_of: &dyn Fn(&Path) -> u64,
+) -> Vec<PathBuf> {
+    if total_size(&measure(root, size_of)) <= max_bytes {
+        return Vec::new();
+    }
+    let Some(_sweep) = claim_sweep(root) else {
+        return Vec::new();
+    };
+    // Measured again under the claim: another launch's sweep may have brought
+    // the total within the cap since.
+    evict_over_cap(measure(root, size_of), max_bytes, now, size_of)
+}
+
+/// A launch's directory as a sweep found it.
+#[derive(Clone, Debug)]
+struct MeasuredDir {
+    /// Its last write (`last_write`).
+    written: std::time::SystemTime,
+    size: u64,
+    dir: PathBuf,
+}
+
+/// Every launch's directory under `root`, the oldest last write first; the
+/// path breaks ties, so the order is stable.
+fn measure(root: &Path, size_of: &dyn Fn(&Path) -> u64) -> Vec<MeasuredDir> {
+    let mut sessions: Vec<MeasuredDir> = launch_dirs(root)
+        .into_iter()
+        .filter_map(|dir| {
+            Some(MeasuredDir {
+                written: last_write(&dir)?,
+                size: size_of(&dir),
+                dir,
+            })
+        })
+        .collect();
+    sessions.sort_by(|a, b| a.written.cmp(&b.written).then_with(|| a.dir.cmp(&b.dir)));
+    sessions
+}
+
+fn total_size(sessions: &[MeasuredDir]) -> u64 {
+    sessions.iter().fold(0u64, |total, session| total.saturating_add(session.size))
+}
+
+/// The removing half of [`enforce_total_cap`]: `sessions` as `measure` returned
+/// them. A directory that is gone since no longer counts, so a measurement
+/// that is out of date removes nothing in its place.
+fn evict_over_cap(
+    sessions: Vec<MeasuredDir>,
+    max_bytes: u64,
+    now: std::time::SystemTime,
+    size_of: &dyn Fn(&Path) -> u64,
+) -> Vec<PathBuf> {
+    let mut removed = Vec::new();
+    let mut total = total_size(&sessions);
+    for MeasuredDir { written, size, dir } in sessions {
+        if total <= max_bytes {
+            break;
+        }
+        // A last write in the future (a clock set back) counts as just now.
+        if now.duration_since(written).unwrap_or_default() < LAUNCH_GRACE {
+            continue;
+        }
+        match remove_if_closed(&dir, written) {
+            Ok(true) => {
+                let before = total;
+                total = total.saturating_sub(size);
+                tracing::info!(
+                    dir = %dir.display(),
+                    bytes = size,
+                    last_write_unix = written
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |since| since.as_secs()),
+                    total_before = before,
+                    total_after = total,
+                    cap = max_bytes,
+                    "removed a closed session's capture directory over the host's total cap"
+                );
+                removed.push(dir);
+            }
+            Ok(false) => {}
+            Err(error) => {
+                // What the failed removal did remove is free now, all of it
+                // when the directory was gone already.
+                total = total.saturating_sub(size).saturating_add(size_of(&dir));
+                if error.kind() != io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        dir = %dir.display(),
+                        %error,
+                        "cannot remove a capture directory over the host's total cap"
+                    );
+                }
+            }
+        }
+    }
+    if total > max_bytes {
+        tracing::warn!(
+            total,
+            cap = max_bytes,
+            "the capture directories are still over the host's total cap: what is left is \
+             live sessions', was written in the last minutes, or could not be removed"
+        );
+    }
+    removed
+}
+
+/// The disk space the files under `dir` take, without following symbolic
+/// links. An entry that cannot be read counts as 0.
+fn dir_size(dir: &Path) -> u64 {
+    sum_files(dir, &disk_usage)
+}
+
+/// The space allocated to a file, which for a sparse one is less than its
+/// length, and for a small one more. Windows' metadata has only the length.
+fn disk_usage(meta: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        // `st_blocks` counts units of 512 bytes, whatever the block size.
+        meta.blocks().saturating_mul(512)
+    }
+    #[cfg(not(unix))]
+    {
+        meta.len()
+    }
+}
+
+/// The sum of `size` over every entry below `dir` that is not a directory.
+fn sum_files(dir: &Path, size: &dyn Fn(&std::fs::Metadata) -> u64) -> u64 {
+    let mut total = 0u64;
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&next) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if meta.is_dir() {
+                pending.push(entry.path());
+            } else {
+                total = total.saturating_add(size(&meta));
+            }
+        }
+    }
+    total
 }
 
 /// The newest modification time of `dir` and of its entries.
@@ -436,7 +677,8 @@ fn claim_for_removal(dir: &Path) -> io::Result<Option<std::fs::File>> {
 }
 
 /// The claim on `dir` that a launch's hold refuses, kept while the returned
-/// file lives; `None` when a launch holds `dir`. The claim is a
+/// file lives; `None` when a launch holds `dir`. Two claims do not exclude each
+/// other here; `claim_sweep` keeps the sweeps apart. The claim is a
 /// handle with `DELETE` access: a hold does not share deletion, so either of
 /// the two refuses the other. The claim shares everything, so the removal
 /// itself can open the directory. A reparse point is not followed.
@@ -636,6 +878,15 @@ mod tests {
         assert!(cleaner_could_lock(&dir), "released with the last hold");
     }
 
+    /// The lengths of the files under `dir`, which the tests know.
+    fn length_of(dir: &Path) -> u64 {
+        sum_files(dir, &std::fs::Metadata::len)
+    }
+
+    fn enforce(root: &Path, max_bytes: u64, now: std::time::SystemTime) -> Vec<PathBuf> {
+        enforce_total_cap_by(root, max_bytes, now, &length_of)
+    }
+
     /// A closed session's directory of `bytes` bytes, last written at `at`.
     fn closed_session(root: &Path, name: &str, bytes: usize, at: std::time::SystemTime) -> PathBuf {
         let dir = root.join("claude").join(name);
@@ -715,10 +966,186 @@ mod tests {
         assert_eq!(removed, vec![live.clone()], "closed now, so removed");
     }
 
-    /// The sweep does not remove a directory that no launch wrote: the operator
-    /// may have pointed `llm-proxy.capture-dir` at one with other things in it.
+    /// LRC-AREQ9: over the host's total cap, the oldest closed sessions'
+    /// directories are removed until the total is within it; the newest
+    /// closed one and a live one (held by its launch) are kept. When the live
+    /// one alone exceeds the cap, every closed one goes and it stays.
     #[test]
-    fn a_directory_no_launch_wrote_is_not_removed() {
+    fn the_oldest_closed_sessions_are_evicted_to_bring_the_total_within_the_cap() {
+        let temp = tempfile::tempdir().expect("dir");
+        let root = temp.path().join("request-capture");
+        let hour = std::time::Duration::from_secs(3_600);
+        let now = std::time::SystemTime::now();
+        let make = |agent: &str, name: &str, bytes: usize, age: std::time::Duration| {
+            let dir = root.join(agent).join(name);
+            create_private_dir_all_under(&dir.join("plaintext"), &root).expect("create");
+            std::fs::write(dir.join("captures.ndjson"), vec![b'x'; bytes / 2]).expect("write");
+            std::fs::write(
+                dir.join("plaintext").join("0001.request.body"),
+                vec![b'y'; bytes - bytes / 2],
+            )
+            .expect("write");
+            for path in [
+                dir.join("plaintext").join("0001.request.body"),
+                dir.join("plaintext"),
+                dir.join("captures.ndjson"),
+                dir.clone(),
+            ] {
+                set_modified(&path, now - age);
+            }
+            dir
+        };
+        // Oldest first: a (5 h), b (4 h, another agent), live (3 h, held),
+        // c (2 h), d (1 h). 1000 bytes each, 5000 in all.
+        let a = make("claude", "a", 1000, 5 * hour);
+        let b = make("codex", "b", 1000, 4 * hour);
+        let live = make("claude", "live", 1000, 3 * hour);
+        let c = make("claude", "c", 1000, 2 * hour);
+        let d = make("codex", "d", 1000, hour);
+        // Vacuity guard: the sizes the sweep measures are the ones written.
+        assert_eq!(length_of(&a), 1000);
+        let hold = hold_launch_dir(&live).expect("hold");
+
+        assert!(
+            enforce(&root, 5000, now).is_empty(),
+            "within the cap: nothing removed"
+        );
+
+        // A cap of 2500 needs three removals; the held one is skipped.
+        let removed = enforce(&root, 2500, now);
+        assert_eq!(removed, vec![a.clone(), b.clone(), c.clone()]);
+        assert!(!a.exists() && !b.exists() && !c.exists());
+        assert!(
+            live.exists(),
+            "held by its launch: kept, though older than c"
+        );
+        assert!(
+            d.exists(),
+            "the newest closed one: kept, the total is within the cap"
+        );
+
+        // The live session alone exceeds the cap: every closed one goes.
+        let removed = enforce(&root, 500, now);
+        assert_eq!(removed, vec![d.clone()]);
+        assert!(live.exists(), "never a live one");
+
+        drop(hold);
+        let removed = enforce(&root, 500, now);
+        assert_eq!(removed, vec![live.clone()], "closed now, so removed");
+    }
+
+    /// LRC-AREQ9: a directory its launcher has created and written, and whose
+    /// proxy does not hold it yet, is not evicted by another launch's sweep,
+    /// although nothing holds it and the total is over the cap. Left unheld
+    /// for the whole grace period, it is a closed session's like any other.
+    #[test]
+    fn a_directory_a_launch_just_created_is_not_evicted_before_it_is_held() {
+        let temp = tempfile::tempdir().expect("dir");
+        let root = temp.path().join("request-capture");
+        let now = std::time::SystemTime::now();
+        let make = |name: &str| {
+            let dir = root.join("claude").join(name);
+            create_private_dir_all_under(&dir, &root).expect("create");
+            std::fs::write(dir.join("verified-proxy-ca.pem"), vec![b'c'; 600]).expect("write");
+            dir
+        };
+        let closed = make("closed");
+        for path in [closed.join("verified-proxy-ca.pem"), closed.clone()] {
+            set_modified(&path, now - 2 * LAUNCH_GRACE);
+        }
+        let starting = make("starting");
+
+        let removed = enforce(&root, 100, now);
+        assert_eq!(removed, vec![closed], "control: the sweep evicts");
+        assert!(
+            starting.join("verified-proxy-ca.pem").exists(),
+            "the starting launch keeps its directory and its CA copy"
+        );
+
+        let removed = enforce(&root, 100, now + 2 * LAUNCH_GRACE);
+        assert_eq!(removed, vec![starting], "never held: evicted later");
+    }
+
+    /// LRC-AREQ9: launches that start together evict no more than the cap asks
+    /// for. Six sessions of 1000 bytes and a cap of 5000 are one session too
+    /// many, however many launches sweep.
+    #[test]
+    fn launches_sweeping_together_evict_only_what_the_cap_requires() {
+        let temp = tempfile::tempdir().expect("dir");
+        let root = temp.path().join("request-capture");
+        let now = std::time::SystemTime::now();
+        let hours_ago = |hours: u64| now - std::time::Duration::from_secs(hours * 3_600);
+        let sessions: Vec<PathBuf> = (0..6)
+            .map(|n| closed_session(&root, &format!("s{n}"), 1000, hours_ago(9 - n)))
+            .collect();
+        let launches = 8;
+        let start = std::sync::Barrier::new(launches);
+        let removed: Vec<PathBuf> = std::thread::scope(|scope| {
+            let sweeps: Vec<_> = (0..launches)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        enforce(&root, 5000, now)
+                    })
+                })
+                .collect();
+            sweeps.into_iter().flat_map(|sweep| sweep.join().expect("sweep")).collect()
+        });
+        assert_eq!(removed, vec![sessions[0].clone()], "one, and the oldest");
+        assert!(sessions[1..].iter().all(|dir| dir.exists()));
+    }
+
+    /// While one launch sweeps a root, another one's sweeps remove nothing;
+    /// afterwards they do. The lock file they share is the owner's alone.
+    #[test]
+    fn a_sweep_leaves_the_root_to_the_one_already_at_it() {
+        let temp = tempfile::tempdir().expect("dir");
+        let root = temp.path().join("request-capture");
+        let day = std::time::Duration::from_secs(86_400);
+        let now = std::time::SystemTime::now();
+        let expired = closed_session(&root, "expired", 1000, now - 40 * day);
+        let closed = closed_session(&root, "closed", 1000, now - day);
+
+        let sweeping = claim_sweep(&root).expect("nobody else sweeps");
+        assert!(remove_expired_session_dirs(&root, 30 * day, now).is_empty());
+        assert!(enforce(&root, 500, now).is_empty());
+        assert!(expired.exists() && closed.exists());
+        #[cfg(unix)]
+        assert_eq!(mode(&root.join(SWEEP_LOCK_FILE_NAME)), 0o600);
+
+        drop(sweeping);
+        assert_eq!(
+            remove_expired_session_dirs(&root, 30 * day, now),
+            vec![expired]
+        );
+        assert_eq!(enforce(&root, 500, now), vec![closed]);
+    }
+
+    /// A sweep whose measurement is older than another one's removal counts
+    /// the directory that is gone as gone, and evicts nothing in its place.
+    #[test]
+    fn a_measurement_older_than_another_removal_evicts_nothing_more() {
+        let temp = tempfile::tempdir().expect("dir");
+        let root = temp.path().join("request-capture");
+        let now = std::time::SystemTime::now();
+        let hours_ago = |hours: u64| now - std::time::Duration::from_secs(hours * 3_600);
+        let oldest = closed_session(&root, "oldest", 1000, hours_ago(3));
+        let middle = closed_session(&root, "middle", 1000, hours_ago(2));
+        let newest = closed_session(&root, "newest", 1000, hours_ago(1));
+        let measured = measure(&root, &length_of);
+
+        let first = evict_over_cap(measured.clone(), 2000, now, &length_of);
+        assert_eq!(first, vec![oldest]);
+        let second = evict_over_cap(measured, 2000, now, &length_of);
+        assert!(second.is_empty(), "{second:?}");
+        assert!(middle.exists() && newest.exists());
+    }
+
+    /// Neither sweep counts or removes a directory that no launch wrote: the
+    /// operator may have pointed `llm-proxy.capture-dir` at one with other
+    /// things in it.
+    #[test]
+    fn a_directory_no_launch_wrote_is_neither_counted_nor_removed() {
         let temp = tempfile::tempdir().expect("dir");
         let root = temp.path().join("shared");
         let day = std::time::Duration::from_secs(86_400);
@@ -734,13 +1161,19 @@ mod tests {
             set_modified(path, now - 90 * day);
         }
         let expired = closed_session(&root, "expired", 1000, now - 40 * day);
+        let closed = closed_session(&root, "closed", 1000, now - day);
 
         assert_eq!(
             remove_expired_session_dirs(&root, 30 * day, now),
             vec![expired],
             "control: the retention sweep removes a launch's directory"
         );
-        assert!(thesis.exists() && nested.exists(), "left alone");
+        assert!(
+            enforce(&root, 1000, now).is_empty(),
+            "the one session is within the cap; the 5000 other bytes do not count"
+        );
+        assert_eq!(enforce(&root, 500, now), vec![closed]);
+        assert!(thesis.exists() && nested.exists(), "left alone by both");
     }
 
     /// A removal that fails part way leaves a directory the next sweep still
@@ -794,6 +1227,21 @@ mod tests {
             std::fs::write(dir.join(name), "").expect("write");
             assert_eq!(launch_dirs(temp.path()), vec![dir], "{name}");
         }
+    }
+
+    /// The cap is on the disk space captures take: a sparse file counts for
+    /// what is allocated to it, not for its length.
+    #[cfg(unix)]
+    #[test]
+    fn a_sparse_file_counts_for_the_space_it_takes() {
+        let temp = tempfile::tempdir().expect("dir");
+        let length = 1u64 << 30;
+        std::fs::File::create(temp.path().join("sparse"))
+            .and_then(|file| file.set_len(length))
+            .expect("a sparse file");
+        assert_eq!(length_of(temp.path()), length, "control: its length");
+        let size = dir_size(temp.path());
+        assert!(size < length / 1024, "{size} bytes allocated");
     }
 
     /// A launch takes an expired session's directory up again between a

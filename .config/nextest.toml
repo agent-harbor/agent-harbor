@@ -48,11 +48,11 @@ setup = 'pin-locale'
 
 # ── Scratch root for the launches' capture directories ────────────────────
 # A launch removes closed sessions' directories under the capture root
-# (specs/LLM-Request-Capture.md, LRC-AREQ8). A test that builds a launch must
-# not do that to the developer's own captures, so any `cargo nextest run`, not
-# only the just recipes, names a root of its own: the suite wrapper's when it
-# runs, else a new temporary directory. `cygpath` gives native Windows programs
-# a path they take.
+# (specs/LLM-Request-Capture.md, LRC-AREQ8 and LRC-AREQ9). A test that builds
+# a launch must not do that to the developer's own captures, so any `cargo
+# nextest run`, not only the just recipes, names a root of its own: the suite
+# wrapper's when it runs, else a new temporary directory. `cygpath` gives
+# native Windows programs a path they take.
 [scripts.setup.scratch-capture-root]
 command = [
   'bash',

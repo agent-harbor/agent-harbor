@@ -6520,6 +6520,15 @@
             "null"
           ]
         },
+        "capture-total-max-bytes": {
+          "description": "The cap, in bytes, on every session's capture directory under the root together (LRC-AREQ9): past it each launch removes the oldest closed sessions' directories first, each logged, never a live one (at least 1; default 10 GiB).",
+          "format": "uint64",
+          "minimum": 1.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "direct-agents": {
           "description": "Agents (names as --agent takes them) that launch directly with the device's own login even when remote mode is on (default none).",
           "items": {

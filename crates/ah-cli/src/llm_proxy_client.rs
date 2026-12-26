@@ -1627,6 +1627,8 @@ pub fn server_llm_proxy_section(
 /// the capture wrapper's launcher and the recorder among them, reads one
 /// answer.
 pub const CAPTURE_MAX_BYTES_ENV: &str = "AH_REQUEST_CAPTURE_MAX_BYTES";
+/// See [`CAPTURE_MAX_BYTES_ENV`] (LRC-AREQ9).
+pub const CAPTURE_TOTAL_MAX_BYTES_ENV: &str = "AH_REQUEST_CAPTURE_TOTAL_MAX_BYTES";
 /// See [`CAPTURE_MAX_BYTES_ENV`].
 pub const CAPTURE_RETENTION_DAYS_ENV: &str = "AH_REQUEST_CAPTURE_RETENTION_DAYS";
 /// See [`CAPTURE_MAX_BYTES_ENV`].
@@ -1643,6 +1645,8 @@ pub struct LocalCaptureSettings {
     pub root: Option<std::path::PathBuf>,
     /// `llm-proxy.capture-max-bytes`, 2 GiB by default.
     pub max_bytes: u64,
+    /// `llm-proxy.capture-total-max-bytes`, 10 GiB by default (LRC-AREQ9).
+    pub total_max_bytes: u64,
     /// `llm-proxy.capture-retention-days`, 30 by default.
     pub retention_days: u32,
     /// `llm-proxy.request-fixtures`, off by default.
@@ -1654,6 +1658,7 @@ impl Default for LocalCaptureSettings {
         Self {
             root: None,
             max_bytes: ah_domain_types::capture_dir::DEFAULT_CAPTURE_MAX_BYTES,
+            total_max_bytes: ah_domain_types::capture_dir::DEFAULT_CAPTURE_TOTAL_MAX_BYTES,
             retention_days: ah_domain_types::capture_dir::DEFAULT_CAPTURE_RETENTION_DAYS,
             request_fixtures: false,
         }
@@ -1695,6 +1700,11 @@ pub fn local_capture_settings(config: &crate::config::ConfigResult) -> LocalCapt
             settings.max_bytes = max.get();
         }
     }
+    if let Some(total) = section.capture_total_max_bytes {
+        if from_operator("capture-total-max-bytes") {
+            settings.total_max_bytes = total.get();
+        }
+    }
     if let Some(days) = section.capture_retention_days {
         if from_operator("capture-retention-days") {
             settings.retention_days = days.get();
@@ -1729,6 +1739,10 @@ pub unsafe fn export_local_capture_settings(config: &crate::config::ConfigResult
     }
     export(CAPTURE_MAX_BYTES_ENV, settings.max_bytes.to_string());
     export(
+        CAPTURE_TOTAL_MAX_BYTES_ENV,
+        settings.total_max_bytes.to_string(),
+    );
+    export(
         CAPTURE_RETENTION_DAYS_ENV,
         settings.retention_days.to_string(),
     );
@@ -1751,6 +1765,7 @@ pub fn local_capture_settings_from_env() -> LocalCaptureSettings {
     LocalCaptureSettings {
         root: None,
         max_bytes: number(CAPTURE_MAX_BYTES_ENV).unwrap_or(defaults.max_bytes),
+        total_max_bytes: number(CAPTURE_TOTAL_MAX_BYTES_ENV).unwrap_or(defaults.total_max_bytes),
         retention_days: number(CAPTURE_RETENTION_DAYS_ENV)
             .and_then(|days| u32::try_from(days).ok())
             .unwrap_or(defaults.retention_days),
@@ -1990,13 +2005,14 @@ mod tests {
     }
 
     /// LRC-AREQ8: the local capture keys apply from the operator's layers,
-    /// with their defaults (2 GiB, 30 days, no bodies, the platform root)
-    /// when unset; a repository that sets them changes nothing.
+    /// with their defaults (2 GiB, 10 GiB in total, 30 days, no bodies, the
+    /// platform root) when unset; a repository that sets them changes nothing.
     #[test]
     #[serial_test::serial(env)]
     fn the_local_capture_keys_apply_only_from_the_operators_layers() {
         let keys = "[llm-proxy]\ncapture-dir = \"/srv/ah-capture\"\ncapture-max-bytes = 4096\n\
-                    capture-retention-days = 3\nrequest-fixtures = true\n";
+                    capture-total-max-bytes = 65536\ncapture-retention-days = 3\n\
+                    request-fixtures = true\n";
         let dir = tempfile::tempdir().unwrap();
         let user = local_capture_settings(&config_from_files(dir.path(), keys, None));
         assert_eq!(
@@ -2004,6 +2020,7 @@ mod tests {
             LocalCaptureSettings {
                 root: Some(std::path::PathBuf::from("/srv/ah-capture")),
                 max_bytes: 4096,
+                total_max_bytes: 65536,
                 retention_days: 3,
                 request_fixtures: true,
             },
@@ -2024,9 +2041,80 @@ mod tests {
         let unset = local_capture_settings(&config_from_files(dir.path(), "", None));
         assert_eq!(unset, LocalCaptureSettings::default());
         assert_eq!(unset.max_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!(unset.total_max_bytes, 10 * 1024 * 1024 * 1024);
         assert_eq!(unset.retention_days, 30);
         assert!(!unset.request_fixtures);
         assert_eq!(unset.root, None);
+    }
+
+    /// LRC-AREQ9, from the configuration file to the removed directory:
+    /// `ah`'s startup exports `llm-proxy.capture-total-max-bytes` and
+    /// `llm-proxy.capture-dir`, and the next launch, whose environment is all
+    /// it has of them, removes a closed session's directory over that cap. At
+    /// the default cap the same launch removes nothing.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_launch_removes_a_closed_sessions_captures_over_the_configured_total() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let program = std::env::current_exe().expect("this test's program");
+        for (name, value) in [
+            ("AH_REQUEST_CAPTURE", std::ffi::OsStr::new("required")),
+            ("AH_LLM_API_PROXY_BIN", program.as_os_str()),
+            ("AH_CMDTRACE_SHIM_PATH", program.as_os_str()),
+            (
+                "AH_REQUEST_CAPTURE_ROUTE",
+                std::ffi::OsStr::new("api.openai.com=https://api.openai.com"),
+            ),
+            (
+                "AH_REQUEST_CAPTURE_ORIGINS",
+                std::ffi::OsStr::new("127.0.0.1:443"),
+            ),
+        ] {
+            std::env::set_var(name, value);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("captures");
+        let closed = root.join("claude").join("closed");
+        std::fs::create_dir_all(&closed).unwrap();
+        let log = closed.join(llm_api_proxy::capture_dir::CAPTURE_LOG_FILE_NAME);
+        std::fs::write(&log, vec![b'x'; 64 * 1024]).unwrap();
+        let hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 3_600);
+        for path in [&log, &closed] {
+            std::fs::File::open(path).unwrap().set_modified(hours_ago).unwrap();
+        }
+
+        let launch_with = |total: &str| {
+            for name in [
+                "AH_REQUEST_CAPTURE_ACTIVE",
+                "AH_REQUEST_CAPTURE_ROUTES",
+                ah_domain_types::capture_dir::CAPTURE_OUT_DIR_ENV,
+                ah_domain_types::capture_dir::CAPTURE_ROOT_ENV,
+                CAPTURE_MAX_BYTES_ENV,
+                CAPTURE_TOTAL_MAX_BYTES_ENV,
+                CAPTURE_RETENTION_DAYS_ENV,
+                REQUEST_FIXTURES_ENV,
+            ] {
+                std::env::remove_var(name);
+            }
+            let files = tempfile::tempdir().unwrap();
+            let user = format!("[llm-proxy]\ncapture-dir = \"{}\"\n{total}", root.display());
+            let config = config_from_files(files.path(), &user, None);
+            // SAFETY: a `serial(env)` test: no other test runs beside it.
+            unsafe { export_local_capture_settings(&config) };
+            crate::agent_launchers::wrap_command_with_transparent_request_capture(
+                ah_domain_types::AgentSoftware::Codex,
+                "codex".to_string(),
+                vec!["exec".to_string(), "say hi".to_string()],
+                "session",
+                None,
+            )
+            .expect("the launch captures");
+        };
+        launch_with("");
+        assert!(closed.exists(), "control: within the default cap");
+        launch_with("capture-total-max-bytes = 1\n");
+        assert!(!closed.exists(), "over the configured cap");
     }
 
     #[test]

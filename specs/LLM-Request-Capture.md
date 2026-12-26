@@ -3299,8 +3299,11 @@ The requirement:
   holds, directly in it, a file that only a launch writes: `captures.ndjson` in
   local mode; `remote-proxy-ca.pem`, `verified-proxy-ca.pem`,
   `relay-tunnels.jsonl` or `capture-session-request.json` in remote mode.
-  Anything else under the root is not removed. The root is still meant for
-  captures alone.
+  Anything else under the root is neither counted nor removed. The root is
+  still meant for captures alone.
+- **One sweep at a time.** A sweep removes directories only while it holds a
+  lock on `<root>/.sweep.lock`. A launch that finds the lock taken removes
+  nothing and goes on.
 
 The four `llm-proxy` keys apply only from the layers the operator controls
 (the system and user configuration files, the environment and the command
@@ -3321,6 +3324,54 @@ asked for keeps its `plaintext/` bodies and every request body in
 keeps its newest bodies within the cap and logs the evicted ones; a closed
 session's directory older than the retention period is gone after the next
 launch.
+
+<a id="lrc-areq9"></a>
+
+#### LRC-AREQ9: The capture directories of a host are bounded in total `[status:proposed]`
+
+The operator's decision of 2026-12-11: a configurable host-wide total cap on
+request captures; when the total across all sessions exceeds it, the oldest
+closed sessions' captures are evicted first, logged. ☐ Planned: milestone M2i
+of the status-row plan. The value marked _decision needed_ is the operator's.
+
+LRC-AREQ8 bounds one session (its recovery bodies at 2 GiB) and removes a
+closed session's directory after 30 days. Many sessions can still add up: a
+host that runs a hundred sessions with fixtures asked for could hold a hundred
+times the per-session cap within the retention period.
+
+- **A total cap.** The disk space of the capture directories under the root
+  (`<root>/<agent>/<session>/`, LRC-AREQ8) is capped in total,
+  `llm-proxy.capture-total-max-bytes` (_decision needed_: the default; proposed
+  10 GiB), taken from the operator's layers like the other capture keys.
+- **Who enforces it, and when.** Each launch that opens a capture directory,
+  in local and in remote mode,
+  after the retention sweep and before it creates its own directory, measures
+  every session directory under the root. While the total is over the cap it
+  removes whole closed sessions' directories, oldest last write first. Launches
+  that start together remove no more than one of them would (LRC-AREQ8's lock).
+  A directory whose removal fails counts for what is left of it.
+- **Live sessions are never evicted.** A session whose launch holds its
+  directory (the hold of LRC-AREQ8's retention) is skipped. When live
+  sessions alone exceed the cap, nothing more is removed and the launch logs
+  it. A live session's `plaintext/` stays bounded by its own cap; its request
+  log, which holds whole bodies when fixtures are asked for, is not.
+- **Nor is one that is starting.** The launcher creates the directory and
+  writes into it before the proxy it starts takes the hold, so a directory
+  written in the last 15 minutes is skipped too, held or not. A session closed
+  that recently is evicted by a later launch; until then the total can stay
+  over the cap by its size.
+- **Logged.** Each eviction is logged with the directory, its size, its last
+  write and the totals before and after.
+
+**Rationale.** The per-session cap and the retention period bound each
+session, not the host; the disk a host gives captures should be one number the
+operator sets.
+
+**Observation.** With a small total cap and several closed sessions, the next
+launch removes the oldest closed sessions until the total is within the cap,
+logs each removal, and leaves a live session in place even when it alone
+exceeds the cap. A directory another launch has just created, which no proxy
+holds yet, is left in place too.
 
 <a id="lrc-areq2"></a>
 

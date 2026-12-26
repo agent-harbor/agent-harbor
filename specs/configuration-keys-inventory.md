@@ -1047,6 +1047,11 @@ Configuration keys:
   logged. Exported as `AH_REQUEST_CAPTURE_MAX_BYTES`; passed as `raw-tls-mitm-launch
 --capture-dir-max-bytes`. Read from the operator's layers only
   - **Sources**: Configuration.md §"`[llm-proxy]` Section", LLM-Request-Capture.md LRC-AREQ8
+- `llm-proxy.capture-total-max-bytes` (integer ≥ 1, default 10737418240, pending the operator's
+  decision) - The cap on every session's capture directory under the root together; past it
+  each launch removes the oldest closed sessions' directories first, each logged, never a live
+  one. Exported as `AH_REQUEST_CAPTURE_TOTAL_MAX_BYTES`. Read from the operator's layers only
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", LLM-Request-Capture.md LRC-AREQ9
 - `llm-proxy.capture-retention-days` (integer ≥ 1, default 30) - The days a closed session's
   capture directory is kept after its last write; the next launch removes it. Exported as
   `AH_REQUEST_CAPTURE_RETENTION_DAYS`. Read from the operator's layers only

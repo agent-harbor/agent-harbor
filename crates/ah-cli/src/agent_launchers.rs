@@ -596,6 +596,7 @@ fn recording_infrastructure_env_vars() -> Vec<String> {
         "AH_REQUEST_CAPTURE_OUT_DIR",
         "AH_REQUEST_CAPTURE_ROOT",
         "AH_REQUEST_CAPTURE_MAX_BYTES",
+        "AH_REQUEST_CAPTURE_TOTAL_MAX_BYTES",
         "AH_REQUEST_CAPTURE_RETENTION_DAYS",
         "AH_REQUEST_FIXTURES",
         "AH_REQUEST_CAPTURE_UPSTREAM_CA_CERT",
@@ -884,16 +885,21 @@ pub(crate) fn request_capture_out_dir(agent: AgentSoftware, session_id: &str) ->
     llm_api_proxy::capture_dir::session_out_dir(agent.cli_arg(), session_id)
 }
 
-/// Remove the closed sessions' directories past their retention (LRC-AREQ8)
-/// before a launch makes its own, whichever way it captures (the local wrapper
-/// or the device relay).
+/// Remove the closed sessions' directories a launch no longer keeps, before
+/// it makes its own, whichever way it captures (the local wrapper or the
+/// device relay). First those past their retention (LRC-AREQ8), then, while
+/// every session's directory together is over the host-wide cap, the oldest
+/// ones (LRC-AREQ9).
 pub(crate) fn sweep_closed_capture_dirs() {
     let settings = crate::llm_proxy_client::local_capture_settings_from_env();
+    let root = llm_api_proxy::capture_dir::default_capture_root();
+    let now = std::time::SystemTime::now();
     llm_api_proxy::capture_dir::remove_expired_session_dirs(
-        &llm_api_proxy::capture_dir::default_capture_root(),
+        &root,
         std::time::Duration::from_secs(u64::from(settings.retention_days) * 86_400),
-        std::time::SystemTime::now(),
+        now,
     );
+    llm_api_proxy::capture_dir::enforce_total_cap(&root, settings.total_max_bytes, now);
 }
 
 fn request_capture_notification_socket(session_id: &str) -> PathBuf {
@@ -7837,6 +7843,7 @@ mod tests {
             ("AH_REQUEST_CAPTURE_OUT_DIR", "/tmp/ah-capture-output"),
             ("AH_REQUEST_CAPTURE_ROOT", "/tmp/ah-capture-root"),
             ("AH_REQUEST_CAPTURE_MAX_BYTES", "4096"),
+            ("AH_REQUEST_CAPTURE_TOTAL_MAX_BYTES", "65536"),
             ("AH_REQUEST_CAPTURE_RETENTION_DAYS", "3"),
             ("AH_REQUEST_FIXTURES", "1"),
             (
