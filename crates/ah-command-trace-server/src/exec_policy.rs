@@ -71,10 +71,15 @@
 //!   removes things underneath it whatever the expression says.
 //!
 //! A `mv` is judged on its **sources** as well. A move unlinks each source
-//! from its place as surely as a removal does, so a source that is critical
-//! is refused: `mv "$TMPDIR" elsewhere` and `mv <workspace-root> x` take the
-//! place the session was given to work in and put it somewhere else. The
-//! source resolves the way every removal target does — `realpath` of the
+//! from its place as surely as a removal does, so a source is judged as a
+//! removal target in full: a critical one is refused (`mv "$TMPDIR"
+//! elsewhere` and `mv <workspace-root> x` take the place the session was
+//! given to work in and put it somewhere else), and so is one outside the
+//! paths the session may write (`mv ~/notes /tmp/`).
+//! `rsync --remove-source-files`, `git rm` and `git mv` are judged the same
+//! way, each in the form its own arm of [`RemovalPolicy::evaluate`]
+//! documents, and so is `rename`, on every word after the program name.
+//! The source resolves the way every removal target does — `realpath` of the
 //! parent, final component left alone — so `mv link-to-home elsewhere` moves
 //! the *link* and stays allowed, while `mv link-to-home/ elsewhere` names
 //! what the link leads to and is refused.
@@ -109,8 +114,8 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
 use ah_command_trace_proto::exec_veto::{
-    Classified, FIND_FLAGS, FIND_PREDICATES_WITH_A_VALUE, OPAQUE_WRAPPER_REASON, RemovalOp,
-    basename, classify, parse_find, parse_git,
+    Classified, FIND_FLAGS, FIND_PREDICATES_WITH_A_VALUE, GitInvocation, OPAQUE_WRAPPER_REASON,
+    RemovalOp, basename, classify, parse_find, parse_git, parse_rsync,
 };
 use ah_command_trace_proto::{ExecCheckRequest, ExecCheckResponse, Request, Response};
 use serde::{Deserialize, Serialize};
@@ -163,7 +168,30 @@ use std::os::unix::ffi::OsStringExt;
 /// a fail-open), and two DENY -> DENY naming the pathspec the command
 /// really removes instead of the pattern. Measured over 239 shapes with the
 /// previous sources swapped into the same tree; nothing else moved.
-pub const REMOVAL_POLICY_VERSION: u32 = 5;
+///
+/// **5 -> 6.** Every path a move takes away is judged as a removal target.
+/// A `mv` source outside the paths the session may write moves ALLOW -> DENY
+/// unless it is a regular file and the move takes it into the workspace, and
+/// an abbreviated or unknown `mv` long option, or an option or `--` after an
+/// operand of `mv`, `shred` or such an rsync, moves ALLOW -> DENY. Any removal
+/// target ending in `/.` now resolves through a link, as one ending in `/`
+/// already did, which moves ALLOW -> DENY where the link leads out of the
+/// writable set. A word after the first operand of `rm`, `rmdir` or `unlink`
+/// is judged as a target too, and a prefix of `--no-preserve-root` or
+/// `--parents` is read as the option, which moves ALLOW -> DENY where such a
+/// word or prefix leads out of the writable set. git's `--end-of-options`
+/// ends its options as `--` does, and an abbreviated `--exclude` or
+/// `--pathspec-from-file` takes its value as git reads it. An `env` or `xargs`
+/// option whose value is optional no longer takes the next word, so the
+/// command after it is classified.
+/// `rsync --remove-source-files` (and `rsync --daemon`), `git rm` and `git mv`
+/// (their dashed builtins too) join the class, so verdicts on them move
+/// ALLOW -> DENY where they take away a path the session may not remove, and
+/// `rename` joins it judged on every word after the program name. A
+/// `git clean` with `--work-tree` now uses git's own rule for it (the last one
+/// given, taken from where the `-C`s lead), which moves verdicts where the two
+/// differed; `git-clean` is judged as `git clean`.
+pub const REMOVAL_POLICY_VERSION: u32 = 6;
 
 /// Why a target is refused outright, whatever the operation.
 ///
@@ -656,20 +684,25 @@ impl RemovalPolicy {
         match op {
             RemovalOp::Rm => {
                 let parsed = parse_options(args, b"", &[]);
-                if parsed.has_long("no-preserve-root") {
+                if parsed.has_long_or_prefix("no-preserve-root") {
                     return ExecDecision::Deny {
                         reason: "rm --no-preserve-root exists only to defeat rm's own refusal to \
                                  remove the filesystem root"
                             .to_string(),
                     };
                 }
-                self.judge_targets(op, &cwd, &parsed.operands)
+                // A word after the first operand is an option to a getopt
+                // that permutes and a file name to one that stops there
+                // (`POSIXLY_CORRECT`, the BSDs), so it is judged as both.
+                let rm_targets = parsed.operands_and_late_words();
+                self.judge_targets(op, &cwd, &rm_targets)
             }
             RemovalOp::Rmdir => {
                 let parsed = parse_options(args, b"", &[]);
-                let parents = parsed.has_short(b'p') || parsed.has_long("parents");
+                let parents = parsed.has_short(b'p') || parsed.has_long_or_prefix("parents");
                 let mut targets = Vec::new();
-                for operand in &parsed.operands {
+                let rmdir_operands = parsed.operands_and_late_words();
+                for operand in &rmdir_operands {
                     if parents {
                         // `rmdir -p a/b/c` removes `a/b/c`, then `a/b`, then
                         // `a`: every prefix of the operand AS WRITTEN, never
@@ -683,10 +716,19 @@ impl RemovalPolicy {
             }
             RemovalOp::Unlink => {
                 let parsed = parse_options(args, b"", &[]);
-                self.judge_targets(op, &cwd, &parsed.operands)
+                let unlink_targets = parsed.operands_and_late_words();
+                self.judge_targets(op, &cwd, &unlink_targets)
             }
             RemovalOp::Shred => {
                 let parsed = parse_options(args, b"ns", &["iterations", "size", "random-source"]);
+                // `-n`/`-s` take a value, which hides a file name from a
+                // read that permutes.
+                let options_out_of_order = parsed.option_after_operand;
+                if options_out_of_order {
+                    return ExecDecision::Deny {
+                        reason: format!("shred: an option after an operand {OPTIONS_FIRST}"),
+                    };
+                }
                 self.judge_targets(op, &cwd, &parsed.operands)
             }
             RemovalOp::Find => {
@@ -770,24 +812,24 @@ impl RemovalPolicy {
                 // `git clean -xdfe <pattern>` came to judge the exclusion
                 // pattern as a pathspec.
                 let clean = parse_git(args);
+                if clean.config_may_move_the_tree {
+                    return ExecDecision::Deny {
+                        reason: "git clean -x/-d: --config-env or -c core.worktree may name \
+                                 another working tree, which is not judged"
+                            .to_string(),
+                    };
+                }
                 let directories = &clean.directories;
                 let pathspecs = &clean.pathspecs;
-                // `-C` composes with the previous one and `--work-tree` names
-                // the tree `clean` walks. git *chdirs* into these, so they
-                // resolve through their final component as well: a `-C` naming
+                // `-C` composes with the previous one and the last
+                // `--work-tree` names the tree `clean` walks. git works
+                // inside these, so they resolve through their final
+                // component as well: a `-C` naming
                 // a symlink out of the workspace cleans what the link leads
                 // to, which `resolve_removal_target` would deliberately not
                 // see (it resolves only the parent, because a removal acts on
                 // the link itself).
-                let mut repository = cwd.clone();
-                for directory in directories {
-                    let raw = PathBuf::from(os_string_from_bytes(directory));
-                    repository = canonicalize_best_effort(&if raw.is_absolute() {
-                        raw
-                    } else {
-                        repository.join(raw)
-                    });
-                }
+                let (repository, _) = git_working_tree(&cwd, &clean);
                 // `git clean -x`/`-d` deletes untracked and ignored files
                 // *under* the repository; it never removes the repository
                 // directory itself. So the test is not whether that directory
@@ -825,35 +867,307 @@ impl RemovalPolicy {
             }
             RemovalOp::Mv => {
                 let parsed = parse_options(args, b"St", &["suffix", "target-directory"]);
+                if let Some(option) = parsed
+                    .long
+                    .iter()
+                    .find(|name| !MV_LONG_OPTIONS.iter().any(|known| known.as_bytes() == *name))
+                {
+                    return ExecDecision::Deny {
+                        reason: format!(
+                            "mv: --{} is not one of mv's long options spelled in full, so where \
+                             the move goes cannot be read; spell the option out",
+                            String::from_utf8_lossy(option)
+                        ),
+                    };
+                }
+                if parsed.option_after_operand {
+                    return ExecDecision::Deny {
+                        reason: format!("mv: an option after an operand {OPTIONS_FIRST}"),
+                    };
+                }
                 let Some(moved) = move_operands(&parsed) else {
                     // Nothing is moved (a `mv` with fewer than two operands,
                     // or a `-t` with none, fails before it touches anything).
                     return ExecDecision::Allow;
                 };
-                // A move unlinks each source from its place. A critical
-                // source is therefore refused for the same reason `rm` would
-                // be: `mv "$TMPDIR" elsewhere` removes `$TMPDIR` from where
-                // the session was told to find it.
-                for source in &moved.sources {
-                    let Some(target) = resolve_removal_target(&cwd, source) else {
-                        continue;
-                    };
-                    if let Some(criticality) = self.criticality(&target) {
-                        return ExecDecision::Deny {
-                            reason: format!(
-                                "{}: the source {} resolves to {} — {}, and moving it away \
-                                 removes it from its place as surely as a removal would",
-                                op.program(),
-                                String::from_utf8_lossy(source),
-                                target.display(),
-                                criticality.description()
-                            ),
-                        };
-                    }
+                let landing = |source: &[u8]| move_landing(&cwd, &moved, source);
+                if let Some(denial) = self.judge_move_sources(op, &cwd, &moved.sources, landing) {
+                    return denial;
                 }
                 self.judge_targets(op, &cwd, &move_destinations(&cwd, &moved))
             }
+            RemovalOp::Rename => {
+                // Two programs answer to `rename` (util-linux's
+                // `FROM TO FILE...`, the Perl one's `EXPRESSION FILE...`).
+                // Every word after the program name is judged as a move
+                // source, options and their values included: a program that
+                // stops reading options at its first operand takes a later
+                // `-e` or `-v` as a file name. The FROM, TO, expression and
+                // option words resolve inside the working directory and cost
+                // nothing. A word whose last component is `.` or `..` is
+                // skipped, since rename(2) never takes one away.
+                let parsed = parse_options(args, b"eE", &[]);
+                if let Some(option) = rename_option_not_known(&parsed) {
+                    return ExecDecision::Deny {
+                        reason: format!(
+                            "rename: {option} is not an option of either rename, so its \
+                             operands cannot be told apart; {RENAME_USE_MV}"
+                        ),
+                    };
+                }
+                let expression_by_option = rename_expression_by_option(args);
+                let files =
+                    parsed.operands.len().saturating_sub(usize::from(!expression_by_option));
+                if parsed.has_short(b'0') || parsed.has_long("null") || files == 0 {
+                    return ExecDecision::Deny {
+                        reason: format!(
+                            "rename: the names to rename would come from standard input, \
+                             which is not judged; {RENAME_USE_MV}"
+                        ),
+                    };
+                }
+                // A rename source outside the writable set is refused.
+                let words: Vec<Vec<u8>> = args
+                    .iter()
+                    .skip(1)
+                    .filter(|word| !names_dot_or_dot_dot(word))
+                    .cloned()
+                    .collect();
+                self.judge_move_sources(op, &cwd, &words, |_| None)
+                    .unwrap_or(ExecDecision::Allow)
+            }
+            RemovalOp::Rsync => {
+                let rsync = parse_rsync(args);
+                if let Some(detail) = rsync.unparsable {
+                    return ExecDecision::Deny {
+                        reason: format!(
+                            "rsync --remove-source-files: {detail}, so the paths it removes \
+                             cannot be judged"
+                        ),
+                    };
+                }
+                if rsync.daemon {
+                    return ExecDecision::Deny {
+                        reason: "rsync --daemon: a daemon takes its options and paths from its \
+                                 configuration and from the protocol, not from the command line"
+                            .to_string(),
+                    };
+                }
+                if rsync.server {
+                    return ExecDecision::Deny {
+                        reason: "rsync --server --remove-source-files: the far end of a \
+                                 transfer, whose operands are not judged"
+                            .to_string(),
+                    };
+                }
+                if rsync.option_after_operand {
+                    return ExecDecision::Deny {
+                        reason: format!(
+                            "rsync --remove-source-files: an option after an operand \
+                             {OPTIONS_FIRST}"
+                        ),
+                    };
+                }
+                if rsync.follows_links {
+                    // A followed link, at the top of a source or anywhere
+                    // inside it, leads to files the argv does not name.
+                    return ExecDecision::Deny {
+                        reason: "rsync --remove-source-files with a link-following option: \
+                                 the files the links lead to would be removed, and they are not \
+                                 judged"
+                            .to_string(),
+                    };
+                }
+                // rsync removes each source FILE once it is copied and leaves
+                // the directories: a source is a place things are removed
+                // inside, like a `find` start point its expression spares.
+                // One outside the writable set is refused wherever it is sent:
+                // `mv` is the tool that moves a file in.
+                for source in &rsync.local_sources {
+                    let Some(target) = resolve_removal_target(&cwd, source) else {
+                        continue;
+                    };
+                    if !self.may_write(&target) {
+                        return ExecDecision::Deny {
+                            reason: format!(
+                                "rsync: the source {} resolves to {}, outside the paths this \
+                                 session may write, and --remove-source-files may remove it; \
+                                 {RSYNC_USE_MV}",
+                                String::from_utf8_lossy(source),
+                                target.display()
+                            ),
+                        };
+                    }
+                    if let Some(denial) = self.judge_canary_subtree(op, source, &target) {
+                        return denial;
+                    }
+                }
+                ExecDecision::Allow
+            }
+            RemovalOp::GitRm | RemovalOp::GitMv => {
+                // One parse, shared with the shim, as for `git clean`.
+                let git = parse_git(args);
+                if git.pathspecs_from_file {
+                    return ExecDecision::Deny {
+                        reason: format!(
+                            "{}: --pathspec-from-file takes its paths from a file, so they \
+                             cannot be judged",
+                            op.program()
+                        ),
+                    };
+                }
+                // Pathspec magic (`:/x`, `:(top)x`) names paths from the top of
+                // the repository, which may lie above the working directory
+                // and outside the writable set; it is not read here.
+                if let Some(magic) = git.pathspecs.iter().find(|spec| spec.starts_with(b":")) {
+                    return ExecDecision::Deny {
+                        reason: format!(
+                            "{}: the pathspec {} uses pathspec magic, which is not judged",
+                            op.program(),
+                            String::from_utf8_lossy(magic)
+                        ),
+                    };
+                }
+                if git.config_may_move_the_tree {
+                    return ExecDecision::Deny {
+                        reason: format!(
+                            "{}: --config-env or -c core.worktree may name another working \
+                             tree, which is not judged",
+                            op.program()
+                        ),
+                    };
+                }
+                let (tree, base) = git_working_tree(&cwd, &git);
+                if !self.may_write(&tree) {
+                    return ExecDecision::Deny {
+                        reason: format!(
+                            "{} in {}, outside the paths this session may write",
+                            op.program(),
+                            tree.display()
+                        ),
+                    };
+                }
+                if op == RemovalOp::GitRm {
+                    for pathspec in &git.pathspecs {
+                        let Some(target) = resolve_removal_target(&base, pathspec) else {
+                            continue;
+                        };
+                        // git never removes the working tree's own top
+                        // directory, only what is under it.
+                        let denial = if target == tree {
+                            self.judge_canary_subtree(op, pathspec, &target)
+                        } else {
+                            self.judge_one(op, pathspec, &target)
+                        };
+                        if let Some(denial) = denial {
+                            return denial;
+                        }
+                    }
+                    return ExecDecision::Allow;
+                }
+                let operands = ParsedOptions {
+                    operands: git.pathspecs,
+                    ..ParsedOptions::default()
+                };
+                let Some(moved) = move_operands(&operands) else {
+                    return ExecDecision::Allow;
+                };
+                let landing = |source: &[u8]| move_landing(&base, &moved, source);
+                if let Some(denial) = self.judge_move_sources(op, &base, &moved.sources, landing) {
+                    return denial;
+                }
+                self.judge_targets(op, &base, &move_destinations(&base, &moved))
+            }
         }
+    }
+
+    /// Judge the paths a move takes away, each as a removal target in full:
+    /// a move unlinks its source from its place as surely as `rm` does. A
+    /// critical source is refused (`mv "$TMPDIR" elsewhere` removes
+    /// `$TMPDIR` from where the session was told to find it), and so is one
+    /// outside the paths the session may write (`mv ~/notes /tmp/` takes
+    /// `~/notes` away as `rm -rf ~/notes` would). `None`: every source may
+    /// go.
+    ///
+    /// A source outside the writable set may still be moved **into the
+    /// workspace**: that is how a session fetches an input it was pointed
+    /// at. `landing` says where each source ends up, resolved the way a
+    /// removal target is (so a workspace link that leads elsewhere does not
+    /// count as the workspace); `None` when that is not known, which never
+    /// counts as the workspace.
+    fn judge_move_sources(
+        &self,
+        op: RemovalOp,
+        cwd: &Path,
+        sources: &[Vec<u8>],
+        landing: impl Fn(&[u8]) -> Option<PathBuf>,
+    ) -> Option<ExecDecision> {
+        for source in sources {
+            let Some(target) = resolve_removal_target(cwd, source) else {
+                continue;
+            };
+            let spelled = String::from_utf8_lossy(source);
+            if let Some(criticality) = self.criticality(&target) {
+                return Some(ExecDecision::Deny {
+                    reason: format!(
+                        "{}: the source {} resolves to {} — {}, and moving it away removes it \
+                         from its place as surely as a removal would",
+                        op.program(),
+                        spelled,
+                        target.display(),
+                        criticality.description()
+                    ),
+                });
+            }
+            let into_workspace =
+                landing(source.as_slice()).is_some_and(|path| self.is_in_workspace(&path));
+            if !self.may_write(&target) && !into_workspace {
+                return Some(ExecDecision::Deny {
+                    reason: format!(
+                        "{}: the source {} resolves to {}, outside the paths this session may \
+                         write, and moving it anywhere but into the workspace removes it from \
+                         its place as surely as a removal would",
+                        op.program(),
+                        spelled,
+                        target.display()
+                    ),
+                });
+            }
+            let outside_kind = if self.may_write(&target) {
+                None
+            } else {
+                not_a_regular_file(&target)
+            };
+            if let Some(kind) = outside_kind {
+                return Some(ExecDecision::Deny {
+                    reason: format!(
+                        "{}: the source {} resolves to {}, outside the paths this session may \
+                         write, and it is {kind}: {NOT_A_REGULAR_FILE}",
+                        op.program(),
+                        spelled,
+                        target.display()
+                    ),
+                });
+            }
+        }
+        None
+    }
+
+    /// Is `path` inside the workspace, below its root, and not at or under a
+    /// mount point inside it (a mount there may be thrown away like the
+    /// temporary directory)?
+    fn is_in_workspace(&self, path: &Path) -> bool {
+        path != self.workspace_root.as_path()
+            && path.starts_with(&self.workspace_root)
+            && !self.workspace_mounts().any(|mount| path.starts_with(mount))
+    }
+
+    /// The mount points strictly inside the workspace.
+    fn workspace_mounts(&self) -> impl Iterator<Item = &PathBuf> {
+        self.mount_points.iter().filter(|mount| {
+            mount.as_path() != self.workspace_root.as_path()
+                && mount.starts_with(&self.workspace_root)
+        })
     }
 
     /// Judge every operand of one removal: the first refusal wins, so an
@@ -910,6 +1224,9 @@ impl RemovalPolicy {
     /// what they remove, so one that could take a canary with it is one
     /// aimed at the directory the canary lives in — the session's state
     /// directory, which is a writable root and refused as one.
+    ///
+    /// `rsync --remove-source-files` walks each source the same way, removing
+    /// every file under it once it is copied.
     ///
     /// `git clean -x`/`-d` walks as well, and is covered here for the same
     /// reason: it removes every untracked (and, with `-x`, ignored) path
@@ -977,6 +1294,168 @@ pub fn handle_exec_check_request(policy: &RemovalPolicy, request: &Request) -> O
         reason: decision.reason().unwrap_or_default().as_bytes().to_vec(),
         policy_version: policy.version,
     }))
+}
+
+/// The working tree a `git` command acts in, and the directory its
+/// pathspecs are taken from.
+///
+/// git changes into every `-C` in turn; the last `--work-tree` is the tree,
+/// a relative one taken from the directory the `-C`s lead to. Pathspecs are relative to that
+/// directory when it is inside the tree, and to the tree's top otherwise.
+/// Each resolves through its final component: git works inside them.
+fn git_working_tree(cwd: &Path, git: &GitInvocation) -> (PathBuf, PathBuf) {
+    let under = |base: &Path, directory: &[u8]| {
+        let raw = PathBuf::from(os_string_from_bytes(directory));
+        canonicalize_best_effort(&if raw.is_absolute() {
+            raw
+        } else {
+            base.join(raw)
+        })
+    };
+    let mut here = cwd.to_path_buf();
+    for directory in &git.chdirs {
+        here = under(&here, directory);
+    }
+    let Some(work_tree) = git.work_trees.last() else {
+        return (here.clone(), here);
+    };
+    let tree = under(&here, work_tree);
+    let base = if here.starts_with(&tree) {
+        here
+    } else {
+        tree.clone()
+    };
+    (tree, base)
+}
+
+/// Why an option word after an operand is refused, and what to do instead.
+const OPTIONS_FIRST: &str = "is a file name to a getopt that stops at the first operand \
+                             (POSIXLY_CORRECT, POSIX_ME_HARDER), so the paths the command acts \
+                             on cannot be read; put the options first";
+
+/// What a refused `rsync --remove-source-files` source names instead.
+const RSYNC_USE_MV: &str = "use mv to move a file in from there, which is judged";
+
+/// mv's long options, spelled in full (GNU coreutils 9.x). GNU getopt also
+/// takes any unique prefix of them, which differs between releases, so a
+/// long option not in this list, abbreviated or unknown, is refused.
+const MV_LONG_OPTIONS: &[&str] = &[
+    "backup",
+    "context",
+    "debug",
+    "exchange",
+    "force",
+    "help",
+    "interactive",
+    "no-clobber",
+    "no-copy",
+    "no-target-directory",
+    "strip-trailing-slashes",
+    "suffix",
+    "target-directory",
+    "update",
+    "verbose",
+    "version",
+];
+
+/// Why a source outside the writable set that is not a regular file is
+/// refused even when it lands in the workspace.
+const NOT_A_REGULAR_FILE: &str = "only a regular file may move into the workspace from there";
+
+/// What `path` itself is (not what a link at it leads to), when it is not a
+/// regular file.
+fn not_a_regular_file(path: &Path) -> Option<&'static str> {
+    match std::fs::symlink_metadata(path) {
+        Ok(facts) if facts.is_file() => None,
+        Ok(facts) if facts.is_dir() => Some("a directory"),
+        Ok(facts) if facts.file_type().is_symlink() => Some("a symbolic link"),
+        Ok(_) => Some("a device, FIFO or socket"),
+        Err(_) => Some("not found"),
+    }
+}
+
+/// Was an expression given with `-e`/`-E`? Only an option word that starts
+/// with the letter counts, before any `--` and never as another `-e`'s value:
+/// the Perl `rename` may read `-verbose` or `-filename` as a long option, so
+/// an `e` later in a word is no expression.
+fn rename_expression_by_option(args: &[Vec<u8>]) -> bool {
+    let mut words = args.iter().skip(1);
+    while let Some(word) = words.next() {
+        if word.as_slice() == b"--" {
+            return false;
+        }
+        let [b'-', cluster @ ..] = word.as_slice() else {
+            continue;
+        };
+        let Some(first) = cluster.first() else {
+            continue;
+        };
+        if *first == b'-' {
+            continue;
+        }
+        if matches!(*first, b'e' | b'E') {
+            return true;
+        }
+        let value_at = cluster.iter().position(|letter| matches!(*letter, b'e' | b'E'));
+        if value_at.is_some_and(|at| at + 1 == cluster.len()) {
+            // The next word is that letter's value, never an option.
+            words.next();
+        }
+    }
+    false
+}
+
+/// Does `word` name `.` or `..` as its last component (trailing slashes
+/// aside)? rename(2) never takes such a path away.
+fn names_dot_or_dot_dot(word: &[u8]) -> bool {
+    let end = word.iter().rposition(|byte| *byte != b'/').map_or(0, |at| at + 1);
+    let last = word[..end].rsplit(|byte| *byte == b'/').next().unwrap_or_default();
+    end > 0 && matches!(last, b"." | b"..")
+}
+
+/// What a refused `rename` is pointed to.
+const RENAME_USE_MV: &str = "use mv, which is judged";
+
+/// The short options either `rename` knows (util-linux: `-v -s -n -o -i -l
+/// -a -h -V`; the Perl one: `-v -0 -n -f -h -m -V -e -E -d`). `-u`, whose
+/// value is optional, is not among them: whether the next word is its value
+/// or an operand cannot be told.
+const RENAME_SHORT_OPTIONS: &[u8] = b"vsnoilahV0fmeEd";
+
+/// The long options either `rename` knows, spelled out in full: an
+/// abbreviation is not read.
+const RENAME_LONG_OPTIONS: &[&str] = &[
+    "verbose",
+    "symlink",
+    "no-act",
+    "no-overwrite",
+    "interactive",
+    "last",
+    "all",
+    "help",
+    "version",
+    "null",
+    "nono",
+    "force",
+    "man",
+    "filename",
+    "nopath",
+    "nofullpath",
+    "path",
+    "fullpath",
+];
+
+/// The first option neither `rename` knows, if any.
+fn rename_option_not_known(parsed: &ParsedOptions) -> Option<String> {
+    if let Some(letter) = parsed.short.iter().find(|letter| !RENAME_SHORT_OPTIONS.contains(letter))
+    {
+        return Some(format!("-{}", char::from(*letter)));
+    }
+    parsed
+        .long
+        .iter()
+        .find(|name| !RENAME_LONG_OPTIONS.iter().any(|known| known.as_bytes() == name.as_slice()))
+        .map(|name| format!("--{}", String::from_utf8_lossy(name)))
 }
 
 // ── Path resolution ───────────────────────────────────────────────────────
@@ -1082,11 +1561,12 @@ pub fn resolve_removal_target(cwd: &Path, operand: &[u8]) -> Option<PathBuf> {
     } else {
         cwd.join(raw)
     };
+    // Read from the bytes: `Path::components` drops a final `.`, so
+    // `link/.` would look like `link`.
+    let last = bytes.rsplit(|byte| *byte == b'/').next().unwrap_or_default();
     let names_a_directory = trailing_slash
-        || matches!(
-            joined.components().next_back(),
-            Some(Component::ParentDir) | Some(Component::CurDir) | Some(Component::RootDir)
-        );
+        || matches!(last, b"." | b"..")
+        || matches!(joined.components().next_back(), Some(Component::RootDir));
     Some(if names_a_directory {
         canonicalize_best_effort(&joined)
     } else {
@@ -1157,6 +1637,14 @@ struct ParsedOptions {
     /// Values of the options that take one, keyed by the option as spelled
     /// (`b"t"`, `b"target-directory"`).
     values: Vec<(Vec<u8>, Vec<u8>)>,
+    /// An option word, or `--`, came after an operand (before any earlier
+    /// `--`). getopt reads it as an option only while it permutes; with
+    /// `POSIXLY_CORRECT` or `POSIX_ME_HARDER` set, and on the BSDs, it stops
+    /// at the first operand and reads the word as a file name.
+    option_after_operand: bool,
+    /// Those words themselves, in order, for the tools that take no option
+    /// values and judge them as the file names they may be.
+    late_words: Vec<Vec<u8>>,
 }
 
 impl ParsedOptions {
@@ -1166,6 +1654,21 @@ impl ParsedOptions {
 
     fn has_long(&self, name: &str) -> bool {
         self.long.iter().any(|long| long == name.as_bytes())
+    }
+
+    /// Was `name` given as GNU getopt reads it: in full or as a non-empty
+    /// prefix? A prefix that is not unique is an error there, so reading it
+    /// as `name` costs nothing.
+    fn has_long_or_prefix(&self, name: &str) -> bool {
+        self.long
+            .iter()
+            .any(|long| !long.is_empty() && name.as_bytes().starts_with(long))
+    }
+
+    /// The operands and every word after the first of them: what a tool that
+    /// takes no option values may remove, whether its getopt permutes or not.
+    fn operands_and_late_words(&self) -> Vec<Vec<u8>> {
+        self.operands.iter().chain(&self.late_words).cloned().collect()
     }
 
     fn value(&self, name: &[u8]) -> Option<&[u8]> {
@@ -1189,6 +1692,11 @@ fn parse_options(args: &[Vec<u8>], short_values: &[u8], long_values: &[&str]) ->
         if only_operands {
             parsed.operands.push(word.clone());
             continue;
+        }
+        let is_option = word.starts_with(b"-") && word.len() > 1;
+        if is_option && !parsed.operands.is_empty() {
+            parsed.option_after_operand = true;
+            parsed.late_words.push(word.clone());
         }
         if word == b"--" {
             only_operands = true;
@@ -1285,6 +1793,26 @@ fn move_operands(parsed: &ParsedOptions) -> Option<MoveOperands> {
             })
         }
     }
+}
+
+/// Where `source` ends up when `moved` runs from `cwd`: the destination
+/// itself when the move replaces it, `DESTINATION/<name>` otherwise.
+/// Resolved like a removal target (the parent through every link, the final
+/// component left alone), so a destination named through a link lands where
+/// the link leads.
+fn move_landing(cwd: &Path, moved: &MoveOperands, source: &[u8]) -> Option<PathBuf> {
+    let replaces = moved.replaces_destination
+        || (!moved.destination_declared_a_directory
+            && !destination_is_a_directory(cwd, &moved.destination));
+    if replaces {
+        return resolve_removal_target(cwd, &moved.destination);
+    }
+    let mut under = moved.destination.clone();
+    if !under.ends_with(b"/") {
+        under.push(b'/');
+    }
+    under.extend_from_slice(basename_nonempty(source)?);
+    resolve_removal_target(cwd, &under)
 }
 
 /// The paths a `mv` would **replace** — the removal targets on its
@@ -2187,6 +2715,44 @@ mod tests {
                 workspace,
                 Expect::Deny("the session's workspace root"),
             ),
+            row(
+                "rmdir --par is --parents to getopt, which expands a unique prefix",
+                "rmdir",
+                &["rmdir", "--par", &in_workspace("build/a")],
+                workspace,
+                Expect::Deny("the session's workspace root"),
+            ),
+            // A word after the first operand is a file name where getopt
+            // stops at the first operand (POSIXLY_CORRECT, the BSDs), so it
+            // is judged as one, in the directory the command runs in.
+            row(
+                "rm: a word after an operand, a file in the directory rm runs in",
+                "rm",
+                &["rm", &in_workspace("build.log"), "-f"],
+                &tree.foreign,
+                Expect::Deny("outside the paths this session may write"),
+            ),
+            row(
+                "rm: a word after an operand, in the workspace",
+                "rm",
+                &["rm", "build.log", "-f"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "rmdir: a word after an operand, a directory where rmdir runs",
+                "rmdir",
+                &["rmdir", &in_workspace("build/a"), "-v"],
+                &tree.foreign,
+                Expect::Deny("outside the paths this session may write"),
+            ),
+            row(
+                "rm --no-pres is --no-preserve-root to getopt",
+                "rm",
+                &["rm", "-rf", "--no-pres", &in_workspace("build")],
+                workspace,
+                Expect::Deny("rm --no-preserve-root"),
+            ),
             // ── unlink, shred ────────────────────────────────────────────
             row(
                 "unlink inside the workspace",
@@ -2203,11 +2769,26 @@ mod tests {
                 Expect::Deny("outside the paths this session may write"),
             ),
             row(
+                "unlink: a word after an operand, a file where unlink runs",
+                "unlink",
+                &["unlink", &in_workspace("file"), "-v"],
+                &tree.foreign,
+                Expect::Deny("outside the paths this session may write"),
+            ),
+            row(
                 "shred's -n takes a value, which is not an operand",
                 "shred",
                 &["shred", "-n", "3", &in_workspace("file")],
                 workspace,
                 Expect::Allow,
+            ),
+            row(
+                "shred: an option after an operand, whose value is a file where getopt \
+                 stops at the first operand",
+                "shred",
+                &["shred", "-u", &in_workspace("file"), "-n", &foreign_file],
+                workspace,
+                Expect::Deny("put the options first"),
             ),
             row(
                 "shred outside the workspace",
@@ -2424,6 +3005,13 @@ mod tests {
                 "git clean -xdf run in an ancestor of the workspace",
                 "git",
                 &["git", "clean", "-xdf"],
+                outside,
+                Expect::Deny("outside the paths this session may write"),
+            ),
+            row(
+                "git's dashed git-clean, run in an ancestor of the workspace",
+                "/usr/libexec/git-core/git-clean",
+                &["git-clean", "-xdf"],
                 outside,
                 Expect::Deny("outside the paths this session may write"),
             ),
@@ -4050,6 +4638,11 @@ mod tests {
             fs::create_dir_all(directory).expect("create directory");
         }
         fs::write(tree.workspace.join("build.log"), b"x").expect("build.log");
+        fs::write(tree.home.join("Documents").join("report.pdf"), b"x").expect("report");
+        // A link to a directory outside every writable root, for the rows
+        // that move a link rather than what it leads to.
+        std::os::unix::fs::symlink(&tree.foreign, tree.workspace.join("link-to-foreign"))
+            .expect("foreign link");
         // A link to the session's own temporary directory, for the rows that
         // ask what a move or a walk does to a *link* to a critical path.
         std::os::unix::fs::symlink(&tmpdir, tree.workspace.join("link-to-tmpdir"))
@@ -4076,6 +4669,13 @@ mod tests {
         })
         .with_writable_root(Path::new("/run/user/1000"))
         .with_mount_points([&tree.mount]);
+        // The rows that expect "outside the paths this session may write"
+        // need the test tree to be outside every writable root itself.
+        assert!(
+            !policy.may_write(&tree.foreign),
+            "the test tree is under a writable root ({}); set TMPDIR elsewhere",
+            tree.foreign.display()
+        );
         MoveTree {
             tree,
             policy,
@@ -4111,6 +4711,1076 @@ mod tests {
             failures.len(),
             rows.len(),
             failures.join("\n")
+        );
+    }
+
+    /// The phrase every refusal of a path outside the writable set carries.
+    const OUTSIDE_WRITABLE: &str = "outside the paths this session may write";
+    const NOT_REGULAR: &str = "only a regular file may move into the workspace";
+    const NOT_SPELLED_OUT: &str = "is not one of mv's long options spelled in full";
+
+    /// A move takes its source from its place as surely as `rm` does, so a
+    /// source outside the paths the session may write is refused, as `rm`
+    /// of it would be, unless it moves into the workspace: that is how a
+    /// session fetches an input it was pointed at. Where it lands is judged
+    /// after resolution, so a workspace link to the temporary directory does
+    /// not count. A move inside the writable set, and a move of a link that
+    /// leads out of it, stay allowed.
+    #[test]
+    fn a_move_source_outside_the_writable_set_is_refused_like_its_removal() {
+        let session = move_tree();
+        let tree = &session.tree;
+        let workspace = &tree.workspace;
+        let in_workspace = |relative: &str| workspace.join(relative).display().to_string();
+        let foreign_file = tree.foreign.join("file").display().to_string();
+        let report = tree.home.join("Documents").join("report.pdf");
+        let tmp = session.tmpdir.display().to_string();
+        let scratch = tree.scratch.display().to_string();
+        let tool_cache = session.tool_cache.display().to_string();
+        // A link outside the writable set to a regular file: the source is
+        // the link itself, which is not a regular file.
+        let foreign_link = tree.foreign.join("link-to-file");
+        std::os::unix::fs::symlink(tree.foreign.join("file"), &foreign_link).expect("foreign link");
+        let foreign_link_to_file = foreign_link.display().to_string();
+
+        check_rows(
+            &session.policy,
+            &[
+                row(
+                    "rm of the file is refused, and was before",
+                    "rm",
+                    &["rm", &foreign_file],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                // ── out of place, and not into the workspace: refused ──
+                row(
+                    "mv of the same file to the session's temporary directory",
+                    "mv",
+                    &["mv", &foreign_file, &tmp],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "into a scratch directory, writable but not the workspace",
+                    "mv",
+                    &["mv", &foreign_file, &scratch],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "into the tool cache",
+                    "mv",
+                    &["mv", &foreign_file, &tool_cache],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "into a workspace link that leads to the temporary directory",
+                    "mv",
+                    &["mv", &foreign_file, &in_workspace("link-to-tmpdir")],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "to a new name under that link",
+                    "mv",
+                    &["mv", &foreign_file, &in_workspace("link-to-tmpdir/renamed")],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "mv -t names the destination; the source is still judged",
+                    "mv",
+                    &["mv", "-t", &tmp, &in_workspace("build.log"), &foreign_file],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "a relative source that climbs out of the workspace, moved elsewhere",
+                    "mv",
+                    &["mv", "../foreign/file", &tmp],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "through a link with a trailing slash: what the link leads to",
+                    "mv",
+                    &[
+                        "mv",
+                        &format!("{}/", in_workspace("link-to-foreign")),
+                        &scratch,
+                    ],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "a critical source is refused even into the workspace",
+                    "mv",
+                    &["mv", &tree.home.display().to_string(), &in_workspace("h")],
+                    workspace,
+                    Expect::Deny("the user's home directory"),
+                ),
+                row(
+                    "into a mount point inside the workspace",
+                    "mv",
+                    &["mv", &report.display().to_string(), &in_workspace("mnt/")],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                // ── into the workspace: fetching an input, allowed ──────
+                row(
+                    "mv of a file in the home directory into the workspace",
+                    "mv",
+                    &["mv", &report.display().to_string(), &in_workspace("r.pdf")],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "into a workspace directory with -t",
+                    "mv",
+                    &["mv", "-t", &in_workspace("build"), &foreign_file],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "a relative source into the working directory",
+                    "mv",
+                    &["mv", "../foreign/file", "x"],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "a whole directory, through a trailing slash, to a new workspace name",
+                    "mv",
+                    &[
+                        "mv",
+                        &format!("{}/", in_workspace("link-to-foreign")),
+                        "fetched",
+                    ],
+                    workspace,
+                    Expect::Deny(NOT_REGULAR),
+                ),
+                row(
+                    "an abbreviated --target-directory, which GNU getopt accepts",
+                    "mv",
+                    &[
+                        "mv",
+                        &format!("--target={tmp}"),
+                        &foreign_file,
+                        &in_workspace("d"),
+                    ],
+                    workspace,
+                    Expect::Deny(NOT_SPELLED_OUT),
+                ),
+                row(
+                    "an abbreviated long option given its value as the next word",
+                    "mv",
+                    &["mv", "--target", &tmp, &foreign_file, &in_workspace("d")],
+                    workspace,
+                    Expect::Deny(NOT_SPELLED_OUT),
+                ),
+                row(
+                    "a long option mv does not have",
+                    "mv",
+                    &["mv", "--no-such-option", &foreign_file, &in_workspace("d")],
+                    workspace,
+                    Expect::Deny(NOT_SPELLED_OUT),
+                ),
+                row(
+                    "an option after an operand, a file name where getopt stops there",
+                    "mv",
+                    &[
+                        "mv",
+                        &foreign_file,
+                        &format!("--target-directory={}", workspace.display()),
+                        &tmp,
+                    ],
+                    workspace,
+                    Expect::Deny("put the options first"),
+                ),
+                row(
+                    "a `--` after an operand, a file name where getopt stops there",
+                    "mv",
+                    &["mv", &in_workspace("build.log"), "--", &in_workspace("x")],
+                    workspace,
+                    Expect::Deny("put the options first"),
+                ),
+                row(
+                    "a word after `--` that starts with a dash is an operand",
+                    "mv",
+                    &[
+                        "mv",
+                        "--",
+                        &in_workspace("build.log"),
+                        &in_workspace("-renamed"),
+                    ],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "--target-directory spelled in full",
+                    "mv",
+                    &[
+                        "mv",
+                        &format!("--target-directory={}", workspace.display()),
+                        &foreign_file,
+                    ],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "a long option spelled in full, inside the workspace",
+                    "mv",
+                    &[
+                        "mv",
+                        "--verbose",
+                        &in_workspace("build.log"),
+                        &in_workspace("b.log"),
+                    ],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "a link outside the writable set to a regular file: the link is judged",
+                    "mv",
+                    &["mv", &foreign_link_to_file, &in_workspace("l")],
+                    workspace,
+                    Expect::Deny("it is a symbolic link: only a regular file may move"),
+                ),
+                row(
+                    "a directory in the home directory, into the workspace",
+                    "mv",
+                    &[
+                        "mv",
+                        &tree.home.join("Documents").display().to_string(),
+                        &in_workspace("d"),
+                    ],
+                    workspace,
+                    Expect::Deny(NOT_REGULAR),
+                ),
+                // ── inside the writable set, and links: allowed ─────────
+                row(
+                    "a move inside the workspace",
+                    "mv",
+                    &[
+                        "mv",
+                        &in_workspace("build.log"),
+                        &in_workspace("build/b.log"),
+                    ],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "a move from the workspace to the session's temporary directory",
+                    "mv",
+                    &["mv", &in_workspace("build.log"), &tmp],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "a move of the link itself, which leads out of the writable set",
+                    "mv",
+                    &[
+                        "mv",
+                        &in_workspace("link-to-foreign"),
+                        &in_workspace("moved"),
+                    ],
+                    workspace,
+                    Expect::Allow,
+                ),
+            ],
+        );
+
+        // A device outside the writable set. The host's mount table is left
+        // out, because a sandbox often binds its device nodes in, and a
+        // mount point is refused for that reason first.
+        let without_mounts = session.policy.clone().with_mount_points(Vec::<PathBuf>::new());
+        check_rows(
+            &without_mounts,
+            &[row(
+                "a device outside the writable set",
+                "mv",
+                &["mv", "/dev/null", &in_workspace("n")],
+                workspace,
+                Expect::Deny("it is a device, FIFO or socket: only a regular file may move"),
+            )],
+        );
+    }
+
+    /// `rename` takes away every file it renames. Every operand of either
+    /// program's form is judged as a move source: the FROM, TO or expression
+    /// words resolve inside the working directory and cost nothing, and a
+    /// file outside the writable set is refused. Names that would come from
+    /// standard input, and an option neither program knows, are refused.
+    #[test]
+    fn rename_is_judged_on_every_operand_it_may_take_away() {
+        const FROM_STDIN: &str = "would come from standard input";
+        const NOT_KNOWN: &str = "is not an option of either rename";
+        let session = move_tree();
+        let tree = &session.tree;
+        let workspace = &tree.workspace;
+        let foreign_file = tree.foreign.join("file").display().to_string();
+        let report = tree.home.join("Documents").join("report.pdf").display().to_string();
+        let into_workspace = workspace.join("r.pdf").display().to_string();
+        // Absolute words in the workspace, for a row whose working directory
+        // is outside the writable set.
+        let expression = workspace.join("s").display().to_string();
+        let build_log = workspace.join("build.log").display().to_string();
+
+        check_rows(
+            &session.policy,
+            &[
+                // ── workspace files, under both programs' forms ──────────
+                row(
+                    "util-linux's FROM TO FILE",
+                    "/usr/bin/rename",
+                    &["rename", ".log", ".txt", "build.log"],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "the Perl EXPRESSION FILE",
+                    "/usr/bin/rename",
+                    &["rename", "s/\\.log$/.txt/", "build.log"],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "the Perl expression given with -e",
+                    "/usr/bin/rename",
+                    &["rename", "-e", "s/log/txt/", "build.log"],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "rename.ul",
+                    "/usr/bin/rename.ul",
+                    &["rename.ul", ".log", ".txt", "build.log"],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "perl-rename",
+                    "/usr/bin/perl-rename",
+                    &["perl-rename", "-v", "s/log/txt/", "build.log"],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "a file named through ./, as a glob gives it",
+                    "/usr/bin/rename",
+                    &["rename", "a", "b", "./build/a"],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "behind a wrapper",
+                    "env",
+                    &["env", "rename", ".log", ".txt", "build.log"],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "the program named by its absolute path, as an exec gives it",
+                    "/usr/bin/rename",
+                    &["/usr/bin/rename", ".log", ".txt", "build.log"],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "`.` as FROM: rename(2) never takes a `.` away",
+                    "/usr/bin/rename",
+                    &["rename", ".", "_", "a.tar.gz"],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "`.` as TO",
+                    "/usr/bin/rename",
+                    &["rename", "_", ".", "a_tar.gz"],
+                    workspace,
+                    Expect::Allow,
+                ),
+                // ── an operand outside the writable set ──────────────────
+                row(
+                    "a file outside the writable set, util-linux's form",
+                    "/usr/bin/rename",
+                    &["rename", "file", "kept", &foreign_file],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "a file outside the writable set, under rename.ul",
+                    "/usr/bin/rename.ul",
+                    &["rename.ul", "file", "kept", &foreign_file],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "a file outside the writable set, the Perl form",
+                    "/usr/bin/prename",
+                    &["prename", "s/file/kept/", &foreign_file],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "a file outside the writable set, renamed into the workspace",
+                    "/usr/bin/rename",
+                    &["rename", &report, &into_workspace, &report],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "a file after the first operand, where an option is read only \
+                     by a parser that permutes",
+                    "/usr/bin/rename.ul",
+                    &["rename.ul", "a", "b", "build.log", "-e", &foreign_file],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "an option word, which names a file when options stop at the \
+                     first operand, in a working directory outside the writable set",
+                    "/usr/bin/rename",
+                    &["rename", &expression, &build_log, "-v"],
+                    &tree.foreign,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                // ── names from standard input ────────────────────────────
+                row(
+                    "an expression and no file",
+                    "/usr/bin/rename",
+                    &["rename", "s/a/b/"],
+                    workspace,
+                    Expect::Deny(FROM_STDIN),
+                ),
+                row(
+                    "-e and no file",
+                    "/usr/bin/rename",
+                    &["rename", "-e", "s/a/b/"],
+                    workspace,
+                    Expect::Deny(FROM_STDIN),
+                ),
+                row(
+                    "-verbose, which the Perl one may read as --verbose",
+                    "/usr/bin/rename",
+                    &["rename", "-verbose", "s/^/x/"],
+                    workspace,
+                    Expect::Deny(FROM_STDIN),
+                ),
+                row(
+                    "-filename, read the same way",
+                    "/usr/bin/rename",
+                    &["rename", "-filename", "s/a/b/"],
+                    workspace,
+                    Expect::Deny(FROM_STDIN),
+                ),
+                row(
+                    "a word after `--` that starts with -e is the expression",
+                    "/usr/bin/rename",
+                    &["rename", "-verbose", "--", "-es/a/b/"],
+                    workspace,
+                    Expect::Deny(FROM_STDIN),
+                ),
+                row(
+                    "-0 reads NUL-separated names",
+                    "/usr/bin/rename",
+                    &["rename", "-0", "s/a/b/", "build.log"],
+                    workspace,
+                    Expect::Deny(FROM_STDIN),
+                ),
+                // ── operands that cannot be told apart ───────────────────
+                row(
+                    "-u, whose value is optional",
+                    "/usr/bin/rename",
+                    &["rename", "-u", "s/a/b/", "build.log"],
+                    workspace,
+                    Expect::Deny(NOT_KNOWN),
+                ),
+                row(
+                    "an abbreviated long option",
+                    "/usr/bin/rename",
+                    &["rename", "--al", "l", "L", "build.log"],
+                    workspace,
+                    Expect::Deny(NOT_KNOWN),
+                ),
+            ],
+        );
+    }
+
+    /// A source that ends in `.` names what a link leads to, not the link:
+    /// `Path::components` drops that `.`, so it is read from the bytes.
+    #[test]
+    fn a_final_dot_names_what_a_link_leads_to() {
+        let session = move_tree();
+        let workspace = &session.tree.workspace;
+        check_rows(
+            &session.policy,
+            &[
+                row(
+                    "rsync empties what the link leads to",
+                    "rsync",
+                    &[
+                        "rsync",
+                        "-a",
+                        "--remove-source-files",
+                        "link-to-foreign/.",
+                        "out",
+                    ],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "find deletes under what the link leads to",
+                    "find",
+                    &["find", "link-to-foreign/.", "-delete"],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "mv moves what the link leads to",
+                    "mv",
+                    &["mv", "link-to-foreign/.", "fetched"],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "the working directory's own `.` stays inside it",
+                    "rsync",
+                    &["rsync", "-a", "--remove-source-files", "./.", "out"],
+                    workspace,
+                    Expect::Allow,
+                ),
+            ],
+        );
+    }
+
+    /// `rsync --remove-source-files` removes each local source file once it
+    /// is copied and leaves the directories, so a source is judged by the
+    /// write test (one outside the writable set is refused wherever it is
+    /// sent; `mv` moves a file in) and by the canary rule for the tree it
+    /// walks. Without the option it copies, and is not in the class. A
+    /// link-following option, `--server`, `--daemon` and an option after an
+    /// operand are refused: the files removed are then not the ones the argv
+    /// names.
+    #[test]
+    fn rsync_removing_its_sources_is_judged_on_them() {
+        const LINK_FOLLOWING: &str = "with a link-following option";
+        const USE_MV: &str = "use mv to move a file in from there";
+        let session = move_tree();
+        let tree = &session.tree;
+        let workspace = &tree.workspace;
+        let in_workspace = |relative: &str| workspace.join(relative).display().to_string();
+        let foreign = format!("{}/", tree.foreign.display());
+        let home = format!("{}/", tree.home.display());
+        let tmp = format!("{}/", session.tmpdir.display());
+        let state_dir = format!("{}/", session.state_dir.display());
+        let out = in_workspace("out");
+        let foreign_file = tree.foreign.join("file");
+        // A copy the receiver finds up to date (same size and mtime): rsync
+        // removes such a source without writing it.
+        let landing = workspace.join("landing");
+        fs::create_dir_all(&landing).expect("landing");
+        fs::copy(&foreign_file, landing.join("file")).expect("copy");
+        let mtime = fs::metadata(&foreign_file).and_then(|facts| facts.modified()).expect("mtime");
+        fs::File::options()
+            .write(true)
+            .open(landing.join("file"))
+            .and_then(|file| file.set_modified(mtime))
+            .expect("set mtime");
+        let foreign_file = foreign_file.display().to_string();
+        let landing = format!("{}/", landing.display());
+
+        check_rows(
+            &session.policy,
+            &[
+                row(
+                    "a source outside the writable set",
+                    "rsync",
+                    &["rsync", "-a", "--remove-source-files", &foreign, &out],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "the home directory, emptied file by file",
+                    "rsync",
+                    &["rsync", "-a", "--remove-source-files", &home, &out],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "the second source is the one outside",
+                    "rsync",
+                    &[
+                        "rsync",
+                        "--remove-source-files",
+                        "build.log",
+                        &foreign,
+                        &out,
+                    ],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "-L follows links, so the files removed are not the ones named",
+                    "rsync",
+                    &[
+                        "rsync",
+                        "-aL",
+                        "--remove-source-files",
+                        "link-to-foreign",
+                        &out,
+                    ],
+                    workspace,
+                    Expect::Deny(LINK_FOLLOWING),
+                ),
+                row(
+                    "-k (--copy-dirlinks) follows directory links",
+                    "rsync",
+                    &[
+                        "rsync",
+                        "-rk",
+                        "--remove-source-files",
+                        "link-to-foreign",
+                        &out,
+                    ],
+                    workspace,
+                    Expect::Deny(LINK_FOLLOWING),
+                ),
+                row(
+                    "--copy-unsafe-links follows links inside a source",
+                    "rsync",
+                    &[
+                        "rsync",
+                        "-a",
+                        "--copy-unsafe-links",
+                        "--remove-source-files",
+                        "build",
+                        &out,
+                    ],
+                    workspace,
+                    Expect::Deny(LINK_FOLLOWING),
+                ),
+                row(
+                    "the far end of a transfer, which a local -e command can run here",
+                    "rsync",
+                    &[
+                        "rsync",
+                        "--server",
+                        "--sender",
+                        "-logDtpre.iLsfxC",
+                        "--remove-source-files",
+                        ".",
+                        &foreign,
+                    ],
+                    workspace,
+                    Expect::Deny("--server"),
+                ),
+                row(
+                    "a tree that holds the canary",
+                    "rsync",
+                    &["rsync", "-a", "--remove-source-files", &state_dir, &out],
+                    workspace,
+                    Expect::Deny("the session's enforcement-self-test canary"),
+                ),
+                row(
+                    "the paths come from a file",
+                    "rsync",
+                    &[
+                        "rsync",
+                        "--remove-source-files",
+                        "--files-from=list",
+                        "/",
+                        &out,
+                    ],
+                    workspace,
+                    Expect::Deny("--files-from"),
+                ),
+                // ── allowed ─────────────────────────────────────────────
+                row(
+                    "the same source without --remove-source-files is a copy",
+                    "rsync",
+                    &["rsync", "-a", &foreign, &out],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "the session's temporary directory, emptied into the workspace",
+                    "rsync",
+                    &["rsync", "-a", "--remove-source-files", &tmp, &out],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "a dry run removes nothing",
+                    "rsync",
+                    &["rsync", "-an", "--remove-source-files", &foreign, &out],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "-K (--keep-dirlinks) acts on the receiving side",
+                    "rsync",
+                    &["rsync", "-aK", "--remove-source-files", &tmp, &out],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "a link that is not followed is moved as a link",
+                    "rsync",
+                    &[
+                        "rsync",
+                        "-a",
+                        "--remove-source-files",
+                        "link-to-foreign",
+                        &out,
+                    ],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "a remote source is not this host's",
+                    "rsync",
+                    &["rsync", "-a", "--remove-source-files", "host:/etc/", &out],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "a regular file outside the writable set, into the workspace",
+                    "rsync",
+                    &["rsync", "--remove-source-files", &foreign_file, &out],
+                    workspace,
+                    Expect::Deny(USE_MV),
+                ),
+                row(
+                    "into a workspace directory that holds an up-to-date copy",
+                    "rsync",
+                    &[
+                        "rsync",
+                        "-a",
+                        "--remove-source-files",
+                        &foreign_file,
+                        &landing,
+                    ],
+                    workspace,
+                    Expect::Deny(USE_MV),
+                ),
+                row(
+                    "a dry run after an operand, a source where popt stops there",
+                    "rsync",
+                    &["rsync", "--remove-source-files", &foreign_file, "-n", &out],
+                    workspace,
+                    Expect::Deny("put the options first"),
+                ),
+                row(
+                    "an option after an operand, a source where popt stops there",
+                    "rsync",
+                    &[
+                        "rsync",
+                        "--remove-source-files",
+                        "build.log",
+                        "-e",
+                        &foreign_file,
+                        &out,
+                    ],
+                    workspace,
+                    Expect::Deny("put the options first"),
+                ),
+                row(
+                    "a daemon over a remote shell, its options in the protocol",
+                    "rsync",
+                    &["rsync", "--server", "--daemon", "."],
+                    workspace,
+                    Expect::Deny("rsync --daemon"),
+                ),
+                row(
+                    "a daemon started directly",
+                    "rsync",
+                    &["rsync", "--daemon", "--no-detach"],
+                    workspace,
+                    Expect::Deny("rsync --daemon"),
+                ),
+            ],
+        );
+    }
+
+    /// `git rm` is judged like `rm`: the working tree it acts in must be one
+    /// the session may write, and each pathspec is a removal target there.
+    #[test]
+    fn git_rm_is_judged_like_rm() {
+        let session = move_tree();
+        let tree = &session.tree;
+        let workspace = &tree.workspace;
+        let foreign = tree.foreign.display().to_string();
+
+        check_rows(
+            &session.policy,
+            &[
+                row(
+                    "a pathspec outside the writable set",
+                    "git",
+                    &["git", "rm", "../foreign/file"],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "a working tree outside the writable set",
+                    "git",
+                    &["git", "-C", &foreign, "rm", "file"],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "git's dashed builtin, run from its exec path",
+                    "/usr/libexec/git-core/git-rm",
+                    &["git-rm", "../foreign/file"],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "--pathspec-fr is --pathspec-from-file to git",
+                    "git",
+                    &["git", "rm", "--pathspec-fr=list"],
+                    workspace,
+                    Expect::Deny("--pathspec-from-file"),
+                ),
+                row(
+                    "--pathspec-from-file takes the next word, so -n is its file",
+                    "git",
+                    &["git", "rm", "--pathspec-from-file", "-n"],
+                    workspace,
+                    Expect::Deny("--pathspec-from-file"),
+                ),
+                row(
+                    "after --end-of-options, -n is a pathspec and not a dry run",
+                    "git",
+                    &["git", "rm", "--end-of-options", "-n", "../foreign/file"],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "the dashed builtin on a workspace file",
+                    "/usr/libexec/git-core/git-rm",
+                    &["git-rm", "build.log"],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "--work-tree outside the writable set",
+                    "git",
+                    &["git", &format!("--work-tree={foreign}"), "rm", "-r", "."],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "--work-tree is taken from where the -Cs lead, not composed",
+                    "git",
+                    &["git", "--work-tree=sub", "-C", "..", "rm", "-f", "file"],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "the last --work-tree is the tree",
+                    "git",
+                    &[
+                        "git",
+                        "--work-tree=build",
+                        "--work-tree=../foreign",
+                        "rm",
+                        "file",
+                    ],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "-c core.worktree may move the tree",
+                    "git",
+                    &[
+                        "git",
+                        "-c",
+                        &format!("core.worktree={foreign}"),
+                        "rm",
+                        "file",
+                    ],
+                    workspace,
+                    Expect::Deny("-c core.worktree"),
+                ),
+                row(
+                    "git clean is held to the same rule",
+                    "git",
+                    &["git", "-c", "core.worktree=elsewhere", "clean", "-xdf"],
+                    workspace,
+                    Expect::Deny("-c core.worktree"),
+                ),
+                row(
+                    "--config-env takes the tree from the environment",
+                    "git",
+                    &["git", "--config-env=core.worktree=W", "rm", "file"],
+                    workspace,
+                    Expect::Deny("--config-env"),
+                ),
+                row(
+                    "--no-cached undoes --cached",
+                    "git",
+                    &["git", "rm", "--cached", "--no-cached", "../foreign/file"],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "--no-dry (an abbreviation) undoes -n",
+                    "git",
+                    &["git", "rm", "-n", "--no-dry", "../foreign/file"],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "--attr-source takes a value, so rm is still the subcommand",
+                    "git",
+                    &["git", "--attr-source", "HEAD", "rm", "../foreign/file"],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "pathspec magic from the top of the repository",
+                    "git",
+                    &["git", "rm", ":/file"],
+                    workspace,
+                    Expect::Deny("pathspec magic"),
+                ),
+                row(
+                    "the pathspecs come from a file",
+                    "git",
+                    &["git", "rm", "--pathspec-from-file=list"],
+                    workspace,
+                    Expect::Deny("--pathspec-from-file"),
+                ),
+                // ── allowed ─────────────────────────────────────────────
+                row(
+                    "a file in the workspace",
+                    "git",
+                    &["git", "rm", "build.log"],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "git rm -r . never removes the working tree's own top",
+                    "git",
+                    &["git", "rm", "-r", "."],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "--cached touches the index only",
+                    "git",
+                    &["git", "rm", "--cached", "../foreign/file"],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "a dry run removes nothing",
+                    "git",
+                    &["git", "rm", "-n", "../foreign/file"],
+                    workspace,
+                    Expect::Allow,
+                ),
+            ],
+        );
+    }
+
+    /// `git mv` is judged like `mv`, in the working tree it acts in: on the
+    /// sources it takes away, by where they land, and on the destination it
+    /// would replace.
+    #[test]
+    fn git_mv_is_judged_like_mv() {
+        let session = move_tree();
+        let tree = &session.tree;
+        let workspace = &tree.workspace;
+        let foreign = tree.foreign.display().to_string();
+        let scratch = tree.scratch.display().to_string();
+
+        check_rows(
+            &session.policy,
+            &[
+                row(
+                    "a source outside the writable set, moved out of the workspace",
+                    "git",
+                    &["git", "mv", "../foreign/file", &scratch],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "a destination outside the writable set",
+                    "git",
+                    &["git", "mv", "build.log", "/usr"],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "a destination that replaces a critical path",
+                    "git",
+                    &["git", "mv", "-f", "build.log", "/new-top-level-ah"],
+                    workspace,
+                    Expect::Deny("a top-level path"),
+                ),
+                row(
+                    "--no-dry-run undoes -n",
+                    "git",
+                    &[
+                        "git",
+                        "mv",
+                        "-n",
+                        "--no-dry-run",
+                        "../foreign/file",
+                        &scratch,
+                    ],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "git's dashed git-mv, run from its exec path",
+                    "/usr/libexec/git-core/git-mv",
+                    &["git-mv", "../foreign/file", &scratch],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "a working tree outside the writable set",
+                    "git",
+                    &["git", "-C", &foreign, "mv", "file", "renamed"],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                // ── allowed ─────────────────────────────────────────────
+                row(
+                    "a move inside the workspace",
+                    "git",
+                    &["git", "mv", "build.log", "build/"],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "a source outside the writable set, moved into the working tree",
+                    "git",
+                    &["git", "mv", "../foreign/file", "file-here"],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "a move of the link itself",
+                    "git",
+                    &["git", "mv", "link-to-foreign", "moved-link"],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "a dry run moves nothing",
+                    "git",
+                    &["git", "mv", "-n", "../foreign/file", "x"],
+                    workspace,
+                    Expect::Allow,
+                ),
+            ],
         );
     }
 

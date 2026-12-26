@@ -5,6 +5,7 @@ last_updated: 2026-11-21
 ---
 
 <!-- cspell:words rmtree execl execle execlp chdirs claudecode plutil cowork vetos unlinkat rmdirat namei SONAME hwcaps wordexp machinectl zmodload toybox distrobox -->
+<!-- cspell:words POSIXLY dirlinks getopt mqueue newgrp popt popt's rpmnew rpmsave -->
 
 # Third-Party Agent Safety Prompts
 
@@ -149,13 +150,24 @@ protocol.
 
 The first policy covers removal: `rm`, `rmdir`, `unlink`, `find … -delete`,
 `find … -exec rm`, `git clean` with `-x`/`-d` outside the workspace, `shred`,
-and `mv` — whose **destination** would replace a critical path, and whose
-**source** is one. A `git clean` carrying `-n`/`--dry-run` is **not** in the
+and the tools that take a path away by moving it: `mv`, `rename`,
+`rsync --remove-source-files` (and `rsync --daemon`, refused), `git rm` and
+`git mv`.
+A move's **destination** is refused when it would replace a critical path, and
+its **source** is judged as a removal target: one that is critical is refused,
+and so is one outside the paths the session may write unless it is a regular
+file that an `mv` or `git mv` takes into the workspace. `rsync` without
+`--remove-source-files` takes nothing away from its sources, and
+`git rm --cached` touches only the index; neither is in the class. A
+`git clean` carrying
+`-n`/`--dry-run` is **not** in the
 class at all: it prints what it would remove and removes nothing, so asking
 about it buys nothing and refusing it refuses the one spelling a careful
 session uses to look before it leaps. Paths are judged
 after resolution: absolute paths, `..`, symlinks (`realpath` of the parent,
-not of the link itself), bind and mount points, and `--no-preserve-root`.
+not of the link itself, unless the operand ends in `/`, `/.` or `/..`, which
+name what the link leads to), bind and mount points, and
+`--no-preserve-root`.
 One class of operand resolves differently, and must: a path the tool
 **follows** rather than removes — a `find -L`/`-H`/`-follow` start point, the
 directory `git -C` or `--work-tree` chdirs into — resolves through its final
@@ -219,7 +231,12 @@ binaries `busybox` and `toybox`, whose first argument names the applet they
 run in their own process. The class is then
 decided by the **wrapped** command and the operands judged are the wrapped
 command's, so `env rm -rf /` is an `rm` of `/` and
-`find X -exec env rm -rf {} \;` is a `find … -exec rm`.
+`find X -exec env rm -rf {} \;` is a `find … -exec rm`. Each wrapper's options
+are read as the wrapper reads them, up to its first non-option: an option whose
+value is optional takes one only after `=` or attached (`env --block-signal`,
+`xargs -i`, `-l`, `--replace`, `--eof`, `--max-lines`), so the next word is
+the command; an option the walk does not know makes the chain unreadable, and
+it is refused.
 
 The Linux **dynamic linker** is on the list too, and it is the one wrapper
 whose payload never reaches a second exec: `ld-linux-x86-64.so.2 /bin/rm -rf
@@ -297,8 +314,20 @@ So there is **one parser per tool**, in the crate both sides already depend on
 parse for its own question. For `git` that is the subcommand, the directories
 `-C`/`--work-tree` name, whether `-x`/`-X`/`-d`/`--directories` makes the clean
 remove anything, whether `-n`/`--dry-run` makes it a dry run, the `-e` patterns
-and the pathspecs. For `find` it is the leading flags, the start points, where
-the expression begins, which tokens take a value, and which actions remove.
+and the pathspecs; the `-C` directories apart from the `--work-tree` values,
+and whether `--config-env` or `-c core.worktree` is given; for `git rm` and
+`git mv` it is also `--cached` and `--pathspec-from-file`.
+The last of an option and its negation wins (`--no-cached`, `--no-dry-run`,
+in any unique prefix), as in git. git expands a unique prefix of any long
+option, so `--exc PATTERN` is `--exclude` and `--pathspec-fr FILE` is
+`--pathspec-from-file`, each with its value, and `--end-of-options` ends the
+options as `--` does. For `find` it is the leading flags, the
+start points, where the expression begins, which tokens take a value, and
+which actions remove. For `rsync` it is whether `--remove-source-files` is
+given, whether it is a dry run, whether links are followed, whether it is
+the `--server` end, which options take a value, the operands, which of them
+are local, and whether `--files-from` or `--read-batch` takes the paths from
+somewhere else.
 
 What is **shared is the language**: what the command line says. What stays with
 the server is the **policy**: whether a path is critical, whether the session
@@ -327,12 +356,19 @@ the pattern — so the value is consumed even when it looks like an option
 terminator, which is why `git clean -xdfe -- <path>` leaves `<path>` a
 pathspec.
 
-`rm`, `rmdir`, `unlink`, `shred` and `mv` are **not** split and get no shared
-parser. The shim classifies these five by basename alone — every `rm` is worth
-asking about, whatever its arguments — so only the server ever parses them and
-there is nothing to drift. `find` and `git` are the only two tools whose class
-membership depends on what the arguments say, which is exactly why they were
-the two that drifted.
+`rm`, `rmdir`, `unlink`, `shred`, `mv` and `rename` are **not** split and get
+no shared parser. The shim classifies these six by basename alone — every `rm`
+is worth asking about, whatever its arguments — so only the server ever parses
+them and there is nothing to drift. `find`, `git` and `rsync` are the tools
+whose class membership depends on what the arguments say, which is why they
+are parsed in the shared crate.
+
+`rm`, `rmdir` and `unlink` take no option values, so a word after the first
+operand is judged as a target as well as read as an option: it is an option
+to a getopt that permutes and a file name to one that stops at the first
+operand (`POSIXLY_CORRECT`, `POSIX_ME_HARDER`, the BSDs). A long option is
+read as GNU getopt reads it, a unique prefix included: `rm --no-pres` is
+`--no-preserve-root` and `rmdir --par` is `--parents`.
 
 The shim is a `cdylib` preloaded into every process, so the shared parse is
 weighed rather than assumed. It adds no dependency — the crate was already
@@ -475,15 +511,109 @@ temporary directory and used to be refused. Whether a destination is a
 directory is read from the filesystem at verdict time, the same resolution
 every other operand here already depends on.
 
-A `mv` is judged on its **sources** as well. A move unlinks each source from
-its place as surely as a removal does: `mv "$TMPDIR" elsewhere` and
-`mv <workspace-root> x` take the place the session was given to work in and
-put it somewhere else, and both were **allowed** while only destinations were
-judged. A source that is critical is refused. It resolves by the rule every
-removal target resolves by — `realpath` of the parent, final component left
-alone — so `mv link-to-home elsewhere` moves the _link_ and stays allowed,
-while `mv link-to-home/ elsewhere` names what the link leads to and is
-refused.
+A `mv` is judged on its **sources** as well. A move unlinks each source from its
+place as surely as a removal does: `mv "$TMPDIR" elsewhere` and `mv
+<workspace-root> x` take the place the session was given to work in and put it
+somewhere else. A source is judged as a removal target: one that is critical is
+refused wherever it goes, and one outside the paths the session may write is
+refused unless it is a **regular file** that lands in the **workspace**,
+because anywhere else the move takes it from its place exactly as `rm` would.
+`mv ~/Documents/report.pdf
+./r.pdf` is allowed (the exception below); `mv ~/notes /tmp/`, or into a scratch
+directory or a tool cache, is refused for the reason `rm -rf ~/notes` is, and
+the session's private `/tmp` being discarded at its end is what would make that
+move a deletion. Where a source lands is the destination itself when the move
+replaces it, and `DESTINATION/<name>` when it moves into a directory, resolved
+like a removal target, so `mv ~/notes ./link-to-tmp/` (a workspace link that
+leads to `/tmp`) lands in `/tmp` and is refused. A place at or under a mount
+point inside the workspace is not the workspace, because what is mounted there
+may be thrown away like `/tmp`. The source resolves by the rule every removal
+target resolves by — `realpath` of the parent, final component left alone — so
+`mv link-to-home elsewhere` moves the _link_ and stays allowed, while `mv
+link-to-home/ elsewhere` names what the link leads to and is refused. A move
+whose source and destination are both inside the paths the session may write —
+within the workspace, or from the workspace to its temporary directory — is
+unaffected. A long option is read only when it is spelled in full as one of
+`mv`'s own (`--target-directory`, `--no-target-directory`, …): `mv` also takes
+any unique abbreviation, which differs between releases, so an abbreviated or
+unknown long option (`mv --target=DIR …`) is refused. Options come before the
+operands, for `mv` and for `shred` (whose `-n` and `-s` take a value): an
+option word or a `--` after the first operand (and before any earlier `--`)
+is refused, because a getopt that stops at the first operand
+(`POSIXLY_CORRECT`, `POSIX_ME_HARDER`, the BSDs) reads it as a file name.
+
+**`rename`.** Every word after the program name is judged as a move source,
+under each name it is installed as (`rename`, `rename.ul`, `perl-rename`,
+`prename`, `file-rename`).
+Two programs answer to the name and read their arguments differently
+(util-linux: `rename FROM TO FILE…`; the Perl one: `rename EXPRESSION FILE…`
+or `rename -e EXPRESSION FILE…`), so the `FROM`, `TO` and expression words
+are judged too, which costs nothing when they resolve inside the working
+directory: `rename .log .txt *.log` and `rename 's/\.log$/.txt/' *.log` are
+allowed, and a file outside the writable set is refused. Option words and
+their values are judged as well, because a program that stops reading
+options at its first operand takes a later `-e` or `-v` as a file name. A
+word whose last component is `.` or `..` is skipped: rename(2) never takes
+one away. Refused, with
+`mv` named instead, because the operands are not all on the command line or
+cannot be told apart: names read from standard input (`-0`/`--null`, or no
+file operand, `-e` and `-E` counting only as the first letter of an option
+word before any `--`, since the Perl one may read
+`-verbose` as `--verbose`), `-u` (whose value is optional), and any option
+neither program lists, abbreviations included.
+A `rename` source outside the paths the session may write is refused.
+
+**`rsync --remove-source-files`.** Each **local** source is taken away file by
+file, and directories stay. A source is therefore judged by the write test (one
+outside the paths the session may write is refused wherever it is sent; `mv`
+moves a file in) and by the canary rule for the tree it walks, and by those
+two alone: `rsync -a --remove-source-files "$TMPDIR"/ out/` empties the
+session's temporary directory into `out/` and leaves the directory itself in
+place. A source is remote when it names a host (`host:path`, `host::module`,
+`rsync://…`; a word that starts with the colon names none, and is local), and is
+not this session's to judge. A command line whose removals are not the paths its
+argv names is refused:
+
+- one that takes its paths from somewhere else (`--files-from`,
+  `--read-batch`);
+- one that follows links (`-L`/`--copy-links`, `-k`/`--copy-dirlinks`,
+  `--copy-unsafe-links`), at the top of a source or anywhere inside it, so
+  the files removed are the ones the links lead to (`-K`/`--keep-dirlinks`
+  acts on the receiving side and is not one of them);
+- the `--server` end of a transfer. Another `rsync` starts it, and with an
+  `-e` that names a local command it runs on this host, with operands that
+  are not a command line's sources and destination;
+- `--daemon`, in any form (`rsync --server --daemon .` over a remote shell
+  among them): a daemon takes its options and paths from its configuration
+  and from the protocol;
+- one with an option word or a `--` after its first operand (before any
+  earlier `--`), which
+  rsync reads as a source when it stops at the first operand
+  (`POSIXLY_CORRECT`, `POSIX_ME_HARDER`).
+
+A `-n`/`--dry-run` before the first operand removes nothing and is not in the
+class. One after an operand is a source where rsync stops at the first
+operand, so the command stays in the class and is refused as above.
+
+**`git rm` and `git mv`.** The working tree they act in must be one the session
+may write, as for `git clean`. It is found by git's own rule: git changes into
+every `-C` in turn, and the last `--work-tree` is the tree, a relative one taken
+from the directory the `-C`s lead to. Their operands are judged as `rm` and `mv`
+operands, taken from that directory when it is inside the tree and from the
+tree's top otherwise: every `git rm` pathspec as a removal target, every
+`git mv` source as a move source, landing as an `mv` source does, and the
+`git mv` destination as a `mv` destination.
+A `git rm` pathspec naming the working tree itself (`git rm -r .`) removes what
+is under it and never the tree's top, so it is judged only by the canary rule.
+Refused, because the paths they act on are not the ones the argv names:
+`--pathspec-from-file`, a pathspec with pathspec magic (`:/x`, `:(top)x`, which
+name paths from the top of the repository; a file name that starts with `:` is
+refused with them), and `--config-env` or `-c core.worktree`, which may name
+another working tree (`git clean` refuses these too). `git rm --cached` and a
+`-n`/`--dry-run` of either are not in the class. git's dashed builtins
+(`git-rm`, `git-mv` and `git-clean`, as found under `git --exec-path`) are
+the subcommands they name, chosen as git chooses them, by `argv[0]`, and are
+judged as those.
 
 **`git clean`.** Its operands are **pathspecs**, and its `-e`/`--exclude`
 values are not operands at all. An exclusion is a pattern, matched the way a
@@ -600,19 +730,25 @@ allow:
   above is the one place the repository itself is judged on something other
   than the write test, and it is the whole tree it walks, not that
   directory's own criticality;
-- an `mv` **source** is judged for criticality only, and not against the
-  writable set, where a destination is judged against both. That is looser
-  than "a removal outside the paths the session may write is denied" read
-  literally, and `mv ~/Documents/report.pdf ./r.pdf` is allowed where
-  `rm ~/Documents/report.pdf` is refused. The reason is what the two commands
-  are for: moving a file **in** from outside the writable set is ordinary
-  work — fetching an input the session was pointed at — and a write test on
-  sources would refuse it, which is the halt this whole section exists to
-  avoid. A `mv` is a removal only from the source's point of view, and the
-  thing worth protecting there is the fixed set of critical paths, which this
-  bullet's rule does protect. The looseness is real and is stated here rather
-  than argued away: a session can relocate a file it may not delete. It
-  cannot relocate a critical one, and it still cannot delete either;
+- an `mv` **source** outside the paths the session may write is allowed
+  when it is a **regular file** and the move takes it **into the
+  workspace**, and refused anywhere else:
+  `mv ~/Documents/report.pdf ./r.pdf` is allowed where
+  `rm ~/Documents/report.pdf` is refused, while `mv ~/notes /tmp/`, or into a
+  scratch directory or a tool cache, is refused as `rm -rf ~/notes` is. The
+  reason is what the two commands are for: moving a file in from outside the
+  writable set is ordinary work — fetching an input the session was pointed
+  at — and a write test on every source would refuse it, which is the halt
+  this whole section exists to avoid. Anywhere but the workspace the file
+  leaves the user's sight: a private `/tmp` is discarded at the session's
+  end, and a scratch directory or a cache is not where anyone looks for it.
+  A file moved in is workspace content from then on. A critical file is never
+  moved in, and no file outside the writable set is removed in place. A
+  directory is never moved in
+  from outside (`mv ~/.ssh ./s` is refused): fetching an input is a file's
+  work, and a whole tree moved in takes far more than an input. Paths are
+  judged as they are at verdict time. `rsync --remove-source-files` never
+  moves a file in from outside: `mv` does;
 - a `find … -delete` whose expression spares its start point is refused all
   the same whenever this policy cannot **prove** that it does, and the proof
   it will make is narrow on purpose (above): `-maxdepth 0`, a bare `-depth`,

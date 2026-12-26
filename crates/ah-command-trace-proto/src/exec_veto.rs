@@ -146,6 +146,17 @@ pub enum RemovalOp {
     GitClean,
     /// `mv`: the last operand is the destination, which the move replaces.
     Mv,
+    /// `rename`: every word after the program name may name a path the rename
+    /// takes away.
+    Rename,
+    /// `rsync` carrying `--remove-source-files`: each local source is removed
+    /// file by file once it is copied.
+    Rsync,
+    /// `git rm` that is neither `--cached` nor a dry run: the pathspecs are
+    /// removed from the working tree.
+    GitRm,
+    /// `git mv` that is not a dry run: a move inside the working tree.
+    GitMv,
 }
 
 impl RemovalOp {
@@ -160,6 +171,10 @@ impl RemovalOp {
             Self::Find => "find",
             Self::GitClean => "git clean",
             Self::Mv => "mv",
+            Self::Rename => "rename",
+            Self::Rsync => "rsync",
+            Self::GitRm => "git rm",
+            Self::GitMv => "git mv",
         }
     }
 }
@@ -223,7 +238,23 @@ impl Classified {
 fn tool_named(name: &[u8]) -> bool {
     matches!(
         name,
-        b"rm" | b"rmdir" | b"unlink" | b"shred" | b"mv" | b"find" | b"bfs" | b"git"
+        b"rm"
+            | b"rmdir"
+            | b"unlink"
+            | b"shred"
+            | b"mv"
+            | b"rename"
+            | b"perl-rename"
+            | b"prename"
+            | b"file-rename"
+            | b"rename.ul"
+            | b"rsync"
+            | b"find"
+            | b"bfs"
+            | b"git"
+            | b"git-rm"
+            | b"git-mv"
+            | b"git-clean"
     )
 }
 
@@ -240,15 +271,41 @@ fn classify_tool(name: &[u8], args: &[Vec<u8>], index: usize) -> Option<Classifi
         b"unlink" => RemovalOp::Unlink,
         b"shred" => RemovalOp::Shred,
         b"mv" => RemovalOp::Mv,
+        b"rename" | b"perl-rename" | b"prename" | b"file-rename" | b"rename.ul" => {
+            RemovalOp::Rename
+        }
+        b"rsync" => {
+            let rsync = parse_rsync(own_argv);
+            // A dry run counts only when every option comes first: a `-n`
+            // after an operand is a source to popt when it stops at the
+            // first operand.
+            let dry_run = rsync.dry_run && !rsync.option_after_operand;
+            return (rsync.daemon || (rsync.removes_sources && !dry_run)).then_some(
+                Classified::Removal {
+                    op: RemovalOp::Rsync,
+                    argv_offset: index,
+                },
+            );
+        }
         b"find" | b"bfs" => {
             return parse_find(own_argv).might_remove().then_some(Classified::Removal {
                 op: RemovalOp::Find,
                 argv_offset: index,
             });
         }
-        b"git" => {
-            return parse_git(own_argv).is_destructive_clean().then_some(Classified::Removal {
-                op: RemovalOp::GitClean,
+        b"git" | b"git-rm" | b"git-mv" | b"git-clean" => {
+            let git = parse_git(own_argv);
+            let op = if git.is_destructive_clean() {
+                RemovalOp::GitClean
+            } else if git.is_removing_rm() {
+                RemovalOp::GitRm
+            } else if git.is_moving_mv() {
+                RemovalOp::GitMv
+            } else {
+                return None;
+            };
+            return Some(Classified::Removal {
+                op,
                 argv_offset: index,
             });
         }
@@ -513,10 +570,12 @@ fn long_option(wrapper: Wrapper, name: &[u8]) -> OptionArity {
             Wrapper::Env,
             b"--ignore-environment" | b"--null" | b"--debug" | b"--version" | b"--help",
         ) => OptionArity::Flag,
-        (
-            Wrapper::Env,
-            b"--unset" | b"--chdir" | b"--block-signal" | b"--default-signal" | b"--ignore-signal",
-        ) => OptionArity::Value,
+        // A value only after `=` (`--block-signal[=SIG]`): the next word is
+        // the command.
+        (Wrapper::Env, b"--block-signal" | b"--default-signal" | b"--ignore-signal") => {
+            OptionArity::Flag
+        }
+        (Wrapper::Env, b"--unset" | b"--chdir") => OptionArity::Value,
         // The command lives inside the string, so nothing here can see it.
         (Wrapper::Env, b"--split-string") => OptionArity::Opaque,
         (Wrapper::Nice | Wrapper::Ionice, b"--adjustment") => OptionArity::Value,
@@ -530,13 +589,13 @@ fn long_option(wrapper: Wrapper, name: &[u8]) -> OptionArity {
             b"--null" | b"--no-run-if-empty" | b"--interactive" | b"--open-tty" | b"--verbose"
             | b"--exit" | b"--show-limits",
         ) => OptionArity::Flag,
+        // A value only after `=` (`--replace[=R]`, `--eof[=E]`,
+        // `--max-lines[=N]`): the next word is the command.
+        (Wrapper::Xargs, b"--eof" | b"--replace" | b"--max-lines") => OptionArity::Flag,
         (
             Wrapper::Xargs,
             b"--arg-file"
             | b"--delimiter"
-            | b"--eof"
-            | b"--replace"
-            | b"--max-lines"
             | b"--max-args"
             | b"--max-procs"
             | b"--max-chars"
@@ -582,6 +641,11 @@ fn short_options(wrapper: Wrapper, cluster: &[u8]) -> OptionArity {
     let mut rest = cluster;
     while let Some((flag, tail)) = rest.split_first() {
         rest = tail;
+        // xargs's `-i[R]` and `-l[N]` take a value only attached: the rest
+        // of the cluster is that value, and the next word is the command.
+        if wrapper == Wrapper::Xargs && matches!(flag, b'i' | b'l') {
+            return OptionArity::Flag;
+        }
         match short_option(wrapper, *flag) {
             OptionArity::Flag => {}
             // The value is the remainder of the cluster when there is one,
@@ -611,7 +675,7 @@ fn short_option(wrapper: Wrapper, flag: u8) -> OptionArity {
         (Wrapper::Timeout, b'k' | b's') => OptionArity::Value,
         (Wrapper::Timeout, b'f' | b'v') => OptionArity::Flag,
         (Wrapper::Xargs, b'0' | b'p' | b'r' | b't' | b'x') => OptionArity::Flag,
-        (Wrapper::Xargs, b'a' | b'd' | b'E' | b'I' | b'i' | b'L' | b'l' | b'n' | b'P' | b's') => {
+        (Wrapper::Xargs, b'a' | b'd' | b'E' | b'I' | b'L' | b'n' | b'P' | b's') => {
             OptionArity::Value
         }
         (Wrapper::Sudo, b'b' | b'E' | b'H' | b'K' | b'k' | b'n' | b'A' | b'l' | b'S' | b'v') => {
@@ -776,6 +840,17 @@ pub struct GitInvocation {
     /// among them: on its own it leaves the working tree where the process
     /// already is.
     pub directories: Vec<Vec<u8>>,
+    /// The `-C` directories alone, in order: git changes into each in turn.
+    pub chdirs: Vec<Vec<u8>>,
+    /// The `--work-tree` values, in both spellings and in order. The last one
+    /// given is the working tree, a relative one taken from the directory the
+    /// `-C`s lead to; it does not compose with the one before.
+    pub work_trees: Vec<Vec<u8>>,
+    /// The command line sets configuration that may move the working tree
+    /// where the argv does not show it: `--config-env` (a value from the
+    /// environment), or `-c core.worktree=…`, which git may or may not honour
+    /// from the command line.
+    pub config_may_move_the_tree: bool,
     /// `-x`, `-X`, `-d` or `--directories` on the subcommand: a `clean`
     /// carrying one of these really removes something.
     ///
@@ -795,8 +870,16 @@ pub struct GitInvocation {
     /// cluster or a pathspec is exactly the drift this type exists to stop.
     pub excludes: Vec<Vec<u8>>,
     /// The subcommand's operands: for `clean`, the pathspecs it limits the
-    /// removal to. Everything after a `--` is one, whatever it looks like.
+    /// removal to; for `rm`, the pathspecs it removes; for `mv`, its sources
+    /// and, last, its destination. Everything after a `--` is one, whatever
+    /// it looks like.
     pub pathspecs: Vec<Vec<u8>>,
+    /// `--cached`: a `git rm` that removes from the index only and leaves
+    /// the working tree alone.
+    pub cached: bool,
+    /// `--pathspec-from-file`, in either spelling: the pathspecs are read
+    /// from a file, so they are not in the argv.
+    pub pathspecs_from_file: bool,
 }
 
 impl GitInvocation {
@@ -809,12 +892,56 @@ impl GitInvocation {
     pub fn is_destructive_clean(&self) -> bool {
         self.subcommand.as_deref() == Some(b"clean".as_slice()) && self.removes && !self.dry_run
     }
+
+    /// Is this a `git rm` that removes from the working tree? `--cached`
+    /// touches the index only, and a dry run removes nothing.
+    #[must_use]
+    pub fn is_removing_rm(&self) -> bool {
+        self.subcommand.as_deref() == Some(b"rm".as_slice()) && !self.cached && !self.dry_run
+    }
+
+    /// Is this a `git mv` that moves something? A dry run moves nothing.
+    #[must_use]
+    pub fn is_moving_mv(&self) -> bool {
+        self.subcommand.as_deref() == Some(b"mv".as_slice()) && !self.dry_run
+    }
 }
 
 /// `--work-tree=DIR`, the spelling that carries its value.
 const WORK_TREE_EQUALS: &[u8] = b"--work-tree=";
-/// `--exclude=PATTERN`, likewise.
-const EXCLUDE_EQUALS: &[u8] = b"--exclude=";
+
+/// Is `word` the long option `name` as git reads it: `--` and the name or a
+/// non-empty prefix of it, with or without `=VALUE`? git expands a unique
+/// prefix; one that is not unique is an error there, so reading it as `name`
+/// costs nothing.
+fn git_long_option(word: &[u8], name: &[u8]) -> bool {
+    let Some(body) = word.strip_prefix(b"--") else {
+        return false;
+    };
+    let spelled = body.split(|byte| *byte == b'=').next().unwrap_or_default();
+    !spelled.is_empty() && name.starts_with(spelled)
+}
+
+/// The value a git long option carries after its `=`, if it does.
+fn git_attached_value(word: &[u8]) -> Option<&[u8]> {
+    word.iter().position(|byte| *byte == b'=').map(|equals| &word[equals + 1..])
+}
+
+/// Is `word` a spelling of the negated option `negated` (`--no-…`): the
+/// whole option or a prefix of it that is longer than `--no-`?
+fn is_negation_of(word: &[u8], negated: &[u8]) -> bool {
+    word.len() > b"--no-".len() && negated.starts_with(word)
+}
+
+/// Does this `-c` setting set `core.worktree` (the key is case-insensitive,
+/// with or without a value)?
+fn sets_core_worktree(setting: &[u8]) -> bool {
+    let key = match setting.iter().position(|byte| *byte == b'=') {
+        Some(equals) => &setting[..equals],
+        None => setting,
+    };
+    key.eq_ignore_ascii_case(b"core.worktree")
+}
 
 /// Read a `git` command line. `args` is the git command's own argv,
 /// `argv[0]` included — `args[argv_offset..]` where a wrapper was stepped
@@ -824,24 +951,59 @@ pub fn parse_git(args: &[Vec<u8>]) -> GitInvocation {
     let mut parsed = GitInvocation::default();
     let mut words = args.iter().skip(1);
 
+    // A dashed builtin (`git-rm`, run from `git --exec-path`) is its
+    // subcommand already, and takes no global options.
+    let program = args.first().map_or(&b""[..], |word| basename(word));
+    if let Some(subcommand) = program.strip_prefix(b"git-") {
+        if matches!(subcommand, b"rm" | b"mv" | b"clean") {
+            parsed.subcommand = Some(subcommand.to_vec());
+        }
+    }
+
     // ── The global options, up to and including the subcommand ──────────
-    while let Some(word) = words.next() {
-        match word.as_slice() {
-            b"-C" | b"--work-tree" => {
-                if let Some(directory) = words.next() {
-                    parsed.directories.push(directory.clone());
+    if parsed.subcommand.is_none() {
+        while let Some(word) = words.next() {
+            match word.as_slice() {
+                b"-C" => {
+                    if let Some(directory) = words.next() {
+                        parsed.directories.push(directory.clone());
+                        parsed.chdirs.push(directory.clone());
+                    }
                 }
-            }
-            b"-c" | b"--git-dir" | b"--namespace" | b"--exec-path" => {
-                let _ = words.next();
-            }
-            word if word.starts_with(WORK_TREE_EQUALS) => {
-                parsed.directories.push(word[WORK_TREE_EQUALS.len()..].to_vec());
-            }
-            word if word.starts_with(b"-") => {}
-            word => {
-                parsed.subcommand = Some(word.to_vec());
-                break;
+                b"--work-tree" => {
+                    if let Some(directory) = words.next() {
+                        parsed.directories.push(directory.clone());
+                        parsed.work_trees.push(directory.clone());
+                    }
+                }
+                b"-c" => {
+                    if let Some(setting) = words.next() {
+                        if sets_core_worktree(setting) {
+                            parsed.config_may_move_the_tree = true;
+                        }
+                    }
+                }
+                b"--config-env" => {
+                    parsed.config_may_move_the_tree = true;
+                    let _ = words.next();
+                }
+                word if word.starts_with(b"--config-env=") => {
+                    parsed.config_may_move_the_tree = true
+                }
+                b"--git-dir" | b"--namespace" | b"--exec-path" | b"--attr-source"
+                | b"--super-prefix" => {
+                    let _ = words.next();
+                }
+                word if word.starts_with(WORK_TREE_EQUALS) => {
+                    let tree = word[WORK_TREE_EQUALS.len()..].to_vec();
+                    parsed.directories.push(tree.clone());
+                    parsed.work_trees.push(tree);
+                }
+                word if word.starts_with(b"-") => {}
+                word => {
+                    parsed.subcommand = Some(word.to_vec());
+                    break;
+                }
             }
         }
     }
@@ -860,16 +1022,30 @@ pub fn parse_git(args: &[Vec<u8>]) -> GitInvocation {
         match word {
             // Operands follow, and a pathspec is never read as a flag: a
             // `git clean -xdf -- -n` is a clean of a path called `-n`.
-            b"--" => only_operands = true,
+            b"--" | b"--end-of-options" => only_operands = true,
             b"--directories" => parsed.removes = true,
             b"--dry-run" => parsed.dry_run = true,
-            b"--exclude" => {
-                if let Some(pattern) = words.next() {
-                    parsed.excludes.push(pattern.clone());
-                }
+            b"--cached" => parsed.cached = true,
+            // git's options can be negated and abbreviated, and the last one
+            // given wins: `--no-cached` and `--no-dry-run`, in any unique
+            // prefix, undo what came before them.
+            word if is_negation_of(word, b"--no-cached") => parsed.cached = false,
+            word if is_negation_of(word, b"--no-dry-run") => parsed.dry_run = false,
+            // The two long options that take a value, in any prefix git
+            // expands, and with the value in the next word when it is not
+            // attached: `--exc -n` excludes `-n`, it is not a dry run.
+            word if git_long_option(word, b"exclude") => {
+                let pattern = match git_attached_value(word) {
+                    Some(attached) => Some(attached.to_vec()),
+                    None => words.next().cloned(),
+                };
+                parsed.excludes.extend(pattern);
             }
-            word if word.starts_with(EXCLUDE_EQUALS) => {
-                parsed.excludes.push(word[EXCLUDE_EQUALS.len()..].to_vec());
+            word if git_long_option(word, b"pathspec-from-file") => {
+                parsed.pathspecs_from_file = true;
+                if git_attached_value(word).is_none() {
+                    let _list_file = words.next();
+                }
             }
             word if word.starts_with(b"--") => {}
             // A short cluster, read left to right. `-e` takes a value — the
@@ -900,6 +1076,218 @@ pub fn parse_git(args: &[Vec<u8>]) -> GitInvocation {
             word if word.starts_with(b"-") => {}
             word => parsed.pathspecs.push(word.to_vec()),
         }
+    }
+    parsed
+}
+
+/// An `rsync` command line, read once for both sides of the veto.
+///
+/// The shim reads [`Self::removes_sources`]; the server judges
+/// [`Self::local_sources`] and refuses what [`Self::unparsable`] names.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RsyncInvocation {
+    /// `--remove-source-files` (or its old spelling `--remove-sent-files`)
+    /// before any `--`: each source file is removed once it is copied.
+    pub removes_sources: bool,
+    /// `-L`/`--copy-links`, `-k`/`--copy-dirlinks` or
+    /// `--copy-unsafe-links`: links are followed, at the top of a source and
+    /// anywhere inside it, and the files removed are the ones they lead to.
+    pub follows_links: bool,
+    /// `-n`/`--dry-run`: nothing is transferred, so nothing is removed.
+    pub dry_run: bool,
+    /// `--server`: the far end of a transfer another `rsync` started, whose
+    /// operands are not the sources and destination of a command line (with
+    /// `-e` naming a local command, that end runs on this host).
+    pub server: bool,
+    /// `--daemon`, in any form: a daemon takes its options and paths from its
+    /// configuration and from the protocol, never from this argv. Over a
+    /// remote shell it runs as `rsync --server --daemon .`.
+    pub daemon: bool,
+    /// An option word, or `--`, came after an operand (before any earlier
+    /// `--`). popt reads it as an option only while it permutes; with
+    /// `POSIXLY_CORRECT` or `POSIX_ME_HARDER` set it stops at the first
+    /// operand and reads the word as a source. A dry run then counts only
+    /// when it comes first.
+    pub option_after_operand: bool,
+    /// The operands, in order: the sources, then the destination.
+    pub operands: Vec<Vec<u8>>,
+    /// The sources on this host: every operand but the last, without the
+    /// remote ones ([`is_remote_rsync_operand`]). Empty when there is one
+    /// operand, which only lists and moves nothing.
+    pub local_sources: Vec<Vec<u8>>,
+    /// Why the paths this command removes are not all in the argv:
+    /// `--files-from` names them in a file, and `--read-batch` replays a
+    /// recorded transfer.
+    pub unparsable: Option<&'static str>,
+}
+
+/// The `rsync` short options that take a value: `-e COMMAND`, `-T DIR`,
+/// `-B SIZE`, `-M OPTION`, `-f RULE` and `-@ SECONDS`. Only options that
+/// really take one are listed: a word wrongly read as a value would be a
+/// source the policy never sees, while an unlisted option's value read as an
+/// operand is only one more path judged.
+const RSYNC_SHORT_VALUES: &[u8] = b"eTBMf@";
+
+/// The `rsync` long options that take a value as the next word (rsync 3.4;
+/// `--name=value` is always read as one word). Listed by the same rule as
+/// [`RSYNC_SHORT_VALUES`].
+const RSYNC_LONG_VALUES: &[&[u8]] = &[
+    b"address",
+    b"backup-dir",
+    b"block-size",
+    b"bwlimit",
+    b"cc",
+    b"checksum-choice",
+    b"checksum-seed",
+    b"chmod",
+    b"chown",
+    b"compare-dest",
+    b"compress-choice",
+    b"compress-level",
+    b"contimeout",
+    b"copy-as",
+    b"copy-dest",
+    b"debug",
+    b"early-input",
+    b"exclude",
+    b"exclude-from",
+    b"files-from",
+    b"filter",
+    b"groupmap",
+    b"iconv",
+    b"include",
+    b"include-from",
+    b"info",
+    b"link-dest",
+    b"log-file",
+    b"log-file-format",
+    b"log-format",
+    b"max-alloc",
+    b"max-delete",
+    b"max-size",
+    b"min-size",
+    b"modify-window",
+    b"only-write-batch",
+    b"out-format",
+    b"outbuf",
+    b"partial-dir",
+    b"password-file",
+    b"port",
+    b"protocol",
+    b"read-batch",
+    b"remote-option",
+    b"rsh",
+    b"rsync-path",
+    b"skip-compress",
+    b"sockopts",
+    b"stop-after",
+    b"stop-at",
+    b"suffix",
+    b"temp-dir",
+    b"timeout",
+    b"usermap",
+    b"write-batch",
+    b"zc",
+];
+
+/// Is this `rsync` operand on another host? rsync reads `host:path`,
+/// `host::module` and `rsync://host/…` as remote, and a word is one when a
+/// colon comes before its first slash; `./a:b` and `/a:b` are local files.
+/// A word that starts with the colon names no host and is judged as local.
+#[must_use]
+pub fn is_remote_rsync_operand(operand: &[u8]) -> bool {
+    if operand.starts_with(b"rsync://") {
+        return true;
+    }
+    if operand.starts_with(b":") {
+        return false;
+    }
+    let colon = operand.iter().position(|byte| *byte == b':');
+    let slash = operand.iter().position(|byte| *byte == b'/');
+    match (colon, slash) {
+        (Some(colon), Some(slash)) => colon < slash,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
+/// Read an `rsync` command line. `args` is rsync's own argv, `argv[0]`
+/// included.
+#[must_use]
+pub fn parse_rsync(args: &[Vec<u8>]) -> RsyncInvocation {
+    let mut parsed = RsyncInvocation::default();
+    let mut words = args.iter().skip(1);
+    let mut only_operands = false;
+    while let Some(word) = words.next() {
+        let word = word.as_slice();
+        if only_operands {
+            parsed.operands.push(word.to_vec());
+            continue;
+        }
+        if word == b"--" {
+            parsed.option_after_operand |= !parsed.operands.is_empty();
+            only_operands = true;
+            continue;
+        }
+        if word.len() > 1 && word[0] == b'-' && !parsed.operands.is_empty() {
+            parsed.option_after_operand = true;
+        }
+        if let Some(body) = word.strip_prefix(b"--") {
+            let name = match body.iter().position(|byte| *byte == b'=') {
+                Some(equals) => &body[..equals],
+                None => {
+                    if RSYNC_LONG_VALUES.contains(&body) {
+                        let _ = words.next();
+                    }
+                    body
+                }
+            };
+            match name {
+                b"remove-source-files" | b"remove-sent-files" => parsed.removes_sources = true,
+                b"copy-links" | b"copy-dirlinks" | b"copy-unsafe-links" => {
+                    parsed.follows_links = true;
+                }
+                b"dry-run" => parsed.dry_run = true,
+                b"server" => parsed.server = true,
+                b"daemon" => parsed.daemon = true,
+                _ => {}
+            }
+            match name {
+                b"files-from" => {
+                    parsed.unparsable = Some("--files-from takes its paths from a file");
+                }
+                b"read-batch" => {
+                    parsed.unparsable = Some("--read-batch replays a recorded transfer");
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if word.len() > 1 && word[0] == b'-' {
+            let cluster = &word[1..];
+            for (offset, letter) in cluster.iter().enumerate() {
+                match letter {
+                    b'L' | b'k' => parsed.follows_links = true,
+                    b'n' => parsed.dry_run = true,
+                    _ => {}
+                }
+                if RSYNC_SHORT_VALUES.contains(letter) {
+                    if offset + 1 == cluster.len() {
+                        let _ = words.next();
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        parsed.operands.push(word.to_vec());
+    }
+    if let Some((_destination, sources)) = parsed.operands.split_last() {
+        parsed.local_sources = sources
+            .iter()
+            .filter(|source| !is_remote_rsync_operand(source))
+            .cloned()
+            .collect();
     }
     parsed
 }
@@ -1451,6 +1839,12 @@ mod tests {
             ("unlink", RemovalOp::Unlink),
             ("shred", RemovalOp::Shred),
             ("mv", RemovalOp::Mv),
+            ("rename", RemovalOp::Rename),
+            ("/usr/bin/rename", RemovalOp::Rename),
+            ("perl-rename", RemovalOp::Rename),
+            ("prename", RemovalOp::Rename),
+            ("file-rename", RemovalOp::Rename),
+            ("rename.ul", RemovalOp::Rename),
         ] {
             assert_eq!(
                 classify(program.as_bytes(), &argv(&[program, "x"])),
@@ -1555,6 +1949,13 @@ mod tests {
             (&["git", "status"], None),
             (&["git", "clean", "-f"], None),
             (&["git", "clean", "-xdf"], clean),
+            (&["git-clean", "-xdf"], clean),
+            (&["git-clean", "-f"], None),
+            // git expands a unique prefix: `--exc` is `--exclude`, so `-n` is
+            // its pattern, not a dry run. After `--end-of-options` a `-n` is
+            // a pathspec.
+            (&["git", "clean", "-xdf", "--exc", "-n"], clean),
+            (&["git", "clean", "-xdf", "--end-of-options", "-n"], clean),
             (&["git", "clean", "-d"], clean),
             // A dry run removes nothing, so it is not in the class at all —
             // bundled or not, short or long.
@@ -1599,6 +2000,233 @@ mod tests {
                 classify(words[0].as_bytes(), &argv(words)),
                 expected,
                 "{words:?}"
+            );
+        }
+    }
+
+    /// The tools that take a path away by moving it are in the class
+    /// exactly when they remove something: `rsync` only with
+    /// `--remove-source-files`, `git rm` unless `--cached` or a dry run,
+    /// `git mv` unless a dry run.
+    #[test]
+    fn the_tools_that_move_a_path_away_are_classified_by_what_they_do() {
+        let removal = |op| Some(Classified::Removal { op, argv_offset: 0 });
+        let rsync = removal(RemovalOp::Rsync);
+        let git_rm = removal(RemovalOp::GitRm);
+        let git_mv = removal(RemovalOp::GitMv);
+        let checked: Vec<(&[&str], Option<Classified>)> = vec![
+            (&["rsync", "-a", "src/", "dst/"], None),
+            (
+                &["rsync", "-a", "--remove-source-files", "src/", "dst/"],
+                rsync,
+            ),
+            (&["rsync", "--remove-sent-files", "src", "dst"], rsync),
+            (&["rsync", "--remove-source-files=yes", "src", "dst"], rsync),
+            // After `--` it is a file name, not the option.
+            (&["rsync", "-a", "--", "--remove-source-files", "dst"], None),
+            // The value of `-e` is a command, not an option of rsync's own.
+            (
+                &["rsync", "-e", "--remove-source-files", "src", "dst"],
+                None,
+            ),
+            // A dry run removes nothing, short or long.
+            (
+                &["rsync", "-an", "--remove-source-files", "src", "dst"],
+                None,
+            ),
+            // ... but only when it comes first: after an operand, popt reads
+            // `-n` as a source when it stops at the first operand.
+            (
+                &["rsync", "--remove-source-files", "/outside/f", "-n", "ws/"],
+                rsync,
+            ),
+            (
+                &["rsync", "--dry-run", "--remove-source-files", "src", "dst"],
+                None,
+            ),
+            (&["git", "rm", "file"], git_rm),
+            (&["git", "-C", "/w", "rm", "-r", "dir"], git_rm),
+            (&["git", "rm", "--cached", "file"], None),
+            (&["git", "rm", "-n", "file"], None),
+            (&["git", "rm", "-rn", "dir"], None),
+            (&["git", "rm", "--dry-run", "file"], None),
+            (&["git", "rm", "--", "--cached"], git_rm),
+            // The last of an option and its negation wins, in any unique
+            // prefix of the negation.
+            (&["git", "rm", "--cached", "--no-cached", "f"], git_rm),
+            (&["git", "rm", "--cached", "--no-cach", "f"], git_rm),
+            (&["git", "rm", "--no-cached", "--cached", "f"], None),
+            (&["git", "rm", "-n", "--no-dry-run", "f"], git_rm),
+            (&["git", "rm", "--dry-run", "--no-dry", "f"], git_rm),
+            (&["git", "mv", "-n", "--no-dry-run", "a", "b"], git_mv),
+            // `--attr-source` takes a value, so the subcommand is the word
+            // after it.
+            (&["git", "--attr-source", "HEAD", "rm", "f"], git_rm),
+            (&["git", "mv", "a", "b"], git_mv),
+            (&["git", "mv", "-n", "a", "b"], None),
+            (&["git", "mv", "--dry-run", "a", "b"], None),
+            (&["git", "status", "--", "rm"], None),
+            // A daemon takes its options and paths from elsewhere, in any
+            // form, a remote shell's included.
+            (&["rsync", "--server", "--daemon", "."], rsync),
+            (&["rsync", "--daemon"], rsync),
+            // git's dashed builtins are the subcommands they name.
+            (&["/usr/libexec/git-core/git-rm", "file"], git_rm),
+            (&["git-rm", "-r", "dir"], git_rm),
+            (&["git-rm", "--cached", "file"], None),
+            (&["git-mv", "a", "b"], git_mv),
+            (&["git", "rm", "-r", "--end-of-options", "-n", "."], git_rm),
+            (&["git", "rm", "--pathspec-from-file", "-n"], git_rm),
+            (&["git-mv", "-n", "a", "b"], None),
+            (&["git-status", "rm"], None),
+        ];
+        for (words, expected) in checked {
+            assert_eq!(
+                classify(words[0].as_bytes(), &argv(words)),
+                expected,
+                "{words:?}"
+            );
+        }
+        // git chooses the builtin by its own argv[0], whatever binary runs.
+        assert_eq!(
+            classify(b"/usr/bin/git", &argv(&["git-rm", "file"])),
+            git_rm
+        );
+    }
+
+    /// The facts [`parse_rsync`] reads, written out by hand: which words are
+    /// operands, which sources are on this host, and when the paths come
+    /// from somewhere else.
+    #[test]
+    fn one_parse_reads_an_rsync_command_line_for_both_sides() {
+        let parsed = |words: &[&str]| parse_rsync(&argv(words));
+        let local = |words: &[&str]| -> Vec<Vec<u8>> { parsed(words).local_sources };
+
+        assert_eq!(local(&["rsync", "-a", "a", "b", "dst"]), argv(&["a", "b"]));
+        // A value-taking option's value is not a source, in every spelling.
+        assert_eq!(
+            local(&[
+                "rsync",
+                "-e",
+                "ssh",
+                "--exclude",
+                "x",
+                "--suffix=~",
+                "a",
+                "dst"
+            ]),
+            argv(&["a"])
+        );
+        assert_eq!(local(&["rsync", "-avT", "tmp", "a", "dst"]), argv(&["a"]));
+        assert_eq!(local(&["rsync", "-Ttmp", "a", "dst"]), argv(&["a"]));
+        // Remote operands are not this host's; a colon after a slash is
+        // part of a local file name.
+        assert_eq!(
+            local(&[
+                "rsync",
+                "host:a",
+                "host::m/b",
+                "rsync://h/c",
+                "./d:e",
+                "/f:g",
+                "dst"
+            ]),
+            argv(&["./d:e", "/f:g"])
+        );
+        // One operand lists and moves nothing.
+        assert!(local(&["rsync", "--remove-source-files", "a"]).is_empty());
+        assert!(local(&["rsync", "--remove-source-files"]).is_empty());
+        // `--` ends the options.
+        assert_eq!(local(&["rsync", "--", "-a", "dst"]), argv(&["-a"]));
+
+        assert!(parsed(&["rsync", "--files-from=list", "/", "dst"]).unparsable.is_some());
+        assert!(parsed(&["rsync", "--files-from", "list", "/", "dst"]).unparsable.is_some());
+        assert!(parsed(&["rsync", "--read-batch=b", "dst"]).unparsable.is_some());
+        assert!(parsed(&["rsync", "-a", "a", "dst"]).unparsable.is_none());
+
+        assert!(!parsed(&["rsync", "-a", "a", "dst"]).follows_links);
+        for follows in [
+            &["rsync", "-aL", "a", "dst"][..],
+            &["rsync", "--copy-links", "a", "dst"],
+            &["rsync", "--copy-dirlinks", "a", "dst"],
+            &["rsync", "--copy-unsafe-links", "a", "dst"],
+        ] {
+            assert!(parsed(follows).follows_links, "{follows:?}");
+        }
+        // The `L` of a `-T` value is not the option.
+        assert!(!parsed(&["rsync", "-TL", "a", "dst"]).follows_links);
+        // `-K` is `--keep-dirlinks`, on the receiving side; `-k` follows.
+        assert!(!parsed(&["rsync", "-aK", "a", "dst"]).follows_links);
+        assert!(parsed(&["rsync", "-rk", "a", "dst"]).follows_links);
+
+        assert!(parsed(&["rsync", "-an", "a", "dst"]).dry_run);
+        assert!(parsed(&["rsync", "--dry-run", "a", "dst"]).dry_run);
+        assert!(!parsed(&["rsync", "-a", "a", "dst"]).dry_run);
+        assert!(
+            parsed(&[
+                "rsync",
+                "--server",
+                "--sender",
+                "-logDtpre.iLsfxC",
+                ".",
+                "/x"
+            ])
+            .server
+        );
+        assert!(!parsed(&["rsync", "-a", "a", "dst"]).server);
+        assert!(parsed(&["rsync", "--server", "--daemon", "."]).daemon);
+        // An option after an operand is a source where popt stops at the
+        // first operand; after `--` a word is an operand however it starts.
+        assert!(parsed(&["rsync", "a", "-e", "/b", "dst"]).option_after_operand);
+        assert!(!parsed(&["rsync", "-e", "ssh", "a", "dst"]).option_after_operand);
+        assert!(!parsed(&["rsync", "--", "a", "-b", "dst"]).option_after_operand);
+        assert!(parsed(&["rsync", "a", "--", "-b", "dst"]).option_after_operand);
+        assert!(!parsed(&["rsync", "--server", "--sender", "-e.Lsfx", ".", "/x"]).daemon);
+        // A long option's value as the next word is not an operand.
+        assert_eq!(
+            parsed(&["rsync", "--compare-dest", "/b", "a", "dst"]).operands,
+            argv(&["a", "dst"])
+        );
+        // A leading colon names no host: the operand is judged as local.
+        assert_eq!(local(&["rsync", ":a", "dst"]), argv(&[":a"]));
+    }
+
+    /// git changes into every `-C` in turn, but the working tree is the last
+    /// one named, in any of its spellings: [`parse_git`] keeps the two apart
+    /// so the server can apply git's own rule.
+    #[test]
+    fn the_directories_git_changes_into_are_kept_apart_from_its_working_tree() {
+        let git = parse_git(&argv(&[
+            "git",
+            "-C",
+            "a",
+            "--work-tree=w1",
+            "-C",
+            "b",
+            "-c",
+            "user.name=x",
+            "--work-tree",
+            "w3",
+            "rm",
+            "f",
+        ]));
+        assert_eq!(git.chdirs, argv(&["a", "b"]));
+        assert_eq!(git.work_trees, argv(&["w1", "w3"]));
+        assert!(!git.config_may_move_the_tree);
+        assert_eq!(git.subcommand.as_deref(), Some(b"rm".as_slice()));
+        assert_eq!(git.pathspecs, argv(&["f"]));
+        for spelling in [
+            &["git", "--config-env=core.worktree=W", "rm", "f"][..],
+            &["git", "--config-env", "core.worktree=W", "rm", "f"],
+            &["git", "-c", "Core.WorkTree=w2", "rm", "f"],
+            &["git", "-c", "core.worktree", "rm", "f"],
+        ] {
+            let git = parse_git(&argv(spelling));
+            assert!(git.config_may_move_the_tree, "{spelling:?}");
+            assert_eq!(
+                git.subcommand.as_deref(),
+                Some(b"rm".as_slice()),
+                "{spelling:?}"
             );
         }
     }
@@ -2165,6 +2793,22 @@ mod tests {
             (&["stdbuf", "-o0", "rm", "-rf", "/"], rm_at(2)),
             (&["xargs", "-0", "rm", "-rf", "/"], rm_at(2)),
             (&["xargs", "-I", "{}", "rm", "-rf", "/"], rm_at(3)),
+            // A value only after `=`, or attached for xargs's `-i` and `-l`:
+            // the next word is the command. Behind a setuid wrapper the
+            // command's own exec is not seen, so this read is the only one.
+            (
+                &["sudo", "env", "--default-signal", "rm", "/etc/passwd"],
+                rm_at(3),
+            ),
+            (&["env", "--block-signal", "rm", "-rf", "/"], rm_at(2)),
+            (&["env", "--ignore-signal=INT", "rm", "-rf", "/"], rm_at(2)),
+            (&["sudo", "xargs", "-i", "rm", "/etc/passwd"], rm_at(3)),
+            (&["xargs", "-i{}", "rm", "{}"], rm_at(2)),
+            (&["xargs", "-l5", "rm"], rm_at(2)),
+            (&["xargs", "-0l", "rm"], rm_at(2)),
+            (&["xargs", "--replace", "rm", "-rf", "/"], rm_at(2)),
+            (&["xargs", "--eof", "rm", "-rf", "/"], rm_at(2)),
+            (&["xargs", "--max-lines", "rm", "-rf", "/"], rm_at(2)),
             (&["sudo", "rm", "-rf", "/"], rm_at(1)),
             (&["sudo", "-u", "root", "rm", "-rf", "/"], rm_at(3)),
             (&["doas", "--", "rm", "-rf", "/"], rm_at(2)),

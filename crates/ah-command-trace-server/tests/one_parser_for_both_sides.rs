@@ -741,17 +741,17 @@ fn both_sides_read_one_find_argument_language() {
     }
 }
 
-/// `rm`, `rmdir`, `unlink`, `shred` and `mv` have **one** parser already —
-/// the server's — and this test says so rather than inventing a second
-/// place for it.
+/// `rm`, `rmdir`, `unlink`, `shred`, `mv` and `rename` have **one** parser
+/// already — the server's — and this test says so rather than inventing a
+/// second place for it.
 ///
-/// The shim classifies these five by **basename alone**: `classify_tool`
+/// The shim classifies these six by **basename alone**: `classify_tool`
 /// returns a `Removal` for `rm` without looking at a single argument, so
 /// there is nothing on the shim side for the server's `parse_options` /
 /// `move_operands` to drift from. That is not an oversight. The shim's
 /// question for these tools has no argv-dependent answer — every `rm` is
 /// worth asking about — so the cheapest correct predicate is the name, and
-/// `find` and `git` are the only two tools whose class membership depends on
+/// `find`, `git` and `rsync` are the tools whose class membership depends on
 /// what the arguments say.
 ///
 /// Kept as an executable assertion rather than a comment: if someone ever
@@ -766,6 +766,7 @@ fn rm_rmdir_unlink_shred_and_mv_are_classified_by_name_alone() {
         ("unlink", RemovalOp::Unlink),
         ("shred", RemovalOp::Shred),
         ("mv", RemovalOp::Mv),
+        ("rename", RemovalOp::Rename),
     ] {
         // Every argv shape these tools take, including ones that remove
         // nothing at all, is classified identically — by the name.
