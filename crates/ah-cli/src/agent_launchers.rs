@@ -884,6 +884,18 @@ pub(crate) fn request_capture_out_dir(agent: AgentSoftware, session_id: &str) ->
     llm_api_proxy::capture_dir::session_out_dir(agent.cli_arg(), session_id)
 }
 
+/// Remove the closed sessions' directories past their retention (LRC-AREQ8)
+/// before a launch makes its own, whichever way it captures (the local wrapper
+/// or the device relay).
+pub(crate) fn sweep_closed_capture_dirs() {
+    let settings = crate::llm_proxy_client::local_capture_settings_from_env();
+    llm_api_proxy::capture_dir::remove_expired_session_dirs(
+        &llm_api_proxy::capture_dir::default_capture_root(),
+        std::time::Duration::from_secs(u64::from(settings.retention_days) * 86_400),
+        std::time::SystemTime::now(),
+    );
+}
+
 fn request_capture_notification_socket(session_id: &str) -> PathBuf {
     let short_session: String =
         session_id.chars().filter(|ch| ch.is_ascii_alphanumeric()).take(8).collect();
@@ -2802,18 +2814,12 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
         return None;
     }
 
+    sweep_closed_capture_dirs();
     // The proxy writes its CA, capture artifacts and (unless the recorder
     // supplied one) its notification socket here. A launch that cannot write
     // them, such as one in a read-only static sandbox, is not captured: it
     // fails open rather than handing the agent a wrapper that cannot start.
-    // LRC-AREQ8: the closed sessions' directories past their retention are
-    // removed by the next launch, before it makes its own.
     let capture_settings = crate::llm_proxy_client::local_capture_settings_from_env();
-    llm_api_proxy::capture_dir::remove_expired_session_dirs(
-        &llm_api_proxy::capture_dir::default_capture_root(),
-        std::time::Duration::from_secs(u64::from(capture_settings.retention_days) * 86_400),
-        std::time::SystemTime::now(),
-    );
     let out_dir = request_capture_out_dir(agent, session_id);
     if !capture_dir_is_writable(&out_dir) {
         return None;
@@ -7829,6 +7835,10 @@ mod tests {
             ),
             ("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443"),
             ("AH_REQUEST_CAPTURE_OUT_DIR", "/tmp/ah-capture-output"),
+            ("AH_REQUEST_CAPTURE_ROOT", "/tmp/ah-capture-root"),
+            ("AH_REQUEST_CAPTURE_MAX_BYTES", "4096"),
+            ("AH_REQUEST_CAPTURE_RETENTION_DAYS", "3"),
+            ("AH_REQUEST_FIXTURES", "1"),
             (
                 "AH_REQUEST_CAPTURE_UPSTREAM_CA_CERT",
                 "/tmp/upstream-ca.pem",

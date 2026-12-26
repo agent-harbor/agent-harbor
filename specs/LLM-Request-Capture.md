@@ -3287,8 +3287,20 @@ The requirement:
 - **Retention.** A closed session's directory is removed 30 days after its
   last write (`llm-proxy.capture-retention-days`), by the next launch that
   opens a capture directory. A live session's directory is never removed:
-  its launch holds it with a BSD lock, and the sweep leaves a directory
-  whose lock it cannot take.
+  its launch holds it, and the sweep leaves a directory whose hold it cannot
+  take over. On Unix the hold is a shared BSD lock on the directory. On
+  Windows it is an open handle on the directory that does not share deletion,
+  since the session's open files do not prevent their own deletion there. The
+  sweep also leaves a directory written since it measured it: a launch writes
+  into an old directory it takes up again before its proxy holds it. A launch
+  whose hold a sweep refuses tries again for 5 seconds, and makes the directory
+  again when the sweep removed it.
+- **Only what a launch wrote.** A sweep looks at a directory only when it
+  holds, directly in it, a file that only a launch writes: `captures.ndjson` in
+  local mode; `remote-proxy-ca.pem`, `verified-proxy-ca.pem`,
+  `relay-tunnels.jsonl` or `capture-session-request.json` in remote mode.
+  Anything else under the root is not removed. The root is still meant for
+  captures alone.
 
 The four `llm-proxy` keys apply only from the layers the operator controls
 (the system and user configuration files, the environment and the command

@@ -746,6 +746,11 @@ if [[ -n "${_wt_root:-}" ]]; then
   export XDG_CACHE_HOME="${AH_TEST_XDG_CACHE_HOME:-$AH_TEST_TMPDIR/xdg-cache}"
   export XDG_DATA_HOME="${AH_TEST_XDG_DATA_HOME:-$AH_TEST_TMPDIR/xdg-data}"
   export XDG_STATE_HOME="${AH_TEST_XDG_STATE_HOME:-$AH_TEST_TMPDIR/xdg-state}"
+  # The root of the launches' capture directories. A launch removes closed
+  # sessions' directories under it, and on macOS its default follows `HOME`,
+  # which stays the developer's: without this, a test that builds a launch
+  # could remove the developer's own captures. An inherited value is not kept.
+  export AH_REQUEST_CAPTURE_ROOT="$XDG_CACHE_HOME/agent-harbor/request-capture"
   # The managed configuration layer (specs/Configuration.md § "The managed
   # layer"), which neither `AH_HOME` nor `HOME` moves either: with
   # `AH_MANAGED_CONFIG` unset, every `ah` a test starts loads the host's
@@ -836,6 +841,7 @@ if [[ -n "${_wt_root:-}" ]]; then
   echo "XDG_CACHE_HOME=$XDG_CACHE_HOME"
   echo "XDG_DATA_HOME=$XDG_DATA_HOME"
   echo "XDG_STATE_HOME=$XDG_STATE_HOME"
+  echo "AH_REQUEST_CAPTURE_ROOT=$AH_REQUEST_CAPTURE_ROOT"
   echo "AH_MANAGED_CONFIG=$AH_MANAGED_CONFIG"
   if ((_is_windows)); then
     echo "LOCALAPPDATA=$LOCALAPPDATA"

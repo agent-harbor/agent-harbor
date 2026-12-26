@@ -71,7 +71,14 @@ fn isolated_agent_harbor_dirs(root: &Path) -> (PathBuf, PathBuf) {
 
 fn apply_isolated_agent_harbor_env(cmd: &mut Command, root: &Path) {
     let (fake_home, ah_state) = isolated_agent_harbor_dirs(root);
-    cmd.env("_AH_TEST_HOME", fake_home).env("AH_HOME", ah_state);
+    // A captured launch removes closed sessions' directories under the capture
+    // root, which must not be the developer's own.
+    cmd.env("_AH_TEST_HOME", fake_home)
+        .env(
+            "AH_REQUEST_CAPTURE_ROOT",
+            root.join(".test-request-capture"),
+        )
+        .env("AH_HOME", ah_state);
 }
 
 #[derive(Clone, Copy, Debug)]

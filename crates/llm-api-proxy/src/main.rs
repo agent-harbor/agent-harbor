@@ -4501,7 +4501,7 @@ async fn run_raw_tls_mitm_launch(
     let ca_cert_path = llm_api_proxy::mitm::write_ca_cert_to_dir(&ca_cert_pem, &out_dir)?;
 
     let (capture_tx, capture_rx) = broadcast::channel(64);
-    let capture_path = out_dir.join("captures.ndjson");
+    let capture_path = out_dir.join(llm_api_proxy::capture_dir::CAPTURE_LOG_FILE_NAME);
     let capture_task = tokio::spawn(write_capture_log(capture_rx, capture_path));
     // Track the notification socket's per-client handlers so we can drain
     // them after the MITM handlers have all flushed `event_tx.send(...)`.
@@ -4895,7 +4895,7 @@ async fn run_raw_tls_mitm_launch(
         "inherit_child_stdio": inherit_child_stdio,
         "child_stdout": out_dir.join("child.stdout.log"),
         "child_stderr": out_dir.join("child.stderr.log"),
-        "captures": out_dir.join("captures.ndjson"),
+        "captures": out_dir.join(llm_api_proxy::capture_dir::CAPTURE_LOG_FILE_NAME),
         "plaintext": plaintext_artifacts_path,
         "credential_broker": credential_broker.map(|relay| relay.addr().to_string()),
         "cache_affinity_ledger": account_cache_ledger

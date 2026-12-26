@@ -46,6 +46,24 @@ command = ['bash', '-c', 'echo AH_LOCALE=en >>"$NEXTEST_ENV"']
 filter = 'all()'
 setup = 'pin-locale'
 
+# ── Scratch root for the launches' capture directories ────────────────────
+# A launch removes closed sessions' directories under the capture root
+# (specs/LLM-Request-Capture.md, LRC-AREQ8). A test that builds a launch must
+# not do that to the developer's own captures, so any `cargo nextest run`, not
+# only the just recipes, names a root of its own: the suite wrapper's when it
+# runs, else a new temporary directory. `cygpath` gives native Windows programs
+# a path they take.
+[scripts.setup.scratch-capture-root]
+command = [
+  'bash',
+  '-c',
+  'root="${AH_TEST_TMPDIR:-$(mktemp -d)}/xdg-cache/agent-harbor/request-capture"; if command -v cygpath >/dev/null; then root="$(cygpath -m "$root")"; fi; echo "AH_REQUEST_CAPTURE_ROOT=$root" >>"$NEXTEST_ENV"',
+]
+
+[[profile.default.scripts]]
+filter = 'all()'
+setup = 'scratch-capture-root'
+
 # ── Loop-driver bundle ────────────────────────────────────────────────────
 # The editor/orchestrator e2e tests run the AgentHarbor loop driver via
 # `lib/loop-driver/cli.js` -> `packages/loop-driver/dist/cli.js`. That `dist/`
