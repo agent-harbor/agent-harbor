@@ -334,6 +334,104 @@ workspace, never over an existing one. Source:
 3. List tools: `cursor-agent mcp list-tools <identifier>`
 4. Use cursor-agent normally; MCP tools will be available
 
+### Which program answers as `cursor-agent`
+
+Agent Harbor finds Cursor CLI by its file name, `cursor-agent`
+(`AH_CURSOR_BINARY` names another), and that name is not Cursor's alone:
+the Grok package installs a `cursor-agent` launcher that runs Grok. Agent
+Harbor starts the program as Cursor CLI only when the program answers as
+Cursor CLI.
+
+`AH_CURSOR_BINARY` names Cursor CLI's own program, for launches and for
+the sign-in alike. The Cursor IDE does not answer as Cursor CLI, so a sign-in
+through it is refused. Cursor CLI's executor makes the program absolute once,
+when it is made: a relative path from Agent Harbor's own directory, a bare
+name from Agent Harbor's `PATH`. The program it asks is then the program it
+starts, whatever working directory the launch has.
+
+- **The question.** `<program> --version`, bounded like every version probe,
+  with no other argument. Its environment has none of `CURSOR_API_KEY`,
+  `CURSOR_AUTH_TOKEN` and `CURSOR_API_ENDPOINT`, none of a server's secrets
+  and none of the control-plane variables an ACP agent never gets. It is
+  asked afresh on every launch: no kept answer from the version-probe cache
+  decides it.
+- **Cursor CLI's answer.** A line that is exactly `YYYY.MM.DD-<commit>`, the
+  commit in lowercase hexadecimal, or `cursor-agent version` and a space in
+  front of it (older builds). A version of that shape inside a longer line is not
+  Cursor CLI's answer.
+- **Any other answer**, or no answer: the launch stops before the program
+  is started for it, and before a key, a login file or the launch's
+  environment reaches it. The error names the
+  program's path and the start of its first line of output (at most 120
+  characters), both quoted (for example `"grok 2.0.25 (…)"`), and says how to
+  name Cursor CLI instead: in
+  `AH_CURSOR_BINARY`, in the ACP command, or first on `PATH`.
+- **A probe that fails or times out** (a package runner gets two minutes,
+  for a first fetch): the launch stops the same way; the error says the
+  program could not be confirmed as Cursor CLI. Asked through a wrapper that
+  changes the user, a question that did not answer in time may still be
+  running, and the error says that, not that it was ended.
+- **No file at a path:** the launch goes on, and its own attempt to start
+  the program fails and names it. A bare name found on no `PATH` entry
+  stops the launch as not found, also when the program is started through a
+  wrapper that might look it up: through a wrapper only a path is asked.
+- **The name** is matched in any case (`Cursor-Agent`, `CURSOR-AGENT.CMD`),
+  because a file system that ignores case reaches the same program by it.
+- **Other version probes.** Every other bounded `--version` probe of a
+  command that runs Cursor CLI, by the rule the ACP gate uses below, runs in
+  the same environment. That covers an ACP adapter's version for a launch,
+  and an installed program's version when a session's program has changed
+  (`installed_version::version_of`), decided by the program's own name also
+  when an npm shim is started as `node <entry>`.
+
+One public function asks it,
+`ah_agents::cursor_identity::ensure_program_is_cursor_cli`. A
+`ProbeContext` tells it how the launch starts the program: the `PATH` and
+working directory, the variables the launch removes, and the wrapper the
+program is started through. It returns the program that answered, and the
+launch starts that program. Cursor CLI's executor answers
+`AgentExecutor::check_program_identity` with it. It is asked:
+
+- by every local launch of `ah agent start`, which `ah cursor`,
+  `ah cursor-agent`, sessions and the tasks the REST server starts on its own
+  host go through, in the local sandbox and without it: first in
+  `prepare_agent_command_with_optional_request_capture`, before the remote
+  relay or the launch is prepared;
+- by `CursorAgent::launch`, before the launch is prepared;
+- by Cursor's sign-in (`CursorAgent::launch_for_login_with_env`), before
+  the sign-in starts;
+- by an ACP client starting a command that runs `cursor-agent` or
+  `cursor-cli`, directly or through an npm package runner (`npx`, `bunx`,
+  `pnpx`, `pnpm dlx`, `yarn dlx`, `npm exec`, `bun x`; the runner is asked
+  `<runner> <arguments up to the package> --version`, with `--` before
+  `--version` for `npm`), found on the `PATH`
+  the command is started with (`agent_init::spawn_and_initialize` and
+  `agent_init::run_agent_with_inherited_stdio`), before it is started; the
+  spawn then starts the program that answered and does not look the name up
+  again;
+- by the access point, first in its account selection for an adapter
+  (`launch_credentials::select_for_adapter`), before remote mode is decided,
+  an account is chosen or the remote LLM proxy is contacted: asked on the
+  server's `PATH` and in its directory. The selection keeps the command that
+  answered, which the session starts, or which the device relay wraps in
+  remote mode (`launch_credentials::prepare_remote_launch`). Remote mode
+  then refuses a Cursor CLI adapter
+  (`remote_llm_proxy::acp_bridge::SERVED_BRIDGED_AGENTS`). The question is
+  asked for every session, also one that joins an adapter already running,
+  since no kept answer decides it; a new local adapter is asked again by the
+  ACP spawn, about the same path;
+- by the ACP model probes of `ah agent models` and of the access point's
+  start-up, through the same ACP gate
+  (`agent_init::refuse_another_program_named_cursor_agent`): a refused
+  program is not probed; `ah agent models` reports why, and the access
+  point logs it;
+- by the capability probe of a Cursor CLI launch
+  (`recovery_probe::probe_native_cli`, which a REST task's admission runs),
+  before the probe runs the program with the launch's environment.
+
+Other agents' executors ask nothing: a Grok launch is not asked, whatever
+its program is named.
+
 ### Credentials
 
 Cursor CLI authentication methods:

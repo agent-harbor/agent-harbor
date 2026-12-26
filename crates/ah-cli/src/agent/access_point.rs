@@ -14,7 +14,9 @@
 use ah_access_pointd::{FleetInventory, inventory_snapshot};
 use ah_acp_bridge::parsing::is_terminal_create;
 use ah_acp_bridge::{default_uds_path, ensure_uds_parent};
-use ah_agents::agent_init::{AgentInitConfig, spawn_and_initialize};
+use ah_agents::agent_init::{
+    AgentInitConfig, refuse_another_program_named_cursor_agent, spawn_and_initialize,
+};
 use ah_agents::message_router::{MessageRoutingContext, spawn_message_router_task};
 use ah_agents::session_entry::UnifiedSessionEntry;
 use ah_agents::shared_process::SharedAgentProcess;
@@ -6932,9 +6934,22 @@ async fn build_agent_descriptors(commands: Vec<AcpLaunchCommand>) -> Result<Vec<
             models: Vec::new(),
         };
 
-        let (models, agent_name) = probe_agent_models(&descriptor.cmd, &descriptor.prefix)
-            .await
-            .unwrap_or_default();
+        // Not a Cursor CLI command whose program answers as another: no probe
+        // (`refuse_another_program_named_cursor_agent`).
+        let (models, agent_name) = match refuse_another_program_named_cursor_agent(
+            &descriptor.cmd,
+            &AgentInitConfig::new(),
+        )
+        .await
+        {
+            Ok(checked) => {
+                probe_agent_models(&checked, &descriptor.prefix).await.unwrap_or_default()
+            }
+            Err(error) => {
+                tracing::warn!(prefix = %descriptor.prefix, "model probe skipped: {error:#}");
+                Default::default()
+            }
+        };
         descriptor.models = models;
         let final_prefix_base = agent_name.as_deref().unwrap_or(&stem);
         descriptor.prefix = unique_agent_prefix(&mut final_seen, final_prefix_base);
