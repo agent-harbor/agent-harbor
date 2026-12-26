@@ -220,7 +220,13 @@ use std::os::unix::ffi::OsStringExt;
 /// at itself; and a git or alias file swapped for a FIFO or a link after it
 /// was resolved move ALLOW -> DENY. A `bwrap` whose payload words were read
 /// as its options may move DENY -> ALLOW.
-pub const REMOVAL_POLICY_VERSION: u32 = 9;
+///
+/// **9 -> 10.** A removal whose working directory, operand, `-C`,
+/// `--work-tree`, pathspec from where git runs, `.git` or git-file path goes
+/// through `/proc/self`, `/proc/thread-self`, `/proc/<pid>`, `/dev/fd` or
+/// `/dev/std*` (as written or by a link on the way), and an rsync whose HOME
+/// or alias file does, move ALLOW -> DENY ([`PROCESS_TREE_REASON`]).
+pub const REMOVAL_POLICY_VERSION: u32 = 10;
 
 /// Why a target is refused outright, whatever the operation.
 ///
@@ -786,6 +792,22 @@ impl RemovalPolicy {
         // the wrapper's payload when the exec was `env rm -rf /` and the
         // whole argv otherwise.
         let args = request.args.get(argv_offset..).unwrap_or(&[]);
+        // A path through a per-process kernel tree names what the process
+        // that resolves it has (its directory, its descriptors): resolved
+        // here it names what the server has, so it is refused, not
+        // translated.
+        if let Some(word) = std::iter::once(request.cwd.as_slice())
+            .chain(args.iter().skip(1).map(Vec::as_slice))
+            .find(|word| word_through_process_tree(&cwd, word))
+        {
+            return ExecDecision::Deny {
+                reason: format!(
+                    "{}: {} {PROCESS_TREE_REASON}",
+                    op.program(),
+                    String::from_utf8_lossy(word)
+                ),
+            };
+        }
 
         match op {
             RemovalOp::Rm => {
@@ -962,7 +984,7 @@ impl RemovalPolicy {
                         };
                     }
                 };
-                for (repository, _) in trees {
+                for (repository, base) in trees {
                     // `git clean -x`/`-d` deletes untracked and ignored files
                     // *under* the repository; it never removes the repository
                     // directory itself. So the test is not whether that directory
@@ -978,6 +1000,9 @@ impl RemovalPolicy {
                                 repository.display()
                             ),
                         };
+                    }
+                    if let Some(denial) = git_pathspec_through_process_tree(op, &base, pathspecs) {
+                        return denial;
                     }
                     let pathspec_verdict = self.judge_git_pathspecs(op, &repository, pathspecs);
                     if !pathspec_verdict.is_allow() {
@@ -1180,6 +1205,11 @@ impl RemovalPolicy {
                     }
                 };
                 for (tree, base) in trees {
+                    if let Some(denial) =
+                        git_pathspec_through_process_tree(op, &base, &git.pathspecs)
+                    {
+                        return denial;
+                    }
                     if !self.may_write(&tree) {
                         return ExecDecision::Deny {
                             reason: format!(
@@ -1503,6 +1533,11 @@ impl RemovalPolicy {
         homes.extend(chain.iter().filter_map(|word| word.strip_prefix(b"HOME=")));
         for home in homes {
             let file = home_alias_file(cwd, home);
+            // A HOME through a per-process tree names the server's own
+            // directory or descriptor here.
+            if path_through_process_tree(&file) {
+                return Err(format!("the HOME rsync will see {PROCESS_TREE_REASON}"));
+            }
             // A HOME that is not a directory here may be one only where rsync
             // runs (a sandbox's private directory): it cannot be checked.
             if !file.parent().is_some_and(Path::is_dir) {
@@ -1689,6 +1724,7 @@ fn git_directory_after_chdirs(cwd: &Path, git: &GitInvocation) -> PathBuf {
 /// where git then acts. `Err`: one that does not, or a configuration that is
 /// not in a shape git writes.
 fn git_working_trees(cwd: &Path, git: &GitInvocation) -> Result<(PathBuf, PathBuf), String> {
+    git_locations_through_process_tree(cwd, git)?;
     let tree = git_working_tree(cwd, git);
     if !git.work_trees.is_empty() {
         return Ok(tree);
@@ -1716,7 +1752,7 @@ fn git_working_trees(cwd: &Path, git: &GitInvocation) -> Result<(PathBuf, PathBu
 fn configured_work_trees(here: &Path, git_dir: Option<&[u8]>) -> Result<Vec<PathBuf>, String> {
     let git_dirs = match git_dir {
         Some(directory) => {
-            let named = git_path_under(here, directory);
+            let named = git_named_path(here, directory)?;
             if named.is_file() {
                 let parent = named.parent().unwrap_or(here).to_path_buf();
                 vec![read_gitfile(&parent, &named)?.ok_or_else(|| not_written_by_git(&named))?]
@@ -1730,11 +1766,11 @@ fn configured_work_trees(here: &Path, git_dir: Option<&[u8]>) -> Result<Vec<Path
     for git_dir in git_dirs {
         let mut files = vec![git_dir.join("config"), git_dir.join("config.worktree")];
         if let Some(common) = read_git_link(&git_dir.join("commondir"), b"")? {
-            files.push(git_path_under(&git_dir, &common).join("config"));
+            files.push(git_named_path(&git_dir, &common)?.join("config"));
         }
         for file in files {
             for value in core_worktree_values(&file)? {
-                trees.push(git_path_under(&git_dir, &value));
+                trees.push(git_named_path(&git_dir, &value)?);
             }
         }
     }
@@ -1753,6 +1789,11 @@ fn discovered_git_dirs(here: &Path) -> Result<Vec<PathBuf>, String> {
     let mut found = Vec::new();
     for directory in here.ancestors() {
         let dot_git = directory.join(".git");
+        // A `.git` that is a link into a per-process tree names another
+        // repository to git than to the server.
+        if path_through_process_tree(&dot_git) {
+            return Err(format!("{} {PROCESS_TREE_REASON}", dot_git.display()));
+        }
         if dot_git.is_file() {
             found.extend(read_gitfile(directory, &dot_git)?);
             return Ok(found);
@@ -1770,7 +1811,55 @@ fn discovered_git_dirs(here: &Path) -> Result<Vec<PathBuf>, String> {
 /// The git directory a `.git` file names: `gitdir: ` and the path, relative to
 /// the file's directory. `Ok(None)`: not that form, which git refuses.
 fn read_gitfile(directory: &Path, file: &Path) -> Result<Option<PathBuf>, String> {
-    Ok(read_git_link(file, GITFILE_PREFIX)?.map(|named| git_path_under(directory, &named)))
+    read_git_link(file, GITFILE_PREFIX)?
+        .map(|named| git_named_path(directory, &named))
+        .transpose()
+}
+
+/// A path a git file names (`.git`, `commondir`, `core.worktree`), taken from
+/// `base` as git takes it. `Err` for one through a per-process kernel tree,
+/// which git resolves in its own process and the server in its own.
+fn git_named_path(base: &Path, named: &[u8]) -> Result<PathBuf, String> {
+    // Judged as joined, before it is resolved here: resolving would follow
+    // the per-process tree in the server's own process.
+    let joined = git_joined(base, named);
+    if path_through_process_tree(&joined) {
+        return Err(format!("{} {PROCESS_TREE_REASON}", joined.display()));
+    }
+    Ok(canonicalize_best_effort(&joined))
+}
+
+/// `named` joined to `base` as git joins it, unresolved.
+fn git_joined(base: &Path, named: &[u8]) -> PathBuf {
+    let raw = PathBuf::from(os_string_from_bytes(named));
+    if raw.is_absolute() {
+        raw
+    } else {
+        base.join(raw)
+    }
+}
+
+/// Refuse a `-C` or `--work-tree` that, joined as git joins it (each `-C`
+/// from where the ones before lead, a `--work-tree` from where they all
+/// lead), goes through a per-process kernel tree: resolved here, it would
+/// name the server's own directory. (A `--git-dir` is judged where it is
+/// read, [`git_named_path`].)
+fn git_locations_through_process_tree(cwd: &Path, git: &GitInvocation) -> Result<(), String> {
+    let mut here = cwd.to_path_buf();
+    for directory in &git.chdirs {
+        let joined = git_joined(&here, directory);
+        if path_through_process_tree(&joined) {
+            return Err(format!("{} {PROCESS_TREE_REASON}", joined.display()));
+        }
+        here = canonicalize_best_effort(&joined);
+    }
+    for work_tree in &git.work_trees {
+        let joined = git_joined(&here, work_tree);
+        if path_through_process_tree(&joined) {
+            return Err(format!("{} {PROCESS_TREE_REASON}", joined.display()));
+        }
+    }
+    Ok(())
 }
 
 /// What a `.git` file starts with.
@@ -1842,6 +1931,119 @@ fn judge_sandbox_binds(args: &[Vec<u8>], index: usize) -> ExecDecision {
     ExecDecision::Allow
 }
 
+/// Why a path through a per-process kernel tree is refused, in the words the
+/// refusal uses after the path.
+pub const PROCESS_TREE_REASON: &str = "goes through /proc/self, /proc/thread-self, /proc/<pid>, \
+     /dev/fd or /dev/std*, which name what the process resolving them has, so it is not judged \
+     here; name the file by its plain path instead";
+
+/// The most links followed in one path before it counts as unreadable, as
+/// the kernel's own limit.
+const MAX_FOLLOWED_LINKS: usize = 40;
+
+/// Refuse a git pathspec that, taken from the directory git runs in (`base`,
+/// where its `-C`s lead, not the exec's working directory), goes through a
+/// per-process kernel tree ([`path_through_process_tree`]).
+fn git_pathspec_through_process_tree(
+    op: RemovalOp,
+    base: &Path,
+    pathspecs: &[Vec<u8>],
+) -> Option<ExecDecision> {
+    let pathspec = pathspecs.iter().find(|pathspec| word_through_process_tree(base, pathspec))?;
+    Some(ExecDecision::Deny {
+        reason: format!(
+            "{}: {} {PROCESS_TREE_REASON}",
+            op.program(),
+            String::from_utf8_lossy(pathspec)
+        ),
+    })
+}
+
+/// Does this argv word name a path through a per-process kernel tree
+/// ([`path_through_process_tree`]), taken from `cwd` when it is relative? For
+/// an option word, so is the value after its first `=` and the part from its
+/// first `/` (`-t/dir`).
+fn word_through_process_tree(cwd: &Path, word: &[u8]) -> bool {
+    let after = |byte: u8| {
+        word.strip_prefix(b"-")
+            .and_then(|option| option.iter().position(|b| *b == byte).map(|at| &option[at..]))
+    };
+    let value = after(b'=').map(|value| &value[1..]);
+    [Some(word), value, after(b'/')].into_iter().flatten().any(|path| {
+        !path.is_empty()
+            && path_through_process_tree(&cwd.join(PathBuf::from(os_string_from_bytes(path))))
+    })
+}
+
+/// Does the absolute `path` go through `/proc/self`, `/proc/thread-self`,
+/// `/proc/<pid>`, `/dev/fd`, `/dev/stdin`, `/dev/stdout` or `/dev/stderr`:
+/// as written, or by a link on the way? Walked one component at a time as
+/// the kernel walks it, a link's target taking its place, so that nothing
+/// in those trees is itself followed; a path with more than
+/// [`MAX_FOLLOWED_LINKS`] links counts as one.
+fn path_through_process_tree(path: &Path) -> bool {
+    let mut pending: Vec<OsString> = Vec::new();
+    push_components(&mut pending, path);
+    let mut walked: Vec<OsString> = Vec::new();
+    let mut links = 0;
+    while let Some(name) = pending.pop() {
+        if name == ".." {
+            walked.pop();
+            continue;
+        }
+        walked.push(name);
+        if names_process_tree(&walked) {
+            return true;
+        }
+        let here: PathBuf = std::iter::once(OsStr::new("/"))
+            .chain(walked.iter().map(OsString::as_os_str))
+            .collect();
+        let Ok(target) = std::fs::read_link(&here) else {
+            continue;
+        };
+        links += 1;
+        if links > MAX_FOLLOWED_LINKS {
+            return true;
+        }
+        walked.pop();
+        if target.is_absolute() {
+            walked.clear();
+        }
+        push_components(&mut pending, &target);
+    }
+    false
+}
+
+/// Push the components of `path` onto `pending`, the first on top; `.` and
+/// the root are dropped.
+fn push_components(pending: &mut Vec<OsString>, path: &Path) {
+    let names: Vec<OsString> = path
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(name) => Some(name.to_os_string()),
+            std::path::Component::ParentDir => Some(OsString::from("..")),
+            _ => None,
+        })
+        .collect();
+    pending.extend(names.into_iter().rev());
+}
+
+/// Is the walked path, as its components from the root, inside a
+/// per-process kernel tree?
+fn names_process_tree(walked: &[OsString]) -> bool {
+    let [top, entry, ..] = walked else {
+        return false;
+    };
+    let entry = entry.as_encoded_bytes();
+    match top.as_encoded_bytes() {
+        b"proc" => {
+            matches!(entry, b"self" | b"thread-self") || entry.iter().all(u8::is_ascii_digit)
+        }
+        b"dev" => matches!(entry, b"fd" | b"stdin" | b"stdout" | b"stderr"),
+        _ => false,
+    }
+}
+
 /// Open `path` for reading without following a link at its end, without
 /// waiting on a FIFO and without taking a terminal as the controlling one.
 #[cfg(unix)]
@@ -1882,6 +2084,11 @@ fn read_git_file(file: &Path) -> Result<Option<Vec<u8>>, String> {
 /// after the resolve is judged as what was opened.
 fn read_small_regular_file(file: &Path, max: u64) -> Result<Option<Vec<u8>>, ()> {
     use std::io::Read as _;
+    // Resolved here, a path through a per-process tree names the server's own
+    // file, not the command's.
+    if path_through_process_tree(file) {
+        return Err(());
+    }
     let resolved = match std::fs::canonicalize(file) {
         Ok(resolved) => resolved,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -7237,6 +7444,226 @@ mod tests {
             decision.reason().is_some_and(|reason| reason.contains("cannot be read")),
             "{decision:?}"
         );
+    }
+
+    /// A path through `/proc/self`, `/proc/thread-self`, `/proc/<pid>`,
+    /// `/dev/fd` or `/dev/std*` names what the process resolving it has: the
+    /// server resolving it finds its own directory and descriptors, not the
+    /// agent's. An operand, a `-C` or `--work-tree`, a path a git file names,
+    /// and a link on the way through one are refused, not translated.
+    #[test]
+    fn a_path_through_a_per_process_tree_is_refused_not_translated() {
+        use std::os::fd::AsRawFd as _;
+        let base = tempfile::tempdir().expect("a base directory");
+        let base = canonicalize_best_effort(base.path());
+        let workspace = base.join("workspace");
+        fs::create_dir_all(workspace.join("marker/inner")).expect("marker");
+        fs::write(workspace.join("marker/inner/MARKER"), b"").expect("marker file");
+        let policy = RemovalPolicy::for_workspace(&workspace);
+        // A descriptor this process holds on the workspace: through it the
+        // server's own resolution lands inside the paths it may write, which
+        // in the agent's process it need not.
+        let held = fs::File::open(&workspace).expect("a descriptor on the workspace");
+        let fd = held.as_raw_fd();
+        let through_fd = format!("/proc/self/fd/{fd}/marker");
+        assert!(
+            policy.may_write(&canonicalize_best_effort(Path::new(&through_fd))),
+            "vacuous: {through_fd} does not resolve into the workspace here"
+        );
+        std::os::unix::fs::symlink(format!("/dev/fd/{fd}"), workspace.join("held"))
+            .expect("a link to the descriptor");
+        std::os::unix::fs::symlink("held", workspace.join("held-again")).expect("a link to a link");
+        std::os::unix::fs::symlink("loop-b", workspace.join("loop-a")).expect("loop a");
+        std::os::unix::fs::symlink("loop-a", workspace.join("loop-b")).expect("loop b");
+        let pid = std::process::id().to_string();
+        let judge = |argv: &[String], cwd: &Path| policy.evaluate(&request(&argv[0], argv, cwd));
+        let words = |argv: &[&str]| argv.iter().map(|word| (*word).to_string()).collect::<Vec<_>>();
+        let refused = |name: &str, argv: &[String], cwd: &Path| {
+            let decision = judge(argv, cwd);
+            assert!(
+                decision.reason().is_some_and(|reason| reason.contains(PROCESS_TREE_REASON)),
+                "{name}: {decision:?}"
+            );
+        };
+        for (name, operand) in [
+            ("/proc/self/fd", through_fd.clone()),
+            (
+                "/proc/thread-self/fd",
+                format!("/proc/thread-self/fd/{fd}/marker"),
+            ),
+            ("/proc/<pid>/fd", format!("/proc/{pid}/fd/{fd}/marker")),
+            ("/dev/fd", format!("/dev/fd/{fd}/marker")),
+            ("/proc/self/cwd", "/proc/self/cwd/marker".to_string()),
+            ("/dev/stdin", "/dev/stdin".to_string()),
+            (
+                "relative, up to the root",
+                "../../../../../../../../../../proc/self/cwd/x".to_string(),
+            ),
+            ("a workspace link on the way", "held/marker".to_string()),
+            (
+                "a link to a link on the way",
+                "held-again/marker".to_string(),
+            ),
+            ("a link loop", "loop-a/x".to_string()),
+        ] {
+            refused(name, &words(&["rm", "-rf", operand.as_str()]), &workspace);
+        }
+        refused(
+            "an mv destination attached to -t",
+            &words(&["mv", &format!("-t/dev/fd/{fd}/marker"), "marker/inner"]),
+            &workspace,
+        );
+        refused(
+            "git -C",
+            &words(&["git", "-C", &format!("/dev/fd/{fd}"), "clean", "-fdx"]),
+            &workspace,
+        );
+        refused(
+            "a working directory through one",
+            &words(&["rm", "-rf", "marker"]),
+            Path::new(&format!("/dev/fd/{fd}")),
+        );
+        refused(
+            "a relative --work-tree= value through a link",
+            &words(&["git", "--work-tree=held", "clean", "-fdx"]),
+            &workspace,
+        );
+        refused(
+            "git --work-tree=",
+            &words(&["git", &format!("--work-tree=/dev/fd/{fd}"), "clean", "-fdx"]),
+            &workspace,
+        );
+        let linked = workspace.join("linked");
+        fs::create_dir(&linked).expect("linked");
+        fs::write(linked.join(".git"), format!("gitdir: /dev/fd/{fd}/.git\n")).expect(".git");
+        refused("a .git file", &words(&["git", "clean", "-fdx"]), &linked);
+        let configured = workspace.join("configured");
+        fs::create_dir_all(configured.join(".git")).expect("configured");
+        fs::write(
+            configured.join(".git/config"),
+            format!("[core]\n\tworktree = /dev/fd/{fd}\n"),
+        )
+        .expect("config");
+        refused(
+            "core.worktree",
+            &words(&["git", "clean", "-fdx"]),
+            &configured,
+        );
+        // A git pathspec taken from where `-C` leads, not from the exec's
+        // working directory.
+        refused(
+            "a pathspec through a link, from git's -C",
+            &words(&[
+                "git",
+                "-C",
+                workspace.to_str().expect("utf-8"),
+                "clean",
+                "-xdf",
+                "held/marker",
+            ]),
+            &base,
+        );
+        refused(
+            "a --git-dir through a link, from git's -C",
+            &words(&[
+                "git",
+                "-C",
+                workspace.to_str().expect("utf-8"),
+                "--git-dir=held/.git",
+                "clean",
+                "-xdf",
+            ]),
+            &base,
+        );
+        // The value of a long option, after its `=`, with nothing else naming
+        // the tree.
+        refused(
+            "an mv destination in a long option's value",
+            &words(&["mv", "--target-directory=held/marker", "marker/inner"]),
+            &workspace,
+        );
+        // A second `-C`, and a relative `--work-tree`, taken from where the
+        // `-C`s before lead.
+        refused(
+            "a second -C through a link",
+            &words(&[
+                "git",
+                "-C",
+                workspace.to_str().expect("utf-8"),
+                "-C",
+                "held",
+                "clean",
+                "-xdf",
+            ]),
+            &base,
+        );
+        refused(
+            "a relative --work-tree through a link, from git's -C",
+            &words(&[
+                "git",
+                "-C",
+                workspace.to_str().expect("utf-8"),
+                "--work-tree=held",
+                "clean",
+                "-xdf",
+            ]),
+            &base,
+        );
+        // A `.git` that is a link into such a tree.
+        let dot_link = workspace.join("dot-link");
+        fs::create_dir(&dot_link).expect("dot-link");
+        std::os::unix::fs::symlink(format!("/dev/fd/{fd}/.git"), dot_link.join(".git"))
+            .expect("a .git link");
+        refused("a .git link", &words(&["git", "clean", "-xdf"]), &dot_link);
+        // The HOME a non-removing rsync will see, whose `.popt` would be read.
+        let no_system = base.join("no-system");
+        fs::create_dir(&no_system).expect("no system alias files");
+        fs::write(
+            workspace.join(".popt"),
+            b"rsync alias -a --remove-source-files\n",
+        )
+        .expect("alias");
+        let rsync_policy =
+            RemovalPolicy::for_workspace(&workspace).with_option_alias_dirs([&no_system]);
+        fs::create_dir_all(workspace.join("src")).expect("src");
+        let rsync = words(&["rsync", "-a", "src/", "dst/"]);
+        let decision = rsync_policy.evaluate_with_environment(
+            &request("rsync", &rsync, &workspace),
+            &[format!("HOME=/dev/fd/{fd}").into_bytes()],
+        );
+        assert!(
+            decision.reason().is_some_and(|reason| reason.contains(PROCESS_TREE_REASON)),
+            "an rsync HOME through /dev/fd: {decision:?}"
+        );
+        // Any file the policy reads, here a system alias file.
+        fs::write(workspace.join("popt"), b"# nothing for rsync\n").expect("popt");
+        let through_policy = RemovalPolicy::for_workspace(&workspace)
+            .with_option_alias_dirs([format!("/dev/fd/{fd}")]);
+        let decision =
+            through_policy.evaluate_with_environment(&request("rsync", &rsync, &workspace), &[]);
+        assert!(
+            decision.reason().is_some_and(|reason| reason.contains("cannot be read")),
+            "an alias file through /dev/fd: {decision:?}"
+        );
+        fs::remove_file(workspace.join(".popt")).expect("remove .popt");
+        fs::remove_file(workspace.join("popt")).expect("remove popt");
+        // Names that only look like those trees are judged as before.
+        for operand in [
+            "marker/proc/self",
+            "procself",
+            "/procx/self/cwd",
+            "/dev/fdx",
+            "/dev/std",
+        ] {
+            let decision = judge(&words(&["rm", "-rf", operand]), &workspace);
+            assert!(
+                !decision.reason().is_some_and(|reason| reason.contains(PROCESS_TREE_REASON)),
+                "{operand}: {decision:?}"
+            );
+        }
+        assert!(judge(&words(&["rm", "-rf", "marker/inner"]), &workspace).is_allow());
+        assert!(workspace.join("marker/inner/MARKER").exists());
+        drop(held);
     }
 
     /// popt may rewrite any rsync option from an alias file, so an rsync is

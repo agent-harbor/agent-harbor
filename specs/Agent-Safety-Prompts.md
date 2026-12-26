@@ -702,6 +702,22 @@ The shim sends the `HOME` with the check, so the server is to be updated
 before the shim: an older server cannot read that request, and the shim
 then refuses every rsync.
 
+**Per-process paths.** A path through `/proc/self`, `/proc/thread-self`,
+`/proc/<pid>`, `/dev/fd`, `/dev/stdin`, `/dev/stdout` or `/dev/stderr` names
+what the process resolving it has (its directory, its descriptors), so the
+server, resolving it in its own process, would judge another file than the one
+the command acts on. A removal is therefore refused, not translated, when its
+working directory, an operand (the value of an option word included: after its
+first `=`, and from its first `/`), a `-C` or `--work-tree`, a git pathspec
+taken from the directory git runs in, a `.git` on git's way up, or a path a
+git file names (`.git`, `commondir`, `core.worktree`) goes through one of
+those trees, as written or by a link on the way, the link's target taking its place
+as the kernel walks it. More than 40 links in one path count as one. This
+refuses a removal of a link that itself points into those trees. The same
+holds for every file the policy reads (git's files, rsync's alias files) and
+for the `HOME` an rsync will see: one through those trees is refused. The refusal
+says to name the file by its plain path, which is judged as before.
+
 **`git rm` and `git mv`.** The working tree they act in must be one the session
 may write, as for `git clean`. It is found by git's own rule: git changes into
 every `-C` in turn, and the last `--work-tree` is the tree, a relative one taken
