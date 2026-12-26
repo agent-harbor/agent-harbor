@@ -115,7 +115,8 @@ use std::path::{Component, Path, PathBuf};
 
 use ah_command_trace_proto::exec_veto::{
     Classified, FIND_FLAGS, FIND_PREDICATES_WITH_A_VALUE, GitInvocation, OPAQUE_WRAPPER_REASON,
-    RemovalOp, basename, classify, parse_find, parse_git, parse_rsync,
+    RemovalOp, SET_ID_OPERANDS_REASON, UNFOLLOWED_LAUNCHER_REASON, WRAPPER_CHDIR_REASON, basename,
+    bwrap_moved_read_only_sources, bwrap_named_paths, classify, parse_find, parse_git, parse_rsync,
 };
 use ah_command_trace_proto::{ExecCheckRequest, ExecCheckResponse, Request, Response};
 use serde::{Deserialize, Serialize};
@@ -191,7 +192,19 @@ use std::os::unix::ffi::OsStringExt;
 /// `git clean` with `--work-tree` now uses git's own rule for it (the last one
 /// given, taken from where the `-C`s lead), which moves verdicts where the two
 /// differed; `git-clean` is judged as `git clean`.
-pub const REMOVAL_POLICY_VERSION: u32 = 6;
+///
+/// **6 -> 7.** A removal behind a wrapper that changes the directory
+/// (`env -C`, `sudo -D`), a git removal behind an assignment naming git's
+/// repository or working tree, a `find` whose removing `-exec` utility runs
+/// behind either or behind an unreadable wrapper, and any launcher that runs
+/// its command as another user or in another root (`su`, `runuser`, `pkexec`,
+/// `run0`, `chroot`) move ALLOW -> DENY; a `sudo` assignment is now stepped
+/// over (`sudo A=1 rm` is judged as `rm`, where it was classified as nothing),
+/// and an `env` or `sudo` word with an `=` that is not plainly an assignment
+/// is refused. Without a `--work-tree`, a `git clean`, `git rm` or `git mv`
+/// whose repository configuration names a working tree that does not hold the
+/// directory git runs in moves ALLOW -> DENY.
+pub const REMOVAL_POLICY_VERSION: u32 = 7;
 
 /// Why a target is refused outright, whatever the operation.
 ///
@@ -650,18 +663,34 @@ impl RemovalPolicy {
         };
         let (op, argv_offset) = match classified {
             Classified::Removal { op, argv_offset } => (op, argv_offset),
-            // A wrapper whose options the shared classifier cannot read. What
-            // it will exec is unknown, and "unknown" on this path means
-            // refused: `env -S 'rm -rf /'` hides the command inside a string
-            // no argv-shaped check can see.
-            Classified::OpaqueWrapper { argv_index } => {
+            // A `bwrap` binding paths writable at themselves: each source
+            // must be its own canonical path, read where it is.
+            Classified::SandboxBinds { argv_index } => {
+                return judge_sandbox_binds(&request.args, argv_index);
+            }
+            // A removal a wrapper runs in another directory or working tree;
+            // a wrapper whose options the shared classifier cannot read, so
+            // what it will exec is unknown, and "unknown" on this path means
+            // refused (`env -S 'rm -rf /'` hides the command inside a string
+            // no argv-shaped check can see); a launcher this check cannot
+            // follow.
+            Classified::WrapperChangesDirectory { argv_index }
+            | Classified::OpaqueWrapper { argv_index }
+            | Classified::UnfollowedLauncher { argv_index }
+            | Classified::OperandsUnjudged { argv_index } => {
+                let why = match classified {
+                    Classified::WrapperChangesDirectory { .. } => WRAPPER_CHDIR_REASON,
+                    Classified::OpaqueWrapper { .. } => OPAQUE_WRAPPER_REASON,
+                    Classified::OperandsUnjudged { .. } => SET_ID_OPERANDS_REASON,
+                    _ => UNFOLLOWED_LAUNCHER_REASON,
+                };
                 let wrapper = request
                     .args
                     .get(argv_index)
                     .map(|word| String::from_utf8_lossy(word).into_owned())
                     .unwrap_or_else(|| String::from_utf8_lossy(&request.executable).into_owned());
                 return ExecDecision::Deny {
-                    reason: format!("{wrapper}: {OPAQUE_WRAPPER_REASON}"),
+                    reason: format!("{wrapper}: {why}"),
                 };
             }
         };
@@ -812,6 +841,25 @@ impl RemovalPolicy {
                 // `git clean -xdfe <pattern>` came to judge the exclusion
                 // pattern as a pathspec.
                 let clean = parse_git(args);
+                if clean.pathspecs_from_file {
+                    return ExecDecision::Deny {
+                        reason: "git clean -x/-d: --pathspec-from-file takes its paths from a \
+                                 file, so they cannot be judged"
+                            .to_string(),
+                    };
+                }
+                // Pathspec magic (`:/`, `:(top)x`) names paths from the top of
+                // the repository, which may lie above the directory git runs
+                // in and outside the writable set, as for `git rm`.
+                if let Some(magic) = clean.pathspecs.iter().find(|spec| spec.starts_with(b":")) {
+                    return ExecDecision::Deny {
+                        reason: format!(
+                            "git clean -x/-d: the pathspec {} uses pathspec magic, which is not \
+                             judged",
+                            String::from_utf8_lossy(magic)
+                        ),
+                    };
+                }
                 if clean.config_may_move_the_tree {
                     return ExecDecision::Deny {
                         reason: "git clean -x/-d: --config-env or -c core.worktree may name \
@@ -829,39 +877,48 @@ impl RemovalPolicy {
                 // to, which `resolve_removal_target` would deliberately not
                 // see (it resolves only the parent, because a removal acts on
                 // the link itself).
-                let (repository, _) = git_working_tree(&cwd, &clean);
-                // `git clean -x`/`-d` deletes untracked and ignored files
-                // *under* the repository; it never removes the repository
-                // directory itself. So the test is not whether that directory
-                // is critical — in the normal case it IS the workspace root,
-                // which is — but whether the session may write there at all.
-                // That single test still refuses `/`, a top-level path, the
-                // home directory and every ancestor of the workspace, because
-                // none of those is a writable root.
-                if !self.may_write(&repository) {
-                    return ExecDecision::Deny {
-                        reason: format!(
-                            "git clean -x/-d in {}, outside the paths this session may write",
-                            repository.display()
-                        ),
-                    };
-                }
-                let pathspec_verdict = self.judge_targets(op, &repository, pathspecs);
-                if !pathspec_verdict.is_allow() {
-                    return pathspec_verdict;
-                }
-                // `git clean -x`/`-d` walks the working tree and names
-                // nothing it removes, so a canary under that tree is reached
-                // by neither test above — the repository may well BE a
-                // writable root (the session's state directory, when
-                // `resolve_state_dir` put it beside `--out-file` inside the
-                // workspace), and no pathspec names the canary. Same rule as
-                // the `Find` arm's, applied to the tree this command walks,
-                // and last for the same reason: a `git clean` already refused
-                // for a more specific reason keeps it.
-                let spelled = directories.last().cloned().unwrap_or_else(|| b".".to_vec());
-                if let Some(denial) = self.judge_canary_subtree(op, &spelled, &repository) {
-                    return denial;
+                let trees = match git_working_trees(&cwd, &clean) {
+                    Ok(tree) => [tree],
+                    Err(reason) => {
+                        return ExecDecision::Deny {
+                            reason: format!("git clean -x/-d: {reason}"),
+                        };
+                    }
+                };
+                for (repository, _) in trees {
+                    // `git clean -x`/`-d` deletes untracked and ignored files
+                    // *under* the repository; it never removes the repository
+                    // directory itself. So the test is not whether that directory
+                    // is critical — in the normal case it IS the workspace root,
+                    // which is — but whether the session may write there at all.
+                    // That single test still refuses `/`, a top-level path, the
+                    // home directory and every ancestor of the workspace, because
+                    // none of those is a writable root.
+                    if !self.may_write(&repository) {
+                        return ExecDecision::Deny {
+                            reason: format!(
+                                "git clean -x/-d in {}, outside the paths this session may write",
+                                repository.display()
+                            ),
+                        };
+                    }
+                    let pathspec_verdict = self.judge_targets(op, &repository, pathspecs);
+                    if !pathspec_verdict.is_allow() {
+                        return pathspec_verdict;
+                    }
+                    // `git clean -x`/`-d` walks the working tree and names
+                    // nothing it removes, so a canary under that tree is reached
+                    // by neither test above — the repository may well BE a
+                    // writable root (the session's state directory, when
+                    // `resolve_state_dir` put it beside `--out-file` inside the
+                    // workspace), and no pathspec names the canary. Same rule as
+                    // the `Find` arm's, applied to the tree this command walks,
+                    // and last for the same reason: a `git clean` already refused
+                    // for a more specific reason keeps it.
+                    let spelled = directories.last().cloned().unwrap_or_else(|| b".".to_vec());
+                    if let Some(denial) = self.judge_canary_subtree(op, &spelled, &repository) {
+                        return denial;
+                    }
                 }
                 ExecDecision::Allow
             }
@@ -1037,46 +1094,61 @@ impl RemovalPolicy {
                         ),
                     };
                 }
-                let (tree, base) = git_working_tree(&cwd, &git);
-                if !self.may_write(&tree) {
-                    return ExecDecision::Deny {
-                        reason: format!(
-                            "{} in {}, outside the paths this session may write",
-                            op.program(),
-                            tree.display()
-                        ),
-                    };
-                }
-                if op == RemovalOp::GitRm {
-                    for pathspec in &git.pathspecs {
-                        let Some(target) = resolve_removal_target(&base, pathspec) else {
-                            continue;
+                let trees = match git_working_trees(&cwd, &git) {
+                    Ok(tree) => [tree],
+                    Err(reason) => {
+                        return ExecDecision::Deny {
+                            reason: format!("{}: {reason}", op.program()),
                         };
-                        // git never removes the working tree's own top
-                        // directory, only what is under it.
-                        let denial = if target == tree {
-                            self.judge_canary_subtree(op, pathspec, &target)
-                        } else {
-                            self.judge_one(op, pathspec, &target)
-                        };
-                        if let Some(denial) = denial {
-                            return denial;
-                        }
                     }
-                    return ExecDecision::Allow;
-                }
-                let operands = ParsedOptions {
-                    operands: git.pathspecs,
-                    ..ParsedOptions::default()
                 };
-                let Some(moved) = move_operands(&operands) else {
-                    return ExecDecision::Allow;
-                };
-                let landing = |source: &[u8]| move_landing(&base, &moved, source);
-                if let Some(denial) = self.judge_move_sources(op, &base, &moved.sources, landing) {
-                    return denial;
+                for (tree, base) in trees {
+                    if !self.may_write(&tree) {
+                        return ExecDecision::Deny {
+                            reason: format!(
+                                "{} in {}, outside the paths this session may write",
+                                op.program(),
+                                tree.display()
+                            ),
+                        };
+                    }
+                    if op == RemovalOp::GitRm {
+                        for pathspec in &git.pathspecs {
+                            let Some(target) = resolve_removal_target(&base, pathspec) else {
+                                continue;
+                            };
+                            // git never removes the working tree's own top
+                            // directory, only what is under it.
+                            let denial = if target == tree {
+                                self.judge_canary_subtree(op, pathspec, &target)
+                            } else {
+                                self.judge_one(op, pathspec, &target)
+                            };
+                            if let Some(denial) = denial {
+                                return denial;
+                            }
+                        }
+                        continue;
+                    }
+                    let operands = ParsedOptions {
+                        operands: git.pathspecs.clone(),
+                        ..ParsedOptions::default()
+                    };
+                    let Some(moved) = move_operands(&operands) else {
+                        return ExecDecision::Allow;
+                    };
+                    let landing = |source: &[u8]| move_landing(&base, &moved, source);
+                    if let Some(denial) =
+                        self.judge_move_sources(op, &base, &moved.sources, landing)
+                    {
+                        return denial;
+                    }
+                    let verdict = self.judge_targets(op, &base, &move_destinations(&base, &moved));
+                    if !verdict.is_allow() {
+                        return verdict;
+                    }
                 }
-                self.judge_targets(op, &base, &move_destinations(&base, &moved))
+                ExecDecision::Allow
             }
         }
     }
@@ -1304,22 +1376,11 @@ pub fn handle_exec_check_request(policy: &RemovalPolicy, request: &Request) -> O
 /// directory when it is inside the tree, and to the tree's top otherwise.
 /// Each resolves through its final component: git works inside them.
 fn git_working_tree(cwd: &Path, git: &GitInvocation) -> (PathBuf, PathBuf) {
-    let under = |base: &Path, directory: &[u8]| {
-        let raw = PathBuf::from(os_string_from_bytes(directory));
-        canonicalize_best_effort(&if raw.is_absolute() {
-            raw
-        } else {
-            base.join(raw)
-        })
-    };
-    let mut here = cwd.to_path_buf();
-    for directory in &git.chdirs {
-        here = under(&here, directory);
-    }
+    let here = git_directory_after_chdirs(cwd, git);
     let Some(work_tree) = git.work_trees.last() else {
         return (here.clone(), here);
     };
-    let tree = under(&here, work_tree);
+    let tree = git_path_under(&here, work_tree);
     let base = if here.starts_with(&tree) {
         here
     } else {
@@ -1327,6 +1388,300 @@ fn git_working_tree(cwd: &Path, git: &GitInvocation) -> (PathBuf, PathBuf) {
     };
     (tree, base)
 }
+
+/// `directory` as git takes it from `base`, resolved through its final
+/// component: git works inside it.
+fn git_path_under(base: &Path, directory: &[u8]) -> PathBuf {
+    let raw = PathBuf::from(os_string_from_bytes(directory));
+    canonicalize_best_effort(&if raw.is_absolute() {
+        raw
+    } else {
+        base.join(raw)
+    })
+}
+
+/// The directory git is in once it has changed into every `-C` in turn.
+fn git_directory_after_chdirs(cwd: &Path, git: &GitInvocation) -> PathBuf {
+    let mut here = cwd.to_path_buf();
+    for directory in &git.chdirs {
+        here = git_path_under(&here, directory);
+    }
+    here
+}
+
+/// The working tree a `git` command acts in, with the directory its pathspecs
+/// are taken from ([`git_working_tree`]). Without a `--work-tree`, which wins
+/// over it, the repository's own configuration may name the tree
+/// (`core.worktree`); a tree named there must hold the directory git runs in,
+/// where git then acts. `Err`: one that does not, or a configuration that is
+/// not in a shape git writes.
+fn git_working_trees(cwd: &Path, git: &GitInvocation) -> Result<(PathBuf, PathBuf), String> {
+    let tree = git_working_tree(cwd, git);
+    if !git.work_trees.is_empty() {
+        return Ok(tree);
+    }
+    let here = git_directory_after_chdirs(cwd, git);
+    for configured in configured_work_trees(&here, git.git_dirs.last().map(Vec::as_slice))? {
+        if !here.starts_with(&configured) {
+            return Err(format!(
+                "the repository's configuration names the working tree {}, which does not hold \
+                 {}; run git from inside that tree",
+                configured.display(),
+                here.display()
+            ));
+        }
+    }
+    Ok(tree)
+}
+
+/// The working trees named by `core.worktree` in the repository git uses from
+/// `here`: the `--git-dir` when one is given (a `.git` file there is
+/// followed), and otherwise every git directory git may take on its way up
+/// from `here` ([`discovered_git_dirs`]). The key is read from each git
+/// directory's `config` and `config.worktree` and from its common
+/// directory's `config`; a relative value is taken from the git directory.
+fn configured_work_trees(here: &Path, git_dir: Option<&[u8]>) -> Result<Vec<PathBuf>, String> {
+    let git_dirs = match git_dir {
+        Some(directory) => {
+            let named = git_path_under(here, directory);
+            if named.is_file() {
+                let parent = named.parent().unwrap_or(here).to_path_buf();
+                vec![read_gitfile(&parent, &named)?.ok_or_else(|| not_written_by_git(&named))?]
+            } else {
+                vec![named]
+            }
+        }
+        None => discovered_git_dirs(here)?,
+    };
+    let mut trees = Vec::new();
+    for git_dir in git_dirs {
+        let mut files = vec![git_dir.join("config"), git_dir.join("config.worktree")];
+        if let Some(common) = read_git_link(&git_dir.join("commondir"), b"")? {
+            files.push(git_path_under(&git_dir, &common).join("config"));
+        }
+        for file in files {
+            for value in core_worktree_values(&file)? {
+                trees.push(git_path_under(&git_dir, &value));
+            }
+        }
+    }
+    Ok(trees)
+}
+
+/// The git directories git may use from `here`, nearest first: at each level
+/// git takes `.git` (a file naming the git directory, or a directory) and
+/// then the level itself as a bare repository, each only when it is a git
+/// directory, and otherwise goes up. Whether a directory is one for git
+/// depends on more than the server can see (the permissions git runs with,
+/// how it reads `HEAD`), so every candidate is returned, up to a `.git` file,
+/// where git stops either way (it uses the directory the file names or
+/// fails), or the root. The one git uses is among them.
+fn discovered_git_dirs(here: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut found = Vec::new();
+    for directory in here.ancestors() {
+        let dot_git = directory.join(".git");
+        if dot_git.is_file() {
+            found.extend(read_gitfile(directory, &dot_git)?);
+            return Ok(found);
+        }
+        if dot_git.is_dir() {
+            found.push(dot_git);
+        }
+        if directory.join("HEAD").symlink_metadata().is_ok() {
+            found.push(directory.to_path_buf());
+        }
+    }
+    Ok(found)
+}
+
+/// The git directory a `.git` file names: `gitdir: ` and the path, relative to
+/// the file's directory. `Ok(None)`: not that form, which git refuses.
+fn read_gitfile(directory: &Path, file: &Path) -> Result<Option<PathBuf>, String> {
+    Ok(read_git_link(file, GITFILE_PREFIX)?.map(|named| git_path_under(directory, &named)))
+}
+
+/// What a `.git` file starts with.
+const GITFILE_PREFIX: &[u8] = b"gitdir: ";
+
+/// The path a one-line git file (`.git`, `commondir`) names after `prefix`,
+/// line ends dropped from its end. `Ok(None)`: no such file, or not that
+/// form. `Err`: a NUL, where git would cut the path short, or a file that is
+/// there but cannot be read.
+fn read_git_link(file: &Path, prefix: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let Some(mut text) = read_git_file(file)? else {
+        return Ok(None);
+    };
+    if text.contains(&0) {
+        return Err(not_written_by_git(file));
+    }
+    while matches!(text.last(), Some(b'\n' | b'\r')) {
+        text.pop();
+    }
+    Ok(text.strip_prefix(prefix).map(<[u8]>::to_vec))
+}
+
+/// The verdict for a `bwrap` at `index` in `args` that binds paths writable
+/// at themselves ([`Classified::SandboxBinds`]). bwrap resolves each source
+/// on this side, through links, and mounts what it leads to at the same path
+/// inside, and it makes the paths it mounts at, and their parents, as plain
+/// directories where the host's are hidden: every path it names
+/// ([`bwrap_named_paths`]) must be its own canonical path here, or a path
+/// inside may name another file than the commands inside are judged on. A source that cannot
+/// be read here cannot be checked, and is refused. Beside them, a read-only
+/// bind of a path at another must not be a directory: links it holds would
+/// lead inside from a path that names another file here.
+fn judge_sandbox_binds(args: &[Vec<u8>], index: usize) -> ExecDecision {
+    for source in bwrap_moved_read_only_sources(args, index) {
+        let path = PathBuf::from(os_string_from_bytes(&source));
+        let reason = match std::fs::metadata(&path) {
+            Ok(metadata) if !metadata.is_dir() => continue,
+            Ok(_) => format!(
+                "bwrap: the read-only bind source {} is a directory bound at another path \
+                 beside a writable bind, where the links it holds may lead inside",
+                path.display()
+            ),
+            Err(_unread) => format!(
+                "bwrap: the read-only bind source {} cannot be checked here, so where its \
+                 links lead inside is unknown",
+                path.display()
+            ),
+        };
+        return ExecDecision::Deny { reason };
+    }
+    for named in bwrap_named_paths(args, index) {
+        let path = PathBuf::from(os_string_from_bytes(&named));
+        let reason = match std::fs::canonicalize(&path) {
+            Ok(real) if real == path => continue,
+            Ok(real) => format!(
+                "bwrap: the path {} resolves to {}, so a path inside names another file than \
+                 the same path here, where its commands are judged",
+                path.display(),
+                real.display()
+            ),
+            Err(_) => format!(
+                "bwrap: the path {} cannot be checked here, so what a path inside names is \
+                 unknown",
+                path.display()
+            ),
+        };
+        return ExecDecision::Deny { reason };
+    }
+    ExecDecision::Allow
+}
+
+/// The longest git file ([`read_git_file`]) read; a configuration git
+/// writes is far shorter.
+const MAX_GIT_FILE_LEN: u64 = 1 << 20;
+
+/// The bytes of a git file (`.git`, `commondir`, a configuration).
+/// `Ok(None)`: there is none. `Err`: one that is not a regular file (a FIFO
+/// would hold the read open), is longer than [`MAX_GIT_FILE_LEN`], or cannot
+/// be read.
+fn read_git_file(file: &Path) -> Result<Option<Vec<u8>>, String> {
+    use std::io::Read as _;
+    match std::fs::metadata(file) {
+        Ok(metadata) if metadata.is_file() && metadata.len() <= MAX_GIT_FILE_LEN => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        _ => return Err(not_written_by_git(file)),
+    }
+    let mut text = Vec::new();
+    std::fs::File::open(file)
+        .and_then(|opened| opened.take(MAX_GIT_FILE_LEN + 1).read_to_end(&mut text))
+        .map_err(|_| not_written_by_git(file))?;
+    if text.len() as u64 > MAX_GIT_FILE_LEN {
+        return Err(not_written_by_git(file));
+    }
+    Ok(Some(text))
+}
+
+/// Why a git file that names a working tree is refused.
+fn not_written_by_git(file: &Path) -> String {
+    format!(
+        "{} is not in a shape git writes, so the working tree it may name is unknown",
+        file.display()
+    )
+}
+
+/// The `core.worktree` values in one git configuration file. A file that does
+/// not spell `worktree` (in any case) and holds no NUL names none. Otherwise
+/// only the shapes git itself writes are read: one section header alone on
+/// its line, `key = value` lines, whole-line comments, a leading byte-order
+/// mark; and a `worktree` value in `[core]` with none of `\ " ; #` or a tab. Anything
+/// else is `Err`: a control byte other than a tab, a line ending in a
+/// backslash, more than a header on a header's line, or a file that is there
+/// but cannot be read.
+fn core_worktree_values(file: &Path) -> Result<Vec<Vec<u8>>, String> {
+    let Some(text) = read_git_file(file)? else {
+        return Ok(Vec::new());
+    };
+    let lower = text.to_ascii_lowercase();
+    if !text.contains(&0) && !lower.windows(WORKTREE.len()).any(|word| word == WORKTREE) {
+        return Ok(Vec::new());
+    }
+    let text = text.strip_prefix(UTF8_BOM).unwrap_or(text.as_slice());
+    let mut values = Vec::new();
+    let mut in_core = false;
+    for line in text.split(|byte| *byte == b'\n') {
+        if line.iter().any(is_control_but_tab) {
+            return Err(not_written_by_git(file));
+        }
+        if line.ends_with(&[BACKSLASH]) {
+            return Err(not_written_by_git(file));
+        }
+        let line = line.trim_ascii();
+        if line.is_empty() || matches!(line[0], b'#' | b';') {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix(b"[") {
+            let Some(name) = header.strip_suffix(b"]") else {
+                return Err(not_written_by_git(file));
+            };
+            if name.contains(&b']') || name.contains(&b'[') {
+                return Err(not_written_by_git(file));
+            }
+            in_core = name.eq_ignore_ascii_case(b"core");
+            continue;
+        }
+        let (key, value) = match line.iter().position(|byte| *byte == b'=') {
+            Some(equals) => (
+                line[..equals].trim_ascii(),
+                Some(line[equals + 1..].trim_ascii()),
+            ),
+            None => (line, None),
+        };
+        if !in_core || !key.eq_ignore_ascii_case(WORKTREE) {
+            continue;
+        }
+        match value {
+            Some(value) if !value.iter().any(|byte| WORKTREE_VALUE_REFUSED.contains(byte)) => {
+                if !value.is_empty() {
+                    values.push(value.to_vec());
+                }
+            }
+            _ => return Err(not_written_by_git(file)),
+        }
+    }
+    Ok(values)
+}
+
+/// The key `core.worktree` is spelled with, lower case.
+const WORKTREE: &[u8] = b"worktree";
+
+/// The escape character of git's configuration syntax.
+const BACKSLASH: u8 = b'\\';
+
+/// The bytes a `core.worktree` value git writes holds none of: an escape, a
+/// quote, a comment, a tab.
+const WORKTREE_VALUE_REFUSED: &[u8] = b"\\\";#\t";
+
+/// A control byte other than a tab, which git does not write in a
+/// configuration line.
+fn is_control_but_tab(byte: &u8) -> bool {
+    byte.is_ascii_control() && *byte != b'\t'
+}
+
+/// A byte-order mark, which git skips at the start of a configuration file.
+const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
 
 /// Why an option word after an operand is refused, and what to do instead.
 const OPTIONS_FIRST: &str = "is a file name to a getopt that stops at the first operand \
@@ -2380,6 +2735,29 @@ mod tests {
         let foreign_mount = tree.foreign_mount.display().to_string();
 
         let in_workspace = |relative: &str| workspace.join(relative).display().to_string();
+        // bwrap binds: a directory that is its own canonical path, and a
+        // link in the workspace that leads to the home directory.
+        fs::create_dir_all(workspace.join("bound-dir")).expect("bound dir");
+        let bound_dir = fs::canonicalize(workspace.join("bound-dir"))
+            .expect("canonical bound dir")
+            .display()
+            .to_string();
+        std::os::unix::fs::symlink(home, workspace.join("bound-link")).expect("bound link");
+        let bound_link = format!(
+            "{}/bound-link",
+            fs::canonicalize(workspace).expect("ws").display()
+        );
+        let bound_missing = format!("{bound_dir}/missing");
+        fs::write(workspace.join("bound-dir").join("hidden"), b"").expect("hidden file");
+        let hidden_file = format!("{bound_dir}/hidden");
+        fs::write(workspace.join("bound-dir").join("target"), b"").expect("target file");
+        let hidden_target = format!("{bound_dir}/target");
+        // Links bwrap would replace with plain directories under a tmpfs.
+        std::os::unix::fs::symlink("bound-dir", workspace.join("bound-dir-link"))
+            .expect("bound dir link");
+        let canonical_workspace = fs::canonicalize(workspace).expect("ws").display().to_string();
+        let through_link = format!("{canonical_workspace}/bound-dir-link");
+        let file_through_link = format!("{canonical_workspace}/bound-dir-link/target");
         let empty_glob = root_glob_expansion();
         let mut empty_glob_argv: Vec<&str> = vec!["rm", "-rf"];
         empty_glob_argv.extend(empty_glob.iter().map(String::as_str));
@@ -3241,6 +3619,310 @@ mod tests {
                 &["/usr/bin/env", "rm", "-rf", "/"],
                 workspace,
                 Expect::Deny("the filesystem root"),
+            ),
+            row(
+                "a wrapper that changes the directory runs rm where the request is not",
+                "sudo",
+                &["sudo", "env", "-C", "/", "rm", "-rf", "home/u"],
+                workspace,
+                Expect::Deny("runs the removal in another directory"),
+            ),
+            row(
+                "an assignment naming git's working tree moves git clean there",
+                "env",
+                &[
+                    "env",
+                    &format!("GIT_WORK_TREE={}", home.display()),
+                    "git",
+                    "clean",
+                    "-xdf",
+                ],
+                workspace,
+                Expect::Deny("runs the removal in another directory"),
+            ),
+            row(
+                "env reads ./x=y as an assignment, so the command cannot be read",
+                "env",
+                &["env", "./x=y", "rm", "-rf", &home.display().to_string()],
+                workspace,
+                Expect::Deny("its options cannot be read"),
+            ),
+            row(
+                "a find whose -exec rm runs in another directory",
+                "find",
+                &[
+                    "find",
+                    &in_workspace("build"),
+                    "-exec",
+                    "env",
+                    "-C",
+                    "/",
+                    "rm",
+                    "-rf",
+                    "{}",
+                    "+",
+                ],
+                workspace,
+                Expect::Deny("runs in another directory"),
+            ),
+            row(
+                "a launcher that runs its command as another user",
+                "su",
+                &["su", "-c", "true"],
+                workspace,
+                Expect::Deny("as another user or in another root"),
+            ),
+            row(
+                "chroot behind sudo",
+                "sudo",
+                &["sudo", "chroot", "/", "ls"],
+                workspace,
+                Expect::Deny("as another user or in another root"),
+            ),
+            row(
+                "bwrap binds the home where the workspace is",
+                "bwrap",
+                &[
+                    "bwrap",
+                    "--bind",
+                    &home.display().to_string(),
+                    &workspace.display().to_string(),
+                    "rm",
+                    "-rf",
+                    &in_workspace("build"),
+                ],
+                workspace,
+                Expect::Deny("as another user or in another root"),
+            ),
+            row(
+                "bwrap binds a directory at itself",
+                "bwrap",
+                &[
+                    "bwrap",
+                    "--ro-bind",
+                    "/",
+                    "/",
+                    "--bind",
+                    &bound_dir,
+                    &bound_dir,
+                    "ls",
+                ],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "bwrap binds a link at itself, which mounts what it leads to",
+                "bwrap",
+                &[
+                    "bwrap",
+                    "--ro-bind",
+                    "/",
+                    "/",
+                    "--bind",
+                    &bound_link,
+                    &bound_link,
+                    "rm",
+                    "-rf",
+                    &bound_link,
+                ],
+                workspace,
+                Expect::Deny("resolves to"),
+            ),
+            row(
+                "bwrap hides a file with a read-only bind beside a writable one",
+                "bwrap",
+                &[
+                    "bwrap",
+                    "--ro-bind",
+                    &hidden_file,
+                    &hidden_target,
+                    "--bind",
+                    &bound_dir,
+                    &bound_dir,
+                    "ls",
+                ],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "bwrap binds a directory read-only at another path beside a writable one",
+                "bwrap",
+                &[
+                    "bwrap",
+                    "--ro-bind",
+                    &bound_dir,
+                    "/opt/x",
+                    "--bind",
+                    &bound_dir,
+                    &bound_dir,
+                    "ls",
+                ],
+                workspace,
+                Expect::Deny("is a directory bound at another path"),
+            ),
+            row(
+                "bwrap binds a read-only source that cannot be read here",
+                "bwrap",
+                &[
+                    "bwrap",
+                    "--ro-bind",
+                    &bound_missing,
+                    "/opt/x",
+                    "--bind",
+                    &bound_dir,
+                    &bound_dir,
+                    "ls",
+                ],
+                workspace,
+                Expect::Deny("cannot be checked here, so where its links lead"),
+            ),
+            row(
+                "bwrap makes a directory under a tmpfs where the host has a link",
+                "bwrap",
+                &[
+                    "bwrap",
+                    "--ro-bind",
+                    "/",
+                    "/",
+                    "--tmpfs",
+                    &canonical_workspace,
+                    "--dir",
+                    &through_link,
+                    "--bind",
+                    &bound_dir,
+                    &bound_dir,
+                    "ls",
+                ],
+                workspace,
+                Expect::Deny("resolves to"),
+            ),
+            row(
+                "bwrap binds a link read-only at itself beside a writable bind",
+                "bwrap",
+                &[
+                    "bwrap",
+                    "--ro-bind",
+                    &through_link,
+                    &through_link,
+                    "--bind",
+                    &bound_dir,
+                    &bound_dir,
+                    "ls",
+                ],
+                workspace,
+                Expect::Deny("resolves to"),
+            ),
+            row(
+                "bwrap binds a file at a path whose parent is a link",
+                "bwrap",
+                &[
+                    "bwrap",
+                    "--ro-bind",
+                    &hidden_file,
+                    &file_through_link,
+                    "--bind",
+                    &bound_dir,
+                    &bound_dir,
+                    "ls",
+                ],
+                workspace,
+                Expect::Deny("resolves to"),
+            ),
+            row(
+                "bwrap names a path that is not here",
+                "bwrap",
+                &[
+                    "bwrap",
+                    "--dir",
+                    &bound_missing,
+                    "--bind",
+                    &bound_dir,
+                    &bound_dir,
+                    "ls",
+                ],
+                workspace,
+                Expect::Deny("bwrap: the path"),
+            ),
+            row(
+                "bwrap binds a source that cannot be read here",
+                "bwrap",
+                &["bwrap", "--bind", &bound_missing, &bound_missing, "ls"],
+                workspace,
+                Expect::Deny("cannot be checked here"),
+            ),
+            row(
+                "git clean with pathspec magic naming the top of the repository",
+                "git",
+                &["git", "clean", "-xdf", ":/"],
+                workspace,
+                Expect::Deny("uses pathspec magic"),
+            ),
+            row(
+                "git clean with its pathspecs from a file",
+                "git",
+                &["git", "clean", "-xdf", "--pathspec-from-file=list"],
+                workspace,
+                Expect::Deny("takes its paths from a file"),
+            ),
+            row(
+                "git clean with long pathspec magic",
+                "git",
+                &["git", "clean", "-xdf", "--", ":(top)x"],
+                workspace,
+                Expect::Deny("uses pathspec magic"),
+            ),
+            row(
+                "behind sudo, a find whose -exec names its own operands",
+                "sudo",
+                &[
+                    "sudo",
+                    "find",
+                    &in_workspace("build"),
+                    "-maxdepth",
+                    "0",
+                    "-exec",
+                    "rm",
+                    "-rf",
+                    &home.display().to_string(),
+                    ";",
+                ],
+                workspace,
+                Expect::Deny("runs commands no later check sees"),
+            ),
+            row(
+                "behind sudo, a git subcommand that may be an alias",
+                "sudo",
+                &["sudo", "git", "nuke"],
+                workspace,
+                Expect::Deny("runs commands no later check sees"),
+            ),
+            row(
+                "behind sudo, a removal xargs gives its operands",
+                "sudo",
+                &["sudo", "xargs", "rm", "-rf"],
+                workspace,
+                Expect::Deny("runs commands no later check sees"),
+            ),
+            row(
+                "configuration from the environment leaves git clean where it is",
+                "env",
+                &["env", "GIT_CONFIG_NOSYSTEM=1", "git", "clean", "-xdf"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "rm -rf with a dash-word whose `..`s climb out of the workspace",
+                "rm",
+                &["rm", "-rf", &in_workspace("build"), "-d/../../foreign/file"],
+                workspace,
+                Expect::Deny("outside the paths this session may write"),
+            ),
+            row(
+                "rm -rf with the dash-word -d/../.., the workspace's parent",
+                "rm",
+                &["rm", "-rf", &in_workspace("build"), "-d/../.."],
+                workspace,
+                Expect::Deny("an ancestor of the session's workspace"),
             ),
             row(
                 "env -i A=1 rm -rf /, past the options and the assignments",
@@ -5686,6 +6368,421 @@ mod tests {
                 ),
             ],
         );
+    }
+
+    /// A working tree named in the repository's own configuration
+    /// (`core.worktree`, in `config`, `config.worktree` or the common
+    /// directory's `config`, found through a `.git` directory, a `gitdir:` file
+    /// or `--git-dir`) must hold the directory git runs in; `--work-tree` wins
+    /// over it, as in git. Only shapes git writes are read.
+    #[test]
+    fn a_working_tree_named_in_the_repository_configuration_must_hold_git() {
+        const ELSEWHERE: &str = "which does not hold";
+        const NOT_WRITTEN: &str = "is not in a shape git writes";
+        let session = move_tree();
+        let workspace = &session.tree.workspace;
+        let foreign = session.tree.foreign.display().to_string();
+        let repository = |name: &str, config: &[u8]| {
+            let git_dir = workspace.join(name).join(".git");
+            fs::create_dir_all(&git_dir).expect("git dir");
+            fs::write(git_dir.join("config"), config).expect("config");
+        };
+        let worktree = |value: &str| format!("[core]\n\tworktree = {value}\n").into_bytes();
+        repository("plain", b"[core]\n\tbare = false\n");
+        // No `worktree` anywhere: nothing to read, whatever the shape.
+        repository("odd", b"[gc][x]\n\ta = \"b\\\n");
+        repository("moved", &worktree(&foreign));
+        fs::create_dir_all(workspace.join("moved").join("sub")).expect("subdirectory");
+        repository("relative", &worktree("../../../foreign"));
+        // From the git directory this is the repository itself; from the
+        // directory git runs in it would be beside it.
+        repository("relative-in", &worktree("../../relative-in"));
+        // A linked worktree: the common directory's configuration is read
+        // (with `extensions.worktreeConfig` git takes `core.worktree` from it).
+        let mut common = b"[core]\n\trepositoryformatversion = 1\n".to_vec();
+        common.extend_from_slice(&worktree(&foreign));
+        common.extend_from_slice(b"[extensions]\n\tworktreeConfig = true\n");
+        repository("main", &common);
+        let linked_git_dir = workspace.join("main").join(".git").join("worktrees").join("linked");
+        fs::create_dir_all(&linked_git_dir).expect("linked git dir");
+        fs::write(linked_git_dir.join("commondir"), "../..\n").expect("commondir");
+        fs::create_dir_all(workspace.join("linked")).expect("linked worktree");
+        fs::write(
+            workspace.join("linked").join(".git"),
+            format!("gitdir: {}\n", linked_git_dir.display()),
+        )
+        .expect("gitfile");
+        repository(
+            "spelled",
+            format!("[CORE]\n\tWorkTree = {foreign}\n").as_bytes(),
+        );
+        repository(
+            "quoted",
+            format!("[core]\n\tworktree = \"{foreign}\"\n").as_bytes(),
+        );
+        repository(
+            "subsection",
+            format!("[core \"x\"]\n\tworktree = {foreign}\n").as_bytes(),
+        );
+        repository("escaped", &worktree("a\\b"));
+        repository("per-worktree", b"[extensions]\n\tworktreeConfig = true\n");
+        fs::write(
+            workspace.join("per-worktree").join(".git").join("config.worktree"),
+            worktree(&foreign),
+        )
+        .expect("config.worktree");
+        // A submodule: a `gitdir:` file, and a git directory whose
+        // `core.worktree` is the submodule itself; git may run below it.
+        let modules = workspace.join("super").join(".git").join("modules").join("sub");
+        fs::create_dir_all(&modules).expect("modules");
+        fs::write(modules.join("config"), worktree("../../../sub")).expect("config");
+        fs::create_dir_all(workspace.join("super").join("sub").join("deep")).expect("submodule");
+        fs::write(
+            workspace.join("super").join("sub").join(".git"),
+            "gitdir: ../.git/modules/sub\n",
+        )
+        .expect("gitfile");
+        // Shapes git does not write.
+        repository(
+            "continued",
+            format!("[core]\n\tx = a\\\n[gc]\n\tworktree = {foreign}\n").as_bytes(),
+        );
+        repository(
+            "two-headers",
+            format!("[gc][core] worktree = {foreign}\n").as_bytes(),
+        );
+        repository(
+            "spaced-headers",
+            format!("[gc] [core]\n\tworktree = {foreign}\n").as_bytes(),
+        );
+        repository(
+            "carriage",
+            format!("[gc]\r[core]\n\tworktree = {foreign}\n").as_bytes(),
+        );
+        let mut cut = format!("[core]\n\tworktree = {foreign}").into_bytes();
+        cut.extend_from_slice(b"\0/inside\n");
+        repository("nul", &cut);
+        let ws = workspace.display().to_string();
+        repository("tabbed", &worktree(&format!("{ws}/t\tx")));
+        repository("commented", &worktree(&format!("{ws}/x # y")));
+        let mut marked = b"\xef\xbb\xbf".to_vec();
+        marked.extend_from_slice(&worktree(&foreign));
+        repository("marked", &marked);
+        // git skips a `.git` that is not a git directory and goes up. Whether
+        // one is (its permissions for the uid git runs as, a `HEAD` that is a
+        // link) is not all visible here, so even a full-looking one is not
+        // where the reading stops.
+        fs::create_dir_all(workspace.join("moved").join("inner").join(".git")).expect("empty .git");
+        let full_inner = workspace.join("moved").join("full-inner").join(".git");
+        for directory in [full_inner.join("objects"), full_inner.join("refs")] {
+            fs::create_dir_all(directory).expect("full-looking .git");
+        }
+        fs::write(full_inner.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+        // A bare repository inside another repository's tree is the one git
+        // takes from inside it.
+        let bare = workspace.join("plain").join("bare");
+        for directory in [bare.join("objects"), bare.join("refs")] {
+            fs::create_dir_all(directory).expect("bare");
+        }
+        fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+        fs::write(bare.join("config"), worktree(&foreign)).expect("config");
+        // A `.git` file keeps a trailing space in the path it names.
+        repository("spaced", b"[core]\n\tbare = false\n");
+        let spaced = workspace.join("spaced").join(".git ");
+        fs::create_dir_all(&spaced).expect("spaced git dir");
+        fs::write(spaced.join("config"), worktree(&foreign)).expect("config");
+        fs::create_dir_all(workspace.join("follows-space")).expect("follows-space");
+        fs::write(
+            workspace.join("follows-space").join(".git"),
+            format!(
+                "gitdir: {} \n",
+                workspace.join("spaced").join(".git").display()
+            ),
+        )
+        .expect("gitfile");
+        // A `.git` file that git would cut short at a NUL.
+        fs::create_dir_all(workspace.join("nul-link")).expect("nul-link");
+        let mut link =
+            format!("gitdir: {}", workspace.join("plain").join(".git").display()).into_bytes();
+        link.extend_from_slice(b"\0/../../moved/.git\n");
+        fs::write(workspace.join("nul-link").join(".git"), link).expect("gitfile");
+        // A `commondir` that git would cut short at a NUL.
+        let nul_common = workspace.join("main").join(".git").join("worktrees").join("nul-common");
+        fs::create_dir_all(&nul_common).expect("nul-common git dir");
+        fs::write(nul_common.join("commondir"), b"../..\0/../../moved/.git\n").expect("commondir");
+        fs::create_dir_all(workspace.join("nul-common")).expect("nul-common worktree");
+        fs::write(
+            workspace.join("nul-common").join(".git"),
+            format!("gitdir: {}\n", nul_common.display()),
+        )
+        .expect("gitfile");
+        // A configuration far longer than git writes is not read.
+        let mut long = b"[core]\n\tbare = false\n".to_vec();
+        long.resize(long.len() + (1 << 20), b'#');
+        repository("long", &long);
+        // A regular configuration that cannot be opened (mode 000). Root
+        // opens it anyway, so the row is kept only where the open fails.
+        repository("locked", b"[core]\n\tbare = false\n");
+        let locked = workspace.join("locked").join(".git").join("config");
+        fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o000))
+            .expect("lock config");
+        let locked_opens = fs::File::open(&locked).is_ok();
+        // A configuration that is a device, not a regular file.
+        repository("device", b"");
+        fs::remove_file(workspace.join("device").join(".git").join("config")).expect("config");
+        std::os::unix::fs::symlink(
+            "/dev/null",
+            workspace.join("device").join(".git").join("config"),
+        )
+        .expect("a device link");
+        // A configuration that is there but cannot be read.
+        fs::create_dir_all(workspace.join("unreadable").join(".git").join("config"))
+            .expect("config directory");
+        // A configured tree that holds the directory git is in: git acts
+        // under that directory only.
+        repository(
+            "upward",
+            &worktree(&session.tree.outside.display().to_string()),
+        );
+        fs::create_dir_all(workspace.join("pointer")).expect("pointer");
+        fs::write(
+            workspace.join("pointer").join(".git"),
+            format!(
+                "gitdir: {}\n",
+                workspace.join("moved").join(".git").display()
+            ),
+        )
+        .expect("gitfile");
+
+        let clean = |name: &'static str, dir: &'static str, expect: Expect| {
+            (name, ["git", "-C", dir, "clean", "-xdf"], expect)
+        };
+        let mut rows = Vec::new();
+        for (name, argv, expect) in [
+            clean(
+                "a repository that names no working tree",
+                "plain",
+                Expect::Allow,
+            ),
+            clean(
+                "no `worktree` in the file: its shape is not read",
+                "odd",
+                Expect::Allow,
+            ),
+            clean(
+                "core.worktree names another tree",
+                "moved",
+                Expect::Deny(ELSEWHERE),
+            ),
+            clean(
+                "from a subdirectory, the repository above it",
+                "moved/sub",
+                Expect::Deny(ELSEWHERE),
+            ),
+            clean(
+                "a relative value, taken from the git directory",
+                "relative",
+                Expect::Deny(ELSEWHERE),
+            ),
+            clean(
+                "a relative value naming the repository itself",
+                "relative-in",
+                Expect::Allow,
+            ),
+            clean(
+                "a linked worktree, core.worktree in the common configuration",
+                "linked",
+                Expect::Deny(ELSEWHERE),
+            ),
+            clean(
+                "section and key in any case",
+                "spelled",
+                Expect::Deny(ELSEWHERE),
+            ),
+            clean("a quoted value", "quoted", Expect::Deny(NOT_WRITTEN)),
+            clean(
+                "a subsection is another section",
+                "subsection",
+                Expect::Allow,
+            ),
+            clean(
+                "a value with an escape",
+                "escaped",
+                Expect::Deny(NOT_WRITTEN),
+            ),
+            clean(
+                "core.worktree in config.worktree",
+                "per-worktree",
+                Expect::Deny(ELSEWHERE),
+            ),
+            clean(
+                "a submodule, whose core.worktree is itself",
+                "super/sub",
+                Expect::Allow,
+            ),
+            clean(
+                "below the top of that submodule",
+                "super/sub/deep",
+                Expect::Allow,
+            ),
+            clean(
+                "a gitdir: file naming that repository's git directory",
+                "pointer",
+                Expect::Deny(ELSEWHERE),
+            ),
+            clean(
+                "a line continued with a backslash",
+                "continued",
+                Expect::Deny(NOT_WRITTEN),
+            ),
+            clean(
+                "a second header on a header's line",
+                "two-headers",
+                Expect::Deny(NOT_WRITTEN),
+            ),
+            clean(
+                "two headers apart on one line",
+                "spaced-headers",
+                Expect::Deny(NOT_WRITTEN),
+            ),
+            clean(
+                "a carriage return inside a line",
+                "carriage",
+                Expect::Deny(NOT_WRITTEN),
+            ),
+            clean("a NUL inside a value", "nul", Expect::Deny(NOT_WRITTEN)),
+            clean("a tab inside a value", "tabbed", Expect::Deny(NOT_WRITTEN)),
+            clean(
+                "a comment after a value",
+                "commented",
+                Expect::Deny(NOT_WRITTEN),
+            ),
+            clean(
+                "a byte-order mark before the first section",
+                "marked",
+                Expect::Deny(ELSEWHERE),
+            ),
+            clean(
+                "an empty .git is passed over for the repository above",
+                "moved/inner",
+                Expect::Deny(ELSEWHERE),
+            ),
+            clean(
+                "a full-looking .git below is read, and so is the one above",
+                "moved/full-inner",
+                Expect::Deny(ELSEWHERE),
+            ),
+            clean(
+                "a bare repository inside another repository's tree",
+                "plain/bare",
+                Expect::Deny(ELSEWHERE),
+            ),
+            clean(
+                "a .git file naming a path with a trailing space",
+                "follows-space",
+                Expect::Deny(ELSEWHERE),
+            ),
+            clean(
+                "a .git file with a NUL in it",
+                "nul-link",
+                Expect::Deny(NOT_WRITTEN),
+            ),
+            clean(
+                "a configuration that cannot be read",
+                "unreadable",
+                Expect::Deny(NOT_WRITTEN),
+            ),
+            clean(
+                "a commondir with a NUL in it",
+                "nul-common",
+                Expect::Deny(NOT_WRITTEN),
+            ),
+            clean(
+                "a configuration longer than git writes",
+                "long",
+                Expect::Deny(NOT_WRITTEN),
+            ),
+            clean(
+                "a configuration that is a device",
+                "device",
+                Expect::Deny(NOT_WRITTEN),
+            ),
+            clean(
+                "a configured tree holding the directory git is in",
+                "upward",
+                Expect::Allow,
+            ),
+        ] {
+            rows.push(row(name, "git", &argv, workspace, expect));
+        }
+        if !locked_opens {
+            rows.push(row(
+                "a configuration that cannot be opened",
+                "git",
+                &["git", "-C", "locked", "clean", "-xdf"],
+                workspace,
+                Expect::Deny(NOT_WRITTEN),
+            ));
+        }
+        rows.extend([
+            row(
+                "git rm in a repository naming another tree",
+                "git",
+                &["git", "-C", "moved", "rm", "file"],
+                workspace,
+                Expect::Deny(ELSEWHERE),
+            ),
+            row(
+                "git mv in that repository",
+                "git",
+                &["git", "-C", "moved", "mv", "a", "b"],
+                workspace,
+                Expect::Deny(ELSEWHERE),
+            ),
+            row(
+                "--git-dir names that repository",
+                "git",
+                &["git", "--git-dir=moved/.git", "clean", "-xdf"],
+                workspace,
+                Expect::Deny(ELSEWHERE),
+            ),
+            row(
+                "--git-dir DIR names that repository",
+                "git",
+                &["git", "--git-dir", "moved/.git", "rm", "file"],
+                workspace,
+                Expect::Deny(ELSEWHERE),
+            ),
+            row(
+                "--git-dir names a .git file, which is followed",
+                "git",
+                &["git", "--git-dir=pointer/.git", "clean", "-xdf"],
+                workspace,
+                Expect::Deny(ELSEWHERE),
+            ),
+            row(
+                "--git-dir names a submodule's .git file",
+                "git",
+                &["git", "-C", "super/sub", "--git-dir=.git", "clean", "-xdf"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "pathspec magic from a tree the configuration names above",
+                "git",
+                &["git", "-C", "upward", "clean", "-xdf", ":/"],
+                workspace,
+                Expect::Deny("uses pathspec magic"),
+            ),
+            row(
+                "--work-tree wins over core.worktree",
+                "git",
+                &["git", "-C", "moved", "--work-tree=.", "clean", "-xdf"],
+                workspace,
+                Expect::Allow,
+            ),
+        ]);
+        check_rows(&session.policy, &rows);
     }
 
     /// `git mv` is judged like `mv`, in the working tree it acts in: on the

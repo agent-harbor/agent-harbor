@@ -231,12 +231,68 @@ binaries `busybox` and `toybox`, whose first argument names the applet they
 run in their own process. The class is then
 decided by the **wrapped** command and the operands judged are the wrapped
 command's, so `env rm -rf /` is an `rm` of `/` and
-`find X -exec env rm -rf {} \;` is a `find … -exec rm`. Each wrapper's options
+`find X -exec env rm -rf {} \;` is a `find … -exec rm`; a `find` whose
+removing `-exec` utility runs behind a change of directory, an unreadable
+wrapper or a launcher refused below is refused, since that exec may be the
+only one a hook sees (`sudo find …`). Each wrapper's options
 are read as the wrapper reads them, up to its first non-option: an option whose
 value is optional takes one only after `=` or attached (`env --block-signal`,
 `xargs -i`, `-l`, `--replace`, `--eof`, `--max-lines`), so the next word is
 the command; an option the walk does not know makes the chain unreadable, and
-it is refused.
+it is refused. A removal behind a wrapper that changes the directory the
+command runs in (`env -C DIR`, `env --chdir=DIR`, `sudo -D DIR`,
+`sudo --chdir=DIR`, attached or inside a cluster) is refused: its operands are
+relative to that directory, not to the working directory the request names.
+So is a `git clean`, `git rm` or `git mv` behind an assignment that tells git
+which repository or working tree to use (`GIT_DIR`, `GIT_WORK_TREE`,
+`GIT_COMMON_DIR`, whose configuration may name the tree); the `GIT_CONFIG…`
+variables do not, as git reads `core.worktree` only from the repository's own
+configuration. A command that removes nothing runs there as before. `env` and
+`sudo` read every word with an `=` before the command as an assignment, and
+their options end at the first one; a word with an `=` that is not plainly
+`NAME=VALUE` makes the chain unreadable. A launcher that runs its command as
+another user, group or set of privileges, or in another root (`su`,
+`runuser`, `pkexec`, `run0`, `chroot`, `sg`, `newgrp`, `setpriv`, `capsh`,
+`proot`, `firejail`) is refused whatever it runs, also behind a wrapper and
+inside `-exec`. So is a `bwrap` that may put another file at a path than
+the same path names here, where its commands are judged: a writable bind
+(`--bind`, `--bind-try`, `--dev-bind`, `--dev-bind-try`) whose source and
+destination are not the same plain absolute path (bwrap resolves a relative
+source from its own directory, and a `.`, `..` or empty component is
+refused), an overlay (`--overlay`, `--tmp-overlay`, `--ro-overlay`,
+`--overlay-src`), a bind or options from a descriptor (`--bind-fd`,
+`--ro-bind-fd`, `--args`), a link (`--symlink`), unless the root is bound
+writable at itself and no `--tmpfs`, `--dev`, `--proc` or `--mqueue` hides
+the host, so the link is made on the host where it is seen. Beside a
+writable bind, two more refuse, because links they bring in may lead into
+it from a path that names another file here: a read-only bind
+(`--ro-bind`, `--ro-bind-try`) or another path option (`--dir`, `--tmpfs`,
+`--file`, `--bind-data`, `--ro-bind-data`, `--chmod`, `--remount-ro`)
+whose path is not a plain absolute path, and a kernel mount at another
+path than its own (`--proc` but at `/proc`, `--dev` but at `/dev`,
+`--mqueue` but at `/dev/mqueue`). A `bwrap` whose
+writable binds are each of a path at itself is judged by the policy:
+bwrap resolves a source through links on this side, and under a `--tmpfs`
+or a fresh root it makes the paths it mounts at and their parents as plain
+directories where the host may have links. So every path the command line
+names (each bind's source and destination, and each path option's path,
+but a `--symlink`, which is made on the host) must be its own canonical
+path here, a read-only bind of a path at another beside them must not be a
+directory (a file hidden by `/dev/null` is not), and a path that cannot be
+read here is refused. A
+path bound at itself then keeps its meaning, and a sandbox of the working
+tree runs as before.
+
+Behind `sudo` or `doas`, whose children lose the preload, or a multi-call
+binary (`busybox find`), which may be linked statically and never load it,
+four commands are refused, because the check would otherwise read their
+argv as the whole of what they run: a `find` that runs a utility (`-exec`,
+`-execdir`, `-ok`, `-okdir`), a tool an `xargs` after the wrapper gives its
+operands, a `git` subcommand that is not one of git's builtins (an alias,
+which git runs as a child), and a `bwrap`, whose payload runs there. This is
+a scope, not a list of everything such a wrapper hides: a program behind it
+that runs other commands by its own design is outside what an exec-time
+check of an argv judges, as `sudo sh -c` is.
 
 The Linux **dynamic linker** is on the list too, and it is the one wrapper
 whose payload never reaches a second exec: `ld-linux-x86-64.so.2 /bin/rm -rf
@@ -598,18 +654,38 @@ operand, so the command stays in the class and is refused as above.
 **`git rm` and `git mv`.** The working tree they act in must be one the session
 may write, as for `git clean`. It is found by git's own rule: git changes into
 every `-C` in turn, and the last `--work-tree` is the tree, a relative one taken
-from the directory the `-C`s lead to. Their operands are judged as `rm` and `mv`
-operands, taken from that directory when it is inside the tree and from the
-tree's top otherwise: every `git rm` pathspec as a removal target, every
+from the directory the `-C`s lead to. Their operands are judged as `rm` and
+`mv` operands, taken from that directory when it is inside the tree and from
+the tree's top otherwise: every `git rm` pathspec as a removal target, every
 `git mv` source as a move source, landing as an `mv` source does, and the
 `git mv` destination as a `mv` destination.
+
+Without a `--work-tree`, which wins over it, the repository's own
+`core.worktree` may name the tree `git clean`, `git rm` and `git mv` act in; a
+tree named there must hold the directory git is in, where git then acts, and
+is refused otherwise. The git directory is the `--git-dir` (a `.git` file
+there is followed); otherwise it is the one git finds going up from that
+directory, where at each level a `.git` file names it (`gitdir:` and the
+path, line ends dropped), a `.git` directory or the level itself may be it,
+and git passes over one that is not a git directory. Every git directory git
+may take on that way is read, up to a `.git` file or the root. The key is read
+from the git directory's `config` and `config.worktree`, and from its common
+directory's `config` (`commondir`); a relative value is taken from the git
+directory. A file that does not spell `worktree` and holds no NUL names no
+tree. Otherwise only the shapes git writes are read: a section header alone
+on its line, `key = value` lines, whole-line comments, a leading byte-order
+mark, and a `[core]` `worktree` value with none of `\ " ; #` or a tab. Any
+other shape, a control byte, a line ending in a backslash, a NUL in a `.git`
+or `commondir` file, a file that is not a regular file or is longer than
+1 MiB, and a file that cannot be read are refused.
+
 A `git rm` pathspec naming the working tree itself (`git rm -r .`) removes what
 is under it and never the tree's top, so it is judged only by the canary rule.
 Refused, because the paths they act on are not the ones the argv names:
 `--pathspec-from-file`, a pathspec with pathspec magic (`:/x`, `:(top)x`, which
 name paths from the top of the repository; a file name that starts with `:` is
 refused with them), and `--config-env` or `-c core.worktree`, which may name
-another working tree (`git clean` refuses these too). `git rm --cached` and a
+another working tree (`git clean` refuses all of these too). `git rm --cached` and a
 `-n`/`--dry-run` of either are not in the class. git's dashed builtins
 (`git-rm`, `git-mv` and `git-clean`, as found under `git --exec-path`) are
 the subcommands they name, chosen as git chooses them, by `argv[0]`, and are
