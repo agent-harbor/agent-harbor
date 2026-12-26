@@ -183,7 +183,7 @@ Serves: RGH-REQ1.
      `scripts/nix-env.sh` on its hook path (`AH_GIT_HOOK_IN_DEV_SHELL=1`).
   4. It then runs prek's hook for the event with git's arguments and input.
 - **Body, where the hooks directory is run by more than one checkout** (a main
-  checkout with linked worktrees, or a linked worktree). ☐ It is Agent
+  checkout with linked worktrees, or a linked worktree). ✓ It is Agent
   Harbor's pinned launcher (below), under the facet composition's rules for
   one. It is the same bytes for every work tree. It runs the committing work
   tree's `.pre-commit-config.yaml` with a pinned prek, and it never enters or
@@ -205,7 +205,8 @@ Serves: RGH-REQ1.
 
 Serves: RGH-REQ1.
 
-☐ Not installed yet; the template and the rows reader exist.
+✓ Implemented: the installer writes it from the template and the rows, as
+below.
 
 - **The template.** Its name is `agent-harbor-prek-v1`, and it is vendored as
   `scripts/hooks/agent-harbor-prek-v1.sh`. It has two per-install lines: line
@@ -238,6 +239,22 @@ Serves: RGH-REQ1.
   `HEAD`. The rest is the rows file as committed in that commit: an
   uncommitted edit of the rows file is not used. A checker reads only this
   copy, never the rows of a work tree it checks.
+- **One copy serves every checkout of the user**, whichever branch installs.
+  Rows are append-only, so the installer never drops a row from it:
+  - a copy in place that reads whole and already holds every row of this
+    checkout is left as it is, its revision line included (an install from an
+    older branch);
+  - a copy that is missing, does not read whole, or lacks a row of this
+    checkout while holding no row this checkout lacks is replaced (an install
+    from a newer branch);
+  - when the copy and this checkout each hold a row the other lacks (two
+    branches each added one), the copy is kept as it is, and the install
+    fails, naming both revisions. A launcher is then written only when its row
+    is in the copy; otherwise nothing in the hooks directory changes.
+
+  The launcher is always written from this checkout's own row for the host's
+  system.
+
 - **The garbage-collection root.** Before it writes a launcher, the installer
   registers an indirect root for the launcher's store path. The root is the
   symlink `<state folder>/gcroots/prek-<sha256 of the store path>`, made and
@@ -395,6 +412,9 @@ explicitly, and a refusal or failure fails the job.
 
 - `scripts/install-git-hooks.sh`;
 - the vendored `scripts/hooks/facet-dispatcher-v1.sh`, the bridge and the stub;
+- the pinned launcher's template `scripts/hooks/agent-harbor-prek-v1.sh`, its
+  library `scripts/hooks/pinned-launcher-lib.sh` and its closure rows
+  `hook-launchers/agent-harbor-prek-v1.closures`;
 - `scripts/hook_test_env.py`;
 - `scripts/nix-env.sh` (its hook path passes no `--accept-flake-config`);
 - `nix/devshell.nix` (`ah_install_prek_hooks`);
@@ -456,6 +476,35 @@ the real prek or python pre-commit also run in
   - A main checkout moved or copied to another path is refused on a commit,
     naming both paths and the reinstall; after the reinstall it is checked
     again.
+- **The pinned launcher's install** (real git and the real prek, a stub `nix-store` over a fixture Nix state, so
+  no test registers a root in or fetches into a real store):
+  - a fresh install where worktrees already exist, and an install after a
+    worktree was added to a repository holding the single-checkout body: a
+    commit and a push in each work tree run its own checks once;
+  - a second install changes nothing, byte for byte, in the hooks directory
+    and in the state folder;
+  - the copy of the rows: an install from an older branch after a newer one
+    leaves it byte for byte; one from a newer branch after an older one
+    replaces it; one from a branch that diverged keeps it, fails naming both
+    revisions, and writes a launcher only when its row is in the copy;
+  - the copy of the rows, with its revision line, and the garbage-collection
+    root are in place before the launcher is written, and a second run
+    restores either when it is edited, retargeted or removed;
+  - a listed closure not on the host is fetched, then rooted;
+  - no row for the host's system, a closure that cannot be fetched, no Nix
+    store, a configuration path the template does not list, a malformed row
+    and a row whose sha256 is not its launcher's: from nothing installed and
+    from a listed launcher in place, no launcher is written, the reason is
+    named, the hooks directory is unchanged, and the exit status is the one
+    "The pinned launcher" gives;
+  - report mode names the launcher and writes, registers and fetches nothing;
+  - a hooks directory that is no longer shared gets the single-checkout body
+    again;
+  - Reprobuild's stub installer before and after ours, three rounds each: the
+    same final bytes, and each check once, the work tree's own first;
+  - with Reprobuild's earlier dispatcher in the slot, nothing is written for
+    that event, and the earlier wrapper keeps running its work tree's checks
+    once.
 - **A non-executable dispatcher.** A current dispatcher in the slot with its
   execute bit clear (git then runs no facet) is made executable, mode `0755`,
   by an install, after its sha256 check; the report names it and writes

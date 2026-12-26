@@ -18,6 +18,10 @@
 #     directory several work trees share runs each work tree's own
 #     configuration with the real prek from its store path, and fails closed
 #     by name; it skips where prek has no store path, which here is a failure.
+#   * LauncherInstallTests: the installer writes that launcher into such a
+#     directory, after its copy of the closure rows and the garbage-collection
+#     root (a stub nix-store over a fixture state; the real store is never
+#     touched), and writes nothing, naming why, where it cannot.
 #   * PinnedLauncherTemplateTests: the launcher template's sha256, its
 #     substitution, the closure rows' reader and the checker.
 #
@@ -80,6 +84,7 @@
               scripts.test_install_git_hooks.RealPrekFacetTests \
               scripts.test_install_git_hooks.RealPreCommitShimTests \
               scripts.test_install_git_hooks.WorktreeLauncherTests \
+              scripts.test_install_git_hooks.LauncherInstallTests \
               scripts.test_install_git_hooks.PinnedLauncherTemplateTests \
               2>&1 | tee "$TMPDIR/unittest.out" || status=$?
             if [ "$status" -ne 0 ]; then

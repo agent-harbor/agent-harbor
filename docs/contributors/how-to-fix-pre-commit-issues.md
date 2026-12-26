@@ -23,6 +23,18 @@ hooks are the main other one), so each writes only its own **facet**:
 - `.git/hooks/<event>.d/50-agent-harbor` is Agent Harbor's facet: prek's hook
   for the event. Its header names the configuration it runs and the work tree
   it was installed for.
+- In a repository with linked worktrees, which all share `.git/hooks`, the
+  facet is instead Agent Harbor's **pinned launcher**
+  (`scripts/hooks/agent-harbor-prek-v1.sh`, filled in by the installer): the
+  same file for every worktree. It runs the committing worktree's own
+  `.pre-commit-config.yaml` with a prek pinned by store path, from the row for
+  your system in `hook-launchers/agent-harbor-prek-v1.closures`, and it never
+  enters the dev shell. Before writing it, the installer keeps a copy of those
+  rows and a garbage-collection root for that prek under
+  `${XDG_STATE_HOME:-~/.local/state}/agent-harbor/` (`hook-launchers/` and
+  `gcroots/`), fetching the prek from a substituter if it is not on this
+  machine. Delete neither: without the root, garbage collection removes the
+  prek, and every commit is then refused until you install again.
 - A hook of your own that was in the slot is moved, unchanged, to
   `<event>.d/80-local` (`81-local` and so on for the next; `.disabled-80-local`
   if its execute bit was clear, which nothing runs) and keeps running.
@@ -50,20 +62,48 @@ What the installer and the report print, and what to do:
   `core.hooksPath` in the repository's own config is honoured only when it
   names a directory inside the git directory; one inside the work tree
   (tracked content) or elsewhere is refused.
-- **`left as it is: the hooks directory is shared by several checkouts`**: the
-  repository has linked worktrees (or this is one), and their hooks directory
-  is shared. A facet records one work tree, so none is written there, and a
-  facet an earlier install left is kept. A commit or push in another worktree
-  then prints a warning that names both work trees and says
-  `Agent Harbor's pinned launcher is not installed yet`, and goes on
-  **without Agent Harbor's checks**. Only the work tree the facet names is
-  checked. (A main checkout that was moved, renamed or copied is not a linked
-  worktree: its commits and pushes are refused, naming the old and new path,
-  until you run `scripts/install-git-hooks.sh` in it.) How shared hooks
-  directories are served is still being decided
-  (see the spec); until then, run the checks yourself in another worktree
-  (`prek run --hook-stage pre-commit`), or commit from the checkout the facet
-  names.
+- **`wrote the pinned launcher as <event>.d/50-agent-harbor`**: the
+  repository has linked worktrees, and each commit or push in any of them now
+  runs that worktree's own checks. They take their tools from where you run
+  git: inside the dev shell they have them; outside it a check fails with
+  `the check <id> could not start: its tool <tool> is not on PATH` and
+  `enter the repository's dev shell and run the commit again`. Do that; do not
+  bypass the hook with `--no-verify`.
+- **`no pinned launcher for this shared hooks directory: <reason>`**, followed
+  by **`left as it is: the hooks directory is shared by several checkouts`**:
+  the launcher could not be written, so nothing in `.git/hooks` was changed,
+  and whatever `50-agent-harbor` was there stays. The reasons, and what to do:
+  - `... is not a configuration path the launcher template ... lists`: the
+    launcher runs only `.pre-commit-config.yaml`; install without `--config`.
+  - `this host has no Nix store`: no `nix-store` on PATH or no `/nix/store`
+    (native Windows). There is no launcher for such a host yet.
+  - `the closure rows list no row for <system>`, or
+    `the closure rows are not committed`: this checkout's
+    `hook-launchers/agent-harbor-prek-v1.closures` names no prek for your
+    system at `HEAD`. Update the checkout.
+  - `FAIL: ... rejecting the file`, or
+    `... is not that of the launcher it names`: the committed rows are
+    malformed. Fix them on the branch.
+  - `FAIL: ... cannot fetch or root the pinned prek <path>`: no substituter
+    gave nix that store path (the message has nix's reason: no substituter
+    holds it, an untrusted signature, the network). Fix that and install again.
+  - `FAIL: ... have diverged`: your copy of the rows and this checkout's rows
+    each hold a row the other lacks (two branches each added one). The copy is
+    kept; merge the two branches' rows and install from the result.
+
+  With no launcher written, a `50-agent-harbor` an install wrote before the
+  worktrees existed still names one work tree. A commit or push in another
+  worktree then prints a warning naming both work trees and saying that
+  Agent Harbor's pinned launcher is not installed, and goes on **without
+  Agent Harbor's checks**; run them yourself there
+  (`prek run --hook-stage pre-commit`). (A main checkout that was moved,
+  renamed or copied is not a linked worktree: its commits and pushes are
+  refused, naming the old and new path, until you run
+  `scripts/install-git-hooks.sh` in it.)
+
+- **An install from an older branch** leaves your copy of the rows as it is
+  when it already holds every row of that branch, so a launcher a newer
+  branch wrote stays listed.
 - **`left as it is: Reprobuild's earlier dispatcher (K1) holds the slot`**:
   Reprobuild's installer converts that slot (`repro hooks ensure`), after which
   the next install writes the facet and turns the wrapper Agent Harbor left at
@@ -86,12 +126,13 @@ What the installer and the report print, and what to do:
   Agent Harbor's old wrapper there behind a bridge, and it has changed since.
   Restore it, or remove it together with `<event>.d/50-agent-harbor`.
 
-The installer removes nothing but its own: its facet for an event the
-configuration no longer installs, its earlier wrapper once its facet runs
+The installer removes nothing but its own: its facet (or pinned launcher) for
+an event the configuration no longer installs, its earlier wrapper once its facet runs
 instead, and leftovers of earlier installers (`<hook>.ah-wrap.*` temporaries
 over an hour old, `.ah-install.<pid>.*` scratch directories, the old
 `ah-install-git-hooks.lock` and `.lock.d`). It never writes, renames or removes
-another owner's facet or file. Installs take turns on the shared lock
+another owner's facet or file, and it never removes a garbage-collection root,
+its own included. Installs take turns on the shared lock
 `.git/hooks/.facets.lock`; one that waits more than 60 s
 (`AH_GIT_HOOKS_LOCK_TIMEOUT`) fails and names the holder, and a lock left by a
 process that no longer runs is taken over after 10 minutes.

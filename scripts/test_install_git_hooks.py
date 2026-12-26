@@ -100,6 +100,16 @@ EVENTS = ("pre-commit", "pre-push")
 # re-executes itself forever, and any finite bound catches that.
 COMMAND_BOUND_SECONDS = 300
 
+# The tools `path_without_nix` keeps from a PATH entry that also holds a
+# nix-store: what the installer, its library, the launcher, git, prek and the
+# fixture stubs run.
+NO_NIX_TOOLS = (
+    "awk basename bash cat chmod cmp cp cut date diff dirname env expr find "
+    "flock git grep head id kill ln ls mkdir mktemp mv od printf ps "
+    "python3 readlink realpath rm rmdir sed sh sha256sum shasum sleep sort "
+    "stat tail tee touch tr true false uname wc xargs"
+).split()
+
 
 def _real_tool(name: str) -> str | None:
     """The real tool: `$AH_TEST_REAL_<NAME>` when set (the flake check), else PATH."""
@@ -252,6 +262,118 @@ echo "stub: $(basename "$0") must not be called from a hook test" >&2
 echo "$(basename "$0")" >>"$AH_TEST_FORBIDDEN"
 exit 97
 """
+
+
+# A stand-in for `nix-store` over a fixture Nix state, so that no test ever
+# registers a root in, or fetches into, the host's real store. It is first on
+# PATH in every fixture. Its state is the directory $AH_TEST_NIX_STATE:
+#
+#   * `valid`: the store paths it treats as present, one per line;
+#   * `substitutable`: the paths a substituter holds; realising one appends it
+#     to `valid` and records `substituted <path>` in `events`;
+#   * `calls`: one JSON line per call, its arguments and, for each path named
+#     in $AH_TEST_NIX_WATCH (colon-separated), what that path held at the time
+#     of the call (`absent`, `link:<target>` or the sha256 of its bytes): the
+#     tests read the order of the installer's writes from it;
+#   * `events`: `substituted <path>` and `root <link> <path>` lines.
+#
+# It serves the two calls an installer makes, with real nix-store's meaning:
+#
+#   * `--check-validity <path>...`: exit 0 when every path is valid, else 1
+#     with `error: path '<path>' is not valid`;
+#   * `--realise <path> [--add-root <link>]`: realises an output path by
+#     substitution only (an invalid, unsubstitutable path fails with nix's
+#     "no substituter" error and exit 1), then makes `<link>` a symlink to it,
+#     replacing one already there (its directory must exist), records it, and
+#     prints `<link>`. AH_TEST_NIX_ROOT_STATUS makes the root fail.
+#
+# Any other call is recorded as forbidden and fails with status 97.
+STUB_NIX_STORE = r'''#!__PYTHON__
+import hashlib, json, os, sys
+
+state = os.environ["AH_TEST_NIX_STATE"]
+
+
+def lines(name):
+    try:
+        with open(os.path.join(state, name), encoding="utf-8") as fh:
+            return [line.rstrip("\n") for line in fh]
+    except FileNotFoundError:
+        return []
+
+
+def append(name, text):
+    with open(os.path.join(state, name), "a", encoding="utf-8") as fh:
+        fh.write(text + "\n")
+
+
+def held(path):
+    if os.path.islink(path):
+        return "link:" + os.readlink(path)
+    if os.path.isfile(path):
+        with open(path, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+    return "absent"
+
+
+def forbidden(why):
+    print(f"stub nix-store: {why}", file=sys.stderr)
+    append_to = os.environ.get("AH_TEST_FORBIDDEN")
+    if append_to:
+        with open(append_to, "a", encoding="utf-8") as fh:
+            fh.write("nix-store\n")
+    sys.exit(97)
+
+
+args = sys.argv[1:]
+watch = [p for p in os.environ.get("AH_TEST_NIX_WATCH", "").split(":") if p]
+append("calls", json.dumps({"args": args, "watch": {p: held(p) for p in watch}}))
+
+if args[:1] == ["--check-validity"]:
+    status = 0
+    for path in args[1:]:
+        if path not in lines("valid"):
+            print(f"error: path '{path}' is not valid", file=sys.stderr)
+            status = 1
+    sys.exit(status)
+
+if args[:1] in (["--realise"], ["-r"]):
+    path, root, rest = None, None, args[1:]
+    while rest:
+        arg = rest.pop(0)
+        if arg == "--add-root" and rest:
+            root = rest.pop(0)
+        elif arg.startswith("-") or path is not None:
+            forbidden(f"unexpected argument {arg!r} in {args}")
+        else:
+            path = arg
+    if path is None:
+        forbidden(f"no path in {args}")
+    if path not in lines("valid"):
+        if path not in lines("substitutable"):
+            print(
+                f"error: path '{path}' is required, but there is no substituter that can build it",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        append("valid", path)
+        append("events", f"substituted {path}")
+    if root is None:
+        print(path)
+        sys.exit(0)
+    if os.environ.get("AH_TEST_NIX_ROOT_STATUS"):
+        print(f"error: cannot add indirect root '{root}' (fixture failure)", file=sys.stderr)
+        sys.exit(int(os.environ["AH_TEST_NIX_ROOT_STATUS"]))
+    root = os.path.abspath(root)
+    temp = f"{root}.stub-tmp.{os.getpid()}"
+    os.symlink(path, temp)
+    os.replace(temp, root)
+    append("events", f"root {root} {path}")
+    print(root)
+    sys.exit(0)
+
+forbidden(f"unexpected call: {args}")
+'''.replace("__PYTHON__", sys.executable)
 
 
 def k1(event: str) -> str:
@@ -484,6 +606,12 @@ class HookFixture(unittest.TestCase):
         (self.bin / "record.py").write_text(STUB_RECORDER, encoding="utf-8")
         for name in ("tmux", "fleet-ask", "fleet-campaign", "fleet-review"):
             write_executable(self.bin / name, STUB_FORBIDDEN)
+        # The fixture Nix state: nothing valid, nothing substitutable.
+        write_executable(self.bin / "nix-store", STUB_NIX_STORE)
+        self.nix_state = self.tmp / "nix-state"
+        self.nix_state.mkdir()
+        for name in ("valid", "substitutable"):
+            (self.nix_state / name).write_text("", encoding="utf-8")
         self.repo.mkdir()
         self.run_ok(["git", "init", "-q", "-b", "main"])
         self.copy_installer(self.repo)
@@ -505,7 +633,7 @@ class HookFixture(unittest.TestCase):
             checkout / "scripts" / "install-git-hooks.sh",
             INSTALLER.read_text(encoding="utf-8"),
         )
-        for path in VENDORED.values():
+        for path in (*VENDORED.values(), LAUNCHER_TEMPLATE, LAUNCHER_LIB):
             if path.exists():
                 target = checkout / "scripts" / "hooks" / path.name
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -521,6 +649,7 @@ class HookFixture(unittest.TestCase):
                 "AH_TEST_NIX_ENV_RECORD": str(self.nix_env_record),
                 "AH_TEST_MARKS": str(self.marks),
                 "AH_TEST_FORBIDDEN": str(self.forbidden),
+                "AH_TEST_NIX_STATE": str(self.nix_state),
             },
         )
         env["PATH"] = f"{self.bin}{os.pathsep}{env.get('PATH', '')}"
@@ -650,6 +779,68 @@ class HookFixture(unittest.TestCase):
             line.split(" ", 1)[1]
             for line in self.nix_env_record.read_text(encoding="utf-8").splitlines()
         ]
+
+    def nix_mark(self, path: str, kind: str = "valid") -> None:
+        """Make `path` valid, or substitutable, in the fixture Nix state."""
+        with (self.nix_state / kind).open("a", encoding="utf-8") as handle:
+            handle.write(path + "\n")
+
+    def nix_reset(self) -> None:
+        for name in ("valid", "substitutable", "calls", "events"):
+            (self.nix_state / name).write_text("", encoding="utf-8")
+
+    def nix_calls(self) -> list[dict]:
+        calls = self.nix_state / "calls"
+        if not calls.exists():
+            return []
+        return [json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines()]
+
+    def nix_events(self) -> list[str]:
+        events = self.nix_state / "events"
+        return events.read_text(encoding="utf-8").splitlines() if events.exists() else []
+
+    @property
+    def state_dir(self) -> Path:
+        """Agent Harbor's state folder in the fixture's XDG_STATE_HOME."""
+        return Path(self.env()["XDG_STATE_HOME"]) / "agent-harbor"
+
+    @property
+    def rows_copy(self) -> Path:
+        return self.state_dir / "hook-launchers" / f"{LAUNCHER_NAME}.closures"
+
+    def gc_root(self, path: str) -> Path:
+        return self.state_dir / "gcroots" / f"prek-{hashlib.sha256(path.encode()).hexdigest()}"
+
+    def path_without_nix(self) -> str:
+        """The fixture's PATH with no `nix-store` on it: a host with no Nix
+        store. Each PATH entry that holds a `nix-store` is replaced by a
+        directory linking only the tools of an explicit list from it (what
+        the installer, git, prek and the checks run); every other entry stays
+        where it was, and the fixture's stubs, but the stub nix-store, stay
+        first."""
+        stubs = self.tmp / "no-nix-stubs"
+        tools = self.tmp / "no-nix-tools"
+        if not stubs.exists():
+            stubs.mkdir()
+            tools.mkdir()
+            for entry in self.bin.iterdir():
+                if entry.name != "nix-store":
+                    (stubs / entry.name).symlink_to(entry)
+        entries = [str(stubs)]
+        for entry in self.env()["PATH"].split(os.pathsep):
+            if not entry or Path(entry) == self.bin:
+                continue
+            if not (Path(entry) / "nix-store").exists():
+                entries.append(entry)
+                continue
+            for name in NO_NIX_TOOLS:
+                if (Path(entry) / name).exists() and not (tools / name).exists():
+                    (tools / name).symlink_to(Path(entry) / name)
+            if str(tools) not in entries:
+                entries.append(str(tools))
+        path = os.pathsep.join(entries)
+        self.assertIsNone(shutil.which("nix-store", path=path), "the PATH has a nix-store")
+        return path
 
     def commit(
         self, *, cwd: Path | None = None, expect: int = 0, **extra: str
@@ -2462,14 +2653,10 @@ class PinnedLauncherTemplateTests(unittest.TestCase):
 @unittest.skipUnless(
     REAL_PREK_STORE_PATH, "the real prek, from a /nix/store path, is not on PATH"
 )
-class WorktreeLauncherTests(HookFixture):
-    """In a hooks directory several work trees run, every commit and
-    push runs the checks of the work tree it is made in, each once, with the
-    real prek; a missing configuration, tool or pinned prek fails a blocking
-    event by name and is reported on a post-* event
-    (specs/Repository-Git-Hooks.md, "Body, where the hooks directory is run by
-    more than one checkout"; Reprobuild's hook specification, §"Facet
-    Composition", the pinned launcher).
+class WorktreeFixture(HookFixture):
+    """A hooks directory several work trees run, with the real prek, and the
+    helpers that tell which configuration a commit or a push ran. It holds no
+    test of its own.
 
     The fixture: the main checkout (configuration `M`) and three linked
     worktrees, each on a branch whose committed configuration differs: `wt1`
@@ -2608,6 +2795,18 @@ class WorktreeLauncherTests(HookFixture):
             [],
             f"a push from {tree.name} entered a dev shell; {self.log.hint()}",
         )
+
+
+class WorktreeLauncherTests(WorktreeFixture):
+    """In a hooks directory several work trees run, every commit and
+    push runs the checks of the work tree it is made in, each once, with the
+    real prek; a missing configuration, tool or pinned prek fails a blocking
+    event by name and is reported on a post-* event
+    (specs/Repository-Git-Hooks.md, "Body, where the hooks directory is run by
+    more than one checkout"; Reprobuild's hook specification, §"Facet
+    Composition", the pinned launcher). The launcher is placed by hand here,
+    rendered from the template; LauncherInstallTests has the installer write
+    it."""
 
     def test_a_commit_in_each_work_tree_runs_its_own_checks_once(self) -> None:
         trees = self.shared_fixture()
@@ -2840,16 +3039,430 @@ class WorktreeLauncherTests(HookFixture):
                     self.assertIn(named, result.stderr, self.log.hint())
                     self.assertEqual(self.take_marks(), [], self.log.hint())
 
-    @unittest.expectedFailure
-    def test_pending_the_installer_a_fresh_install_with_worktrees_checks_each(self) -> None:
-        """Kept pending: the worktrees exist before the first install,
-        and the install still leaves every work tree checked. Expected to fail
-        until the installer writes the pinned launcher."""
+
+
+# The systems a closure row may name (pinned-launcher-lib.sh).
+LAUNCHER_SYSTEMS = ("x86_64-linux", "aarch64-linux", "x86_64-darwin", "aarch64-darwin")
+# The sentence every report of an unwritten launcher starts from.
+NO_LAUNCHER = "no pinned launcher"
+
+
+class LauncherInstallTests(WorktreeFixture):
+    """The installer writes Agent Harbor's pinned launcher into a hooks
+    directory several work trees run (specs/Repository-Git-Hooks.md, "The
+    pinned launcher"): from the listed template and the closure row for the
+    host's system that the installer's own checkout has committed; after its
+    copy of the rows and the garbage-collection root of the store path; and
+    only where it can. Where it cannot, it writes nothing, says why, and a
+    launcher in place stays.
+
+    The fixture repository's committed `hook-launchers/` file lists the real
+    prek's store path for this host, and the fixture Nix state (the stub
+    nix-store) holds it valid. No test reaches the real store."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.assertIsNotNone(REAL_PREK_STORE_PATH, "the real prek has no store path")
+        self.prek = str(REAL_PREK_STORE_PATH)
+        system = launcher_lib("ah_launcher_system")
+        self.assertEqual(system.returncode, 0, system.stderr)
+        self.system = system.stdout.decode().strip()
+        self.other_system = next(s for s in LAUNCHER_SYSTEMS if s != self.system)
+        self.good_rows = [self.row(self.prek)]
+        self.commit_rows(self.good_rows)
+        self.nix_mark(self.prek)
+
+    # --- helpers -------------------------------------------------------------
+
+    def row(self, path: str, *, system: str | None = None, sha: str | None = None) -> str:
+        """A closure row for `path`: by default for this host, with the
+        sha256 of the launcher the library writes with it."""
+        if sha is None:
+            sha = hashlib.sha256(render_launcher(path)).hexdigest()
+        return f"{system or self.system} 0.3.11 {path} {sha}"
+
+    def commit_rows(self, rows: list[str]) -> bytes:
+        """Commit `rows` as the main checkout's closure rows file, without
+        running a hook; returns the file's committed bytes."""
+        data = (
+            f"# Closure rows of {LAUNCHER_NAME} (fixture)\n" + "".join(r + "\n" for r in rows)
+        ).encode()
+        rows_file = self.repo / "hook-launchers" / f"{LAUNCHER_NAME}.closures"
+        rows_file.parent.mkdir(exist_ok=True)
+        rows_file.write_bytes(data)
+        no_hooks = self.tmp / "no-hooks"
+        no_hooks.mkdir(exist_ok=True)
+        self.run_ok(["git", "add", str(rows_file)])
+        self.run_ok(
+            ["git", "-c", f"core.hooksPath={no_hooks}", "commit", "-q", "--allow-empty",
+             "-m", "closure rows"]
+        )
+        return data
+
+    def head(self) -> str:
+        return self.run_ok(["git", "rev-parse", "HEAD"]).stdout.strip()
+
+    def facet_path(self, event: str) -> Path:
+        return self.hook(f"{event}.d/{FACET}")
+
+    def assert_launchers(self, path: str | None = None) -> None:
+        """Every event's `50-agent-harbor` is the launcher for `path`."""
+        expected = render_launcher(path or self.prek)
+        for event in LAUNCHER_EVENTS:
+            facet = self.facet_path(event)
+            self.assertTrue(facet.is_file(), f"no {facet}; {self.log.hint()}")
+            self.assertEqual(facet.read_bytes(), expected, f"{event}: {self.log.hint()}")
+            self.assertEqual(stat.S_IMODE(facet.stat().st_mode), 0o755, self.log.hint())
+
+    def assert_no_facet(self) -> None:
+        self.assertEqual(sorted(self.hooks.glob(f"*.d/{FACET}")), [], self.log.hint())
+
+    def reset_hooks(self) -> None:
+        shutil.rmtree(self.hooks)
+        self.hooks.mkdir()
+
+    def state(self) -> dict:
+        return self.snapshot(self.state_dir) if self.state_dir.exists() else {}
+
+    def add_root_calls(self) -> list[dict]:
+        return [c for c in self.nix_calls() if "--add-root" in c["args"]]
+
+    def marks_of(self, action, tree: Path) -> list[str]:
+        action(tree)
+        return self.take_marks()
+
+    def commit_in(self, tree: Path) -> None:
+        self.commit(cwd=tree)
+
+    def push_from(self, tree: Path) -> None:
+        self.commit_without_hooks(tree)
+        self.push(cwd=None if tree == self.repo else tree)
+
+    def assert_each_tree_runs_its_own_checks(self, trees: dict[str, Path]) -> None:
+        for name in self.TREES:
+            with self.subTest(tree=name):
+                self.assert_commit_runs_own_checks(trees[name])
+                self.assert_push_runs_own_checks(trees[name])
+
+    # --- writing the launcher ---------------------------------------------------
+
+    def test_a_fresh_install_with_worktrees_checks_each_work_tree_once(self) -> None:
+        """The worktrees exist before the first install."""
         trees = {"main": self.repo, **self.add_worktrees()}
         self.install()
-        for name in ("wt1", "wt2"):
-            self.assert_commit_runs_own_checks(trees[name])
-            self.assert_push_runs_own_checks(trees[name])
+        self.assert_launchers()
+        for event in LAUNCHER_EVENTS:
+            self.assert_dispatcher(event)
+        self.assert_each_tree_runs_its_own_checks(trees)
+
+    def test_an_install_after_a_worktree_was_added_replaces_the_single_checkout_body(
+        self,
+    ) -> None:
+        self.install()
+        for event in LAUNCHER_EVENTS:
+            self.assert_real_facet(event)
+        trees = {"main": self.repo, **self.add_worktrees()}
+        self.install()
+        self.assert_launchers()
+        self.assert_each_tree_runs_its_own_checks(trees)
+
+    def test_a_second_install_changes_nothing_byte_for_byte(self) -> None:
+        self.add_worktrees()
+        self.install()
+        self.assert_launchers()
+        before = (self.snapshot(), self.state())
+        for _ in range(2):
+            self.install()
+            self.assertEqual((self.snapshot(), self.state()), before, self.log.hint())
+
+    def test_the_rows_copy_and_the_root_come_before_the_launcher_and_are_reasserted(
+        self,
+    ) -> None:
+        self.add_worktrees()
+        facets = [self.facet_path(event) for event in LAUNCHER_EVENTS]
+        watch = ":".join(str(p) for p in (self.rows_copy, *facets))
+        self.install(AH_TEST_NIX_WATCH=watch)
+        rows = (self.repo / "hook-launchers" / f"{LAUNCHER_NAME}.closures").read_bytes()
+        expected_copy = f"# revision {self.head()}\n".encode() + rows
+        root = self.gc_root(self.prek)
+
+        def assert_copy_and_root(calls_before: int) -> dict:
+            self.assertEqual(self.rows_copy.read_bytes(), expected_copy, self.log.hint())
+            self.assertTrue(root.is_symlink(), f"no root {root}; {self.log.hint()}")
+            self.assertEqual(os.readlink(root), self.prek, self.log.hint())
+            calls = self.add_root_calls()[calls_before:]
+            self.assertEqual(len(calls), 1, f"one root per run; {self.log.hint()}")
+            self.assertIn(self.prek, calls[0]["args"], self.log.hint())
+            self.assertIn(str(root), calls[0]["args"], self.log.hint())
+            self.assertIn(f"root {root} {self.prek}", self.nix_events(), self.log.hint())
+            return calls[0]
+
+        self.assertTrue(self.rows_copy.is_file(), f"no {self.rows_copy}; {self.log.hint()}")
+        call = assert_copy_and_root(0)
+        # When the root was registered, the copy was in place and no launcher was.
+        self.assertEqual(
+            call["watch"][str(self.rows_copy)],
+            hashlib.sha256(expected_copy).hexdigest(),
+            self.log.hint(),
+        )
+        for facet in facets:
+            self.assertEqual(call["watch"][str(facet)], "absent", self.log.hint())
+        self.assert_launchers()
+
+        # Re-asserted: a copy edited, a root retargeted; then both removed.
+        self.rows_copy.write_text("# revision " + "0" * 40 + "\n", encoding="utf-8")
+        root.unlink()
+        root.symlink_to("/nonexistent")
+        self.install()
+        assert_copy_and_root(1)
+        self.rows_copy.unlink()
+        root.unlink()
+        self.install()
+        assert_copy_and_root(2)
+        self.assert_launchers()
+
+    # --- one copy of the rows for every checkout ---------------------------------
+
+    def other_row(self, name: str, hash_char: str) -> str:
+        """A row for another system: it changes which rows are listed, not
+        which row this host's launcher is written from."""
+        return self.row(store_path(name, hash_char), system=self.other_system)
+
+    def test_an_older_branch_after_a_newer_one_leaves_the_rows_copy(self) -> None:
+        self.add_worktrees()
+        self.commit_rows([*self.good_rows, self.other_row("prek-0.4.0", "c")])
+        self.install()
+        self.assert_launchers()
+        before = (self.snapshot(), self.state())
+        # An older branch's rows, committed later: they lack the newer row.
+        self.commit_rows(self.good_rows)
+        self.install()
+        self.assertEqual((self.snapshot(), self.state()), before, self.log.hint())
+
+    def test_a_newer_branch_after_an_older_one_replaces_the_rows_copy(self) -> None:
+        self.add_worktrees()
+        self.install()
+        data = self.commit_rows([*self.good_rows, self.other_row("prek-0.4.0", "c")])
+        self.install()
+        self.assertEqual(
+            self.rows_copy.read_bytes(),
+            f"# revision {self.head()}\n".encode() + data,
+            self.log.hint(),
+        )
+        self.assert_launchers()
+
+    def test_a_diverged_rows_copy_is_kept_and_the_install_fails(self) -> None:
+        """Two branches each added a row: the copy stays, the install fails
+        naming both revisions, and a launcher is written only from a row the
+        copy holds."""
+        self.add_worktrees()
+        self.commit_rows([*self.good_rows, self.other_row("prek-0.4.0", "c")])
+        first = self.head()
+        self.install()
+        copy = self.rows_copy.read_bytes()
+        with self.subTest(row="this host's row is in the copy"):
+            self.commit_rows([*self.good_rows, self.other_row("prek-0.4.1", "d")])
+            second = self.head()
+            self.reset_hooks()
+            result = self.install_status()
+            self.assertNotEqual(result.returncode, 0, self.log.hint())
+            for text in (first, second, "diverged"):
+                self.assertIn(text, result.stderr, self.log.hint())
+            self.assertEqual(self.rows_copy.read_bytes(), copy, self.log.hint())
+            self.assert_launchers()
+        with self.subTest(row="this host's row is not in the copy"):
+            self.commit_rows([*self.good_rows, self.row(store_path("prek-0.4.2", "f"))])
+            third = self.head()
+            before = self.snapshot()
+            result = self.install_status()
+            self.assertNotEqual(result.returncode, 0, self.log.hint())
+            for text in (first, third, "diverged", NO_LAUNCHER):
+                self.assertIn(text, result.stderr, self.log.hint())
+            self.assertEqual(self.rows_copy.read_bytes(), copy, self.log.hint())
+            self.assertEqual(self.snapshot(), before, self.log.hint())
+            self.assert_launchers()
+
+    def test_an_uncommitted_edit_of_the_rows_is_not_used(self) -> None:
+        """The copy names a commit and holds what that commit holds: a row
+        added to the working-tree file and not committed changes nothing."""
+        self.add_worktrees()
+        self.install()
+        before = (self.snapshot(), self.state())
+        rows_file = self.repo / "hook-launchers" / f"{LAUNCHER_NAME}.closures"
+        with rows_file.open("a", encoding="utf-8") as handle:
+            handle.write(self.row(store_path("prek-0.4.4", "h")) + "\n")
+        self.install()
+        self.assertEqual((self.snapshot(), self.state()), before, self.log.hint())
+
+    def test_a_listed_closure_not_on_the_host_is_fetched_then_rooted(self) -> None:
+        self.nix_reset()
+        self.nix_mark(self.prek, "substitutable")
+        trees = self.add_worktrees()
+        self.install()
+        self.assertEqual(
+            self.nix_events(),
+            [f"substituted {self.prek}", f"root {self.gc_root(self.prek)} {self.prek}"],
+            self.log.hint(),
+        )
+        self.assert_launchers()
+        self.assert_commit_runs_own_checks(trees["wt1"])
+
+    def test_report_mode_names_the_launcher_and_writes_nothing(self) -> None:
+        self.add_worktrees()
+        before = (self.snapshot(), self.state())
+        result = self.install("--report")
+        self.assertIn("would write the pinned launcher", result.stderr, self.log.hint())
+        self.assertEqual((self.snapshot(), self.state()), before, self.log.hint())
+        self.assertEqual(self.add_root_calls(), [], "report mode registers no root")
+        self.assertEqual(self.nix_events(), [], "report mode fetches nothing")
+
+    def test_a_hooks_directory_no_longer_shared_gets_the_single_checkout_body(
+        self,
+    ) -> None:
+        trees = self.add_worktrees()
+        self.install()
+        self.assert_launchers()
+        for tree in trees.values():
+            self.run_ok(["git", "worktree", "remove", "--force", str(tree)])
+        self.install()
+        for event in LAUNCHER_EVENTS:
+            self.assert_real_facet(event)
+        self.assertTrue(self.gc_root(self.prek).is_symlink(), "the root stays")
+        self.assertTrue(self.rows_copy.is_file(), "the copy stays")
+
+    # --- where it cannot be written ------------------------------------------------
+
+    def test_no_launcher_is_written_and_one_in_place_stays(self) -> None:
+        """Each case, from nothing installed and from a listed launcher in
+        place: no launcher is written, the reason is named, the hooks
+        directory is unchanged, and the exit status says whether it failed."""
+        self.add_worktrees()
+        other_system = next(s for s in LAUNCHER_SYSTEMS if s != self.system)
+        unfetchable = store_path("prek-9.9.9", "b")
+        (self.repo / ".pre-commit-config.yml").write_text(
+            (self.repo / ".pre-commit-config.yaml").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        cases = (
+            # (case, rows to commit, install arguments, environment, named, failure)
+            ("no row for this system", [self.row(self.prek, system=other_system)], [], {},
+             [f"the closure rows list no row for {self.system}"], False),
+            ("a closure that cannot be fetched", [*self.good_rows, self.row(unfetchable)], [], {},
+             [unfetchable, "no substituter"], True),
+            ("no Nix store", None, [], {"PATH": self.path_without_nix()},
+             ["this host has no Nix store"], False),
+            ("a configuration path the template does not list", None,
+             ["--config", ".pre-commit-config.yml"], {},
+             [".pre-commit-config.yml is not a configuration path the launcher template"], False),
+            ("a malformed row", [*self.good_rows, f"{self.system} not-a-row"], [], {},
+             ["rejecting the file"], True),
+            ("a row whose sha256 is not the launcher's",
+             [*self.good_rows, self.row(store_path("prek-0.4.3", "g"), sha="0" * 64)],
+             [], {}, ["is not that of the launcher it names"], True),
+        )
+        for case, rows, args, env, named, failure in cases:
+            for start in ("nothing installed", "a listed launcher in place"):
+                with self.subTest(case=case, start=start):
+                    self.reset_hooks()
+                    shutil.rmtree(self.state_dir, ignore_errors=True)
+                    self.nix_reset()
+                    self.nix_mark(self.prek)
+                    self.commit_rows(self.good_rows)
+                    if start == "a listed launcher in place":
+                        self.install()
+                        self.assert_launchers()
+                    if rows is not None:
+                        self.commit_rows(rows)
+                    before = self.snapshot()
+                    calls = len(self.nix_calls())
+                    result = self.install_status(*args, **env)
+                    if failure:
+                        self.assertNotEqual(result.returncode, 0, self.log.hint())
+                    else:
+                        self.assertEqual(result.returncode, 0, self.log.hint())
+                    for text in (NO_LAUNCHER, *named):
+                        self.assertIn(text, result.stderr, self.log.hint())
+                    self.assertEqual(self.snapshot(), before, self.log.hint())
+                    if start == "nothing installed":
+                        self.assert_no_facet()
+                    if case == "no Nix store":
+                        self.assertEqual(len(self.nix_calls()), calls, "nix-store was run")
+
+    # --- with Reprobuild's installer -------------------------------------------------
+
+    def test_reprobuilds_installer_before_and_after_ours(self) -> None:
+        """Reprobuild's stub installer and ours, in either order and three
+        rounds each, in the shared hooks directory: the same final bytes, and
+        a commit and a push in each work tree run each check once, the work
+        tree's own first."""
+        trees = {"main": self.repo, **self.add_worktrees()}
+        finals = {}
+        for order in ("ah-first", "reprobuild-first"):
+            with self.subTest(order=order):
+                self.reset_hooks()
+                steps = (self.install, self.reprobuild)
+                if order == "reprobuild-first":
+                    steps = steps[::-1]
+                states = []
+                for _ in range(3):
+                    for step in steps:
+                        step()
+                    states.append(self.without_samples(self.snapshot()))
+                self.assertEqual(states[1], states[2], f"not stable; {self.log.hint()}")
+                finals[order] = states[2]
+                self.assert_launchers()
+                for name in self.TREES:
+                    tree, label = trees[name], self.label(trees[name])
+                    self.assertEqual(
+                        self.marks_of(self.commit_in, tree),
+                        [f"{label}:pre-commit:{tree}", "managed:pre-commit",
+                         f"{label}:post-commit:{tree}"],
+                        f"{order}, a commit in {name}; {self.log.hint()}",
+                    )
+                    self.assertEqual(
+                        self.marks_of(self.push_from, tree),
+                        [f"{label}:pre-push:{tree}", "managed:pre-push"],
+                        f"{order}, a push from {name}; {self.log.hint()}",
+                    )
+        self.assertEqual(finals["ah-first"], finals["reprobuild-first"], self.log.hint())
+
+    def test_with_reprobuilds_earlier_dispatcher_in_the_slot_nothing_is_written(
+        self,
+    ) -> None:
+        """Reprobuild's earlier dispatcher (K1) in the slot, Agent Harbor's
+        earlier wrapper (K5) chained behind it: nothing is written for that
+        event, and the wrapper keeps running its work tree's checks once. An
+        event whose slot is free gets the launcher."""
+        trees = self.add_worktrees()
+        for event in EVENTS:
+            self.plant(event, k1(event))
+            self.plant(f"{event}.repro-local", k5(event))
+            self.plant(f"{event}.repro-managed", k2(event))
+
+        def held() -> dict:
+            return {k: v for k, v in self.snapshot().items() if k.startswith(EVENTS)}
+
+        before = held()
+        result = self.install()
+        self.assertEqual(held(), before, self.log.hint())
+        self.assertIn("Reprobuild's earlier dispatcher", result.stderr, self.log.hint())
+        self.assertTrue(self.facet_path("post-commit").is_file(), self.log.hint())
+        self.assertEqual(
+            self.facet_path("post-commit").read_bytes(),
+            render_launcher(self.prek),
+            self.log.hint(),
+        )
+        tree = trees["wt1"]
+        self.assertEqual(
+            self.marks_of(self.commit_in, tree),
+            [f"L1:pre-commit:{tree}", "managed:pre-commit", f"L1:post-commit:{tree}"],
+            self.log.hint(),
+        )
+        self.assertEqual(
+            self.marks_of(self.push_from, tree),
+            [f"L1:pre-push:{tree}", "managed:pre-push"],
+            self.log.hint(),
+        )
 
 
 class WiringTests(unittest.TestCase):
@@ -2863,6 +3476,7 @@ class WiringTests(unittest.TestCase):
             "RealPrekFacetTests",
             "RealPreCommitShimTests",
             "WorktreeLauncherTests",
+            "LauncherInstallTests",
             "PinnedLauncherTemplateTests",
         ):
             self.assertIn(f"scripts.test_install_git_hooks.{name}", check, name)
