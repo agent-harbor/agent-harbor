@@ -274,8 +274,10 @@ health` reports each such launcher `warn` (closure rows unreadable) or
   symlink `<state folder>/gcroots/prek-<sha256 of the store path>`, made and
   registered by `nix-store --realise <store path> --add-root <symlink>` (Nix
   2.4 or later, which makes a root outside its own folder indirect). One
-  root per store path serves every checkout. Every install re-asserts it. The
-  installer never removes a root, its own included.
+  root per store path serves every checkout. Every install re-asserts it, and
+  then takes the path as nix reports it valid; a valid path without
+  `bin/prek` (a bad row) is caught when the launcher runs, which fails
+  closed. The installer never removes a root, its own included.
 - **A closure that is not on the host yet** is fetched by that same command.
   It realizes the listed store path from a substituter, and never builds
   anything. If that fails, no launcher is written, and the install fails with
@@ -374,7 +376,10 @@ Only what the facet composition lets it delete, and of its own only:
 
 - its facet for an event it no longer installs, where one checkout runs the
   hooks directory. In a shared one, each work tree's configuration names its
-  own events and the launcher serves them all, so no launcher is removed;
+  own events and the launcher serves them all, so no launcher is removed,
+  nor a facet left from before the directory was shared. Such a facet stays
+  until it is removed by hand, or until an install once the directory is no
+  longer shared;
 - its migration leftovers (above);
 - its temporaries;
 - its registration, if any.
