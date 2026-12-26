@@ -173,6 +173,34 @@ pub struct ServerConfig {
     /// enabled [`ProxyConfig::admin`].
     #[serde(default)]
     pub admin_listen: Option<std::net::SocketAddr>,
+
+    /// How long a prepared session may stay unused before it expires and is
+    /// removed (`--session-idle-timeout`), in seconds.
+    #[serde(default = "default_session_idle_timeout_seconds")]
+    pub session_idle_timeout_seconds: u64,
+
+    /// The longest a prepared session lives from when it was prepared,
+    /// however busy (`--session-max-lifetime`), in seconds.
+    #[serde(default = "default_session_max_lifetime_seconds")]
+    pub session_max_lifetime_seconds: u64,
+}
+
+/// A hundred years (of 365.25 days): the longest idle timeout or maximum
+/// lifetime a session may have, so its `expires_at` stays a date.
+pub const MAX_SESSION_LIMIT_SECONDS: u64 = 3_155_760_000;
+
+/// Thirty days: no prepared session lives longer, however busy.
+pub const DEFAULT_SESSION_MAX_LIFETIME_SECONDS: u64 = 30 * 24 * 60 * 60;
+
+fn default_session_max_lifetime_seconds() -> u64 {
+    DEFAULT_SESSION_MAX_LIFETIME_SECONDS
+}
+
+/// Three days: a prepared session unused for longer expires.
+pub const DEFAULT_SESSION_IDLE_TIMEOUT_SECONDS: u64 = 3 * 24 * 60 * 60;
+
+fn default_session_idle_timeout_seconds() -> u64 {
+    DEFAULT_SESSION_IDLE_TIMEOUT_SECONDS
 }
 
 impl Default for ServerConfig {
@@ -184,6 +212,8 @@ impl Default for ServerConfig {
             max_body_size: 10 * 1024 * 1024, // 10MB
             cors_enabled: true,
             admin_listen: None,
+            session_idle_timeout_seconds: DEFAULT_SESSION_IDLE_TIMEOUT_SECONDS,
+            session_max_lifetime_seconds: DEFAULT_SESSION_MAX_LIFETIME_SECONDS,
         }
     }
 }

@@ -832,6 +832,40 @@ enum Commands {
         #[arg(long)]
         no_session_affinity: bool,
 
+        /// Who may use this proxy's provider key and backends:
+        /// `token-file:<PATH>` (one bearer token in an owner-only 0600 file),
+        /// `token-hashes:<PATH>` (`<sha256-hex> <label>` lines) or `none` (no
+        /// authentication, said by name; loopback `--host` only). A client
+        /// presents its token as `Proxy-Authorization: Bearer`,
+        /// `Authorization: Bearer` or `x-api-key`. A non-loopback `--host`
+        /// needs a token mode: without one the proxy refuses to start.
+        #[arg(long = "client-auth", value_name = "MODE")]
+        client_auth: Option<llm_api_proxy::client_auth::ClientAuthConfig>,
+
+        /// How long a prepared session may stay unused, in seconds, before
+        /// it expires: its key then opens nothing, and the proxy removes it.
+        #[arg(
+            long = "session-idle-timeout",
+            value_name = "SECONDS",
+            default_value_t = llm_api_proxy::config::DEFAULT_SESSION_IDLE_TIMEOUT_SECONDS,
+            value_parser = clap::value_parser!(u64)
+                .range(1..=llm_api_proxy::config::MAX_SESSION_LIMIT_SECONDS)
+        )]
+        session_idle_timeout: u64,
+
+        /// The longest a prepared session lives from when it was prepared,
+        /// in seconds, however busy: past it, its key opens nothing and the
+        /// proxy removes it. `/prepare-session` answers with this bound as
+        /// `expires_at`.
+        #[arg(
+            long = "session-max-lifetime",
+            value_name = "SECONDS",
+            default_value_t = llm_api_proxy::config::DEFAULT_SESSION_MAX_LIFETIME_SECONDS,
+            value_parser = clap::value_parser!(u64)
+                .range(1..=llm_api_proxy::config::MAX_SESSION_LIMIT_SECONDS)
+        )]
+        session_max_lifetime: u64,
+
         /// Capture all LLM API requests/responses (not just tool-bearing ones).
         /// When enabled, sends LlmApiCall notifications for every request,
         /// including thinking, planning, and text-only responses.
@@ -1838,6 +1872,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             notification_socket,
             backends,
             no_session_affinity,
+            client_auth,
+            session_idle_timeout,
+            session_max_lifetime,
             capture_all_llm_requests,
             overload,
             llm_traffic,
@@ -1857,6 +1894,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 notification_socket,
                 backends,
                 no_session_affinity,
+                client_auth,
+                session_idle_timeout,
+                session_max_lifetime,
                 capture_all_llm_requests,
                 overload.policy(),
                 llm_traffic,
@@ -2651,6 +2691,7 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
         token_revalidate_interval: optional_interval(args.token_revalidate_interval),
         admin: admin_auth,
         admin_listen: args.admin.admin_listen,
+        limits: llm_api_proxy::remote::ListenerLimits::default(),
     })
     .await?;
     let addr = server.local_addr()?;
@@ -6150,6 +6191,9 @@ async fn run_proxy_server(
     notification_socket: Option<PathBuf>,
     backends: Option<Vec<String>>,
     no_session_affinity: bool,
+    client_auth_config: Option<llm_api_proxy::client_auth::ClientAuthConfig>,
+    session_idle_timeout_seconds: u64,
+    session_max_lifetime_seconds: u64,
     capture_all_llm_requests: bool,
     overload_policy: llm_api_proxy::overload::OverloadPolicy,
     llm_traffic: LlmTrafficArgs,
@@ -6226,6 +6270,8 @@ async fn run_proxy_server(
     let mut config = ProxyConfig::default();
     config.server.host = host.clone();
     config.server.port = port;
+    config.server.session_idle_timeout_seconds = session_idle_timeout_seconds;
+    config.server.session_max_lifetime_seconds = session_max_lifetime_seconds;
     config.scenario.enabled = false; // Disable scenario mode
     config.overload = overload_policy;
     config.routing.default_provider = provider.unwrap_or_else(|| "openai".to_string());
@@ -6240,6 +6286,33 @@ async fn run_proxy_server(
     // is a start failure, never an open or silently disabled surface.
     let admin_listen = config.server.admin_listen;
     let admin_auth = load_admin_auth(&config.admin, admin_listen)?;
+
+    // The listener is judged before anything binds or starts: the admin
+    // surface's token modes first (their own refusal), then who may spend
+    // the provider key and backends (`llm_api_proxy::client_auth`). A client
+    // token file that does not load is a start failure, never an open proxy.
+    let bind_host: IpAddr = host.parse::<IpAddr>().map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid host '{}': {}", host, e),
+        )
+    })?;
+    let addr = SocketAddr::new(bind_host, port);
+    llm_api_proxy::admin::validate_plain_main_listener(&admin_auth, &addr).map_err(|error| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
+    })?;
+    llm_api_proxy::client_auth::validate_listener(client_auth_config.as_ref(), &addr).map_err(
+        |error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string()),
+    )?;
+    let client_auth = Arc::new(match &client_auth_config {
+        // Displayed, not debug-printed: the message names the file and the fix.
+        Some(config) => config.load().map_err(|error| error.to_string())?,
+        None => llm_api_proxy::client_auth::ClientAuth::open(),
+    });
+    tracing::info!(
+        mode = client_auth_config.as_ref().map_or("loopback-only", |config| config.mode_name()),
+        "client authentication"
+    );
 
     // Configure local inference backends.
     if let Some(backend_urls) = backends {
@@ -6307,6 +6380,9 @@ async fn run_proxy_server(
             ) {
                 p.set_telemetry(telemetry);
             }
+            // Prepared sessions expire once idle (`--session-idle-timeout`),
+            // also when nobody looks them up again.
+            p.spawn_session_reaper();
             p
         }
         Err(e) => {
@@ -6581,6 +6657,18 @@ async fn run_proxy_server(
     // public `/health`) are merged after that layer, outside the traffic
     // capture and CORS, so they are judged by the admin authentication alone.
     let app = app
+        // Inside the client authentication: what it lets through is an
+        // admitted request (`llm_api_proxy::listener_bounds`).
+        .layer(axum::middleware::from_fn(
+            llm_api_proxy::listener_bounds::admit_request,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            llm_api_proxy::client_auth::ClientGate {
+                auth: client_auth.clone(),
+                proxy: proxy.clone(),
+            },
+            llm_api_proxy::client_auth::require_client_credential,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             admin_auth.clone(),
             llm_api_proxy::proxy_admin::refuse_admin_tokens,
@@ -6590,17 +6678,8 @@ async fn run_proxy_server(
             Arc::new(admin_auth.on_device_listener()),
         ));
 
-    // Bind to address. Port 0 requests dynamic allocation from the OS.
-    let bind_host: IpAddr = host.parse::<IpAddr>().map_err(|e| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("invalid host '{}': {}", host, e),
-        )
-    })?;
-    let addr = SocketAddr::new(bind_host, port);
-    llm_api_proxy::admin::validate_plain_main_listener(&admin_auth, &addr).map_err(|error| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
-    })?;
+    // Bind to address (judged above). Port 0 requests dynamic allocation
+    // from the OS.
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let actual_port = listener.local_addr()?.port();
     if admin_auth.is_enabled() {
@@ -6626,9 +6705,16 @@ async fn run_proxy_server(
     tracing::info!("Server listening on {}:{}", host, actual_port);
     let bound = SocketAddr::new(bind_host, actual_port);
     llm_api_proxy::log_events::log_started("proxy", &bound, admin_auth.is_enabled());
-    // The forwarding proxy has no client authentication: an unknown key is
-    // served with the configured provider key.
-    llm_api_proxy::log_events::warn_if_exposed("proxy", &bound, holds_provider_key, false);
+    // Beyond loopback the proxy starts only with a client token mode
+    // (`validate_listener` above), so `llm_proxy_exposed` stays a guard; a
+    // token mode there sends tokens in clear over plain HTTP.
+    llm_api_proxy::log_events::warn_if_exposed(
+        "proxy",
+        &bound,
+        holds_provider_key,
+        client_auth.is_required(),
+    );
+    llm_api_proxy::client_auth::warn_if_tokens_in_clear(client_auth_config.as_ref(), &bound);
 
     // Print port announcement to stdout for programmatic discovery by test harnesses.
     // This is not a log message - it's a machine-readable interface for discovering the
@@ -6639,8 +6725,15 @@ async fn run_proxy_server(
         println!("[llm-api-proxy] Server listening on port {}", actual_port);
     }
 
-    // Run the server
-    axum::serve(listener, app).await?;
+    // Run the server, with each connection's peer address (a refused client
+    // is logged with it, `llm_proxy_request_refused`) and within the
+    // listener's bounds.
+    llm_api_proxy::listener_bounds::serve(
+        listener,
+        app,
+        llm_api_proxy::listener_bounds::ForwardingLimits::default().within_descriptor_limit(),
+    )
+    .await?;
 
     Ok(())
 }
@@ -8207,17 +8300,27 @@ async fn handle_cursor_run_sse(
     tracing::info!("Received Cursor RunSSE request: {}", request_id);
 
     let request_headers = extract_session_headers_for_proxy(&headers);
+    // Refused before the stream opens, so no round is routed.
+    if let Some(refusal) = ended_session_refusal(&state.proxy, &request_headers).await {
+        return refusal;
+    }
     let (mut tx, rx) = futures::channel::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(32);
     let stream_state = state.clone();
     let stream_request_id = request_id.clone();
+    // Every round runs in the stream's own task: it carries the session that
+    // admitted the turn, if one did.
+    let admitted_session = llm_api_proxy::proxy::admitted_session();
     tokio::spawn(async move {
         use futures::SinkExt;
 
-        if let Err(error) = drive_cursor_run_sse(
-            stream_state,
-            stream_request_id.clone(),
-            request_headers,
-            &mut tx,
+        if let Err(error) = llm_api_proxy::proxy::with_admitted_session(
+            admitted_session,
+            drive_cursor_run_sse(
+                stream_state,
+                stream_request_id.clone(),
+                request_headers,
+                &mut tx,
+            ),
         )
         .await
         {
@@ -8830,39 +8933,11 @@ fn cursor_connect_stream_response(
 }
 
 /// The agent's request headers, for a route that relays the agent's own
-/// request over HTTP (Messages, Chat Completions, Responses): every header
-/// except those of the connection itself and the proxy's own control
-/// headers (`x-ah-*`, `x-scenario-*`, which only the proxy may set), names
-/// lowercased. The proxy reads the
-/// session key and the conversation identity from them, and forwards the
-/// rest to the provider with only the credential replaced
-/// (`specs/3rd-Party-Agents/Credential-Switching.md` § Configuration flags
-/// (ACS-M2), decision Q6; `llm_api_proxy::proxy` selects what is sent). A
-/// repeated header is joined with `, ` (RFC 9110 § 5.3,
-/// <https://www.rfc-editor.org/rfc/rfc9110#section-5.3>), `cookie` with
-/// `; ` (RFC 6265 § 5.4). A value that is not visible ASCII is skipped.
+/// request over HTTP (Messages, Chat Completions, Responses): see
+/// [`llm_api_proxy::proxy::request_headers_for_proxy`], which the client
+/// authentication reads the session key from too.
 fn extract_headers_for_proxy(headers: &HeaderMap) -> std::collections::HashMap<String, String> {
-    let mut result: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    for (name, value) in headers {
-        let name = name.as_str();
-        if llm_api_proxy::proxy::is_connection_or_framing_header(name)
-            || llm_api_proxy::proxy::is_proxy_control_header(name)
-        {
-            continue;
-        }
-        let Ok(value) = value.to_str() else {
-            continue;
-        };
-        let separator = if name == "cookie" { "; " } else { ", " };
-        result
-            .entry(name.to_string())
-            .and_modify(|joined| {
-                joined.push_str(separator);
-                joined.push_str(value);
-            })
-            .or_insert_with(|| value.to_string());
-    }
-    result
+    llm_api_proxy::proxy::request_headers_for_proxy(headers)
 }
 
 /// The few request headers a route that **translates** the agent's request
@@ -10043,6 +10118,19 @@ async fn handle_chat_completion(
     }
 }
 
+/// When a session prepared at `now` expires at the latest: `now` plus its
+/// maximum lifetime, or the latest time `chrono` can name for a lifetime
+/// beyond it (never a panic).
+fn session_expires_at(
+    now: chrono::DateTime<chrono::Utc>,
+    max_lifetime: std::time::Duration,
+) -> chrono::DateTime<chrono::Utc> {
+    chrono::Duration::from_std(max_lifetime)
+        .ok()
+        .and_then(|lifetime| now.checked_add_signed(lifetime))
+        .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC)
+}
+
 /// The message of a `/prepare-session` field that does not parse: the field
 /// and the kind of failure, never serde's own text. serde quotes the
 /// offending value (`invalid type: string "…", expected …`), and these
@@ -10225,7 +10313,9 @@ async fn handle_prepare_session(
                     }
                 }));
             }
-            let expires_at = chrono::Utc::now() + chrono::Duration::days(3);
+            // The real upper bound: no session outlives its maximum lifetime.
+            let expires_at =
+                session_expires_at(chrono::Utc::now(), proxy_guard.session_max_lifetime());
             // Agent Notification Channel M9: the session's first-response
             // `ah agent notifications` bootstrap, when the launcher resolved one. It
             // never fails the session: a session without its monitor still does
@@ -10667,19 +10757,34 @@ fn openai_responses_method_router(
         )
     })
     .get(
-        move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
+        move |headers: HeaderMap,
+              admitted: Option<axum::Extension<llm_api_proxy::client_auth::AdmittedSessionKey>>,
+              ws: axum::extract::WebSocketUpgrade| {
             let request_headers = extract_session_headers_for_proxy(&headers);
             let role_headers = responses_websocket_role_headers(&headers);
             let event_tx = event_tx.clone();
             let proxy = proxy.clone();
+            let admitted = admitted.map(|axum::Extension(key)| key.key().to_string());
             async move {
+                // Refused before the protocol switch, so nothing is routed.
+                if let Some(refusal) = ended_session_refusal(&proxy, &request_headers).await {
+                    return refusal;
+                }
+                let session = websocket_session(&proxy, &request_headers, admitted).await;
+                // The connection runs in a task of its own: it carries the
+                // session that admitted the upgrade, if one did.
+                let admitted_session = llm_api_proxy::proxy::admitted_session();
                 ws.on_upgrade(move |socket| {
-                    handle_openai_responses_websocket(
-                        proxy,
-                        socket,
-                        request_headers,
-                        role_headers,
-                        event_tx,
+                    llm_api_proxy::proxy::with_admitted_session(
+                        admitted_session,
+                        handle_openai_responses_websocket(
+                            proxy,
+                            socket,
+                            request_headers,
+                            role_headers,
+                            event_tx,
+                            session,
+                        ),
                     )
                 })
             }
@@ -10945,17 +11050,68 @@ fn responses_websocket_role_headers(headers: &HeaderMap) -> Vec<(String, String)
         .collect()
 }
 
+/// The `401` for a request whose session key names a session that has
+/// ended or expired, before it opens a stream or a WebSocket; `None` for a
+/// live, unknown or absent key. Requests routed later are refused by the
+/// proxy's routing as well.
+async fn ended_session_refusal(
+    proxy: &std::sync::Arc<tokio::sync::RwLock<LlmApiProxy>>,
+    headers: &std::collections::HashMap<String, String>,
+) -> Option<Response> {
+    let key = LlmApiProxy::session_api_key(headers)?;
+    let lookup = proxy.read().await.session_lookup(&key).await;
+    if !matches!(lookup, llm_api_proxy::proxy::SessionLookup::Ended) {
+        return None;
+    }
+    tracing::warn!(
+        event = "llm_proxy_ended_session_refused",
+        "refused a request: the session its key names has ended or expired"
+    );
+    let body = serde_json::json!({
+        "type": "error",
+        "error": {
+            "type": "authentication_error",
+            "code": "session_ended",
+            "message": "the session this request names has ended or expired; prepare a new \
+                        session",
+        }
+    });
+    Some((axum::http::StatusCode::UNAUTHORIZED, axum::Json(body)).into_response())
+}
+
+/// The prepared session a Responses WebSocket belongs to: the one whose key
+/// admitted it (`AdmittedSessionKey`), or else the one its upgrade's key
+/// names while it is prepared. `None` for a connection of no session.
+async fn websocket_session(
+    proxy: &std::sync::Arc<tokio::sync::RwLock<LlmApiProxy>>,
+    upgrade_headers: &std::collections::HashMap<String, String>,
+    admitted: Option<String>,
+) -> Option<String> {
+    if admitted.is_some() {
+        return admitted;
+    }
+    let key = LlmApiProxy::session_api_key(upgrade_headers)?;
+    let prepared = proxy.read().await.get_session_config(&key).await.is_some();
+    prepared.then_some(key)
+}
+
 /// Handle WebSocket connections on `/v1/responses`.
 ///
 /// Newer versions of the Codex agent (v0.118+) use WebSocket instead of HTTP POST
 /// for the Responses API. The client sends a JSON request as a text message and
 /// receives SSE-style events back as text messages.
+///
+/// `session`: the prepared session the connection belongs to
+/// ([`websocket_session`]); each turn is refused, and the connection
+/// closed, once it has ended or expired, so no turn falls back to the
+/// proxy's own provider key.
 async fn handle_openai_responses_websocket(
     proxy: std::sync::Arc<tokio::sync::RwLock<LlmApiProxy>>,
     socket: axum::extract::ws::WebSocket,
     upgrade_headers: std::collections::HashMap<String, String>,
     role_headers: Vec<(String, String)>,
     event_tx: EventSender,
+    session: Option<String>,
 ) {
     use axum::extract::ws::Message;
 
@@ -11018,6 +11174,29 @@ async fn handle_openai_responses_websocket(
         };
 
         tracing::info!("Received WebSocket request for OpenAI Responses API");
+        if let Some(key) = &session {
+            let live = proxy.read().await.get_session_config(key).await.is_some();
+            if !live {
+                tracing::warn!(
+                    event = "llm_proxy_websocket_session_ended",
+                    "refused a WebSocket turn: the session the connection was opened for has \
+                     ended or expired"
+                );
+                let refusal = serde_json::json!({
+                    "type": "error",
+                    "status": 401,
+                    "error": {
+                        "type": "authentication_error",
+                        "code": "session_ended",
+                        "message": "the session this connection was opened for has ended or \
+                                    expired; open a new connection with a live session key",
+                    }
+                });
+                let _ = socket.send(Message::Text(refusal.to_string().into())).await;
+                let _ = socket.send(Message::Close(None)).await;
+                return;
+            }
+        }
         socket.begin_turn("/v1/responses", &request_body);
 
         // Codex wraps WebSocket messages in {"type": "response.create", ...}.
@@ -13682,6 +13861,7 @@ timeline:
                                 request_headers,
                                 role_headers,
                                 None,
+                                None,
                             )
                         })
                     }
@@ -13779,6 +13959,7 @@ timeline:
                                 socket,
                                 request_headers,
                                 role_headers,
+                                None,
                                 None,
                             )
                         })
@@ -13910,6 +14091,701 @@ timeline:
                 "{request_id} is admitted and completes: {frames:?}"
             );
         }
+    }
+
+    /// The provider key the live WebSocket test proxy holds; a turn that
+    /// carries it upstream spent the proxy's own key.
+    const WS_PROXY_PROVIDER_KEY: &str = "invented-ws-proxy-provider-key";
+    /// The session's own upstream credential.
+    const WS_SESSION_CREDENTIAL: &str = "invented-ws-session-credential";
+    /// The key the client opens the WebSocket with: a prepared session's.
+    const WS_SESSION_KEY: &str = "sk-session-0b7d41c29e6a4f83a5c1e9d27b4f6038";
+
+    /// A stand-in for the OpenAI Responses upstream: it records the
+    /// credential headers of every request it receives and answers each with
+    /// a minimal completed Responses stream. Justification: the test must see
+    /// exactly which credential each WebSocket turn carried upstream, which a
+    /// real provider does not report, and must never reach a real provider.
+    async fn start_recording_responses_upstream() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let received = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recorder = received.clone();
+        let app = Router::new().fallback(move |headers: HeaderMap| {
+            let recorder = recorder.clone();
+            async move {
+                let credentials = headers
+                    .iter()
+                    .filter(|(name, _)| {
+                        let name = name.as_str();
+                        name == "authorization" || name == "x-api-key" || name == "api-key"
+                    })
+                    .map(|(name, value)| {
+                        format!("{name}: {}", String::from_utf8_lossy(value.as_bytes()))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                recorder.lock().expect("recorder").push(credentials);
+                let response = serde_json::json!({
+                    "id": "resp_ws_turn",
+                    "object": "response",
+                    "status": "completed",
+                    "model": "gpt-5.5",
+                    "output": [],
+                    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+                });
+                let body = format!(
+                    "event: response.created\ndata: {}\n\nevent: response.completed\ndata: {}\n\n",
+                    serde_json::json!({"type": "response.created", "response": response}),
+                    serde_json::json!({"type": "response.completed", "response": response}),
+                );
+                ([("content-type", "text/event-stream")], body)
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind upstream");
+        let addr = listener.local_addr().expect("upstream addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve recording upstream");
+        });
+        (format!("http://{addr}/v1"), received)
+    }
+
+    /// Every frame of one turn, up to its terminal frame, the server's close
+    /// or the end of the stream (a refused turn may end any of those ways).
+    async fn ws_turn_frames(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        request_id: &str,
+    ) -> Vec<serde_json::Value> {
+        let create = serde_json::json!({
+            "type": "response.create",
+            "model": "gpt-5.5",
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": request_id}]}],
+        });
+        if socket.send(WsMessage::Text(create.to_string())).await.is_err() {
+            return Vec::new();
+        }
+        let mut frames = Vec::new();
+        loop {
+            let next = tokio::time::timeout(std::time::Duration::from_secs(15), socket.next())
+                .await
+                .expect("the turn ends within fifteen seconds");
+            let Some(Ok(message)) = next else {
+                return frames;
+            };
+            let WsMessage::Text(text) = message else {
+                if matches!(message, WsMessage::Close(_)) {
+                    return frames;
+                }
+                continue;
+            };
+            let payload: serde_json::Value =
+                serde_json::from_str(&text).expect("websocket event should be JSON");
+            let terminal = matches!(
+                payload.get("type").and_then(|value| value.as_str()),
+                Some("response.completed") | Some("response.failed") | Some("error")
+            );
+            frames.push(payload);
+            if terminal {
+                return frames;
+            }
+        }
+    }
+
+    /// A WebSocket opened with a prepared session's key stays that
+    /// session's: once the session ends, the next turn on the open
+    /// connection is refused, and never served with the proxy's own provider
+    /// key instead.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn responses_ws_turns_stop_when_their_session_ends() {
+        let (upstream, received) = start_recording_responses_upstream().await;
+        let mut config = ProxyConfig::default();
+        config.scenario.enabled = false;
+        config.routing.default_provider = "openai".to_string();
+        let openai = config.providers.get_mut("openai").expect("the default openai provider");
+        openai.base_url = upstream.clone();
+        openai.api_key = Some(WS_PROXY_PROVIDER_KEY.to_string());
+        let proxy = Arc::new(tokio::sync::RwLock::new(
+            LlmApiProxy::new(config).await.expect("create proxy"),
+        ));
+        proxy
+            .read()
+            .await
+            .prepare_session(
+                WS_SESSION_KEY.to_string(),
+                vec![llm_api_proxy::proxy::ProviderDefinition {
+                    name: "openai".to_string(),
+                    base_url: upstream,
+                    headers: std::collections::HashMap::from([(
+                        "authorization".to_string(),
+                        format!("Bearer {WS_SESSION_CREDENTIAL}"),
+                    )]),
+                    auth_mode: Default::default(),
+                    cloaking: false,
+                    browser_backend: None,
+                }],
+                vec![],
+                "openai".to_string(),
+            )
+            .await
+            .expect("prepare the session");
+
+        let app = Router::new().route(
+            "/v1/responses",
+            openai_responses_method_router(proxy.clone(), None, false),
+        );
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind test server");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve websocket test app");
+        });
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut upgrade = format!("ws://{addr}/v1/responses")
+            .into_client_request()
+            .expect("websocket request");
+        upgrade.headers_mut().insert(
+            "authorization",
+            format!("Bearer {WS_SESSION_KEY}").parse().expect("authorization header"),
+        );
+        let (mut socket, _) =
+            tokio_tungstenite::connect_async(upgrade).await.expect("connect websocket");
+
+        let first = ws_turn_frames(&mut socket, "ws-session-1").await;
+        let after_first = received.lock().expect("recorder").clone();
+        let log = write_unit_test_log(
+            "responses_ws_turns_stop_when_their_session_ends",
+            &format!("first turn: {first:?}\nupstream after the first turn: {after_first:?}\n"),
+        );
+        assert!(
+            after_first.len() == 1 && after_first[0].contains(WS_SESSION_CREDENTIAL),
+            "the first turn reaches the upstream with the session's own credential (log: {})",
+            log.display()
+        );
+
+        proxy.read().await.end_session(WS_SESSION_KEY).await.expect("end the session");
+        let second = ws_turn_frames(&mut socket, "ws-session-2").await;
+        let upstream_requests = received.lock().expect("recorder").clone();
+        let log = write_unit_test_log(
+            "responses_ws_turns_stop_when_their_session_ends",
+            &format!("second turn: {second:?}\nupstream: {upstream_requests:?}\n"),
+        );
+        assert!(
+            !upstream_requests
+                .iter()
+                .any(|credentials| credentials.contains(WS_PROXY_PROVIDER_KEY)),
+            "no turn spends the proxy's own provider key (log: {})",
+            log.display()
+        );
+        assert_eq!(
+            upstream_requests.len(),
+            1,
+            "the turn after the session ended reaches no upstream (log: {})",
+            log.display()
+        );
+        assert_eq!(
+            second.last().and_then(|frame| frame["error"]["code"].as_str()),
+            Some("session_ended"),
+            "the refused turn says why (log: {})",
+            log.display()
+        );
+    }
+
+    /// A live proxy whose default provider and whose prepared session
+    /// [`WS_SESSION_KEY`] both point at `upstream`: the session with
+    /// [`WS_SESSION_CREDENTIAL`], the proxy itself with
+    /// [`WS_PROXY_PROVIDER_KEY`].
+    async fn live_proxy_with_session(upstream: &str) -> Arc<tokio::sync::RwLock<LlmApiProxy>> {
+        live_proxy_with_session_lifetime(
+            upstream,
+            llm_api_proxy::config::DEFAULT_SESSION_MAX_LIFETIME_SECONDS,
+        )
+        .await
+    }
+
+    /// [`live_proxy_with_session`] whose sessions live at most
+    /// `max_lifetime_seconds`.
+    async fn live_proxy_with_session_lifetime(
+        upstream: &str,
+        max_lifetime_seconds: u64,
+    ) -> Arc<tokio::sync::RwLock<LlmApiProxy>> {
+        let mut config = ProxyConfig::default();
+        config.server.session_max_lifetime_seconds = max_lifetime_seconds;
+        config.scenario.enabled = false;
+        config.routing.default_provider = "openai".to_string();
+        let openai = config.providers.get_mut("openai").expect("the default openai provider");
+        openai.base_url = upstream.to_string();
+        openai.api_key = Some(WS_PROXY_PROVIDER_KEY.to_string());
+        let proxy = Arc::new(tokio::sync::RwLock::new(
+            LlmApiProxy::new(config).await.expect("create proxy"),
+        ));
+        proxy
+            .read()
+            .await
+            .prepare_session(
+                WS_SESSION_KEY.to_string(),
+                vec![llm_api_proxy::proxy::ProviderDefinition {
+                    name: "openai".to_string(),
+                    base_url: upstream.to_string(),
+                    headers: std::collections::HashMap::from([(
+                        "authorization".to_string(),
+                        format!("Bearer {WS_SESSION_CREDENTIAL}"),
+                    )]),
+                    auth_mode: Default::default(),
+                    cloaking: false,
+                    browser_backend: None,
+                }],
+                vec![],
+                "openai".to_string(),
+            )
+            .await
+            .expect("prepare the session");
+        proxy
+    }
+
+    /// Whether any request the recording upstream received carried the
+    /// proxy's own provider key.
+    fn spent_proxy_key(received: &std::sync::Mutex<Vec<String>>) -> bool {
+        received
+            .lock()
+            .expect("recorder")
+            .iter()
+            .any(|credentials| credentials.contains(WS_PROXY_PROVIDER_KEY))
+    }
+
+    /// Each round of a multi-round Cursor turn is routed by its session's
+    /// key: once the session has ended, the next round is refused and never
+    /// served with the proxy's own provider key.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cursor_rounds_stop_when_their_session_ends() {
+        let (upstream, received) = start_recording_responses_upstream().await;
+        let proxy = live_proxy_with_session(&upstream).await;
+        let state = CursorMockState::new(proxy.clone(), None);
+        let headers = HashMap::from([(
+            "authorization".to_string(),
+            format!("Bearer {WS_SESSION_KEY}"),
+        )]);
+        let payload = serde_json::json!({
+            "model": "gpt-5.5",
+            "messages": [{"role": "user", "content": "round"}],
+        });
+        let _ = cursor_proxy_openai_request(&state, headers.clone(), payload.clone()).await;
+        let first = received.lock().expect("recorder").clone();
+        assert!(
+            first.len() == 1 && first[0].contains(WS_SESSION_CREDENTIAL),
+            "the first round reaches the upstream with the session's credential: {first:?}"
+        );
+        proxy.read().await.end_session(WS_SESSION_KEY).await.expect("end the session");
+        let second = cursor_proxy_openai_request(&state, headers, payload).await;
+        let log = write_unit_test_log(
+            "cursor_rounds_stop_when_their_session_ends",
+            &format!(
+                "second round: {:?}\nupstream: {:?}\n",
+                second.as_ref().err(),
+                received.lock().expect("recorder")
+            ),
+        );
+        assert!(
+            !spent_proxy_key(&received),
+            "no round spends the proxy's key (log: {})",
+            log.display()
+        );
+        assert_eq!(
+            received.lock().expect("recorder").len(),
+            1,
+            "the second round reaches no upstream (log: {})",
+            log.display()
+        );
+        assert!(
+            second.is_err(),
+            "the second round is refused (log: {})",
+            log.display()
+        );
+    }
+
+    /// A request admitted by a prepared session's key whose body arrives
+    /// after the session ended is refused, never served with the proxy's own
+    /// provider key.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_body_admitted_by_a_session_key_is_refused_once_the_session_ends() {
+        use sha2::Digest as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (upstream, received) = start_recording_responses_upstream().await;
+        let proxy = live_proxy_with_session(&upstream).await;
+        let client_digest = hex::encode(sha2::Sha256::digest(b"ahcl_unit_client_token_slow_body"));
+        let gate = llm_api_proxy::client_auth::ClientGate {
+            auth: Arc::new(llm_api_proxy::client_auth::ClientAuth::from_digests([(
+                client_digest,
+                "ci",
+            )])),
+            proxy: proxy.clone(),
+        };
+        let app = Router::new()
+            .route(
+                "/v1/responses",
+                openai_responses_method_router(proxy.clone(), None, false),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                gate,
+                llm_api_proxy::client_auth::require_client_credential,
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .expect("serve");
+        });
+        let body = serde_json::json!({"model": "gpt-5.5", "input": "slow body"}).to_string();
+        let (head, tail) = body.split_at(body.len() / 2);
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        tcp.write_all(
+            format!(
+                "POST /v1/responses HTTP/1.1\r\nhost: proxy\r\nauthorization: Bearer {WS_SESSION_KEY}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{head}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("send the head and half the body");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        proxy.read().await.end_session(WS_SESSION_KEY).await.expect("end the session");
+        tcp.write_all(tail.as_bytes()).await.expect("send the rest of the body");
+        let mut response = Vec::new();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            tcp.read_to_end(&mut response),
+        )
+        .await;
+        let log = write_unit_test_log(
+            "a_slow_body_admitted_by_a_session_key_is_refused_once_the_session_ends",
+            &format!(
+                "response: {}\nupstream: {:?}\n",
+                String::from_utf8_lossy(&response),
+                received.lock().expect("recorder")
+            ),
+        );
+        let answer = String::from_utf8_lossy(&response);
+        // Anti-vacuity: the gate admitted the request by its session key at
+        // its headers; the refusal is the routing's, after the body arrived.
+        assert!(
+            !answer.contains("client_token_invalid") && answer.contains("ended or expired"),
+            "the request passed the gate and its routing refused it (log: {})",
+            log.display()
+        );
+        assert!(
+            !spent_proxy_key(&received),
+            "the request does not spend the proxy's key (log: {})",
+            log.display()
+        );
+        assert!(
+            received.lock().expect("recorder").is_empty(),
+            "nothing reaches the upstream (log: {})",
+            log.display()
+        );
+    }
+
+    /// The upgrade of a Responses WebSocket that names a session which has
+    /// ended is itself refused `401`, before any switch of protocols and
+    /// before anything is routed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_responses_ws_upgrade_for_an_ended_session_is_refused_401() {
+        let (upstream, received) = start_recording_responses_upstream().await;
+        let proxy = live_proxy_with_session(&upstream).await;
+        proxy.read().await.end_session(WS_SESSION_KEY).await.expect("end the session");
+        let app = Router::new().route(
+            "/v1/responses",
+            openai_responses_method_router(proxy.clone(), None, false),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut upgrade = format!("ws://{addr}/v1/responses")
+            .into_client_request()
+            .expect("websocket request");
+        upgrade.headers_mut().insert(
+            "authorization",
+            format!("Bearer {WS_SESSION_KEY}").parse().expect("authorization header"),
+        );
+        let outcome = tokio_tungstenite::connect_async(upgrade).await;
+        let status = match &outcome {
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                Some(response.status().as_u16())
+            }
+            _ => None,
+        };
+        let mut frames = Vec::new();
+        if let Ok((mut socket, _)) = outcome {
+            frames = ws_turn_frames(&mut socket, "ws-after-end").await;
+        }
+        let log = write_unit_test_log(
+            "a_responses_ws_upgrade_for_an_ended_session_is_refused_401",
+            &format!(
+                "upgrade status: {status:?}\nframes: {frames:?}\nupstream: {:?}\n",
+                received.lock().expect("recorder")
+            ),
+        );
+        assert_eq!(
+            status,
+            Some(401),
+            "the upgrade is refused 401, not switched (log: {})",
+            log.display()
+        );
+        assert!(
+            !spent_proxy_key(&received),
+            "nothing spends the proxy's key (log: {})",
+            log.display()
+        );
+        assert!(
+            received.lock().expect("recorder").is_empty(),
+            "nothing reaches the upstream (log: {})",
+            log.display()
+        );
+    }
+
+    /// `/v1/responses` opens its WebSocket over HTTP/1.1 only. There it stays
+    /// open for longer than the listener's idle time. Over HTTP/2 the server
+    /// does not offer one (`SETTINGS_ENABLE_CONNECT_PROTOCOL`, RFC 8441,
+    /// section 3, <https://www.rfc-editor.org/rfc/rfc8441#section-3>), and
+    /// the route opens no tunnel. A build that offers it needs more than this
+    /// test changed: the route's handler must then keep the request's
+    /// [`llm_api_proxy::listener_bounds::HeldRequest`] while its WebSocket is
+    /// open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn responses_websockets_are_offered_over_http1_only() {
+        use llm_api_proxy::listener_bounds::{self, ForwardingLimits};
+        use std::time::Duration;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let (upstream, _received) = start_recording_responses_upstream().await;
+        let proxy = live_proxy_with_session(&upstream).await;
+        let app = Router::new()
+            .route(
+                "/v1/responses",
+                openai_responses_method_router(proxy.clone(), None, false),
+            )
+            .layer(axum::middleware::from_fn(listener_bounds::admit_request));
+        let limits = ForwardingLimits {
+            idle_timeout: Duration::from_secs(1),
+            ..ForwardingLimits::default()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            listener_bounds::serve(listener, app, limits).await.expect("serve");
+        });
+
+        // The control: over HTTP/1.1 the same route opens one and serves it.
+        let mut upgrade = format!("ws://{addr}/v1/responses")
+            .into_client_request()
+            .expect("websocket request");
+        upgrade.headers_mut().insert(
+            "authorization",
+            format!("Bearer {WS_SESSION_KEY}").parse().expect("authorization header"),
+        );
+        let (mut socket, _) =
+            tokio_tungstenite::connect_async(upgrade).await.expect("connect websocket");
+        tokio::time::sleep(limits.idle_timeout * 3).await;
+        let frames = ws_turn_frames(&mut socket, "ws-after-the-idle-time").await;
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let (requests, connection) = h2::client::handshake(tcp).await.expect("HTTP/2 handshake");
+        tokio::spawn(async move {
+            // It ends with the test; how is not asked.
+            let _ = connection.await;
+        });
+        let status_of = |method: &'static str, uri: &'static str| {
+            let requests = requests.clone();
+            async move {
+                let request = axum::http::Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("sec-websocket-version", "13")
+                    .header("authorization", format!("Bearer {WS_SESSION_KEY}"))
+                    .body(())
+                    .expect("request");
+                let mut requests = requests.ready().await.expect("ready");
+                let (response, _) = requests.send_request(request, true).expect("send");
+                tokio::time::timeout(Duration::from_secs(15), response)
+                    .await
+                    .expect("an answer in time")
+                    .expect("an answer")
+                    .status()
+                    .as_u16()
+            }
+        };
+        let get = status_of("GET", "http://localhost/v1/responses").await;
+        // An answer comes after the server's settings, so they are known now.
+        let offered = requests.is_extended_connect_protocol_enabled();
+        let connect = status_of("CONNECT", "localhost:80").await;
+        let log = write_unit_test_log(
+            "responses_websockets_are_offered_over_http1_only",
+            &format!(
+                "frames over HTTP/1.1: {frames:?}\nover HTTP/2: GET {get}, offered {offered}, CONNECT {connect}\n"
+            ),
+        );
+        assert_eq!(
+            frames.last().and_then(|frame| frame["type"].as_str()),
+            Some("response.completed"),
+            "over HTTP/1.1 it serves a turn after the idle time (log: {})",
+            log.display()
+        );
+        assert!(
+            !offered,
+            "over HTTP/2 the server offers no WebSocket; once it does, the handler of \
+             /v1/responses must hold the request's HeldRequest while its WebSocket is open \
+             (log: {})",
+            log.display()
+        );
+        assert!(
+            (400..500).contains(&connect),
+            "over HTTP/2 no tunnel opens: {connect} (log: {})",
+            log.display()
+        );
+    }
+
+    /// A Cursor `RunSSE` turn that names a session which has ended is
+    /// refused `401` before its stream opens and before any round is routed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cursor_run_sse_for_an_ended_session_is_refused_401() {
+        let (upstream, received) = start_recording_responses_upstream().await;
+        let proxy = live_proxy_with_session(&upstream).await;
+        proxy.read().await.end_session(WS_SESSION_KEY).await.expect("end the session");
+        let state = CursorMockState::new(proxy.clone(), None);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            format!("Bearer {WS_SESSION_KEY}").parse().expect("authorization header"),
+        );
+        let response = handle_cursor_run_sse(state, headers, Bytes::new()).await;
+        let status = response.status().as_u16();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let log = write_unit_test_log(
+            "a_cursor_run_sse_for_an_ended_session_is_refused_401",
+            &format!(
+                "status: {status}\nupstream: {:?}\n",
+                received.lock().expect("recorder")
+            ),
+        );
+        assert_eq!(
+            status,
+            401,
+            "the RunSSE turn is refused 401 (log: {})",
+            log.display()
+        );
+        assert!(
+            received.lock().expect("recorder").is_empty(),
+            "nothing reaches the upstream (log: {})",
+            log.display()
+        );
+    }
+
+    /// A request a prepared session's key admitted fails closed once that
+    /// session is gone, even after the proxy no longer remembers the key as
+    /// ended: it is never served with the proxy's own provider key.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_admitted_request_fails_closed_once_its_ended_key_is_forgotten() {
+        use sha2::Digest as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (upstream, received) = start_recording_responses_upstream().await;
+        // Ended keys are remembered for the maximum lifetime: one second.
+        let proxy = live_proxy_with_session_lifetime(&upstream, 1).await;
+        let client_digest = hex::encode(sha2::Sha256::digest(b"ahcl_unit_client_token_forgotten"));
+        let gate = llm_api_proxy::client_auth::ClientGate {
+            auth: Arc::new(llm_api_proxy::client_auth::ClientAuth::from_digests([(
+                client_digest,
+                "ci",
+            )])),
+            proxy: proxy.clone(),
+        };
+        let app = Router::new()
+            .route(
+                "/v1/responses",
+                openai_responses_method_router(proxy.clone(), None, false),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                gate,
+                llm_api_proxy::client_auth::require_client_credential,
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .expect("serve");
+        });
+        let body = serde_json::json!({"model": "gpt-5.5", "input": "forgotten"}).to_string();
+        let (head, tail) = body.split_at(body.len() / 2);
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        tcp.write_all(
+            format!(
+                "POST /v1/responses HTTP/1.1\r\nhost: proxy\r\nauthorization: Bearer {WS_SESSION_KEY}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{head}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("send the head and half the body");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        proxy.read().await.end_session(WS_SESSION_KEY).await.expect("end the session");
+        // Past the one-second record, a sweep forgets the ended key.
+        tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+        let _ = proxy.read().await.cleanup_expired_sessions().await;
+        tcp.write_all(tail.as_bytes()).await.expect("send the rest of the body");
+        let mut response = Vec::new();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            tcp.read_to_end(&mut response),
+        )
+        .await;
+        let answer = String::from_utf8_lossy(&response).into_owned();
+        let log = write_unit_test_log(
+            "a_session_admitted_request_fails_closed_once_its_ended_key_is_forgotten",
+            &format!(
+                "response: {answer}\nupstream: {:?}\n",
+                received.lock().expect("recorder")
+            ),
+        );
+        assert!(
+            !spent_proxy_key(&received),
+            "the request does not spend the proxy's key (log: {})",
+            log.display()
+        );
+        assert!(
+            received.lock().expect("recorder").is_empty(),
+            "nothing reaches the upstream (log: {})",
+            log.display()
+        );
+        assert!(
+            !answer.contains("client_token_invalid") && answer.contains("ended or expired"),
+            "the gate admitted it and its routing refused it (log: {})",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn a_session_expiry_beyond_any_date_is_the_latest_date() {
+        let now = chrono::Utc::now();
+        for seconds in [u64::MAX, 10_000_000_000_000, 9_000_000_000_000_000] {
+            assert_eq!(
+                session_expires_at(now, std::time::Duration::from_secs(seconds)),
+                chrono::DateTime::<chrono::Utc>::MAX_UTC,
+                "{seconds}"
+            );
+        }
+        let hundred_years =
+            std::time::Duration::from_secs(llm_api_proxy::config::MAX_SESSION_LIMIT_SECONDS);
+        assert_eq!(
+            (session_expires_at(now, hundred_years) - now).num_seconds() as u64,
+            llm_api_proxy::config::MAX_SESSION_LIMIT_SECONDS
+        );
     }
 
     #[test]

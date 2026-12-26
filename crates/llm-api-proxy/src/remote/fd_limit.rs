@@ -52,7 +52,7 @@ pub fn current() -> std::io::Result<NofileLimit> {
 
 /// Set this process's descriptor limit.
 #[cfg(unix)]
-fn set(limit: NofileLimit) -> std::io::Result<()> {
+pub(crate) fn set(limit: NofileLimit) -> std::io::Result<()> {
     let limit = libc::rlimit {
         rlim_cur: limit.soft as libc::rlim_t,
         rlim_max: limit.hard as libc::rlim_t,
@@ -70,8 +70,15 @@ fn set(limit: NofileLimit) -> std::io::Result<()> {
 /// changed.
 #[cfg(unix)]
 pub fn raise_soft_limit() -> std::io::Result<Option<NofileLimit>> {
+    raise_soft_limit_to(RELAY_NOFILE_TARGET)
+}
+
+/// [`raise_soft_limit`] with another target: to `wanted`, or to the hard
+/// limit when that is lower.
+#[cfg(unix)]
+pub fn raise_soft_limit_to(wanted: u64) -> std::io::Result<Option<NofileLimit>> {
     let previous = current()?;
-    let target = previous.hard.min(RELAY_NOFILE_TARGET);
+    let target = previous.hard.min(wanted);
     if previous.soft >= target {
         return Ok(None);
     }

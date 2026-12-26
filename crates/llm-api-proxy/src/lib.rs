@@ -12,6 +12,7 @@ pub mod breakage_outbox;
 pub mod browser_backend;
 pub mod build_info;
 pub mod capture_dir;
+pub mod client_auth;
 pub mod cold_cache_loss;
 pub mod collection_mode;
 pub mod compaction;
@@ -39,6 +40,7 @@ pub mod device_ca;
 pub mod error;
 pub mod expected_events;
 pub mod launch_health;
+pub mod listener_bounds;
 pub mod log_events;
 /// The Manager proxy-fed baseline's feed stage (`FM-AREQ36`): a production
 /// part of the proxy, off unless a launch enables it.
