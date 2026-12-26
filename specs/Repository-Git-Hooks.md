@@ -1,7 +1,7 @@
 ---
 title: Repository Git Hooks
 status: Draft
-last_updated: 2026-12-23
+last_updated: 2026-12-26
 ---
 
 # Repository Git Hooks
@@ -162,41 +162,120 @@ Serves: RGH-REQ1.
      the facet names its old path), it exits 1 on a blocking event, naming both
      paths and saying to run `scripts/install-git-hooks.sh` there again; on a
      `post-*` event it only reports. ✓ When they differ in a linked worktree
-     (its git directory is not the common one), until the pinned launcher
-     below is listed, it warns and exits 0 on every event: the warning names
-     both paths, says that the hooks directory is now shared by several worktrees
-     and that the pinned launcher is not installed yet, so the facet is not
-     checking that worktree's configuration, and that the installer's report
-     says what applies. The commit or push goes on without Agent Harbor's
-     checks; the main work tree's body is never run for the other worktree.
-     On a `post-*` event it only reports, so `git worktree add` itself always
-     completes. ☐ Once the launcher is listed, a linked worktree's mismatch on
-     a blocking event is refused again (exit 1, with the same names). A work tree git runs the
-     hook in that cannot be resolved is refused on a blocking event now.
+     (its git directory is not the common one), it warns and exits 0 on every
+     event: the warning names both paths, says that the hooks directory is now
+     shared by several worktrees and that the pinned launcher is not
+     installed, so the facet is not checking that worktree's configuration,
+     and that the installer's report says what applies. The commit or push
+     goes on without Agent Harbor's checks; the main work tree's body is never
+     run for the other worktree. On a `post-*` event it only reports, so
+     `git worktree add` itself always completes. This happens only where the
+     body is still in place: an install in a shared hooks directory replaces
+     it with the pinned launcher wherever the launcher can be installed (see
+     "The pinned launcher"). ☐ Whether such a worktree is refused instead on
+     a blocking event (exit 1, with the same names) unless a variable allows
+     it, is pending the developer's decision. A work tree git runs the hook in
+     that cannot be resolved is refused on a blocking event now.
   3. Outside the dev shell, it enters the shell through the recorded work
      tree's `scripts/nix-env.sh` (for a nested checkout, its superproject's).
      That is a file of the work tree, as every hook the configuration names is.
      The facet passes no `--accept-flake-config` of its own. ✓ Nor does
      `scripts/nix-env.sh` on its hook path (`AH_GIT_HOOK_IN_DEV_SHELL=1`).
   4. It then runs prek's hook for the event with git's arguments and input.
-- **Body, where the hooks directory is run by more than one checkout.** ☐ It is
-  Agent Harbor's pinned launcher, under the facet composition's rules for one. It
-  is the same bytes for every tree, listed by sha256. It runs the committing work
+- **Body, where the hooks directory is run by more than one checkout** (a main
+  checkout with linked worktrees, or a linked worktree). ☐ It is Agent
+  Harbor's pinned launcher (below), under the facet composition's rules for
+  one. It is the same bytes for every work tree. It runs the committing work
   tree's `.pre-commit-config.yaml` with a pinned prek, and it never enters or
   evaluates a dev shell. Its checks take their tools from the environment the
   commit was started in. Inside the dev shell they have them. Outside it, they
-  fail closed on the first missing tool with the message "enter the repository's
-  dev shell and run the commit again".
-
-  ✓ Until the launcher is listed, how the installer treats such a directory is
-  pending the developer's decision. Meanwhile it changes nothing there: a
-  `50-agent-harbor` an earlier run left (the single-checkout body or the
-  bridge) stays as it is, nothing new is written, and the report names the
-  state. It exits 0, and a second run is identical.
-
+  fail closed on the first missing tool with the message "enter the
+  repository's dev shell and run the commit again". A missing or unreadable
+  configuration, and a pinned prek that is gone from the store, fail a
+  blocking event by name. A `post-*` event only reports.
+- **A hooks directory that is no longer shared** (its linked worktrees were
+  removed) gets the single-checkout body again on the next install, written
+  over the launcher. The garbage-collection root and the copy of the rows
+  stay.
 - **Writing.** It is written only when its bytes differ, through the temporary
   `H/<event>.d/.50-agent-harbor.tmp.<pid>`, renamed into place with mode
   `0755`, under the shared lock.
+
+#### The pinned launcher
+
+Serves: RGH-REQ1.
+
+☐ Not installed yet; the template and the rows reader exist.
+
+- **The template.** Its name is `agent-harbor-prek-v1`, and it is vendored as
+  `scripts/hooks/agent-harbor-prek-v1.sh`. It has two per-install lines: line
+  2, `# facet-config: <path>`, and `PREK=<store path>`. Its listed sha256 is
+  taken with those lines written as the placeholders `# facet-config: -` and
+  `PREK=@PREK@`:
+  `65e6177f7c15577dfb96ae0628d3e0ae82f8bbf2ee56e3ab1305d8ed13a8a9de`. The
+  one configuration path it may declare is `.pre-commit-config.yaml`.
+  `scripts/hooks/pinned-launcher-lib.sh` holds the name, the sha256 and the
+  configuration list. It also substitutes the template, reads the rows and
+  checks a body. Nothing else restates these.
+- **A launcher as written** is the template with both lines substituted and
+  every other byte unchanged. A checker accepts a body only when substituting
+  the configuration path it declares and a listed store path for the host's
+  system reproduces it byte for byte. It never parses the body.
+- **The closure rows** live in this repository, at
+  `hook-launchers/agent-harbor-prek-v1.closures`, in the facet composition's
+  format: one row per line, `<system> <prek version> <store path> <sha256>`.
+  The `<sha256>` is that of the launcher as written with that store path. There
+  is a row for `x86_64-linux`, `aarch64-linux`, `x86_64-darwin` and
+  `aarch64-darwin`, each naming the out path of this flake's `pkgs.prek` for
+  that system. Rows are append-only. A prek update appends a row per system,
+  and the template's sha256 does not move. The installer uses the last row
+  listed for the host's system.
+- **The installer's copy of the rows.** Agent Harbor's state folder is
+  `${XDG_STATE_HOME:-$HOME/.local/state}/agent-harbor`. The installer keeps
+  the rows it installs from at
+  `<state folder>/hook-launchers/agent-harbor-prek-v1.closures`. Its first
+  line is `# revision <commit>`, naming the commit its own checkout has at
+  `HEAD`. The rest is the rows file as committed in that commit: an
+  uncommitted edit of the rows file is not used. A checker reads only this
+  copy, never the rows of a work tree it checks.
+- **The garbage-collection root.** Before it writes a launcher, the installer
+  registers an indirect root for the launcher's store path. The root is the
+  symlink `<state folder>/gcroots/prek-<sha256 of the store path>`, made and
+  registered by `nix-store --realise <store path> --add-root <symlink>`. One
+  root per store path serves every checkout. Every install re-asserts it. The
+  installer never removes a root, its own included.
+- **A closure that is not on the host yet** is fetched by that same command.
+  It realizes the listed store path from a substituter, and never builds
+  anything. If that fails, no launcher is written, and the install fails with
+  the reason nix gives (no substituter holds the path, an untrusted signature,
+  the network).
+- **Order.** The copy, then the root, then the launcher. A launcher is never
+  written before its copy and its root are in place.
+- **The rest of an install** in a shared hooks directory is the same as for
+  one checkout: the slot (the dispatcher, adoption), then Agent Harbor's own
+  migrations, with the launcher as its facet. The single-checkout body or the
+  bridge left in `50-agent-harbor` is replaced by the launcher.
+- **When no launcher is written.** In each case below, the installer writes no
+  launcher, names the reason, and changes nothing in the hooks directory: a
+  `50-agent-harbor` already in place stays as it is, whether it is a listed
+  launcher, the single-checkout body or the bridge.
+  - The configuration the install declares is not one the template lists
+    (`.pre-commit-config.yml`, or another `--config`).
+  - The host has no Nix store: no `nix-store` on `PATH`, or no `/nix/store`.
+    Native Windows is such a host. No other pinned form exists yet.
+  - The host's system is none a row can name, or the rows list no row for it.
+  - The installer's checkout has no commit, or the rows file is not committed
+    in it.
+  - A line of the rows file is malformed, which rejects the whole file.
+  - The row's sha256 is not that of the launcher it names.
+  - The closure cannot be fetched, or its root cannot be registered.
+
+  The first four are reported and the install exits 0. The other three are
+  failures, and the install exits non-zero.
+
+- **Report mode** names what an install would do (write the copy, register
+  the root, fetch the closure, write the launcher) and each reason above. It
+  writes nothing, registers nothing and fetches nothing.
 
 ### Migration
 
@@ -372,8 +451,8 @@ the real prek or python pre-commit also run in
     on stderr naming both paths and the missing pinned launcher. The main work
     tree's body is not run for it, and the main work tree's commits are still
     checked.
-  - The refusal it becomes once the launcher is listed is kept as a test
-    expected to fail until then.
+  - The refusal it may become, pending the developer's decision, is kept as
+    a test expected to fail until then.
   - A main checkout moved or copied to another path is refused on a commit,
     naming both paths and the reinstall; after the reinstall it is checked
     again.
