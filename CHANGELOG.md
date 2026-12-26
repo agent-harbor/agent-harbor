@@ -142,7 +142,9 @@ view of the same history going forward.
   `cursor-agent` in `AH_CURSOR_BINARY` or put it first on `PATH`. `AH_CURSOR_BINARY` names
   Cursor CLI, for the sign-in too, and a relative path in it is taken from
   the directory `ah` runs in. Other version probes of `cursor-agent` get no
-  Cursor credential either. See
+  Cursor credential either. An enrolled executor asks a placed task's
+  `cursor-agent` the same way, as the session's user, and starts the program
+  it asked, also inside a workspace's `nix develop`. See
   [Cursor CLI](specs/3rd-Party-Agents/Cursor-CLI.md#which-program-answers-as-cursor-agent).
 - **`llm-api-proxy proxy` closes unused client connections.** The proxy
   closes a connection that has had no request it serves open for 120

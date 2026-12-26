@@ -427,7 +427,19 @@ launch starts that program. Cursor CLI's executor answers
   point logs it;
 - by the capability probe of a Cursor CLI launch
   (`recovery_probe::probe_native_cli`, which a REST task's admission runs),
-  before the probe runs the program with the launch's environment.
+  before the probe runs the program with the launch's environment;
+- by an enrolled executor starting a placed task whose program has Cursor
+  CLI's name (`execute_agent`). It resolves a bare name once on the `PATH`
+  the program gets, and refuses one found on none of it. It asks that path
+  through the prefix the program is started through: the drop to the
+  session's account, or `run-as-user` on Windows. So the question runs with
+  the session's rights, in its working directory, and without the variables
+  the program is started without (another session's id and sockets that the
+  executor's own environment may carry). It asks after the session's account is decided and before the
+  prompt file, the credential files, the Extras and the session's variables
+  reach the program. The session then starts that same path. In a workspace
+  with a `flake.nix`, that path runs inside `nix develop`: a `cursor-agent`
+  that the flake would put first on `PATH` is not the one started.
 
 Other agents' executors ask nothing: a Grok launch is not asked, whatever
 its program is named.
