@@ -2468,15 +2468,27 @@ class PinnedLauncherTemplateTests(unittest.TestCase):
 
     # --- the closure rows
 
-    def test_the_rows_file_of_this_repository_is_read_and_lists_no_row_yet(
+    def test_the_rows_file_of_this_repository_lists_each_system_once(
         self,
     ) -> None:
-        """No row is real until it is proposed and agreed."""
-        result = self.lib("ah_launcher_read_rows", str(LAUNCHER_ROWS))
-        self.assertEqual((result.returncode, result.stdout), (0, b""), result.stderr)
+        """This repository's rows read whole and name a prek for each of the
+        four systems; each row's sha256 is that of the launcher the library
+        writes with its store path, and its version is the store name's."""
         self.assertEqual(
             LAUNCHER_ROWS, ROOT / "hook-launchers" / f"{LAUNCHER_NAME}.closures"
         )
+        result = self.lib("ah_launcher_read_rows", str(LAUNCHER_ROWS))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = [line.split(" ") for line in result.stdout.decode().splitlines()]
+        self.assertEqual(
+            sorted({system for system, *_ in rows}), sorted(LAUNCHER_SYSTEMS)
+        )
+        for system, version, path, sha in rows:
+            with self.subTest(system=system, path=path):
+                self.assertTrue(path.endswith(f"-prek-{version}"), path)
+                self.assertEqual(
+                    hashlib.sha256(render_launcher(path)).hexdigest(), sha
+                )
 
     def test_the_reader_returns_every_well_formed_row(self) -> None:
         rows = [
