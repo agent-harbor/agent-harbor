@@ -253,7 +253,14 @@ use std::os::unix::ffi::OsStringExt;
 /// looked at. A git removal behind a wrapper that sets `GIT_INDEX_FILE`, and
 /// a check that needs the environment from a shim of an older handshake,
 /// sent with the environment or without, move ALLOW -> DENY.
-pub const REMOVAL_POLICY_VERSION: u32 = 13;
+///
+/// **13 -> 14.** A `git mv` whose destination git takes in another shape
+/// than `mv` (a link to a directory, which git replaces; a destination
+/// written through a link and `..`, which git takes as its text) is judged in
+/// both shapes: one whose source would land outside the workspace, or whose
+/// path git replaces or creates may not be, moves ALLOW -> DENY, and so does
+/// one whose destination git cannot look at.
+pub const REMOVAL_POLICY_VERSION: u32 = 14;
 
 /// Why a target is refused outright, whatever the operation.
 ///
@@ -1319,7 +1326,49 @@ impl RemovalPolicy {
                     let Some(moved) = move_operands(&operands) else {
                         return ExecDecision::Allow;
                     };
-                    let landing = |source: &[u8]| move_landing(&base, &moved, source);
+                    // git takes the destination as text, joined and
+                    // normalized without following a link
+                    // ([`git_pathspec_text`]), with `lstat`: it moves into a
+                    // directory there and otherwise replaces what is there
+                    // (with `-f`), a link included, where `move_destinations`
+                    // and `move_landing` take it as `mv` does, through every
+                    // link. Where the two shapes differ, both are judged.
+                    let as_text = git_pathspec_text(&base, &moved.destination);
+                    let git_moves_into = if moved.destination.is_empty() {
+                        false
+                    } else {
+                        match git_destination_is_a_directory(&as_text) {
+                            Ok(into) => into,
+                            Err(reason) => {
+                                return ExecDecision::Deny {
+                                    reason: format!("{}: {reason}", op.program()),
+                                };
+                            }
+                        }
+                    };
+                    let mv_moves_into = moved.destination_declared_a_directory
+                        || destination_is_a_directory(&base, &moved.destination);
+                    let both_shapes =
+                        !moved.replaces_destination && git_moves_into != mv_moves_into;
+                    let as_git = |source: &[u8]| -> Option<Vec<u8>> {
+                        if !git_moves_into {
+                            return Some(as_text.clone());
+                        }
+                        let mut under = as_text.clone();
+                        under.push(b'/');
+                        under.extend_from_slice(basename_nonempty(source)?);
+                        Some(under)
+                    };
+                    let landing = |source: &[u8]| {
+                        let as_mv = move_landing(&base, &moved, source);
+                        if !both_shapes {
+                            return as_mv;
+                        }
+                        match as_git(source).and_then(|path| resolve_removal_target(&base, &path)) {
+                            Some(landed) if self.is_in_workspace(&landed) => as_mv,
+                            other => other,
+                        }
+                    };
                     if let Some(denial) =
                         self.judge_move_sources(op, &base, &moved.sources, landing)
                     {
@@ -1341,6 +1390,17 @@ impl RemovalPolicy {
                         self.judge_git_pathspecs(op, &base, &move_destinations(&base, &moved));
                     if !verdict.is_allow() {
                         return verdict;
+                    }
+                    if both_shapes {
+                        let mut as_git_moves: Vec<Vec<u8>> =
+                            moved.sources.iter().filter_map(|source| as_git(source)).collect();
+                        if as_git_moves.is_empty() {
+                            as_git_moves.push(as_text.clone());
+                        }
+                        let verdict = self.judge_git_pathspecs(op, &base, &as_git_moves);
+                        if !verdict.is_allow() {
+                            return verdict;
+                        }
                     }
                 }
                 ExecDecision::Allow
@@ -3673,6 +3733,22 @@ fn destination_is_a_directory(cwd: &Path, operand: &[u8]) -> bool {
         cwd.join(raw)
     };
     joined.is_dir()
+}
+
+/// Does git move into the `git mv` destination `text`, as git takes it
+/// ([`git_pathspec_text`])? git looks at it with `lstat`: only a directory,
+/// not a link to one, is moved into. `Err` when it cannot be looked at, for a
+/// reason other than that nothing is there.
+fn git_destination_is_a_directory(text: &[u8]) -> Result<bool, String> {
+    let destination = PathBuf::from(os_string_from_bytes(text));
+    match destination.symlink_metadata() {
+        Ok(metadata) => Ok(metadata.is_dir()),
+        Err(error) if lstat_found_nothing(&error) => Ok(false),
+        Err(_) => Err(format!(
+            "the destination {} cannot be looked at, so where git moves to cannot be judged",
+            destination.display()
+        )),
+    }
 }
 
 /// The final component of `path`, or `None` when there is none (`/`, `..`).
@@ -8192,6 +8268,127 @@ mod tests {
             failures.len(),
             rows.len(),
             failures.join("\n")
+        );
+    }
+
+    /// git takes a `git mv` destination as text with `lstat`: a link to a
+    /// directory is replaced (with `-f`), not moved into, where `mv` follows
+    /// it, and a destination written through a link and `..` is where its
+    /// text says, where `mv` goes through the link. Both shapes are judged:
+    /// where the source lands and what is replaced.
+    #[test]
+    fn a_git_mv_onto_a_link_to_a_directory_is_judged_in_both_shapes() {
+        let session = move_tree();
+        let tree = &session.tree;
+        let workspace = &tree.workspace;
+        let report = tree.home.join("Documents").join("report.pdf").display().to_string();
+        // A link inside the workspace's mount point to a workspace directory,
+        // one in the workspace itself, and one outside the writable set.
+        std::os::unix::fs::symlink(workspace.join("build"), tree.mount.join("to-build"))
+            .expect("a link in the mount");
+        std::os::unix::fs::symlink(workspace.join("build"), workspace.join("to-build"))
+            .expect("a link in the workspace");
+        std::os::unix::fs::symlink(workspace.join("build"), tree.foreign.join("to-build"))
+            .expect("a link outside the writable set");
+
+        check_rows(
+            &session.policy,
+            &[
+                row(
+                    "a source from outside onto a link in the mount: git replaces the link there",
+                    "git",
+                    &["git", "mv", "-f", &report, "mnt/to-build"],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "a destination link outside the writable set, which git replaces",
+                    "git",
+                    &["git", "mv", "-f", "build.log", "../foreign/to-build"],
+                    workspace,
+                    Expect::Deny(OUTSIDE_WRITABLE),
+                ),
+                row(
+                    "a source from outside onto a workspace link: both shapes land in it",
+                    "git",
+                    &["git", "mv", "-f", &report, "to-build"],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "a workspace file onto the link in the mount",
+                    "git",
+                    &["git", "mv", "-f", "build.log", "mnt/to-build"],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "mv follows the link, and moves into the workspace directory",
+                    "mv",
+                    &["mv", &report, "mnt/to-build"],
+                    workspace,
+                    Expect::Allow,
+                ),
+            ],
+        );
+
+        const CANARY: &str = "the session's enforcement-self-test canary";
+        // `up` leads to `deep/z`, so `up/../q` is `deep/q` to the system and
+        // `q` to git. git moves into `q` where it is a directory (and
+        // replaces `q/c`), and replaces `r` where `deep/r` is a directory.
+        fs::create_dir_all(workspace.join("from")).expect("from");
+        fs::write(workspace.join("from").join("c"), b"x").expect("from/c");
+        fs::create_dir_all(workspace.join("deep").join("z")).expect("deep/z");
+        fs::create_dir_all(workspace.join("deep").join("r")).expect("deep/r");
+        std::os::unix::fs::symlink("deep/z", workspace.join("up")).expect("up");
+        fs::create_dir_all(workspace.join("q")).expect("q");
+        fs::write(workspace.join("q").join("c"), b"canary").expect("q/c");
+        fs::write(workspace.join("r"), b"canary").expect("r");
+        let too_long = format!("up/../{}", "t".repeat(300));
+        let policy = session
+            .policy
+            .clone()
+            .with_canary(workspace.join("q").join("c"))
+            .with_canary(workspace.join("r"));
+        check_rows(
+            &policy,
+            &[
+                row(
+                    "nothing at the system's path, a directory at git's: git moves into it",
+                    "git",
+                    &["git", "mv", "-f", "from/c", "up/../q"],
+                    workspace,
+                    Expect::Deny(CANARY),
+                ),
+                row(
+                    "a directory at the system's path, a file at git's: git replaces it",
+                    "git",
+                    &["git", "mv", "-f", "from/c", "up/../r"],
+                    workspace,
+                    Expect::Deny(CANARY),
+                ),
+                row(
+                    "a destination git cannot look at",
+                    "git",
+                    &["git", "mv", "-f", "from/c", &too_long],
+                    workspace,
+                    Expect::Deny("cannot be looked at"),
+                ),
+                row(
+                    "a destination beneath a file, where nothing can be",
+                    "git",
+                    &["git", "mv", "-f", "from/c", "r/c"],
+                    workspace,
+                    Expect::Allow,
+                ),
+                row(
+                    "nothing at either path",
+                    "git",
+                    &["git", "mv", "-f", "from/c", "up/../t"],
+                    workspace,
+                    Expect::Allow,
+                ),
+            ],
         );
     }
 

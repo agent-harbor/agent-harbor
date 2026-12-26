@@ -779,7 +779,15 @@ from the directory the `-C`s lead to. Their operands are judged as `rm` and
 `mv` operands, taken from that directory when it is inside the tree and from
 the tree's top otherwise: every `git rm` pathspec as a removal target, every
 `git mv` source as a move source, landing as an `mv` source does, and the
-`git mv` destination as a `mv` destination. git joins the directory it runs
+`git mv` destination as a `mv` destination. git takes the destination as
+text, joined and normalized without following a link, with `lstat`: it moves
+into a directory there and otherwise replaces what is there with `-f`, a
+link to a directory included (git 2.56, measured), where `mv` follows every
+link, also one before a `..`. Where the two shapes differ, both are judged:
+the source lands in the workspace only where both put it, and what git
+replaces or creates at the destination's text is judged as well. A
+destination git cannot look at, for a reason other than that nothing is
+there, is refused. git joins the directory it runs
 in and a pathspec as text and normalizes the result without following a
 link, so a link in the tree with `..` after it (`l/../x`) names one path to
 the kernel and another to git: every `git clean`, `git rm` and `git mv`
