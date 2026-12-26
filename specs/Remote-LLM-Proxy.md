@@ -479,9 +479,10 @@ a provider nor a backend:
 
 Because a session key is then a credential, `/prepare-session` under a token
 mode refuses a key estimated below 128 bits `400` `session_key_too_weak`:
-a hexadecimal key, or the hexadecimal body after a fixed prefix of
-lowercase words ending in `-` or `_` (`sk-session-<32 hex digits>`), counts
-4 bits a digit and nothing for the prefix; any other key counts its length
+a key whose groups (split at `-`, `_`, `.`, `:`, `/`) are hexadecimal
+digits in any case after any leading letters-only groups
+(`sk-session-<32 hex digits>`, `SK_SESSION_<HEX>`, a dashed UUID) counts 4
+bits a digit and nothing for the prefix or the separators; any other key counts its length
 times the bits of the alphabet its characters come from (lowercase,
 uppercase, digits, other); a key (or body) of fewer than 10 distinct
 characters counts zero. It refuses short, small-alphabet and repetitive
@@ -498,17 +499,31 @@ A prepared session expires once unused for `--session-idle-timeout <SECONDS>`
 prepared, however busy; `/prepare-session` answers with that upper bound as
 `expires_at`. Its next lookup finds it expired, and a sweep every half of the
 shorter limit (at most hourly) removes it even when nobody asks for it again
-(INFO `llm_proxy_sessions_expired`).
+(INFO `llm_proxy_sessions_expired`). Either limit is at most a hundred years
+(3,155,760,000 seconds); a larger value on the command line is a start
+failure naming the flag, and one in a configuration file is taken as that
+bound, so `expires_at` is always a date.
+
+A request the gate admitted by a prepared session's key carries that
+session with it into routing, also into the task of its WebSocket
+connection or Cursor stream: it is refused once that session is gone, even
+when the proxy no longer remembers its key as ended.
 
 The proxy remembers the keys of ended and expired sessions (by SHA-256
-digest, for the maximum lifetime, or until the key is prepared again). A
-request routed by such a key is refused, wherever it is in its life: a body
-that finishes arriving after its session ended, each round of a multi-round
-Cursor `RunSSE` turn, and each WebSocket turn, including one on a connection
-upgraded just after the session ended. Such a request reaches no local
-backend and no provider: it is never served with the proxy's own provider
-key. The session manager takes its locks in one documented order, so
-concurrent prepares, lookups, ends and sweeps cannot deadlock.
+digest, for the maximum lifetime, or until the key is prepared again; at
+most 65,536 of them, the oldest given up first). A request routed by such a
+key is refused, wherever it is in its life: a body that finishes arriving
+after its session ended, each round of a multi-round Cursor `RunSSE` turn,
+and each WebSocket turn. A Responses WebSocket upgrade or a Cursor `RunSSE`
+turn that names such a key is refused `401` (`session_ended`) before the
+protocol switch or the stream. Such a request reaches no local backend and no
+provider: it is never served with the proxy's own provider key.
+
+This holds on every listener, an open loopback proxy without
+`--client-auth` included. At a provider, a session's requests use only the
+provider and key of that session. The session manager takes its locks in one
+documented order, so concurrent prepares, lookups, ends and sweeps cannot
+deadlock.
 
 Every header value carrying a client token the request presented is removed
 before the request is routed, in whatever header and however many times it

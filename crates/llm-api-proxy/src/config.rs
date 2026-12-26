@@ -185,6 +185,10 @@ pub struct ServerConfig {
     pub session_max_lifetime_seconds: u64,
 }
 
+/// A hundred years (of 365.25 days): the longest idle timeout or maximum
+/// lifetime a session may have, so its `expires_at` stays a date.
+pub const MAX_SESSION_LIMIT_SECONDS: u64 = 3_155_760_000;
+
 /// Thirty days: no prepared session lives longer, however busy.
 pub const DEFAULT_SESSION_MAX_LIFETIME_SECONDS: u64 = 30 * 24 * 60 * 60;
 

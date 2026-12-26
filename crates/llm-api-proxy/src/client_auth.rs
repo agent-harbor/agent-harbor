@@ -397,9 +397,10 @@ pub const SESSION_KEY_TOO_WEAK: &str = "session_key_too_weak";
 /// repetitive key (fewer than [`MIN_SESSION_KEY_DISTINCT_CHARACTERS`]
 /// distinct characters):
 ///
-/// - a hexadecimal key, or the hexadecimal body after a fixed prefix of
-///   lowercase words and `-`/`_` (the launcher's `sk-session-<32 hex
-///   digits>`), counts 4 bits a digit and nothing for the prefix;
+/// - a key whose groups (split at `-`, `_`, `.`, `:` and `/`) are, after
+///   any leading groups of letters only (a fixed prefix such as the
+///   launcher's `sk-session-`, in any case), hexadecimal digits in any case
+///   counts 4 bits a digit and nothing for the prefix or the separators;
 /// - any other key counts its length times the bits of the alphabet its
 ///   characters are drawn from (lowercase 26, uppercase 26, digits 10,
 ///   anything else 33).
@@ -408,13 +409,12 @@ pub const SESSION_KEY_TOO_WEAK: &str = "session_key_too_weak";
 /// refuses short, small-alphabet and repetitive keys, not a measure of
 /// randomness.
 pub fn session_key_strength_bits(key: &str) -> f64 {
-    let body = hexadecimal_body(key).unwrap_or(key);
-    if !body.is_empty() && body.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        let distinct = body.bytes().collect::<std::collections::BTreeSet<_>>().len();
+    if let Some(digits) = hexadecimal_digits(key) {
+        let distinct = digits.bytes().collect::<std::collections::BTreeSet<_>>().len();
         if distinct < MIN_SESSION_KEY_DISTINCT_CHARACTERS {
             return 0.0;
         }
-        return body.len() as f64 * 4.0;
+        return digits.len() as f64 * 4.0;
     }
     let (mut lower, mut upper, mut digit, mut other) = (false, false, false, false);
     let mut distinct = std::collections::BTreeSet::new();
@@ -439,16 +439,27 @@ pub fn session_key_strength_bits(key: &str) -> f64 {
     f64::from(length) * f64::from(alphabet).log2()
 }
 
-/// The hexadecimal digits at the end of `key` when all before them is a
-/// fixed prefix of lowercase words ending in `-` or `_` (`sk-session-`).
-fn hexadecimal_body(key: &str) -> Option<&str> {
-    let digits = key.bytes().rev().take_while(u8::is_ascii_hexdigit).count();
-    let (prefix, body) = key.split_at(key.len() - digits);
-    let word_prefix = prefix.ends_with(['-', '_'])
-        && prefix
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte == b'-' || byte == b'_');
-    word_prefix.then_some(body)
+/// The hexadecimal digits of `key`, lowercased and without separators, when
+/// its groups after any leading letters-only groups are all hexadecimal
+/// (`sk-session-<hex>`, `SK_SESSION_<HEX>`, a dashed UUID, mixed case); a key
+/// of letters-only groups counts as hexadecimal when all its letters are.
+fn hexadecimal_digits(key: &str) -> Option<String> {
+    let groups = key
+        .split(['-', '_', '.', ':', '/'])
+        .filter(|group| !group.is_empty())
+        .collect::<Vec<_>>();
+    let words = groups
+        .iter()
+        .take_while(|group| group.bytes().all(|byte| byte.is_ascii_alphabetic()))
+        .count();
+    let body = if words == groups.len() {
+        &groups[..]
+    } else {
+        &groups[words..]
+    };
+    let hexadecimal = !body.is_empty()
+        && body.iter().all(|group| group.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    hexadecimal.then(|| body.concat().to_ascii_lowercase())
 }
 
 /// Whether `key` is strong enough to be a prepared session's key under a
@@ -540,8 +551,10 @@ pub async fn require_client_credential(
             if let Some(key) = admitted {
                 tracing::debug!("admitted a client by its prepared session's key");
                 request.headers_mut().remove(header::PROXY_AUTHORIZATION);
-                request.extensions_mut().insert(AdmittedSessionKey(key));
-                return next.run(request).await;
+                request.extensions_mut().insert(AdmittedSessionKey(key.clone()));
+                // Routing then fails closed if this session is gone by the
+                // time the request is routed, however late that is.
+                return crate::proxy::with_admitted_session(Some(key), next.run(request)).await;
             }
             // Without `ConnectInfo` (a router served without it, as in unit
             // tests) the peer is unknown; the unspecified address says so.
@@ -872,6 +885,51 @@ mod tests {
             session_key_strength_bits(&format!("sk-session-{hex32}")),
             128.0
         );
+    }
+
+    #[test]
+    fn decorated_hexadecimal_keys_still_count_four_bits_a_digit() {
+        let hex32 = "3f9c2a7be14d4c0e9a51d2b6f08e7c3a";
+        let hex31 = &hex32[..31];
+        let dashed = |hex: &str| {
+            hex.as_bytes()
+                .chunks(4)
+                .map(|chunk| std::str::from_utf8(chunk).expect("ascii"))
+                .collect::<Vec<_>>()
+                .join("-")
+        };
+        let mixed = |hex: &str| {
+            hex.chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    if i % 2 == 0 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect::<String>()
+        };
+        for weak in [
+            format!("SK-SESSION-{hex31}"),
+            format!("Sk-Session-{}", hex31.to_uppercase()),
+            format!("sk-session-{}", mixed(hex31)),
+            mixed(hex31),
+            dashed(hex31),
+            format!("sk.session:{}", dashed(hex31)),
+            format!("SK_SESSION_{}", dashed(&mixed(hex31))),
+        ] {
+            assert!(!is_strong_session_key(&weak), "{weak:?} accepted");
+        }
+        for strong in [
+            format!("SK-SESSION-{hex32}"),
+            mixed(hex32),
+            dashed(hex32),
+            "3f9c2a7b-e14d-4c0e-9a51-d2b6f08e7c3a".to_string(),
+        ] {
+            assert!(is_strong_session_key(&strong), "{strong:?} refused");
+            assert_eq!(session_key_strength_bits(&strong), 128.0, "{strong:?}");
+        }
     }
 
     #[test]

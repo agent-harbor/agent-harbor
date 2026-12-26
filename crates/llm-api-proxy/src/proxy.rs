@@ -1555,6 +1555,40 @@ pub struct SessionInfo {
     pub prepared_at: Instant,
 }
 
+tokio::task_local! {
+    /// The key of the prepared session that admitted the request being
+    /// served (the client gate sets it), so its routing fails closed when that
+    /// session is gone, whatever the session manager still remembers.
+    static ADMITTED_SESSION: String;
+}
+
+/// Run `future` as serving a request the prepared session `key` admitted
+/// ([`admitted_session`]); with `None`, as serving no such request.
+pub async fn with_admitted_session<F: std::future::Future>(
+    key: Option<String>,
+    future: F,
+) -> F::Output {
+    match key {
+        Some(key) => ADMITTED_SESSION.scope(key, future).await,
+        None => future.await,
+    }
+}
+
+/// The key of the prepared session that admitted the request this task
+/// serves, if one did ([`with_admitted_session`]). A handler that hands its
+/// request to another task carries it there.
+pub fn admitted_session() -> Option<String> {
+    ADMITTED_SESSION.try_with(Clone::clone).ok()
+}
+
+/// The error of a request routed by a session that has ended or expired.
+fn session_ended_error() -> Error {
+    Error::Authentication {
+        message: "the session this request names has ended or expired; prepare a new session"
+            .to_string(),
+    }
+}
+
 /// What the session manager knows of a key.
 #[derive(Debug, Clone)]
 pub enum SessionLookup {
@@ -1566,6 +1600,12 @@ pub enum SessionLookup {
     /// The key never named a session (or its record has aged out).
     Unknown,
 }
+
+/// The most ended keys the session manager records. Past it, keys older
+/// than the maximum lifetime go first, then the oldest, so the record stays
+/// bounded however fast sessions are prepared and ended. A key given up this
+/// way is no longer told apart from one that never named a session.
+pub const MAX_ENDED_SESSION_KEYS: usize = 65_536;
 
 /// Session manager for dynamic routing configurations
 ///
@@ -1584,7 +1624,8 @@ pub struct SessionManager {
     config_cache: RwLock<HashMap<u64, (SessionConfig, AtomicU32)>>,
     /// The SHA-256 digests of keys whose session ended or expired, with when:
     /// a request such a key routes is refused. Kept for the maximum
-    /// lifetime, longer than any request a live session admitted.
+    /// lifetime, longer than any request a live session admitted, and never
+    /// more than [`MAX_ENDED_SESSION_KEYS`] of them.
     ended: RwLock<HashMap<String, Instant>>,
     /// How long a session may stay unused before it expires.
     session_timeout: Duration,
@@ -1640,9 +1681,26 @@ impl SessionManager {
             || session.prepared_at.elapsed() > self.max_lifetime
     }
 
-    /// Record that the session `api_key` named has ended or expired.
-    fn record_ended(ended: &mut HashMap<String, Instant>, api_key: &str) {
+    /// Record that the session `api_key` named has ended or expired, keeping
+    /// the record within [`MAX_ENDED_SESSION_KEYS`]: past it, entries older
+    /// than the maximum lifetime are dropped, then the oldest, down to seven
+    /// eighths of the cap so a full record is not pruned on every end.
+    fn record_ended(&self, ended: &mut HashMap<String, Instant>, api_key: &str) {
         ended.insert(crate::admin::sha256_hex(api_key), Instant::now());
+        if ended.len() <= MAX_ENDED_SESSION_KEYS {
+            return;
+        }
+        let max_lifetime = self.max_lifetime;
+        ended.retain(|_, at| at.elapsed() <= max_lifetime);
+        if ended.len() <= MAX_ENDED_SESSION_KEYS {
+            return;
+        }
+        let keep = MAX_ENDED_SESSION_KEYS - MAX_ENDED_SESSION_KEYS / 8;
+        let mut by_age = ended.iter().map(|(digest, at)| (*at, digest.clone())).collect::<Vec<_>>();
+        by_age.sort_unstable_by_key(|(at, _)| *at);
+        for (_, digest) in by_age.into_iter().take(ended.len() - keep) {
+            ended.remove(&digest);
+        }
     }
 
     /// Remove sessions unused for longer than the idle timeout every
@@ -1860,7 +1918,7 @@ impl SessionManager {
             let config_hash = session_info.config_hash;
             sessions.remove(api_key);
             Self::release_config(&mut config_cache, config_hash);
-            Self::record_ended(&mut *self.ended.write().await, api_key);
+            self.record_ended(&mut *self.ended.write().await, api_key);
             tracing::info!(
                 event = "llm_proxy_sessions_expired",
                 count = 1,
@@ -2300,7 +2358,7 @@ impl SessionManager {
         if let Some(session_info) = sessions.remove(api_key) {
             let mut config_cache = self.config_cache.write().await;
             Self::release_config(&mut config_cache, session_info.config_hash);
-            Self::record_ended(&mut *self.ended.write().await, api_key);
+            self.record_ended(&mut *self.ended.write().await, api_key);
         }
         Ok(())
     }
@@ -2332,7 +2390,7 @@ impl SessionManager {
         for api_key in expired_sessions {
             if let Some(session_info) = sessions.remove(&api_key) {
                 Self::release_config(&mut config_cache, session_info.config_hash);
-                Self::record_ended(&mut ended, &api_key);
+                self.record_ended(&mut ended, &api_key);
             }
         }
         let max_lifetime = self.max_lifetime;
@@ -2849,9 +2907,13 @@ impl LlmApiProxy {
         let metrics = Arc::new(MetricsCollector::new().await?);
         let session_manager = {
             let server = &config.read().await.server;
+            // A configuration file is bounded like the command line.
+            let limit = |seconds: u64| {
+                Duration::from_secs(seconds.min(crate::config::MAX_SESSION_LIMIT_SECONDS))
+            };
             Arc::new(SessionManager::with_limits(
-                Duration::from_secs(server.session_idle_timeout_seconds),
-                Duration::from_secs(server.session_max_lifetime_seconds),
+                limit(server.session_idle_timeout_seconds),
+                limit(server.session_max_lifetime_seconds),
             ))
         };
 
@@ -5835,20 +5897,32 @@ impl LlmApiProxy {
         self.session_manager.max_lifetime()
     }
 
+    /// What `api_key` names ([`SessionManager::lookup`]): a use of a live
+    /// session, [`SessionLookup::Ended`] for an ended or expired one.
+    pub async fn session_lookup(&self, api_key: &str) -> SessionLookup {
+        self.session_manager.lookup(api_key).await
+    }
+
     /// Refuse a request routed by the key of a session that has ended or
     /// expired, so it is never served with the proxy's own configuration.
+    /// A request a prepared session admitted ([`admitted_session`]) needs
+    /// that session live, even once its ended key is no longer remembered.
     async fn refuse_ended_session(&self, api_key: Option<&str>) -> Result<Option<SessionConfig>> {
+        if let Some(admitted) = admitted_session() {
+            if !matches!(
+                self.session_manager.lookup(&admitted).await,
+                SessionLookup::Live(_)
+            ) {
+                return Err(session_ended_error());
+            }
+        }
         let Some(api_key) = api_key else {
             return Ok(None);
         };
         match self.session_manager.lookup(api_key).await {
             SessionLookup::Live(config) => Ok(Some(*config)),
             SessionLookup::Unknown => Ok(None),
-            SessionLookup::Ended => Err(Error::Authentication {
-                message: "the session this request names has ended or expired; prepare a new \
-                          session"
-                    .to_string(),
-            }),
+            SessionLookup::Ended => Err(session_ended_error()),
         }
     }
 
@@ -7381,6 +7455,33 @@ mod tests {
             manager.lookup("ended-session-key").await,
             SessionLookup::Live(_)
         ));
+    }
+
+    /// The record of ended keys stays bounded however fast sessions are
+    /// prepared and ended: at most 65,536 entries, the oldest given up first.
+    #[tokio::test]
+    async fn the_ended_key_record_stays_bounded() {
+        let manager = SessionManager::new();
+        for cycle in 0..(65_536 + 512) {
+            let key = format!("sk-session-cycled-{cycle:032x}");
+            manager
+                .prepare_session(
+                    key.clone(),
+                    vec![idle_test_provider()],
+                    vec![],
+                    "anthropic".to_string(),
+                )
+                .await
+                .expect("prepare");
+            manager.end_session(&key).await.expect("end");
+        }
+        let held = manager.ended.read().await.len();
+        assert!(held <= 65_536, "the ended-key record holds {held} entries");
+        let newest = format!("sk-session-cycled-{:032x}", 65_536 + 511);
+        assert!(
+            matches!(manager.lookup(&newest).await, SessionLookup::Ended),
+            "the most recently ended key is still recorded"
+        );
     }
 
     /// The reaper removes an idle session nobody looks up again.

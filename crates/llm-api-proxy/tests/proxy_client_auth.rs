@@ -1185,3 +1185,73 @@ async fn a_busy_prepared_session_ends_at_its_maximum_lifetime() {
         format!("the session is no longer held ({held:?})"),
     );
 }
+
+/// A session lifetime or idle timeout beyond any date the proxy can name is
+/// refused at start, naming the flag; the longest one accepted (a hundred
+/// years) prepares sessions whose `expires_at` lies that far ahead.
+#[tokio::test]
+async fn an_unrepresentable_session_lifetime_is_refused_and_the_longest_is_served() {
+    let mut log = TestLog::new("unrepresentable_session_lifetime");
+    let backend = RecordingBackend::start().await;
+    for flag in ["--session-max-lifetime", "--session-idle-timeout"] {
+        let work = tempfile::tempdir().expect("tempdir");
+        let hashes = write_client_hashes(work.path());
+        let mut args = client_auth_args(format!("token-hashes:{}", hashes.display()));
+        args.extend([
+            "--backends".to_string(),
+            backend.url.clone(),
+            flag.to_string(),
+            "10000000000000".to_string(),
+        ]);
+        if let Some(proxy) = ForwardingProxy::try_start(work.path(), &args).await {
+            let prepared = proxy
+                .send(&authenticated_prepare(
+                    "sk-session-9d2e6b1f4a8c0735e2b9d6f1a4c8e037",
+                ))
+                .await;
+            log.fail(format!(
+                "{flag} 10000000000000 started; /prepare-session answered {} {}",
+                prepared.status,
+                prepared.body_text()
+            ));
+        }
+        let logged = logged_in(work.path());
+        log.line(format!("{flag}: {logged}"));
+        log.check(logged.contains(flag), format!("the refusal names {flag}"));
+    }
+
+    let work = tempfile::tempdir().expect("tempdir");
+    let hashes = write_client_hashes(work.path());
+    let mut args = client_auth_args(format!("token-hashes:{}", hashes.display()));
+    args.extend([
+        "--backends".to_string(),
+        backend.url.clone(),
+        "--session-max-lifetime".to_string(),
+        "3155760000".to_string(),
+    ]);
+    let proxy = ForwardingProxy::start(&mut log, work.path(), &args).await;
+    proxy.wait_for_backend(&mut log).await;
+    let prepared = proxy
+        .send(&authenticated_prepare(
+            "sk-session-5a8d1c4f7b2e0963a5d8c1f4b7e20a96",
+        ))
+        .await;
+    log.line(format!(
+        "prepare: {} {}",
+        prepared.status,
+        prepared.body_text()
+    ));
+    log.check(
+        prepared.status == 200,
+        "the longest lifetime prepares a session",
+    );
+    let answer: serde_json::Value = serde_json::from_slice(&prepared.body).unwrap_or_default();
+    let years = answer["expires_at"]
+        .as_str()
+        .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+        .map(|at| (at.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_days() / 365);
+    log.check(
+        years.is_some_and(|years| (99..=100).contains(&years)),
+        format!("expires_at lies a hundred years ahead ({years:?} years)"),
+    );
+}

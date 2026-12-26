@@ -17,6 +17,13 @@ view of the same history going forward.
   and WebSockets last as long as they need. Over HTTP/1.1, `/health`, the
   admin routes and every refused request answer `connection: close`. See
   [Remote LLM Proxy](specs/Remote-LLM-Proxy.md#forwarding-proxy-listener-bounds).
+- **The LLM proxy refuses the key of an ended session.** `llm-api-proxy proxy`
+  refuses a request, a Responses WebSocket upgrade or a Cursor `RunSSE` turn
+  that names a prepared session which has ended or expired
+  (`--session-idle-timeout`, and the new `--session-max-lifetime`, default
+  thirty days), on an open loopback proxy without `--client-auth` too;
+  prepare a new session instead. At a provider, a session's requests use only
+  the provider and key of that session.
 - **Run at startup is now a setting.** Installing Agent Harbor registers the
   per-user startup service. That service starts the daemon at login only
   when `daemon.autostart` is `true` (`ah server autostart enable`), and
