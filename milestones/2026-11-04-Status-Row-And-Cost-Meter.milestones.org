@@ -551,7 +551,7 @@
     - test_name: an_oversized_usage_object_reaches_the_hub_with_its_counts_and_price
       file: crates/llm-api-proxy/tests/usage_feed_bounds.rs
       description: The real forwarder posts to the real hub records built by =usage_event= from a usage object over 16 KiB. Each reaches the session's event stream with every count of the provider's object and the price of the whole object (fast mode, =inference_geo= "us", a reported =cost=), and the feed counts no refused item.
-      status: pending
+      status: passing (Linux; the mutation is caught)
       allowed_mocks: none
       falsifying_mutation: usage_event returns the record without bounding it; the hub refuses it and the test fails.
       vacuity_guard: the object is asserted to be over 16 KiB, and the price of the same counts without the priced members is asserted to differ.
@@ -559,35 +559,35 @@
     - test_name: a_reduced_object_prices_as_the_whole_one
       file: crates/ah-llm-cost/src/raw_usage_tests.rs
       description: For Anthropic, OpenAI, Gemini and OpenRouter objects padded over the budget by one large member, by many small members, and inside an envelope, the reduced object is within the budget and gives the same pricing modifiers and reported cost.
-      status: pending
+      status: passing (Linux; the mutation is caught)
       allowed_mocks: none
       falsifying_mutation: a priced member is removed from the kept list.
       vacuity_guard: each case asserts that the whole object is over the budget and has at least one priced member that differs from the default.
     - test_name: a_reader_tells_a_reduced_object_from_a_whole_one
       file: crates/ah-llm-cost/src/raw_usage_tests.rs
       description: =raw_usage_reduction= returns the original size, the number of omitted members and the largest ones' names for a reduced object, and nothing for a whole one.
-      status: pending
+      status: passing (Linux; the mutation is caught)
       allowed_mocks: none
       falsifying_mutation: the reduction does not write the marker.
       vacuity_guard: the names returned are checked against the members that are really absent.
     - test_name: every_record_a_producer_builds_is_within_the_hubs_bounds
       file: crates/ah-rest-server/tests/usage_record_bounds.rs
       description: Records built with each field over its own bound (the object, the window headers by count and by bytes, each text field, a derived request id), with an object under 16 KiB whose modality details put the record over 32 KiB, and with all of them at once, from each of the three sources, pass the hub's own =validate= and keep every scalar count.
-      status: pending
+      status: passing (Linux; both mutations are caught)
       allowed_mocks: none
-      falsifying_mutation: the record-bound step is removed (the modality case fails); separately, the header step is removed.
+      falsifying_mutation: the record-bound step is removed (the first case over the record's own bound fails); separately, the header step is removed.
       vacuity_guard: the same inputs without bounding are asserted to be refused by =validate=, each naming the expected field.
     - test_name: a_record_under_the_bounds_is_unchanged
       file: crates/ah-llm-usage/src/bounds_tests.rs
       description: Ordinary records, and records with a field or the object exactly at its bound, are byte for byte what they were before bounding; bounding a bounded record changes nothing.
-      status: pending
+      status: passing (Linux; the mutation is caught)
       allowed_mocks: none
-      falsifying_mutation: the comparison with the bound is off by one, or the reduction always runs.
+      falsifying_mutation: the comparison of a text with its bound is off by one.
       vacuity_guard: one byte more than each bound does change the record.
     - test_name: a_backlog_file_with_an_oversized_record_is_delivered
       file: crates/llm-api-proxy/tests/usage_feed_bounds.rs
       description: A feed that starts with a backlog file whose record carries an object over 16 KiB, as an older proxy wrote it, delivers that record to the real hub with its counts.
-      status: pending
+      status: passing (Linux; the mutation is caught)
       allowed_mocks: none
       falsifying_mutation: the load does not bound its items.
       vacuity_guard: the file's record is asserted to be over the bound before the feed starts.
