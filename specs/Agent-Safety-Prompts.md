@@ -729,7 +729,9 @@ the tree's top otherwise: every `git rm` pathspec as a removal target, every
 in and a pathspec as text and normalizes the result without following a
 link, so a link in the tree with `..` after it (`l/../x`) names one path to
 the kernel and another to git: every `git clean`, `git rm` and `git mv`
-pathspec is judged at both.
+pathspec is judged at both. git's path is itself one the kernel walks for
+git, so it is judged as written, where it resolves as a removal target, and
+by the walk through per-process trees below.
 
 Without a `--work-tree`, which wins over it, the repository's own
 `core.worktree` may name the tree `git clean`, `git rm` and `git mv` act in; a

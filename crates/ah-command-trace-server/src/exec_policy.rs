@@ -226,7 +226,11 @@ use std::os::unix::ffi::OsStringExt;
 /// through `/proc/self`, `/proc/thread-self`, `/proc/<pid>`, `/dev/fd` or
 /// `/dev/std*` (as written or by a link on the way), and an rsync whose HOME
 /// or alias file does, move ALLOW -> DENY ([`PROCESS_TREE_REASON`]).
-pub const REMOVAL_POLICY_VERSION: u32 = 10;
+///
+/// **10 -> 11.** A git pathspec whose path as git takes it resolves, through
+/// a link on it, to a refused path, or goes through a per-process tree,
+/// moves ALLOW -> DENY.
+pub const REMOVAL_POLICY_VERSION: u32 = 11;
 
 /// Why a target is refused outright, whatever the operation.
 ///
@@ -1943,13 +1947,22 @@ const MAX_FOLLOWED_LINKS: usize = 40;
 
 /// Refuse a git pathspec that, taken from the directory git runs in (`base`,
 /// where its `-C`s lead, not the exec's working directory), goes through a
-/// per-process kernel tree ([`path_through_process_tree`]).
+/// per-process kernel tree ([`path_through_process_tree`]): as the kernel
+/// walks it, or as git takes it ([`git_pathspec_text`]), which the kernel
+/// then walks for git.
 fn git_pathspec_through_process_tree(
     op: RemovalOp,
     base: &Path,
     pathspecs: &[Vec<u8>],
 ) -> Option<ExecDecision> {
-    let pathspec = pathspecs.iter().find(|pathspec| word_through_process_tree(base, pathspec))?;
+    let as_git_takes = |pathspec: &[u8]| {
+        path_through_process_tree(&PathBuf::from(os_string_from_bytes(&git_pathspec_text(
+            base, pathspec,
+        ))))
+    };
+    let pathspec = pathspecs
+        .iter()
+        .find(|pathspec| word_through_process_tree(base, pathspec) || as_git_takes(pathspec))?;
     Some(ExecDecision::Deny {
         reason: format!(
             "{}: {} {PROCESS_TREE_REASON}",
@@ -2452,17 +2465,22 @@ pub fn resolve_removal_target(cwd: &Path, operand: &[u8]) -> Option<PathBuf> {
 /// ([`resolve_removal_target`]), and where git itself takes it. git joins the
 /// directory it runs in and the pathspec as text and normalizes the result
 /// without following a link, so `l/../x` is `x` to git wherever `l` leads.
-/// Both are judged; empty for a pathspec that names nothing.
+/// That text is then a path the kernel walks for git, so it is judged as
+/// written and where it resolves as a removal target too. Every one is
+/// judged; empty for a pathspec that names nothing.
 fn git_pathspec_targets(base: &Path, pathspec: &[u8]) -> Vec<PathBuf> {
     let Some(resolved) = resolve_removal_target(base, pathspec) else {
         return Vec::new();
     };
-    let as_text = PathBuf::from(os_string_from_bytes(&git_pathspec_text(base, pathspec)));
-    if as_text == resolved {
-        vec![resolved]
-    } else {
-        vec![resolved, as_text]
+    let text = git_pathspec_text(base, pathspec);
+    let as_text = PathBuf::from(os_string_from_bytes(&text));
+    let mut targets = vec![resolved];
+    for target in [Some(as_text), resolve_removal_target(base, &text)].into_iter().flatten() {
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
     }
+    targets
 }
 
 /// A git pathspec as git takes it: `base` and the pathspec joined as text and
@@ -7373,6 +7391,70 @@ mod tests {
         // The same pathspecs without the link are judged as before.
         assert!(judge(&["git", "rm", "-r", "a/b/../x"]).is_allow());
         assert!(judge(&["git", "clean", "-xdf", "l/x"]).is_allow());
+
+        // git's text is itself walked by the kernel for git: `l/../out/x` is
+        // `repo/out/x` to git, and the link `out` leads outside the paths the
+        // session may write, which neither the kernel's reading of the
+        // pathspec (`repo/a/out/x`) nor the text as written shows.
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).expect("outside");
+        std::os::unix::fs::symlink(&outside, repository.join("out")).expect("out");
+        assert!(
+            policy.may_write(&resolve_removal_target(&repository, b"l/../out/x").expect("kernel")),
+            "vacuous: the kernel's reading already leaves the workspace"
+        );
+        for argv in [
+            &["git", "rm", "-r", "l/../out/x"][..],
+            &["git", "clean", "-xdf", "l/../out/x"],
+            &["git", "mv", "a/b/x", "l/../out/y"],
+        ] {
+            let decision = judge(argv);
+            assert!(
+                decision.reason().is_some_and(
+                    |reason| reason.contains("outside the paths this session may write")
+                ),
+                "{argv:?}: {decision:?}"
+            );
+        }
+        // An mv source taken there and moved into the workspace is a source
+        // fetched in, as for any source; a critical one is refused.
+        let guarding = RemovalPolicy::for_workspace(&workspace).with_mount_point(outside.join("x"));
+        let decision = guarding.evaluate(&request(
+            "git",
+            &words(&["git", "mv", "l/../out/x", "a/moved"]),
+            &repository,
+        ));
+        assert!(
+            decision.reason().is_some_and(|reason| reason.contains(guarded_reason)),
+            "an mv source through git's text: {decision:?}"
+        );
+        assert!(judge(&["git", "rm", "-r", "out-not/../a/x"]).is_allow());
+
+        // Inside the writable set, a guarded path reached only where git's text
+        // resolves: `l/../self/m` is `repo/self/m` to git, and `self` leads back
+        // to `repo`, so git removes the mount point `repo/m`. Neither the
+        // kernel's reading of the pathspec nor the text as written is guarded.
+        std::os::unix::fs::symlink(&repository, repository.join("self")).expect("self");
+        assert_eq!(
+            resolve_removal_target(&repository, b"l/../self/m"),
+            Some(repository.join("a/self/m")),
+            "vacuous: the kernel's reading reaches the guarded path"
+        );
+        assert!(
+            policy.criticality(&repository.join("self/m")).is_none(),
+            "vacuous: the text as written is itself guarded"
+        );
+        for argv in [
+            &["git", "rm", "-r", "l/../self/m"][..],
+            &["git", "clean", "-xdf", "l/../self/m"],
+            &["git", "mv", "a/b/x", "l/../self/m"],
+        ] {
+            let decision = judge(argv);
+            assert!(
+                decision.reason().is_some_and(|reason| reason.contains(guarded_reason)),
+                "{argv:?} through git's text resolved: {decision:?}"
+            );
+        }
     }
 
     /// The files the policy reads are resolved, then opened without following
@@ -7609,6 +7691,33 @@ mod tests {
             ]),
             &base,
         );
+        // A link reached only as git takes the pathspec: the kernel's reading
+        // of `away/../held/marker` passes through `away`'s target and stays
+        // in the workspace; git's text is `<workspace>/held/marker`.
+        fs::create_dir_all(workspace.join("elsewhere/deep")).expect("elsewhere");
+        std::os::unix::fs::symlink(workspace.join("elsewhere/deep"), workspace.join("away"))
+            .expect("away");
+        for (name, argv) in [
+            ("git rm", &["git", "rm", "-r", "away/../held/marker"][..]),
+            (
+                "git clean",
+                &["git", "clean", "-xdf", "away/../held/marker"],
+            ),
+            (
+                "a git mv source",
+                &["git", "mv", "away/../held/marker", "moved"],
+            ),
+            (
+                "a git mv destination",
+                &["git", "mv", "marker/inner", "away/../held/marker"],
+            ),
+        ] {
+            refused(
+                &format!("{name} through git's text"),
+                &words(argv),
+                &workspace,
+            );
+        }
         // A `.git` that is a link into such a tree.
         let dot_link = workspace.join("dot-link");
         fs::create_dir(&dot_link).expect("dot-link");
