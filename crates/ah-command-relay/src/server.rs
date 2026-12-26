@@ -58,6 +58,10 @@ pub struct Detachment {
     pub command_pid: u32,
     /// The keeper's pid (the command's parent).
     pub keeper_pid: u32,
+    /// The command's start, as pinned when its keeper registered it, while it
+    /// was still the keeper's child. The caller holds the command by it: a
+    /// pid reused since names another process.
+    pub command_start: u64,
     /// What `fds` are.
     pub io: DetachedIo,
     /// The command's I/O ([`DetachedIo`] order).
@@ -76,6 +80,10 @@ pub enum TakeoverRefused {
     /// Another takeover of the same command is in progress.
     #[error("a takeover of pid {0} is already in progress")]
     InProgress(u32),
+    /// The pid no longer names the command its keeper registered: the
+    /// command ended and the pid may now be another process's.
+    #[error("pid {0} no longer names the command that was registered")]
+    Replaced(u32),
     /// The keeper refused (the command ended, its relay is gone, the agent is
     /// not reading its output).
     #[error("the keeper refused: {0}")]
@@ -265,6 +273,20 @@ impl TakeoverServer {
             .cloned()
             .ok_or(TakeoverRefused::NotRegistered(command_pid))?;
         let _busy = link.busy.try_lock().map_err(|_| TakeoverRefused::InProgress(command_pid))?;
+        // The command is the process that started at the start pinned when
+        // its keeper registered it, under the pid asked for. A registration
+        // outlives its command when the keeper does not report the end, so the
+        // pid may since have gone to another process: that one is never asked
+        // for, frozen, moved or adopted. `prepare` gets the start too, and
+        // holds the tree by it.
+        let (registered_pid, start) =
+            link.command_identity().ok_or(TakeoverRefused::NotRegistered(command_pid))?;
+        if registered_pid != command_pid {
+            return Err(TakeoverRefused::NotRegistered(command_pid));
+        }
+        if ah_proc_contain::walk::start_time(command_pid as i32) != Some(start) {
+            return Err(TakeoverRefused::Replaced(command_pid));
+        }
         let (sender, replies) = mpsc::channel();
         *link.waiter.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sender);
         let result = run_takeover(&link, command_pid, &replies, prepare);
@@ -531,11 +553,38 @@ fn handle(
             terminal,
         } => {
             reader.discard_fds();
+            // A keeper's connection carries one command: the identity a link
+            // holds is the one its takeovers and its end act on, so it is
+            // never replaced.
+            if lock(&link.started).is_some() {
+                warn!(
+                    component = "ah-command-relay",
+                    operation = "takeover_server",
+                    keeper_pid,
+                    command_pid,
+                    "a keeper registered a second command on one connection; closing it"
+                );
+                return false;
+            }
             let relay = *lock(&link.relay_pid);
-            let verified = relay.is_some()
-                && parent_of(keeper_pid) == relay
-                && parent_of(command_pid) == Some(keeper_pid);
-            if !verified {
+            // Each process is read once, its parent and its start together,
+            // and the keeper again after the command: the command's parent is
+            // then the keeper that was checked, and the start pinned is that
+            // of the process whose parent was checked.
+            let keeper = running(keeper_pid);
+            let command = running(command_pid);
+            let keeper_after = running(keeper_pid);
+            let pinned = match (relay, keeper, command, keeper_after) {
+                (Some(relay), Some(keeper), Some(command), Some(after))
+                    if keeper.parent == relay
+                        && command.parent == keeper_pid
+                        && after.start == keeper.start =>
+                {
+                    Some(command.start)
+                }
+                _ => None,
+            };
+            let Some(start) = pinned else {
                 warn!(
                     component = "ah-command-relay",
                     operation = "takeover_server",
@@ -544,10 +593,9 @@ fn handle(
                     "a relay registered a command that is not its keeper's child; ignoring it"
                 );
                 return false;
-            }
+            };
             // Pinned here, while the command is still its keeper's child and
             // its pid cannot have been reused.
-            let start = ah_proc_contain::walk::start_time(command_pid as i32).unwrap_or(0);
             *lock(&link.started) = Some((keeper_pid, command_pid, start));
             lock(&shared.commands).insert(command_pid, Arc::clone(link));
             debug!(
@@ -562,7 +610,7 @@ fn handle(
         }
         KeeperMessage::Detached { io, tail } => {
             let fds = reader.take_fds(io.fd_count());
-            let Some((keeper_pid, command_pid, _)) = *lock(&link.started) else {
+            let Some((keeper_pid, command_pid, command_start)) = *lock(&link.started) else {
                 return false;
             };
             if fds.len() != io.fd_count() {
@@ -577,6 +625,7 @@ fn handle(
             let detachment = Detachment {
                 command_pid,
                 keeper_pid,
+                command_start,
                 io,
                 fds,
                 tail,
@@ -793,6 +842,24 @@ fn peer_uid(socket: RawFd) -> Option<u32> {
     }
 }
 
+/// A running process's parent and start, read together.
+#[derive(Debug, Clone, Copy)]
+struct Running {
+    parent: u32,
+    start: u64,
+}
+
+/// What one read of `pid`'s state shows, if it is running (not a zombie).
+fn running(pid: u32) -> Option<Running> {
+    match ah_proc_contain::walk::probe(i32::try_from(pid).ok()?) {
+        ah_proc_contain::walk::Probe::Live(stat) if !stat.zombie => Some(Running {
+            parent: u32::try_from(stat.ppid).ok()?,
+            start: stat.start,
+        }),
+        _ => None,
+    }
+}
+
 /// The parent of `pid`, if it can be read.
 #[must_use]
 pub fn parent_of(pid: u32) -> Option<u32> {
@@ -894,5 +961,254 @@ mod tests {
             Err(TakeoverRefused::NotRegistered(1))
         ));
         assert_eq!(parent_of(me), Some(std::os::unix::process::parent_id()));
+    }
+
+    /// A keeper (this process's child, `sh`) and its command (the keeper's
+    /// child, `sleep`): (keeper, command pid).
+    fn spawn_keeper() -> (std::process::Child, u32) {
+        use std::io::BufRead;
+        let mut keeper = std::process::Command::new("sh")
+            .args(["-c", "sleep 300 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn a keeper");
+        let mut line = String::new();
+        std::io::BufReader::new(keeper.stdout.take().expect("stdout"))
+            .read_line(&mut line)
+            .expect("the command's pid");
+        (keeper, line.trim().parse().expect("a pid"))
+    }
+
+    /// One keeper's connection registers one command: a second `Started` on
+    /// it is refused and closes the connection, so the identity a link's
+    /// takeovers and its end act on is never replaced. The second command is
+    /// never registered, and the first is forgotten with the link.
+    ///
+    /// Mutation: without the once-per-link refusal the second command
+    /// registers on the same link, and this fails.
+    #[test]
+    fn a_keeper_connection_registers_one_command() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("takeover.sock");
+        let server = TakeoverServer::bind(&path).expect("bind");
+        let me = std::process::id();
+        let stream = std::os::unix::net::UnixStream::connect(&path).expect("connect");
+        let fd: OwnedFd = stream.into();
+        let mut reader = FrameReader::new();
+        send(
+            fd.as_raw_fd(),
+            &KeeperMessage::Hello {
+                version: PROTOCOL_VERSION,
+                relay_pid: me,
+            },
+            &[],
+        )
+        .expect("hello");
+        assert!(matches!(
+            reader.recv::<RecorderMessage>(fd.as_raw_fd(), Duration::from_secs(5)),
+            Ok(RecorderMessage::HelloAck { accepted: true })
+        ));
+        let (mut first_keeper, first) = spawn_keeper();
+        let (mut second_keeper, second) = spawn_keeper();
+        let started = |keeper: &std::process::Child, command: u32| {
+            send(
+                fd.as_raw_fd(),
+                &KeeperMessage::Started {
+                    keeper_pid: keeper.id(),
+                    command_pid: command,
+                    terminal: false,
+                },
+                &[],
+            )
+            .expect("started");
+        };
+        started(&first_keeper, first);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !server.registered().contains(&first) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the first command was registered"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        started(&second_keeper, second);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while server.registered().contains(&first) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the link was closed and its command forgotten"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !server.registered().contains(&second),
+            "the second command was never registered: {:?}",
+            server.registered()
+        );
+        assert!(matches!(
+            server.take_over::<()>(second, |_| Err("unreachable".into())),
+            Err(TakeoverRefused::NotRegistered(pid)) if pid == second
+        ));
+        for keeper in [&mut first_keeper, &mut second_keeper] {
+            let _ = keeper.kill();
+            let _ = keeper.wait();
+        }
+        // SAFETY: signals to this test's own grandchildren, by the pids their
+        // keepers printed; at worst they have already ended.
+        unsafe {
+            libc::kill(second as i32, libc::SIGKILL);
+            libc::kill(first as i32, libc::SIGKILL);
+        }
+    }
+
+    /// The environment variable that marks the run inside the namespaces.
+    #[cfg(target_os = "linux")]
+    const INSIDE_NAMESPACES: &str = "AH_RELAY_PID_REUSE_INSIDE";
+
+    /// A registered command ends without its keeper saying so, and another
+    /// process is given its pid: a takeover of that pid is refused before
+    /// the keeper is asked for anything, so nothing of the other process is
+    /// detached, frozen, moved or adopted.
+    ///
+    /// The pid has to recur on purpose, so the test re-runs itself in a new
+    /// user and pid namespace (`unshare --user --map-root-user --pid --fork
+    /// --mount-proc`), where it may write `ns_last_pid`. The test process
+    /// plays the relay and the keeper's connection itself (as the test above
+    /// does), with a real keeper process and command below it.
+    ///
+    /// Mutation: dropping the start check sends the keeper `Detach` for the
+    /// other process, which this test reads on the connection, and the
+    /// takeover then fails with a protocol error instead of `Replaced`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_takeover_of_a_pid_another_process_took_is_refused() {
+        use ah_process_output::ReliableOutput;
+        use std::io::BufRead;
+
+        const NAME: &str = "server::tests::a_takeover_of_a_pid_another_process_took_is_refused";
+        if std::env::var_os(INSIDE_NAMESPACES).is_none() {
+            let exe = std::env::current_exe().expect("test binary");
+            let output = std::process::Command::new("unshare")
+                .args([
+                    "--user",
+                    "--map-root-user",
+                    "--pid",
+                    "--fork",
+                    "--mount-proc",
+                ])
+                .arg(exe)
+                .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+                .env(INSIDE_NAMESPACES, "1")
+                .reliable_output()
+                .expect("unshare (util-linux) runs");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "the run inside a new user and pid namespace failed: {stdout} {stderr}"
+            );
+            assert!(
+                stdout.contains("1 passed"),
+                "the inner run ran the test: {stdout}"
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("takeover.sock");
+        let server = TakeoverServer::bind(&path).expect("bind");
+        let me = std::process::id();
+        let stream = std::os::unix::net::UnixStream::connect(&path).expect("connect");
+        let fd: OwnedFd = stream.into();
+        let mut reader = FrameReader::new();
+        send(
+            fd.as_raw_fd(),
+            &KeeperMessage::Hello {
+                version: PROTOCOL_VERSION,
+                relay_pid: me,
+            },
+            &[],
+        )
+        .expect("hello");
+        assert!(matches!(
+            reader.recv::<RecorderMessage>(fd.as_raw_fd(), Duration::from_secs(5)),
+            Ok(RecorderMessage::HelloAck { accepted: true })
+        ));
+
+        // A keeper (this process's child) and its command (the keeper's).
+        let mut keeper = std::process::Command::new("sh")
+            .args(["-c", "sleep 300 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn the keeper");
+        let mut line = String::new();
+        std::io::BufReader::new(keeper.stdout.take().expect("stdout"))
+            .read_line(&mut line)
+            .expect("the command's pid");
+        let command: u32 = line.trim().parse().expect("a pid");
+        send(
+            fd.as_raw_fd(),
+            &KeeperMessage::Started {
+                keeper_pid: keeper.id(),
+                command_pid: command,
+                terminal: false,
+            },
+            &[],
+        )
+        .expect("started");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !server.registered().contains(&command) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the command was registered"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // The command ends; its keeper reaps it and ends too, and says nothing.
+        // SAFETY: a signal to this test's own grandchild, alive until now.
+        unsafe {
+            libc::kill(command as i32, libc::SIGKILL);
+        }
+        keeper.wait().expect("reap the keeper");
+        // A start is counted in clock ticks: let one pass, so the process that
+        // takes the pid is told from the command by its start.
+        std::thread::sleep(Duration::from_millis(50));
+        std::fs::write("/proc/sys/kernel/ns_last_pid", (command - 1).to_string())
+            .expect("write ns_last_pid (root in the new user namespace)");
+        let mut stranger = std::process::Command::new("sleep")
+            .arg("300")
+            .spawn()
+            .expect("spawn the stranger");
+        // Vacuity guard: the stranger really holds the registered pid, and the
+        // registration is still there.
+        assert_eq!(stranger.id(), command, "the pid recurred");
+        assert!(server.registered().contains(&command), "still registered");
+
+        let mut prepared = false;
+        let refused = server.take_over::<()>(command, |_| {
+            prepared = true;
+            Ok(((), String::new(), 0))
+        });
+        assert!(
+            matches!(refused, Err(TakeoverRefused::Replaced(pid)) if pid == command),
+            "{refused:?}"
+        );
+        assert!(!prepared, "nothing was prepared");
+        assert!(
+            reader
+                .recv::<RecorderMessage>(fd.as_raw_fd(), Duration::from_millis(300))
+                .is_err(),
+            "the keeper was asked for nothing"
+        );
+        let stat = std::fs::read_to_string(format!("/proc/{command}/stat")).expect("stat");
+        let state = stat.rsplit_once(')').and_then(|(_, rest)| rest.trim_start().chars().next());
+        assert_ne!(state, Some('T'), "the stranger is not frozen: {stat}");
+        assert!(
+            stranger.try_wait().expect("try_wait").is_none(),
+            "the stranger runs"
+        );
+        stranger.kill().expect("kill");
+        stranger.wait().expect("reap");
     }
 }

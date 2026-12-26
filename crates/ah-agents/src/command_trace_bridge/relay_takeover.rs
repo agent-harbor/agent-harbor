@@ -92,6 +92,16 @@ impl CommandTakeover for RelayTakeover {
         } = request;
         self.server
             .take_over(pid, move |detachment| {
+                // The start the server pinned when the command's keeper
+                // registered it: the tree is reserved only while the pid
+                // still names that process, and only for the command asked for.
+                if detachment.command_pid != pid {
+                    return Err(format!(
+                        "the keeper detached pid {}, not the command asked for",
+                        detachment.command_pid
+                    ));
+                }
+                let command_start = detachment.command_start;
                 let translate_newlines = !matches!(detachment.io, DetachedIo::Terminal { .. });
                 let cols = match detachment.io {
                     DetachedIo::Terminal { cols, rows } => screen_size(cols, rows).0,
@@ -113,7 +123,7 @@ impl CommandTakeover for RelayTakeover {
                 // Ownership is taken here, between the detach and the commit:
                 // after this returns `Ok` the keeper releases the agent's
                 // call, and the monitor already holds the tree.
-                reserve(pid, Some(terminal))?;
+                reserve(pid, command_start, Some(terminal))?;
                 Ok(((), block.render(), SYNTHETIC_EXIT_CODE))
             })
             .map_err(|error| TakeoverUnavailable(error.to_string()))?;

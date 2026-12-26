@@ -1821,8 +1821,16 @@ rather than trusts: the peer's credentials must be this user's, the pid it
 claims must be the peer's own, the keeper it registers must be that relay's
 child and the command must be the keeper's child. A process that is not part
 of a relay's subtree therefore cannot register a command, ask for one to be
-taken over, or have one killed on its behalf; the registration also pins the
-command's start time, so a pid the kernel reuses later is never signalled.
+taken over, or have one killed on its behalf. A keeper's connection registers
+one command, and the registration pins the command's start time, read in the
+same read as its parent. The watchdog's kill and the takeover are held to that
+start: a pid the kernel reuses later is never signalled in the keeper's place,
+and a takeover of it is refused before the keeper is asked for anything and
+before any process is frozen, moved into a cgroup or adopted. The takeover's
+containment is attached only while the pid still names the process with that
+start (`TreeContainment::contain_expecting`): on Linux the check is the same
+read that pins the tree's root, and on macOS the start is checked on both sides
+of the attach.
 Descriptors a peer attaches are bounded and the connections are counted, so
 neither can be used to exhaust the recorder.
 

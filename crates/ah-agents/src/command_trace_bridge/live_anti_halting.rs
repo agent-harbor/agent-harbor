@@ -331,7 +331,11 @@ pub struct TakeoverRequest<'a> {
     /// as the command's tool output.
     pub block: &'a ah_background_proc::AntiHaltBlock,
     /// **Reserve ownership of the surviving tree**, with the terminal the
-    /// transport built for it.
+    /// transport built for it: called with the root's pid, its start as the
+    /// transport pinned it while it knew the process to be the command
+    /// ([`ah_background_proc::host_process`]), and the terminal. A pid that
+    /// names another process by then is refused, and nothing of it is
+    /// frozen, moved or adopted.
     ///
     /// The transport must call this **after** it has the command's I/O but
     /// **before** anything reaches the agent, and must abandon the takeover
@@ -341,8 +345,11 @@ pub struct TakeoverRequest<'a> {
     /// holds the tree's containment handle, so adopting it cannot fail and no
     /// detached command can end up in no manager.
     #[cfg(unix)]
-    pub reserve:
-        &'a mut dyn FnMut(u32, Option<ah_background_proc::TerminalSession>) -> Result<(), String>,
+    pub reserve: &'a mut dyn FnMut(
+        u32,
+        u64,
+        Option<ah_background_proc::TerminalSession>,
+    ) -> Result<(), String>,
 }
 
 impl std::fmt::Debug for TakeoverRequest<'_> {
@@ -2628,9 +2635,9 @@ impl LiveCommands {
         let mut reserved: Option<ah_background_proc::PreparedTakeover> = None;
         let detached = {
             let background = &self.background;
-            let mut reserve = |root_pid: u32, terminal| {
+            let mut reserve = |root_pid: u32, start: u64, terminal| {
                 let prepared = background
-                    .prepare_take_over(root_pid, terminal)
+                    .prepare_take_over(root_pid, start, terminal)
                     .map_err(|error| error.to_string())?;
                 reserved = Some(prepared);
                 Ok(())
@@ -7304,7 +7311,10 @@ mod tests {
             };
             if !self.skip_reservation {
                 // The contract: reserve before the agent is told anything.
-                (request.reserve)(root_pid, None).map_err(TakeoverUnavailable)?;
+                let start = ah_background_proc::host_process(root_pid)
+                    .map(|process| process.start)
+                    .ok_or_else(|| TakeoverUnavailable("stub: the root is not running".into()))?;
+                (request.reserve)(root_pid, start, None).map_err(TakeoverUnavailable)?;
             }
             Ok(())
         }
@@ -9161,12 +9171,13 @@ mod tests {
         let mut asked_while_waiting = None;
         let outcome = {
             let mut waiting = || refused.try_wait().ok().flatten().is_none();
-            let mut reserve = |pid: u32, terminal: Option<ah_background_proc::TerminalSession>| {
-                // The call must still be waiting when ownership is offered.
-                asked_while_waiting = Some((pid, waiting()));
-                drop(terminal);
-                Err("the manager will not take another tree".to_string())
-            };
+            let mut reserve =
+                |pid: u32, _start: u64, terminal: Option<ah_background_proc::TerminalSession>| {
+                    // The call must still be waiting when ownership is offered.
+                    asked_while_waiting = Some((pid, waiting()));
+                    drop(terminal);
+                    Err("the manager will not take another tree".to_string())
+                };
             transport.take_over(TakeoverRequest {
                 command_id: "cmd-reserve",
                 pid: refused_pid,
@@ -9215,9 +9226,10 @@ mod tests {
         let mut reserved = None;
         let outcome = {
             let mut waiting = || accepted.try_wait().ok().flatten().is_none();
-            let mut reserve = |pid: u32, terminal| {
-                let prepared =
-                    manager.prepare_take_over(pid, terminal).map_err(|error| error.to_string())?;
+            let mut reserve = |pid: u32, start: u64, terminal| {
+                let prepared = manager
+                    .prepare_take_over(pid, start, terminal)
+                    .map_err(|error| error.to_string())?;
                 reserved = Some((prepared, waiting()));
                 Ok(())
             };
