@@ -61,9 +61,9 @@ pub const EXEC_CHECK_SELECTORS: [u8; 2] = [7, 9];
 
 /// The handshake version a client sends when it sends the environment every
 /// exec check needs ([`Request::ExecCheckWithEnvironment`]), a git removal's
-/// included; a peer sending another version may not, and its checks that
-/// need the environment are refused.
-pub const ENVIRONMENT_HANDSHAKE_VERSION: &str = "1.2";
+/// included with its index file; a peer sending another version may not, and
+/// its checks that need the environment are refused, with it or without.
+pub const ENVIRONMENT_HANDSHAKE_VERSION: &str = "1.3";
 
 /// Response union - each variant contains operation-specific response data
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]

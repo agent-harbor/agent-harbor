@@ -208,8 +208,9 @@ pub enum Classified {
     },
     /// A removal that a wrapper runs in another directory (`env -C DIR`,
     /// `sudo -D DIR`), or a `git` removal behind a wrapper that sets where git
-    /// finds its repository or working tree (`GIT_DIR=…`, `GIT_WORK_TREE=…`,
-    /// `GIT_COMMON_DIR=…`): its operands or its tree are not the ones the
+    /// finds its repository, working tree or index (`GIT_DIR=…`,
+    /// `GIT_WORK_TREE=…`, `GIT_COMMON_DIR=…`, `GIT_INDEX_FILE=…`): its
+    /// operands or its tree are not the ones the
     /// request's working directory gives, so the policy refuses
     /// ([`WRAPPER_CHDIR_REASON`]).
     WrapperChangesDirectory {
@@ -450,11 +451,12 @@ pub const MAX_ENVIRONMENT_VALUE_LEN: usize = 4096;
 /// The names whose values in the exec's own environment the check for
 /// `classified` needs, and the only ones the shim sends: `HOME` for an
 /// `rsync`, whose option aliases popt reads from `$HOME/.popt`, and for a git
-/// removal the variables that tell git which repository, common directory and
-/// working tree to use (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`). The other `GIT_*`
-/// variables do not move the tree a removal acts in: configuration from the
-/// environment is not where git reads `core.worktree`, and the index and
-/// object directory choose what git knows, not where it removes.
+/// removal the variables that tell git which repository, common directory,
+/// working tree and index to use (`GIT_DIR`, `GIT_WORK_TREE`,
+/// `GIT_COMMON_DIR`, `GIT_INDEX_FILE`): a `git rm` removes the index's paths
+/// from the working tree. The other `GIT_*` variables do not move what a
+/// removal acts on: configuration from the environment is not where git reads
+/// `core.worktree`, and the object directory holds no path git removes.
 #[must_use]
 pub fn environment_names(classified: Classified) -> &'static [&'static str] {
     match classified {
@@ -466,7 +468,12 @@ pub fn environment_names(classified: Classified) -> &'static [&'static str] {
         Classified::Removal {
             op: RemovalOp::GitClean | RemovalOp::GitRm | RemovalOp::GitMv,
             ..
-        } => &["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"],
+        } => &[
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+        ],
         _ => &[],
     }
 }
@@ -1310,11 +1317,17 @@ struct WrapperEffects {
     sets_git_location: bool,
 }
 
-/// The variables that tell git which repository and working tree to use. The
-/// common directory is among them: its configuration can name the working
-/// tree. The `GIT_CONFIG…` variables are not: git reads `core.worktree` only
-/// from the repository's own configuration.
-const GIT_LOCATION_VARIABLES: &[&[u8]] = &[b"GIT_DIR", b"GIT_WORK_TREE", b"GIT_COMMON_DIR"];
+/// The variables that tell git which repository, working tree and index to
+/// use. The common directory is among them: its configuration can name the
+/// working tree; and the index, whose paths a `git rm` removes. The
+/// `GIT_CONFIG…` variables are not: git reads `core.worktree` only from the
+/// repository's own configuration.
+const GIT_LOCATION_VARIABLES: &[&[u8]] = &[
+    b"GIT_DIR",
+    b"GIT_WORK_TREE",
+    b"GIT_COMMON_DIR",
+    b"GIT_INDEX_FILE",
+];
 
 /// Does this `NAME=VALUE` assignment set where git finds its repository or
 /// working tree?
@@ -3846,6 +3859,10 @@ mod tests {
                 &["env", "GIT_COMMON_DIR=/x", "git", "mv", "a", "b"],
                 moved_at(0),
             ),
+            (
+                &["env", "GIT_INDEX_FILE=/x", "git", "rm", "-rf", "."],
+                moved_at(0),
+            ),
             // Configuration from the environment cannot name the working
             // tree: these are the git removals they were.
             (
@@ -4444,7 +4461,12 @@ mod tests {
         assert!(environment_sent_when_unset(wrapped));
         let rm = classify(b"rm", &argv(&["rm", "x"])).expect("asked");
         assert!(environment_names(rm).is_empty());
-        let git_names = ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"];
+        let git_names = [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+        ];
         for git in [
             &["git", "clean", "-xdf"][..],
             &["git", "rm", "file"],
@@ -4464,6 +4486,7 @@ mod tests {
             ]),
             Ok(vec![
                 b"GIT_DIR=/r/.git".to_vec(),
+                b"GIT_INDEX_FILE=/i".to_vec(),
                 b"GIT_WORK_TREE=/w".to_vec()
             ])
         );

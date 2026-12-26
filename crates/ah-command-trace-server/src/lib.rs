@@ -984,7 +984,10 @@ mod exec_check_dispatch_tests {
                 },
             ))
         };
-        match answer_to(Some(policy()), with_home(home.path())).await {
+        // Sent by a shim of this handshake, as every check with the
+        // environment is.
+        let current = |frame: Vec<u8>| vec![handshake(ENVIRONMENT_HANDSHAKE_VERSION), frame];
+        match answer_after(Some(policy()), current(with_home(home.path()))).await {
             Some(Response::ExecCheck(response)) => {
                 assert!(!response.allow);
                 assert!(
@@ -996,7 +999,7 @@ mod exec_check_dispatch_tests {
             }
             other => panic!("expected a refusal, got {other:?}"),
         }
-        match answer_to(Some(policy()), with_home(system.path())).await {
+        match answer_after(Some(policy()), current(with_home(system.path()))).await {
             Some(Response::ExecCheck(response)) => {
                 assert!(
                     response.allow,
@@ -1071,6 +1074,28 @@ mod exec_check_dispatch_tests {
             match answer_after(Some(policy()), frames).await {
                 Some(Response::ExecCheck(response)) => {
                     assert!(!response.allow, "{peer}: a plain git check is refused");
+                    assert_eq!(
+                        String::from_utf8_lossy(&response.reason),
+                        crate::exec_policy::NO_ENVIRONMENT_REASON,
+                        "{peer}"
+                    );
+                }
+                other => panic!("{peer}: expected a refusal, got {other:?}"),
+            }
+        }
+        // A check sent with its environment by a shim of an older handshake,
+        // or none, is refused too: it may not send every value the check
+        // needs (a git removal's index file).
+        for (peer, frames) in [
+            ("1.2", vec![handshake("1.2"), with_home(system.path())]),
+            ("no handshake", vec![with_home(system.path())]),
+        ] {
+            match answer_after(Some(policy()), frames).await {
+                Some(Response::ExecCheck(response)) => {
+                    assert!(
+                        !response.allow,
+                        "{peer}: a check with the environment is refused"
+                    );
                     assert_eq!(
                         String::from_utf8_lossy(&response.reason),
                         crate::exec_policy::NO_ENVIRONMENT_REASON,

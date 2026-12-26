@@ -109,7 +109,7 @@
 //! expansion resolves to a critical path, so nothing the spec asks to allow is
 //! affected.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
@@ -240,7 +240,20 @@ use std::os::unix::ffi::OsStringExt;
 /// `sudo`, `doas` or `env` with any of them set, moves ALLOW -> DENY. A
 /// `--git-dir` beside a `--work-tree` that goes through a per-process tree
 /// moves ALLOW -> DENY.
-pub const REMOVAL_POLICY_VERSION: u32 = 12;
+///
+/// **12 -> 13.** A `git rm` whose index (`GIT_INDEX_FILE` included) names a
+/// path a pathspec may match beneath a link in the working tree is judged
+/// where that path resolves, so one that git would remove through the link to
+/// a refused path moves ALLOW -> DENY, and so does one whose index cannot be
+/// read or is split, and so does one whose index is sparse, has an offset
+/// table, is in an object format git does not know or names a path longer
+/// than is read; one that names a submodule a link leads to or whose
+/// directory holds a refused path, one whose emptied directories beyond a
+/// link are critical, and one with a directory on the way that cannot be
+/// looked at. A git removal behind a wrapper that sets `GIT_INDEX_FILE`, and
+/// a check that needs the environment from a shim of an older handshake,
+/// sent with the environment or without, move ALLOW -> DENY.
+pub const REMOVAL_POLICY_VERSION: u32 = 13;
 
 /// Why a target is refused outright, whatever the operation.
 ///
@@ -1199,6 +1212,14 @@ impl RemovalPolicy {
                         };
                     }
                 };
+                let index_file = match git_exported_index_file(environment) {
+                    Ok(index_file) => index_file,
+                    Err(reason) => {
+                        return ExecDecision::Deny {
+                            reason: format!("{}: {reason}", op.program()),
+                        };
+                    }
+                };
                 if git.pathspecs_from_file {
                     return ExecDecision::Deny {
                         reason: format!(
@@ -1267,6 +1288,28 @@ impl RemovalPolicy {
                                 }
                             }
                         }
+                        // The paths git takes from its index, which a link in
+                        // the tree may lead elsewhere.
+                        let here = git_directory_after_chdirs(&cwd, &git);
+                        let inputs = match git_index_inputs(
+                            &here,
+                            &git,
+                            common_dir.as_deref(),
+                            index_file.as_deref(),
+                            &tree,
+                        ) {
+                            Ok(inputs) => inputs,
+                            Err(reason) => {
+                                return ExecDecision::Deny {
+                                    reason: format!("{}: {reason}", op.program()),
+                                };
+                            }
+                        };
+                        if let Some(denial) =
+                            self.judge_git_index_links(&inputs, &git.pathspecs, &base)
+                        {
+                            return denial;
+                        }
                         continue;
                     }
                     let operands = ParsedOptions {
@@ -1303,6 +1346,219 @@ impl RemovalPolicy {
                 ExecDecision::Allow
             }
         }
+    }
+
+    /// Judge what a `git rm` removes through a link in its working tree. git
+    /// takes each path of its index from the top of the tree as text, so a
+    /// directory on the way that is a link (a tracked directory replaced by a
+    /// link to elsewhere) takes the unlink to where the link leads, and the
+    /// directories git empties on the way back up are removed as text too.
+    /// Every index path a pathspec may match ([`git_index_path_matches`])
+    /// with such a link among its parent directories is judged as a removal
+    /// target where it resolves, and allowed where a removal there would be,
+    /// as long as each directory it empties beyond the link is not critical;
+    /// so is every one that is not a plain path under the top (`..`, `.`, an
+    /// empty component, a leading `/`), which git removes as written. A path
+    /// that is itself a link is removed as the link, and is judged as the
+    /// pathspec; a submodule's entry is not: git removes its directory with
+    /// all it holds, so it is allowed only as a directory of the tree that no
+    /// link leads to, judged with what it holds. A directory on the way that
+    /// cannot be looked at is refused. `inputs` pairs each index with the top
+    /// its paths are taken from and its object id length
+    /// ([`git_index_inputs`]). `None`: nothing is removed through a link that
+    /// may not be.
+    fn judge_git_index_links(
+        &self,
+        inputs: &[(PathBuf, PathBuf, usize)],
+        pathspecs: &[Vec<u8>],
+        base: &Path,
+    ) -> Option<ExecDecision> {
+        let op = RemovalOp::GitRm;
+        let refuse = |reason: String| {
+            Some(ExecDecision::Deny {
+                reason: format!("{}: {reason}", op.program()),
+            })
+        };
+        let mut looked_at = 0_usize;
+        for (file, top, object_id_len) in inputs {
+            let mut entries = match read_small_regular_file(file, MAX_GIT_INDEX_LEN) {
+                Ok(None) => continue,
+                Ok(Some(bytes)) => match git_index_names(&bytes, *object_id_len) {
+                    Ok(entries) => entries,
+                    Err(why) => {
+                        return refuse(format!(
+                            "the index {} {why}, so the paths git removes cannot be judged",
+                            file.display()
+                        ));
+                    }
+                },
+                Err(()) => {
+                    return refuse(format!(
+                        "the index {} is not a regular file of at most {MAX_GIT_INDEX_LEN} \
+                         bytes, so the paths git removes cannot be judged",
+                        file.display()
+                    ));
+                }
+            };
+            entries.sort_unstable();
+            entries.dedup();
+            let prefixes: Vec<Option<Vec<u8>>> = pathspecs
+                .iter()
+                .map(|pathspec| git_index_pathspec_prefix(top, base, pathspec))
+                .collect();
+            let mut on_the_way: HashMap<&[u8], DirectoryOnTheWay> = HashMap::new();
+            for entry in &entries {
+                let name = entry.name.as_slice();
+                if !prefixes.iter().any(|prefix| git_index_path_matches(name, prefix.as_deref())) {
+                    continue;
+                }
+                let path = name.strip_suffix(b"/").unwrap_or(name);
+                if path.is_empty() {
+                    continue;
+                }
+                let spelled = top.join(os_string_from_bytes(path));
+                if path_through_process_tree(&spelled) {
+                    return refuse(format!(
+                        "the index path {} {PROCESS_TREE_REASON}",
+                        spelled.display()
+                    ));
+                }
+                let submodule = entry.mode == GITLINK_MODE;
+                let refuse_submodule = |shape: &str| {
+                    refuse(format!(
+                        "the index names the submodule {} {shape}, and {INDEX_GITLINK_REASON}",
+                        String::from_utf8_lossy(path)
+                    ))
+                };
+                // Resolved as written, a trailing `/` included.
+                let judge = |why: String| -> Option<ExecDecision> {
+                    let target = resolve_removal_target(top, name)?;
+                    match self.judge_one(op, path, &target) {
+                        Some(ExecDecision::Deny { reason }) => Some(ExecDecision::Deny {
+                            reason: format!("{reason}; {why}"),
+                        }),
+                        _ => None,
+                    }
+                };
+                // git removes each directory it empties on the way back up, as
+                // text: every one past the first `from` bytes of the name, but
+                // one whose text ends in `.`, `..` or an empty component, which
+                // `rmdir` never removes.
+                let judge_emptied = |from: usize, why: &str| -> Option<ExecDecision> {
+                    for (deeper, _) in
+                        name.iter().enumerate().skip(from).filter(|(_, byte)| **byte == b'/')
+                    {
+                        let emptied = &name[..deeper];
+                        let last = emptied.rsplit(|byte| *byte == b'/').next().unwrap_or_default();
+                        if matches!(last, b"" | b"." | b"..") {
+                            continue;
+                        }
+                        let Some(target) = resolve_removal_target(top, emptied) else {
+                            continue;
+                        };
+                        if let Some(ExecDecision::Deny { reason }) =
+                            self.judge_critical(op, emptied, &target)
+                        {
+                            return Some(ExecDecision::Deny {
+                                reason: format!(
+                                    "{reason}; {why}, and removes each directory it empties on \
+                                     the way"
+                                ),
+                            });
+                        }
+                    }
+                    None
+                };
+                if !git_index_path_is_plain(path) {
+                    if submodule {
+                        return refuse_submodule("as written");
+                    }
+                    let why = format!(
+                        "the index names {}, and {INDEX_PATH_REASON}",
+                        String::from_utf8_lossy(path)
+                    );
+                    if let Some(denial) = judge(why.clone()).or_else(|| judge_emptied(0, &why)) {
+                        return Some(denial);
+                    }
+                    continue;
+                }
+                let mut stopped = false;
+                for (end, _) in name.iter().enumerate().filter(|(_, byte)| **byte == b'/') {
+                    let parent = &name[..end];
+                    let state = if let Some(state) = on_the_way.get(parent) {
+                        *state
+                    } else {
+                        looked_at += 1;
+                        if looked_at > MAX_GIT_INDEX_DIRECTORIES {
+                            return refuse(format!(
+                                "the index names more than {MAX_GIT_INDEX_DIRECTORIES} \
+                                 directories, so the paths git removes cannot be judged"
+                            ));
+                        }
+                        let state = directory_on_the_way(&top.join(os_string_from_bytes(parent)));
+                        on_the_way.insert(parent, state);
+                        state
+                    };
+                    match state {
+                        DirectoryOnTheWay::Directory => {}
+                        DirectoryOnTheWay::End => {
+                            stopped = true;
+                            break;
+                        }
+                        DirectoryOnTheWay::Unread => {
+                            return refuse(format!(
+                                "{} cannot be looked at, so the index path {} beneath it cannot \
+                                 be judged",
+                                top.join(os_string_from_bytes(parent)).display(),
+                                String::from_utf8_lossy(path)
+                            ));
+                        }
+                        DirectoryOnTheWay::Link => {
+                            let under = top.join(os_string_from_bytes(parent));
+                            if submodule {
+                                return refuse_submodule(&format!("under {}", under.display()));
+                            }
+                            let why = format!(
+                                "the index names {} under {}, and {INDEX_LINK_REASON}",
+                                String::from_utf8_lossy(path),
+                                under.display()
+                            );
+                            if let Some(denial) =
+                                judge(why.clone()).or_else(|| judge_emptied(end + 1, &why))
+                            {
+                                return Some(denial);
+                            }
+                            stopped = true;
+                            break;
+                        }
+                    }
+                }
+                if submodule && !stopped {
+                    // No link on the way: the submodule's own directory.
+                    match spelled.symlink_metadata() {
+                        Ok(metadata) if metadata.file_type().is_symlink() => {
+                            return refuse_submodule("whose directory is a link");
+                        }
+                        Ok(metadata) if metadata.is_dir() => {
+                            let target = resolve_removal_target(top, path)
+                                .unwrap_or_else(|| spelled.clone());
+                            let denial = self
+                                .judge_one(op, path, &target)
+                                .or_else(|| self.judge_canary_subtree(op, path, &target));
+                            if let Some(ExecDecision::Deny { reason }) = denial {
+                                return Some(ExecDecision::Deny {
+                                    reason: format!("{reason}; {INDEX_GITLINK_REASON}"),
+                                });
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(error) if lstat_found_nothing(&error) => {}
+                        Err(_) => return refuse_submodule("whose directory cannot be looked at"),
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Judge the paths a move takes away, each as a removal target in full:
@@ -1706,7 +1962,16 @@ pub fn handle_exec_check_request(
             _ => policy.evaluate(request),
         },
         Request::ExecCheckWithEnvironment(with) => {
-            policy.evaluate_with_environment(&with.check, &with.environment)
+            match classify(&with.check.executable, &with.check.args) {
+                // Sent with the environment by a shim of another handshake,
+                // which may not send every value the check needs.
+                Some(classified) if !current_peer && !environment_names(classified).is_empty() => {
+                    ExecDecision::Deny {
+                        reason: NO_ENVIRONMENT_REASON.to_string(),
+                    }
+                }
+                _ => policy.evaluate_with_environment(&with.check, &with.environment),
+            }
         }
         _ => return None,
     };
@@ -1737,7 +2002,12 @@ fn git_exported_locations(
     if let Some(wrapper) =
         chain.iter().find(|word| matches!(basename(word), b"sudo" | b"doas" | b"env"))
     {
-        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"] {
+        for name in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+        ] {
             if environment_value(environment, name)?.is_some() {
                 return Err(format!(
                     "{name} is set in this command's environment, and {} before git may give git \
@@ -1769,10 +2039,24 @@ fn git_exported_locations(
     value("GIT_COMMON_DIR")
 }
 
+/// The `GIT_INDEX_FILE` of the exec's environment: the index a `git rm`
+/// takes its paths from, read where [`git_index_inputs`] says. `Err` for an
+/// empty value, which names no index git can be shown to use.
+fn git_exported_index_file(environment: &[Vec<u8>]) -> Result<Option<Vec<u8>>, String> {
+    match environment_value(environment, "GIT_INDEX_FILE")? {
+        Some([]) => Err(
+            "GIT_INDEX_FILE in this command's environment is empty, so the paths git removes \
+             cannot be judged"
+                .to_string(),
+        ),
+        value => Ok(value.map(<[u8]>::to_vec)),
+    }
+}
+
 /// Why an exec check that needs values of its exec's environment is refused
-/// when it arrives without them.
+/// when it comes from a shim that may not send all of them.
 pub const NO_ENVIRONMENT_REASON: &str = "this exec check needs values of the command's \
-     environment and came without them, from a command-trace shim older than this server; \
+     environment, and a command-trace shim older than this server does not send all of them; \
      update the command-trace shim";
 
 /// The working tree a `git` command acts in, and the directory its
@@ -1870,18 +2154,7 @@ fn configured_work_trees(
     common_dir: Option<&[u8]>,
 ) -> Result<Vec<PathBuf>, String> {
     let exported_common = common_dir.map(|named| git_named_path(here, named)).transpose()?;
-    let git_dirs = match git_dir {
-        Some(directory) => {
-            let named = git_named_path(here, directory)?;
-            if named.is_file() {
-                let parent = named.parent().unwrap_or(here).to_path_buf();
-                vec![read_gitfile(&parent, &named)?.ok_or_else(|| not_written_by_git(&named))?]
-            } else {
-                vec![named]
-            }
-        }
-        None => discovered_git_dirs(here)?,
-    };
+    let git_dirs = git_dirs_in_use(here, git_dir)?;
     let mut trees = Vec::new();
     for git_dir in git_dirs {
         let mut files = vec![git_dir.join("config"), git_dir.join("config.worktree")];
@@ -1900,6 +2173,24 @@ fn configured_work_trees(
     Ok(trees)
 }
 
+/// The git directories git may use from `here`: the `--git-dir` when one is
+/// given (a `.git` file there is followed), and otherwise every one git may
+/// take on its way up ([`discovered_git_dirs`]).
+fn git_dirs_in_use(here: &Path, git_dir: Option<&[u8]>) -> Result<Vec<PathBuf>, String> {
+    Ok(match git_dir {
+        Some(directory) => {
+            let named = git_named_path(here, directory)?;
+            if named.is_file() {
+                let parent = named.parent().unwrap_or(here).to_path_buf();
+                vec![read_gitfile(&parent, &named)?.ok_or_else(|| not_written_by_git(&named))?]
+            } else {
+                vec![named]
+            }
+        }
+        None => discovered_git_dirs(here)?,
+    })
+}
+
 /// The git directories git may use from `here`, nearest first: at each level
 /// git takes `.git` (a file naming the git directory, or a directory) and
 /// then the level itself as a bare repository, each only when it is a git
@@ -1909,6 +2200,16 @@ fn configured_work_trees(
 /// where git stops either way (it uses the directory the file names or
 /// fails), or the root. The one git uses is among them.
 fn discovered_git_dirs(here: &Path) -> Result<Vec<PathBuf>, String> {
+    Ok(discovered_git_dirs_and_tops(here)?
+        .into_iter()
+        .map(|(git_dir, _)| git_dir)
+        .collect())
+}
+
+/// [`discovered_git_dirs`], each with the top of the working tree git takes
+/// with it when the configuration names none: the directory that holds the
+/// `.git`, and none for a bare repository.
+fn discovered_git_dirs_and_tops(here: &Path) -> Result<Vec<(PathBuf, Option<PathBuf>)>, String> {
     let mut found = Vec::new();
     for directory in here.ancestors() {
         let dot_git = directory.join(".git");
@@ -1918,14 +2219,17 @@ fn discovered_git_dirs(here: &Path) -> Result<Vec<PathBuf>, String> {
             return Err(format!("{} {PROCESS_TREE_REASON}", dot_git.display()));
         }
         if dot_git.is_file() {
-            found.extend(read_gitfile(directory, &dot_git)?);
+            found.extend(
+                read_gitfile(directory, &dot_git)?
+                    .map(|git_dir| (git_dir, Some(directory.to_path_buf()))),
+            );
             return Ok(found);
         }
         if dot_git.is_dir() {
-            found.push(dot_git);
+            found.push((dot_git, Some(directory.to_path_buf())));
         }
         if directory.join("HEAD").symlink_metadata().is_ok() {
-            found.push(directory.to_path_buf());
+            found.push((directory.to_path_buf(), None));
         }
     }
     Ok(found)
@@ -2318,6 +2622,9 @@ fn core_worktree_values(file: &Path) -> Result<Vec<Vec<u8>>, String> {
 /// The key `core.worktree` is spelled with, lower case.
 const WORKTREE: &[u8] = b"worktree";
 
+/// The carriage return git takes as part of a line end before a line feed.
+const CARRIAGE_RETURN: u8 = b'\r';
+
 /// The escape character of git's configuration syntax.
 const BACKSLASH: u8 = b'\\';
 
@@ -2609,6 +2916,456 @@ fn git_pathspec_text(base: &Path, pathspec: &[u8]) -> Vec<u8> {
         .into_os_string()
         .as_encoded_bytes()
         .to_vec()
+}
+
+/// Where a `git rm` takes its index paths from: for every git directory git
+/// may use ([`git_dirs_in_use`], [`discovered_git_dirs_and_tops`]), each top
+/// of a working tree its paths may be relative to (the given working tree;
+/// otherwise the configured ones and the directory that holds its `.git`, or
+/// the directory git runs in for a named repository), with the index git
+/// reads there: the exec's `GIT_INDEX_FILE`, a relative one taken from that
+/// top, as git takes it once it has changed into the tree; or the git
+/// directory's `index`. Each with the length of the repository's object ids
+/// ([`git_object_id_len`]).
+fn git_index_inputs(
+    here: &Path,
+    git: &GitInvocation,
+    common_dir: Option<&[u8]>,
+    index_file: Option<&[u8]>,
+    tree: &Path,
+) -> Result<Vec<(PathBuf, PathBuf, usize)>, String> {
+    let named = git.git_dirs.last().map(Vec::as_slice);
+    let candidates: Vec<(PathBuf, Option<PathBuf>)> = if named.is_some() {
+        git_dirs_in_use(here, named)?
+            .into_iter()
+            .map(|git_dir| (git_dir, Some(here.to_path_buf())))
+            .collect()
+    } else {
+        discovered_git_dirs_and_tops(here)?
+    };
+    let mut inputs = Vec::new();
+    for (git_dir, holder) in candidates {
+        let object_id_len = git_object_id_len(here, &git_dir, common_dir)?;
+        let tops = if git.work_trees.is_empty() {
+            let mut tops = configured_work_trees(
+                here,
+                Some(git_dir.as_os_str().as_encoded_bytes()),
+                common_dir,
+            )?;
+            tops.extend(holder);
+            tops
+        } else {
+            vec![tree.to_path_buf()]
+        };
+        for top in tops {
+            let index = match index_file {
+                Some(named) => git_named_path(&top, named)?,
+                None => git_dir.join("index"),
+            };
+            inputs.push((index, top, object_id_len));
+        }
+    }
+    Ok(inputs)
+}
+
+/// The length of an object id in the repository of the git directory
+/// `git_dir`: 32 bytes when its `extensions.objectFormat` is `sha256`, 20
+/// when it is `sha1` or unset. git reads it from the `config` of the common
+/// directory alone (the exec's `GIT_COMMON_DIR`, a relative one from `here`;
+/// the one `commondir` names; or `git_dir` itself), without includes. `Err`
+/// for a value git does not know, or a file not in a shape git writes.
+fn git_object_id_len(
+    here: &Path,
+    git_dir: &Path,
+    common_dir: Option<&[u8]>,
+) -> Result<usize, String> {
+    let common = match common_dir {
+        Some(named) => git_named_path(here, named)?,
+        None => match read_git_link(&git_dir.join("commondir"), b"")? {
+            Some(common) => git_named_path(git_dir, &common)?,
+            None => git_dir.to_path_buf(),
+        },
+    };
+    let file = common.join("config");
+    match object_format_value(&file)?.as_deref() {
+        None | Some(b"sha1") => Ok(20),
+        Some(b"sha256") => Ok(32),
+        Some(other) => Err(format!(
+            "the object format {} in {} is not one git knows, so its index cannot be read",
+            String::from_utf8_lossy(other),
+            file.display()
+        )),
+    }
+}
+
+/// The last `extensions.objectFormat` of the git configuration file `file`,
+/// as written (quotes and a trailing comment taken away); `None` when it has
+/// none. `Err` for a file not in a shape git writes, or a value with an escape.
+fn object_format_value(file: &Path) -> Result<Option<Vec<u8>>, String> {
+    let Some(text) = read_git_file(file)? else {
+        return Ok(None);
+    };
+    // Only a file that may set it is read further; git takes the rest of
+    // the file as its other settings, which do not change the format.
+    let named = |word: &[u8]| word.eq_ignore_ascii_case(b"objectformat");
+    if !text.contains(&0) && !text.windows(b"objectformat".len()).any(named) {
+        return Ok(None);
+    }
+    let text = text.strip_prefix(UTF8_BOM).unwrap_or(&text);
+    let mut found = None;
+    let mut in_extensions = false;
+    for line in text.split(|byte| *byte == b'\n') {
+        // git takes a CR before the LF as part of the line end.
+        let line = line.strip_suffix(&[CARRIAGE_RETURN]).unwrap_or(line);
+        if line.iter().any(is_control_but_tab) || line.ends_with(&[BACKSLASH]) {
+            return Err(not_written_by_git(file));
+        }
+        let line = line.trim_ascii();
+        if line.is_empty() || matches!(line[0], b'#' | b';') {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix(b"[") {
+            let Some(section) = header.strip_suffix(b"]") else {
+                return Err(not_written_by_git(file));
+            };
+            if section.contains(&b']') || section.contains(&b'[') {
+                return Err(not_written_by_git(file));
+            }
+            in_extensions = section.eq_ignore_ascii_case(b"extensions");
+            continue;
+        }
+        let (key, value) = match line.iter().position(|byte| *byte == b'=') {
+            Some(equals) => (line[..equals].trim_ascii(), Some(&line[equals + 1..])),
+            None => (line, None),
+        };
+        if !in_extensions || !key.eq_ignore_ascii_case(b"objectformat") {
+            continue;
+        }
+        let Some(value) = value else {
+            return Err(not_written_by_git(file));
+        };
+        let value = value
+            .split(|byte| matches!(byte, b'#' | b';'))
+            .next()
+            .unwrap_or_default()
+            .trim_ascii();
+        let value = value
+            .strip_prefix(b"\"")
+            .and_then(|inner| inner.strip_suffix(b"\""))
+            .unwrap_or(value);
+        if value.iter().any(|byte| matches!(*byte, b'"' | BACKSLASH)) {
+            return Err(not_written_by_git(file));
+        }
+        found = Some(value.to_vec());
+    }
+    Ok(found)
+}
+
+/// The longest index [`RemovalPolicy::judge_git_index_links`] reads; git's
+/// index for a tree of a million paths is well under it.
+const MAX_GIT_INDEX_LEN: u64 = 128 << 20;
+
+/// The most directories of an index [`RemovalPolicy::judge_git_index_links`]
+/// looks at; past it the removal is refused rather than judged in part.
+const MAX_GIT_INDEX_DIRECTORIES: usize = 1 << 20;
+
+/// What a refusal of a path git takes from its index through a link says.
+pub const INDEX_LINK_REASON: &str =
+    "git removes the paths of its index through every link on their way";
+
+/// What a refusal of a submodule's entry says.
+pub const INDEX_GITLINK_REASON: &str =
+    "git removes a submodule's directory with all it holds, so no link may lead to it";
+
+/// What a refusal of an index path that is not a plain path under the top
+/// says.
+pub const INDEX_PATH_REASON: &str =
+    "git removes the paths of its index as written, from the top of its working tree";
+
+/// What a directory on the way to an index path is in the working tree.
+#[derive(Clone, Copy)]
+enum DirectoryOnTheWay {
+    /// A directory: git goes on through it.
+    Directory,
+    /// A link: git goes on to where it leads.
+    Link,
+    /// Nothing, or not a directory: git removes nothing beneath it.
+    End,
+    /// It cannot be looked at, for a reason other than that nothing is there.
+    Unread,
+}
+
+fn directory_on_the_way(path: &Path) -> DirectoryOnTheWay {
+    match path.symlink_metadata() {
+        Ok(metadata) if metadata.file_type().is_symlink() => DirectoryOnTheWay::Link,
+        Ok(metadata) if metadata.is_dir() => DirectoryOnTheWay::Directory,
+        Ok(_) => DirectoryOnTheWay::End,
+        Err(error) if lstat_found_nothing(&error) => DirectoryOnTheWay::End,
+        Err(_) => DirectoryOnTheWay::Unread,
+    }
+}
+
+/// Did an `lstat` fail only because nothing is there: `ENOENT`, or `ENOTDIR`
+/// for a file on the way?
+fn lstat_found_nothing(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ENOTDIR)
+}
+
+/// The index path a literal pathspec names, relative to the top `top`:
+/// `Some` path (empty for the top itself) when the pathspec, as git takes it
+/// ([`git_pathspec_text`]), is plain text at or under `top`; `None` when it
+/// may match paths anywhere (a glob character or a backslash, or text that
+/// does not lie under `top` as written).
+fn git_index_pathspec_prefix(top: &Path, base: &Path, pathspec: &[u8]) -> Option<Vec<u8>> {
+    if pathspec.iter().any(|byte| matches!(byte, b'*' | b'?' | b'[' | b'\\')) {
+        return None;
+    }
+    let text = git_pathspec_text(base, pathspec);
+    let rest = text.strip_prefix(top.as_os_str().as_encoded_bytes())?;
+    if rest.is_empty() {
+        return Some(Vec::new());
+    }
+    rest.strip_prefix(b"/").map(<[u8]>::to_vec)
+}
+
+/// May the index path `name` be among those a pathspec naming `prefix`
+/// matches? `prefix` itself, a path under it, or a directory above it (a
+/// submodule's entry holds it), compared without regard to ASCII case,
+/// as `core.ignoreCase` may; every path when `prefix` is `None`.
+fn git_index_path_matches(name: &[u8], prefix: Option<&[u8]>) -> bool {
+    let Some(prefix) = prefix else {
+        return true;
+    };
+    let name = name.strip_suffix(b"/").unwrap_or(name);
+    let within = |longer: &[u8], shorter: &[u8]| {
+        shorter.is_empty()
+            || (longer.len() >= shorter.len()
+                && longer[..shorter.len()].eq_ignore_ascii_case(shorter)
+                && (longer.len() == shorter.len() || longer[shorter.len()] == b'/'))
+    };
+    within(name, prefix) || within(prefix, name)
+}
+
+/// Why an index is not read.
+#[derive(Debug, PartialEq, Eq)]
+enum IndexUnread {
+    /// Not in a shape git reads.
+    Shape,
+    /// A split index: its shared part, which holds most of its paths, is
+    /// another file.
+    Split,
+    /// An index with an entry offset table (`IEOT`) or an end-of-index
+    /// entry (`EOIE`): git may read it in blocks from offsets these give, and
+    /// take its extensions from where they say.
+    Blocks,
+    /// A sparse index (a sparse directory entry, or the `sdir` extension):
+    /// git takes the paths under a sparse directory from tree objects.
+    Sparse,
+    /// A path longer than [`MAX_GIT_INDEX_PATH_LEN`], or more than
+    /// [`MAX_GIT_INDEX_PATH_BYTES`] of paths in all.
+    Large,
+}
+
+/// One entry of a git index: its path and its mode.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct GitIndexEntry {
+    name: Vec<u8>,
+    mode: u32,
+}
+
+/// The mode of a submodule's entry (a gitlink).
+const GITLINK_MODE: u32 = 0o160_000;
+
+/// The mode of a sparse directory entry.
+const SPARSE_DIRECTORY_MODE: u32 = 0o040_000;
+
+/// The longest index path read: the system's `PATH_MAX`, which counts the
+/// path's NUL.
+const MAX_GIT_INDEX_PATH_LEN: usize = 4096;
+
+/// The most bytes of paths an index may hold, all paths together: no more
+/// than an index of [`MAX_GIT_INDEX_LEN`] holds without prefix compression.
+const MAX_GIT_INDEX_PATH_BYTES: usize = 128 << 20;
+
+/// What a refusal of a sparse index says.
+pub const INDEX_SPARSE_REASON: &str =
+    "is sparse: git takes the paths of a sparse directory from tree objects, which are not read";
+
+/// The entries of a git index (`DIRC`, versions 2 to 4) whose object ids are
+/// `object_id_len` bytes long ([`git_object_id_len`]), read as git's own
+/// reader reads them: paths relative to the top of the working tree,
+/// `/`-separated. `Err`: it is not in a shape git reads with that length, it
+/// is split, sparse or read in blocks, or its paths are longer than are read.
+fn git_index_names(bytes: &[u8], object_id_len: usize) -> Result<Vec<GitIndexEntry>, &'static str> {
+    git_index_names_with(bytes, object_id_len).map_err(|why| match why {
+        IndexUnread::Shape => "is not in a shape git reads",
+        IndexUnread::Split => "is split, and its shared part is not read",
+        IndexUnread::Blocks => {
+            "has an offset table (IEOT, EOIE), from which git may read in blocks"
+        }
+        IndexUnread::Sparse => INDEX_SPARSE_REASON,
+        IndexUnread::Large => "names a path longer than 4096 bytes, or more than 128 MiB of paths",
+    })
+}
+
+/// [`git_index_names`], with the reason it is not read: a path is as long as
+/// the entry's flags say (one of 4095 or more ends at its NUL), the padding
+/// after it is not read, the extended flags are read in any version and only
+/// the two git knows may be set, a version 4 path may drop no more of the
+/// path before it than that one has (the first drops nothing), and fewer than
+/// eight bytes before the checksum hold no extension. A NUL inside a path ends
+/// it, as it does for the system calls git makes.
+fn git_index_names_with(
+    bytes: &[u8],
+    object_id_len: usize,
+) -> Result<Vec<GitIndexEntry>, IndexUnread> {
+    use IndexUnread::{Large, Shape};
+    let word = |at: usize| {
+        bytes
+            .get(at..at + 4)
+            .map(|word| u32::from_be_bytes([word[0], word[1], word[2], word[3]]))
+            .ok_or(Shape)
+    };
+    let half = |at: usize| {
+        bytes
+            .get(at..at + 2)
+            .map(|half| u16::from_be_bytes([half[0], half[1]]))
+            .ok_or(Shape)
+    };
+    if bytes.get(..4) != Some(b"DIRC".as_slice()) {
+        return Err(Shape);
+    }
+    let version = word(4)?;
+    if !(2..=4).contains(&version) {
+        return Err(Shape);
+    }
+    let entries = word(8)?;
+    // The index ends with its checksum, one object id long.
+    let end = bytes.len().checked_sub(object_id_len).ok_or(Shape)?;
+    // git looks for an end-of-index entry at its fixed place before the
+    // checksum, not by walking the extensions; one there names offsets git
+    // may read from (its body holds an offset and one object id).
+    for eoie_len in [32, 44] {
+        if end
+            .checked_sub(eoie_len)
+            .and_then(|at| bytes.get(at..at + 4))
+            .is_some_and(|signature| signature == b"EOIE")
+        {
+            return Err(IndexUnread::Blocks);
+        }
+    }
+    let mut at = 12;
+    let mut names: Vec<GitIndexEntry> = Vec::new();
+    let mut previous: Vec<u8> = Vec::new();
+    let mut path_bytes = 0_usize;
+    for _ in 0..entries {
+        let start = at;
+        // ctime and mtime (8 bytes each), then dev, ino, mode, uid, gid and
+        // size (4 each), the object id and 16 bits of flags.
+        let mode = word(start + 24)?;
+        if mode == SPARSE_DIRECTORY_MODE {
+            return Err(IndexUnread::Sparse);
+        }
+        let flags = half(start + 40 + object_id_len)?;
+        at = start + 42 + object_id_len;
+        if flags & 0x4000 != 0 {
+            // 16 more bits: intent-to-add and skip-worktree; git refuses any other.
+            if half(at)? & !0x6000 != 0 {
+                return Err(Shape);
+            }
+            at += 2;
+        }
+        let length = usize::from(flags & 0x0fff);
+        // Entries are bounded by the file, not by the checksum, as git reads them.
+        let rest = bytes.get(at..).ok_or(Shape)?;
+        let to_nul = || rest.iter().position(|byte| *byte == 0).ok_or(Shape);
+        let name = if version == 4 {
+            // How much of the previous path to drop, then the rest of this one.
+            let (dropped, used) = git_index_varint(rest).ok_or(Shape)?;
+            let dropped = if previous.is_empty() { 0 } else { dropped };
+            let kept = previous.len().checked_sub(dropped).ok_or(Shape)?;
+            let suffix = rest.get(used..).ok_or(Shape)?;
+            let suffix_len = if length == 0x0fff {
+                suffix.iter().position(|byte| *byte == 0).ok_or(Shape)?
+            } else {
+                length.checked_sub(kept).ok_or(Shape)?
+            };
+            if kept.saturating_add(suffix_len) > MAX_GIT_INDEX_PATH_LEN {
+                return Err(Large);
+            }
+            let mut name = previous[..kept].to_vec();
+            name.extend_from_slice(suffix.get(..suffix_len).ok_or(Shape)?);
+            at += used + suffix_len + 1;
+            name
+        } else {
+            let name_len = if length == 0x0fff { to_nul()? } else { length };
+            if name_len > MAX_GIT_INDEX_PATH_LEN {
+                return Err(Large);
+            }
+            let name = rest.get(..name_len).ok_or(Shape)?.to_vec();
+            // Padded with one to eight bytes to a multiple of eight.
+            at = start + ((at - start + name_len + 8) & !7);
+            name
+        };
+        if at > bytes.len() {
+            return Err(Shape);
+        }
+        path_bytes += name.len();
+        if path_bytes > MAX_GIT_INDEX_PATH_BYTES {
+            return Err(Large);
+        }
+        let path = name.iter().position(|byte| *byte == 0).map_or(&name[..], |nul| &name[..nul]);
+        names.push(GitIndexEntry {
+            name: path.to_vec(),
+            mode,
+        });
+        previous = name;
+    }
+    // Extensions, each a signature and a length, while eight bytes are left.
+    while at + 8 <= end {
+        let signature = bytes.get(at..at + 4).ok_or(Shape)?;
+        if signature == b"link" {
+            return Err(IndexUnread::Split);
+        }
+        if signature == b"IEOT" || signature == b"EOIE" {
+            return Err(IndexUnread::Blocks);
+        }
+        if signature == b"sdir" {
+            return Err(IndexUnread::Sparse);
+        }
+        let length = usize::try_from(word(at + 4)?).map_err(|_| Shape)?;
+        at = length.checked_add(8).and_then(|step| at.checked_add(step)).ok_or(Shape)?;
+    }
+    Ok(names)
+}
+
+/// Is `path` a plain path under the top of a tree: relative, with no empty,
+/// `.` or `..` component?
+fn git_index_path_is_plain(path: &[u8]) -> bool {
+    !path.starts_with(b"/")
+        && path
+            .split(|byte| *byte == b'/')
+            .all(|component| !matches!(component, b"" | b"." | b".."))
+}
+
+/// A version 4 index's offset number, as git decodes it: seven bits a byte,
+/// most significant first, each continued byte adding one before the shift.
+/// The value and the bytes it took; on overflow, as git, zero and none taken;
+/// `None` for one cut short.
+fn git_index_varint(bytes: &[u8]) -> Option<(usize, usize)> {
+    let mut byte = *bytes.first()?;
+    let mut value = u64::from(byte & 0x7f);
+    let mut used = 1;
+    while byte & 0x80 != 0 {
+        value = value.wrapping_add(1);
+        if value == 0 || value >> (64 - 7) != 0 {
+            return Some((0, 0));
+        }
+        byte = *bytes.get(used)?;
+        used += 1;
+        value = (value << 7) + u64::from(byte & 0x7f);
+    }
+    Some((usize::try_from(value).ok()?, used))
 }
 
 /// Where an operand the tool **follows** points: a `find -L`/`-H` start
@@ -6869,6 +7626,572 @@ mod tests {
                     Expect::Deny("rsync --daemon"),
                 ),
             ],
+        );
+    }
+
+    /// An index in the shape git writes: `version` 2 to 4, `names` as its
+    /// paths (a name ending in `/` is a sparse directory entry, any other a
+    /// file), object ids `object_id_len` bytes long, and `extensions` before
+    /// the checksum.
+    fn git_index(version: u32, names: &[&str], object_id_len: usize, extensions: &[u8]) -> Vec<u8> {
+        let entries: Vec<(&str, u32)> = names
+            .iter()
+            .map(|name| {
+                (
+                    *name,
+                    if name.ends_with('/') {
+                        0o040_000
+                    } else {
+                        0o100_644
+                    },
+                )
+            })
+            .collect();
+        git_index_with_modes(version, &entries, object_id_len, extensions)
+    }
+
+    /// [`git_index`] with each path's mode given.
+    fn git_index_with_modes(
+        version: u32,
+        entries: &[(&str, u32)],
+        object_id_len: usize,
+        extensions: &[u8],
+    ) -> Vec<u8> {
+        let mut bytes = b"DIRC".to_vec();
+        bytes.extend_from_slice(&version.to_be_bytes());
+        bytes.extend_from_slice(&u32::try_from(entries.len()).expect("a few names").to_be_bytes());
+        let mut previous: &[u8] = b"";
+        for (name, mode) in entries {
+            let name = name.as_bytes();
+            let start = bytes.len();
+            // ctime, mtime, dev and ino; the mode; uid, gid and size.
+            bytes.extend_from_slice(&[0; 24]);
+            bytes.extend_from_slice(&mode.to_be_bytes());
+            bytes.extend_from_slice(&[0; 12]);
+            bytes.extend_from_slice(&vec![0; object_id_len]);
+            let length = u16::try_from(name.len().min(0x0fff)).expect("a short name");
+            bytes.extend_from_slice(&length.to_be_bytes());
+            if version == 4 {
+                let common = previous.iter().zip(name).take_while(|(a, b)| a == b).count();
+                let dropped = u8::try_from(previous.len() - common).expect("one varint byte");
+                assert!(dropped < 0x80, "one varint byte");
+                bytes.push(dropped);
+                bytes.extend_from_slice(&name[common..]);
+                bytes.push(0);
+            } else {
+                bytes.extend_from_slice(name);
+                let entry = bytes.len() - start;
+                bytes.extend_from_slice(&vec![0; ((entry + 8) & !7) - entry]);
+            }
+            previous = name;
+        }
+        bytes.extend_from_slice(extensions);
+        bytes.extend_from_slice(&vec![0; object_id_len]);
+        bytes
+    }
+
+    /// The paths of an index, read with object ids `object_id_len` bytes long.
+    fn index_names(bytes: &[u8], object_id_len: usize) -> Result<Vec<Vec<u8>>, &'static str> {
+        git_index_names(bytes, object_id_len)
+            .map(|entries| entries.into_iter().map(|entry| entry.name).collect())
+    }
+
+    /// The index is read in every version and object format git writes it
+    /// in, as git reads it; one git does not read, a split or a sparse index,
+    /// and one with longer paths than are read, is not read.
+    #[test]
+    fn an_index_is_read_as_git_writes_it() {
+        let names = ["a/b/one", "a/b/two", "a/c"];
+        for (version, object_id_len) in [(2, 20), (3, 20), (4, 20), (2, 32), (4, 32)] {
+            let read = index_names(
+                &git_index(version, &names, object_id_len, b""),
+                object_id_len,
+            )
+            .unwrap_or_else(|why| panic!("version {version}, {object_id_len}: {why}"));
+            for name in names {
+                assert!(
+                    read.contains(&name.as_bytes().to_vec()),
+                    "version {version}, object ids of {object_id_len} bytes: {name} not read \
+                     from {read:?}"
+                );
+            }
+        }
+        let tree_extension = b"TREE\0\0\0\x04abcd";
+        let with_extension = index_names(&git_index(2, &["x"], 20, tree_extension), 20);
+        assert_eq!(
+            with_extension,
+            Ok(vec![b"x".to_vec()]),
+            "an extension is stepped over"
+        );
+        let mut split = b"link\0\0\0\x14".to_vec();
+        split.extend_from_slice(&[0; 20]);
+        assert_eq!(
+            index_names(&git_index(2, &["x"], 20, &split), 20),
+            Err("is split, and its shared part is not read")
+        );
+        let submodule = git_index_with_modes(2, &[("sub", 0o160_000), ("x", 0o100_644)], 20, b"");
+        assert_eq!(
+            git_index_names(&submodule, 20),
+            Ok(vec![
+                GitIndexEntry {
+                    name: b"sub".to_vec(),
+                    mode: 0o160_000
+                },
+                GitIndexEntry {
+                    name: b"x".to_vec(),
+                    mode: 0o100_644
+                },
+            ]),
+            "a submodule's entry, with its mode"
+        );
+        for (case, bytes) in [
+            (
+                "a sparse directory entry",
+                git_index(2, &["x", "sparse/"], 20, b""),
+            ),
+            (
+                "the sparse index extension",
+                git_index(2, &["x"], 20, b"sdir\0\0\0\0"),
+            ),
+        ] {
+            assert_eq!(index_names(&bytes, 20), Err(INDEX_SPARSE_REASON), "{case}");
+        }
+        // Read as git reads them: a path as written, padding not read,
+        // bytes too few for an extension before the checksum, a NUL ending a
+        // path, and an extended flag in version 2.
+        let mut padded = git_index(2, &["ab"], 20, b"");
+        // The entry's padding: 62 bytes, the name, then NULs to 72.
+        padded[12 + 66] = b'z';
+        let mut trailing = git_index(2, &["x"], 20, b"");
+        trailing.splice(trailing.len() - 20..trailing.len() - 20, *b"abc");
+        let mut extended = git_index(2, &["x"], 20, b"");
+        // The flags of the first entry, then two bytes of extended flags
+        // (skip-worktree) where the name was: the name moves on by two.
+        extended.splice(12 + 62..12 + 62, [0x40, 0]);
+        extended[12 + 60] |= 0x40;
+        // The entry is now 72 bytes long: six more NULs before the checksum.
+        let checksum = extended.len() - 20;
+        extended.splice(checksum..checksum, [0; 6]);
+        let mut nul = git_index(2, &["ab"], 20, b"");
+        nul[12 + 63] = 0;
+        for (case, bytes, expected) in [
+            (
+                "as written",
+                git_index(2, &["../x", "/y", "a//b"], 20, b""),
+                vec!["../x", "/y", "a//b"],
+            ),
+            ("padding not read", padded, vec!["ab"]),
+            ("a few bytes before the checksum", trailing, vec!["x"]),
+            ("a NUL ends a path", nul, vec!["a"]),
+            ("an extended flag in version 2", extended, vec!["x"]),
+        ] {
+            let read = index_names(&bytes, 20).unwrap_or_else(|why| panic!("{case}: {why}"));
+            for name in expected {
+                assert!(
+                    read.contains(&name.as_bytes().to_vec()),
+                    "{case}: {name} not read from {read:?}"
+                );
+            }
+        }
+        for (case, extension) in [
+            (
+                "an entry offset table in version 4",
+                (4, b"IEOT\0\0\0\x04\0\0\0\x01".as_slice()),
+            ),
+            (
+                "an entry offset table in version 2",
+                (2, b"IEOT\0\0\0\x04\0\0\0\x01".as_slice()),
+            ),
+            (
+                "an end-of-index entry",
+                (2, b"EOIE\0\0\0\x04\0\0\0\x0c".as_slice()),
+            ),
+            (
+                "an end-of-index entry at its place, inside another extension's body",
+                (
+                    2,
+                    b"Zzzz\0\0\0\x20EOIE\0\0\0\x18\0\0\0\x4c\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"
+                        .as_slice(),
+                ),
+            ),
+        ] {
+            assert_eq!(
+                index_names(&git_index(extension.0, &["x"], 20, extension.1), 20),
+                Err("has an offset table (IEOT, EOIE), from which git may read in blocks"),
+                "{case}"
+            );
+        }
+        // A version 4 offset number that overflows is zero to git, which then
+        // reads the path from where the number began.
+        let mut overflow = b"DIRC\0\0\0\x04\0\0\0\x01".to_vec();
+        overflow.extend_from_slice(&[0; 60]);
+        overflow.extend_from_slice(&[0, 2]);
+        overflow.extend_from_slice(&[0xff; 10]);
+        overflow.extend_from_slice(&[0; 20]);
+        assert_eq!(
+            index_names(&overflow, 20),
+            Ok(vec![vec![0xff, 0xff]]),
+            "a varint that overflows"
+        );
+        // A path longer than is read, and version 4 paths whose shared
+        // prefixes add up to more bytes of paths than are read.
+        let long = format!("{}x", "a/".repeat(2100));
+        let count = MAX_GIT_INDEX_PATH_BYTES / 4000 + 1;
+        let mut prefixed = b"DIRC\0\0\0\x04".to_vec();
+        prefixed.extend_from_slice(&u32::try_from(count).expect("entries").to_be_bytes());
+        for entry in 0..count {
+            prefixed.extend_from_slice(&[0; 24]);
+            prefixed.extend_from_slice(&0o100_644_u32.to_be_bytes());
+            prefixed.extend_from_slice(&[0; 32]);
+            prefixed.extend_from_slice(&4000_u16.to_be_bytes());
+            if entry == 0 {
+                prefixed.push(0);
+                prefixed.extend_from_slice(&[b'a'; 4000]);
+            } else {
+                // Drop one byte of the path before, and add one.
+                prefixed.extend_from_slice(&[1, b'b']);
+            }
+            prefixed.push(0);
+        }
+        prefixed.extend_from_slice(&[0; 20]);
+        for (case, bytes) in [
+            (
+                "a path longer than is read",
+                git_index(2, &[long.as_str()], 20, b""),
+            ),
+            ("version 4 paths that add up past what is read", prefixed),
+        ] {
+            assert_eq!(
+                git_index_names_with(&bytes, 20).map(|entries| entries.len()),
+                Err(IndexUnread::Large),
+                "{case}"
+            );
+        }
+        let mut cut = git_index(2, &["x"], 20, b"");
+        // Cut inside its only entry: entries are bounded by the file.
+        cut.truncate(cut.len() - 30);
+        let mut unknown_flag = git_index(3, &["x"], 20, b"");
+        unknown_flag.splice(12 + 62..12 + 62, [0x10, 0]);
+        unknown_flag[12 + 60] |= 0x40;
+        let checksum = unknown_flag.len() - 20;
+        unknown_flag.splice(checksum..checksum, [0; 6]);
+        for (case, bytes) in [
+            ("cut inside an entry", cut),
+            ("version 5", git_index(5, &["x"], 20, b"")),
+            ("an extended flag git does not know", unknown_flag),
+        ] {
+            assert_eq!(
+                git_index_names_with(&bytes, 20),
+                Err(IndexUnread::Shape),
+                "{case}"
+            );
+        }
+    }
+
+    /// A `git rm` removes its index's paths through the links on their way:
+    /// a tracked directory replaced by a link to elsewhere is removed from
+    /// where the link leads. Each index path a pathspec may match beneath a
+    /// link is judged where it resolves, with the directories it empties; a
+    /// tracked symbolic link is removed as the link, and a link into the workspace
+    /// leads where a removal may go. A submodule's directory is removed with
+    /// all it holds: only one that no link leads to is allowed.
+    #[test]
+    fn a_git_rm_is_judged_where_its_index_paths_resolve() {
+        const INDEX_LINK: &str = INDEX_LINK_REASON;
+        let session = move_tree();
+        let tree = &session.tree;
+        let workspace = &tree.workspace;
+        let repository = |name: &str, index: &[u8]| {
+            let top = workspace.join(name);
+            fs::create_dir_all(top.join(".git")).expect("git dir");
+            fs::create_dir_all(top.join("real")).expect("a real directory");
+            fs::write(top.join("real").join("f"), b"x").expect("real/f");
+            fs::write(top.join("top"), b"x").expect("top");
+            // A tracked directory replaced by a link out of the writable set.
+            std::os::unix::fs::symlink(&tree.foreign, top.join("p")).expect("p");
+            // One replaced by a link to a directory of the workspace.
+            std::os::unix::fs::symlink(workspace.join("build"), top.join("inside"))
+                .expect("inside");
+            // A tracked link, which git removes as the link.
+            std::os::unix::fs::symlink(&tree.foreign, top.join("tracked-link"))
+                .expect("tracked link");
+            fs::write(top.join(".git").join("index"), index).expect("index");
+            top
+        };
+        let all = ["inside/f", "p/file", "real/f", "top", "tracked-link"];
+        let repo = repository("repo", &git_index(2, &all, 20, b""));
+        let sha256 = repository("sha256", &git_index(2, &all, 32, b""));
+        // Written with CR LF line ends, which git reads.
+        fs::write(
+            sha256.join(".git").join("config"),
+            "[core]\r\n\trepositoryformatversion = 1\r\n[extensions]\r\n\tobjectformat = sha256\r\n",
+        )
+        .expect("the object format");
+        // A configuration that does not name the object format, with a
+        // continued line.
+        let continued = repository("continued", &git_index(2, &["top"], 20, b""));
+        fs::write(
+            continued.join(".git").join("config"),
+            "[alias]\n\tboth = !echo one \\\n\t\ttwo\n",
+        )
+        .expect("a continued line");
+        // A path written with `..` whose directory above is the workspace's
+        // mount point, which git would empty on the way back up.
+        let escaping_emptied = repository(
+            "escaping-emptied",
+            &git_index(2, &["../mnt/f", "top"], 20, b""),
+        );
+        let unknown_format = repository("unknown-format", &git_index(2, &["top"], 20, b""));
+        fs::write(
+            unknown_format.join(".git").join("config"),
+            "[extensions]\n\tobjectformat = \"sha3\" # not one git knows\n",
+        )
+        .expect("an object format git does not know");
+        let submodule = |name: &str, path: &str| {
+            repository(
+                name,
+                &git_index_with_modes(2, &[(path, 0o160_000), ("top", 0o100_644)], 20, b""),
+            )
+        };
+        // Submodules: one whose directory is a link out, one under the
+        // tracked directory replaced by a link, one whose directory is a link
+        // into the workspace, one a real directory, and one a real directory
+        // that holds a canary.
+        let linked_submodule = submodule("linked-submodule", "sub");
+        std::os::unix::fs::symlink(&tree.foreign, linked_submodule.join("sub")).expect("sub");
+        let submodule_under_link = submodule("submodule-under-link", "p/sub");
+        let submodule_inside = submodule("submodule-inside", "inside");
+        let real_submodule = submodule("real-submodule", "real");
+        let canary_submodule = submodule("canary-submodule", "real");
+        let policy = session.policy.clone().with_canary(canary_submodule.join("real").join("f"));
+        // A path beneath a link to the workspace, whose directories git
+        // empties on the way back up: one is the workspace's mount point.
+        let emptied = repository("emptied", &git_index(2, &["w/mnt/f", "top"], 20, b""));
+        std::os::unix::fs::symlink(workspace, emptied.join("w")).expect("w");
+        // A directory on the way that cannot be looked at: its name is longer
+        // than a name may be.
+        let unread_name = format!("{}/f", "d".repeat(300));
+        let unread = repository("unread", &git_index(2, &[unread_name.as_str()], 20, b""));
+        // A path beneath a file: git removes nothing there.
+        let beneath_a_file = repository("beneath-a-file", &git_index(2, &["top/x"], 20, b""));
+        let unlinked = repository("unlinked", &git_index(4, &["real/f", "top"], 20, b""));
+        let other_index = workspace.join("other-index");
+        fs::write(&other_index, git_index(2, &["p/file", "top"], 20, b"")).expect("other index");
+        let mut split_extension = b"link\0\0\0\x14".to_vec();
+        split_extension.extend_from_slice(&[0; 20]);
+        let split = repository("split", &git_index(2, &["top"], 20, &split_extension));
+        let unreadable = repository("unreadable", b"DIRC\0\0\0\x02");
+        // A sparse index: git takes the paths of a sparse directory from tree
+        // objects.
+        let sparse = repository("sparse", &git_index(2, &["p/", "top"], 20, b""));
+        // A path written with `..`, which git removes from the top as written.
+        let escaping = repository(
+            "escaping",
+            &git_index(2, &["../../foreign/file", "top"], 20, b""),
+        );
+        // A repository whose subdirectory holds a `.git` that is no git
+        // directory: git goes up, and takes the paths from the outer top.
+        let outer = workspace.join("outer");
+        fs::create_dir_all(outer.join(".git")).expect("outer git dir");
+        fs::create_dir_all(outer.join("sub").join(".git")).expect("an empty .git below");
+        std::os::unix::fs::symlink(&tree.foreign, outer.join("sub").join("p")).expect("sub/p");
+        fs::write(
+            outer.join(".git").join("index"),
+            git_index(2, &["sub/p/file"], 20, b""),
+        )
+        .expect("outer index");
+        let judge = |argv: &[&str], cwd: &Path, environment: &[String]| {
+            let argv: Vec<String> = argv.iter().map(|word| (*word).to_string()).collect();
+            let environment: Vec<Vec<u8>> =
+                environment.iter().map(|entry| entry.clone().into_bytes()).collect();
+            policy.evaluate_with_environment(&request(&argv[0], &argv, cwd), &environment)
+        };
+        let index_file = |value: &str| vec![format!("GIT_INDEX_FILE={value}")];
+        let rows: Vec<(&str, ExecDecision, Option<&str>)> = vec![
+            (
+                "a directory of the index replaced by a link out of the writable set",
+                judge(&["git", "rm", "-rf", "p"], &repo, &[]),
+                Some(INDEX_LINK),
+            ),
+            (
+                "the whole tree, which holds that path",
+                judge(&["git", "rm", "-rf", "."], &repo, &[]),
+                Some(INDEX_LINK),
+            ),
+            (
+                "a glob, which may match it",
+                judge(&["git", "rm", "-rf", "p*"], &repo, &[]),
+                Some(INDEX_LINK),
+            ),
+            (
+                "a pathspec taken from below the top",
+                judge(&["git", "rm", "-rf", "../p"], &repo.join("real"), &[]),
+                Some(INDEX_LINK),
+            ),
+            (
+                "a working tree given on the command line",
+                judge(
+                    &["git", "--work-tree=.", "--git-dir=.git", "rm", "-rf", "p"],
+                    &repo,
+                    &[],
+                ),
+                Some(INDEX_LINK),
+            ),
+            (
+                "the same index in the SHA-256 object format",
+                judge(&["git", "rm", "-rf", "."], &sha256, &[]),
+                Some(INDEX_LINK),
+            ),
+            (
+                "a pathspec that matches no path beneath the link",
+                judge(&["git", "rm", "-r", "top", "real"], &repo, &[]),
+                None,
+            ),
+            (
+                "a tracked link, removed as the link",
+                judge(&["git", "rm", "-rf", "tracked-link"], &repo, &[]),
+                None,
+            ),
+            (
+                "a link to a directory of the workspace",
+                judge(&["git", "rm", "-rf", "inside"], &repo, &[]),
+                None,
+            ),
+            (
+                "the whole tree, with tracked links and no path beneath a link",
+                judge(&["git", "rm", "-rf", "."], &unlinked, &[]),
+                None,
+            ),
+            (
+                "an index from GIT_INDEX_FILE that names a path beneath the link",
+                judge(
+                    &["git", "rm", "-rf", "."],
+                    &unlinked,
+                    &index_file(&other_index.display().to_string()),
+                ),
+                Some(INDEX_LINK),
+            ),
+            (
+                "the same, relative to where git runs",
+                judge(
+                    &["git", "rm", "-rf", "."],
+                    &unlinked,
+                    &index_file("../other-index"),
+                ),
+                Some(INDEX_LINK),
+            ),
+            (
+                "a relative GIT_INDEX_FILE, taken from the top, from a subdirectory",
+                judge(
+                    &["git", "rm", "-rf", ".."],
+                    &unlinked.join("real"),
+                    &index_file("../other-index"),
+                ),
+                Some(INDEX_LINK),
+            ),
+            (
+                "an index path written with .., outside the writable set",
+                judge(&["git", "rm", "-rf", "."], &escaping, &[]),
+                Some(INDEX_PATH_REASON),
+            ),
+            (
+                "the outer top, past a .git that is no git directory",
+                judge(&["git", "rm", "-rf", "p"], &outer.join("sub"), &[]),
+                Some(INDEX_LINK),
+            ),
+            (
+                "a sparse index",
+                judge(&["git", "rm", "-rf", "."], &sparse, &[]),
+                Some(INDEX_SPARSE_REASON),
+            ),
+            (
+                "an object format git does not know",
+                judge(&["git", "rm", "-rf", "top"], &unknown_format, &[]),
+                Some("is not one git knows"),
+            ),
+            (
+                "a configuration that does not name the object format",
+                judge(&["git", "rm", "-rf", "."], &continued, &[]),
+                None,
+            ),
+            (
+                "an index path written with .., whose directory above is the mount point",
+                judge(&["git", "rm", "-rf", "."], &escaping_emptied, &[]),
+                Some("— a mount point; the index names ../mnt/f"),
+            ),
+            (
+                "a submodule whose directory is a link out of the writable set",
+                judge(&["git", "rm", "-rf", "."], &linked_submodule, &[]),
+                Some(INDEX_GITLINK_REASON),
+            ),
+            (
+                "a submodule under a link",
+                judge(&["git", "rm", "-rf", "p"], &submodule_under_link, &[]),
+                Some(INDEX_GITLINK_REASON),
+            ),
+            (
+                "a submodule whose directory is a link into the workspace",
+                judge(&["git", "rm", "-f", "inside"], &submodule_inside, &[]),
+                Some(INDEX_GITLINK_REASON),
+            ),
+            (
+                "a submodule that is a directory of the tree",
+                judge(&["git", "rm", "-rf", "."], &real_submodule, &[]),
+                None,
+            ),
+            (
+                "a submodule whose directory holds a canary",
+                judge(&["git", "rm", "-f", "real"], &canary_submodule, &[]),
+                Some(INDEX_GITLINK_REASON),
+            ),
+            (
+                "a directory emptied through a link is the workspace's mount point",
+                judge(&["git", "rm", "-rf", "."], &emptied, &[]),
+                Some("removes each directory it empties on the way"),
+            ),
+            (
+                "a path beneath a file",
+                judge(&["git", "rm", "-rf", "."], &beneath_a_file, &[]),
+                None,
+            ),
+            (
+                "a directory on the way that cannot be looked at",
+                judge(&["git", "rm", "-rf", "."], &unread, &[]),
+                Some("cannot be looked at"),
+            ),
+            (
+                "an empty GIT_INDEX_FILE",
+                judge(&["git", "rm", "-rf", "."], &unlinked, &index_file("")),
+                Some("GIT_INDEX_FILE in this command's environment is empty"),
+            ),
+            (
+                "a split index",
+                judge(&["git", "rm", "-rf", "top"], &split, &[]),
+                Some("is split, and its shared part is not read"),
+            ),
+            (
+                "an index not in a shape git reads",
+                judge(&["git", "rm", "-rf", "top"], &unreadable, &[]),
+                Some("is not in a shape git reads"),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (name, decision, expected) in &rows {
+            let agrees = match (decision, expected) {
+                (ExecDecision::Allow, None) => true,
+                (ExecDecision::Deny { reason }, Some(phrase)) => reason.contains(phrase),
+                _ => false,
+            };
+            if !agrees {
+                failures.push(format!("  {name}: expected {expected:?}, got {decision:?}"));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} of {} rows disagreed:\n{}",
+            failures.len(),
+            rows.len(),
+            failures.join("\n")
         );
     }
 

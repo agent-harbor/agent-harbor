@@ -141,17 +141,17 @@ protocol.
   values of the environment the exec passes (`envp`, or the process's own
   for `execv`/`execvp`), which the argv does not show. The shared classifier
   names them per command (`exec_veto::environment_names`: `HOME` for an
-  `rsync`; `GIT_DIR`, `GIT_WORK_TREE` and `GIT_COMMON_DIR` for a `git clean`,
-  `git rm` or `git mv`), the shim reads those names and no others and sends
-  them with the check (`ExecCheckWithEnvironment`, appended to the union; the
-  handshake version is `1.2`), and they appear in no log, message or record
-  beyond the check itself. A git removal with none of its names set is sent
-  as the plain `ExecCheck`. A value longer than 4096 bytes, a name given
-  twice and a value holding a NUL are refused. An exec check from a shim
-  with an older handshake whose check needs them (an `rsync`'s, a git
-  removal's) is refused,
-  with a reason that says to update the shim, and logged once per server
-  process.
+  `rsync`; `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR` and `GIT_INDEX_FILE`
+  for a `git clean`, `git rm` or `git mv`), the shim reads those names and no
+  others and sends them with the check (`ExecCheckWithEnvironment`, appended
+  to the union; the handshake version is `1.3`), and they appear in no log,
+  message or record beyond the check itself. A git removal with none of its
+  names set is sent as the plain `ExecCheck`. A value longer than 4096 bytes,
+  a name given twice and a value holding a NUL are refused. An exec check
+  whose check needs them (an `rsync`'s, a git removal's) from a shim with an
+  older handshake, or none, is refused, sent with the environment or
+  without, with a reason that says to update the shim; a plain one is
+  logged once per server process.
 - Commands outside the destructive class are not checked, so the common path
   pays nothing. The class is decided from the program's basename and its argv
   (`ah_command_trace_proto::exec_veto::classify`), shared by the shim and the
@@ -264,25 +264,58 @@ command runs in (`env -C DIR`, `env --chdir=DIR`, `sudo -D DIR`,
 `sudo --chdir=DIR`, attached or inside a cluster) is refused: its operands are
 relative to that directory, not to the working directory the request names.
 So is a `git clean`, `git rm` or `git mv` behind an assignment that tells git
-which repository or working tree to use (`GIT_DIR`, `GIT_WORK_TREE`,
-`GIT_COMMON_DIR`, whose configuration may name the tree); the `GIT_CONFIG…`
+which repository, working tree or index to use (`GIT_DIR`, `GIT_WORK_TREE`,
+`GIT_COMMON_DIR`, whose configuration may name the tree, `GIT_INDEX_FILE`); the `GIT_CONFIG…`
 variables do not, as git reads `core.worktree` only from the repository's own
 configuration. The same variables exported into the exec's environment
 (by a shell, a hook in a linked worktree, `git submodule foreach`, a dotfile
 manager) are judged, not refused: `GIT_DIR` as a `--git-dir`, `GIT_WORK_TREE`
-as a `--work-tree` and `GIT_COMMON_DIR` as a `commondir` naming that
+as a `--work-tree`, `GIT_COMMON_DIR` as a `commondir` naming that
 directory (its configuration read as well as the `commondir` file's, which
-is stricter than git), each relative value taken from where the `-C`s lead,
+is stricter than git) and `GIT_INDEX_FILE` as the index a `git rm` takes
+its paths from (below), each relative value taken from where the `-C`s lead
+(a relative `GIT_INDEX_FILE` from the top of the working tree, where git
+opens it),
 and a flag on the command line wins over its variable, as in git. An empty
 value, and one through a per-process tree, is refused. So is a git removal
 behind `sudo`, `doas` or `env` while any of them is set: `sudo` and `doas`
 drop them by default, and an `env` whose own exec is not checked (a static
 one) may unset them, so git may not see what the exec passes. The other
 `GIT_*` variables are not read: `GIT_OBJECT_DIRECTORY` holds no path git
-removes, `GIT_INDEX_FILE` selects which paths of the tree git knows, and git
-(2.56, measured) took `core.worktree` from neither `GIT_CONFIG_PARAMETERS` nor
-`GIT_CONFIG_COUNT`; the command line's `-c core.worktree` is still refused, as
-above. With a
+removes, and git (2.56, measured) took `core.worktree` from neither
+`GIT_CONFIG_PARAMETERS` nor `GIT_CONFIG_COUNT`; the command line's
+`-c core.worktree` is still refused, as above. A `git rm` (not `--cached`)
+removes the paths of its index, each taken from the top of the working tree
+as text, through every link on the way: a tracked directory replaced by a
+link to elsewhere is removed from where the link leads (git 2.56, measured,
+also for `git rm -rf .`), and so is each directory it empties on the way
+back up. So the index is read, for every git directory git may use with each
+top its paths may be taken from (the given working tree; otherwise the
+configured ones and the directory holding its `.git`): the exec's
+`GIT_INDEX_FILE` or the git directory's `index`, in versions 2 to 4, as git
+reads it (a path as long as its entry says, padding unread), with the object
+id length that `extensions.objectFormat` in the common directory's `config`
+names (SHA-1 when unset); at most 128 MiB of index, 4096 bytes a path and
+128 MiB of paths, and a million of its directories looked at. Every path in
+it that a pathspec may match (one with a glob character matches any) with a
+link among its parent directories, and every one that is not a plain path
+under the top (`..`, `.`, an empty component, a leading `/`), is judged as a
+removal target where it resolves: allowed where a removal there would be,
+refused with the reason otherwise; a directory git empties on the way back
+up, beyond such a link or above such a path, is refused when it is critical.
+A tracked symbolic link is removed as the link and judged as its pathspec,
+so `git rm -rf .` in a tree with tracked links runs. A submodule's entry,
+whose directory git removes with all it holds, is allowed only as a
+directory of the tree that no link leads to, and judged with what it holds.
+Refused: an index that cannot be read or is not in a shape git reads, one in
+an object format git does not know, a split index (its shared part is
+another file), a sparse index (git takes the paths of a sparse directory
+from tree objects), one with an entry offset table or an end-of-index entry
+(git writes these only when told to read in blocks), and a directory on the
+way that cannot be looked at for a reason other than that nothing is there.
+The configuration is read for the object format only when it names
+`objectFormat`, and a CR before a line feed is part of the line end.
+With a
 `--work-tree` the repository's configuration is not read for a tree, and its
 `--git-dir` and common directory are still judged as named. A command that
 removes nothing runs there as before. `env` and
