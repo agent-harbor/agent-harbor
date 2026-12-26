@@ -213,7 +213,14 @@ use std::os::unix::ffi::OsStringExt;
 /// directory here, one behind a change of directory, one behind `sudo` or
 /// `doas`, and one whose check arrives without the environment it needs
 /// ([`NO_ENVIRONMENT_REASON`]), moves ALLOW -> DENY.
-pub const REMOVAL_POLICY_VERSION: u32 = 8;
+///
+/// **8 -> 9.** A git pathspec whose text, normalized without following a
+/// link, names a refused path; a `bwrap` with a writable bind and an option
+/// this check does not know, or whose payload words were read as a root bound
+/// at itself; and a git or alias file swapped for a FIFO or a link after it
+/// was resolved move ALLOW -> DENY. A `bwrap` whose payload words were read
+/// as its options may move DENY -> ALLOW.
+pub const REMOVAL_POLICY_VERSION: u32 = 9;
 
 /// Why a target is refused outright, whatever the operation.
 ///
@@ -972,7 +979,7 @@ impl RemovalPolicy {
                             ),
                         };
                     }
-                    let pathspec_verdict = self.judge_targets(op, &repository, pathspecs);
+                    let pathspec_verdict = self.judge_git_pathspecs(op, &repository, pathspecs);
                     if !pathspec_verdict.is_allow() {
                         return pathspec_verdict;
                     }
@@ -1184,18 +1191,17 @@ impl RemovalPolicy {
                     }
                     if op == RemovalOp::GitRm {
                         for pathspec in &git.pathspecs {
-                            let Some(target) = resolve_removal_target(&base, pathspec) else {
-                                continue;
-                            };
-                            // git never removes the working tree's own top
-                            // directory, only what is under it.
-                            let denial = if target == tree {
-                                self.judge_canary_subtree(op, pathspec, &target)
-                            } else {
-                                self.judge_one(op, pathspec, &target)
-                            };
-                            if let Some(denial) = denial {
-                                return denial;
+                            for target in git_pathspec_targets(&base, pathspec) {
+                                // git never removes the working tree's own top
+                                // directory, only what is under it.
+                                let denial = if target == tree {
+                                    self.judge_canary_subtree(op, pathspec, &target)
+                                } else {
+                                    self.judge_one(op, pathspec, &target)
+                                };
+                                if let Some(denial) = denial {
+                                    return denial;
+                                }
                             }
                         }
                         continue;
@@ -1213,7 +1219,20 @@ impl RemovalPolicy {
                     {
                         return denial;
                     }
-                    let verdict = self.judge_targets(op, &base, &move_destinations(&base, &moved));
+                    // The sources as git takes them: their text, joined and
+                    // normalized without following a link.
+                    let as_git_reads: Vec<Vec<u8>> = moved
+                        .sources
+                        .iter()
+                        .filter(|source| !source.is_empty())
+                        .map(|source| git_pathspec_text(&base, source))
+                        .collect();
+                    if let Some(denial) = self.judge_move_sources(op, &base, &as_git_reads, landing)
+                    {
+                        return denial;
+                    }
+                    let verdict =
+                        self.judge_git_pathspecs(op, &base, &move_destinations(&base, &moved));
                     if !verdict.is_allow() {
                         return verdict;
                     }
@@ -1323,6 +1342,24 @@ impl RemovalPolicy {
             };
             if let Some(denial) = self.judge_one(op, operand, &target) {
                 return denial;
+            }
+        }
+        ExecDecision::Allow
+    }
+
+    /// [`Self::judge_targets`] for git pathspecs: each judged at every path
+    /// it may name ([`git_pathspec_targets`]).
+    fn judge_git_pathspecs(
+        &self,
+        op: RemovalOp,
+        cwd: &Path,
+        pathspecs: &[Vec<u8>],
+    ) -> ExecDecision {
+        for pathspec in pathspecs {
+            for target in git_pathspec_targets(cwd, pathspec) {
+                if let Some(denial) = self.judge_one(op, pathspec, &target) {
+                    return denial;
+                }
             }
         }
         ExecDecision::Allow
@@ -1516,20 +1553,7 @@ const MAX_ALIAS_FILE_LEN: u64 = 1 << 20;
 /// is not a regular file (a FIFO would hold the read open, a device need not
 /// end), is longer than [`MAX_ALIAS_FILE_LEN`], or cannot be read.
 fn read_alias_file(file: &Path) -> Result<Option<Vec<u8>>, ()> {
-    use std::io::Read as _;
-    match std::fs::metadata(file) {
-        Ok(metadata) if metadata.is_file() && metadata.len() <= MAX_ALIAS_FILE_LEN => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        _ => return Err(()),
-    }
-    let mut text = Vec::new();
-    std::fs::File::open(file)
-        .and_then(|opened| opened.take(MAX_ALIAS_FILE_LEN + 1).read_to_end(&mut text))
-        .map_err(|_| ())?;
-    if text.len() as u64 > MAX_ALIAS_FILE_LEN {
-        return Err(());
-    }
-    Ok(Some(text))
+    read_small_regular_file(file, MAX_ALIAS_FILE_LEN)
 }
 
 /// Does popt read this entry of a `popt.d`? It reads what a `*` glob lists
@@ -1818,6 +1842,23 @@ fn judge_sandbox_binds(args: &[Vec<u8>], index: usize) -> ExecDecision {
     ExecDecision::Allow
 }
 
+/// Open `path` for reading without following a link at its end, without
+/// waiting on a FIFO and without taking a terminal as the controlling one.
+#[cfg(unix)]
+fn open_without_following(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_NOCTTY)
+        .open(path)
+}
+
+/// Open `path` for reading; the descriptor is judged after the open.
+#[cfg(not(unix))]
+fn open_without_following(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
 /// The longest git file ([`read_git_file`]) read; a configuration git
 /// writes is far shorter.
 const MAX_GIT_FILE_LEN: u64 = 1 << 20;
@@ -1827,18 +1868,40 @@ const MAX_GIT_FILE_LEN: u64 = 1 << 20;
 /// would hold the read open), is longer than [`MAX_GIT_FILE_LEN`], or cannot
 /// be read.
 fn read_git_file(file: &Path) -> Result<Option<Vec<u8>>, String> {
+    read_small_regular_file(file, MAX_GIT_FILE_LEN).map_err(|()| not_written_by_git(file))
+}
+
+/// The bytes of a small file the policy reads (a git file, an option alias
+/// file), at most `max` of them. `Ok(None)`: there is none. `Err`: one that is
+/// not a regular file, is longer than `max`, or cannot be read.
+///
+/// The path is resolved first, so a file that is a link (as some tools make a
+/// `.git` or a configuration) is read where it leads. The resolved path is
+/// then opened without following a link and without waiting on a FIFO, and
+/// judged on the descriptor: a file swapped for a link, a FIFO or a device
+/// after the resolve is judged as what was opened.
+fn read_small_regular_file(file: &Path, max: u64) -> Result<Option<Vec<u8>>, ()> {
     use std::io::Read as _;
-    match std::fs::metadata(file) {
-        Ok(metadata) if metadata.is_file() && metadata.len() <= MAX_GIT_FILE_LEN => {}
+    let resolved = match std::fs::canonicalize(file) {
+        Ok(resolved) => resolved,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        _ => return Err(not_written_by_git(file)),
+        Err(_) => return Err(()),
+    };
+    // Nothing but a regular file is opened (a device need not be safe to
+    // open), and what was opened is a regular file too.
+    let regular = |metadata: &std::fs::Metadata| metadata.is_file();
+    if !std::fs::metadata(&resolved).is_ok_and(|metadata| regular(&metadata)) {
+        return Err(());
+    }
+    let opened = open_without_following(&resolved).map_err(|_| ())?;
+    let metadata = opened.metadata().map_err(|_| ())?;
+    if !regular(&metadata) || metadata.len() > max {
+        return Err(());
     }
     let mut text = Vec::new();
-    std::fs::File::open(file)
-        .and_then(|opened| opened.take(MAX_GIT_FILE_LEN + 1).read_to_end(&mut text))
-        .map_err(|_| not_written_by_git(file))?;
-    if text.len() as u64 > MAX_GIT_FILE_LEN {
-        return Err(not_written_by_git(file));
+    opened.take(max + 1).read_to_end(&mut text).map_err(|_| ())?;
+    if text.len() as u64 > max {
+        return Err(());
     }
     Ok(Some(text))
 }
@@ -2176,6 +2239,32 @@ pub fn resolve_removal_target(cwd: &Path, operand: &[u8]) -> Option<PathBuf> {
     } else {
         resolve_absolute_target(&joined)
     })
+}
+
+/// The paths a git pathspec may name: where it resolves as a removal target
+/// ([`resolve_removal_target`]), and where git itself takes it. git joins the
+/// directory it runs in and the pathspec as text and normalizes the result
+/// without following a link, so `l/../x` is `x` to git wherever `l` leads.
+/// Both are judged; empty for a pathspec that names nothing.
+fn git_pathspec_targets(base: &Path, pathspec: &[u8]) -> Vec<PathBuf> {
+    let Some(resolved) = resolve_removal_target(base, pathspec) else {
+        return Vec::new();
+    };
+    let as_text = PathBuf::from(os_string_from_bytes(&git_pathspec_text(base, pathspec)));
+    if as_text == resolved {
+        vec![resolved]
+    } else {
+        vec![resolved, as_text]
+    }
+}
+
+/// A git pathspec as git takes it: `base` and the pathspec joined as text and
+/// normalized lexically ([`normalize_lexically`]), as bytes.
+fn git_pathspec_text(base: &Path, pathspec: &[u8]) -> Vec<u8> {
+    normalize_lexically(&base.join(PathBuf::from(os_string_from_bytes(pathspec))))
+        .into_os_string()
+        .as_encoded_bytes()
+        .to_vec()
 }
 
 /// Where an operand the tool **follows** points: a `find -L`/`-H` start
@@ -7032,6 +7121,122 @@ mod tests {
             ),
         ]);
         check_rows(&session.policy, &rows);
+    }
+
+    /// git takes a pathspec as text: the directory it runs in and the
+    /// pathspec joined and normalized without following a link. A link the
+    /// agent made in the tree, with `..` after it, names one path to the
+    /// kernel and another to git, so a git pathspec is judged at both.
+    #[test]
+    fn a_git_pathspec_is_judged_where_git_takes_it() {
+        let base = tempfile::tempdir().expect("a base directory");
+        let base = canonicalize_best_effort(base.path());
+        let workspace = base.join("workspace");
+        let repository = workspace.join("repo");
+        fs::create_dir_all(repository.join(".git")).expect("git dir");
+        fs::write(repository.join(".git/config"), b"[core]\n\tbare = false\n").expect("config");
+        fs::create_dir_all(repository.join("a/b")).expect("a/b");
+        std::os::unix::fs::symlink(repository.join("a/b"), repository.join("l")).expect("link");
+        // A path the policy guards inside the tree (a mount point; the walk
+        // of `git clean` would reach a canary there whatever its pathspecs).
+        let guarded = repository.join("m");
+        let policy = RemovalPolicy::for_workspace(&workspace).with_mount_point(&guarded);
+        // The kernel's reading of the pathspec spares the guarded path, git's
+        // does not: without the second, every row below is allowed.
+        assert_eq!(
+            resolve_removal_target(&repository, b"l/../m"),
+            Some(repository.join("a/m")),
+            "vacuous: the link does not lead the kernel's reading elsewhere"
+        );
+        let words = |argv: &[&str]| argv.iter().map(|word| (*word).to_string()).collect::<Vec<_>>();
+        let judge = |argv: &[&str]| policy.evaluate(&request(argv[0], &words(argv), &repository));
+        let guarded_reason = Criticality::MountPoint.description();
+        for argv in [
+            &["git", "rm", "-r", "l/../m"][..],
+            &["git", "clean", "-xdf", "l/../m"],
+            &["git", "mv", "l/../m", "a/moved"],
+            &["git", "mv", "a/b/x", "l/../m"],
+        ] {
+            let decision = judge(argv);
+            assert!(
+                decision.reason().is_some_and(|reason| reason.contains(guarded_reason)),
+                "{argv:?}: {decision:?}"
+            );
+        }
+        // The same pathspecs without the link are judged as before.
+        assert!(judge(&["git", "rm", "-r", "a/b/../x"]).is_allow());
+        assert!(judge(&["git", "clean", "-xdf", "l/x"]).is_allow());
+    }
+
+    /// The files the policy reads are resolved, then opened without following
+    /// a link and judged on what was opened: a configuration that is a link
+    /// is read where it leads, and a FIFO is refused at once. (The swap
+    /// between the resolve and the open these guard against is not raced
+    /// here.)
+    #[test]
+    fn the_files_the_policy_reads_are_judged_on_what_was_opened() {
+        const ELSEWHERE: &str = "which does not hold";
+        const NOT_WRITTEN: &str = "is not in a shape git writes";
+        let base = tempfile::tempdir().expect("a base directory");
+        let base = canonicalize_best_effort(base.path());
+        let workspace = base.join("workspace");
+        let foreign = base.join("foreign");
+        fs::create_dir_all(&foreign).expect("foreign");
+        let policy =
+            RemovalPolicy::for_workspace(&workspace).with_option_alias_dirs([&base.join("etc")]);
+        let clean = |repository: &Path| {
+            let argv = ["git", "clean", "-xdf"].map(String::from);
+            policy.evaluate(&request("git", &argv, repository))
+        };
+        let fifo = |path: &Path| {
+            let name =
+                std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("a C path");
+            // SAFETY: a NUL-terminated path that outlives the call.
+            assert_eq!(
+                unsafe { libc::mkfifo(name.as_ptr(), 0o600) },
+                0,
+                "mkfifo {}",
+                path.display()
+            );
+        };
+        // A configuration that is a link, naming a tree elsewhere: read.
+        let linked = workspace.join("linked");
+        fs::create_dir_all(linked.join(".git")).expect("linked");
+        let stored = workspace.join("stored-config");
+        fs::write(
+            &stored,
+            format!("[core]\n\tworktree = {}\n", foreign.display()),
+        )
+        .expect("config");
+        std::os::unix::fs::symlink(&stored, linked.join(".git/config")).expect("config link");
+        let decision = clean(&linked);
+        assert!(
+            decision.reason().is_some_and(|reason| reason.contains(ELSEWHERE)),
+            "{decision:?}"
+        );
+        // A configuration that is a FIFO: refused, and the check returns.
+        let piped = workspace.join("piped");
+        fs::create_dir_all(piped.join(".git")).expect("piped");
+        fifo(&piped.join(".git/config"));
+        let decision = clean(&piped);
+        assert!(
+            decision.reason().is_some_and(|reason| reason.contains(NOT_WRITTEN)),
+            "{decision:?}"
+        );
+        // A `.popt` that is a FIFO: refused, and the check returns.
+        let home = base.join("home");
+        fs::create_dir_all(&home).expect("home");
+        fifo(&home.join(".popt"));
+        fs::create_dir_all(workspace.join("src")).expect("src");
+        let argv = ["rsync", "-a", "src/", "dst/"].map(String::from);
+        let decision = policy.evaluate_with_environment(
+            &request("rsync", &argv, &workspace),
+            &[format!("HOME={}", home.display()).into_bytes()],
+        );
+        assert!(
+            decision.reason().is_some_and(|reason| reason.contains("cannot be read")),
+            "{decision:?}"
+        );
     }
 
     /// popt may rewrite any rsync option from an alias file, so an rsync is

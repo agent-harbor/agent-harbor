@@ -820,15 +820,17 @@ const BWRAP_PATH_OPTIONS: &[(&[u8], usize)] = &[
 /// into the writable bind from a path that names another file here. A
 /// read-only bind of a plain path at another is left to the policy, which
 /// allows it only for a source that is not a directory
-/// ([`bwrap_moved_read_only_sources`]). Every word after it is read as an
-/// option, so a payload word that spells one counts too: an over-refusal.
+/// ([`bwrap_moved_read_only_sources`]). Only its options are read
+/// ([`bwrap_options`]); beside a writable bind, an option this check does not
+/// know maps a path too.
 fn bwrap_paths(args: &[Vec<u8>], index: usize) -> BwrapPaths {
-    let words = args.get(index + 1..).unwrap_or(&[]);
+    let options = bwrap_options(args, index);
+    let words = options.words;
     let (mut root_bound, mut hides, mut links, mut writable) = (false, false, false, false);
     // What only matters beside a writable bind.
-    let mut leads_elsewhere = false;
-    for (at, word) in words.iter().enumerate() {
-        let word = word.as_slice();
+    let mut leads_elsewhere = options.unknown;
+    for &at in &options.starts {
+        let word = words[at].as_slice();
         if BWRAP_UNREAD_OPTIONS.contains(&word) {
             return BwrapPaths::Mapped;
         }
@@ -886,10 +888,11 @@ fn bwrap_paths(args: &[Vec<u8>], index: usize) -> BwrapPaths {
 /// has at that path and not a link.
 #[must_use]
 pub fn bwrap_named_paths(args: &[Vec<u8>], index: usize) -> Vec<Vec<u8>> {
-    let words = args.get(index + 1..).unwrap_or(&[]);
+    let options = bwrap_options(args, index);
+    let words = options.words;
     let mut paths = Vec::new();
-    for (at, word) in words.iter().enumerate() {
-        let word = word.as_slice();
+    for &at in &options.starts {
+        let word = words[at].as_slice();
         let offsets: &[usize] =
             if BWRAP_WRITABLE_BINDS.contains(&word) || BWRAP_READ_ONLY_BINDS.contains(&word) {
                 &[1, 2]
@@ -927,17 +930,133 @@ fn bind_sources(
     options: &[&[u8]],
     keep: impl Fn(&[u8], &[u8]) -> bool,
 ) -> Vec<Vec<u8>> {
-    let words = args.get(index + 1..).unwrap_or(&[]);
-    words
+    let read = bwrap_options(args, index);
+    let words = read.words;
+    read.starts
         .iter()
-        .enumerate()
-        .filter(|(_, word)| options.contains(&word.as_slice()))
-        .filter_map(|(at, _)| {
+        .filter(|at| options.contains(&words[**at].as_slice()))
+        .filter_map(|at| {
             let source = plain_absolute(words.get(at + 1)?)?;
             keep(source, words.get(at + 2)?).then(|| source.to_vec())
         })
         .collect()
 }
+
+/// The options of a `bwrap` command line, read by their arity
+/// ([`BWRAP_OPTION_ARITY`]) up to its payload: the first word that is not an
+/// option, or `--`. A payload word that spells an option is not one.
+struct BwrapOptions<'a> {
+    /// The words after `bwrap`, up to where reading stopped.
+    words: &'a [Vec<u8>],
+    /// Where in `words` each option starts.
+    starts: Vec<usize>,
+    /// Reading stopped at an option this check does not know, whose
+    /// arity, and so where the payload starts, is unknown.
+    unknown: bool,
+}
+
+/// Read the options of the `bwrap` at `index` in `args` ([`BwrapOptions`]).
+fn bwrap_options(args: &[Vec<u8>], index: usize) -> BwrapOptions<'_> {
+    let words = args.get(index + 1..).unwrap_or(&[]);
+    let mut starts = Vec::new();
+    let mut at = 0;
+    while let Some(word) = words.get(at) {
+        let word = word.as_slice();
+        if word == b"--" || !word.starts_with(b"-") {
+            return BwrapOptions {
+                words: &words[..at],
+                starts,
+                unknown: false,
+            };
+        }
+        let Some((_, arity)) = BWRAP_OPTION_ARITY.iter().find(|(option, _)| *option == word) else {
+            return BwrapOptions {
+                words: &words[..at],
+                starts,
+                unknown: true,
+            };
+        };
+        starts.push(at);
+        at += 1 + arity;
+    }
+    BwrapOptions {
+        words,
+        starts,
+        unknown: false,
+    }
+}
+
+/// Every option `bwrap` takes, with the number of words after it that are
+/// its values.
+const BWRAP_OPTION_ARITY: &[(&[u8], usize)] = &[
+    (b"--help", 0),
+    (b"--version", 0),
+    (b"--level-prefix", 0),
+    (b"--unshare-all", 0),
+    (b"--share-net", 0),
+    (b"--unshare-user", 0),
+    (b"--unshare-user-try", 0),
+    (b"--unshare-ipc", 0),
+    (b"--unshare-pid", 0),
+    (b"--unshare-net", 0),
+    (b"--unshare-uts", 0),
+    (b"--unshare-cgroup", 0),
+    (b"--unshare-cgroup-try", 0),
+    (b"--disable-userns", 0),
+    (b"--assert-userns-disabled", 0),
+    (b"--die-with-parent", 0),
+    (b"--as-pid-1", 0),
+    (b"--new-session", 0),
+    (b"--clearenv", 0),
+    (b"--args", 1),
+    (b"--argv0", 1),
+    (b"--userns", 1),
+    (b"--userns2", 1),
+    (b"--pidns", 1),
+    (b"--uid", 1),
+    (b"--gid", 1),
+    (b"--hostname", 1),
+    (b"--chdir", 1),
+    (b"--unsetenv", 1),
+    (b"--lock-file", 1),
+    (b"--sync-fd", 1),
+    (b"--remount-ro", 1),
+    (b"--exec-label", 1),
+    (b"--file-label", 1),
+    (b"--proc", 1),
+    (b"--dev", 1),
+    (b"--tmpfs", 1),
+    (b"--mqueue", 1),
+    (b"--dir", 1),
+    (b"--seccomp", 1),
+    (b"--add-seccomp-fd", 1),
+    (b"--block-fd", 1),
+    (b"--userns-block-fd", 1),
+    (b"--info-fd", 1),
+    (b"--json-status-fd", 1),
+    (b"--cap-add", 1),
+    (b"--cap-drop", 1),
+    (b"--perms", 1),
+    (b"--size", 1),
+    (b"--overlay-src", 1),
+    (b"--tmp-overlay", 1),
+    (b"--ro-overlay", 1),
+    (b"--setenv", 2),
+    (b"--bind", 2),
+    (b"--bind-try", 2),
+    (b"--dev-bind", 2),
+    (b"--dev-bind-try", 2),
+    (b"--ro-bind", 2),
+    (b"--ro-bind-try", 2),
+    (b"--bind-fd", 2),
+    (b"--ro-bind-fd", 2),
+    (b"--file", 2),
+    (b"--bind-data", 2),
+    (b"--ro-bind-data", 2),
+    (b"--symlink", 2),
+    (b"--chmod", 2),
+    (b"--overlay", 3),
+];
 
 /// `path` as one plain absolute path without the slashes it ends in (`/`
 /// itself kept): `None` for a relative path or one with an empty, `.` or
@@ -3854,6 +3973,50 @@ mod tests {
             (&["bwrap", "--bind", "/w//x", "/w//x", "ls"], launcher_at(0)),
             (&["bwrap", "--ro-bind-fd", "3", "/w", "ls"], launcher_at(0)),
             (&["bwrap", "--tmp-overlay", "/w", "ls"], launcher_at(0)),
+            // Only bwrap's options are read, by their arity, up to the payload
+            // or `--`: a payload word that spells an option binds nothing, and
+            // so does an option's value.
+            (
+                &[
+                    "bwrap",
+                    "--bind",
+                    "/w",
+                    "/w",
+                    "--symlink",
+                    "/h",
+                    "/w/l",
+                    "ls",
+                    "--dev-bind",
+                    "/",
+                    "/",
+                ],
+                launcher_at(0),
+            ),
+            (
+                &[
+                    "bwrap",
+                    "--bind",
+                    "/w",
+                    "/w",
+                    "--",
+                    "ls",
+                    "--symlink",
+                    "/h",
+                    "/w/l",
+                ],
+                binds_at(0),
+            ),
+            (
+                &["bwrap", "--setenv", "A", "--bind", "ls", "/a", "/b"],
+                None,
+            ),
+            // Beside a writable bind, an option this check does not know may
+            // map a path, and hides where the payload starts.
+            (
+                &["bwrap", "--bind", "/w", "/w", "--frobnicate", "ls"],
+                launcher_at(0),
+            ),
+            (&["bwrap", "--frobnicate", "ls"], None),
             // A link made in the root bound at itself is made on the host;
             // anything that hides the host keeps it inside.
             (

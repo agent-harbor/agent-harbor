@@ -287,7 +287,12 @@ it from a path that names another file here: a read-only bind
 `--file`, `--bind-data`, `--ro-bind-data`, `--chmod`, `--remount-ro`)
 whose path is not a plain absolute path, and a kernel mount at another
 path than its own (`--proc` but at `/proc`, `--dev` but at `/dev`,
-`--mqueue` but at `/dev/mqueue`). A `bwrap` whose
+`--mqueue` but at `/dev/mqueue`). Only bwrap's own options are read, each
+with the number of values it takes, up to the payload (the first word that
+is not an option, or `--`): a payload word or an option's value that spells
+an option is not one. Beside a writable bind, an option bwrap may take that
+the check does not know refuses too, as it may map a path and hides where
+the payload starts. A `bwrap` whose
 writable binds are each of a path at itself is judged by the policy:
 bwrap resolves a source through links on this side, and under a `--tmpfs`
 or a fresh root it makes the paths it mounts at and their parents as plain
@@ -704,7 +709,11 @@ from the directory the `-C`s lead to. Their operands are judged as `rm` and
 `mv` operands, taken from that directory when it is inside the tree and from
 the tree's top otherwise: every `git rm` pathspec as a removal target, every
 `git mv` source as a move source, landing as an `mv` source does, and the
-`git mv` destination as a `mv` destination.
+`git mv` destination as a `mv` destination. git joins the directory it runs
+in and a pathspec as text and normalizes the result without following a
+link, so a link in the tree with `..` after it (`l/../x`) names one path to
+the kernel and another to git: every `git clean`, `git rm` and `git mv`
+pathspec is judged at both.
 
 Without a `--work-tree`, which wins over it, the repository's own
 `core.worktree` may name the tree `git clean`, `git rm` and `git mv` act in; a
@@ -723,7 +732,12 @@ on its line, `key = value` lines, whole-line comments, a leading byte-order
 mark, and a `[core]` `worktree` value with none of `\ " ; #` or a tab. Any
 other shape, a control byte, a line ending in a backslash, a NUL in a `.git`
 or `commondir` file, a file that is not a regular file or is longer than
-1 MiB, and a file that cannot be read are refused.
+1 MiB, and a file that cannot be read are refused. The files the policy
+reads (these and rsync's alias files) are resolved first, so a `.git` or a
+configuration that is a link, as some tools make, is read where it leads;
+the resolved path is then opened without following a link and without
+waiting on a FIFO, and judged on what was opened, so a file swapped after
+the resolve is judged as what it was swapped for.
 
 A `git rm` pathspec naming the working tree itself (`git rm -r .`) removes what
 is under it and never the tree's top, so it is judged only by the canary rule.
