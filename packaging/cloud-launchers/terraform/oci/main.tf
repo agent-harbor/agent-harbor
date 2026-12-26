@@ -31,8 +31,53 @@ data "oci_core_images" "hub" {
   sort_order     = "DESC"
 }
 
+# Recovery onto a retained volume (specs/One-Click-Cloud-Launchers.md,
+# "Recovering a hub onto a retained data volume"): with existing_data_volume_id
+# set the module creates no data volume, attaches the named one, and reads it
+# when it plans, so that the instance's preconditions can refuse, before
+# anything is created, a volume outside the instance's availability domain and
+# a volume still attached to an instance (a volume of another region is not
+# found by the lookup). With no availability_domain
+# given, the instance goes to the volume's.
 locals {
-  availability_domain = var.availability_domain != "" ? var.availability_domain : data.oci_identity_availability_domains.ads.availability_domains[0].name
+  create_data_volume = var.existing_data_volume_id == ""
+}
+
+data "oci_core_volume" "existing" {
+  count     = local.create_data_volume ? 0 : 1
+  volume_id = var.existing_data_volume_id
+}
+
+# The named volume's attachments. An attachment lives in its instance's
+# compartment, and the API lists them one compartment at a time, so they are
+# listed in two: the volume's own compartment (where the former stack created
+# its instance) and this deployment's compartment (var.compartment_ocid, where
+# the new instance goes). Any attachment in either that is not DETACHED
+# (ATTACHING, ATTACHED or DETACHING) refuses the volume: the module never takes
+# a volume from another instance. An attachment by an instance in a third
+# compartment is not seen here; the attachment itself then fails, after the
+# instance is created.
+data "oci_core_volume_attachments" "existing" {
+  count          = local.create_data_volume ? 0 : 1
+  compartment_id = data.oci_core_volume.existing[0].compartment_id
+  volume_id      = var.existing_data_volume_id
+}
+
+data "oci_core_volume_attachments" "existing_in_deployment" {
+  count          = local.create_data_volume ? 0 : 1
+  compartment_id = var.compartment_ocid
+  volume_id      = var.existing_data_volume_id
+}
+
+locals {
+  availability_domain = var.availability_domain != "" ? var.availability_domain : (local.create_data_volume ? data.oci_identity_availability_domains.ads.availability_domains[0].name : data.oci_core_volume.existing[0].availability_domain)
+}
+
+# Adding count moved the volume to index 0. This block records the move, so a
+# state written before the input existed keeps the volume.
+moved {
+  from = oci_core_volume.data
+  to   = oci_core_volume.data[0]
 }
 
 resource "oci_core_vcn" "hub" {
@@ -121,6 +166,7 @@ resource "oci_core_subnet" "hub" {
 # Resource Manager Destroy job) refuse; the volume is its own resource, so
 # terminating the instance never removes it either.
 resource "oci_core_volume" "data" {
+  count               = local.create_data_volume ? 1 : 0
   compartment_id      = var.compartment_ocid
   availability_domain = local.availability_domain
   display_name        = "${var.name}-data"
@@ -192,6 +238,17 @@ resource "oci_core_instance" "hub" {
       condition     = !local.is_arm || (var.ocpus >= 2 && var.ocpus <= 4 && var.memory_in_gbs >= 12 && var.memory_in_gbs <= 24)
       error_message = "VM.Standard.A1.Flex (Always Free compatible) takes 2-4 OCPUs and 12-24 GiB of memory."
     }
+    precondition {
+      condition     = local.create_data_volume ? true : data.oci_core_volume.existing[0].availability_domain == local.availability_domain
+      error_message = "existing_data_volume_id is not in availability_domain: leave availability_domain empty or set it to the volume's."
+    }
+    precondition {
+      condition = local.create_data_volume ? true : length([for a in concat(
+        data.oci_core_volume_attachments.existing[0].volume_attachments == null ? [] : data.oci_core_volume_attachments.existing[0].volume_attachments,
+        data.oci_core_volume_attachments.existing_in_deployment[0].volume_attachments == null ? [] : data.oci_core_volume_attachments.existing_in_deployment[0].volume_attachments,
+      ) : a if a.state != "DETACHED"]) == 0
+      error_message = "existing_data_volume_id is attached to an instance: stop or terminate the former instance and detach the volume first; the module never takes a volume from another instance."
+    }
   }
 }
 
@@ -200,7 +257,7 @@ resource "oci_core_instance" "hub" {
 resource "oci_core_volume_attachment" "data" {
   attachment_type = "paravirtualized"
   instance_id     = oci_core_instance.hub.id
-  volume_id       = oci_core_volume.data.id
+  volume_id       = local.create_data_volume ? oci_core_volume.data[0].id : var.existing_data_volume_id
   device          = "/dev/oracleoci/oraclevdb"
   is_read_only    = false
 }

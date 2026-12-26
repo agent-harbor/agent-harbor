@@ -5,7 +5,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.36",
-      "templateHash": "3249753178154747610"
+      "templateHash": "13561744954387951604"
     },
     "description": "Agent Harbor OSS fleet hub on Azure: one VM from the Community Gallery image, a static public IP, a network security group (TCP 22 from sshCidr, TCP 80 and 443, UDP 9443) and a retained data disk mounted at /var/lib/ah."
   },
@@ -79,6 +79,14 @@
       "maxValue": 32767,
       "metadata": {
         "description": "Size of the Premium_LRS data disk mounted at /var/lib/ah."
+      }
+    },
+    "existingDataVolumeId": {
+      "type": "string",
+      "defaultValue": "",
+      "maxLength": 512,
+      "metadata": {
+        "description": "Recovery only: the resource ID of a retained, detached data disk (the dataDiskId output of the former deployment) to attach instead of creating one. It must be a regional (not zonal), detached (Unattached) disk in location; the deployment checks before the VM is created. Leave empty to create a disk."
       }
     },
     "dnsLabel": {
@@ -199,7 +207,8 @@
     "vnetName": "[format('{0}-vnet', parameters('vmName'))]",
     "nicName": "[format('{0}-nic', parameters('vmName'))]",
     "dataDiskName": "[format('{0}-data', parameters('vmName'))]",
-    "cloudConfigTemplate": "#cloud-config\nwrite_files:\n  - path: /var/lib/ah/bootstrap.json\n    permissions: \"0600\"\n    owner: root:root\n    content: '{\"schema_version\":1,\"vm_id\":\"@@VM_ID@@\",\"tenant_id\":\"self-hosted\",\"project_id\":\"default\",\"creator\":{\"ssh_authorized_key\":\"@@SSH_KEY@@\",\"ssh_from_cidrs\":[\"@@SSH_CIDR@@\"],\"ssh_user\":\"admin\",\"purpose\":\"operator break-glass administration of a self-hosted hub\"},\"enrollment\":{\"server_url\":\"https://127.0.0.1\",\"fleet_url\":\"https://127.0.0.1:9443\",\"server_spiffe_id\":\"spiffe://agent-harbor.local/ah/serve\",\"server_tls_pin_sha256\":\"\",\"method\":\"iid_azure\"}}'\n  - path: /etc/ah/hub-tls.env\n    permissions: \"0600\"\n    owner: root:root\n    content: |\n      AH_TLS_SANS=@@TLS_SANS@@\n  - path: /etc/ah/hub-launcher.env\n    permissions: \"0644\"\n    owner: root:root\n    content: |\n      AH_TLS_MODE=@@TLS_MODE@@\n      AH_PUBLIC_DOMAIN=@@PUBLIC_DOMAIN@@\n      AH_ACME_EMAIL=@@ACME_EMAIL@@\n      AH_TLS_CUSTOM_CERT_FILE=@@CUSTOM_CERT_FILE@@\n      AH_TLS_CUSTOM_KEY_FILE=@@CUSTOM_KEY_FILE@@\n      AH_DATABASE_BACKEND=@@DATABASE_BACKEND@@\nfs_setup:\n  - label: ah-data\n    filesystem: ext4\n    device: /dev/disk/azure/scsi1/lun0\n    partition: none\n"
+    "createDataDisk": "[empty(parameters('existingDataVolumeId'))]",
+    "cloudConfigTemplate": "#cloud-config\nwrite_files:\n  - path: /var/lib/ah/bootstrap.json\n    permissions: \"0600\"\n    owner: root:root\n    content: '{\"schema_version\":1,\"vm_id\":\"@@VM_ID@@\",\"tenant_id\":\"self-hosted\",\"project_id\":\"default\",\"creator\":{\"ssh_authorized_key\":\"@@SSH_KEY@@\",\"ssh_from_cidrs\":[\"@@SSH_CIDR@@\"],\"ssh_user\":\"admin\",\"purpose\":\"operator break-glass administration of a self-hosted hub\"},\"enrollment\":{\"server_url\":\"https://127.0.0.1\",\"fleet_url\":\"https://127.0.0.1:9443\",\"server_spiffe_id\":\"spiffe://agent-harbor.local/ah/serve\",\"server_tls_pin_sha256\":\"\",\"method\":\"iid_azure\"}}'\n  - path: /etc/ah/hub-tls.env\n    permissions: \"0600\"\n    owner: root:root\n    content: |\n      AH_TLS_SANS=@@TLS_SANS@@\n  - path: /etc/ah/hub-launcher.env\n    permissions: \"0644\"\n    owner: root:root\n    content: |\n      AH_TLS_MODE=@@TLS_MODE@@\n      AH_PUBLIC_DOMAIN=@@PUBLIC_DOMAIN@@\n      AH_ACME_EMAIL=@@ACME_EMAIL@@\n      AH_TLS_CUSTOM_CERT_FILE=@@CUSTOM_CERT_FILE@@\n      AH_TLS_CUSTOM_KEY_FILE=@@CUSTOM_KEY_FILE@@\n      AH_DATABASE_BACKEND=@@DATABASE_BACKEND@@\nfs_setup:\n  - label: ah-data\n    filesystem: ext4\n    device: /dev/disk/azure/scsi1/lun0\n    partition: any\n"
   },
   "resources": [
     {
@@ -330,6 +339,7 @@
       ]
     },
     {
+      "condition": "[variables('createDataDisk')]",
       "type": "Microsoft.Compute/disks",
       "apiVersion": "2023-10-02",
       "name": "[variables('dataDiskName')]",
@@ -382,7 +392,7 @@
               "deleteOption": "Detach",
               "caching": "ReadWrite",
               "managedDisk": {
-                "id": "[resourceId('Microsoft.Compute/disks', variables('dataDiskName'))]"
+                "id": "[if(variables('createDataDisk'), resourceId('Microsoft.Compute/disks', variables('dataDiskName')), if(and(and(equals(toLower(replace(coalesce(tryGet(if(not(variables('createDataDisk')), reference(extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}', split(parameters('existingDataVolumeId'), '/')[2], split(parameters('existingDataVolumeId'), '/')[4]), 'Microsoft.Compute/disks', last(split(parameters('existingDataVolumeId'), '/'))), '2023-10-02', 'full'), null()), 'location'), ''), ' ', '')), toLower(replace(parameters('location'), ' ', ''))), empty(coalesce(tryGet(if(not(variables('createDataDisk')), reference(extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}', split(parameters('existingDataVolumeId'), '/')[2], split(parameters('existingDataVolumeId'), '/')[4]), 'Microsoft.Compute/disks', last(split(parameters('existingDataVolumeId'), '/'))), '2023-10-02', 'full'), null()), 'zones'), createArray()))), equals(coalesce(tryGet(tryGet(if(not(variables('createDataDisk')), reference(extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}', split(parameters('existingDataVolumeId'), '/')[2], split(parameters('existingDataVolumeId'), '/')[4]), 'Microsoft.Compute/disks', last(split(parameters('existingDataVolumeId'), '/'))), '2023-10-02', 'full'), null()), 'properties'), 'diskState'), ''), 'Unattached')), parameters('existingDataVolumeId'), string(int('launcher-input-rejected'))))]"
               }
             }
           ]
@@ -437,7 +447,7 @@
     },
     "dataDiskId": {
       "type": "string",
-      "value": "[resourceId('Microsoft.Compute/disks', variables('dataDiskName'))]"
+      "value": "[if(variables('createDataDisk'), resourceId('Microsoft.Compute/disks', variables('dataDiskName')), parameters('existingDataVolumeId'))]"
     }
   }
 }

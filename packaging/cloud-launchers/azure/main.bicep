@@ -14,8 +14,10 @@
 //
 // The data disk is its own resource, attached with deleteOption Detach, so
 // deleting the VM never removes it. Deleting the resource group does: delete the
-// VM (and its NIC and public IP) instead, and re-deploy with the disk's name to
-// attach the same disk to a new VM.
+// VM (and its NIC and public IP) instead, and deploy again with
+// existingDataVolumeId set to the disk's resource ID to attach the same disk to
+// a new VM (specs/One-Click-Cloud-Launchers.md, "Recovering a hub onto a
+// retained data volume").
 
 metadata description = 'Agent Harbor OSS fleet hub on Azure: one VM from the Community Gallery image, a static public IP, a network security group (TCP 22 from sshCidr, TCP 80 and 443, UDP 9443) and a retained data disk mounted at /var/lib/ah.'
 
@@ -59,6 +61,10 @@ param sshCidr string
 @minValue(20)
 @maxValue(32767)
 param dataDiskSizeGB int = 100
+
+@description('Recovery only: the resource ID of a retained, detached data disk (the dataDiskId output of the former deployment) to attach instead of creating one. It must be a regional (not zonal), detached (Unattached) disk in location; the deployment checks before the VM is created. Leave empty to create a disk.')
+@maxLength(512)
+param existingDataVolumeId string = ''
 
 @description('Optional Azure DNS label: <label>.<region>.cloudapp.azure.com points at the hub.')
 @maxLength(63)
@@ -162,6 +168,11 @@ var vnetName = '${vmName}-vnet'
 var nicName = '${vmName}-nic'
 var dataDiskName = '${vmName}-data'
 
+// Recovery onto a retained disk: no disk is created, and the VM attaches the
+// named one once its region has been checked. The disk may be in another
+// resource group of the subscription, such as the former deployment's.
+var createDataDisk = empty(existingDataVolumeId)
+
 // The first-boot document: kept in step with render_launcher_cloud_config() in
 // crates/ah-cloud-bootstrap. The @@NAME@@ placeholders are replaced below.
 var cloudConfigTemplate = '''
@@ -190,7 +201,7 @@ fs_setup:
   - label: ah-data
     filesystem: ext4
     device: /dev/disk/azure/scsi1/lun0
-    partition: none
+    partition: any
 '''
 
 resource publicIp 'Microsoft.Network/publicIPAddresses@2023-11-01' = {
@@ -315,7 +326,7 @@ resource nic 'Microsoft.Network/networkInterfaces@2023-11-01' = {
 
 // The state of the hub, a Premium_LRS managed disk of its own so that deleting
 // the VM never removes it (the VM attaches it with deleteOption Detach).
-resource dataDisk 'Microsoft.Compute/disks@2023-10-02' = {
+resource dataDisk 'Microsoft.Compute/disks@2023-10-02' = if (createDataDisk) {
   name: dataDiskName
   location: location
   sku: {
@@ -330,6 +341,20 @@ resource dataDisk 'Microsoft.Compute/disks@2023-10-02' = {
     }
     diskSizeGB: dataDiskSizeGB
   }
+}
+
+// The disk existingDataVolumeId names, read where the VM's properties are
+// evaluated: a disk of another region, a zonal disk (the VM is regional, and
+// Azure attaches a zonal disk only to a VM in its zone) or a disk whose
+// diskState is not Unattached (attached to a VM, or reserved by a deallocated
+// one) fails the VM's deployment before the VM is created (the same int()
+// refusal as the input checks above). A missing disk fails the read the same
+// way. The VM is deployed last, so the network resources it depends on (public
+// IP, security group, network, NIC) already exist when it fails; a corrected
+// deployment of the same name updates them in place.
+resource existingDataDisk 'Microsoft.Compute/disks@2023-10-02' existing = if (!createDataDisk) {
+  name: last(split(existingDataVolumeId, '/'))
+  scope: resourceGroup(split(existingDataVolumeId, '/')[2], split(existingDataVolumeId, '/')[4])
 }
 
 resource vm 'Microsoft.Compute/virtualMachines@2024-03-01' = {
@@ -366,7 +391,7 @@ resource vm 'Microsoft.Compute/virtualMachines@2024-03-01' = {
           deleteOption: 'Detach'
           caching: 'ReadWrite'
           managedDisk: {
-            id: dataDisk.id
+            id: createDataDisk ? dataDisk.id : ((toLower(replace(existingDataDisk.?location ?? '', ' ', '')) == toLower(replace(location, ' ', '')) && empty(existingDataDisk.?zones ?? []) && (existingDataDisk.?properties.?diskState ?? '') == 'Unattached') ? existingDataVolumeId : string(int('launcher-input-rejected')))
           }
         }
       ]
@@ -407,4 +432,4 @@ resource vm 'Microsoft.Compute/virtualMachines@2024-03-01' = {
 output publicIpAddress string = publicIp.properties.ipAddress
 output hubUrl string = 'https://${publicIp.properties.ipAddress}'
 output fqdn string = empty(dnsLabel) ? '' : publicIp.properties.dnsSettings.fqdn
-output dataDiskId string = dataDisk.id
+output dataDiskId string = createDataDisk ? dataDisk.id : existingDataVolumeId

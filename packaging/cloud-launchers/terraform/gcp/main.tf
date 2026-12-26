@@ -20,14 +20,40 @@ resource "google_compute_address" "hub" {
   address_type = "EXTERNAL"
 }
 
+# Recovery onto a retained volume (specs/One-Click-Cloud-Launchers.md,
+# "Recovering a hub onto a retained data volume"): with existing_data_volume_id
+# set the module creates no data volume, attaches the named one, and reads it
+# when it plans, so that the instance's preconditions can refuse, before
+# anything is created, a disk outside var.zone and a disk that an instance
+# still uses (the disk's `users`, the instances it is attached to). The ID is
+# the disk's Terraform ID (the data_disk output),
+# projects/<project>/zones/<zone>/disks/<name>.
+# local.create_data_volume is defined in the locals block before the instance.
+
+data "google_compute_disk" "existing" {
+  count   = local.create_data_volume ? 0 : 1
+  project = local.existing_disk.project
+  zone    = local.existing_disk.zone
+  name    = local.existing_disk.name
+}
+
+# Adding count moved the disk to index 0. This block records the move, so a
+# state written before the input existed keeps the disk (the module never
+# renames or drops it: the spec's GCP Retention).
+moved {
+  from = google_compute_disk.data
+  to   = google_compute_disk.data[0]
+}
+
 # The state of the hub. prevent_destroy makes `terraform destroy` refuse; the
 # instance attaches it with auto_delete = false, so deleting the instance never
 # removes it either.
 resource "google_compute_disk" "data" {
-  name = "${var.name}-data"
-  type = var.data_disk_type
-  size = var.data_disk_size_gb
-  zone = var.zone
+  count = local.create_data_volume ? 1 : 0
+  name  = "${var.name}-data"
+  type  = var.data_disk_type
+  size  = var.data_disk_size_gb
+  zone  = var.zone
   labels = {
     agent-harbor = "hub-data"
   }
@@ -68,7 +94,12 @@ resource "google_compute_firewall" "web" {
 }
 
 locals {
-  tls_sans = join(",", concat([google_compute_address.hub.address], var.tls_extra_sans))
+  # Whether this module creates the data volume (no existing_data_volume_id).
+  create_data_volume = var.existing_data_volume_id == ""
+  existing_disk      = local.create_data_volume ? null : regex("^projects/(?P<project>[^/]+)/zones/(?P<zone>[^/]+)/disks/(?P<name>[^/]+)$", var.existing_data_volume_id)
+  tls_sans           = join(",", concat([google_compute_address.hub.address], var.tls_extra_sans))
+  # The disk the instance gets: the one created here, or the named one.
+  data_disk_id = local.create_data_volume ? google_compute_disk.data[0].id : var.existing_data_volume_id
 }
 
 resource "google_compute_instance" "hub" {
@@ -92,7 +123,7 @@ resource "google_compute_instance" "hub" {
   }
 
   attached_disk {
-    source      = google_compute_disk.data.id
+    source      = local.data_disk_id
     device_name = "ah-data"
     mode        = "READ_WRITE"
   }
@@ -134,6 +165,22 @@ resource "google_compute_instance" "hub" {
     precondition {
       condition     = (var.custom_certificate_file == "") == (var.custom_key_file == "")
       error_message = "custom_certificate_file and custom_key_file are given together or not at all."
+    }
+    # The disk is read by the project, zone and name in its ID (the data
+    # source takes them as arguments), so a disk that the read finds is in the
+    # ID's project and zone; these compare them with the deployment's. A disk
+    # of another project cannot be attached to this instance.
+    precondition {
+      condition     = local.create_data_volume ? true : local.existing_disk.project == var.project
+      error_message = "existing_data_volume_id is a disk of another project: deploy into the disk's project."
+    }
+    precondition {
+      condition     = local.create_data_volume ? true : basename(data.google_compute_disk.existing[0].zone) == var.zone
+      error_message = "existing_data_volume_id is not in var.zone: set zone (and region) to the disk's zone."
+    }
+    precondition {
+      condition     = local.create_data_volume ? true : (data.google_compute_disk.existing[0].users == null ? 0 : length(data.google_compute_disk.existing[0].users)) == 0
+      error_message = "existing_data_volume_id is attached to an instance: stop or delete the former instance and detach the disk first; the module never takes a disk from another instance."
     }
   }
 }

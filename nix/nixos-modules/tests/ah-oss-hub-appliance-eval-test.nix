@@ -285,7 +285,7 @@ let
             && mountsData services.ah-bootstrap-from-carrier
             && lib.elem "ah-fleet-hub.service" services.ah-bootstrap-from-carrier.before
           )
-      # Decision G (approved 2026-11-26 by operator, relayed by fm-mgr): the
+      # Decision G (approved 2026-11-26 by operator): the
       # creator key is installed whatever the selection did; the consumer stays
       # behind the selection and runs after the key step.
       ++ check (p "the creator key unit is missing, mounts no data volume, or is tied to the selection") (
@@ -385,7 +385,7 @@ let
               "postgresql"
               "postgresql-setup"
             ]
-        # Decision J (approved 2026-11-26 by operator, relayed by fm-mgr): pgBackRest
+        # Decision J (approved 2026-11-26 by operator): pgBackRest
         # keeps the PostgreSQL profile's backups, in a repository on the volume,
         # and its units run only when PostgreSQL was selected.
         ++ check (p "pgBackRest backups are not enabled with the repository on the volume") (
@@ -436,7 +436,7 @@ let
         ++ check (p "the WAL archive command does not name the configuration file") (
           lib.hasInfix "--config=" config.services.postgresql.settings.archive_command
         )
-        # Decision K (approved 2026-11-26 by operator, relayed by fm-mgr): the
+        # Decision K (approved 2026-11-26 by operator): the
         # selection refuses PostgreSQL below the memory minimum, 7 GiB by default.
         ++
           check (p "the selection unit does not pass the PostgreSQL memory minimum (7168 MiB by default)")

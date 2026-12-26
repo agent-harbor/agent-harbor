@@ -14,6 +14,12 @@
 #     network use. Each download is pinned to the version and the checksums of
 #     the module's committed .terraform.lock.hcl (see the comment at
 #     tofu_validate).
+#   * `tofu test` on every terraform/<cloud> module with the test file
+#     terraform-tests/<cloud>.tftest.hcl: plans against a mock provider (no
+#     credential, no cloud API) of the module's own logic, such as recovery
+#     onto a retained data volume (milestone M8). The test files live outside
+#     the modules so that stack.zip, which carries all of terraform/oci, does
+#     not ship them.
 #   * `cfn-lint` on aws/cloudformation.yaml.
 #   * `bicep build` on azure/main.bicep, which must equal the committed
 #     azure/azuredeploy.json byte for byte (that file is compiler output).
@@ -217,6 +223,24 @@ fi
 
 for cloud in aws gcp azure oci hetzner digitalocean; do
   step "tofu validate terraform/$cloud" tofu_validate "$copy/terraform/$cloud"
+done
+
+# tofu_test <cloud>: `tofu test` of terraform/<cloud> with
+# terraform-tests/<cloud>.tftest.hcl, in a copy of its own (the default test
+# directory is the module's tests/), initialised from the module's lock file as
+# tofu_validate does. Every run of the file uses a mock provider, so nothing
+# but the pinned provider download reaches the network.
+tofu_test() {
+  local dir="$work/tftest-$1"
+  rm -rf "$dir"
+  cp -r "$copy/terraform/$1" "$dir" &&
+    mkdir -p "$dir/tests" &&
+    cp "$copy/terraform-tests/$1.tftest.hcl" "$dir/tests/" &&
+    tofu_validate "$dir" >/dev/null &&
+    tofu -chdir="$dir" test -no-color
+}
+for cloud in aws gcp azure oci hetzner digitalocean; do
+  step "tofu test terraform/$cloud (terraform-tests/$cloud.tftest.hcl)" tofu_test "$cloud"
 done
 
 # The OCI stack exactly as the release script builds it. Its root names the

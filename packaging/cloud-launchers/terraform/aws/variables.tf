@@ -54,6 +54,16 @@ variable "data_volume_size_gib" {
   }
 }
 
+variable "existing_data_volume_id" {
+  type        = string
+  default     = ""
+  description = "Recovery: the ID (vol-...) of a retained data volume to attach instead of creating one. It must be detached and in subnet_id's availability zone; the module checks both before it creates anything and never force-detaches."
+  validation {
+    condition     = can(regex("^(vol-[0-9a-f]{8,17})?$", var.existing_data_volume_id))
+    error_message = "existing_data_volume_id is an EBS volume ID (vol-...) or empty."
+  }
+}
+
 # The TLS parameters map onto services.agent-harbor.fleet-hub.tls.* (see the
 # spec's Automatic TLS Provisioning).
 variable "tls_mode" {

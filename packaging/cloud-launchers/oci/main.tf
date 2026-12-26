@@ -81,6 +81,14 @@ variable "image_ocid" {
   default = ""
 }
 
+# Recovery onto a retained Block Volume (specs/One-Click-Cloud-Launchers.md,
+# "Recovering a hub onto a retained data volume"): the module creates no volume,
+# attaches this one, and places the instance in its availability domain.
+variable "existing_data_volume_id" {
+  type    = string
+  default = ""
+}
+
 # The root must name the provider's source itself: a provider block whose local
 # name the root does not declare means hashicorp/oci, a different provider from
 # the module's oracle/oci, which then would not receive this region. The
@@ -114,6 +122,8 @@ module "hub" {
   # Resource Manager variables are strings: a comma-separated list here.
   tls_extra_sans = var.tls_extra_sans == "" ? [] : split(",", var.tls_extra_sans)
   image_ocid     = var.image_ocid
+
+  existing_data_volume_id = var.existing_data_volume_id
 }
 
 output "public_ip" {

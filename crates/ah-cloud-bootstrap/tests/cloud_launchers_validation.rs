@@ -324,12 +324,49 @@ impl Cfn<'_> {
             Value::Mapping(m) if m.len() == 1 => {
                 let (k, arg) = m.iter().next().unwrap();
                 match k.as_str().unwrap() {
-                    "Ref" => Value::String(
-                        self.env
-                            .get(arg.as_str().unwrap())
+                    "Ref" => {
+                        let name = arg.as_str().unwrap();
+                        let value = self
+                            .env
+                            .get(name)
                             .unwrap_or_else(|| panic!("Ref {arg:?} unknown"))
-                            .clone(),
-                    ),
+                            .clone();
+                        // A `List<...>` parameter is a list: its value is given
+                        // comma-separated, and the empty string is the empty list.
+                        let ty = self.template["Parameters"][name]["Type"].as_str().unwrap_or("");
+                        if ty.starts_with("List<") {
+                            Value::Sequence(
+                                value
+                                    .split(',')
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| Value::String(s.to_string()))
+                                    .collect(),
+                            )
+                        } else {
+                            Value::String(value)
+                        }
+                    }
+                    "Fn::Join" => {
+                        let a = arg.as_sequence().unwrap();
+                        let items = match self.ev(&a[1]) {
+                            Value::Sequence(items) => items,
+                            other => panic!("Fn::Join of {other:?}"),
+                        };
+                        Value::String(
+                            items.iter().map(str_of).collect::<Vec<_>>().join(&str_of(&a[0])),
+                        )
+                    }
+                    "Fn::Select" => {
+                        let a = arg.as_sequence().unwrap();
+                        let index: usize = str_of(&a[0]).parse().unwrap();
+                        match self.ev(&a[1]) {
+                            Value::Sequence(items) => items
+                                .get(index)
+                                .unwrap_or_else(|| panic!("Fn::Select {index} out of range"))
+                                .clone(),
+                            other => panic!("Fn::Select of {other:?}"),
+                        }
+                    }
                     "Fn::Sub" => match arg {
                         Value::String(s) => Value::String(self.sub(s, &BTreeMap::new())),
                         Value::Sequence(a) => {
@@ -565,7 +602,9 @@ fn check_cloudformation() {
     let device = default_data_volume_device(Platform::Aws).unwrap();
     let att = at(&t, "Resources.DataVolumeAttachment.Properties");
     assert_eq!(str_of(&att["Device"]), device);
-    assert_eq!(str_of(&att["VolumeId"]["Ref"]), "DataVolume");
+    // The created volume, or ExistingDataVolumeId (M8; see
+    // check_cloudformation_existing_data_volume).
+    assert_eq!(str_of(&att["VolumeId"]["Fn::If"][1]["Ref"]), "DataVolume");
     // The instance's own root volume is encrypted and disposable; the state
     // is on the data volume only.
     let root = at(
@@ -830,6 +869,22 @@ fn prevent_destroy(res: &hcl::Block) -> bool {
         .any(|l| tf::text(tf::attr(l.body(), "prevent_destroy")) == "true")
 }
 
+/// The attachment expression `e` names the module's own volume `resource`
+/// (`<type>.data`, which has a `count` since M8: the volume is created unless
+/// `existing_data_volume_id` names one), directly or through the local it
+/// reads. Which volume it names for which input is
+/// test_cloud_launcher_existing_data_volume_input's subject.
+fn names_created_volume(main: &hcl::Body, e: &hcl::Expression, resource: &str) -> bool {
+    let text = tf::text(e);
+    let created = format!("{resource}[0].id");
+    if text.contains(&created) {
+        return true;
+    }
+    tf::blocks(main, "locals").iter().flat_map(|b| b.body().attributes()).any(|a| {
+        text.contains(&format!("local.{}", a.key())) && tf::text(a.expr()).contains(&created)
+    })
+}
+
 fn check_terraform_aws() {
     let dir = "terraform/aws";
     let main = tf::parse(&format!("{dir}/main.tf"));
@@ -1012,7 +1067,11 @@ fn check_terraform_gcp() {
         "100"
     );
     let att = tf::blocks(inst.body(), "attached_disk")[0].body();
-    assert!(tf::text(tf::attr(att, "source")).contains("google_compute_disk.data"));
+    assert!(names_created_volume(
+        &main,
+        tf::attr(att, "source"),
+        "google_compute_disk.data"
+    ));
     assert_eq!(
         default_data_volume_device(Platform::Gcp).unwrap().rsplit('/').next().unwrap(),
         format!("google-{}", tf::text(tf::attr(att, "device_name")))
@@ -1519,9 +1578,12 @@ fn check_azure_arm() {
         attached["deleteOption"], "Detach",
         "deleting the VM keeps the disk"
     );
-    assert_eq!(
-        attached["managedDisk"]["id"],
-        "[resourceId('Microsoft.Compute/disks', variables('dataDiskName'))]"
+    // The created disk, or existingDataVolumeId once checked (M8; see
+    // check_azure_existing_data_volume).
+    assert!(
+        attached["managedDisk"]["id"].as_str().unwrap().starts_with(
+            "[if(variables('createDataDisk'), resourceId('Microsoft.Compute/disks', variables('dataDiskName')),"
+        )
     );
     assert!(
         vm["dependsOn"]
@@ -1663,9 +1725,11 @@ fn check_terraform_azure() {
         "resource",
         &["azurerm_virtual_machine_data_disk_attachment", "data"],
     );
-    assert!(
-        tf::text(tf::attr(att.body(), "managed_disk_id")).contains("azurerm_managed_disk.data")
-    );
+    assert!(names_created_volume(
+        &main,
+        tf::attr(att.body(), "managed_disk_id"),
+        "azurerm_managed_disk.data"
+    ));
     assert!(
         tf::text(tf::attr(att.body(), "virtual_machine_id"))
             .contains("azurerm_linux_virtual_machine.hub")
@@ -1843,10 +1907,11 @@ fn check_terraform_oci() {
         tf::text(tf::attr(att.body(), "device")),
         default_data_volume_device(Platform::Oci).unwrap()
     );
-    assert_eq!(
-        tf::text(tf::attr(att.body(), "volume_id")),
-        "oci_core_volume.data.id"
-    );
+    assert!(names_created_volume(
+        &main,
+        tf::attr(att.body(), "volume_id"),
+        "oci_core_volume.data"
+    ));
     assert_eq!(
         tf::text(tf::attr(att.body(), "instance_id")),
         "oci_core_instance.hub.id"
@@ -2439,10 +2504,11 @@ fn check_terraform_hetzner() {
     assert_eq!(def("data_volume_size_gb"), "100");
     let att = tf::labeled(&main, "resource", &["hcloud_volume_attachment", "data"]);
     assert_eq!(tf::text(tf::attr(att.body(), "automount")), "false");
-    assert_eq!(
-        tf::text(tf::attr(att.body(), "volume_id")),
-        "hcloud_volume.data.id"
-    );
+    assert!(names_created_volume(
+        &main,
+        tf::attr(att.body(), "volume_id"),
+        "hcloud_volume.data"
+    ));
     assert_eq!(
         tf::text(tf::attr(att.body(), "server_id")),
         "hcloud_server.hub.id"
@@ -2507,7 +2573,11 @@ fn check_terraform_digitalocean() {
     // Droplet: the volume is attached at creation, the reserved IP leads the
     // certificate's addresses.
     let inst = tf::labeled(&main, "resource", &["digitalocean_droplet", "hub"]);
-    assert!(tf::text(tf::attr(inst.body(), "volume_ids")).contains("digitalocean_volume.data.id"));
+    assert!(names_created_volume(
+        &main,
+        tf::attr(inst.body(), "volume_ids"),
+        "digitalocean_volume.data"
+    ));
     assert_tls_preconditions(inst);
     let locals = tf::blocks(&main, "locals")[0].body();
     let sans = tf::text(tf::attr(locals, "tls_sans"));
@@ -4114,8 +4184,8 @@ fn check_release_workflow() {
         "read-only token"
     );
     // The live (non-comment) text: comments name some of the banned words.
-    // The attach job (decision H, approved 2026-11-26 by operator, relayed by
-    // fm-mgr) is the one job allowed to write a release; everything before it is
+    // The attach job (decision H, approved 2026-11-26 by operator) is the one
+    // job allowed to write a release; everything before it is
     // held to "nothing writes anything" and the job itself is pinned below.
     let (before_attach, attach_text) = text
         .split_once("\n  attach-release-checksums:")
@@ -5434,4 +5504,573 @@ fn test_no_postgresql_image_variant_exists() {
         !text.contains("postgres"),
         "image-manifest.json names a PostgreSQL image"
     );
+}
+
+// ---------------------------------------------------------------------------
+// M8: recovering a hub onto a retained data volume
+// (specs/One-Click-Cloud-Launchers.md § "Recovering a hub onto a retained data
+// volume")
+// ---------------------------------------------------------------------------
+
+/// How a module attaches its data volume to the instance.
+enum VolumeAttach {
+    /// A resource of its own: `(type, name, attribute naming the volume)`.
+    Resource(&'static str, &'static str, &'static str),
+    /// A nested block of the instance resource: `(block, attribute)`.
+    InstanceBlock(&'static str, &'static str),
+    /// A list attribute of the instance resource naming the volumes.
+    InstanceList(&'static str),
+}
+
+/// One provider module, as the M8 test plans it.
+struct RetainedVolumeCase {
+    cloud: &'static str,
+    /// The resource that creates the data volume: `(type, name)`.
+    volume: (&'static str, &'static str),
+    /// The instance resource: `(type, name)`.
+    instance: (&'static str, &'static str),
+    attach: VolumeAttach,
+    /// A well-formed ID of an existing volume, in the provider's format.
+    existing_id: &'static str,
+    /// The data source that reads the named volume (always named `existing`)
+    /// and the attribute of it that the instance's precondition compares with
+    /// the instance's region or zone (DigitalOcean's data source finds a
+    /// volume by name in a region, so there the ID of the volume found is
+    /// compared with the input; Hetzner's reads the project's volumes, whose
+    /// computed objects carry each volume's location, because the
+    /// single-volume data source declares `location` an argument only).
+    check: (&'static str, &'static str),
+    /// The data source `(type, name, attribute)` whose attribute tells whether
+    /// the named volume is attached to an instance, which a precondition of
+    /// the instance refuses. `None`: the provider exposes no attachment state
+    /// (Azure's `azurerm`), so the attachment itself fails, after the VM is
+    /// created (the spec's recovery section says so).
+    detached: Option<(&'static str, &'static str, &'static str)>,
+}
+
+fn retained_volume_cases() -> Vec<RetainedVolumeCase> {
+    use VolumeAttach::*;
+    vec![
+        RetainedVolumeCase {
+            cloud: "aws",
+            volume: ("aws_ebs_volume", "data"),
+            instance: ("aws_instance", "hub"),
+            attach: Resource("aws_volume_attachment", "data", "volume_id"),
+            existing_id: "vol-0123456789abcdef0",
+            check: ("aws_ebs_volume", "availability_zone"),
+            detached: Some(("aws_ebs_volumes", "existing_detached", "ids")),
+        },
+        RetainedVolumeCase {
+            cloud: "gcp",
+            volume: ("google_compute_disk", "data"),
+            instance: ("google_compute_instance", "hub"),
+            attach: InstanceBlock("attached_disk", "source"),
+            existing_id: "projects/ah-project/zones/europe-west1-b/disks/agent-harbor-hub-data",
+            check: ("google_compute_disk", "zone"),
+            detached: Some(("google_compute_disk", "existing", "users")),
+        },
+        RetainedVolumeCase {
+            cloud: "azure",
+            volume: ("azurerm_managed_disk", "data"),
+            instance: ("azurerm_linux_virtual_machine", "hub"),
+            attach: Resource(
+                "azurerm_virtual_machine_data_disk_attachment",
+                "data",
+                "managed_disk_id",
+            ),
+            existing_id: "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/agent-harbor-hub-rg/providers/Microsoft.Compute/disks/agent-harbor-hub-data",
+            // The region comes from data.azurerm_resources.existing_disk
+            // (azurerm_managed_disk has no `location` at the module's minimum
+            // provider release); the zones from the disk itself.
+            check: ("azurerm_managed_disk", "zones"),
+            detached: None,
+        },
+        RetainedVolumeCase {
+            cloud: "oci",
+            volume: ("oci_core_volume", "data"),
+            instance: ("oci_core_instance", "hub"),
+            attach: Resource("oci_core_volume_attachment", "data", "volume_id"),
+            existing_id: "ocid1.volume.oc1.eu-frankfurt-1.abtheljexampleexampleexample",
+            check: ("oci_core_volume", "availability_domain"),
+            detached: Some((
+                "oci_core_volume_attachments",
+                "existing",
+                "volume_attachments",
+            )),
+        },
+        RetainedVolumeCase {
+            cloud: "hetzner",
+            volume: ("hcloud_volume", "data"),
+            instance: ("hcloud_server", "hub"),
+            attach: Resource("hcloud_volume_attachment", "data", "volume_id"),
+            existing_id: "100123456",
+            check: ("hcloud_volumes", "volumes"),
+            detached: Some(("hcloud_volumes", "existing", "volumes")),
+        },
+        RetainedVolumeCase {
+            cloud: "digitalocean",
+            volume: ("digitalocean_volume", "data"),
+            instance: ("digitalocean_droplet", "hub"),
+            attach: InstanceList("volume_ids"),
+            existing_id: "506f78a4-e098-11e5-ad9f-000f53306ae1",
+            check: ("digitalocean_volume", "id"),
+            detached: Some(("digitalocean_volume", "existing", "droplet_ids")),
+        },
+    ]
+}
+
+/// What a module plans for one set of inputs, worked out from its text with
+/// hcl-rs's expression evaluator: the number of instances of every `resource`
+/// and `data` block (its `count`, or one), and the values of the expressions
+/// the test asks about.
+///
+/// This is the part of `terraform plan` the M8 obligation is about (which
+/// resources exist and which volume the attachment names), done offline: a
+/// real plan needs the provider plugins and, for the data sources, a cloud
+/// account. Variables take their defaults unless given; a variable without a
+/// default is given its own name as a string. Locals are evaluated as far as
+/// they can be without the providers. A resource stands for its planned
+/// instances as objects with a symbolic `id` (`<type>.<name>[<i>].id`, the
+/// value Terraform knows only after apply), so an expression that picks the
+/// created volume evaluates to that symbol. Any `count` that cannot be
+/// evaluated fails the test, because a real plan could not decide it either.
+struct StaticPlan {
+    main: hcl::Body,
+    vars: hcl::Map<String, hcl::Value>,
+    locals: hcl::Map<String, hcl::Value>,
+    resources: hcl::Map<String, hcl::Value>,
+    data: hcl::Map<String, hcl::Value>,
+    counts: BTreeMap<(String, String, String), u64>,
+}
+
+impl StaticPlan {
+    fn new(dir: &str, inputs: &[(&str, &str)]) -> StaticPlan {
+        let main = tf::parse(&format!("{dir}/main.tf"));
+        let variables = tf::parse(&format!("{dir}/variables.tf"));
+        let mut plan = StaticPlan {
+            main,
+            vars: hcl::Map::new(),
+            locals: hcl::Map::new(),
+            resources: hcl::Map::new(),
+            data: hcl::Map::new(),
+            counts: BTreeMap::new(),
+        };
+        for v in tf::blocks(&variables, "variable") {
+            let name = v.labels()[0].as_str().to_string();
+            let value = match inputs.iter().find(|(k, _)| *k == name) {
+                Some((_, given)) => hcl::Value::String(given.to_string()),
+                None if tf::has_attr(v.body(), "default") => plan
+                    .eval(tf::attr(v.body(), "default"))
+                    .unwrap_or_else(|e| panic!("{dir}: default of {name} does not evaluate: {e}")),
+                None => hcl::Value::String(name.clone()),
+            };
+            plan.vars.insert(name, value);
+        }
+        for (k, _) in inputs {
+            assert!(plan.vars.contains_key(*k), "{dir} declares variable {k}");
+        }
+        plan.settle_locals();
+        let blocks: Vec<hcl::Block> = plan.main.blocks().cloned().collect();
+        for b in &blocks {
+            let kind = b.identifier().to_string();
+            if kind != "resource" && kind != "data" {
+                continue;
+            }
+            let ty = b.labels()[0].as_str().to_string();
+            let name = b.labels()[1].as_str().to_string();
+            let counted = tf::has_attr(b.body(), "count");
+            assert!(
+                !tf::has_attr(b.body(), "for_each"),
+                "{dir}: {kind} {ty}.{name} uses for_each, which this plan does not evaluate"
+            );
+            let n = if counted {
+                match plan.eval(tf::attr(b.body(), "count")) {
+                    Ok(hcl::Value::Number(n)) => n.as_u64().expect("count is a whole number"),
+                    Ok(other) => panic!("{dir}: count of {ty}.{name} is {other:?}"),
+                    Err(e) => panic!("{dir}: count of {ty}.{name} does not evaluate: {e}"),
+                }
+            } else {
+                1
+            };
+            let prefix = if kind == "data" { "data." } else { "" };
+            let instance = |i: Option<u64>| {
+                let at = i.map(|i| format!("[{i}]")).unwrap_or_default();
+                let mut o = hcl::Map::new();
+                o.insert(
+                    "id".to_string(),
+                    hcl::Value::String(format!("{prefix}{ty}.{name}{at}.id")),
+                );
+                hcl::Value::Object(o)
+            };
+            let value = if counted {
+                hcl::Value::Array((0..n).map(|i| instance(Some(i))).collect())
+            } else {
+                instance(None)
+            };
+            let table = if kind == "data" {
+                &mut plan.data
+            } else {
+                &mut plan.resources
+            };
+            match table.entry(ty.clone()).or_insert_with(|| hcl::Value::Object(hcl::Map::new())) {
+                hcl::Value::Object(by_name) => {
+                    by_name.insert(name.clone(), value);
+                }
+                _ => unreachable!(),
+            }
+            plan.counts.insert((kind, ty, name), n);
+        }
+        plan.settle_locals();
+        plan
+    }
+
+    fn context(&self) -> hcl::eval::Context<'_> {
+        let mut ctx = hcl::eval::Context::new();
+        ctx.declare_var("var", hcl::Value::Object(self.vars.clone()));
+        ctx.declare_var("local", hcl::Value::Object(self.locals.clone()));
+        ctx.declare_var("data", hcl::Value::Object(self.data.clone()));
+        for (ty, by_name) in &self.resources {
+            ctx.declare_var(ty.as_str(), by_name.clone());
+        }
+        ctx
+    }
+
+    fn eval(&self, e: &hcl::Expression) -> Result<hcl::Value, String> {
+        use hcl::eval::Evaluate;
+        e.evaluate(&self.context()).map_err(|e| e.to_string())
+    }
+
+    /// Evaluates every local that can be evaluated now, until no more can.
+    fn settle_locals(&mut self) {
+        let attrs: Vec<hcl::Attribute> = tf::blocks(&self.main, "locals")
+            .iter()
+            .flat_map(|b| b.body().attributes().cloned().collect::<Vec<_>>())
+            .collect();
+        loop {
+            let mut progressed = false;
+            for a in &attrs {
+                if self.locals.contains_key(a.key()) {
+                    continue;
+                }
+                if let Ok(v) = self.eval(a.expr()) {
+                    self.locals.insert(a.key().to_string(), v);
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+    }
+
+    fn count(&self, kind: &str, ty: &str, name: &str) -> u64 {
+        *self
+            .counts
+            .get(&(kind.to_string(), ty.to_string(), name.to_string()))
+            .unwrap_or(&0)
+    }
+
+    /// Planned instances of every resource of type `ty`, whatever its name.
+    fn count_of_type(&self, ty: &str) -> u64 {
+        self.counts
+            .iter()
+            .filter(|((kind, t, _), _)| kind == "resource" && t == ty)
+            .map(|(_, n)| n)
+            .sum()
+    }
+
+    fn block(&self, ty: &str, name: &str) -> &hcl::Block {
+        tf::labeled(&self.main, "resource", &[ty, name])
+    }
+
+    /// The volume IDs the module attaches to the instance.
+    fn attached(&self, case: &RetainedVolumeCase) -> Vec<String> {
+        let string = |v: hcl::Value| match v {
+            hcl::Value::String(s) => s,
+            other => panic!("{}: an attached volume is {other:?}", case.cloud),
+        };
+        let eval = |e: &hcl::Expression| {
+            self.eval(e)
+                .unwrap_or_else(|err| panic!("{}: attachment does not evaluate: {err}", case.cloud))
+        };
+        let instance = self.block(case.instance.0, case.instance.1);
+        match case.attach {
+            VolumeAttach::Resource(ty, name, attr) => {
+                let n = self.count("resource", ty, name);
+                assert!(n <= 1, "{}: {ty}.{name} plans {n} attachments", case.cloud);
+                if n == 0 {
+                    return vec![];
+                }
+                let att = self.block(ty, name);
+                // Never a forced detach: the volume fences the former instance
+                // by being attached to it.
+                assert!(
+                    !tf::has_attr(att.body(), "force_detach")
+                        || tf::text(tf::attr(att.body(), "force_detach")) == "false",
+                    "{}: the attachment never force-detaches",
+                    case.cloud
+                );
+                vec![string(eval(tf::attr(att.body(), attr)))]
+            }
+            VolumeAttach::InstanceBlock(block, attr) => tf::blocks(instance.body(), block)
+                .into_iter()
+                .map(|b| string(eval(tf::attr(b.body(), attr))))
+                .collect(),
+            VolumeAttach::InstanceList(attr) => match eval(tf::attr(instance.body(), attr)) {
+                hcl::Value::Array(items) => items.into_iter().map(string).collect(),
+                other => panic!("{}: {attr} is {other:?}", case.cloud),
+            },
+        }
+    }
+}
+
+/// M8 verification: every provider module and every 1-click template takes an
+/// existing data volume. With `existing_data_volume_id` set a module plans no
+/// data-volume resource and one attachment, of the named volume, and reads the
+/// volume to check its region and zone, and (except on Azure) that it is not
+/// attached, in preconditions of the instance; without it the module plans its
+/// volume as before. Each template exposes the equivalent parameter and creates
+/// no volume when it is set. The mock-provider plans that exercise those
+/// preconditions are terraform-tests/<cloud>.tftest.hcl, run by
+/// validate-offline.sh (this test checks that they exist).
+#[test]
+fn test_cloud_launcher_existing_data_volume_input() {
+    for case in retained_volume_cases() {
+        let dir = format!("terraform/{}", case.cloud);
+        let (vty, vname) = case.volume;
+
+        // The input exists and is unset by default.
+        let vars = tf::parse(&format!("{dir}/variables.tf"));
+        let input = tf::blocks(&vars, "variable")
+            .into_iter()
+            .find(|b| b.labels()[0].as_str() == "existing_data_volume_id")
+            .unwrap_or_else(|| panic!("{dir}: no variable existing_data_volume_id"));
+        assert_eq!(
+            tf::text(tf::attr(input.body(), "default")),
+            "",
+            "{dir}: existing_data_volume_id is unset by default"
+        );
+        assert!(
+            !tf::blocks(input.body(), "validation").is_empty(),
+            "{dir}: existing_data_volume_id is validated"
+        );
+
+        // Without the input: the volume is planned as today, attached once.
+        let fresh = StaticPlan::new(&dir, &[]);
+        assert_eq!(
+            fresh.count("resource", vty, vname),
+            1,
+            "{dir}: without existing_data_volume_id the module creates its volume"
+        );
+        assert_eq!(fresh.count_of_type(vty), 1, "{dir}: one data volume");
+        assert!(
+            prevent_destroy(fresh.block(vty, vname)),
+            "{dir}: the created volume keeps prevent_destroy"
+        );
+        assert_eq!(
+            fresh.attached(&case),
+            [format!("{vty}.{vname}[0].id")],
+            "{dir}: without the input the created volume is attached"
+        );
+
+        // With the input: no volume resource, one attachment of the named ID.
+        let recover = StaticPlan::new(&dir, &[("existing_data_volume_id", case.existing_id)]);
+        assert_eq!(
+            recover.count_of_type(vty),
+            0,
+            "{dir}: with existing_data_volume_id no data volume is planned"
+        );
+        assert_eq!(
+            recover.attached(&case),
+            [case.existing_id.to_string()],
+            "{dir}: with existing_data_volume_id the named volume is attached, once"
+        );
+
+        // The named volume is read, and its region or zone is checked against
+        // the instance's in a precondition of the instance, so a volume
+        // elsewhere fails the plan before anything is created. So is a volume
+        // still attached to an instance, where the provider can tell.
+        let (data_ty, attr) = case.check;
+        assert_eq!(
+            fresh.count("data", data_ty, "existing"),
+            0,
+            "{dir}: no lookup"
+        );
+        assert_eq!(
+            recover.count("data", data_ty, "existing"),
+            1,
+            "{dir}: the named volume is read"
+        );
+        let instance = recover.block(case.instance.0, case.instance.1);
+        let preconditions: Vec<String> = tf::blocks(instance.body(), "lifecycle")
+            .iter()
+            .flat_map(|l| tf::blocks(l.body(), "precondition"))
+            .map(|p| tf::text(tf::attr(p.body(), "condition")))
+            .collect();
+        let reference = format!("data.{data_ty}.existing[0].{attr}");
+        assert!(
+            preconditions.iter().any(|c| c.contains(&reference)),
+            "{dir}: the instance checks {reference} in a precondition: {preconditions:?}"
+        );
+        match case.detached {
+            Some((ty, name, attr)) => {
+                assert_eq!(fresh.count("data", ty, name), 0, "{dir}: no lookup");
+                assert_eq!(
+                    recover.count("data", ty, name),
+                    1,
+                    "{dir}: the named volume's attachment state is read"
+                );
+                let reference = format!("data.{ty}.{name}[0].{attr}");
+                assert!(
+                    preconditions.iter().any(|c| c.contains(&reference)),
+                    "{dir}: the instance refuses an attached volume through {reference}: {preconditions:?}"
+                );
+            }
+            None => assert_eq!(case.cloud, "azure"),
+        }
+
+        // The mock-provider plans of terraform-tests/ (run by
+        // validate-offline.sh) cover the module and its refusals.
+        let tests = read(&format!("terraform-tests/{}.tftest.hcl", case.cloud));
+        for run in ["run \"fresh\"", "run \"recover"] {
+            assert!(
+                tests.contains(run),
+                "{}: the tofu test has {run}",
+                case.cloud
+            );
+        }
+        assert!(
+            tests.contains(&format!(
+                "expect_failures = [{}.{}]",
+                case.instance.0, case.instance.1
+            )),
+            "{}: the tofu test has a refusal before the instance",
+            case.cloud
+        );
+        if case.detached.is_some() {
+            assert!(
+                tests.contains("run \"attached\""),
+                "{}: the tofu test refuses an attached volume",
+                case.cloud
+            );
+        }
+    }
+
+    check_cloudformation_existing_data_volume();
+    check_azure_existing_data_volume();
+    check_oci_stack_existing_data_volume();
+}
+
+/// CloudFormation: `ExistingDataVolumeId` (a `List<AWS::EC2::Volume::Id>`,
+/// empty by default, so CloudFormation itself checks that a given ID names a
+/// volume of the account in the stack's region), with which the stack creates
+/// neither the volume nor its key, attaches the named volume, and a rule
+/// refuses a volume outside the subnet's availability zone before any
+/// resource is created.
+fn check_cloudformation_existing_data_volume() {
+    let t = yaml("aws/cloudformation.yaml");
+    let p = at(&t, "Parameters.ExistingDataVolumeId");
+    assert_eq!(str_of(&p["Type"]), "List<AWS::EC2::Volume::Id>");
+    assert_eq!(str_of(&p["Default"]), "");
+    // A rule cannot count a list's members, so the description says what
+    // happens to a second ID (VolumeId selects the first, below).
+    assert!(str_of(&p["Description"]).contains("Only the first ID of a list is used"));
+    let env = |id: &str| {
+        let mut e = cfn_env(&scenarios()[0], "ah-hub-1");
+        e.insert("ExistingDataVolumeId".into(), id.into());
+        e.insert("DataVolume".into(), "<DataVolume>".into());
+        e
+    };
+    for (id, creates) in [("", true), ("vol-0123456789abcdef0", false)] {
+        let cfn = Cfn {
+            template: &t,
+            env: env(id),
+        };
+        for r in ["DataVolume", "DataKey"] {
+            let cond = str_of(at(&t, &format!("Resources.{r}.Condition")));
+            assert_eq!(
+                cfn.cond(&cond),
+                creates,
+                "{r} is created iff no volume is given"
+            );
+        }
+        let attached =
+            str_of(&cfn.ev(at(&t, "Resources.DataVolumeAttachment.Properties.VolumeId")));
+        let output = str_of(&cfn.ev(at(&t, "Outputs.DataVolumeId.Value")));
+        let want = if creates { "<DataVolume>" } else { id };
+        assert_eq!(attached, want, "the attachment names the volume");
+        assert_eq!(output, want, "the output names the attached volume");
+    }
+    // The zone check: every given volume is in the subnet's zone. Fn::ValueOf
+    // takes the parameter's logical name and, for a list parameter, gives the
+    // attribute of every member; Fn::ValueOfAll would take a parameter TYPE
+    // (https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/rules-section-structure.html#rules-parameter-functions).
+    let rules = t["Rules"].as_mapping().unwrap();
+    let zone_rule = rules.values().any(|r| {
+        r["Assertions"].as_sequence().into_iter().flatten().any(|a| {
+            let each = &a["Assert"]["Fn::EachMemberEquals"];
+            each[0]["Fn::ValueOf"]
+                == serde_yaml::from_str::<Value>("[ExistingDataVolumeId, AvailabilityZone]")
+                    .unwrap()
+                && each[1]["Fn::ValueOf"]
+                    == serde_yaml::from_str::<Value>("[SubnetId, AvailabilityZone]").unwrap()
+        })
+    });
+    assert!(
+        zone_rule,
+        "a rule checks the volume's zone against the subnet's"
+    );
+}
+
+/// ARM and Bicep: `existingDataVolumeId`, empty by default; with it the disk
+/// resource is not deployed, the VM attaches the named disk, and the disk's
+/// region, that it is not zonal (the VM is regional) and that its diskState is
+/// Unattached are checked where the VM's properties are evaluated, failing the
+/// VM's deployment before the VM is created. The ARM expressions are not
+/// evaluated here (see the file header).
+fn check_azure_existing_data_volume() {
+    let t = json("azure/azuredeploy.json");
+    let bicep = read("azure/main.bicep");
+    assert!(bicep.contains("param existingDataVolumeId string = ''"));
+    assert_eq!(t["parameters"]["existingDataVolumeId"]["defaultValue"], "");
+    let disk = azure_resource(&t, "Microsoft.Compute/disks");
+    assert_eq!(
+        t["variables"]["createDataDisk"],
+        "[empty(parameters('existingDataVolumeId'))]"
+    );
+    assert_eq!(
+        disk["condition"], "[variables('createDataDisk')]",
+        "the disk is deployed only when no disk is given"
+    );
+    let vm = azure_resource(&t, "Microsoft.Compute/virtualMachines");
+    let attached = vm["properties"]["storageProfile"]["dataDisks"][0]["managedDisk"]["id"]
+        .as_str()
+        .unwrap();
+    assert!(
+        attached.starts_with("[if(variables('createDataDisk'), resourceId('Microsoft.Compute/disks', variables('dataDiskName'))")
+            && attached.contains("reference(")
+            && attached.contains("'location'")
+            && attached.contains("'zones'")
+            && attached.contains("'diskState'")
+            && attached.contains("'Unattached'")
+            && attached.contains("parameters('existingDataVolumeId'), string(int('launcher-input-rejected'))"),
+        "the VM attaches the given disk after checking its region: {attached}"
+    );
+}
+
+/// The OCI Resource Manager stack passes the module's input through, and its
+/// Console form offers it as an optional, validated field.
+fn check_oci_stack_existing_data_volume() {
+    let main = tf::parse("oci/main.tf");
+    let v = tf::labeled(&main, "variable", &["existing_data_volume_id"]);
+    assert_eq!(tf::text(tf::attr(v.body(), "default")), "");
+    let module = tf::labeled(&main, "module", &["hub"]);
+    assert_eq!(
+        tf::text(tf::attr(module.body(), "existing_data_volume_id")),
+        "var.existing_data_volume_id"
+    );
+    let schema = yaml("oci/schema.yaml");
+    let f = &schema["variables"]["existing_data_volume_id"];
+    assert_eq!(f["required"], Value::Bool(false));
+    assert!(f["pattern"].is_string());
 }

@@ -112,8 +112,51 @@ write_files:
         esac
       }
 
+      # cloud-init writes /var/lib/ah/bootstrap.json (the launcher's payload) onto the
+      # root file system, before the volume is mounted there, and the mount hides it.
+      # Once the volume is mounted, move that copy onto the volume and remove it from
+      # the root file system. This launch's copy replaces one the volume may already
+      # hold: a retained volume can carry an earlier launch's handoff that was never
+      # consumed (a refused boot leaves it), and the creator key is taken only from
+      # the handoff this launch wrote (specs/One-Click-Cloud-Launchers.md, "A retained
+      # volume with a different payload"). The replacement is a rename on the volume,
+      # so the file is always either the old handoff or the whole new one. When this
+      # boot wrote no handoff (a reboot), the volume's copy is left alone.
+      # The copy is read through a
+      # non-recursive bind mount of / (which shows the root file system without the
+      # volume on top), never from $MOUNTPOINT before the mount and never through a
+      # second mount of the device: either could race whoever else mounts the volume
+      # (issues/2026-11-24-ah-hub-volume-mount-races-the-cloud-init-write-of-bootstrap-json.org).
+      # The bind mount is a global so that the EXIT trap still names it when a
+      # failure ends the script inside the function.
+      view=""
+      move_payload() {
+        view=$(mktemp -d)
+        trap 'umount "$view" 2>/dev/null || true; rmdir "$view" 2>/dev/null || true' EXIT
+        mount --bind / "$view"
+        if [ -f "$view$MOUNTPOINT/bootstrap.json" ]; then
+          install -m 0600 "$view$MOUNTPOINT/bootstrap.json" "$MOUNTPOINT/.bootstrap.json.new"
+          mv -f "$MOUNTPOINT/.bootstrap.json.new" "$MOUNTPOINT/bootstrap.json"
+          rm -f "$view$MOUNTPOINT/bootstrap.json"
+        fi
+        umount "$view"
+        rmdir "$view"
+        trap - EXIT
+      }
+
+      # One mounter. Where systemd has a mount unit for the mount point (the NixOS
+      # image mounts the ah-data label itself), systemd mounts the volume as soon as
+      # the label appears, after its own fsck of the device (systemd-fsck@), and this
+      # script never mounts the device itself: it starts that unit, which waits for
+      # the fsck and joins a mount already under way, and does nothing else with the
+      # device while the fsck may hold it (a mount beside it was refused with "Can't
+      # open blockdev", and a second mounter stacked the volume twice). Where there
+      # is no such unit (Ubuntu), nothing else mounts the volume and the script
+      # mounts it directly. In every case the payload is moved only once the volume
+      # is mounted, whichever mounter won.
       if findmnt --noheadings --mountpoint "$MOUNTPOINT" >/dev/null; then
-        exit 0 # already mounted (an earlier run of this boot, or the image's own mount)
+        move_payload # already mounted (an earlier run of this boot, or the image's own mount)
+        exit 0
       fi
 
       device=$(wait_for_device)
@@ -123,6 +166,7 @@ write_files:
       # be while this script waited for the device: never mount it a second time.
       if findmnt --noheadings --mountpoint "$MOUNTPOINT" >/dev/null; then
         echo "ah-hub-volume-mount: $MOUNTPOINT is already mounted"
+        move_payload
         exit 0
       fi
 
@@ -136,31 +180,15 @@ write_files:
         udevadm settle || true
         if findmnt --noheadings --mountpoint "$MOUNTPOINT" >/dev/null; then
           echo "ah-hub-volume-mount: $MOUNTPOINT was mounted once the file system existed"
+          move_payload
           exit 0
         fi
       fi
 
       mkdir -p "$MOUNTPOINT"
 
-      # cloud-init writes /var/lib/ah/bootstrap.json before the volume is mounted, and
-      # the mount would hide it. Move it onto the volume first, unless the volume
-      # already holds one (a retained volume re-attached to a new server).
-      if [ -f "$MOUNTPOINT/bootstrap.json" ]; then
-        stage=$(mktemp -d)
-        mount -o nosuid,nodev "$device" "$stage"
-        if [ ! -e "$stage/bootstrap.json" ]; then
-          install -m 0600 "$MOUNTPOINT/bootstrap.json" "$stage/bootstrap.json"
-        fi
-        umount "$stage"
-        rmdir "$stage"
-        rm -f "$MOUNTPOINT/bootstrap.json"
-      fi
-
-      # Where systemd has a mount unit for the mount point (the NixOS image mounts the
-      # ah-data label itself), ask it to mount instead of mounting beside it: it starts
-      # that unit on its own as soon as the label appears, and a second mounter
-      # stacked the volume twice. Starting a unit is idempotent and serialised with the
-      # automatic start. Where there is none (Ubuntu), mount directly.
+      # Starting a unit is idempotent and serialised with systemd's automatic start
+      # of the same unit.
       unit=$(systemd-escape --path --suffix=mount "$MOUNTPOINT" 2>/dev/null || true)
       if [ -n "$unit" ] && command -v systemctl >/dev/null 2>&1 && systemctl cat "$unit" >/dev/null 2>&1; then
         systemctl start "$unit"
@@ -168,6 +196,7 @@ write_files:
         mount -o nosuid,nodev "$device" "$MOUNTPOINT"
       fi
       echo "ah-hub-volume-mount: mounted $device at $MOUNTPOINT"
+      move_payload
   - path: /usr/local/lib/systemd/system/ah-hub-volume-mount.service
     permissions: "0644"
     owner: root:root

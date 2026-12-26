@@ -108,9 +108,49 @@ resource "azurerm_network_interface_security_group_association" "hub" {
   network_security_group_id = azurerm_network_security_group.hub.id
 }
 
+# Recovery onto a retained volume (specs/One-Click-Cloud-Launchers.md,
+# "Recovering a hub onto a retained data volume"): with existing_data_volume_id
+# set the module creates no data volume, attaches the named one, and reads it
+# so that the VM's precondition can refuse a disk outside var.location, or a
+# zonal disk (the VM is regional, and Azure attaches a zonal disk only to a VM
+# in its zone), when it plans, so nothing is created for such a disk. The disk
+# may be in another resource group of the subscription, such as the former
+# deployment's. A disk still attached to another VM is NOT refused before the
+# VM is created: neither azurerm_managed_disk nor azurerm_resources exports a
+# disk's attachment state (diskState or managedBy) in the releases the module
+# is validated against (its minimum 4.0 and the locked 5.14), so that disk
+# fails the data disk attachment after the VM exists, with Azure's error (the
+# spec's recovery section says so; reading the state needs another provider,
+# such as azapi).
+# local.create_data_volume is defined in the locals block before the instance.
+
+data "azurerm_managed_disk" "existing" {
+  count               = local.create_data_volume ? 0 : 1
+  name                = local.existing_disk.name
+  resource_group_name = local.existing_disk.rg
+}
+
+# The disk's region. azurerm_managed_disk exports it only in provider releases
+# newer than the module's minimum (4.0), so it is read from the generic
+# resource listing, which has it in every release the module admits.
+data "azurerm_resources" "existing_disk" {
+  count               = local.create_data_volume ? 0 : 1
+  type                = "Microsoft.Compute/disks"
+  name                = local.existing_disk.name
+  resource_group_name = local.existing_disk.rg
+}
+
+# Adding count moved the disk to index 0. This block records the move, so a
+# state written before the input existed keeps the disk.
+moved {
+  from = azurerm_managed_disk.data
+  to   = azurerm_managed_disk.data[0]
+}
+
 # The state of the hub. prevent_destroy makes `terraform destroy` refuse; the
 # disk is its own resource, so deleting the VM never removes it either.
 resource "azurerm_managed_disk" "data" {
+  count                = local.create_data_volume ? 1 : 0
   name                 = "${var.name}-data"
   resource_group_name  = azurerm_resource_group.hub.name
   location             = azurerm_resource_group.hub.location
@@ -127,7 +167,12 @@ resource "azurerm_managed_disk" "data" {
 }
 
 locals {
-  tls_sans = join(",", concat([azurerm_public_ip.hub.ip_address], var.tls_extra_sans))
+  # Whether this module creates the data volume (no existing_data_volume_id).
+  create_data_volume = var.existing_data_volume_id == ""
+  existing_disk      = local.create_data_volume ? null : regex("(?i)^/subscriptions/[^/]+/resourceGroups/(?P<rg>[^/]+)/providers/Microsoft\\.Compute/disks/(?P<name>[^/]+)$", var.existing_data_volume_id)
+  tls_sans           = join(",", concat([azurerm_public_ip.hub.ip_address], var.tls_extra_sans))
+  # The disk the VM gets: the one created here, or the named one.
+  data_disk_id = local.create_data_volume ? azurerm_managed_disk.data[0].id : var.existing_data_volume_id
 }
 
 resource "azurerm_linux_virtual_machine" "hub" {
@@ -186,11 +231,15 @@ resource "azurerm_linux_virtual_machine" "hub" {
       condition     = (var.custom_certificate_file == "") == (var.custom_key_file == "")
       error_message = "custom_certificate_file and custom_key_file are given together or not at all."
     }
+    precondition {
+      condition     = local.create_data_volume ? true : (length(data.azurerm_resources.existing_disk[0].resources) == 1 && lower(replace(data.azurerm_resources.existing_disk[0].resources[0].location, " ", "")) == lower(replace(var.location, " ", "")) && length(data.azurerm_managed_disk.existing[0].zones) == 0)
+      error_message = "existing_data_volume_id is not a regional disk in location: set location to the disk's region (a zonal disk cannot be attached to this module's regional VM)."
+    }
   }
 }
 
 resource "azurerm_virtual_machine_data_disk_attachment" "data" {
-  managed_disk_id    = azurerm_managed_disk.data.id
+  managed_disk_id    = local.data_disk_id
   virtual_machine_id = azurerm_linux_virtual_machine.hub.id
   lun                = 0 # /dev/disk/azure/scsi1/lun0 in the guest
   caching            = "ReadWrite"

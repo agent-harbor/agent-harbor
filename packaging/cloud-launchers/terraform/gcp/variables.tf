@@ -74,6 +74,16 @@ variable "data_disk_size_gb" {
   }
 }
 
+variable "existing_data_volume_id" {
+  type        = string
+  default     = ""
+  description = "Recovery: the ID (projects/<project>/zones/<zone>/disks/<name>, the data_disk output) of a retained data disk to attach instead of creating one. It must be detached, in zone and in project; the module checks before it creates anything."
+  validation {
+    condition     = can(regex("^(projects/[^/]+/zones/[^/]+/disks/[^/]+)?$", var.existing_data_volume_id))
+    error_message = "existing_data_volume_id is projects/<project>/zones/<zone>/disks/<name> or empty."
+  }
+}
+
 # The TLS parameters map onto services.agent-harbor.fleet-hub.tls.* (see the
 # spec's Automatic TLS Provisioning).
 variable "tls_mode" {

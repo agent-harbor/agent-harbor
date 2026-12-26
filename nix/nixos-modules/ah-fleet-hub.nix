@@ -1579,18 +1579,38 @@ in
     # The hierarchy exists from boot, so units that start independently of the
     # hub (PostgreSQL, the backup job) find it; the hub re-asserts it on every
     # start (`layoutScript`).
-    systemd.tmpfiles.rules = [
-      "d ${cfg.stateDir} 0700 ${cfg.user} ${cfg.group} -"
-    ]
-    ++ lib.optionals volume (
-      map (entry: "d ${layoutPath entry} ${entry.mode} ${cfg.user} ${cfg.group} -") layout
-      # Not with runtime selection: the rule runs before the mount and would
-      # land on the root file system, and `postgresql/` must not exist on the
-      # volume unless PostgreSQL was selected (`ah-hub-postgres-dir`).
-      ++ lib.optional (
-        !rt && cfg.database.backend == "postgresql"
-      ) "d ${postgresParent} 0700 postgres postgres -"
-    );
+    #
+    # Not with runtime selection on a data volume, where no boot-time rule
+    # touches the volume, not even its root. The volume's fstab entry may
+    # carry `nofail` (the appliance's does), and then its mount is only wanted
+    # by local-fs.target, not ordered before it, so
+    # systemd-tmpfiles-setup.service can run after a retained volume (one that
+    # already carries the label) is mounted. The rules would then create the
+    # tree on the volume, and the root's `d` rule would reset the owner and
+    # mode of the volume's existing root (tmpfiles adjusts both on an existing
+    # directory: https://www.freedesktop.org/software/systemd/man/latest/tmpfiles.d.html),
+    # in a boot whose selection is then refused (spec § Runtime Selection,
+    # section 6: a refused selection leaves the volume as it was). The hub
+    # account has no fixed uid, so a root written by another image would be
+    # re-owned. Every unit that uses the volume under runtime selection is
+    # gated on the selection and creates what it needs after the mount:
+    # `layoutScript` in the hub's units and the SQLite backup (the root
+    # first), `ah-hub-postgres-dir` for `postgresql/`. The selection unit runs
+    # as root and creates `config/` itself. Before the mount, the launcher's
+    # payload that cloud-init writes under this path on the root file system
+    # is guarded by its own mode (0600, root) in every launcher document, not
+    # by the directory's.
+    systemd.tmpfiles.rules =
+      lib.optional (!(volume && rt)) "d ${cfg.stateDir} 0700 ${cfg.user} ${cfg.group} -"
+      ++ lib.optionals (volume && !rt) (
+        map (entry: "d ${layoutPath entry} ${entry.mode} ${cfg.user} ${cfg.group} -") layout
+        # Not with runtime selection: the rule runs before the mount and would
+        # land on the root file system, and `postgresql/` must not exist on the
+        # volume unless PostgreSQL was selected (`ah-hub-postgres-dir`).
+        ++ lib.optional (
+          !rt && cfg.database.backend == "postgresql"
+        ) "d ${postgresParent} 0700 postgres postgres -"
+      );
 
     # PostgreSQL profile: the data tier on the volume, started after it is
     # mounted.
@@ -1628,8 +1648,8 @@ in
       # specified.
       database.dataDir = lib.mkDefault "${postgresView}/${config.services.agent-harbor.postgresql.package.psqlSchema}";
       # pgBackRest keeps the PostgreSQL backups (specs/One-Click-Cloud-Launchers.md
-      # § Backups of the PostgreSQL profile; approved 2026-11-26 by operator,
-      # relayed by fm-mgr). The repository is `<stateDir>/postgresql/pgbackrest`
+      # § Backups of the PostgreSQL profile; approved 2026-11-26 by operator).
+      # The repository is `<stateDir>/postgresql/pgbackrest`
       # on the data volume, reached through the same bind view as the cluster
       # (`postgres` cannot traverse the volume's 0700 root). Not encrypted: an
       # appliance has no operator-held secret at first boot to derive a
@@ -1961,15 +1981,28 @@ in
       # `AH_HOME` and `HOME` select the host configuration and the key's
       # storage, and the key file sits beside the database, in `dbDir`, which
       # the unit reads.
+      #
+      # `AH_LOG_FILE`: like every `ah server` command, `backup-database` opens a
+      # log file (and a lock beside it) before it does anything, by default
+      # under `$HOME/.local/share/agent-harbor`. The sandbox below lets the unit
+      # write only to the backups directory, so the default failed every run
+      # ("Read-only file system";
+      # issues/2026-12-24-the-hourly-sqlite-snapshot-fails-because-its-sandbox-cannot-write-the-log-lock.org).
+      # The log goes to the unit's own runtime directory instead, which
+      # systemd creates writable for each run; errors still reach the journal
+      # on stderr.
       environment = {
         AH_HOME = cfg.stateDir;
         HOME = cfg.stateDir;
+        AH_LOG_FILE = "/run/ah-hub-sqlite-backup/backup-database.log";
       }
       // lib.optionalAttrs volume { AH_DAEMON_DB_PATH = dbPath; };
       serviceConfig = {
         Type = "oneshot";
         User = cfg.user;
         Group = cfg.group;
+        RuntimeDirectory = "ah-hub-sqlite-backup";
+        RuntimeDirectoryMode = "0700";
         ExecStart = sqliteBackupScript;
         UMask = "0077";
         NoNewPrivileges = true;

@@ -11,5 +11,6 @@ output "hub_url" {
 }
 
 output "data_volume_id" {
-  value = aws_ebs_volume.data.id
+  description = "The hub's data volume: the one created here, or existing_data_volume_id."
+  value       = local.data_volume_id
 }

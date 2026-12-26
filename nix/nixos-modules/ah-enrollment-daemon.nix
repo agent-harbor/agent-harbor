@@ -136,6 +136,20 @@ in
       '';
     };
 
+    createStateDirAtBoot = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Whether a systemd-tmpfiles rule creates `stateDir` at boot. Turn it
+        off when `stateDir` lives on a volume whose mount is not ordered
+        before systemd-tmpfiles-setup.service and whose contents a boot must
+        not change before some other unit allows it (the OSS hub appliance:
+        the directory is created by its first-boot consumer, after the hub's
+        runtime selection succeeds). For a stateDir under /var/lib the unit's
+        StateDirectory= still creates it when the daemon starts.
+      '';
+    };
+
     stateDir = lib.mkOption {
       type = lib.types.path;
       default = "/var/lib/agent-harbor/enrollment-daemon";
@@ -375,7 +389,7 @@ in
     # Ensure the state-dir root exists before the daemon starts. The
     # daemon itself owns the layout under it (per-enrollment subdirs,
     # identity material, etc.); tmpfiles only guarantees the root.
-    systemd.tmpfiles.rules = [
+    systemd.tmpfiles.rules = lib.optionals cfg.createStateDirAtBoot [
       "d ${cfg.stateDir} 0750 ${cfg.user} ${cfg.user} -"
     ];
 
@@ -410,21 +424,21 @@ in
       # module's derived PATH when the default service path is enabled.
       path = lib.mkBefore (
         [
-        "/usr/local"
-        "/home/agent/.nix-profile"
-        "/home/agent/.local"
-        "/nix/var/nix/profiles/default"
-        "/run/wrappers"
-        "/run/current-system/sw"
-        "/"
-        "/usr"
-      ]
-      ++ lib.optionals guestMode [
-        pkgs.qemu_kvm
-        pkgs.passt
-        pkgs.cdrkit
-        pkgs.openssh
-      ]
+          "/usr/local"
+          "/home/agent/.nix-profile"
+          "/home/agent/.local"
+          "/nix/var/nix/profiles/default"
+          "/run/wrappers"
+          "/run/current-system/sw"
+          "/"
+          "/usr"
+        ]
+        ++ lib.optionals guestMode [
+          pkgs.qemu_kvm
+          pkgs.passt
+          pkgs.cdrkit
+          pkgs.openssh
+        ]
       );
 
       serviceConfig = {

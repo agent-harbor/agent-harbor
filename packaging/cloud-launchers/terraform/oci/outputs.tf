@@ -11,5 +11,6 @@ output "hub_url" {
 }
 
 output "data_volume" {
-  value = oci_core_volume.data.id
+  description = "The hub's data volume: the one created here, or existing_data_volume_id."
+  value       = local.create_data_volume ? oci_core_volume.data[0].id : var.existing_data_volume_id
 }
