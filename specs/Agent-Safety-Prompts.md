@@ -133,6 +133,22 @@ protocol.
   in its tool result and adjusts.
 - **Fail closed.** If the trace server is unreachable or does not answer
   within the timeout, a destructive-class command is denied, not allowed.
+  An exec check the server cannot decode is answered with a refusal that
+  says so ("the command-trace server could not read this exec check"), not
+  with a closed connection; a server too old to know a request gives no
+  verdict, and the shim's refusal says the server may be older than the shim.
+- **The environment a check needs travels with it.** Some checks depend on
+  values of the environment the exec passes (`envp`, or the process's own
+  for `execv`/`execvp`), which the argv does not show. The shared classifier
+  names them per command (`exec_veto::environment_names`: `HOME` for an
+  `rsync`), the shim reads those names and no others and sends them with
+  the check (`ExecCheckWithEnvironment`, appended to the union; the
+  handshake version is `1.1`), and they appear in no log, message or record
+  beyond the check itself. A value longer than 4096 bytes, a name given
+  twice and a value holding a NUL are refused. An exec check from a shim
+  with an older handshake whose check needs them (an `rsync`'s) is refused,
+  with a reason that says to update the shim, and logged once per server
+  process.
 - Commands outside the destructive class are not checked, so the common path
   pays nothing. The class is decided from the program's basename and its argv
   (`ah_command_trace_proto::exec_veto::classify`), shared by the shim and the
@@ -157,8 +173,9 @@ A move's **destination** is refused when it would replace a critical path, and
 its **source** is judged as a removal target: one that is critical is refused,
 and so is one outside the paths the session may write unless it is a regular
 file that an `mv` or `git mv` takes into the workspace. `rsync` without
-`--remove-source-files` takes nothing away from its sources, and
-`git rm --cached` touches only the index; neither is in the class. A
+`--remove-source-files` takes nothing away from its sources by its argv, but
+it is asked about all the same, for its option aliases (below);
+`git rm --cached` touches only the index and is not in the class. A
 `git clean` carrying
 `-n`/`--dry-run` is **not** in the
 class at all: it prints what it would remove and removes nothing, so asking
@@ -650,6 +667,35 @@ argv names is refused:
 A `-n`/`--dry-run` before the first operand removes nothing and is not in the
 class. One after an operand is a source where rsync stops at the first
 operand, so the command stays in the class and is refused as above.
+
+**rsync's option aliases.** rsync parses its options with popt, which
+reads `alias` and `exec` lines from configuration files before the argv:
+`rsync alias --dry-run --remove-source-files` makes `rsync --dry-run`
+remove its sources. Every `rsync` is therefore asked about, and refused
+when a file popt would read for it has a line for rsync or cannot be read:
+`popt` and the entries of `popt.d` in `/etc`, `/usr/etc`, `/usr/local/etc`,
+`/opt/homebrew/etc` and `/opt/local/etc` (popt's own directory is fixed when
+it is built; of `popt.d` popt reads what a `*` glob lists, but a name holding
+`.rpmnew` or `.rpmsave`, and directories), and `.popt` in the `HOME` rsync sees: the one the exec
+passes and any `HOME=` assignment in the wrapper chain before it, a
+relative one taken from the working directory and an empty one naming
+`/.popt`. A `HOME` that is not a directory where the check runs may be one
+only where rsync runs (a sandbox's private directory), so it cannot be
+checked and the rsync is refused; a wrapper that changes the directory
+before an rsync is refused, as a relative `HOME` would be taken from there.
+popt applies a line to the literal name `rsync` whatever the binary is
+called, matches the line's first word as a glob, and joins a line ending in
+a backslash to the next, so a line counts unless it is blank, a comment, or
+its first word is plain name bytes (letters, digits, `._+-/:@`) other than
+`rsync`. A file that is not a regular file (a FIFO would hold the read
+open, a device need not end), is longer than 1 MiB, or holds a NUL counts
+as unreadable. A refusal names the `HOME`'s file as such, never by the
+value of `HOME`. Behind `sudo` or `doas` the `HOME` is another user's,
+which is not seen here, so the rsync is refused. With no such line the
+command is judged as before: one that removes nothing by its argv runs.
+The shim sends the `HOME` with the check, so the server is to be updated
+before the shim: an older server cannot read that request, and the shim
+then refuses every rsync.
 
 **`git rm` and `git mv`.** The working tree they act in must be one the session
 may write, as for `git clean`. It is found by git's own rule: git changes into

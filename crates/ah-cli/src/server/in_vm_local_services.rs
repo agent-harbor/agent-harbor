@@ -7661,7 +7661,8 @@ fn spawn_cmdtrace_server_with_trigger(
                     // itself (from the session's removal policy), never by a
                     // recorder-side sink. @spec specs/Agent-Safety-Prompts.md
                     | ah_command_trace_proto::Request::ExecCheck(_)
-                    | ah_command_trace_proto::Request::ReportsEnd(_) => {
+                    | ah_command_trace_proto::Request::ReportsEnd(_)
+                    | ah_command_trace_proto::Request::ExecCheckWithEnvironment(_) => {
                         return None;
                     }
                 };

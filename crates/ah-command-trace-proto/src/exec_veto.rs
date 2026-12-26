@@ -234,14 +234,22 @@ pub enum Classified {
         /// The index in `args` of the command.
         argv_index: usize,
     },
-    /// A `bwrap` that binds paths writable at themselves
-    /// ([`bwrap_bind_sources`]). Inside, a path names the file it names here
-    /// only when each source is its own canonical path: a source that is a
+    /// A `bwrap` that binds paths writable at themselves. Inside, a path
+    /// names the file it names here only when every path it names
+    /// ([`bwrap_named_paths`]) is its own canonical path: a source that is a
     /// link, or under one, puts what it leads to there. Judged by the
-    /// policy, which reads the sources where they are.
+    /// policy, which reads those paths where they are.
     SandboxBinds {
         /// The index in `args` of the `bwrap`.
         argv_index: usize,
+    },
+    /// An `rsync` whose argv removes nothing. Its options may still be
+    /// rewritten by the option aliases popt reads (`alias` and `exec` lines
+    /// for `rsync` in its configuration files), so it is judged on those
+    /// files, and it runs when none can change what it does.
+    RsyncMayBeAliased {
+        /// Where the `rsync`'s own `argv[0]` sits in the argv.
+        argv_offset: usize,
     },
 }
 
@@ -255,7 +263,8 @@ impl Classified {
             | Self::WrapperChangesDirectory { .. }
             | Self::UnfollowedLauncher { .. }
             | Self::OperandsUnjudged { .. }
-            | Self::SandboxBinds { .. } => None,
+            | Self::SandboxBinds { .. }
+            | Self::RsyncMayBeAliased { .. } => None,
         }
     }
 
@@ -263,7 +272,9 @@ impl Classified {
     #[must_use]
     pub fn argv_offset(self) -> usize {
         match self {
-            Self::Removal { argv_offset, .. } => argv_offset,
+            Self::Removal { argv_offset, .. } | Self::RsyncMayBeAliased { argv_offset } => {
+                argv_offset
+            }
             Self::OpaqueWrapper { argv_index }
             | Self::WrapperChangesDirectory { argv_index }
             | Self::UnfollowedLauncher { argv_index }
@@ -325,12 +336,13 @@ fn classify_tool(name: &[u8], args: &[Vec<u8>], index: usize) -> Option<Classifi
             // after an operand is a source to popt when it stops at the
             // first operand.
             let dry_run = rsync.dry_run && !rsync.option_after_operand;
-            return (rsync.daemon || (rsync.removes_sources && !dry_run)).then_some(
-                Classified::Removal {
+            if rsync.daemon || (rsync.removes_sources && !dry_run) {
+                return Some(Classified::Removal {
                     op: RemovalOp::Rsync,
                     argv_offset: index,
-                },
-            );
+                });
+            }
+            return Some(Classified::RsyncMayBeAliased { argv_offset: index });
         }
         b"find" | b"bfs" => {
             return parse_find(own_argv).might_remove().then_some(Classified::Removal {
@@ -429,6 +441,86 @@ pub fn classify(program: &[u8], args: &[Vec<u8>]) -> Option<Classified> {
         return Some(Classified::SandboxBinds { argv_index: 0 });
     }
     classify_wrapped(wrapper_named(spelled)?, args)
+}
+
+/// The longest environment value the veto reads from an exec's environment
+/// ([`select_environment`]): a path, and `PATH_MAX` on Linux.
+pub const MAX_ENVIRONMENT_VALUE_LEN: usize = 4096;
+
+/// The names whose values in the exec's own environment the check for
+/// `classified` needs, and the only ones the shim sends: `HOME` for an
+/// `rsync`, whose option aliases popt reads from `$HOME/.popt`.
+#[must_use]
+pub fn environment_names(classified: Classified) -> &'static [&'static str] {
+    match classified {
+        Classified::Removal {
+            op: RemovalOp::Rsync,
+            ..
+        }
+        | Classified::RsyncMayBeAliased { .. } => &["HOME"],
+        _ => &[],
+    }
+}
+
+/// The `NAME=VALUE` entries among `entries` (an exec's `envp`) whose name is
+/// one of `names`, in their order. `Err`, with the refusal's reason, for a
+/// name given twice (which one a program takes is not told) or a value
+/// [`environment_value`] refuses.
+pub fn select_environment<'a>(
+    entries: impl IntoIterator<Item = &'a [u8]>,
+    names: &[&str],
+) -> Result<Vec<Vec<u8>>, String> {
+    let mut selected: Vec<Vec<u8>> = Vec::new();
+    for entry in entries {
+        let Some(equals) = entry.iter().position(|byte| *byte == b'=') else {
+            continue;
+        };
+        if names.iter().any(|name| name.as_bytes() == &entry[..equals]) {
+            selected.push(entry.to_vec());
+        }
+    }
+    for name in names {
+        environment_value(&selected, name)?;
+    }
+    Ok(selected)
+}
+
+/// The value of `name` among the `NAME=VALUE` entries of `environment`,
+/// `None` when it is not set. `Err`, with the refusal's reason, for a name
+/// given twice, a value longer than [`MAX_ENVIRONMENT_VALUE_LEN`], or one
+/// holding a NUL, which no environment entry can.
+pub fn environment_value<'a>(
+    environment: &'a [Vec<u8>],
+    name: &str,
+) -> Result<Option<&'a [u8]>, String> {
+    let mut found = None;
+    for entry in environment {
+        let Some(value) =
+            entry.strip_prefix(name.as_bytes()).and_then(|rest| rest.strip_prefix(b"="))
+        else {
+            continue;
+        };
+        if found.is_some() {
+            return Err(format!(
+                "{name} appears more than once in this command's environment, so which value \
+                 it takes cannot be told"
+            ));
+        }
+        if value.len() > MAX_ENVIRONMENT_VALUE_LEN {
+            return Err(format!(
+                "{name} in this command's environment is longer than \
+                 {MAX_ENVIRONMENT_VALUE_LEN} bytes, so what it names cannot be judged"
+            ));
+        }
+        if value.contains(&0) {
+            return Err(format!(
+                "{name} in this command's environment holds a NUL byte, so what it names \
+                 cannot be judged"
+            ));
+        }
+        found = Some(value);
+    }
+    Ok(found)
 }
 
 /// Launchers that run their command as another user or in another root:
@@ -1158,6 +1250,9 @@ fn in_changed_directory(
                 RemovalOp::GitClean | RemovalOp::GitRm | RemovalOp::GitMv
             )
         }
+        // A relative HOME, and so the alias file popt reads, is taken from
+        // the directory rsync runs in.
+        Some(Classified::RsyncMayBeAliased { .. }) => false,
         _ => return classified,
     };
     match changed_at.or(git_moved_at.filter(|_| is_git)) {
@@ -2698,10 +2793,13 @@ mod tests {
     fn the_tools_that_move_a_path_away_are_classified_by_what_they_do() {
         let removal = |op| Some(Classified::Removal { op, argv_offset: 0 });
         let rsync = removal(RemovalOp::Rsync);
+        // An rsync that removes nothing by its argv is still asked about:
+        // option aliases may rewrite what its options do.
+        let aliasable = Some(Classified::RsyncMayBeAliased { argv_offset: 0 });
         let git_rm = removal(RemovalOp::GitRm);
         let git_mv = removal(RemovalOp::GitMv);
         let checked: Vec<(&[&str], Option<Classified>)> = vec![
-            (&["rsync", "-a", "src/", "dst/"], None),
+            (&["rsync", "-a", "src/", "dst/"], aliasable),
             (
                 &["rsync", "-a", "--remove-source-files", "src/", "dst/"],
                 rsync,
@@ -2709,16 +2807,19 @@ mod tests {
             (&["rsync", "--remove-sent-files", "src", "dst"], rsync),
             (&["rsync", "--remove-source-files=yes", "src", "dst"], rsync),
             // After `--` it is a file name, not the option.
-            (&["rsync", "-a", "--", "--remove-source-files", "dst"], None),
+            (
+                &["rsync", "-a", "--", "--remove-source-files", "dst"],
+                aliasable,
+            ),
             // The value of `-e` is a command, not an option of rsync's own.
             (
                 &["rsync", "-e", "--remove-source-files", "src", "dst"],
-                None,
+                aliasable,
             ),
             // A dry run removes nothing, short or long.
             (
                 &["rsync", "-an", "--remove-source-files", "src", "dst"],
-                None,
+                aliasable,
             ),
             // ... but only when it comes first: after an operand, popt reads
             // `-n` as a source when it stops at the first operand.
@@ -2728,7 +2829,7 @@ mod tests {
             ),
             (
                 &["rsync", "--dry-run", "--remove-source-files", "src", "dst"],
-                None,
+                aliasable,
             ),
             (&["git", "rm", "file"], git_rm),
             (&["git", "-C", "/w", "rm", "-r", "dir"], git_rm),
@@ -3562,6 +3663,9 @@ mod tests {
                 moved_at(1),
             ),
             (&["env", "-C", "/", "rm", "-rf", "home/u"], moved_at(0)),
+            // A relative HOME, and the alias file it names, is taken from the
+            // directory a non-removing rsync runs in.
+            (&["env", "-C", "/x", "rsync", "-a", "a", "b"], moved_at(0)),
             (&["env", "-C/", "rm", "-rf", "home/u"], moved_at(0)),
             (&["env", "-iC", "/", "rm", "x"], moved_at(0)),
             (&["env", "--chdir", "/", "rm", "x"], moved_at(0)),
@@ -4132,6 +4236,55 @@ mod tests {
         assert!(!is_assignment(b"=1"));
         assert!(!is_assignment(b"./a=b/rm"));
         assert!(!is_assignment(b"rm"));
+    }
+
+    /// The environment the check needs is chosen by the classification, and
+    /// read exactly: the names asked for and no other, a value as given, a
+    /// name given twice or a value that cannot be judged refused.
+    #[test]
+    fn the_environment_a_check_needs_is_read_exactly() {
+        let rsync = classify(b"rsync", &argv(&["rsync", "-a", "a", "b"])).expect("asked");
+        assert_eq!(environment_names(rsync), ["HOME"]);
+        let removing = classify(
+            b"rsync",
+            &argv(&["rsync", "--remove-source-files", "a", "b"]),
+        )
+        .expect("asked");
+        assert_eq!(environment_names(removing), ["HOME"]);
+        let wrapped = classify(b"env", &argv(&["env", "rsync", "a", "b"])).expect("asked");
+        assert_eq!(wrapped, Classified::RsyncMayBeAliased { argv_offset: 1 });
+        assert_eq!(environment_names(wrapped), ["HOME"]);
+        let rm = classify(b"rm", &argv(&["rm", "x"])).expect("asked");
+        assert!(environment_names(rm).is_empty());
+
+        let read = |entries: &[&[u8]]| select_environment(entries.iter().copied(), &["HOME"]);
+        assert_eq!(
+            read(&[b"PATH=/bin", b"HOME=/h", b"HOMEX=/x", b"XHOME=/y"]),
+            Ok(vec![b"HOME=/h".to_vec()])
+        );
+        assert_eq!(read(&[b"PATH=/bin", b"HOME"]), Ok(Vec::new()));
+        assert_eq!(read(&[b"HOME="]), Ok(vec![b"HOME=".to_vec()]));
+        let twice = read(&[b"HOME=/a", b"HOME=/b"]).expect_err("twice");
+        assert!(twice.contains("HOME appears more than once"), "{twice}");
+        let mut long = b"HOME=".to_vec();
+        long.resize(long.len() + MAX_ENVIRONMENT_VALUE_LEN + 1, b'a');
+        let too_long = read(&[&long]).expect_err("too long");
+        assert!(too_long.contains("is longer than 4096 bytes"), "{too_long}");
+        let mut longest = b"HOME=".to_vec();
+        longest.resize(longest.len() + MAX_ENVIRONMENT_VALUE_LEN, b'a');
+        assert!(
+            read(&[&longest]).is_ok(),
+            "a value of the bound itself is read"
+        );
+
+        let environment = vec![b"HOME=/h".to_vec(), b"HOMES=/x".to_vec()];
+        assert_eq!(
+            environment_value(&environment, "HOME"),
+            Ok(Some(&b"/h"[..]))
+        );
+        assert_eq!(environment_value(&environment, "PATH"), Ok(None));
+        let nul = vec![b"HOME=/a\0b".to_vec()];
+        assert!(environment_value(&nul, "HOME").expect_err("a NUL").contains("holds a NUL byte"));
     }
 
     /// A refusal line is one line whatever bytes the argv carried: an argument

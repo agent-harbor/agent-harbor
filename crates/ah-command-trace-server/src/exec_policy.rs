@@ -116,7 +116,8 @@ use std::path::{Component, Path, PathBuf};
 use ah_command_trace_proto::exec_veto::{
     Classified, FIND_FLAGS, FIND_PREDICATES_WITH_A_VALUE, GitInvocation, OPAQUE_WRAPPER_REASON,
     RemovalOp, SET_ID_OPERANDS_REASON, UNFOLLOWED_LAUNCHER_REASON, WRAPPER_CHDIR_REASON, basename,
-    bwrap_moved_read_only_sources, bwrap_named_paths, classify, parse_find, parse_git, parse_rsync,
+    bwrap_moved_read_only_sources, bwrap_named_paths, classify, environment_names,
+    environment_value, parse_find, parse_git, parse_rsync,
 };
 use ah_command_trace_proto::{ExecCheckRequest, ExecCheckResponse, Request, Response};
 use serde::{Deserialize, Serialize};
@@ -204,7 +205,15 @@ use std::os::unix::ffi::OsStringExt;
 /// is refused. Without a `--work-tree`, a `git clean`, `git rm` or `git mv`
 /// whose repository configuration names a working tree that does not hold the
 /// directory git runs in moves ALLOW -> DENY.
-pub const REMOVAL_POLICY_VERSION: u32 = 7;
+///
+/// **7 -> 8.** Every `rsync` is judged, not only one whose argv removes:
+/// one for which an option alias file popt would read (`popt` and `popt.d/*`
+/// in [`RemovalPolicy::option_alias_dirs`], `.popt` in the `HOME` rsync
+/// sees) has a line for rsync or cannot be read, one whose `HOME` is not a
+/// directory here, one behind a change of directory, one behind `sudo` or
+/// `doas`, and one whose check arrives without the environment it needs
+/// ([`NO_ENVIRONMENT_REASON`]), moves ALLOW -> DENY.
+pub const REMOVAL_POLICY_VERSION: u32 = 8;
 
 /// Why a target is refused outright, whatever the operation.
 ///
@@ -312,6 +321,26 @@ pub struct RemovalPolicy {
     /// aim a real removal at one and learn whether the veto is live without
     /// risking anything but the canary file itself.
     pub canaries: BTreeSet<PathBuf>,
+    /// The directories popt reads `popt` and `popt.d/*` from for an `rsync`
+    /// ([`DEFAULT_OPTION_ALIAS_DIRS`]; popt's own is fixed when it is built).
+    #[serde(default = "default_option_alias_dirs")]
+    pub option_alias_dirs: Vec<PathBuf>,
+}
+
+/// The configuration directories popt is built with on the hosts this runs
+/// on: `/etc`, and `/usr/etc`, `/usr/local/etc`, `/opt/homebrew/etc` and
+/// `/opt/local/etc` where a distribution, a local build, Homebrew or MacPorts
+/// moves it.
+pub const DEFAULT_OPTION_ALIAS_DIRS: &[&str] = &[
+    "/etc",
+    "/usr/etc",
+    "/usr/local/etc",
+    "/opt/homebrew/etc",
+    "/opt/local/etc",
+];
+
+fn default_option_alias_dirs() -> Vec<PathBuf> {
+    DEFAULT_OPTION_ALIAS_DIRS.iter().map(PathBuf::from).collect()
 }
 
 /// What a launcher must state about the session it is building, so the
@@ -420,7 +449,20 @@ impl RemovalPolicy {
                 .map(|home| canonicalize_best_effort(&home)),
             mount_points: host_mount_points(),
             canaries: BTreeSet::new(),
+            option_alias_dirs: default_option_alias_dirs(),
         }
+    }
+
+    /// Replace the directories whose `popt` and `popt.d/*` are read for an
+    /// `rsync` ([`Self::option_alias_dirs`]).
+    #[must_use]
+    pub fn with_option_alias_dirs<I, P>(mut self, dirs: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
+        self.option_alias_dirs = dirs.into_iter().map(|dir| dir.as_ref().to_path_buf()).collect();
+        self
     }
 
     /// The policy for a **launched session**, built from what the launcher
@@ -649,12 +691,25 @@ impl RemovalPolicy {
             .any(|root| path.starts_with(root))
     }
 
-    /// The verdict for one request.
+    /// The verdict for one request that carries none of its exec's
+    /// environment.
     ///
     /// Fails closed on anything it cannot read: a request whose working
     /// directory is not an absolute path is denied rather than guessed at.
     #[must_use]
     pub fn evaluate(&self, request: &ExecCheckRequest) -> ExecDecision {
+        self.evaluate_with_environment(request, &[])
+    }
+
+    /// The verdict for one request, with the `NAME=VALUE` entries of its
+    /// exec's environment that the check needs
+    /// ([`ah_command_trace_proto::exec_veto::environment_names`]).
+    #[must_use]
+    pub fn evaluate_with_environment(
+        &self,
+        request: &ExecCheckRequest,
+        environment: &[Vec<u8>],
+    ) -> ExecDecision {
         let Some(classified) = classify(&request.executable, &request.args) else {
             // The shim and the server share one classifier, so this means the
             // shim asked about something outside the destructive class. There
@@ -668,6 +723,7 @@ impl RemovalPolicy {
             Classified::SandboxBinds { argv_index } => {
                 return judge_sandbox_binds(&request.args, argv_index);
             }
+            Classified::RsyncMayBeAliased { argv_offset } => (RemovalOp::Rsync, argv_offset),
             // A removal a wrapper runs in another directory or working tree;
             // a wrapper whose options the shared classifier cannot read, so
             // what it will exec is unknown, and "unknown" on this path means
@@ -705,6 +761,20 @@ impl RemovalPolicy {
             };
         }
         let cwd = canonicalize_best_effort(&cwd);
+        // popt may rewrite any of rsync's options from its alias files, so an
+        // rsync is judged on them before its argv says anything.
+        if op == RemovalOp::Rsync {
+            if let Err(reason) =
+                self.rsync_option_aliases(&cwd, &request.args, argv_offset, environment)
+            {
+                return ExecDecision::Deny {
+                    reason: format!("rsync: {reason}"),
+                };
+            }
+            if matches!(classified, Classified::RsyncMayBeAliased { .. }) {
+                return ExecDecision::Allow;
+            }
+        }
         // Everything below parses the *removing* command's own argv, which is
         // the wrapper's payload when the exec was `env rm -rf /` and the
         // whole argv otherwise.
@@ -1353,20 +1423,199 @@ impl RemovalPolicy {
     }
 }
 
+impl RemovalPolicy {
+    /// `Err`, with the refusal's reason, when popt may rewrite this rsync's
+    /// options: an alias file it would read has a line for rsync
+    /// ([`names_rsync`]) or cannot be read. The files are `popt` and every
+    /// entry of `popt.d` in [`Self::option_alias_dirs`], and `.popt` in the
+    /// `HOME` rsync will see: the one its exec passes and any `HOME=`
+    /// assignment in the wrapper chain before it. Behind `sudo` or `doas`
+    /// that `HOME` is another user's, which is not seen here.
+    fn rsync_option_aliases(
+        &self,
+        cwd: &Path,
+        args: &[Vec<u8>],
+        argv_offset: usize,
+        environment: &[Vec<u8>],
+    ) -> Result<(), String> {
+        let chain = args.get(..argv_offset).unwrap_or(&[]);
+        if chain.iter().any(|word| matches!(basename(word), b"sudo" | b"doas")) {
+            return Err(RSYNC_AS_ANOTHER_USER_REASON.to_string());
+        }
+        // Each file with the name a refusal gives it: its path for a system
+        // file, never the value of a HOME.
+        let mut files: Vec<(PathBuf, String)> = Vec::new();
+        for dir in &self.option_alias_dirs {
+            let file = dir.join("popt");
+            files.push((file.clone(), file.display().to_string()));
+            let listed = dir.join("popt.d");
+            match std::fs::read_dir(&listed) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let file = entry.map_err(|_| alias_file_unread(&listed.display()))?.path();
+                        if popt_reads_listed(&file) {
+                            files.push((file.clone(), file.display().to_string()));
+                        }
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(alias_file_unread(&listed.display())),
+            }
+        }
+        let mut homes: Vec<&[u8]> = environment_value(environment, "HOME")?.into_iter().collect();
+        homes.extend(chain.iter().filter_map(|word| word.strip_prefix(b"HOME=")));
+        for home in homes {
+            let file = home_alias_file(cwd, home);
+            // A HOME that is not a directory here may be one only where rsync
+            // runs (a sandbox's private directory): it cannot be checked.
+            if !file.parent().is_some_and(Path::is_dir) {
+                return Err(HOME_UNSEEN_REASON.to_string());
+            }
+            files.push((file, HOME_ALIAS_FILE_NAME.to_string()));
+        }
+        for (file, name) in files {
+            let Some(text) = read_alias_file(&file).map_err(|()| alias_file_unread(&name))? else {
+                continue;
+            };
+            if text.contains(&0) {
+                return Err(alias_file_unread(&name));
+            }
+            if names_rsync(&text) {
+                return Err(format!(
+                    "{name} holds an option alias for rsync, which may change what its options \
+                     do, so the command cannot be judged"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Why an rsync behind `sudo` or `doas` is refused.
+pub const RSYNC_AS_ANOTHER_USER_REASON: &str = "it runs as another user, whose option alias \
+     file (.popt in that user's home) is not seen here, and an alias may make it remove files";
+
+/// Why an rsync is refused when an alias file cannot be read.
+fn alias_file_unread(file: &dyn std::fmt::Display) -> String {
+    format!("{file} cannot be read, so the option aliases rsync may take from it are unknown")
+}
+
+/// How a refusal names the alias file in the `HOME` rsync will see: never by
+/// that value.
+const HOME_ALIAS_FILE_NAME: &str = "the .popt in the HOME rsync will see";
+
+/// Why an rsync is refused when the `HOME` it will see is not a directory
+/// here.
+pub const HOME_UNSEEN_REASON: &str = "the HOME rsync will see is not a directory here, so the \
+     option aliases popt may read from it cannot be checked";
+
+/// The longest alias file read; a popt configuration is far shorter.
+const MAX_ALIAS_FILE_LEN: u64 = 1 << 20;
+
+/// The bytes of a popt alias file. `Ok(None)`: there is none. `Err`: one that
+/// is not a regular file (a FIFO would hold the read open, a device need not
+/// end), is longer than [`MAX_ALIAS_FILE_LEN`], or cannot be read.
+fn read_alias_file(file: &Path) -> Result<Option<Vec<u8>>, ()> {
+    use std::io::Read as _;
+    match std::fs::metadata(file) {
+        Ok(metadata) if metadata.is_file() && metadata.len() <= MAX_ALIAS_FILE_LEN => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        _ => return Err(()),
+    }
+    let mut text = Vec::new();
+    std::fs::File::open(file)
+        .and_then(|opened| opened.take(MAX_ALIAS_FILE_LEN + 1).read_to_end(&mut text))
+        .map_err(|_| ())?;
+    if text.len() as u64 > MAX_ALIAS_FILE_LEN {
+        return Err(());
+    }
+    Ok(Some(text))
+}
+
+/// Does popt read this entry of a `popt.d`? It reads what a `*` glob lists
+/// (no name starting with `.`), but a name holding `.rpmnew` or `.rpmsave`,
+/// and a directory gives it nothing to read.
+fn popt_reads_listed(file: &Path) -> bool {
+    let name = file.file_name().map_or(&b""[..], |name| name.as_encoded_bytes());
+    !name.starts_with(b".")
+        && !name.windows(7).any(|part| part == b".rpmnew")
+        && !name.windows(8).any(|part| part == b".rpmsave")
+        && !file.is_dir()
+}
+
+/// The `.popt` popt reads for `home`: the value with `/.popt` after it, so an
+/// empty `HOME` names `/.popt`, and a relative one is taken from `cwd`.
+fn home_alias_file(cwd: &Path, home: &[u8]) -> PathBuf {
+    let mut path = home.to_vec();
+    path.extend_from_slice(b"/.popt");
+    let path = PathBuf::from(os_string_from_bytes(&path));
+    if path.is_absolute() {
+        path
+    } else {
+        cwd.join(path)
+    }
+}
+
+/// Does this popt configuration have a line popt may apply to rsync? A line's
+/// first word is the program it is for, matched as a glob, and a line may be
+/// continued onto the next with a backslash, which can join a name. So a
+/// line counts unless it is blank, a comment, or its first word is plain
+/// name bytes ([`is_plain_name_byte`]) other than `rsync`.
+fn names_rsync(text: &[u8]) -> bool {
+    text.split(|byte| *byte == b'\n').any(|line| {
+        let line = line
+            .iter()
+            .position(|byte| !is_popt_space(*byte))
+            .map_or(&[][..], |start| &line[start..]);
+        if line.is_empty() || line.starts_with(b"#") {
+            return false;
+        }
+        let end = line.iter().position(|byte| is_popt_space(*byte)).unwrap_or(line.len());
+        let name = &line[..end];
+        name == b"rsync" || !name.iter().all(|byte| is_plain_name_byte(*byte))
+    })
+}
+
+/// The bytes popt separates a configuration line's words by.
+fn is_popt_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | 0x0b | 0x0c | b'\r')
+}
+
+/// A byte a program name may hold without being a glob or an escape.
+fn is_plain_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"._+-/:@".contains(&byte)
+}
+
 /// Serve the exec-time veto from `policy`, returning the response to send
 /// back. `None` for any other request, so the caller delegates to its own
 /// handler — the same shape as `handle_allowlist_request`.
 pub fn handle_exec_check_request(policy: &RemovalPolicy, request: &Request) -> Option<Response> {
-    let Request::ExecCheck(request) = request else {
-        return None;
+    let decision = match request {
+        Request::ExecCheck(request) => match classify(&request.executable, &request.args) {
+            // A check that needs values of its exec's environment and came
+            // without them: only a shim older than this server sends one.
+            Some(classified) if !environment_names(classified).is_empty() => ExecDecision::Deny {
+                reason: NO_ENVIRONMENT_REASON.to_string(),
+            },
+            _ => policy.evaluate(request),
+        },
+        Request::ExecCheckWithEnvironment(with) => {
+            policy.evaluate_with_environment(&with.check, &with.environment)
+        }
+        _ => return None,
     };
-    let decision = policy.evaluate(request);
     Some(Response::ExecCheck(ExecCheckResponse {
         allow: decision.is_allow(),
         reason: decision.reason().unwrap_or_default().as_bytes().to_vec(),
         policy_version: policy.version,
     }))
 }
+
+/// Why an exec check that needs values of its exec's environment is refused
+/// when it arrives without them.
+pub const NO_ENVIRONMENT_REASON: &str = "this exec check needs values of the command's \
+     environment and came without them, from a command-trace shim older than this server; \
+     update the command-trace shim";
 
 /// The working tree a `git` command acts in, and the directory its
 /// pathspecs are taken from.
@@ -6783,6 +7032,265 @@ mod tests {
             ),
         ]);
         check_rows(&session.policy, &rows);
+    }
+
+    /// popt may rewrite any rsync option from an alias file, so an rsync is
+    /// refused when a file popt would read for it (`popt` and `popt.d/*` in
+    /// the system directories, `.popt` in the HOME rsync sees) has a line for
+    /// rsync or cannot be read, and judged as before otherwise.
+    #[test]
+    fn an_rsync_is_refused_when_an_option_alias_file_may_rewrite_it() {
+        const ALIAS: &str = "holds an option alias for rsync";
+        const UNREAD: &str = "cannot be read, so the option aliases rsync may take";
+        let base = tempfile::tempdir().expect("a base directory");
+        let base = canonicalize_best_effort(base.path());
+        let workspace = base.join("workspace");
+        let system = base.join("etc");
+        let home = base.join("home");
+        for directory in [&workspace, &system, &home, &workspace.join("src")] {
+            fs::create_dir_all(directory).expect("directory");
+        }
+        let policy = RemovalPolicy::for_workspace(&workspace).with_option_alias_dirs([&system]);
+        let home_value = home.display().to_string();
+        let home_assignment = format!("HOME={home_value}");
+        let home_entry = home_assignment.clone().into_bytes();
+        let copy = ["rsync", "-a", "src/", "dst/"];
+        let removing = ["rsync", "--remove-source-files", "src/", "dst/"];
+        let judge = |argv: &[&str], environment: &[Vec<u8>]| {
+            let argv: Vec<String> = argv.iter().map(|word| (*word).to_string()).collect();
+            policy.evaluate_with_environment(&request(&argv[0], &argv, &workspace), environment)
+        };
+        let expect = |name: &str, decision: ExecDecision, phrase: Option<&str>| match phrase {
+            None => assert!(decision.is_allow(), "{name}: {decision:?}"),
+            Some(phrase) => assert!(
+                decision.reason().is_some_and(|reason| reason.contains(phrase)),
+                "{name}: expected a refusal saying {phrase:?}, got {decision:?}"
+            ),
+        };
+        let plant = |file: &Path, text: &[u8]| fs::write(file, text).expect("alias file");
+        let dot_popt = home.join(".popt");
+
+        expect(
+            "no alias file",
+            judge(&copy, std::slice::from_ref(&home_entry)),
+            None,
+        );
+        expect(
+            "no alias file, a removing rsync judged as before",
+            judge(&removing, std::slice::from_ref(&home_entry)),
+            None,
+        );
+        plant(&dot_popt, b"rsync alias --dry-run --remove-source-files\n");
+        let named = judge(&copy, std::slice::from_ref(&home_entry));
+        expect(
+            "the HOME's file is named",
+            named.clone(),
+            Some("the .popt in the HOME"),
+        );
+        assert!(
+            !named.reason().is_some_and(|reason| reason.contains(&home_value)),
+            "a refusal names the HOME by its value: {named:?}"
+        );
+        expect(
+            "a HOME that is not a directory here",
+            judge(
+                &copy,
+                &[format!("HOME={}", base.join("missing").display()).into_bytes()],
+            ),
+            Some(HOME_UNSEEN_REASON),
+        );
+        expect(
+            "a HOME that is a file here",
+            judge(
+                &copy,
+                &[format!("HOME={}", dot_popt.display()).into_bytes()],
+            ),
+            Some(HOME_UNSEEN_REASON),
+        );
+        for (name, text, refused) in [
+            (
+                "an alias line",
+                &b"rsync alias --dry-run --remove-source-files\n"[..],
+                true,
+            ),
+            ("an exec line", &b"rsync exec --x /bin/sh\n"[..], true),
+            (
+                "leading blanks",
+                &b" \t\x0brsync alias -a --remove-source-files\n"[..],
+                true,
+            ),
+            (
+                "a glob",
+                &b"rs?nc alias -a --remove-source-files\n"[..],
+                true,
+            ),
+            ("a star", &b"* alias -a --remove-source-files\n"[..], true),
+            (
+                "a name continued onto the next line",
+                &b"rs\\\nync alias -a -X\n"[..],
+                true,
+            ),
+            (
+                "after another program's lines",
+                &b"smbclient alias --x -y\nrsync alias -a -X"[..],
+                true,
+            ),
+            (
+                "only other programs, comments and blank lines",
+                &b"# rsync alias -a -X\n\nsmbclient alias --x -y\nRSYNC alias -a -X\n"[..],
+                false,
+            ),
+        ] {
+            plant(&dot_popt, text);
+            let decision = judge(&copy, std::slice::from_ref(&home_entry));
+            expect(name, decision, refused.then_some(ALIAS));
+        }
+        plant(&dot_popt, b"rsync alias -a\0 --remove-source-files\n");
+        expect(
+            "a NUL",
+            judge(&copy, std::slice::from_ref(&home_entry)),
+            Some(UNREAD),
+        );
+        plant(&dot_popt, b"rsync alias -a --remove-source-files\n");
+        expect(
+            "a removing rsync is refused on the alias first",
+            judge(&removing, std::slice::from_ref(&home_entry)),
+            Some(ALIAS),
+        );
+        expect("HOME unset: .popt is not read", judge(&copy, &[]), None);
+        expect(
+            "env HOME=… names the HOME rsync sees",
+            judge(
+                &[
+                    "env",
+                    home_assignment.as_str(),
+                    "rsync",
+                    "-a",
+                    "src/",
+                    "dst/",
+                ],
+                &[],
+            ),
+            Some(ALIAS),
+        );
+        expect(
+            "a relative HOME is taken from the working directory",
+            judge(&copy, &[b"HOME=../home".to_vec()]),
+            Some(ALIAS),
+        );
+        expect(
+            "HOME given twice",
+            judge(&copy, &[home_entry.clone(), b"HOME=/x".to_vec()]),
+            Some("HOME appears more than once"),
+        );
+        fs::remove_file(&dot_popt).expect("remove .popt");
+        fs::create_dir(&dot_popt).expect(".popt as a directory");
+        expect(
+            "a .popt that cannot be read",
+            judge(&copy, std::slice::from_ref(&home_entry)),
+            Some(UNREAD),
+        );
+        fs::remove_dir(&dot_popt).expect("remove .popt");
+        std::os::unix::fs::symlink("/dev/null", &dot_popt).expect(".popt as an empty device");
+        expect(
+            "a .popt that is not a regular file",
+            judge(&copy, std::slice::from_ref(&home_entry)),
+            Some(UNREAD),
+        );
+        fs::remove_file(&dot_popt).expect("remove .popt");
+        std::os::unix::fs::symlink("/dev/zero", &dot_popt).expect(".popt as a device");
+        expect(
+            "a .popt that is a device, which need not end",
+            judge(&copy, std::slice::from_ref(&home_entry)),
+            Some(UNREAD),
+        );
+        fs::remove_file(&dot_popt).expect("remove .popt");
+        let mut long = b"# ".to_vec();
+        long.resize(1 << 21, b'x');
+        plant(&dot_popt, &long);
+        expect(
+            "a .popt longer than a configuration",
+            judge(&copy, std::slice::from_ref(&home_entry)),
+            Some(UNREAD),
+        );
+        fs::remove_file(&dot_popt).expect("remove .popt");
+        expect(
+            "behind sudo the HOME is another user's",
+            judge(&["sudo", "rsync", "-a", "src/", "dst/"], &[]),
+            Some(RSYNC_AS_ANOTHER_USER_REASON),
+        );
+        plant(&system.join("popt"), b"rsync alias -a -X\n");
+        expect("the system popt", judge(&copy, &[]), Some(ALIAS));
+        fs::remove_file(system.join("popt")).expect("remove popt");
+        fs::create_dir(system.join("popt.d")).expect("popt.d");
+        plant(
+            &system.join("popt.d").join("local"),
+            b"smbclient alias --x -y\n",
+        );
+        // What popt itself passes over: a name starting with `.`, a saved
+        // package file, a directory.
+        plant(
+            &system.join("popt.d").join(".hidden"),
+            b"rsync alias -a -X\n",
+        );
+        plant(
+            &system.join("popt.d").join("x.rpmnew"),
+            b"rsync alias -a -X\n",
+        );
+        plant(
+            &system.join("popt.d").join("x.rpmsave"),
+            b"rsync alias -a -X\n",
+        );
+        plant(
+            &system.join("popt.d").join("x.rpmsave.1"),
+            b"rsync alias -a -X\n",
+        );
+        fs::create_dir(system.join("popt.d").join("sub")).expect("a subdirectory");
+        expect("popt.d without a line for rsync", judge(&copy, &[]), None);
+        plant(&system.join("popt.d").join("rsync"), b"rsync alias -a -X\n");
+        expect("popt.d with one", judge(&copy, &[]), Some(ALIAS));
+        fs::remove_dir_all(system.join("popt.d")).expect("remove popt.d");
+        plant(&system.join("popt.d"), b"");
+        expect(
+            "a popt.d that cannot be listed",
+            judge(&copy, &[]),
+            Some(UNREAD),
+        );
+        fs::remove_file(system.join("popt.d")).expect("remove popt.d");
+        expect(
+            "nothing left",
+            judge(&copy, std::slice::from_ref(&home_entry)),
+            None,
+        );
+        assert_eq!(home_alias_file(&workspace, b""), PathBuf::from("/.popt"));
+        assert_eq!(home_alias_file(&workspace, b"h"), workspace.join("h/.popt"));
+        assert_eq!(
+            RemovalPolicy::for_workspace(&workspace).option_alias_dirs,
+            DEFAULT_OPTION_ALIAS_DIRS.iter().map(PathBuf::from).collect::<Vec<_>>()
+        );
+
+        // The same question over the wire variant, through the dispatch.
+        plant(&dot_popt, b"rsync alias -a --remove-source-files\n");
+        let served = handle_exec_check_request(
+            &policy,
+            &Request::ExecCheckWithEnvironment(
+                ah_command_trace_proto::ExecCheckEnvironmentRequest {
+                    check: request("rsync", &copy.map(String::from), &workspace),
+                    environment: vec![home_entry.clone()],
+                },
+            ),
+        );
+        match served {
+            Some(Response::ExecCheck(response)) => {
+                assert!(!response.allow);
+                assert!(
+                    String::from_utf8_lossy(&response.reason).contains(ALIAS),
+                    "{}",
+                    String::from_utf8_lossy(&response.reason)
+                );
+            }
+            other => panic!("expected an ExecCheck response, got {other:?}"),
+        }
     }
 
     /// `git mv` is judged like `mv`, in the working tree it acts in: on the

@@ -42,7 +42,8 @@ pub use exec_veto::{
 pub use messages::{
     AllowlistInsert, AllowlistInsertResponse, AllowlistMatchConsume, AllowlistMatchConsumeResponse,
     COMMAND_END_FRAME_LEN, CommandChunk, CommandEnd, CommandEvent, CommandStart,
-    CommandTraceMessage, ExecCheckRequest, ExecCheckResponse, FileWrite, HandshakeMessage,
+    CommandTraceMessage, ENVIRONMENT_HANDSHAKE_VERSION, EXEC_CHECK_SELECTORS,
+    ExecCheckEnvironmentRequest, ExecCheckRequest, ExecCheckResponse, FileWrite, HandshakeMessage,
     HandshakeResponse, REPORTS_END_SECCOMP_FILTER, ReportsEnd, Request, Response,
 };
 

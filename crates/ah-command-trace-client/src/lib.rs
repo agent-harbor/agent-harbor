@@ -10,8 +10,9 @@
 pub mod io_trait;
 
 use ah_command_trace_proto::{
-    CommandChunk, CommandEnd, CommandStart, ExecCheckRequest, ExecCheckResponse, FileWrite,
-    HandshakeMessage, ReportsEnd, Request, Response, decode_ssz, encode_ssz,
+    CommandChunk, CommandEnd, CommandStart, ExecCheckEnvironmentRequest, ExecCheckRequest,
+    ExecCheckResponse, FileWrite, HandshakeMessage, ReportsEnd, Request, Response, decode_ssz,
+    encode_ssz,
 };
 use anyhow::{Context, Result, anyhow};
 use io_trait::{SocketHandle, SocketIO};
@@ -510,6 +511,22 @@ impl<IO: SocketIO> CommandTraceClient<IO> {
     /// denial. @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
     pub fn exec_check(&mut self, request: ExecCheckRequest) -> Result<ExecCheckResponse> {
         match self.request_response(Request::ExecCheck(request))? {
+            Response::ExecCheck(response) => Ok(response),
+            other => Err(anyhow!(
+                "unexpected response to an exec check: {:?}",
+                std::mem::discriminant(&other)
+            )),
+        }
+    }
+
+    /// [`Self::exec_check`] with the values of the exec's environment the
+    /// check needs. A server older than this request cannot decode it and
+    /// gives no verdict, which the caller treats as a denial.
+    pub fn exec_check_with_environment(
+        &mut self,
+        request: ExecCheckEnvironmentRequest,
+    ) -> Result<ExecCheckResponse> {
+        match self.request_response(Request::ExecCheckWithEnvironment(request))? {
             Response::ExecCheck(response) => Ok(response),
             other => Err(anyhow!(
                 "unexpected response to an exec check: {:?}",
