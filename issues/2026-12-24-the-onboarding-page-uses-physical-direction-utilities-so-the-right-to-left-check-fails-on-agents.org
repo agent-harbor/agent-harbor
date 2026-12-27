@@ -1,0 +1,61 @@
+#+TITLE: The onboarding page uses physical-direction utilities, so the right-to-left check fails on agents
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-24
+  :observed_in: agent-harbor @ 884200ca67
+  :area: webui/app/src/pages/onboarding/OnboardingPageView.tsx, webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx, webui/app/src/architecture/physical-direction.test.ts
+  :END:
+
+* Observed
+
+  =vitest run src/architecture= in =webui/app= fails "physical-direction
+  utilities > files that use the localization runtime lay out with logical
+  utilities" with five offenders, on =agents= with no change applied:
+
+  | File                                               | Line | Utility     |
+  |----------------------------------------------------+------+-------------|
+  | =components/onboarding/AdvancedSettingsDialog.tsx= |  271 | =pl-13.5=   |
+  | =components/onboarding/AdvancedSettingsDialog.tsx= |  287 | =ml-3=      |
+  | =components/onboarding/AdvancedSettingsDialog.tsx= |  287 | =pl-4=      |
+  | =pages/onboarding/OnboardingPageView.tsx=          |   28 | =right-4=   |
+  | =pages/onboarding/OnboardingPageView.tsx=          |   36 | =left-1/2=  |
+
+  Both files import the localization runtime. Line 287 also has =border-l=
+  with no value, which the check's pattern does not match.
+
+* Expected
+
+  [[file:../specs/Localization.md][Localization.md]] § Right-to-left layouts: a file that uses the
+  localization runtime lays out with Tailwind's logical utilities, so it
+  mirrors under a right-to-left locale. The architecture tests pass on
+  =agents=.
+
+* Evidence
+
+  Run on 2026-12-24 in =webui/app= at 884200ca67, with no change applied:
+  =vitest run src/architecture=. The table above is the list of offenders the
+  failing test printed.
+
+* Suggested direction
+
+  - =pl-13.5= to =ps-13.5=, =ml-3= to =ms-3=, =pl-4= to =ps-4=, =border-l= to
+    =border-s=, and =right-4= to =end-4=.
+  - The error message at line 36 is centred with =left-1/2= and
+    =-translate-x-1/2=. A translation does not mirror, so =start-1/2= alone
+    would move it off centre under a right-to-left locale. Centre it without a
+    direction, for example with =inset-x-0= and =mx-auto=.
+  - Consider matching =border-l= and =border-r= without a value in the check.
+
+* Related
+
+  - [[file:2026-12-01-the-webui-page-architecture-allowlist-test-fails-on-agents-over-the-notes-capture-route-and-the-extension-grants-story.org][The page-architecture allowlist test fails on agents]]
+  - [[file:2026-12-13-the-tailwind-colour-test-reads-composer-autosize-css-property-names-as-classes.org][The Tailwind colour test reads CSS property names as classes]]
+
+* Impact
+
+  Under a right-to-left locale the Advanced settings button stays at the right
+  edge and the tree of agents keeps its indent and its line on the left. Every
+  branch that runs the architecture tests sees this failure whatever it
+  changes.
