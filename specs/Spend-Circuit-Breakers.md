@@ -362,8 +362,8 @@ product-owner = { monthly_usd = 500 }
 This section owns four subjects: work that waits at a reached ceiling, the file
 that holds the caps, the budget a proxy keeps, and the unit of a cap on
 subscription work. It describes the target; none of it is built. Where an older
-passage of this document says otherwise, this section holds
-(§ "What this section replaces").
+passage of this document says otherwise, this section holds (§ "What this
+section replaces").
 
 A paragraph marked **Decided** carries out the operator's words, quoted beside
 it. Everything else here is a proposal that fills in the decision:
@@ -381,36 +381,38 @@ _approval: pending_ for the rest:
 1. **Which ceilings.** The workspace's spend breaker, and every USD or token cap
    that counts the task's work, whichever level set it: the server's, the
    account's, the user's, the repository's, the organization's or team's, with
-   their department and role caps.
-   A new task has spent nothing against its own ceiling, so that one holds
-   nothing back at creation.
+   their department and role caps. A new task has spent nothing against its own
+   ceiling, so that one holds nothing back at creation, unless it is zero.
 2. **First work.** The agent session a task's creation queues, or each of them
    when it queues several, is the task's _first work_. A scheduled task's fire
    creates its task the same way, so a fire is not lost at a reached ceiling. A
-   sub-session, an `ask`, a graph node and a continuation are not first work: they
-   are refused with `429 budget_exhausted`, as § "Boundary 2" says.
+   sub-session, an `ask`, a graph node and a continuation are not first work:
+   they are refused with `429 budget_exhausted`, as § "Boundary 2" says.
 3. **When it starts.** Waiting work is weighed again when a window rolls over, an
    approval or an edit raises a ceiling, a cap is removed, the server starts, and
    at least every 30 seconds. It reserves no amount, so it starts once the
    committed spend plus the reservations in flight are below every ceiling.
    Other waiting work is not a reservation, so waiting tasks never block each
-   other.
+   other. After the server starts, it waits 30 seconds, one refresh of the
+   proxies, before it starts waiting work, so that the usage they kept while it
+   was away is counted first. A proxy that takes longer to come back is not
+   waited for; what it delivers then can leave a cap passed.
 4. **Once.** One conditional write takes a session from waiting to starting and
-   records which server claimed it and when. A claim with no launched process goes
-   back to waiting when that server restarts or the claim expires. The launch is
-   keyed by the session's id, so a repeat starts nothing twice. The waiting mark is
-   part of the session's stored launch parameters.
+   records which server claimed it and when. A claim with no launched process
+   goes back to waiting when that server restarts or the claim expires. The
+   launch is keyed by the session's id, so a repeat starts nothing twice. The
+   waiting mark is part of the session's stored launch parameters.
 5. **Tasks released together.** Several waiting tasks can start on the same small
    remainder. They start in the order of their creation, and each of their turns
    is held to every cap that counts it, the workspace breaker's ceilings
    included (§ "The proxy keeps a budget", item 1). The server's session slots
    limit how many run at one time.
-6. **What people see.** The session stays `queued` and takes no session slot. The
-   task names the ceiling it waits for and, for a calendar window, when that
-   window ends. For a ceiling of zero it says that waiting does not end by itself.
-   When a task waits and the ceiling has no open page yet, the first such task
-   opens one, once for each ceiling and window. An approval on that page needs no
-   paused session.
+6. **What people see.** The session stays `queued` and takes no session slot.
+   The task names the ceiling it waits for and, for a calendar window, when that
+   window ends. For a ceiling of zero it says that waiting does not end by
+   itself. When a task waits and the ceiling has no open page yet, the first
+   such task opens one, once for each ceiling and window. An approval on that
+   page needs no paused session.
 7. **A prompt to a waiting task** is refused with `429 budget_exhausted`, and so
    is a resume of one that is waiting and not paused. The answer says that the
    task keeps its original work and starts by itself. The prompt is not stored.
@@ -421,36 +423,36 @@ _approval: pending_ for the rest:
 
 ### Caps have a file of their own
 
-**Decided** (q-20261226T094137-54a4ce, 2026-12-27): "We can put spending caps in a
-separate configuration file perhaps. If such a file doesn't exist, we operate
+**Decided** (q-20261226T094137-54a4ce, 2026-12-27): "We can put spending caps in
+a separate configuration file perhaps. If such a file doesn't exist, we operate
 without caps. If it is broken, we fail closed".
 
 _approval: pending_ for the rest:
 
 1. **The files.** These levels have a spend file:
 
-   | Level              | Spend file                                                                                       | Its scope: the work it holds, and the spend it measures |
-   | ------------------ | ------------------------------------------------------------------------------------------------ | ------------------------------------------------------- |
-   | System             | `spend.toml` beside the system `config.toml` (`/etc/agent-harbor/spend.toml` on Linux)           | all work on this server                                 |
-   | Managed            | `users/spend/<account>.toml` beside the system file, or the file `AH_MANAGED_SPEND_CONFIG` names | the work of that account                                |
-   | User               | `spend.toml` beside the user `config.toml` (`$AH_HOME/spend.toml` when `AH_HOME` is set)         | the work of that user                                   |
-   | Repository         | `<repo>/.agents/spend.toml`                                                                      | work in that repository                                 |
-   | Organization, team | no file: the spend settings stored in the database                                               | the work of that organization or team                   |
+   | Level              | Spend file                                                                                               | Its scope: the work it holds, and the spend it measures |
+   | ------------------ | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
+   | System             | `spend.toml` beside the system `config.toml` (`/etc/agent-harbor/spend.toml` on Linux)                   | all work on this server                                 |
+   | Managed            | `users/spend/<account>.toml` beside the system file, or instead the file `AH_MANAGED_SPEND_CONFIG` names | the work of that account                                |
+   | User               | `spend.toml` beside the user `config.toml` (`$AH_HOME/spend.toml` when `AH_HOME` is set)                 | the work of that user                                   |
+   | Repository         | `<repo>/.agents/spend.toml`                                                                              | work in that repository                                 |
+   | Organization, team | no file: the spend settings stored in the database                                                       | the work of that organization or team                   |
 
-   Each level's caps are ceilings of their own, weighed against the spend of that
-   level's scope. Work has to fit all of them, and no level raises, lowers or
-   removes another's cap. The ledger gains the scopes `server`, `user` and
-   `repository` for this. A level's thresholds and modes apply to its own caps. No
-   other configuration layer sets a cap (item 7).
+   Each level's caps are ceilings of their own, weighed against the spend of
+   that level's scope. Work has to fit all of them, and no level raises, lowers
+   or removes another's cap. The ledger gains the scopes `server`, `user` and
+   `repository` for this. A level's thresholds and modes apply to its own caps.
+   No other configuration layer sets a cap (item 7).
 
    The database settings follow the same rules as a file: none stored means no
    caps from that level, and settings that do not validate are a broken file.
 
-2. **What it holds.** The `[spend]` table with its departments, unchanged, and the
-   role budgets as `[spend.roles.<role>]`. Its `enforced` list pins modes, such
-   as `subscription_accounting`; a cap needs no pin, because no other level can
-   raise it. Approval envelopes (`[org.spend]`) are authority, not caps, and stay in the
-   settings file.
+2. **What it holds.** The `[spend]` table with its departments, unchanged, and
+   the role budgets as `[spend.roles.<role>]`. Its `enforced` list pins modes,
+   such as `subscription_accounting`; a cap needs no pin, because no other level
+   can raise it. Approval envelopes (`[org.spend]`) are authority, not caps, and
+   stay in the settings file.
 
    ```toml
    # /etc/agent-harbor/spend.toml
@@ -473,103 +475,156 @@ _approval: pending_ for the rest:
    still recorded, so a cap set later in the month counts it.
 4. **Broken.** A file is broken when it is there but cannot be read, does not
    parse, or has an unknown key or a value out of range. A link whose target is
-   missing is broken, not absent, and so is a file in a folder the server may not
-   search. For a repository, the server reads the file at the tip of the default
-   branch, for all work in that repository, whichever revision a task started
-   from.
-5. **Fail closed, on its own scope.** While a level's file is broken, work of that
-   level's scope, and no other, is treated as at a reached ceiling: a new task is
-   created and waits, and new sub-sessions, asks and prompts are refused. The
-   refusal is `503 spend_policy_unreadable` and names the level and the key or
-   line, but no value and no path on the server's disk. To a proxy it is an
-   answer, not an absent server: the turn in progress finishes, and the next one
-   is refused. A broken repository file thus stops work in that repository, and
-   nobody else's. The file is read again at each decision, so a repair counts at
-   once, with no restart. The first refused or waiting work opens one inbox item
-   for the broken file.
-6. **The settings file.** A mistake in a `config.toml` stops no work on account of
-   spend. It is reported as [Configuration.md](Configuration.md#a-layer-that-does-not-load)
-   says. A cap left there is no mistake but a cap, and item 7 holds.
+   missing is broken, not absent, and so is a file in a folder the server may
+   not search. A missing file that `AH_MANAGED_SPEND_CONFIG` names is absent,
+   and is reported. For a repository, the server reads the file at the tip of
+   the default branch of the remote the repository is fetched from (of the
+   repository itself when it has none), for all work in that repository,
+   whichever revision a task started from.
+5. **Fail closed, on its own scope.** While a level's file is broken, work of
+   that level's scope, and no other, is treated as at a reached ceiling: a new
+   task is created and waits, and new sub-sessions, asks and prompts are
+   refused. The refusal is `503 spend_policy_unreadable` and names the level and
+   the key or line, but no value and no path on the server's disk. To a proxy it
+   is an answer, not an absent server: the turn in progress finishes, and the
+   next one is refused. A broken repository file thus stops work in that
+   repository, and nobody else's. The file is read again at each decision, so a
+   repair counts at once, with no restart. The first refused or waiting work
+   opens one inbox item for the broken file.
+6. **The settings file.** A mistake in a `config.toml` stops no work on account
+   of spend. It is reported as
+   [Configuration.md](Configuration.md#a-layer-that-does-not-load) says. A cap
+   left there is no mistake but a cap, and item 7 holds.
 7. **A cap in the old place.** A cap in any other configuration layer (a
    `config.toml`, `.agents/config.user.toml`, `.agents/workspace.toml`, a
    `--config` file, or a role's `budget`), `subscription_window_max_percent`
-   included, is not applied and not passed over: new
-   work of that layer's scope waits or is refused as in item 5, and the message
-   names the new file and the keys to move. Where a spend file sets caps, a key
-   left in the old place that changes how they count does the same:
-   `hard_limit_percent`, `subscription_accounting`, `unpriced_model_policy` or a
-   pin of a spend key. Any other spend key there is reported and ignored. A `config.toml` that
-   does not parse cannot be searched for caps; its report says so. Role budgets
-   stored in the database's `org` settings are moved to the organization's spend
-   settings by the upgrade.
-8. **A file that disappears.** Deleting the file is a way to remove the caps, so it
-   is allowed. The server stores each level's last valid caps. When the file is
-   gone at two looks 30 seconds apart, those caps end, and one inbox item says
-   which level lost its caps and when. Until the second look the last valid caps
-   hold, so an editor that replaces the file causes neither a gap nor an item.
-   The item appears once for each disappearance, also when the server was not
-   running then. It goes to the server's owner, for a repository's file to the
-   repository's organization. On a multi-tenant server the other files belong to
-   whoever runs it, who has no inbox there, and the server's log says it instead.
+   included, is not applied and not passed over: new work of that layer's scope
+   waits or is refused as in item 5, and the message names the new file and the
+   keys to move. Where a spend file sets caps, a key left in the old place that
+   changes how they count does the same: `hard_limit_percent`,
+   `subscription_accounting`, `unpriced_model_policy` or a pin of a spend key.
+   Any other spend key there is reported and ignored. A `config.toml` that does
+   not parse cannot be searched for caps; its report says so. All this holds
+   from the release after the one that brings the spend files (item 10).
+8. **A file that disappears.** Deleting the file is a way to remove the caps, so
+   it is allowed. The server stores each level's last valid caps. When the file
+   is gone at two looks 30 seconds apart, those caps end, and one inbox item
+   says which level lost its caps and when. Until the second look the last valid
+   caps hold, so an editor that replaces the file causes neither a gap nor an
+   item. The item appears once for each disappearance, also when the server was
+   not running then. It goes to the server's owner, for a repository's file to
+   the repository's organization. On a multi-tenant server the other files
+   belong to whoever runs it, who has no inbox there, and the server's log says
+   it instead.
 9. **No sandboxed agent can write it.** The sandbox makes the system, managed and
    user spend files read-only for the agent, and a missing one cannot be created.
    A repository's file counts only as it stands on the default branch, so what an
    agent changes in its checkout or on its own branch has no effect; the
    repository's rules decide who may land a change there. Caps that no landed
-   change may alter belong in the organization's settings. Where agents run
+   change may alter, and those of a repository without a remote, belong in the
+   organization's settings or the system file. Where agents run
    without a sandbox, the caps belong in the system file, writable by the
    administrator only, or in the organization's settings.
 
+10. **An upgrade stops no work by itself.** It takes two releases, because a
+    settings file can be generated and read-only, and then nobody can repair it
+    on the spot.
+    - The first release reads the spend files and adds their caps as ceilings of
+      their own. The caps in the old place and those in the database are still
+      merged as before (§ "Layered Precedence", item 2). Where the merge lets a
+      local value raise a database cap, the reports below name that cap, because
+      it binds by itself from the next release on. The server's log, one inbox
+      item and `ah config --explain spend` name each old key, its file and the
+      place it moves to. The upgrade moves the role budgets in the database's
+      `org` settings to the organization's spend settings. `"both"` keeps its
+      meaning, the window cap included; the next release's upgrade turns a
+      stored one into `"api_equivalent"`. A stored `"quota_only"` keeps its
+      meaning and is named in the same reports, because replacing it by either
+      unit would hold subscription work to caps it is not held to today; saving
+      it anew is refused. A `subscription_window_max_percent` that does not
+      count today, because its mode is `"api_equivalent"`, is named as well and
+      counts from the next release on.
+    - The next release refuses, as item 7 and § "Which level decides, and the
+      unit of a cap on subscription work", item 7 say. A server that never ran
+      the first release behaves like it, reports included, until its next
+      upgrade.
+
 ### The proxy keeps a budget
 
-**Decided** (q-20261226T101027-c36406, 2026-12-27): "Reuse the server's last answer
-and maintain a budget within the proxy. I don't see an issue if the server is not
-reachable for hours under this model. Whether the proxy should refuse traffic when
-the server cannot be reached at all and a budget cannot be establish should be a
-configuration option".
+**Decided** (q-20261226T101027-c36406, 2026-12-27): "Reuse the server's last
+answer and maintain a budget within the proxy. I don't see an issue if the
+server is not reachable for hours under this model. Whether the proxy should
+refuse traffic when the server cannot be reached at all and a budget cannot be
+establish should be a configuration option".
 
 So the proxy does not ask the server before every turn.
 
 _approval: pending_ for the rest:
 
-1. **The server's answer.** When a session is prepared, its proxy asks the server
-   once. The answer lists each cap that counts the session's work, the
-   workspace breaker's ceilings included: its scope, window and the window's end,
-   unit, percentages, limit with and without top-ups, and what is left. It also has
-   the modes, the version of the price table, and the plan-cost factor of each
-   account, model class and speed mode the session can use. "No cap" is an answer
-   too: the proxy then checks nothing, but still reports usage and refreshes, so a
-   cap set later reaches it. "The caps cannot be read" is the third answer
-   (§ "Caps have a file of their own", item 5). The server resolves every policy
-   and scope; the proxy counts.
-2. **Counting.** Before a turn is sent, the proxy writes its estimate (§ "Boundary
-   1", item 3) to its file (item 5) and takes it off every cap; the final usage
-   then replaces the estimate. When a cap has nothing left, the proxy asks the
-   server once more, and refuses the turn on that answer, or when the server is
-   away, with a `429` of type `budget_circuit_breaker_tripped`. So an approved
-   top-up counts from the first turn after it. A turn in progress is never cut
-   off.
+1. **The server's answer.** When a session is prepared, its proxy asks the
+   server once. The answer lists each cap that counts the session's work, the
+   workspace breaker's ceilings included: its scope, window and the window's
+   end, unit, percentages, limit with and without top-ups, and what is left. It
+   also has the modes, the version of the price table, and the plan-cost factor
+   of each account, model class and speed mode the session can use. "No cap" is
+   an answer too: the proxy then checks nothing, but still reports usage and
+   refreshes, so a cap set later reaches it. "The caps cannot be read" is the
+   third answer (§ "Caps have a file of their own", item 5). The server resolves
+   every policy and scope; the proxy counts.
+2. **One count for each cap in a proxy process.** The process keeps one count
+   for each cap, keyed by the level that set it, its scope, its window and its
+   unit, and all sessions it serves share it. The scope names its organization,
+   except where it spans several, as the server's does: such a cap has one count
+   for all of them. A session only names the caps that count it. Before a turn
+   is sent, one step under one lock checks every cap of the session and takes
+   the turn's estimate (§ "Boundary 1", item 3) off each; the estimate is
+   written to the proxy's file (item 5) before the turn leaves. The final usage
+   then replaces it. Two sessions of one process with $1 left, and the server
+   away, thus share that $1 and do not get $1 each. They can pass it by at most
+   the cost of the last turn sent while something was left, plus what turns in
+   flight cost above their estimates. When a cap has nothing left, the proxy
+   asks the server once more, and refuses the turn on that answer, or when the
+   server is away, with a `429` of type `budget_circuit_breaker_tripped`. So an
+   approved top-up counts from the first turn after it. A turn in progress is
+   never cut off.
 3. **Refreshing.** After each turn the proxy reports the usage in the background,
-   and the reply is the server's newest answer. While a session is active the
-   proxy also refreshes it at least every 30 seconds. An approval, an edited cap
-   or another session's spend therefore reaches a connected proxy within
-   30 seconds. Each answer has a sequence number and names the last report of this
-   proxy that it counts. The proxy takes its own turns that the answer does not
-   count off what is left, and drops an answer older than the one it holds.
+   and the reply is the server's newest answer. While any of its sessions is
+   active, the process also asks once every 30 seconds, for all its sessions
+   together. An approval, an edited cap or other work's spend therefore reaches a
+   connected proxy within 30 seconds. Each answer has a sequence number and names
+   the last report of this process that it counts. The proxy takes its own turns
+   that the answer does not count off what is left, and drops an answer older
+   than the one it holds.
 4. **Server away.** When the server does not answer (unreachable, timed out, or a
    `5xx` other than `spend_policy_unreadable`), the proxy goes on with its last
-   answer, for as long as the budget in it lasts. The answer does not expire. The session shows that the server is away
-   and since when. When a calendar window ends meanwhile, the proxy counts the
-   new window from zero against the same limit; a top-up approved for the old
-   window does not carry over. A refusal of the session's credential is an answer,
-   not an absence: the proxy sends nothing more.
-5. **Usage is delivered late, not lost.** The proxy keeps its last answer, its own
-   count and the usage it has not delivered in a file outside the sandbox, so they
-   outlive its restart. It delivers the usage until the server confirms it;
-   `(session_id, request_id)` makes a repeat harmless. Usage carries the time of
-   its turn and counts in that time's windows. After its session ends, the spend
-   credential still delivers usage, and nothing else. A virtual machine is not
-   removed before its undelivered usage is copied out.
+   answer, for as long as the budget in it lasts. The answer does not expire. "No
+   cap" is kept in the same way: work that nothing caps goes on through the
+   outage. The session shows that the server is away and since when.
+   - When a calendar window ends meanwhile, the proxy counts the new window from
+     zero against the same limit; a top-up approved for the old window does not
+     carry over.
+   - A session prepared while the server is away has no answer of its own. It is
+     held to the caps the process already counts for another session and that
+     count this one as well: those of the same organization, and of the same
+     user, repository, team, role or task. Its budget is then incomplete, and
+     item 6 decides about the caps the process does not count: `"refuse"`
+     refuses the turn, `"refuse_if_capped"` refuses it when such a cap is known,
+     and `"allow"` lets it through. A broken spend file that covers the session
+     refuses under every value. The session shows that some of its caps may be
+     unknown until the server answers. When the process holds no cap that counts
+     it, item 6 decides alone.
+   - A refusal of the session's credential is an answer, not an absence: the
+     proxy sends nothing more for that session.
+5. **Usage is delivered late, not lost.** The proxy keeps its last answer, its
+   own count and the usage it has not delivered in a file outside the sandbox,
+   so they outlive its restart. It delivers the usage until the server confirms
+   it, trying at least every 30 seconds also while none of its sessions is
+   active; `(session_id, request_id)` makes a repeat harmless. Usage carries the
+   time of its turn and counts in that time's windows of the ledger. Metrics
+   cannot be dated back, so the proxy's own metrics count a turn when it ends,
+   with or without caps, and whether or not the server answers. After its
+   session ends, the spend credential still delivers usage, and nothing else. A
+   virtual machine is not removed before its undelivered usage is copied out.
 6. **No budget at all.** When the server cannot be reached and there is no last
    answer, `[spend] when_server_unreachable` decides:
 
@@ -579,21 +634,24 @@ _approval: pending_ for the rest:
    | `"refuse"`                     | Refuses always.                                                                                                                                                                             |
    | `"allow"`                      | Lets the turn through.                                                                                                                                                                      |
 
-   Every turn let through shows a notice in its session, and its usage is reported
-   and counted later. The proxy reads the key from the system, managed and user
-   spend files on its machine; an organization's value reaches it with an answer.
-   A pin holds as for the other modes. The proxy reads files only when
-   it has no answer, and only those whose scope covers the session; a broken one
-   among them refuses under every value.
+   Every turn let through shows a notice in its session, and its usage is
+   reported and counted later. The proxy reads the key from the system, managed
+   and user spend files on its machine; an organization's value reaches it with
+   an answer. When several of them set it, the strictest holds: `"refuse"`, then
+   `"refuse_if_capped"`, then `"allow"`. The proxy reads files only when it has
+   no answer, and only those whose scope covers the session; a broken one among
+   them refuses under every value.
 
-7. **Several proxies can pass a cap together.** Each proxy counts what is left on
-   its own. While the server answers, a cap can be passed by the turns made
-   between two refreshes. While it is away, each proxy can spend all that was left
-   in its last answer. Example: $60 is left of an organization's $500, and five
-   proxies lose the server. Together they can spend $300, which is $240 over the
-   cap, plus what the last turns cost above their estimates. Each window that
-   begins while the server is away adds up to four more times its limit in the
-   same way.
+7. **Several proxies can pass a cap together.** Each proxy process counts what
+   is left on its own. A wrapper that serves one session is a process of its
+   own; a proxy that serves many sessions is one. While the server answers, a
+   cap can be passed by the turns made between two refreshes. While it is away,
+   each proxy can spend all that was left in its last answer. Example: $60 is
+   left of an organization's $500, and five proxies lose the server. Together
+   they can spend $300, which is $240 over the cap, plus at most the last turn
+   of each proxy and what turns in flight cost above their estimates. Each
+   window that begins while the server is away adds up to four more times its
+   limit in the same way.
 
    | Way                                            | Server away                                      | Cost                                                                                           |
    | ---------------------------------------------- | ------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
@@ -601,20 +659,31 @@ _approval: pending_ for the rest:
    | A share per proxy (in the example $12 to each) | The cap holds for the turns the proxies count    | A busy session stops at $12 while four idle ones hold $48; each start and end moves the shares |
 
    The whole rest is proposed because it keeps work going for hours without the
-   server, which is what the decision accepts. A cap that has to hold without the
-   server is a branch's cap: only the one proxy that serves the session counts it.
+   server, which is what the decision accepts. A cap that has to hold without
+   the server is a branch's cap: only the one proxy that serves the session
+   counts it.
 
 8. **Subscription windows.** For `subscription_window_max_percent` the proxy uses
    the newest reading it has, its own observation of the provider's answers
    included.
 9. **A launch without a proxy that can count** stays refused while a cap applies
    (§ "The session's gate in its proxy", item 7).
+10. **A turn that passes two proxies** is counted by exactly one: the one
+    nearest the agent that reads the request and the provider's usage. A relay
+    that only tunnels the connection reads neither and never counts; behind it,
+    the remote proxy does. Only the counting proxy is given the session's gate.
+    Any further proxy is told, when it is prepared for the session, that the
+    turns are counted elsewhere, and it forwards them without a check, a report
+    or a spend metric. A proxy that was given neither the gate nor that notice
+    refuses the session's turns while a cap applies. Nothing in a request can
+    say so, because the agent writes the request.
 
 ### Which level decides, and the unit of a cap on subscription work
 
-**Decided** (q-20261226T154004-496ff4, 2026-12-27): "B: the organization decides".
-Where the managed file and the organization both pin how spend is counted, the
-organization's pin decides. Item 8 below proposes how far this goes.
+**Decided** (q-20261226T154004-496ff4, 2026-12-27): "B: the organization
+decides". Where the managed file and the organization both pin how spend is
+counted, the organization's pin decides. Item 8 below proposes how far this
+goes.
 
 **Decided** (the same question, 2026-12-27): "I think the user should be able to
 choose whether the caps under subscriptions should be expressed in API equivalent
@@ -622,27 +691,28 @@ terms or in our estimated real subscription dollar value terms".
 
 _approval: pending_ for the rest:
 
-1. **The key.** `subscription_accounting` takes the unit in which USD caps count a
-   turn that a subscription served:
+1. **The key.** `subscription_accounting` takes the unit in which USD caps count
+   a turn that a subscription served:
    - `"api_equivalent"` (default): what the turn would cost at the provider's API
      prices.
-   - `"plan_cost"`: the estimated real cost, the plan's price divided by its worth,
-     times the API-equivalent cost
+   - `"plan_cost"`: the estimated real cost, the plan's price divided by its
+     worth, times the API-equivalent cost
      ([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost)).
 
    Example: a plan costs $200 a month and is estimated to deliver work worth
    $2,000 at API prices. A turn worth $5.00 at API prices takes $5.00 off a cap
    under the first and about $0.50 under the second.
 
-2. **Each level chooses for its own caps.** A cap counts in the unit chosen by the
-   level that set it; a level that chooses none counts in `"api_equivalent"`. One
-   turn can therefore count in both units, against different caps, and no level's
-   choice loosens another's cap; the one exception is a pin, as item 8 says. Changing the unit converts no cap: $500 stays $500, in the other
-   unit. The settings screen and `ah config` say so before saving, and for an
-   edited file the server says so once in the inbox. Turns billed per token count
-   at their price under both.
-3. **Always shown as an estimate.** Every plan-cost figure, in a cap, a refusal, a
-   page or a report, carries `≈$` and the word "estimated", with the
+2. **Each level chooses for its own caps.** A cap counts in the unit chosen by
+   the level that set it; a level that chooses none counts in
+   `"api_equivalent"`. One turn can therefore count in both units, against
+   different caps, and no level's choice loosens another's cap; the one
+   exception is a pin, as item 8 says. Changing the unit converts no cap: $500
+   stays $500, in the other unit. The settings screen and `ah config` say so
+   before saving, and for an edited file the server says so once in the inbox.
+   Turns billed per token count at their price under both.
+3. **Always shown as an estimate.** Every plan-cost figure, in a cap, a refusal,
+   a page or a report, carries `≈$` and the word "estimated", with the
    API-equivalent figure beside it. A refusal names the unit of the cap.
 4. **The ledger keeps the API figure.** `cost_microdollars` stays the
    API-equivalent cost in both units. The plan cost is stored beside it, at the
@@ -650,32 +720,36 @@ _approval: pending_ for the rest:
    later, better estimate changes no past turn, so it never trips or releases a
    cap by itself. As both sums are kept, a change of the unit applies to the
    current window from the next check on.
-5. **No estimate, and other amounts.** A turn whose account has no plan cost counts
-   at its API-equivalent cost and is marked so. A model without a price follows
-   `unpriced_model_policy` under both units. Reservations and a turn's pending
-   estimate are converted like turns. A task's own `budget`, the workspace
-   breaker's ceilings and a delegated agent's monthly budget stay API-equivalent.
-   A top-up is in the unit of the cap it raises. An approval envelope of
-   `[org.spend]` is compared with that amount as it stands, without conversion, so
-   the same envelope approves more work, measured at API prices, for a cap in
-   `"plan_cost"`.
-6. **What the estimate is not.** It is an average. The turns of a month add up to
-   the plan's price only when the plan is used up; a flat fee is owed even when no
-   turn is made. A provider's own limits are capped by
+5. **No estimate, and other amounts.** A turn whose account has no plan cost
+   counts at its API-equivalent cost and is marked so. A model without a price
+   follows `unpriced_model_policy` under both units. Reservations and a turn's
+   pending estimate are converted like turns. A task's own `budget`, the
+   workspace breaker's ceilings and a delegated agent's monthly budget stay
+   API-equivalent. A top-up is in the unit of the cap it raises. An approval
+   envelope of `[org.spend]` is compared with that amount as it stands, without
+   conversion, so the same envelope approves more work, measured at API prices,
+   for a cap in `"plan_cost"`.
+6. **What the estimate is not.** It is an average. The turns of a month add up
+   to the plan's price only when the plan is used up; a flat fee is owed even
+   when no turn is made. A provider's own limits are capped by
    `subscription_window_max_percent`, not in dollars.
 7. **`quota_only` and `both` end.** The two units replace `"quota_only"`, and
-   `subscription_window_max_percent` applies whenever it is set, under both units,
-   which is what `"both"` was for. `"both"` is read as `"api_equivalent"`.
-   `"quota_only"` is refused when it is saved; one that is already stored, or in a
-   spend file, makes that level's settings broken, with a message that names the
-   two units. Until this is built, both keep their present meaning
-   (§ "Precision and Accounting Rules", item 3).
-8. **How far "the organization decides" goes.** It covers `subscription_accounting`
-   and `unpriced_model_policy`: a pin of the organization, or else of the team,
-   replaces the managed file's mode, for the managed file's own caps as well. This
-   can loosen such a cap: in the example of item 1, tenfold. The managed file's
-   `"refuse"`, the strictest `unpriced_model_policy`, stays. A pin of the system
-   file always holds. Without a pin, item 2 holds.
+   `subscription_window_max_percent` applies whenever it is set, under both
+   units, which is what `"both"` was for (from the second release on, where it
+   does not count today). From the second release on, `"both"` is read as
+   `"api_equivalent"`. `"quota_only"` is refused when it is saved; one that is
+   already stored, or in a spend file, makes that level's settings broken, with
+   a message that names the two units, from the second release on (§ "Caps have
+   a file of their own", item 10). Until this is built, both keep their present
+   meaning (§ "Precision and Accounting Rules", item 3).
+8. **How far "the organization decides" goes.** It covers
+   `subscription_accounting` and `unpriced_model_policy`: a pin of the
+   organization, or else of the team, replaces the managed file's mode, for the
+   managed file's own caps as well. This can loosen a cap of the managed file:
+   in the example of item 1, tenfold. It changes nothing for the caps of the
+   system, a user or a repository. The managed file's `"refuse"`, the strictest
+   `unpriced_model_policy`, stays. A pin of the system file always holds.
+   Without a pin, item 2 holds.
 
 ### What this section replaces
 
@@ -688,7 +762,7 @@ _approval: pending_, as far as a replacement goes beyond the quoted decisions.
 | § "Layered Precedence", item 2: one cap merged from all layers, with pins, CLI flags and modes                                                                      | Each level's caps stand by themselves, and work has to fit all                                                                                  |
 | § "Precision and Accounting Rules", item 3: the modes `quota_only` and `both`                                                                                       | The two units                                                                                                                                   |
 | § "Boundary 1", items 1 and 3: check and pending entry are one transaction under the server's lock, and what a scope can exceed its limit by                        | The proxy checks and holds the entry; item 7 of "The proxy keeps a budget" states the excess                                                    |
-| § "The session's gate in its proxy", items 1 to 4 and 6: a request to the server for each turn, the credential's end, and `503` whenever the server does not answer | The proxy's own budget; the credential still delivers usage after the session; `503` only without a budget                                      |
+| § "The session's gate in its proxy", items 1 to 4 and 6: a request to the server for each turn, the credential's end, and `503` whenever the server does not answer | The proxy's own budget; the credential still delivers usage after the session; `503 spend_gate_unavailable` only without a budget               |
 | § "Workspace-Template Circuit Breaker", items 2 and 6: a new task's first dispatch is refused, and the proxies do not apply the breaker                             | It waits, also when the breaker's configuration cannot be read; later dispatches are refused as before; the proxy counts the breaker's ceilings |
 | § "Database Tables"                                                                                                                                                 | Scopes `server`, `user` and `repository`; the plan cost in entries and rollups                                                                  |
 | § "REST Endpoints", "M1 status of the policy routes": task creation refuses a misspelled key with `400`                                                             | The task is created and waits                                                                                                                   |
@@ -937,7 +1011,7 @@ role, team_id, org_id)`:
 #### The session's gate in its proxy
 
 _The operator's decision of 2026-12-27 replaces the request to the server for
-each turn in items 2, 4 and 6: [The proxy keeps a budget](#the-proxy-keeps-a-budget)._
+each turn and changes items 1 to 4 and 6: [The proxy keeps a budget](#the-proxy-keeps-a-budget)._
 
 _Pending the operator's review (M12 Spec Changes, round N; open questions
 M12-a, M12-b and M12-c, M12 Outstanding Tasks)._ Every model request of a
