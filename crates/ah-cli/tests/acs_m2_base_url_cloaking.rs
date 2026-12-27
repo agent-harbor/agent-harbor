@@ -201,7 +201,11 @@ fn insulate(command: &mut tokio::process::Command) {
 
 /// Run `ah agent start --agent claude --llm-api-proxy-url <recorder>` with
 /// `credential` as the agent's `ANTHROPIC_API_KEY`, the user configuration
-/// `user_config` and the repository configuration `repo_config`.
+/// `user_config` and the repository configuration `repo_config`. The host's
+/// managed configuration (`/etc/agent-harbor/users/<account>.toml`), a
+/// trusted layer that may set the cloaking keys these tests judge, is kept
+/// away ([`ah_test_private_daemon::no_managed_config`]): `insulate` drops
+/// the suite's own `AH_MANAGED_CONFIG`.
 async fn launch(name: &str, credential: &str, user_config: &str, repo_config: &str) -> Launch {
     let dir = LaunchDir::new(name);
     let ah_home = dir.path().join("ah-home");
@@ -251,6 +255,10 @@ async fn launch(name: &str, credential: &str, user_config: &str, repo_config: &s
 
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ah"));
     insulate(&mut command);
+    ah_test_private_daemon::apply_env(
+        command.as_std_mut(),
+        &[ah_test_private_daemon::no_managed_config(&ah_home)],
+    );
     command
         .args([
             "agent",
