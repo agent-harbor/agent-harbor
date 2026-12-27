@@ -1,0 +1,64 @@
+#+TITLE: A session window that a launcher opened can stop at a question that nobody answers
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 884200ca67 (read, not run)
+  :area: crates/ah-cli/src/agent/account_resolution.rs, crates/ah-cli/src/agent_config_launch.rs, crates/ah-cli/src/secret_source_consent.rs, crates/ah-cli/src/agent/start_launch_extras.rs, crates/ah-vault/src/unlock.rs
+  :kind: gap
+  :severity: medium
+  :source: review of the workspace tools' window variables, 2026-12-25
+  :END:
+
+* Observed
+
+  From reading the code on 2026-12-25; nothing here was run.
+
+  The dashboard, =ah task=, the background program and the instruction overlay of the recorder and
+  the viewer open a session's window through =SessionLauncher=
+  (=crates/ah-tui-multiplexer/src/session_launcher.rs=); the daemon opens none. The launch in that
+  window (=ah agent start=, or a command that leads to it, usually inside =ah agent record=) has a
+  terminal, so it asks its questions as if a person had started it there, and waits for the answer:
+
+  - *Which account to use.* =prompt_account_selection= in =agent/account_resolution.rs=, when no
+    account is named, hinted or configured as the default, several are usable and the selection
+    strategy is the default one. A launch in the host's home never asks this.
+  - *Consent to a value of the agent configuration.* =prompt_for_consent= in
+    =agent_config_launch.rs=, when =may_prompt= is true.
+  - *Consent to a source of the secret shield.* =obtain_consent= in =secret_source_consent.rs=, when
+    there is no recorded consent and =AH_TRUST_SECRET_SOURCES= is not set.
+  - *The vault's passphrase.* =open_launch_vault= in =agent/start_launch_extras.rs=, for a launch
+    that needs the vault, when no configured source unlocks it (environment, systemd credential,
+    default passphrase file, OS keystore). It asks even when standard input is no terminal.
+  - *The OS keystore's own dialog.* =unlock.rs= reads the keystore without the time limit that
+    =crates/ah-vault/src/keystore_prompt.rs= offers for a dialog that nobody answers.
+
+  =--non-interactive= turns the first two off. The launcher passes it when the task was created as
+  non-interactive. =obtain_consent= looks only at whether standard input is a terminal.
+
+* Consequence
+
+  A task started without anybody watching its window does not begin until a person opens the window
+  and answers. What the list of sessions shows in the meantime was not checked.
+
+* Open question
+
+  Should such a window fail with an error that names the setting to use, or should the session show
+  that it waits for an answer? The first exists for one case: when the credential of an account that
+  is encrypted at rest cannot be read, the launch fails and names =ah credentials unlock= and
+  =AH_VAULT_PASSPHRASE= (=read_account_credentials_for_launch= in
+  =crates/ah-cli/src/credentials/vault_bridge.rs=).
+
+  =specs/Credentials-Management.md= already decides this for the account question of a host-home
+  launch: it is never asked, because "a terminal on stdin is no evidence that someone is there to
+  answer". The same document lets other launches ask for an account and for a passphrase.
+
+* Confirmation
+
+  Not reproduced yet. Start a task from the dashboard with two usable accounts, no default account,
+  the default strategy and an AH-managed home, and look at its window and at the session's state.
+
+* Related
+
+  - =issues/2026-11-07-onboarding-rest-seal-can-prompt-for-the-vault-passphrase-on-the-servers-terminal.org=

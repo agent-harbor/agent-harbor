@@ -33,6 +33,11 @@
   this test, for a different failure (the background agent not exiting
   before a timeout under a full run); this one fails alone, in 36 s.
 
+  Seen again on 2026-12-25, at =884200ca67= and with later changes applied to it:
+  the same test fails in the same cell with the same message. With the changes
+  the other five tests of =repo_init_integration= pass; at =884200ca67= only this
+  test was run.
+
 * Expected
 
   The test's matrix: in the cell =codex= with =ah-ui= using the ACP client,
