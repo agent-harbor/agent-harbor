@@ -5451,7 +5451,12 @@ sign nested bundles and executables first, then the containing bundle. Do **not*
   every nested bundle inside out. rcodesign does not carry a nested bundle's
   existing entitlements over, so each nested bundle with entitlements of its own is
   given them by a scoped `--entitlements-xml-file <bundle-relative path>:<file>`:
-  the FSKit extension and the Background Process bundle.
+  the FSKit extension, the Background Process bundle, the bundled Claude Code, and
+  the four Electron helpers (`Contents/Frameworks/Agent Harbor Helper{, (GPU),
+(Plugin), (Renderer)}.app`), which get `entitlements.mac.inherit.plist`
+  (`allow-jit` and `allow-unsigned-executable-memory`, nothing else): without
+  them their V8 cannot start under the hardened runtime.
+  `tests/macos_release_helper_entitlements_contract_test.py` checks the helpers.
 - **Background Process check**: after that re-sign, and again on the signed DMG,
   `scripts/check-macos-background-process.py` fails the workflow unless
   `Contents/Library/LoginItems/Agent Harbor Background Process.app` exists, its
@@ -5544,7 +5549,9 @@ process.
 
 electron-builder uses `entitlementsInherit` (set to a separate
 `entitlements.mac.inherit.plist` with only JIT + unsigned-executable-memory) for
-Electron helper processes (Renderer, GPU, Plugin). The FSKit extension requires
+Electron helper processes (Renderer, GPU, Plugin) when it signs. The release
+does not sign with electron-builder: its single rcodesign re-sign gives the
+helpers that file itself (see "One re-sign of the whole app"). The FSKit extension requires
 different entitlements (`app-sandbox` + `fskit.fsmodule`) that are incompatible with
 the helper entitlements — so it must be signed separately.
 

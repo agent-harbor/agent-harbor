@@ -1305,6 +1305,13 @@ jobs:
           # does not carry entitlements into nested bundles, so it gets its own
           # (audio input for hold-to-talk) the same way; without them the
           # hardened runtime denies it the microphone.
+          # The Electron helpers (Contents/Frameworks/Agent Harbor Helper*.app)
+          # are nested bundles too: electron-builder signs nothing here
+          # (signing is off), so without their scoped file they would run V8
+          # under the hardened runtime with no JIT entitlements, and the
+          # renderer would die in v8_initializer. They get
+          # entitlements.mac.inherit.plist, as the fleet lane gives them
+          # (scripts/fleet_sign_macos.py app_entitlement_args).
           # The bundled Claude Code (claude-code-acp-runtime/claude) loses
           # Anthropic's signature here, so it is given the entitlements that
           # signature carried (entitlements.mac.claude-code.plist); without the
@@ -1343,6 +1350,10 @@ jobs:
               --pem-source "$CERT_DIR/cert-and-key.pem" \
               --for-notarization \
               --entitlements-xml-file "electron-app/build-resources/entitlements.mac.plist" \
+              --entitlements-xml-file "Contents/Frameworks/Agent Harbor Helper.app:electron-app/build-resources/entitlements.mac.inherit.plist" \
+              --entitlements-xml-file "Contents/Frameworks/Agent Harbor Helper (GPU).app:electron-app/build-resources/entitlements.mac.inherit.plist" \
+              --entitlements-xml-file "Contents/Frameworks/Agent Harbor Helper (Plugin).app:electron-app/build-resources/entitlements.mac.inherit.plist" \
+              --entitlements-xml-file "Contents/Frameworks/Agent Harbor Helper (Renderer).app:electron-app/build-resources/entitlements.mac.inherit.plist" \
               --entitlements-xml-file "${EXTENSION_REL}:adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFSKitExtension.entitlements" \
               --entitlements-xml-file "Contents/Library/LoginItems/Agent Harbor Background Process.app:crates/ah-background/macos/entitlements.plist" \
               --entitlements-xml-file "Contents/Resources/cli/claude-code-acp-runtime/claude:electron-app/build-resources/entitlements.mac.claude-code.plist" \

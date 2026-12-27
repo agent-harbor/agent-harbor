@@ -417,6 +417,11 @@ jobs:
       - name: Verify the emergency lane's device gate (PKG-AREQ8 item 3)
         run: just test-macos-dev-profile-device-gate
 
+      # The release signs every Electron helper with V8's JIT entitlements;
+      # without them each renderer dies at start under the hardened runtime.
+      - name: Verify the release signs the Electron helpers with their entitlements
+        run: python3 tests/macos_release_helper_entitlements_contract_test.py
+
       - name: Verify the release gate and daily check workflow structure
         run: just test-public-channels-workflow-contract
 
