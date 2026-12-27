@@ -1,0 +1,48 @@
+#+TITLE: tmux reads a semicolon at the end of an argument as the end of its command, so opening a pane fails
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: agent-harbor @ ada9cab5ca, tmux 3.6a on Linux
+  :area: crates/ah-mux/src/tmux.rs (=open_window=, =split_pane=, =respawn_pane=, =start_session=, =run_command=, =send_text=)
+  :kind: defect
+  :severity: low
+  :source: review of the pane command quoting; measured with tmux alone
+  :END:
+
+* Observed
+  tmux separates the commands on its own command line with =;=. It also takes a =;= at the end of any
+  argument for one, removes it, and reads the next argument as a new command.
+
+  Measured with tmux 3.6a on a private socket (=new-window= in a detached session):
+
+  | Argument that ends in =;=         | Result                                                    |
+  |-----------------------------------+-----------------------------------------------------------|
+  | the title, =-n 'title;'=          | "unknown command: <the pane's command>", exit 1          |
+  | a variable, =-e 'K=v;'=           | the same                                                  |
+  | the pane's command, the last one  | exit 0, the command ran                                   |
+
+  With =\;= at the end instead, the value of the variable arrived as =v;=. A =;= inside an argument
+  needs nothing. In the two failing cases the pane's command did not run.
+
+  The tmux adapter passes titles, directories and small variables as arguments of their own and does
+  not escape a =;= at their end. By reading: =open_window=, =split_pane=, =respawn_pane= and
+  =start_session= then return an error and open nothing. =run_command= and
+  =start_session= type a command as an argument that =C-m= follows, and =send_text= types a text, so
+  a command or a text that ends in =;= is affected, too. The adapter itself was not run for this.
+
+* Expected
+  A title, a directory, a value, a command or a text that ends in =;= reaches the pane as it was given.
+
+* Evidence
+  - =tmux -S <socket> new-window -t a: -e 'K=v;' 'printf %s "$K" > <file>'=: "unknown command: printf
+    ...", exit 1, no file.
+  - The same with =-e 'K=v\;'=: exit 0, the file holds =v;=.
+
+* Suggested direction
+  One function that turns a =;= at the end of an argument into =\;=, applied to every argument the
+  adapter hands to tmux. A test on a real tmux: a title, a directory and a variable that end in =;=.
+
+* Related
+  - =issues/2026-12-24-a-pane-command-breaks-when-a-value-or-directory-contains-a-space-or-a-quote-so-no-workspace-tool-runs-in-a-wezterm-split.org=
