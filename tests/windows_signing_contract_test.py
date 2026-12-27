@@ -170,7 +170,7 @@ class ReleaseWorkflow(unittest.TestCase):
             with self.subTest(job=job):
                 build = self.index(job, lambda s: f"just build-electron-windows-{arch}" in s.get("run", ""))
                 check = self.index(job, lambda s: "check-windows-update-metadata.py" in s.get("run", ""))
-                upload = self.index(job, lambda s: str(s.get("uses", "")).startswith("actions/upload-artifact"))
+                upload = self.index(job, lambda s: s.get("name") == "Upload Windows artifacts")
                 self.assertLess(build, check)
                 self.assertLess(check, upload)
                 # Every build, signed or not: it compares hashes with bytes.
@@ -186,7 +186,7 @@ class ReleaseWorkflow(unittest.TestCase):
                 # Whenever the build signed, not only on release tags.
                 self.assertEqual(step["if"], "${{ steps.signing-gate.outputs.sign == 'true' }}")
                 collect = self.index(job, lambda s: "collect-windows-artifacts.ps1" in s.get("run", ""))
-                upload = self.index(job, lambda s: str(s.get("uses", "")).startswith("actions/upload-artifact"))
+                upload = self.index(job, lambda s: s.get("name") == "Upload Windows artifacts")
                 self.assertLess(collect, verify)
                 self.assertLess(verify, upload)
                 self.assertEqual(

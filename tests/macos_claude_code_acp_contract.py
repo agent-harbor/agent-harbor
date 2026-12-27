@@ -197,11 +197,13 @@ def static_violations(builder: dict, workflow: dict, justfile: str, fleet_source
     elif SCOPED_ENTITLEMENTS not in str(steps[sign].get("run", "")):
         found.append(f"release.yml 'Sign App Bundle' does not pass {SCOPED_ENTITLEMENTS}")
     check = next((i for i, s in enumerate(steps) if CHECK_SCRIPT in str(s.get("run", ""))), None)
-    dmg = step_index(steps, "Create DMG")
+    # The DMG is made and signed before the check, inside the signing window
+    # (tests/macos_signing_window_contract.py); nothing is uploaded before it.
+    upload = step_index(steps, "Upload macOS artifact")
     if check is None:
         found.append(f"release.yml build-macos never runs {CHECK_SCRIPT}")
-    elif sign is None or dmg is None or not sign < check < dmg:
-        found.append(f"release.yml runs {CHECK_SCRIPT} outside 'Sign App Bundle' .. 'Create DMG'")
+    elif sign is None or upload is None or not sign < check < upload:
+        found.append(f"release.yml runs {CHECK_SCRIPT} outside 'Sign App Bundle' .. 'Upload macOS artifact'")
     elif "--expect-claude-version" not in str(steps[check].get("run", "")):
         found.append(f"release.yml runs {CHECK_SCRIPT} without --expect-claude-version")
 

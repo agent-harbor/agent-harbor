@@ -339,6 +339,8 @@ In dry-run mode:
 - Notarization is skipped (saves Apple quota)
 - GitHub Release is not created
 - Repository upload is skipped
+- Signed macOS and Windows files are verified in their job and then deleted; the run keeps their checksums and the results for a day (`macos-signing-record`, `windows-<arch>-signing-record`)
+- The Windows MSI goes to the staging feed only when `stage_windows_feed` is checked and the MSI is unsigned
 
 ## References
 

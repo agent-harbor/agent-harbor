@@ -82,6 +82,14 @@ on:
         description: 'Republish ONLY the APT/YUM/Alpine/Arch repositories, the Homebrew tap staging and the signed Windows MSIs on channel 3 of this existing release (for example v0.6.17), from the files of its GitHub release. Skips every build and publish job; set dry_run to false. Dispatch it on the branch whose scripts you want to use.'
         type: string
         default: ''
+      # A dry run writes nothing outside its run unless this is set
+      # (specs/Packaging.md, "What a dry run may write").
+      stage_windows_feed:
+        description: >-
+          Dry run only: upload the x64 MSI to the public
+          downloads.agent-harbor.com/_staging/<run id>/windows/ and probe it there.
+        type: boolean
+        default: false
       # The metacraft-github-actions revision the Windows jobs run
       # setup-reprobuild and setup-dev-env from (the `.mga` checkout in each
       # of them). Tag pushes have no inputs and use `dev`. To replay a failed
@@ -1141,29 +1149,9 @@ jobs:
           roots="$(cd "$roots" && pwd -P)"
           echo "AH_NIX_JOB_GC_ROOTS_DIR=$roots" >> "$GITHUB_ENV"
 
-      # The Developer ID certificate (a PEM bundle for rcodesign and a
-      # temporary keychain, in the runner's temporary directory), the provisioning
-      # profiles in the Xcode 16+ directory (each skipped when its secret is
-      # not configured: the build then embeds none, development mode) and the
-      # App Store Connect key at ~/private_keys/AuthKey.p8. The steps live in
-      # the composite action, which fleet-pin-sign-macos.yml shares
-      # (specs/Packaging.md PKG-AREQ9); "Clean Up Credentials" removes them.
-      - name: Prepare signing credentials
-        uses: ./.github/actions/macos-signing-credentials
-        with:
-          certificate: ${{ secrets.PROD_MACOS_CERTIFICATE }}
-          certificate-password: ${{ secrets.PROD_MACOS_CERTIFICATE_PWD }}
-          profile-app: ${{ secrets.PROVISION_PROFILE_APP }}
-          profile-extension: ${{ secrets.PROVISION_PROFILE_EXTENSION }}
-          notary-api-key: ${{ secrets.NOTARY_API_KEY }}
-
       - name: Install dependencies
         run: yarn install
 
-      # Set provisioning profile paths for the build script.
-      # The profiles were installed in the "Install Provisioning Profiles" step.
-      # If secrets are not configured, paths will point to non-existent files and
-      # the build script will gracefully skip embedding (for development builds).
       # Verify the Xcode toolchain is available and properly configured.
       # On nix-darwin self-hosted runners, the PATH inside Nix shells may not
       # include /usr/bin, so swift/xcrun/xcode-select are unavailable.
@@ -1241,6 +1229,10 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
           # Skip codesign in the FSKit extension build script.
           SKIP_CODESIGN: 1
+          # Not read while SKIP_CODESIGN is 1: afterPack.cjs returns before it
+          # embeds a profile. Nothing is at these paths: "Prepare signing
+          # credentials" runs after the build and writes to signing-profiles
+          # (issues/2026-11-30-the-macos-release-build-skips-provisioning-profile-embedding-and-signs-the-fskit-extension-with-its-development-entitlements.org).
           PROVISION_PROFILE_APP: ~/Library/Developer/Xcode/UserData/Provisioning Profiles/AgentHarbor.provisionprofile
           PROVISION_PROFILE_EXTENSION: ~/Library/Developer/Xcode/UserData/Provisioning Profiles/AgentHarborFS.provisionprofile
         run: just build-macos-electron-app "${MAC_VERSION}"
@@ -1254,6 +1246,42 @@ jobs:
           python3 -I scripts/check-electron-app-stamp.py \
             --app "electron-app/release/${VERSION}/mac-arm64/Agent Harbor.app" \
             --ref "${GITHUB_REF}" --revision "${GITHUB_SHA}" --dry-run-version "${MAC_VERSION}"
+
+      # The signing window: from "Prepare signing credentials" to "Remove the
+      # signing credentials" the Developer ID key is on this runner, and nothing
+      # but Apple's tools and rcodesign runs. So rcodesign's path is resolved
+      # first: `nix develop` runs the dev shell's hook, which starts `just`
+      # recipes. The DMG is signed inside the same window, and every check
+      # that starts the app or a script comes after it
+      # (tests/macos_signing_window_contract.py).
+      - name: Resolve the signing tool
+        shell: bash
+        run: |
+          # The profile keeps the tool in the store until the job ends.
+          tool="$(nix develop --accept-flake-config --profile "$AH_NIX_JOB_GC_ROOTS_DIR/signing-shell" \
+            -c bash -c 'command -v rcodesign' | tail -n 1)"
+          [[ "$tool" == /nix/store/* && -x "$tool" ]] || { echo "::error::no rcodesign in the dev shell (got '$tool')"; exit 1; }
+          echo "RCODESIGN=$tool" >> "$GITHUB_ENV"
+
+      - name: Check that no signing key is on the runner before signing
+        shell: bash
+        run: ./scripts/check-no-macos-signing-key.sh
+
+      # The Developer ID certificate (a PEM bundle for rcodesign and a
+      # temporary keychain, in the runner's temporary directory) and the
+      # provisioning profiles, both in the runner's temporary directory: two
+      # jobs may share a home directory (each profile is skipped when its
+      # secret is not configured). The steps live in the composite action,
+      # which fleet-pin-sign-macos.yml shares (specs/Packaging.md PKG-AREQ9).
+      # The App Store Connect key is not among them: only "Notarize" gets it.
+      - name: Prepare signing credentials
+        uses: ./.github/actions/macos-signing-credentials
+        with:
+          certificate: ${{ secrets.PROD_MACOS_CERTIFICATE }}
+          certificate-password: ${{ secrets.PROD_MACOS_CERTIFICATE_PWD }}
+          profile-dir: ${{ runner.temp }}/signing-profiles
+          profile-app: ${{ secrets.PROVISION_PROFILE_APP }}
+          profile-extension: ${{ secrets.PROVISION_PROFILE_EXTENSION }}
 
       # Sign the Electron app bundle inside-out per Apple TN2206:
       #   1. Sign the ExtensionKit .appex with Apple's codesign.
@@ -1358,7 +1386,7 @@ jobs:
           }
 
           echo "🔐 Signing app bundle (inside-out, rcodesign)..."
-          sign_with_retry nix develop --accept-flake-config -c rcodesign sign \
+          sign_with_retry "$RCODESIGN" sign \
               --pem-source "$CERT_DIR/cert-and-key.pem" \
               --for-notarization \
               --entitlements-xml-file "electron-app/build-resources/entitlements.mac.plist" \
@@ -1370,6 +1398,66 @@ jobs:
               --entitlements-xml-file "Contents/Library/LoginItems/Agent Harbor Background Process.app:crates/ah-background/macos/entitlements.plist" \
               --entitlements-xml-file "Contents/Resources/cli/claude-code-acp-runtime/claude:electron-app/build-resources/entitlements.mac.claude-code.plist" \
               "$APP"
+
+      # Create a compressed DMG from the signed .app bundle, then sign the
+      # DMG itself so that Gatekeeper can verify it before mounting.
+      - name: Create DMG
+        run: |
+          VERSION="${MAC_VERSION}"
+          ARCH="$(uname -m)"
+          case "$ARCH" in
+            arm64) ARCH_NAME="arm64" ;;
+            x86_64) ARCH_NAME="x64" ;;
+            *) echo "Unsupported architecture: $ARCH"; exit 1 ;;
+          esac
+          APP="electron-app/release/${VERSION}/mac-${ARCH_NAME}/Agent Harbor.app"
+          CERT_DIR="${RUNNER_TEMP:-/tmp}/codesign"
+          DMG_FILENAME="AgentHarbor-${VERSION}-${ARCH}.dmg"
+          echo "DMG_FILENAME=${DMG_FILENAME}" >> "$GITHUB_ENV"
+
+          /usr/bin/hdiutil create -volname "AgentHarbor" \
+              -srcfolder "$APP" \
+              -ov -format UDZO \
+              "$DMG_FILENAME"
+
+          echo "🔐 Signing DMG..."
+          sign_with_retry() {
+            local max_attempts=4
+            local delay=10
+            local attempt=1
+            while true; do
+              echo "Attempt $attempt of $max_attempts: signing..."
+              if "$@"; then
+                echo "Signing succeeded on attempt $attempt."
+                return 0
+              fi
+              if [ "$attempt" -ge "$max_attempts" ]; then
+                echo "Signing failed after $max_attempts attempts."
+                return 1
+              fi
+              echo "Signing failed (likely transient network or Apple timestamp server error). Retrying in ${delay}s..."
+              sleep "$delay"
+              attempt=$((attempt + 1))
+              delay=$((delay * 2))
+            done
+          }
+
+          sign_with_retry "$RCODESIGN" sign \
+              --pem-source "$CERT_DIR/cert-and-key.pem" \
+              --for-notarization \
+              "$DMG_FILENAME"
+
+      # Always: when signing fails, nothing else may run with the key present.
+      - name: Remove the signing credentials
+        if: always()
+        uses: ./.github/actions/macos-signing-cleanup
+        with:
+          profile-dir: ${{ runner.temp }}/signing-profiles
+
+      - name: Check that no signing key is on the runner after signing
+        if: always()
+        shell: bash
+        run: ./scripts/check-no-macos-signing-key.sh
 
       # Fail the release when the signed app lacks the Background Process
       # (tray, global shortcuts, hold-to-talk) or its audio-input entitlement.
@@ -1464,55 +1552,8 @@ jobs:
         with:
           name: macos-cli-tarball
           path: ah-macos-*.tar.gz
-          retention-days: 7
-
-      # Create a compressed DMG from the signed .app bundle, then sign the
-      # DMG itself so that Gatekeeper can verify it before mounting.
-      - name: Create DMG
-        run: |
-          VERSION="${MAC_VERSION}"
-          ARCH="$(uname -m)"
-          case "$ARCH" in
-            arm64) ARCH_NAME="arm64" ;;
-            x86_64) ARCH_NAME="x64" ;;
-            *) echo "Unsupported architecture: $ARCH"; exit 1 ;;
-          esac
-          APP="electron-app/release/${VERSION}/mac-${ARCH_NAME}/Agent Harbor.app"
-          CERT_DIR="${RUNNER_TEMP:-/tmp}/codesign"
-          DMG_FILENAME="AgentHarbor-${VERSION}-${ARCH}.dmg"
-          echo "DMG_FILENAME=${DMG_FILENAME}" >> "$GITHUB_ENV"
-
-          /usr/bin/hdiutil create -volname "AgentHarbor" \
-              -srcfolder "$APP" \
-              -ov -format UDZO \
-              "$DMG_FILENAME"
-
-          echo "🔐 Signing DMG..."
-          sign_with_retry() {
-            local max_attempts=4
-            local delay=10
-            local attempt=1
-            while true; do
-              echo "Attempt $attempt of $max_attempts: signing..."
-              if "$@"; then
-                echo "Signing succeeded on attempt $attempt."
-                return 0
-              fi
-              if [ "$attempt" -ge "$max_attempts" ]; then
-                echo "Signing failed after $max_attempts attempts."
-                return 1
-              fi
-              echo "Signing failed (likely transient network or Apple timestamp server error). Retrying in ${delay}s..."
-              sleep "$delay"
-              attempt=$((attempt + 1))
-              delay=$((delay * 2))
-            done
-          }
-
-          sign_with_retry nix develop --accept-flake-config -c rcodesign sign \
-              --pem-source "$CERT_DIR/cert-and-key.pem" \
-              --for-notarization \
-              "$DMG_FILENAME"
+          # Signed ad hoc only, so a dry run may keep it, for a day.
+          retention-days: ${{ inputs.dry_run && 1 || 7 }}
 
       # The same check on what users download: the app inside the signed DMG.
       - name: Check Background Process bundle (DMG)
@@ -1548,12 +1589,21 @@ jobs:
         timeout-minutes: 30
         shell: /bin/bash -eo pipefail {0}
         env:
+          NOTARY_API_KEY: ${{ secrets.NOTARY_API_KEY }}
           NOTARY_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID }}
           NOTARY_ISSUER_ID: ${{ secrets.NOTARY_API_ISSUER_ID }}
         run: |
           DMG="${{ env.DMG_FILENAME }}"
+          # notarytool reads the key from a file, which exists only in this step.
+          umask 077
+          # "Clean Up Credentials" removes it too, for a step that was killed.
+          KEY_DIR="$RUNNER_TEMP/notary"
+          mkdir -p "$KEY_DIR"
+          trap 'rm -rf "${KEY_DIR:?}"' EXIT
+          printf '%s' "$NOTARY_API_KEY" | base64 --decode > "$KEY_DIR/AuthKey.p8"
+          unset NOTARY_API_KEY
           NOTARY_ARGS=(
-            --key ~/private_keys/AuthKey.p8
+            --key "$KEY_DIR/AuthKey.p8"
             --key-id "$NOTARY_KEY_ID"
             --issuer "$NOTARY_ISSUER_ID"
           )
@@ -1597,24 +1647,59 @@ jobs:
       # For dry-run builds, verify the unsigned/locally-signed artifacts.
       # This catches signing issues before committing to a full release.
       - name: Verify Signatures (dry-run, skip notarization)
+        id: dry-run-verification
         if: ${{ inputs.dry_run }}
         run: |
           # Skip Gatekeeper and notarization checks for dry-run (not notarized)
           nix develop --accept-flake-config -c \
               ./scripts/verify-macos-signing.sh --skip-notarization --skip-gatekeeper "${{ env.DMG_FILENAME }}"
 
+      # The release-wide gate never sees a dry run's DMG, so it is scanned here.
+      - name: Refuse internal fleet host names in the DMG (dry run)
+        id: dry-run-names
+        if: ${{ inputs.dry_run }}
+        run: |
+          nix shell --inputs-from . nixpkgs#python3 nixpkgs#just nixpkgs#_7zz nixpkgs#libarchive nixpkgs#zstd -c \
+              just check-release-fleet-names "${{ env.DMG_FILENAME }}"
+
+      # A dry run keeps no signed file: the run's artifacts can be downloaded
+      # by others, and this runner's workspace persists. What stays is the
+      # checksum of each signed file, its signature's details and the results
+      # of the checks above. Always, so a failed check leaves none either.
+      - name: Keep only a record of the signed files (dry run)
+        if: ${{ always() && inputs.dry_run }}
+        shell: bash
+        env:
+          SIGNATURES: ${{ steps.dry-run-verification.outcome }}
+          FLEET_NAMES: ${{ steps.dry-run-names.outcome }}
+        run: ./scripts/record-and-remove-signed-macos-files.sh macos-signing-record
+
+      - name: Upload the record of the signed files (dry run)
+        if: ${{ always() && inputs.dry_run }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-signing-record
+          path: macos-signing-record/
+          if-no-files-found: warn
+          retention-days: 1
+
       - name: Upload macOS artifact
+        if: ${{ !inputs.dry_run }}
         uses: actions/upload-artifact@v4
         with:
           name: macos-dmg
           path: AgentHarbor-*.dmg
           retention-days: 7
 
-      # Always remove sensitive files, even if earlier steps failed.
+      # Always remove sensitive files, even if a step inside the signing window
+      # failed and "Remove the signing credentials" did not run.
       # This prevents credentials from persisting on the self-hosted runner.
       - name: Clean Up Credentials
         if: always()
         uses: ./.github/actions/macos-signing-cleanup
+        with:
+          profile-dir: ${{ runner.temp }}/signing-profiles
+          notary-key-path: ${{ runner.temp }}/notary/AuthKey.p8
 
       # Drop the roots "Hold Nix GC roots for the job" made, so the outputs are
       # collectable once the job is over. Always, so a failed or cancelled job
@@ -1727,7 +1812,7 @@ jobs:
       # specs/Packaging.md, "Windows Updates"): the published windows/ only
       # for a release tag, by the signing gate's own condition, and this
       # run's _staging/<run id>/windows/ otherwise, which a dry run uploads
-      # to (job stage-windows-dry-run). Pinned by
+      # to when dispatched with stage_windows_feed (job stage-windows-dry-run). Pinned by
       # tests/windows_update_contract_test.py.
       - name: Choose the Windows update feed
         shell: bash
@@ -2024,12 +2109,31 @@ jobs:
         run: |
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-windows-installer-signatures.ps1 -Directory dist -Contents
 
+      # A dry run that signed keeps the checksums and the result, not the
+      # signed installers. One that did not sign keeps its installers a day.
+      - name: Keep only a record of the signed files (dry run)
+        if: ${{ always() && inputs.dry_run && steps.signing-gate.outputs.sign == 'true' }}
+        env:
+          SIGNATURES: ${{ steps.verify-signatures.outcome }}
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\record-and-remove-signed-windows-files.ps1 -Record windows-signing-record
+
+      - name: Upload the record of the signed files (dry run)
+        if: ${{ always() && inputs.dry_run && steps.signing-gate.outputs.sign == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-signing-record
+          path: windows-signing-record/
+          if-no-files-found: warn
+          retention-days: 1
+
       - name: Upload Windows artifacts
+        if: ${{ !inputs.dry_run || steps.signing-gate.outputs.sign != 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: electron-windows-x64
           path: dist/*
-          retention-days: 7
+          retention-days: ${{ inputs.dry_run && 1 || 7 }}
 
   build-windows-arm64:
     name: Build Windows installers (arm64)
@@ -2106,7 +2210,7 @@ jobs:
       # specs/Packaging.md, "Windows Updates"): the published windows/ only
       # for a release tag, by the signing gate's own condition, and this
       # run's _staging/<run id>/windows/ otherwise, which a dry run uploads
-      # to (job stage-windows-dry-run). Pinned by
+      # to when dispatched with stage_windows_feed (job stage-windows-dry-run). Pinned by
       # tests/windows_update_contract_test.py.
       - name: Choose the Windows update feed
         shell: bash
@@ -2345,12 +2449,31 @@ jobs:
         run: |
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-windows-installer-signatures.ps1 -Directory dist -Contents
 
+      # A dry run that signed keeps the checksums and the result, not the
+      # signed installers. One that did not sign keeps its installers a day.
+      - name: Keep only a record of the signed files (dry run)
+        if: ${{ always() && inputs.dry_run && steps.signing-gate.outputs.sign == 'true' }}
+        env:
+          SIGNATURES: ${{ steps.verify-signatures.outcome }}
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\record-and-remove-signed-windows-files.ps1 -Record windows-signing-record
+
+      - name: Upload the record of the signed files (dry run)
+        if: ${{ always() && inputs.dry_run && steps.signing-gate.outputs.sign == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-arm64-signing-record
+          path: windows-signing-record/
+          if-no-files-found: warn
+          retention-days: 1
+
       - name: Upload Windows artifacts
+        if: ${{ !inputs.dry_run || steps.signing-gate.outputs.sign != 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: electron-windows-arm64
           path: dist/*
-          retention-days: 7
+          retention-days: ${{ inputs.dry_run && 1 || 7 }}
 
   # --------------------------------------------------------------------------
   # Verify Linux Packages in Containers
@@ -2513,17 +2636,58 @@ jobs:
 
       # Windows arm64 is best-effort (see the publish job): its artifact may be
       # absent, and is then not published either. Every other artifact listed
-      # here is required by the jobs that publish it.
+      # here is required by the jobs that publish it. A job that succeeded and
+      # whose artifact is absent fails the gate: an artifact that expired or
+      # was never uploaded was not scanned. The exception is what a dry run
+      # signed and did not keep.
       - name: Refuse internal fleet host names in every published artifact
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          LINUX: ${{ needs.build-linux.result }}
+          PORTABLE_ARM64: ${{ needs.build-portable-linux-aarch64.result }}
+          ELECTRON_X64: ${{ needs.build-electron-linux-x64.result }}
+          ELECTRON_ARM64: ${{ needs.build-electron-linux-arm64.result }}
+          MACOS: ${{ needs.build-macos.result }}
+          WINDOWS_X64: ${{ needs.build-windows-x64.result }}
+          WINDOWS_X64_SIGNED: ${{ needs.build-windows-x64.outputs.signed }}
+          WINDOWS_ARM64: ${{ needs.build-windows-arm64.result }}
+          WINDOWS_ARM64_SIGNED: ${{ needs.build-windows-arm64.outputs.signed }}
+          INSTALL_SCRIPT: ${{ needs.generate-install-script.result }}
         run: |
+          # The result of the job that uploads the artifact, and whether that
+          # job signs it.
+          producer() {
+            case "$1" in
+              linux-packages | linux-repo-packages | portable-linux-x86_64 | static-linux-x86_64) echo "$LINUX false" ;;
+              portable-linux-aarch64) echo "$PORTABLE_ARM64 false" ;;
+              electron-linux-x64) echo "$ELECTRON_X64 false" ;;
+              electron-linux-arm64) echo "$ELECTRON_ARM64 false" ;;
+              macos-cli-tarball) echo "$MACOS false" ;;
+              macos-dmg) echo "$MACOS true" ;;
+              electron-windows-x64) echo "$WINDOWS_X64 ${WINDOWS_X64_SIGNED:-false}" ;;
+              electron-windows-arm64) echo "$WINDOWS_ARM64 ${WINDOWS_ARM64_SIGNED:-false}" ;;
+              install-script | install-script-site) echo "$INSTALL_SCRIPT false" ;;
+              *) echo "unknown false" ;;
+            esac
+          }
+          lost=0
           scan=()
           for name in linux-packages linux-repo-packages portable-linux-x86_64 static-linux-x86_64 portable-linux-aarch64 electron-linux-x64 electron-linux-arm64 macos-cli-tarball macos-dmg electron-windows-x64 electron-windows-arm64 install-script install-script-site; do
             if [[ -d "all-artifacts/$name" ]]; then
               scan+=("all-artifacts/$name")
             else
-              echo "not built, so not published: $name"
+              read -r result signed <<<"$(producer "$name")"
+              if [[ "$DRY_RUN" == true && "$result" == success && "$signed" == true ]]; then
+                echo "signed in a dry run and not kept: $name"
+              elif [[ "$result" == success || "$result" == unknown ]]; then
+                echo "::error::$name is missing although its job reports $result: it was not scanned"
+                lost=1
+              else
+                echo "not built, so not published: $name"
+              fi
             fi
           done
+          [[ $lost -eq 0 ]] || exit 1
           nix shell --inputs-from . nixpkgs#python3 nixpkgs#just nixpkgs#_7zz nixpkgs#libarchive nixpkgs#zstd -c just check-release-fleet-names "${scan[@]}"
 
   build-and-upload-repos:
@@ -2542,10 +2706,12 @@ jobs:
     # publish job requires them: the repositories must not move to a release
     # whose publish job cannot run. With `republish_tag` every build job is
     # skipped and the packages come from the release's own files instead.
+    # Otherwise only a release tag publishes, like the publish job: a dispatch
+    # on a branch with dry_run=false must not move the repositories.
     if: >-
       ${{ always() && !inputs.dry_run
       && (inputs.republish_tag != ''
-      || (needs.build-linux.result == 'success'
+      || (startsWith(github.ref, 'refs/tags/v') && needs.build-linux.result == 'success'
       && needs.build-electron-linux-x64.result == 'success'
       && (needs.build-electron-linux-arm64.result == 'success' || (vars.RELEASE_SKIP_LINUX_ARM64 == 'true' && needs.build-electron-linux-arm64.result == 'skipped'))
       && needs.verify-electron-linux.result == 'success'
@@ -2984,6 +3150,7 @@ jobs:
     needs: [generate-install-script, build-and-upload-repos, release-fleet-names-gate]
     if: >-
       ${{ always() && !inputs.dry_run && inputs.republish_tag == ''
+      && startsWith(github.ref, 'refs/tags/v')
       && needs.generate-install-script.result == 'success'
       && needs.build-and-upload-repos.result == 'success'
       && needs.release-fleet-names-gate.result == 'success' }}
@@ -3440,9 +3607,11 @@ jobs:
   # --------------------------------------------------------------------------
   # The Windows publish half, against staging (BPP-M2u rows (h) and (i))
   #
-  # A dry run uploads its (unsigned) x64 MSI and SHA256SUMS with the release's
-  # own script, under _staging/<run id>/windows/, the feed this run's
-  # ah-update-helper.exe was built with (scripts/windows-update-feed.sh),
+  # Only a dry run dispatched with `stage_windows_feed` runs this, because the
+  # staging directory is on the public downloads host. It uploads its
+  # (unsigned) x64 MSI and SHA256SUMS with the release's own script, under
+  # _staging/<run id>/windows/, the feed this run's ah-update-helper.exe was
+  # built with (scripts/windows-update-feed.sh),
   # and then runs the channel probe's Windows checks against it. It never
   # writes windows/: the script refuses a run id that could name another
   # directory. Uploads under _staging/ expire after 14 days (UPD7, an R2
@@ -3452,7 +3621,8 @@ jobs:
     name: Stage the Windows MSI for the dry run and probe it
     needs: [build-windows-x64, release-fleet-names-gate]
     if: >-
-      ${{ always() && inputs.dry_run && needs.build-windows-x64.result == 'success'
+      ${{ always() && inputs.dry_run && inputs.stage_windows_feed && needs.build-windows-x64.result == 'success'
+      && needs.build-windows-x64.outputs.signed != 'true'
       && needs.release-fleet-names-gate.result == 'success' }}
     runs-on: [self-hosted, linux, x64, nixos]
     timeout-minutes: 30
@@ -3674,6 +3844,9 @@ jobs:
 
           TOTAL_MB=$((TOTAL_SIZE / 1024 / 1024))
           echo "**Total:** ${ARTIFACT_COUNT} artifacts, ${TOTAL_MB} MB" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+
+          echo "Signed files are verified in the job that signs them and not kept: each *-signing-record lists their checksums and the results." >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
 
           echo "### Release targets" >> "$GITHUB_STEP_SUMMARY"

@@ -5060,12 +5060,34 @@ Root 2020, and not republishing a release that was never signed (the job warns
 and uploads nothing): Approved by Zahary Karadjov, 2026-11-27
 (bpp-answers-2026-11-27-amendments.md). -->
 
+**What a dry run may write.** `_staging/` is on the public downloads host, so a
+dry run writes nothing outside its own run unless it is dispatched with
+`stage_windows_feed`, which is off by default. The jobs of `release.yml` that
+publish packages, the install script or a release run only for a `v*` tag, or
+for `republish_tag`, which publishes an existing release's files again. Verified
+by `tests/release_publishing_scope_contract.py`.
+
+A dry run signs like a release and checks the signatures in the same job, then
+deletes the signed files. Its artifacts hold their checksums and the results
+(`macos-signing-record`, `windows-<arch>-signing-record`), and unsigned or ad
+hoc signed macOS and Windows files, each for one day. The fleet name gate fails
+when a job succeeded and its artifact is gone, except for those signed files.
+
+**The macOS signing window.** The Developer ID key is on the runner only while
+the app and the DMG are signed: it is prepared after the build and removed
+before any other step runs, also when signing fails. No package manager, `just`
+recipe or `nix develop` runs in between, and the job checks before and after
+that no key file exists. The notarization key exists only inside the
+notarization step, which a dry run skips. Verified by
+`tests/macos_signing_window_contract.py`.
+
 Only a release tag's build is configured with the production update feed; dry
 runs and every other build use `_staging/<run id>/windows/`, to which a dry run
-uploads and which the channel probe checks (`--prefix`)
-([Windows Updates](#windows-updates)). Uploads under `_staging/` expire after
-14 days by an R2 lifecycle rule set in `infra` (UPD7 (a), Zahary Karadjov,
-2026-11-25; ☐ pending). These rules are BPP-M2u's, approved 2026-11-25 (UPD3),
+dispatched with `stage_windows_feed` uploads and which the channel probe then
+checks (`--prefix`) ([Windows Updates](#windows-updates)). Uploads under
+`_staging/` expire after 14 days by an R2 lifecycle rule set in `infra` (UPD7
+(a), Zahary Karadjov, 2026-11-25; ☐ pending). These rules are BPP-M2u's,
+approved 2026-11-25 (UPD3),
 not implemented yet. The publish job uploads only the x64 MSI. **arm64 release dependency:** the arm64 MSI is
 published only from a real arm64 build. Each Windows recipe builds the
 installers of one architecture, the one whose CLI it built: `win.target` in

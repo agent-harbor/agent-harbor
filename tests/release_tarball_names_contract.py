@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """The portable and static tarballs get a file name from any release ref.
 
-A dry run can start from a
+specs/Packaging.md, "What a dry run may write". A dry run can start from a
 branch such as release/0.6.29, whose name holds a slash. release.yml names the
 tarballs after the ref, in one step per job. Checked by running that step as
 the workflow writes it:

@@ -37,8 +37,8 @@
 # The release job runs this only when the installers were signed and
 # verified (release.yml, build-windows-x64 output `signed`); the publish job
 # checks each file's signature again first
-# (scripts/verify-windows-msi-authenticode.sh). A release dry run uploads its
-# unsigned MSIs with --staging-run-id <run id>, under
+# (scripts/verify-windows-msi-authenticode.sh). A release dry run dispatched with
+# stage_windows_feed uploads its unsigned MSI with --staging-run-id <run id>, under
 # _staging/<run id>/windows/, which is the feed every non-release build of the
 # updater reads; it never writes windows/. arm64 is left out until a real
 # arm64 build exists: today the arm64 MSI carries x64 CLI binaries

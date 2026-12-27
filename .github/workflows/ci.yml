@@ -333,6 +333,15 @@ jobs:
       - name: Verify the release tarballs are named from any release ref
         run: python3 tests/release_tarball_names_contract.py
 
+      # What may leave a release run: nothing from a dry run unless it asks for
+      # the staging feed, and nothing from a branch.
+      - name: Verify only a release tag publishes
+        run: python3 tests/release_publishing_scope_contract.py
+
+      # The Developer ID key's time on the runner, and a dry run's signed files.
+      - name: Verify the macOS signing window and that a dry run keeps no signed file
+        run: python3 tests/macos_signing_window_contract.py
+
       # Release and distro-test steps on every runner their labels reach: `just`
       # with no C++ compiler, and python3 with or without nix (dry run 49976735281).
       - name: Verify release steps run on runners without c++ or nix

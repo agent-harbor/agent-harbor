@@ -30,7 +30,7 @@ Channels. UPD1 to UPD3, Approved by Zahary Karadjov, 2026-11-25.
 - No NSIS target or recipe remains; the helper is packaged in resources\\cli\\
   for both architectures, built and staged by the Windows recipes, and the
   guard DLL is built for the MSI.
-- The publication: a release dry run uploads to _staging/<run id>/windows/
+- The publication: a release dry run that asks for it (stage_windows_feed) uploads to _staging/<run id>/windows/
   and probes it with --prefix; the publish job checks the MSIs' signatures
   (osslsigncode) before uploading them; republish_tag re-uploads a tag's
   Windows MSIs from its GitHub release through the same script after the same
@@ -313,7 +313,7 @@ class Publication(unittest.TestCase):
     def test_a_dry_run_stages_its_upload_and_probes_it(self) -> None:
         text = read(RELEASE)
         block = job_block(text, "stage-windows-dry-run")
-        self.assertRegex(block, r"if: \$\{\{[^}]*inputs\.dry_run")
+        self.assertRegex(block, r"if: >-\s+\$\{\{[^}]*inputs\.dry_run && inputs\.stage_windows_feed\b")
         upload = steps(block)[step_index(block, "scripts/upload-windows-cloudflare.sh")]
         self.assertIn('--staging-run-id "${GITHUB_RUN_ID}"', upload)
         probe = steps(block)[step_index(block, "scripts/check-public-channels.sh")]

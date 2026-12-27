@@ -171,7 +171,9 @@ change when the fleet changes.
 ## Step 4: Prove each set
 
 - **Production.** Dispatch `release.yml` with `dry_run: true`. Its
-  `build-macos` job must pass "Sign App Bundle" and "Verify Signatures". A
+  `build-macos` job must pass "Sign App Bundle" and "Verify Signatures
+  (dry-run, skip notarization)"; the run keeps the `macos-signing-record`
+  artifact for a day, not the signed files. A
   full release must also pass "Notarize" and "Staple Notarization Ticket". On
   the signed app, `spctl --assess --type execute -vv` prints
   `source=Notarized Developer ID`.

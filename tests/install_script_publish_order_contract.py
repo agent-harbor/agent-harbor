@@ -152,6 +152,7 @@ def install_script_goes_live_only_after_the_repositories_and_the_gate() -> None:
             assert f"needs.{required}.result == 'success'" in condition, \
                 f"{deployer} can run when {required} did not succeed"
     assert "!inputs.dry_run" in condition, f"{deployer} can run on a dry run"
+    assert "startsWith(github.ref, 'refs/tags/v')" in condition, f"{deployer} can run without a release tag"
     bundler = all_jobs["generate-install-script"]
     for s in bundler.get("steps", []):
         text = s.get("run", "")

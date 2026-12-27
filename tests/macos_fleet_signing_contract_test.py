@@ -449,19 +449,20 @@ class WorkflowContractTests(unittest.TestCase):
             {
                 "certificate": "${{ secrets.PROD_MACOS_CERTIFICATE }}",
                 "certificate-password": "${{ secrets.PROD_MACOS_CERTIFICATE_PWD }}",
+                "profile-dir": "${{ runner.temp }}/signing-profiles",
                 "profile-app": "${{ secrets.PROVISION_PROFILE_APP }}",
                 "profile-extension": "${{ secrets.PROVISION_PROFILE_EXTENSION }}",
-                "notary-api-key": "${{ secrets.NOTARY_API_KEY }}",
             },
-            "the release keeps its locations and its optional profiles (the action's defaults)",
+            "the release keeps its profiles in the job's own directory, and optional",
         )
-        self.assertLess(names.index("Prepare signing credentials"), names.index("Build Electron App"))
+        # When they are on the runner: tests/macos_signing_window_contract.py.
+        self.assertLess(names.index("Build Electron App"), names.index("Prepare signing credentials"))
         cleanup = step(steps, "Clean Up Credentials")
         self.assertEqual((cleanup.get("uses"), cleanup.get("if")), (CLEANUP_ACTION, "always()"))
         job_text = yaml.safe_dump(release["jobs"]["build-macos"])
         self.assertNotIn("create-keychain", job_text, "release.yml must not keep a copy of the credential steps")
 
-    def test_credential_action_defaults_are_the_release_locations(self) -> None:
+    def test_credential_action_defaults(self) -> None:
         action = yaml.load((ROOT / ".github/actions/macos-signing-credentials/action.yml").read_text(), Loader=yaml.BaseLoader)
         cleanup = yaml.load((ROOT / ".github/actions/macos-signing-cleanup/action.yml").read_text(), Loader=yaml.BaseLoader)
         for inputs in (action["inputs"], cleanup["inputs"]):

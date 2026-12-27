@@ -11,8 +11,10 @@
 #
 # Only AH_RELEASE_TAG_RUN=true selects the published feed: the variable the
 # Windows release jobs compute for the signing gate (a vX.Y.Z tag, not a dry
-# run, not a republish). A dry run uploads its MSIs to the staging feed of its
-# own run (scripts/upload-windows-cloudflare.sh --staging-run-id), so a dry
+# run, not a republish). A dry run dispatched with stage_windows_feed uploads its
+# unsigned MSI to the staging feed of its own run
+# (scripts/upload-windows-cloudflare.sh --staging-run-id); any other dry run
+# leaves that feed empty. A dry
 # run's app updates from what that run published and never from windows/.
 # Pinned by tests/windows_update_contract_test.py.
 #
