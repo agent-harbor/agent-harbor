@@ -338,6 +338,11 @@ jobs:
       - name: Verify only a release tag publishes
         run: python3 tests/release_publishing_scope_contract.py
 
+      # specs/Packaging.md, PKG-AREQ3: no channel moves to a release whose
+      # publish job cannot run, and no republish job is skipped by accident.
+      - name: Verify a failed build leaves every channel unchanged
+        run: python3 tests/release_publish_order_contract.py
+
       # The Developer ID key's time on the runner, and a dry run's signed files.
       - name: Verify the macOS signing window and that a dry run keeps no signed file
         run: python3 tests/macos_signing_window_contract.py

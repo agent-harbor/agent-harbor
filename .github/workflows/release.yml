@@ -2699,6 +2699,10 @@ jobs:
         build-electron-linux-arm64,
         verify-electron-linux,
         release-fleet-names-gate,
+        build-portable-linux-aarch64,
+        build-macos,
+        build-windows-x64,
+        generate-install-script,
       ]
     # The repositories carry only the nFPM packages build-linux uploaded as
     # linux-repo-packages (BPP-M2p, PKG-AREQ10: electron-builder builds no
@@ -2708,6 +2712,10 @@ jobs:
     # skipped and the packages come from the release's own files instead.
     # Otherwise only a release tag publishes, like the publish job: a dispatch
     # on a branch with dry_run=false must not move the repositories.
+    # Every job the publish job requires is required here, the macOS and
+    # Windows x64 builds too, so a failed one leaves the repositories unchanged
+    # (tests/release_publish_order_contract.py). This costs no time: this
+    # job and release-fleet-names-gate already wait for all of them.
     if: >-
       ${{ always() && !inputs.dry_run
       && (inputs.republish_tag != ''
@@ -2715,6 +2723,10 @@ jobs:
       && needs.build-electron-linux-x64.result == 'success'
       && (needs.build-electron-linux-arm64.result == 'success' || (vars.RELEASE_SKIP_LINUX_ARM64 == 'true' && needs.build-electron-linux-arm64.result == 'skipped'))
       && needs.verify-electron-linux.result == 'success'
+      && (needs.build-portable-linux-aarch64.result == 'success' || (vars.RELEASE_SKIP_LINUX_ARM64 == 'true' && needs.build-portable-linux-aarch64.result == 'skipped'))
+      && needs.build-macos.result == 'success'
+      && needs.build-windows-x64.result == 'success'
+      && needs.generate-install-script.result == 'success'
       && needs.release-fleet-names-gate.result == 'success')) }}
     runs-on: [self-hosted, linux, x64, nixos]
     # Read-only: the job only downloads artifacts or, on a republish, the
@@ -2973,16 +2985,36 @@ jobs:
   # --------------------------------------------------------------------------
   stage-homebrew-tap-release-assets:
     name: Stage macOS CLI tarballs and cask in Homebrew tap
-    needs: [build-macos, release-fleet-names-gate]
+    needs:
+      [
+        build-macos,
+        release-fleet-names-gate,
+        build-linux,
+        build-portable-linux-aarch64,
+        build-electron-linux-x64,
+        build-electron-linux-arm64,
+        verify-electron-linux,
+        build-windows-x64,
+        generate-install-script,
+      ]
     # `republish_tag` stages an existing release again, from its own files:
     # the build jobs are skipped then, so this job must not wait on them.
     # Otherwise it waits for the fleet-name gate, which scans every artifact
     # of the release, the Linux ones included: the tap is public, and must
-    # not move to a release whose publish job cannot run.
+    # not move to a release whose publish job cannot run. The gate passes when
+    # a job failed and left nothing to scan, so every job the publish job
+    # requires is required here as well, like in build-and-upload-repos.
     if: >-
       ${{ always() && !inputs.dry_run
       && (inputs.republish_tag != ''
       || (startsWith(github.ref, 'refs/tags/v') && needs.build-macos.result == 'success'
+      && needs.build-linux.result == 'success'
+      && (needs.build-portable-linux-aarch64.result == 'success' || (vars.RELEASE_SKIP_LINUX_ARM64 == 'true' && needs.build-portable-linux-aarch64.result == 'skipped'))
+      && needs.build-electron-linux-x64.result == 'success'
+      && (needs.build-electron-linux-arm64.result == 'success' || (vars.RELEASE_SKIP_LINUX_ARM64 == 'true' && needs.build-electron-linux-arm64.result == 'skipped'))
+      && needs.verify-electron-linux.result == 'success'
+      && needs.build-windows-x64.result == 'success'
+      && needs.generate-install-script.result == 'success'
       && needs.release-fleet-names-gate.result == 'success')) }}
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
@@ -3255,10 +3287,12 @@ jobs:
       && (needs.build-portable-linux-aarch64.result == 'success' || (vars.RELEASE_SKIP_LINUX_ARM64 == 'true' && needs.build-portable-linux-aarch64.result == 'skipped'))
       && needs.build-electron-linux-x64.result == 'success'
       && (needs.build-electron-linux-arm64.result == 'success' || (vars.RELEASE_SKIP_LINUX_ARM64 == 'true' && needs.build-electron-linux-arm64.result == 'skipped'))
+      && needs.verify-electron-linux.result == 'success'
       && needs.build-and-upload-repos.result == 'success'
       && needs.build-macos.result == 'success'
       && needs.stage-homebrew-tap-release-assets.result == 'success'
       && needs.build-windows-x64.result == 'success'
+      && needs.generate-install-script.result == 'success'
       && needs.release-fleet-names-gate.result == 'success'
     runs-on: [self-hosted, linux, x64, nixos]
     timeout-minutes: 120
@@ -3530,7 +3564,11 @@ jobs:
   # --------------------------------------------------------------------------
   republish-windows:
     name: Republish the Windows MSIs on channel 3
-    if: ${{ !inputs.dry_run && inputs.republish_tag != '' }}
+    # In the graph behind release-ref-check, like every other job. That job is
+    # skipped on a republish, and a skipped need skips this job too unless the
+    # condition has a status function.
+    needs: release-ref-check
+    if: ${{ !cancelled() && !inputs.dry_run && inputs.republish_tag != '' }}
     runs-on: [self-hosted, linux, x64, nixos]
     timeout-minutes: 30
     permissions:

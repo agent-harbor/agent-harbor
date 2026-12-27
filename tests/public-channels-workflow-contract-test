@@ -100,7 +100,7 @@ PUBLISHING_TOKENS = ("rclone", "wrangler", "just upload-repos", "gh release crea
 # channel 3. stage-windows-dry-run uploads only a dry run's MSI under
 # _staging/<run id>/, never a public path, and runs only on dry runs, where the
 # gate is skipped; it is checked below instead of being a publishing job.
-EXPECTED_PUBLISHING = ["build-and-upload-repos", "generate-install-script", "nixpkgs-package-bump", "publish",
+EXPECTED_PUBLISHING = ["build-and-upload-repos", "deploy-install-script", "nixpkgs-package-bump", "publish",
                        "republish-windows", "stage-homebrew-tap-release-assets"]
 STAGING_ONLY = "stage-windows-dry-run"
 staging = code(rjobs[STAGING_ONLY])

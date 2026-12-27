@@ -38,9 +38,9 @@ When a `v*` tag is pushed to the repository, the release workflow
 1. **Build Linux packages** (.deb, .rpm, .apk, Arch, portable tarballs) for x86_64, and the Electron Linux app (AppImage only: the native packages carry the desktop app, see [Migration-Guide-Lightweight-Packages.md](Migration-Guide-Lightweight-Packages.md))
 2. **Build macOS DMG** (signed and notarized)
 3. **Verify all packages** in containers
-4. **Build and upload APT/YUM/Arch/Alpine repositories** to Cloudflare R2, once every build leg the release publishes (Linux and macOS) has built and verified, so a failed leg leaves the repositories unchanged
-5. **Publish GitHub Release** with all artifacts
-6. **Stage the Homebrew tap release** (macOS CLI tarballs and the cask) in `agent-harbor/homebrew-tap`, whose own workflow publishes the release and updates the cask (the CLI-only formula is retired, BPP-M2p)
+4. **Build and upload APT/YUM/Arch/Alpine repositories** to Cloudflare R2, once every job the release requires (the Linux, macOS and Windows x64 builds, the AppImage check, the install script and the check for internal host names) has succeeded, so a failed one leaves the repositories unchanged
+5. **Stage the Homebrew tap release** (macOS CLI tarballs and the cask) in `agent-harbor/homebrew-tap`, under the same condition; the tap's own workflow publishes the release and updates the cask (the CLI-only formula is retired, BPP-M2p)
+6. **Publish GitHub Release** with all artifacts, after steps 4 and 5
 
 ## Pre-Release Checklist
 
@@ -137,12 +137,16 @@ git push origin v1.0.0
 3. Monitor job progress:
 
 ```
-build-electron-linux-x64 ─┬── verify-electron-linux ────────────────────────────────────────────┐
-                          │                                                                     │
-                          └── build-linux ─── verify-linux-packages ── build-and-upload-repos ──┼── publish
-                                                                                                │
-build-macos ────────────────────────────────────────────────────────────────────────────────────┘
+build-electron-linux-x64 ─┬── verify-electron-linux ──┐
+                          └── build-linux ────────────┤
+other Linux builds ───────────────────────────────────┤
+build-macos ──────────────────────────────────────────┼──┬── build-and-upload-repos ─────────────┬── publish
+build-windows-x64 ────────────────────────────────────┤  └── stage-homebrew-tap-release-assets ──┘
+generate-install-script ──────────────────────────────┘
 ```
+
+`release-fleet-names-gate` stands between the two halves: it scans what every
+build produced, so nothing is uploaded until all builds have ended.
 
 `build-linux` starts only when `build-electron-linux-x64` has finished: it puts
 the Electron x64 app that job built (the `electron-linux-x64-app` artifact)

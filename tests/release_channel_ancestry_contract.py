@@ -86,8 +86,9 @@ CHANNEL_VARIABLE = "AH_BUILD_CHANNEL"
 INTERIM_REFS = ["agents", "dev", "stable"]
 STEADY_STATE_REFS = ["dev", "stable"]
 # Jobs without other dependencies that build nothing, and so need the check
-# but not the channel.
-NON_BUILD_ROOT_JOBS = {"generate-install-script"}
+# but not the channel: the last two publish an existing release's MSIs again,
+# and install published packages on each distribution.
+NON_BUILD_ROOT_JOBS = {"generate-install-script", "republish-windows", "test-distro-install"}
 
 # Deterministic commits in the throw-away repositories.
 GIT_ENV = {
