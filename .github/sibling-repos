@@ -58,7 +58,7 @@ metacraft-labs/reprobuild-llm-agent-packages=6648b29c86b5d677caa1c1f0ada32e81fed
 # 49732715414 stopped at "no acceptable source for SHM_GSET_SRC ... CLI_SPEC_SRC"
 # without the first two.
 metacraft-labs/nim-shm-gset=d0bef92147533b0767246dc37f0340c358c91e0d
-metacraft-labs/nim-cli-spec=4b25b3fda304a567be036dfadbe4ef42b0c93924
-metacraft-labs/nim-entrypoints=d7edafaa9df1c7ae77d469754a463d4a512ec928
-metacraft-labs/nim-exec-protocols=48f0ebdb90c9a723fc33df15d1198bfad37045f1
+metacraft-labs/nim-cli-spec=5817bafe7289d7da947120ad818ba78c74cd2ca6
+metacraft-labs/nim-entrypoints=7faba39727e5b7c8aa8f05fa36877e6b9aa52ef7
+metacraft-labs/nim-exec-protocols=ad6901b8f6d17e4d394d009b18bde41c4a7faa3c
 metacraft-labs/nim-confutils=7ac80e942f9d63fd58097c356ef5c64fa2987109
