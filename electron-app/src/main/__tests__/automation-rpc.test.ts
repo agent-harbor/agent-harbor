@@ -660,6 +660,12 @@ class MockAdapter {
     return { status: 'authenticated', username: 'test-user' };
   }
 
+  // handleSubmitResearchBrief asks the adapter for the signed-in account
+  // after the login check; the stand-in has none to report.
+  async detectAccount() {
+    return null;
+  }
+
   async selectModel() {}
 
   async *submitPrompt() {

@@ -17,7 +17,9 @@
   out with logical utilities", fails on the unchanged base. The test reads
   every production source of =webui/app/src= and =webui/shared/src= that
   imports the localization runtime and reports each physical-direction
-  utility in it. At 715daf468d it reports five, in two files:
+  utility in it. The list below is not the test's output: it is the test's
+  rule applied by hand to the sources at 715daf468d, with the line of each
+  match added. It finds five, in two files:
 
   #+begin_example
   webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx: pl-13.5   (L271)
@@ -78,3 +80,10 @@
 * Related
 
   None.
+
+* Update (2026-12-25)
+
+  Observed's list is now labelled for what it is: the test's rule applied by
+  hand to the sources at 715daf468d, with line numbers added, not the test's
+  failure output, which is not quoted (see Evidence). The five findings are
+  unchanged.

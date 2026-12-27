@@ -218,6 +218,14 @@ and refreshes it before it expires. The vendor enforces it; the broker holds the
 is real but not N3 (a longer minimum lifetime, a revocation by role) is used on this
 path with the limits stated to the operator in the approval.
 
+A narrowed vendor credential is minted from the `allow` entries of the grant only
+(☐ Proposed 2026-12-21, pending the operator; the rest of this document stays as
+approved). A `hold` entry never becomes part of it, and the action it covers is not authorized by
+the vendor credential. Where the vendor cannot narrow the credential below an action
+that a `hold` entry covers, Path V is not used for that grant: the broker uses Path B,
+or keeps the action on the hold path, and the approval says which. A Path B token
+carries `allow` entries only, by the same rule.
+
 ### Path B: a broker-issued credential
 
 For a service that does not conform, **the broker implements the standard on the
