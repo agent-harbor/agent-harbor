@@ -329,6 +329,10 @@ jobs:
       - name: Verify the install script is published only after its keys
         run: python3 tests/install_script_publish_order_contract.py
 
+      # A dry run can start from release/<version>.
+      - name: Verify the release tarballs are named from any release ref
+        run: python3 tests/release_tarball_names_contract.py
+
       # Release and distro-test steps on every runner their labels reach: `just`
       # with no C++ compiler, and python3 with or without nix (dry run 49976735281).
       - name: Verify release steps run on runners without c++ or nix
