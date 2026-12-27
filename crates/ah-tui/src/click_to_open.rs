@@ -88,7 +88,9 @@ pub fn default_open_command(editor: &str) -> String {
         }
         "emacs" | "emacsclient" => format!("{prog} +{{line}}:{{col}} {{file}}"),
         "hx" | "helix" => format!("{prog} {{file}}:{{line}}:{{col}}"),
-        // vi / vim / nvim / nano and other `+line file` style editors.
+        // Vim and Neovim document `--` as "only file names after this".
+        "vim" | "nvim" => format!("{prog} +{{line}} -- {{file}}"),
+        // vi / nano and other `+line file` style editors.
         _ => format!("{prog} +{{line}} {{file}}"),
     }
 }
@@ -100,9 +102,15 @@ pub fn default_open_command(editor: &str) -> String {
 /// location (e.g. a bare `+{line}` word, or a trailing `:{line}:{col}` on the
 /// file argument) is trimmed so the resulting command stays well-formed:
 ///
-/// - `nvim +{line} {file}` with no line  → `["nvim", "src/foo.rs"]`
-/// - `code -g {file}:{line}:{col}` line 3 → `["code", "-g", "src/foo.rs:3"]`
+/// - `nvim +{line} {file}` with no line  → `["nvim", "./src/foo.rs"]`
+/// - `code -g {file}:{line}:{col}` line 3 → `["code", "-g", "./src/foo.rs:3"]`
 ///   (col dropped when absent).
+///
+/// `{file}` always expands to a file operand: a relative path is
+/// passed as `./<path>` (see [`file_operand`]), so no file name can be read by
+/// the editor as an option or a `+command`, whatever the template. The path is
+/// inserted after the location placeholders are expanded and trimmed, so it is
+/// passed through unchanged.
 pub fn build_open_command(
     template: &str,
     file: &str,
@@ -112,15 +120,32 @@ pub fn build_open_command(
     let Ok(words) = shell_words::split(template) else {
         return Vec::new();
     };
+    let file = file_operand(file);
     let mut argv = Vec::new();
     for word in &words {
-        if let Some(rendered) = render_word(word, file, line, col) {
+        if let Some(rendered) = render_word(word, &file, line, col) {
             if !rendered.is_empty() {
                 argv.push(rendered);
             }
         }
     }
     argv
+}
+
+/// The editor operand for a workspace path: an absolute path, or one already
+/// starting with `./` or `../`, unchanged; any other path prefixed with `./`.
+pub fn file_operand(file: &str) -> String {
+    let path = std::path::Path::new(file);
+    let explicit = ["./", "../", ".\\", "..\\"].iter().any(|prefix| file.starts_with(prefix));
+    let drive = matches!(
+        path.components().next(),
+        Some(std::path::Component::Prefix(_))
+    );
+    if file.is_empty() || path.is_absolute() || path.has_root() || drive || explicit {
+        file.to_string()
+    } else {
+        format!("./{file}")
+    }
 }
 
 /// Render a single template word. Returns `None` when the word should be dropped
@@ -142,7 +167,6 @@ fn render_word(word: &str, file: &str, line: Option<u32>, col: Option<u32>) -> O
     }
 
     let mut out = word.to_string();
-    out = out.replace("{file}", file);
 
     // For a combined `{file}:{line}:{col}` form, trim trailing location segments
     // that are absent rather than leaving a dangling `:`.
@@ -166,9 +190,11 @@ fn render_word(word: &str, file: &str, line: Option<u32>, col: Option<u32>) -> O
             out = out.replace("{col}", "");
         }
     }
-    // Clean up any dangling trailing separators left by dropped locations.
-    let trimmed = out.trim_end_matches([':', '+']).to_string();
-    Some(trimmed)
+    // Clean up any dangling trailing separators left by dropped locations, then
+    // insert the file, so a name ending in `:` or `+`, or containing `{line}`,
+    // reaches the editor as it is.
+    let trimmed = out.trim_end_matches([':', '+']);
+    Some(trimmed.replace("{file}", file))
 }
 
 /// Whether `backend` names an **external** multiplexer (anything other than the
@@ -300,7 +326,12 @@ mod tests {
 
     #[test]
     fn default_command_per_editor() {
-        assert_eq!(default_open_command("nvim"), "nvim +{line} {file}");
+        assert_eq!(default_open_command("nvim"), "nvim +{line} -- {file}");
+        assert_eq!(
+            default_open_command("/usr/bin/vim"),
+            "/usr/bin/vim +{line} -- {file}"
+        );
+        assert_eq!(default_open_command("nano"), "nano +{line} {file}");
         assert_eq!(default_open_command("code"), "code -g {file}:{line}:{col}");
         assert_eq!(
             default_open_command("emacsclient"),
@@ -312,23 +343,23 @@ mod tests {
     fn build_substitutes_and_trims_absent_locations() {
         assert_eq!(
             build_open_command("nvim +{line} {file}", "src/foo.rs", Some(12), None),
-            vec!["nvim", "+12", "src/foo.rs"]
+            vec!["nvim", "+12", "./src/foo.rs"]
         );
         assert_eq!(
             build_open_command("nvim +{line} {file}", "src/foo.rs", None, None),
-            vec!["nvim", "src/foo.rs"]
+            vec!["nvim", "./src/foo.rs"]
         );
         assert_eq!(
             build_open_command("code -g {file}:{line}:{col}", "a/b.rs", Some(3), Some(7)),
-            vec!["code", "-g", "a/b.rs:3:7"]
+            vec!["code", "-g", "./a/b.rs:3:7"]
         );
         assert_eq!(
             build_open_command("code -g {file}:{line}:{col}", "a/b.rs", Some(3), None),
-            vec!["code", "-g", "a/b.rs:3"]
+            vec!["code", "-g", "./a/b.rs:3"]
         );
         assert_eq!(
             build_open_command("code -g {file}:{line}:{col}", "a/b.rs", None, None),
-            vec!["code", "-g", "a/b.rs"]
+            vec!["code", "-g", "./a/b.rs"]
         );
     }
 
@@ -341,8 +372,73 @@ mod tests {
                 None,
                 None,
             ),
-            vec!["sh", "-c", "cat \"$1\"; cat", "sh", "notes with spaces.txt",]
+            vec![
+                "sh",
+                "-c",
+                "cat \"$1\"; cat",
+                "sh",
+                "./notes with spaces.txt",
+            ]
         );
         assert!(build_open_command("editor '{file}", "notes.txt", None, None).is_empty());
+    }
+
+    /// Editor paths are always passed as file operands.
+    #[test]
+    fn file_operand_prefixes_relative_paths_only() {
+        assert_eq!(file_operand("-x"), "./-x");
+        assert_eq!(file_operand("+!touch X"), "./+!touch X");
+        assert_eq!(file_operand("src/foo.rs"), "./src/foo.rs");
+        assert_eq!(file_operand(".hidden"), "./.hidden");
+        assert_eq!(file_operand("./a.rs"), "./a.rs");
+        assert_eq!(file_operand("../a.rs"), "../a.rs");
+        #[cfg(unix)]
+        assert_eq!(file_operand("/abs/-x"), "/abs/-x");
+        #[cfg(windows)]
+        assert_eq!(file_operand("C:\\w\\-x"), "C:\\w\\-x");
+    }
+
+    /// Every template, default or configured, receives the file as an
+    /// operand, and the file name is inserted unchanged.
+    #[test]
+    fn build_passes_file_names_as_operands() {
+        assert_eq!(
+            build_open_command(&default_open_command("nvim"), "+!touch X", Some(7), None),
+            vec!["nvim", "+7", "--", "./+!touch X"]
+        );
+        assert_eq!(
+            build_open_command(&default_open_command("vim"), "-x", None, None),
+            vec!["vim", "--", "./-x"]
+        );
+        assert_eq!(
+            build_open_command("myedit {file}", "-x", None, None),
+            vec!["myedit", "./-x"]
+        );
+        assert_eq!(
+            build_open_command(
+                &default_open_command("emacsclient"),
+                "+!touch X",
+                Some(2),
+                Some(5)
+            ),
+            vec!["emacsclient", "+2:5", "./+!touch X"]
+        );
+        assert_eq!(
+            build_open_command(&default_open_command("hx"), "-x", None, None),
+            vec!["hx", "./-x"]
+        );
+        // A trailing `:` or `+`, or a placeholder spelled in the name, is kept.
+        assert_eq!(
+            build_open_command("nvim +{line} {file}", "foo:", None, None),
+            vec!["nvim", "./foo:"]
+        );
+        assert_eq!(
+            build_open_command("code -g {file}:{line}:{col}", "c++", None, None),
+            vec!["code", "-g", "./c++"]
+        );
+        assert_eq!(
+            build_open_command("nvim +{line} {file}", "{line}.rs", Some(9), None),
+            vec!["nvim", "+9", "./{line}.rs"]
+        );
     }
 }

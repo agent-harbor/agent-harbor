@@ -595,8 +595,9 @@ def check_cache(root: Path) -> None:
         digest = hashlib.sha256((dist / name).read_bytes()).hexdigest()
         fixed = subprocess.run(["nix-store", "--print-fixed-path", "sha256", digest, name],
                                capture_output=True, text=True, check=True).stdout.strip()
-        pushed = run_driver(root, *args, env=attic_env)
-        require(pushed.returncode == 0, f"cache failed: {pushed.stderr}")
+        # Nix's own shells and builds set NIX_STORE to the store's folder.
+        pushed = run_driver(root, *args, env={**attic_env, "NIX_STORE": "/nix/store"})
+        require(pushed.returncode == 0, f"cache failed with NIX_STORE set to the store's folder: {pushed.stderr}")
         require(Path(fixed).is_file() and Path(fixed).read_bytes() == (dist / name).read_bytes(),
                 f"the Nix store has no fixed-output path {fixed} holding the archive")
         lines = read_lines(attic_log)
@@ -723,6 +724,8 @@ MUTATIONS: dict[str, tuple[str, str, str]] = {
     "driver-cache-skips-hash-check": (DRIVER, "    if digest != entry[\"sha256\"]:", "    if False:"),
     "driver-cache-skips-push": (DRIVER, '        run([os.environ.get("ATTIC", "attic"), "push"', '        (lambda *a, **k: None)([os.environ.get("ATTIC", "attic"), "push"'),
     "driver-cache-token-on-argv": (DRIVER, '"push", "--jobs", "1", cache_name, added]', '"push", "--jobs", "1", cache_name, added, token]'),
+    "driver-cache-runs-nix-store-variable": (DRIVER, 'capture(["nix-store", "--print-fixed-path"',
+                                             'capture([os.environ.get("NIX_STORE", "nix-store"), "--print-fixed-path"'),
     "workflow-no-revision-guard": (WORKFLOW, '            if git merge-base --is-ancestor "$REVISION" "origin/$branch"; then',
                                    "            if true; then"),
     "workflow-skips-cache": (WORKFLOW, "electron/build.py cache", "electron/build.py plan"),
