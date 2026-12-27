@@ -3759,9 +3759,13 @@ When a task starts and is received by the Manager session:
        trusted routing rules `[[credentials.routing.rules]]`, workspace membership metadata, DB repo
        fragments, and in-repo `[repo.llm-policy]`).
      - The implementation session's effective allowed LLM providers and accounts are the
-       **intersection** across the remaining repositories. Because parked repositories are excluded,
-       reducing a mixed workspace to a single company's repository subset allows the implementation
-       session to select that company's LLM account cleanly.
+       **intersection** across the remaining repositories. Where the narrowed selection is enforced,
+       parked repositories are excluded, so reducing a mixed workspace to a single company's
+       repository subset allows the implementation session to select that company's LLM account
+       cleanly. On a focus-only executor (a developer's own machine) they stay readable and govern,
+       and a launch that needs their exclusion is refused
+       ([Credentials Management → Intersection Over the Remaining Repository Set and History Taint](Credentials-Management.md#intersection-over-the-remaining-repository-set-and-history-taint-)
+       owns the rule).
      - If the Manager selects a subset of repositories whose `allowed-providers` or
        `allowed-accounts` have an empty intersection, sub-session admission fails closed with
        `disjoint-repository-llm-policy` naming the conflicting repositories so the Manager can split
