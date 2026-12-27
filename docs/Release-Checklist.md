@@ -37,8 +37,8 @@ When a `v*` tag is pushed to the repository, the release workflow
 
 1. **Build Linux packages** (.deb, .rpm, .apk, Arch, portable tarballs) for x86_64, and the Electron Linux app (AppImage only: the native packages carry the desktop app, see [Migration-Guide-Lightweight-Packages.md](Migration-Guide-Lightweight-Packages.md))
 2. **Build macOS DMG** (signed and notarized)
-3. **Verify all packages** in containers
-4. **Build and upload APT/YUM/Arch/Alpine repositories** to Cloudflare R2, once every job the release requires (the Linux, macOS and Windows x64 builds, the AppImage check, the install script and the check for internal host names) has succeeded, so a failed one leaves the repositories unchanged
+3. **Verify the Linux packages** in containers (`verify-linux-packages` and `verify-electron-linux`); macOS and Windows are checked in their build jobs
+4. **Build and upload APT/YUM/Arch/Alpine repositories** to Cloudflare R2, once every job the release requires (the Linux, macOS and Windows x64 builds, the checks of the Linux packages and the AppImage, the install script and the check for internal host names) has succeeded, so a failed one leaves the repositories unchanged
 5. **Stage the Homebrew tap release** (macOS CLI tarballs and the cask) in `agent-harbor/homebrew-tap`, once step 4 has succeeded, with `republish_tag` too, so Homebrew never moves ahead of the Linux repositories; the tap's own workflow publishes the release and updates the cask (the CLI-only formula is retired, BPP-M2p)
 6. **Publish GitHub Release** with all artifacts, after steps 4 and 5
 
@@ -142,12 +142,12 @@ git push origin v1.0.0
 3. Monitor job progress:
 
 ```
-build-electron-linux-x64 ─┬── verify-electron-linux ──┐
-                          └── build-linux ────────────┤
-other Linux builds ───────────────────────────────────┤
-build-macos ──────────────────────────────────────────┼── build-and-upload-repos ── stage-homebrew-tap-release-assets ── publish
-build-windows-x64 ────────────────────────────────────┤
-generate-install-script ──────────────────────────────┘
+build-electron-linux-x64 ─┬── verify-electron-linux ───────────────────┐
+                          └── build-linux ── verify-linux-packages ────┤
+other Linux builds ────────────────────────────────────────────────────┤
+build-macos ───────────────────────────────────────────────────────────┼── build-and-upload-repos ── stage-homebrew-tap-release-assets ── publish
+build-windows-x64 ─────────────────────────────────────────────────────┤
+generate-install-script ───────────────────────────────────────────────┘
 ```
 
 `release-fleet-names-gate` stands between the two halves: it scans what every
@@ -192,6 +192,7 @@ package.
 
 **verify-linux-packages failures:**
 
+- Nothing is published until this job succeeds. If the cause was the runner, re-run the failed jobs of the same run
 - Review container logs in job output
 - Package may be missing dependencies
 

@@ -2490,7 +2490,8 @@ jobs:
   # by `verify-release` in the Electron build jobs.
   #
   # These tests catch issues like missing dependencies, broken binaries, or
-  # packaging errors before the release is published.
+  # packaging errors before the release is published: every job that publishes
+  # requires this one (specs/Packaging.md, "What a release requires").
   # --------------------------------------------------------------------------
   verify-linux-packages:
     name: Verify Linux packages in containers
@@ -2511,10 +2512,12 @@ jobs:
           scripts/ci-reclaim-nix-store.sh --min-free-gib 15 --generations-older-than 2d
           just sweep-cargo-target --max-age-hours=0 --orphans || true
 
-      - name: Download Linux artifacts
+      # The very files the package repositories are built from, so this checks
+      # what users install. `linux-packages` also holds the Nix bundler packages.
+      - name: Download the Linux repository packages
         uses: actions/download-artifact@v4
         with:
-          name: linux-packages
+          name: linux-repo-packages
           path: dist/
 
       - name: List artifacts
@@ -2771,6 +2774,7 @@ jobs:
         build-electron-linux-x64,
         build-electron-linux-arm64,
         verify-electron-linux,
+        verify-linux-packages,
         release-fleet-names-gate,
         build-portable-linux-aarch64,
         build-macos,
@@ -2787,8 +2791,8 @@ jobs:
     # on a branch with dry_run=false must not move the repositories.
     # Every job the publish job requires is required here, the macOS and
     # Windows x64 builds too, so a failed one leaves the repositories unchanged
-    # (tests/release_publish_order_contract.py). This costs no time: this
-    # job and release-fleet-names-gate already wait for all of them.
+    # (tests/release_publish_order_contract.py). release-fleet-names-gate
+    # already waits for every build, and verify-linux-packages runs meanwhile.
     if: >-
       ${{ always() && !inputs.dry_run
       && (inputs.republish_tag != ''
@@ -2796,6 +2800,7 @@ jobs:
       && needs.build-electron-linux-x64.result == 'success'
       && (needs.build-electron-linux-arm64.result == 'success' || (vars.RELEASE_SKIP_LINUX_ARM64 == 'true' && needs.build-electron-linux-arm64.result == 'skipped'))
       && needs.verify-electron-linux.result == 'success'
+      && needs.verify-linux-packages.result == 'success'
       && (needs.build-portable-linux-aarch64.result == 'success' || (vars.RELEASE_SKIP_LINUX_ARM64 == 'true' && needs.build-portable-linux-aarch64.result == 'skipped'))
       && needs.build-macos.result == 'success'
       && needs.build-windows-x64.result == 'success'
@@ -3020,6 +3025,7 @@ jobs:
         build-electron-linux-x64,
         build-electron-linux-arm64,
         verify-electron-linux,
+        verify-linux-packages,
         build-windows-x64,
         generate-install-script,
         build-and-upload-repos,
@@ -3044,6 +3050,7 @@ jobs:
       && needs.build-electron-linux-x64.result == 'success'
       && (needs.build-electron-linux-arm64.result == 'success' || (vars.RELEASE_SKIP_LINUX_ARM64 == 'true' && needs.build-electron-linux-arm64.result == 'skipped'))
       && needs.verify-electron-linux.result == 'success'
+      && needs.verify-linux-packages.result == 'success'
       && needs.build-windows-x64.result == 'success'
       && needs.generate-install-script.result == 'success'
       && needs.release-fleet-names-gate.result == 'success')) }}
@@ -3283,6 +3290,7 @@ jobs:
         build-electron-linux-x64,
         build-electron-linux-arm64,
         verify-electron-linux,
+        verify-linux-packages,
         build-macos,
         build-windows-x64,
         build-windows-arm64,
@@ -3319,6 +3327,7 @@ jobs:
       && needs.build-electron-linux-x64.result == 'success'
       && (needs.build-electron-linux-arm64.result == 'success' || (vars.RELEASE_SKIP_LINUX_ARM64 == 'true' && needs.build-electron-linux-arm64.result == 'skipped'))
       && needs.verify-electron-linux.result == 'success'
+      && needs.verify-linux-packages.result == 'success'
       && needs.build-and-upload-repos.result == 'success'
       && needs.build-macos.result == 'success'
       && needs.stage-homebrew-tap-release-assets.result == 'success'

@@ -15,6 +15,9 @@ release_linux_arm64_skip_contract.py):
    added to any of the three is covered without being listed here.
    A job whose artifact `publish` downloads unconditionally is a leg too:
    without the artifact `publish` fails after the channels moved.
+   Every `build-` and `verify-` job is such a leg, except the best-effort ones
+   (specs/Packaging.md, "What a release requires"): a check that nothing waits
+   for cannot hold back the packages it found broken.
 2. A condition reads only jobs its job needs: the result of any other job is
    the empty string, so the condition could never hold.
 3. The Homebrew tap moves only after build-and-upload-repos succeeded, in a
@@ -49,6 +52,10 @@ KNOWN_LEGS = {
     "verify-electron-linux", "build-macos", "build-windows-x64", "release-fleet-names-gate",
     "generate-install-script",
 }
+# A release goes out without these.
+BEST_EFFORT = {"build-windows-arm64"}
+# A release does not run these: they try something a release does for real.
+DRY_RUN_ONLY = {"verify-linux-repo-signing"}
 NOT_BUILT = ("failure", "cancelled", "skipped")
 # success() is a status function too, but it is false when a need was skipped.
 SURVIVES_A_SKIP = re.compile(r"\b(?:always|cancelled)\(\)")
@@ -134,6 +141,18 @@ def a_failed_leg_leaves_the_channels_unchanged() -> None:
     assert not moved, "; ".join(moved)
 
 
+def every_build_and_check_is_required() -> None:
+    found = {name for name in jobs() if name.startswith(("build-", "verify-"))}
+    not_run = {name for name in found if "inputs.dry_run" in str(jobs()[name].get("if"))
+               and not any(holds(jobs()[name]["if"], release_context(skip, {}) | {"github.event_name": event})
+                           for event in EVENTS for skip in SKIPS)}
+    assert not_run == DRY_RUN_ONLY, f"a release does not run {sorted(not_run)}; is each a dry-run check?"
+    expected = found - DRY_RUN_ONLY - set(MOVE_FIRST) - BEST_EFFORT
+    assert "verify-electron-linux" in expected and BEST_EFFORT <= set(jobs()), "the search finds no jobs (vacuous)"
+    ignored = expected - required_legs()
+    assert not ignored, f"a release is published although these jobs failed: {sorted(ignored)}"
+
+
 def the_channels_accept_the_same_skipped_arm64_legs_as_publish() -> None:
     all_jobs = jobs()
     for name in (*MOVE_FIRST, "publish"):
@@ -144,7 +163,7 @@ def the_channels_accept_the_same_skipped_arm64_legs_as_publish() -> None:
 def no_leg_hides_its_failure() -> None:
     """A job with continue-on-error counts as successful when it failed."""
     all_jobs = jobs()
-    hidden = [name for name in sorted(required_legs()) if "continue-on-error" in all_jobs[name]]
+    hidden = [name for name in sorted(required_legs() | set(MOVE_FIRST)) if "continue-on-error" in all_jobs[name]]
     assert not hidden, f"continue-on-error hides a failure of {hidden}"
 
 
@@ -184,6 +203,7 @@ def the_tap_moves_only_after_the_repositories() -> None:
 def main() -> int:
     failed = 0
     for case in (a_failed_leg_leaves_the_channels_unchanged,
+                 every_build_and_check_is_required,
                  the_channels_accept_the_same_skipped_arm64_legs_as_publish,
                  no_leg_hides_its_failure,
                  windows_arm64_stays_best_effort,

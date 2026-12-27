@@ -1166,6 +1166,52 @@ The contract above is the target; this list is replaced as the findings change.
 - The website is published by promotion to `live-marketing-website`, outside the
   release workflow, so a release can finish while the website lags.
 
+### What a release requires
+
+Approved by policy 2026-12-26: a release requires the build and install tests of every target
+platform to pass. The rule is not yet met in full: Windows arm64 is best effort, a variable can
+leave out Linux arm64, and macOS has no install test.
+
+`release.yml` starts to publish only after every required platform has been built and
+verified. Publishing means the GitHub releases with the direct downloads, the Linux
+package repositories, the Homebrew tap and the install script. If a job named below as
+required fails, is cancelled or is skipped, none of them changes.
+
+| Platform               | In a release                                                       | Built and verified by                                                                                                                                                                                                                 |
+| ---------------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Linux x86_64           | Required                                                           | `build-linux` and `build-electron-linux-x64`; `verify-linux-packages` installs the `.deb` and the `.rpm` in containers and starts the app from each; `verify-electron-linux` checks the AppImage without starting it                  |
+| macOS on Apple Silicon | Required                                                           | `build-macos`, which also checks what it signed                                                                                                                                                                                       |
+| Windows x86_64         | Required                                                           | `build-windows-x64`, which also checks its installers                                                                                                                                                                                 |
+| Linux arm64            | Required, unless the variable `RELEASE_SKIP_LINUX_ARM64` is `true` | `build-portable-linux-aarch64`, which also checks its tarball, and `build-electron-linux-arm64`. With the variable set, both are skipped and the release goes out without them. A failed job is never accepted, whatever the variable |
+| Windows arm64          | Best effort                                                        | `build-windows-arm64`. The release goes out whether it succeeds or not                                                                                                                                                                |
+
+The install script's own build (`generate-install-script`) and the scan for internal
+host names (`release-fleet-names-gate`) are required as well.
+
+Apart from the two arm64 rows and the first limit below, a release for some platforms
+only is therefore not possible, and no variable or input of `release.yml` allows one.
+The last was the Linux-only exception decided on 2026-12-05 for v0.6.18 and carried over
+to v0.6.19, because v0.6.18 was never released.
+
+Limits:
+
+- Unsigned Windows installers are never published on channel 3.
+- `build-and-upload-repos` installs from the repositories it has built before it uploads
+  them, the only install test of the Arch and Alpine packages. In a release, the other
+  channels wait for this job, so a failed install publishes nothing. After it, `publish`
+  checks the Windows signatures and the file sizes again. If it fails, or an upload
+  breaks off, the channels can stay at different versions. The release gate below reports
+  it.
+- `republish_tag` publishes files of an existing release again and builds nothing.
+- `publish-release.yml`, the manual publisher, stops if an expected file is missing,
+  but does not look at the verify jobs of the runs it takes the files from. Whoever
+  starts it checks them. Its input `allow_missing_arm64` leaves out missing arm64 files.
+
+_Why:_ a user should get the same version from every channel, and never a package whose
+installation check failed. _Observed by:_ `tests/release_publish_order_contract.py`,
+which evaluates the conditions in `release.yml` for every required job that failed, was
+cancelled or was skipped.
+
 ### Release gate and daily check
 
 Two checks enforce [PKG-AREQ3](#pkg-areq3-a-release-is-not-complete-while-a-public-channel-lags-statusproposed)
