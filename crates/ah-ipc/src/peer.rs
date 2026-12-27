@@ -28,7 +28,24 @@
 //!   seen by this check; `sandbox-third-party-profile` is one (its first
 //!   process stays in the parent PID namespace), and no launcher uses it.
 //! * **macOS.** The peer is unsandboxed when it runs as this user and the
-//!   kernel reports no Seatbelt profile for it (`sandbox_check`).
+//!   kernel reports no Seatbelt profile for it. The kernel is asked by the
+//!   audit token of the connection (`LOCAL_PEERTOKEN`, read at accept), with
+//!   `sandbox_check_by_audit_token`. The kernel makes that token when it is
+//!   read, for the last process that used the peer's end of the connection,
+//!   and names that process by its pid and pid version: the answer is about
+//!   the process that held the peer's pid when the token was read, never a
+//!   later one. A token whose pid is not the one `LOCAL_PEERPID` gave (the
+//!   two are read one after the other) is refused. Only a clear "no
+//!   profile" counts as unsandboxed. The kernel gives one answer both for a
+//!   process under a profile and for a token that names no live process (one
+//!   that has ended, or a pid with another pid version), so the peer is
+//!   [`SandboxAttestation::Sandboxed`] only when the kernel also gives the
+//!   path of the live process the token names (`proc_pidpath_audittoken`),
+//!   and [`SandboxAttestation::Unknown`] otherwise. A missing pid or token,
+//!   and a system without either function (each looked up when first
+//!   needed), are Unknown too. A caller that admits on Sandboxed must first
+//!   prove that the process still holds the pid, because it can end after
+//!   the answer.
 //! * **Windows** and unknown peers: [`SandboxAttestation::Unknown`].
 //!
 //! The same account answers the converse question for a client:
@@ -49,8 +66,9 @@ enum Inner {
     Unix {
         uid: u32,
         pid: Option<i32>,
-        /// The peer's audit token (`LOCAL_PEERTOKEN`), for the code-signature
-        /// check ([`PeerProcess::code_signature_attestation`]).
+        /// The peer's audit token (`LOCAL_PEERTOKEN`), for the sandbox and the
+        /// code-signature checks ([`PeerProcess::sandbox_attestation`],
+        /// [`PeerProcess::code_signature_attestation`]).
         #[cfg(target_os = "macos")]
         audit_token: Option<[u32; 8]>,
         #[cfg(target_os = "linux")]
@@ -63,21 +81,24 @@ enum Inner {
 pub enum SandboxAttestation {
     /// The peer runs as this user, outside every sandbox.
     Unsandboxed,
-    /// The peer runs inside a sandbox, or as another user. Carries why.
+    /// The peer runs inside a sandbox, or as another user. Carries why. The
+    /// process can end after the answer: a caller that admits on this must
+    /// first prove that the process still holds the pid.
     Sandboxed(String),
     /// This platform, kernel or connection cannot tell. Carries why.
     Unknown(String),
 }
 
 /// Whether this process itself runs inside a sandbox: on macOS, under a
-/// Seatbelt profile (`sandbox_check` on its own pid, the same check the peer
-/// attestation makes). `Unknown` on other platforms, where no caller needs it.
+/// Seatbelt profile (`sandbox_check` on its own pid, which no other process
+/// can hold while this one runs). `Unknown` on other platforms, where no
+/// caller needs it.
 pub fn this_process_sandbox_attestation() -> SandboxAttestation {
     #[cfg(target_os = "macos")]
     {
         // SAFETY: geteuid cannot fail.
         let uid = unsafe { libc::geteuid() };
-        macos::attest(uid, i32::try_from(std::process::id()).ok())
+        macos::attest_this_process(uid, i32::try_from(std::process::id()).ok())
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -301,7 +322,11 @@ impl PeerProcess {
             #[cfg(target_os = "linux")]
             Inner::Unix { uid, pid, pidfd } => linux::attest(*uid, *pid, pidfd.as_ref()),
             #[cfg(target_os = "macos")]
-            Inner::Unix { uid, pid, .. } => macos::attest(*uid, *pid),
+            Inner::Unix {
+                uid,
+                pid,
+                audit_token,
+            } => macos::attest(*uid, *pid, audit_token.as_ref()),
             #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
             Inner::Unix { .. } => SandboxAttestation::Unknown(
                 "peer sandbox attestation is not implemented on this platform".to_string(),
@@ -547,7 +572,129 @@ mod macos {
         ) -> libc::c_int;
     }
 
-    pub(super) fn attest(uid: u32, pid: Option<i32>) -> SandboxAttestation {
+    /// `audit_token_t`, passed by value.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct AuditToken {
+        val: [u32; 8],
+    }
+
+    /// libsystem_sandbox's `sandbox_check_by_audit_token`: with a null
+    /// operation and `SANDBOX_FILTER_NONE` (which take no further arguments),
+    /// `1` when the process the audit token names runs under a Seatbelt
+    /// profile or when no live process has the token's pid and pid version
+    /// (measured on macOS 26.5), `0` only when the live process it names runs
+    /// under none, and `-1` when it cannot tell.
+    pub(super) type SandboxCheckByAuditToken = unsafe extern "C" fn(
+        token: AuditToken,
+        operation: *const libc::c_char,
+        filter_type: libc::c_int,
+        ...
+    ) -> libc::c_int;
+
+    /// [`SandboxCheckByAuditToken`], looked up once at run time (`dlsym`), not
+    /// linked: a macOS without it still runs this program, and every peer is
+    /// [`SandboxAttestation::Unknown`] there.
+    pub(super) fn sandbox_check_by_audit_token() -> Option<SandboxCheckByAuditToken> {
+        static ADDRESS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let address = *ADDRESS.get_or_init(|| {
+            // SAFETY: RTLD_DEFAULT and a NUL-terminated name.
+            let symbol = unsafe {
+                libc::dlsym(libc::RTLD_DEFAULT, c"sandbox_check_by_audit_token".as_ptr())
+            };
+            (!symbol.is_null()).then_some(symbol as usize)
+        });
+        // SAFETY: the function libsystem_sandbox exports under that name has
+        // this signature.
+        address.map(|address| unsafe {
+            std::mem::transmute::<usize, SandboxCheckByAuditToken>(address)
+        })
+    }
+
+    /// libproc's `proc_pidpath_audittoken`: the length of the executable path
+    /// of the live process the audit token names, written into `buffer`, or
+    /// `0` with `errno` set: `ESRCH` when no live process has the token's pid
+    /// and pid version, `EPERM` when this process may not ask.
+    pub(super) type ProcPidpathAudittoken = unsafe extern "C" fn(
+        token: *mut AuditToken,
+        buffer: *mut libc::c_void,
+        buffer_size: u32,
+    ) -> libc::c_int;
+
+    /// The system's `proc_pidpath_audittoken`, looked up once, as
+    /// [`sandbox_check_by_audit_token`] is; `None` on a system without it.
+    pub(super) fn proc_pidpath_audittoken() -> Option<ProcPidpathAudittoken> {
+        static ADDRESS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let address = *ADDRESS.get_or_init(|| {
+            // SAFETY: RTLD_DEFAULT and a NUL-terminated name.
+            let symbol =
+                unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"proc_pidpath_audittoken".as_ptr()) };
+            (!symbol.is_null()).then_some(symbol as usize)
+        });
+        // SAFETY: the function libproc exports under that name has this
+        // signature.
+        address
+            .map(|address| unsafe { std::mem::transmute::<usize, ProcPidpathAudittoken>(address) })
+    }
+
+    /// The functions [`attest_with`] asks, as found (`None`: missing).
+    pub(super) struct Kernel {
+        pub(super) check: Option<SandboxCheckByAuditToken>,
+        pub(super) path_of: Option<ProcPidpathAudittoken>,
+    }
+
+    impl Kernel {
+        /// The system's own.
+        pub(super) fn system() -> Self {
+            Self {
+                check: sandbox_check_by_audit_token(),
+                path_of: proc_pidpath_audittoken(),
+            }
+        }
+    }
+
+    /// Whether the process `token` names runs outside every sandbox
+    /// ([`sandbox_check_by_audit_token`]). Only `0` is unsandboxed. `1` is
+    /// a process under a profile, or one that no longer runs: Sandboxed only
+    /// when the kernel also gives that process's path
+    /// ([`proc_pidpath_audittoken`]), else Unknown.
+    pub(super) fn attest(
+        uid: u32,
+        pid: Option<i32>,
+        token: Option<&[u32; 8]>,
+    ) -> SandboxAttestation {
+        attest_with(uid, pid, token, &Kernel::system())
+    }
+
+    /// Whether the live process `token` names still runs: `Err` with why
+    /// not, or why it cannot be told.
+    fn still_runs(token: &[u32; 8], path_of: Option<ProcPidpathAudittoken>) -> Result<(), String> {
+        let Some(path_of) = path_of else {
+            return Err("this system has no proc_pidpath_audittoken".to_string());
+        };
+        // PROC_PIDPATHINFO_MAXSIZE.
+        let mut path = [0u8; 4096];
+        let mut token = AuditToken { val: *token };
+        // SAFETY: `token` and `path` are valid for the sizes given.
+        let length = unsafe { path_of(&mut token, path.as_mut_ptr().cast(), path.len() as u32) };
+        if length > 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "the kernel does not attest the peer as unsandboxed, and cannot say that it still \
+                 runs: it no longer runs, or this process may not ask ({})",
+                std::io::Error::last_os_error()
+            ))
+        }
+    }
+
+    /// [`attest`], with the system function as found (`None`: missing).
+    pub(super) fn attest_with(
+        uid: u32,
+        pid: Option<i32>,
+        token: Option<&[u32; 8]>,
+        kernel: &Kernel,
+    ) -> SandboxAttestation {
         // SAFETY: geteuid cannot fail.
         let own_uid = unsafe { libc::geteuid() };
         if uid != own_uid {
@@ -558,13 +705,60 @@ mod macos {
         let Some(pid) = pid.filter(|pid| *pid > 0) else {
             return SandboxAttestation::Unknown("the peer's pid is unknown".to_string());
         };
+        let Some(token) = token else {
+            return SandboxAttestation::Unknown("the peer's audit token is unknown".to_string());
+        };
+        // Word 5 is the pid the token names. The pid and the token are read
+        // one after the other; another process may have used the connection
+        // in between.
+        if token[5] as i32 != pid {
+            return SandboxAttestation::Unknown(format!(
+                "the peer's audit token names pid {}, not the peer's pid {pid}",
+                token[5]
+            ));
+        }
+        let Some(check) = kernel.check else {
+            return SandboxAttestation::Unknown(
+                "this system has no sandbox_check_by_audit_token".to_string(),
+            );
+        };
+        // SAFETY: a null operation with SANDBOX_FILTER_NONE (0) takes no
+        // further arguments; the token is passed by value.
+        match unsafe { check(AuditToken { val: *token }, std::ptr::null(), 0) } {
+            0 => SandboxAttestation::Unsandboxed,
+            1 => match still_runs(token, kernel.path_of) {
+                Ok(()) => SandboxAttestation::Sandboxed(
+                    "the peer runs under a Seatbelt profile".to_string(),
+                ),
+                Err(reason) => SandboxAttestation::Unknown(reason),
+            },
+            answer => SandboxAttestation::Unknown(format!(
+                "the kernel cannot say whether the peer runs under a Seatbelt profile \
+                 (sandbox_check_by_audit_token answered {answer})"
+            )),
+        }
+    }
+
+    /// Whether this process itself runs outside every sandbox, by its own
+    /// pid, which no other process can hold while this one runs.
+    pub(super) fn attest_this_process(uid: u32, pid: Option<i32>) -> SandboxAttestation {
+        let Some(pid) = pid.filter(|pid| *pid > 0) else {
+            return SandboxAttestation::Unknown("this process's pid is unknown".to_string());
+        };
+        // SAFETY: geteuid cannot fail.
+        let own_uid = unsafe { libc::geteuid() };
+        if uid != own_uid {
+            return SandboxAttestation::Sandboxed(format!(
+                "this process runs as uid {uid}, not as its effective uid {own_uid}"
+            ));
+        }
         // SAFETY: a null operation with SANDBOX_FILTER_NONE (0) takes no
         // further arguments.
         let sandboxed = unsafe { sandbox_check(pid, std::ptr::null(), 0) };
         if sandboxed == 0 {
             SandboxAttestation::Unsandboxed
         } else {
-            SandboxAttestation::Sandboxed("the peer runs under a Seatbelt profile".to_string())
+            SandboxAttestation::Sandboxed("this process runs under a Seatbelt profile".to_string())
         }
     }
 }
@@ -1064,6 +1258,307 @@ mod tests {
             .expect("join")
             .expect("read the squatter's capture");
         assert!(received.is_empty(), "nothing reaches the squatter");
+    }
+}
+
+/// The macOS attestation asks the kernel about the process that connected,
+/// by the audit token of the connection, never by a pid alone.
+#[cfg(all(test, target_os = "macos"))]
+mod macos_audit_token_tests {
+    use super::*;
+
+    /// Accept one connection on `path` from `listener`, within 30 s.
+    async fn accept(listener: &tokio::net::UnixListener) -> tokio::net::UnixStream {
+        tokio::time::timeout(std::time::Duration::from_secs(30), listener.accept())
+            .await
+            .expect("the peer connects within 30s")
+            .expect("accept")
+            .0
+    }
+
+    /// Whether the other end of `stream` is still open: a peek that does not
+    /// wait finds nothing to read (`EAGAIN`), where a closed end reads 0.
+    fn still_held(stream: &tokio::net::UnixStream) -> bool {
+        use std::os::fd::AsRawFd as _;
+        let mut byte = [0u8; 1];
+        // SAFETY: `byte` is valid for a write of one byte; the descriptor is
+        // the stream's for the duration of the call.
+        let read = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                byte.as_mut_ptr().cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        read == -1 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
+    }
+
+    /// `peer`, with its audit token changed by `change`.
+    fn with_token(peer: &PeerProcess, change: impl FnOnce(&mut [u32; 8])) -> PeerProcess {
+        let Inner::Unix {
+            uid,
+            pid,
+            audit_token,
+        } = &peer.inner
+        else {
+            panic!("a peer of a Unix socket: {peer:?}");
+        };
+        let mut token = audit_token.expect("the connection's audit token");
+        change(&mut token);
+        PeerProcess {
+            inner: Inner::Unix {
+                uid: *uid,
+                pid: *pid,
+                audit_token: Some(token),
+            },
+        }
+    }
+
+    /// (1) An ordinary client outside every profile, this process, is still
+    /// attested unsandboxed.
+    #[tokio::test]
+    async fn an_unsandboxed_client_is_still_attested_unsandboxed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("peer.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        let _client = tokio::net::UnixStream::connect(&path).await.expect("connect");
+        let server = accept(&listener).await;
+        let peer = PeerProcess::of_unix_stream(&server);
+        assert_eq!(peer.sandbox_attestation(), SandboxAttestation::Unsandboxed);
+    }
+
+    /// (2) A client outside every profile that has exited before the question
+    /// is not attested unsandboxed; while it runs it is (the control).
+    #[tokio::test]
+    async fn a_peer_that_has_exited_is_not_attested_unsandboxed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("peer.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        // `nc -w 3` ends three seconds after its connection goes idle.
+        let mut child = std::process::Command::new("/usr/bin/nc")
+            .args(["-U", "-w", "3"])
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn nc");
+        let server = accept(&listener).await;
+        let peer = PeerProcess::of_unix_stream(&server);
+        assert_eq!(peer.pid(), Some(child.id() as i32));
+        assert_eq!(peer.sandbox_attestation(), SandboxAttestation::Unsandboxed);
+        child.wait().expect("nc ends");
+        assert!(
+            matches!(peer.sandbox_attestation(), SandboxAttestation::Unknown(_)),
+            "a peer that has exited must be Unknown: {:?}",
+            peer.sandbox_attestation()
+        );
+    }
+
+    /// (8) A peer under a Seatbelt profile is Sandboxed while it runs and
+    /// Unknown once it has ended: the kernel's first answer is the same for
+    /// both, and only the second question tells them apart.
+    #[tokio::test]
+    async fn an_ended_sandboxed_peer_is_unknown() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("peer.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        // sandbox-exec replaces itself with nc, which keeps the pid.
+        let mut child = std::process::Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-p",
+                "(version 1)(allow default)",
+                "/usr/bin/nc",
+                "-U",
+                "-w",
+                "3",
+            ])
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn nc under a profile");
+        let server = accept(&listener).await;
+        let peer = PeerProcess::of_unix_stream(&server);
+        assert_eq!(peer.pid(), Some(child.id() as i32));
+        assert!(
+            matches!(peer.sandbox_attestation(), SandboxAttestation::Sandboxed(_)),
+            "a running peer under a profile must be Sandboxed: {:?}",
+            peer.sandbox_attestation()
+        );
+        // Without the second function, even a running one is Unknown.
+        let Inner::Unix {
+            uid,
+            pid,
+            audit_token,
+        } = &peer.inner
+        else {
+            panic!("a peer of a Unix socket");
+        };
+        assert!(
+            matches!(
+                super::macos::attest_with(
+                    *uid,
+                    *pid,
+                    audit_token.as_ref(),
+                    &super::macos::Kernel {
+                        check: super::macos::sandbox_check_by_audit_token(),
+                        path_of: None,
+                    },
+                ),
+                SandboxAttestation::Unknown(_)
+            ),
+            "without proc_pidpath_audittoken a sandboxed peer must be Unknown"
+        );
+        child.wait().expect("nc ends");
+        assert!(
+            matches!(peer.sandbox_attestation(), SandboxAttestation::Unknown(_)),
+            "an ended sandboxed peer must be Unknown: {:?}",
+            peer.sandbox_attestation()
+        );
+    }
+
+    /// (3) A token whose pid version is not the live process's (the pid
+    /// passed to another process) is refused, though the pid it carries is
+    /// this live, unsandboxed process's.
+    #[tokio::test]
+    async fn a_token_of_another_pid_version_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("peer.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        let _client = tokio::net::UnixStream::connect(&path).await.expect("connect");
+        let server = accept(&listener).await;
+        let peer = PeerProcess::of_unix_stream(&server);
+        assert_eq!(peer.sandbox_attestation(), SandboxAttestation::Unsandboxed);
+        // `audit_token_to_pidversion` reads the eighth word.
+        let reused = with_token(&peer, |token| token[7] = token[7].wrapping_add(1));
+        assert!(
+            !matches!(
+                reused.sandbox_attestation(),
+                SandboxAttestation::Unsandboxed
+            ),
+            "a token of another pid version must not be attested unsandboxed: {:?}",
+            reused.sandbox_attestation()
+        );
+    }
+
+    /// (6) A token whose pid is not the pid read beside it (another process
+    /// used the connection between the two reads) is refused, even when the
+    /// token names a process outside every sandbox.
+    #[tokio::test]
+    async fn a_token_of_another_pid_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("peer.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        let _client = tokio::net::UnixStream::connect(&path).await.expect("connect");
+        let server = accept(&listener).await;
+        let peer = PeerProcess::of_unix_stream(&server);
+        assert_eq!(peer.sandbox_attestation(), SandboxAttestation::Unsandboxed);
+        // The token stays this live, unsandboxed process's, which the kernel
+        // attests unsandboxed; only the pid read beside it differs.
+        let Inner::Unix {
+            uid,
+            pid,
+            audit_token,
+        } = &peer.inner
+        else {
+            panic!("a peer of a Unix socket: {peer:?}");
+        };
+        let other = PeerProcess {
+            inner: Inner::Unix {
+                uid: *uid,
+                pid: pid.map(|pid| pid + 1),
+                audit_token: *audit_token,
+            },
+        };
+        assert!(
+            matches!(other.sandbox_attestation(), SandboxAttestation::Unknown(_)),
+            "a token of another pid must be refused: {:?}",
+            other.sandbox_attestation()
+        );
+    }
+
+    /// (4) A process under a Seatbelt profile connects, hands the connection
+    /// to its child and exits: the connection, still open, is refused.
+    #[tokio::test]
+    async fn a_connection_a_sandboxed_process_left_to_its_child_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("peer.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        // zsh connects on descriptor 3 itself (`zsocket`), starts a child
+        // that inherits it and exits.
+        let mut connector = std::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", "(version 1)(allow default)", "/bin/zsh", "-c"])
+            .arg("zmodload zsh/net/socket && zsocket -d 3 \"$1\" && { /bin/sleep 10 & } && exit 0")
+            .arg("zsh")
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn the sandboxed connector");
+        let server = accept(&listener).await;
+        let peer = PeerProcess::of_unix_stream(&server);
+        // The connector, or none if it was gone before the read.
+        assert!(
+            peer.pid().is_none_or(|pid| pid == connector.id() as i32),
+            "{peer:?}"
+        );
+        assert!(connector.wait().expect("the connector exits").success());
+        assert!(
+            still_held(&server),
+            "the child must still hold the connection"
+        );
+        assert!(
+            !matches!(peer.sandbox_attestation(), SandboxAttestation::Unsandboxed),
+            "a connection left to a sandboxed child must be refused: {:?}",
+            peer.sandbox_attestation()
+        );
+    }
+
+    /// (5) Without the system function every peer is refused, even this
+    /// unsandboxed process.
+    #[tokio::test]
+    async fn without_the_system_function_every_peer_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("peer.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        let _client = tokio::net::UnixStream::connect(&path).await.expect("connect");
+        let server = accept(&listener).await;
+        let peer = PeerProcess::of_unix_stream(&server);
+        let Inner::Unix {
+            uid,
+            pid,
+            audit_token,
+        } = &peer.inner
+        else {
+            panic!("a peer of a Unix socket");
+        };
+        assert!(
+            super::macos::sandbox_check_by_audit_token().is_some(),
+            "this system has the function (the control)"
+        );
+        assert!(
+            super::macos::proc_pidpath_audittoken().is_some(),
+            "this system has proc_pidpath_audittoken (the control)"
+        );
+        assert!(
+            matches!(
+                super::macos::attest_with(
+                    *uid,
+                    *pid,
+                    audit_token.as_ref(),
+                    &super::macos::Kernel {
+                        check: None,
+                        path_of: super::macos::proc_pidpath_audittoken(),
+                    },
+                ),
+                SandboxAttestation::Unknown(_)
+            ),
+            "without the system function a peer must be refused"
+        );
     }
 }
 
