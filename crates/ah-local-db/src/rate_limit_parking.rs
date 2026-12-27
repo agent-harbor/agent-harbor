@@ -177,6 +177,30 @@ pub struct ParkedRateLimitWait {
     pub wait: ActiveRateLimitWait,
 }
 
+/// The statement [`parked_rate_limit_waits`] runs to find its candidates, with
+/// one `?` placeholder per [`DORMANT_SESSION_STATUSES`] entry: the dormant
+/// sessions that ever recorded a `session_waiting_for_rate_limit_reset`. Only
+/// those can be in a wait-out (a wait is replayed from the session's own log).
+///
+/// The daemon's wake-up worker runs this every few seconds, so it starts from
+/// `idx_session_events_rate_limit_waits`, the partial index of the waits alone,
+/// and reaches each waiting session's row by its key: a pass reads one index
+/// entry per wait ever recorded, and while no session ever waited, only the
+/// empty index. No other session, and no event of any session, is visited.
+/// Public so a plan test can show it (the kind is spelled as the index
+/// predicate spells it).
+pub fn parked_candidates_sql() -> String {
+    let placeholders = vec!["?"; DORMANT_SESSION_STATUSES.len()].join(", ");
+    format!(
+        "SELECT DISTINCT s.id AS id, CAST(s.org_id AS TEXT) AS org_id_text, s.status AS status \
+           FROM session_events e \
+           JOIN sessions s ON s.id = e.session_id \
+          WHERE e.kind = 'session_waiting_for_rate_limit_reset' \
+            AND s.status IN ({placeholders}) \
+          ORDER BY s.id"
+    )
+}
+
 /// Every parked session in the database, across organizations (the daemon's
 /// wake-up worker serves them all, like the scheduled-tasks runner).
 pub async fn parked_rate_limit_waits(
@@ -184,15 +208,7 @@ pub async fn parked_rate_limit_waits(
     codec: DurableAccountEventCodec,
 ) -> Result<Vec<ParkedRateLimitWait>, SessionEventError> {
     let pool = database.pool();
-    let placeholders = vec!["?"; DORMANT_SESSION_STATUSES.len()].join(", ");
-    let sql = portable(
-        pool,
-        &format!(
-            "SELECT id, CAST(org_id AS TEXT) AS org_id_text, status FROM sessions \
-             WHERE status IN ({placeholders}) ORDER BY id"
-        ),
-    )
-    .await?;
+    let sql = portable(pool, &parked_candidates_sql()).await?;
     let mut query = sqlx::query(&sql);
     for status in DORMANT_SESSION_STATUSES {
         query = query.bind(*status);

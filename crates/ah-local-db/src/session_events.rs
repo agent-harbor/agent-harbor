@@ -55,6 +55,34 @@ pub const ACCOUNT_EVENT_KINDS: &[&str] = &[
     "session_account_switched",
 ];
 
+/// [`ACCOUNT_EVENT_KINDS`] as an SQL list of literals (`'a', 'b', ...`), in
+/// that order. The partial index `idx_session_events_account_kinds` (migration
+/// `20261218000200_session_events_account_kinds_index`) lists exactly these
+/// literals, and SQLite uses a partial index only when the query's WHERE clause
+/// contains the predicate's term, so every read of account events spells the
+/// kinds this way rather than binding them as parameters.
+pub fn account_event_kinds_sql() -> String {
+    ACCOUNT_EVENT_KINDS
+        .iter()
+        .map(|kind| format!("'{kind}'"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The statement [`SessionEventStore::read_account_events`] runs, with one `?`
+/// placeholder (the session id). Public so a plan test can show it is answered
+/// by `idx_session_events_account_kinds` and visits none of the session's
+/// other events.
+pub fn account_events_sql() -> String {
+    format!(
+        "SELECT session_id, seq, kind, payload, created_at \
+           FROM session_events \
+          WHERE session_id = ? AND kind IN ({}) \
+          ORDER BY seq ASC",
+        account_event_kinds_sql()
+    )
+}
+
 /// A session event just inserted into `session_events`, as a
 /// [`SessionEventHook`] is told of it.
 #[derive(Debug, Clone, Copy)]
@@ -485,6 +513,28 @@ impl<'a> SessionEventStore<'a> {
             .collect()
     }
 
+    /// The session's account-bearing events ([`ACCOUNT_EVENT_KINDS`]) in order,
+    /// read through `idx_session_events_account_kinds` ([`account_events_sql`]):
+    /// the session's other events, and their payloads, are not visited.
+    pub async fn read_account_events(
+        &self,
+        session_id: &str,
+    ) -> SessionEventResult<Vec<SessionEvent>> {
+        let sql = portable(self.pool, &account_events_sql()).await?;
+        let rows = sqlx::query(&sql).bind(session_id).fetch_all(self.pool).await?;
+        rows.iter()
+            .map(|row| {
+                Ok(SessionEvent {
+                    session_id: row.try_get("session_id")?,
+                    seq: row.try_get("seq")?,
+                    kind: row.try_get("kind")?,
+                    payload: row.try_get("payload")?,
+                    created_at: row.try_get("created_at")?,
+                })
+            })
+            .collect()
+    }
+
     /// The session's events with `after_seq < seq <= through_seq` (no upper
     /// bound when `through_seq` is `None`), in order, the first `limit` of
     /// them (all for `None`): a page of a gap of the session's stream, read
@@ -678,7 +728,10 @@ impl<'a> SessionEventStore<'a> {
         codec: DurableAccountEventCodec,
         session_id: &str,
     ) -> SessionEventResult<AccountLineageReplay> {
-        let rows = self.read_after(session_id, 0).await?;
+        // Only the account-bearing kinds, through their partial index: the
+        // daemon replays dormant sessions' lineages on a timer, and reading
+        // the whole log here cost every such session's full history per pass.
+        let rows = self.read_account_events(session_id).await?;
         let mut replay = AccountLineageReplay::new();
         for row in rows {
             if !ACCOUNT_EVENT_KINDS.contains(&row.kind.as_str()) {
