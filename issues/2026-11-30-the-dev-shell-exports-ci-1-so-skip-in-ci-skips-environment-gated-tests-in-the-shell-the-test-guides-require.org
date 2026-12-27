@@ -63,7 +63,7 @@
 
 * Evidence
 
-  Measured at =7a089ee96= on nixos-ci-bare-001 (Linux), in a fresh clone:
+  Measured at =7a089ee96= on a Linux CI runner, in a fresh clone:
 
   #+begin_example
   $ nix develop --command sh -c 'echo "CI=${CI-unset} CLAUDECODE=${CLAUDECODE-unset} GITHUB_ACTIONS=${GITHUB_ACTIONS-unset}"; env -u CLAUDECODE sh -c "echo inner CI=\${CI-unset}"'

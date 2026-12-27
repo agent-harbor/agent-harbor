@@ -75,5 +75,5 @@
 
 * Related
 
-  - =issues/2026-11-29-the-fleet-daemon-on-the-system-pin-grows-to-14-gb-in-5-hours-and-home-pcs-daemon-sits-above-its-soft-memory-limit.org=:
+  - =issues/2026-11-29-the-fleet-daemon-on-the-system-pin-grows-to-14-gb-in-5-hours-and-a-guarded-daemon-sits-above-its-soft-memory-limit.org=:
     a daemon defect whose fix could not reach the hosts that ran the system pin.

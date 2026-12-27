@@ -2,17 +2,17 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (owners of the listed workspaces and checkouts; routed by agent-upgrades to main-manager)
+  :status: open (owners of the listed workspaces and checkouts; routed by the fleet's upgrade manager to the fleet's manager)
   :recorded: 2026-12-01
-  :observed_in: =fleet-hook-chains --apply --re-anchor --repro ~/.nix-profile/bin/repro --jobs 1= run on 2026-12-01 over the whole of nixos-ci-bare-002, -003, -004, gpu-server-002 and high-mem-server (the departed hook-installer left the pass incomplete; pushes fail without it)
-  :area: =~/dotfiles/bin/fleet-hook-chains=, =repro hooks ensure --vcs --re-anchor= (repro 0.2.35; 0.2.38 on gpu-server-002)
-  :related: gpu-server-001 (not part of this pass, see the end)
+  :observed_in: =fleet-hook-chains --apply --re-anchor --repro ~/.nix-profile/bin/repro --jobs 1= run on 2026-12-01 over the whole of CI hosts 2, 3 and 4, GPU server 2 and the high-memory server (the departed hook-installer left the pass incomplete; pushes fail without it)
+  :area: =~/dotfiles/bin/fleet-hook-chains=, =repro hooks ensure --vcs --re-anchor= (repro 0.2.35; 0.2.38 on GPU server 2)
+  :related: GPU server 1 (not part of this pass, see the end)
   :END:
 
 * Observed
 
-  The pass re-anchored most checkouts (handshake ok): 5486 on bare-002, 5355 on
-  bare-003, 2320 on bare-004, 583 on gpu-server-002, 1290 on high-mem-server.
+  The pass re-anchored most checkouts (handshake ok): 5486 on CI host 2, 5355 on
+  CI host 3, 2320 on CI host 4, 583 on GPU server 2, 1290 on the high-memory server.
   The tool restores a checkout byte for byte when a step fails, so none of the
   checkouts below was left half-changed. Three groups remain; each needs its
   owner, not the pass. Per-host logs: =/tmp/fhc-full-<host>.json= and =.err=.
@@ -30,33 +30,33 @@
 
   | Host | Workspace (under =~=) | Checkouts refused |
   |------+------------------------+-------------------|
-  | bare-002 | =ah/fsa-corpus= | 12 |
-  | bare-002 | =m/fixes/fix-db-backend-cargo-lock-is-stale-against-t= | 92 |
-  | bare-003 | =fix-staging/fix-codetracer-ci-dev-env-does-not-compile-i= | 87 |
-  | bare-004 | =m/fixes/xr-isonim= | 134 |
-  | bare-004 | =m/fixes/fix-window-capture-gates-recorded-blocked-al= | 93 |
-  | bare-004 | =m/fixes/fix-origin-chain-rowchains-signal-is-unclass= | 92 |
-  | bare-004 | =m/fixes/fix-nim-trace-writer-wrapper-drops-a-types-s= | 92 |
-  | bare-004 | =fix-staging/jbr-recording= | 91 |
-  | bare-004 | =pr-triage/prt-ct= (=avm6-workspace=, =obs4-workspace-manifest=) | 4 |
-  | bare-004 | =m/fixes/ro-ws= | 1 |
-  | gpu-server-002 | =m/isonim-forum= | 121 |
-  | gpu-server-002 | =m/vivafolio-release= | 102 |
-  | gpu-server-002 | =m/isonim-mail= | 93 |
-  | gpu-server-002 | =ah/fleet-creds-proxy= | 12 |
-  | gpu-server-002 | =ah/inbound-email= | 11 |
-  | gpu-server-002 | =ah/fleet-creds-lite= | 7 |
-  | gpu-server-002 | =ah/safety-prompts= | 7 |
-  | high-mem-server | =m/push-hooks-snapshot= | 138 |
-  | high-mem-server | =m/reproos= | 127 |
-  | high-mem-server | =m/blocktracer-all-blockchains= | 120 |
-  | high-mem-server | =m/unified-login-and-releases= | 116 |
-  | high-mem-server | =m/blocktracer-determinism= | 111 |
-  | high-mem-server | =m/ct-reprobuild-pin= | 54 |
-  | high-mem-server | =bq2.lzFRQX5f/qualification= (and =workspace=) | 12 (+1) |
-  | high-mem-server | =m/reprobuild-pool-fix= | 7 |
-  | high-mem-server | =bq.9axNxe8A/workspace= | 1 |
-  | high-mem-server | =m/repro-sync= | 1 |
+  | CI host 2 | =ah/fsa-corpus= | 12 |
+  | CI host 2 | =m/fixes/fix-db-backend-cargo-lock-is-stale-against-t= | 92 |
+  | CI host 3 | =fix-staging/fix-codetracer-ci-dev-env-does-not-compile-i= | 87 |
+  | CI host 4 | =m/fixes/xr-isonim= | 134 |
+  | CI host 4 | =m/fixes/fix-window-capture-gates-recorded-blocked-al= | 93 |
+  | CI host 4 | =m/fixes/fix-origin-chain-rowchains-signal-is-unclass= | 92 |
+  | CI host 4 | =m/fixes/fix-nim-trace-writer-wrapper-drops-a-types-s= | 92 |
+  | CI host 4 | =fix-staging/jbr-recording= | 91 |
+  | CI host 4 | =pr-triage/prt-ct= (=avm6-workspace=, =obs4-workspace-manifest=) | 4 |
+  | CI host 4 | =m/fixes/ro-ws= | 1 |
+  | GPU server 2 | =m/isonim-forum= | 121 |
+  | GPU server 2 | =m/vivafolio-release= | 102 |
+  | GPU server 2 | =m/isonim-mail= | 93 |
+  | GPU server 2 | =ah/fleet-creds-proxy= | 12 |
+  | GPU server 2 | =ah/inbound-email= | 11 |
+  | GPU server 2 | =ah/fleet-creds-lite= | 7 |
+  | GPU server 2 | =ah/safety-prompts= | 7 |
+  | high-memory server | =m/push-hooks-snapshot= | 138 |
+  | high-memory server | =m/reproos= | 127 |
+  | high-memory server | =m/blocktracer-all-blockchains= | 120 |
+  | high-memory server | =m/unified-login-and-releases= | 116 |
+  | high-memory server | =m/blocktracer-determinism= | 111 |
+  | high-memory server | =m/ct-reprobuild-pin= | 54 |
+  | high-memory server | =bq2.lzFRQX5f/qualification= (and =workspace=) | 12 (+1) |
+  | high-memory server | =m/reprobuild-pool-fix= | 7 |
+  | high-memory server | =bq.9axNxe8A/workspace= | 1 |
+  | high-memory server | =m/repro-sync= | 1 |
 
   The counts are the tool's per-line output and can be off by a few. Workspaces
   whose directory is a scratch name (=bq.*=) may be abandoned and better
@@ -74,16 +74,16 @@
 
   | Host | Checkout (under =~=) | Stage | Files |
   |------+-----------------------+-------+-------|
-  | bare-003 | =m/fixes/fix-reprobuild-test-adapters-has-no-downstre= and its =reprobuild= | pre-commit | =.git/hooks/pre-commit= and =pre-commit.repro-local= (also =pre-commit.legacy=, =pre-commit.repro-managed= present) |
-  | gpu-server-002 | =m/dev=, =m/dev/reprobuild=, =m/dev/codetracer-launcher= | pre-push | =m/dev/.repo/project-objects/{reprobuild,codetracer-launcher}.git/hooks/pre-push= (user-owned) and its preserved copy |
-  | high-mem-server | =m/dev/agent-harbor/platform=, and the =platform= checkouts under =m/infra-golden-fix/ah/agent-harbor=, =m/infra-gosti-rollout/ah/agent-harbor=, =m/infra-m3-alerts/ah/agent-harbor=, =m/infra-sigpipe/ah/agent-harbor= | pre-commit | =.git/hooks/pre-commit= (for =m/dev/agent-harbor/platform= under =.git/modules/platform/hooks/=), user-owned |
+  | CI host 3 | =m/fixes/fix-reprobuild-test-adapters-has-no-downstre= and its =reprobuild= | pre-commit | =.git/hooks/pre-commit= and =pre-commit.repro-local= (also =pre-commit.legacy=, =pre-commit.repro-managed= present) |
+  | GPU server 2 | =m/dev=, =m/dev/reprobuild=, =m/dev/codetracer-launcher= | pre-push | =m/dev/.repo/project-objects/{reprobuild,codetracer-launcher}.git/hooks/pre-push= (user-owned) and its preserved copy |
+  | high-memory server | =m/dev/agent-harbor/platform=, and the =platform= checkouts under =m/infra-golden-fix/ah/agent-harbor=, =m/infra-gosti-rollout/ah/agent-harbor=, =m/infra-<host>-alerts/ah/agent-harbor=, =m/infra-sigpipe/ah/agent-harbor= | pre-commit | =.git/hooks/pre-commit= (for =m/dev/agent-harbor/platform= under =.git/modules/platform/hooks/=), user-owned |
 
-  On high-mem-server the five show =exit 0; repro hooks ensure: exit 1=: the
+  On the high-memory server the five show =exit 0; repro hooks ensure: exit 1=: the
   prek step passed and the repro step refused.
 
 * 3. One vanished directory
 
-  bare-002 =m/promo/promo-codetracer-native-backend/codetracer-visual-replay=:
+  CI host 2 =m/promo/promo-codetracer-native-backend/codetracer-visual-replay=:
   the prek install failed because the directory no longer exists; hooks were
   restored. *Fix:* the owner removes the stale worktree registration (or
   restores the directory). Nothing for the tool.
@@ -91,9 +91,9 @@
 * Also left alone
 
   - Prek-only checkouts (their own =pre-commit= hook, "left for its owner"),
-    exit 0: about 10 on bare-003, 62 on bare-004, 37 on gpu-server-002, 101 on
-    high-mem-server, a few on bare-002. They have no repro hook to re-anchor.
-  - high-mem-server =~/ah/dev/agent-harbor=: legacy 'repo-workspaces-managed'
+    exit 0: about 10 on CI host 3, 62 on CI host 4, 37 on GPU server 2, 101 on
+    the high-memory server, a few on CI host 2. They have no repro hook to re-anchor.
+  - the high-memory server =~/ah/dev/agent-harbor=: legacy 'repo-workspaces-managed'
     hooks, left as instructed (files: =post-commit=,
     =post-commit.repo-workspaces-managed=, =pre-auto-gc=, =pre-commit=,
     =pre-push=, =pre-push.legacy=, =pre-push.repo-workspaces-managed=). The tool
@@ -101,20 +101,20 @@
     that omit it; hidden directories and checkouts directly under =$HOME= were
     probably not covered on that host.
   - Skipped because a push or commit was running, retried once on 2026-12-01:
-    re-anchored now: bare-003 =ah/fixes/hub-ha-legacy= and its =reprobuild-pm=,
-    high-mem-server =ah/fixes/saas-connectors-hm=. Still skipped (a push
-    running again): bare-003 =ah=, =ah/fixes/rxc-sites=, =ah/fixes/tui-session-run=;
-    gpu-server-002 =ah/fixes/rxc-bt=, =ah/fixes/rxc-ct=; high-mem-server
+    re-anchored now: CI host 3 =ah/fixes/hub-ha-legacy= and its =reprobuild-pm=,
+    the high-memory server =ah/fixes/saas-connectors-<host>=. Still skipped (a push
+    running again): CI host 3 =ah=, =ah/fixes/rxc-sites=, =ah/fixes/tui-session-run=;
+    GPU server 2 =ah/fixes/rxc-bt=, =ah/fixes/rxc-ct=; the high-memory server
     =ah/call-surfaces-ws= and =ah/call-surfaces-ws/agent-harbor=. Not retried:
-    gpu-server-002 =m/isonim-forum/verno= (mid-commit, left as instructed). The
+    GPU server 2 =m/isonim-forum/verno= (mid-commit, left as instructed). The
     skipped ones are live sessions' checkouts; re-run the tool on them when
     their pushes are done.
-  - gpu-server-001: stopped after 2 of 9 checkouts (the PATH =repro= there is
+  - GPU server 1: stopped after 2 of 9 checkouts (the PATH =repro= there is
     0.2.19, whose hook contract the handshake rejects); it needs the
-    system/home switch agent-upgrades is routing.
+    system/home switch the fleet's upgrade manager is routing.
 
 * Host condition
 
-  gpu-server-002's =/home= is 94% full (866 GB, 60 GB free) at the end of the
+  GPU server 2's =/home= is 94% full (866 GB, 60 GB free) at the end of the
   pass. The pass writes only hook files, so it did not cause this; it needs an
   owner who can free space before a build or a snapshot-heavy job lands there.

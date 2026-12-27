@@ -23,17 +23,34 @@ run alone:
   while the detail reads =state="ended"=. Seen in 1 of 3 full runs at a clean 050432fe8e.
 
 * Expected
-Each channel shows a Dormant session's state the way the detail does (Session-Activity-States.md,
-NI-OD5). The disagreement is always the list projection lagging the detail for one row, so the
-list appears to be read before the projection of that row's last status write has landed; the
-tests compare the two without waiting for the projection.
+The list, the detail and the inbox show the values each case's rule sets
+([[file:../specs/Session-Activity-States.md][Session-Activity-States.md]]):
 
-* Suggested direction
-Make the tests wait for the list projection of the status they wrote (or read it through the
-same consistency point as the detail), and check whether a real list request can observe the
-same lag.
+- § A question outlives its agent (the NI-M3 test): a session whose agent stopped, was lost or
+  exited on an open question waits until it is answered or dismissed: =awaiting_input= true and
+  =waiting_on_operator= in the list and the detail, and an inbox item.
+- § A stop or a lost execution does not end a session (NI-OD5): a turn end's wait survives a stop
+  or a lost execution, and a stopped session with no open wait reads =stopped= (an interrupted one
+  =interrupted=), never =ended=. Its control: a session whose work ended (=completed=) reads =ended=
+  with no wait.
+- § How an execution ends (the NI-M7 (2) test): a crash with a reported exit status and an open
+  wait keeps that wait and its =failure_reason=
+  (="agent exited with status 1"=) in the list and the detail. Its controls: a =failed= session
+  carries the reason and reads =ended=, and a =completed= one carries none.
 
-* Additional evidence, 2026-11-21 (=bb7cbe3a2c=, Linux)
+* Evidence
+
+** Cause (a hypothesis, not established)
+
+  The tests read the list and the inbox once for all cases, then the detail once per case
+  (=sessions_tests.rs:5355= to =5398= at =884200ca67=), and compare each with the case's expected
+  values. A differing value shows a discrepancy, not its cause. One hypothesis is that the list is
+  read before the projection of the row's last status write has landed. It does not explain the
+  2026-12-09 full run below, where all three channels agreed on the wrong value, and two failing
+  cases are the terminal controls (=turn-ended-then-completed=, =turn-ended-then-failed=), not
+  Dormant sessions. Timing or a shared stale input remain possible.
+
+** Additional evidence, 2026-11-21 (=bb7cbe3a2c=, Linux)
 
   =handlers::sessions::tests::test_ni_od5_a_stopped_or_interrupted_session_waits_or_shows_its_status_in_every_channel=
   failed once in a review's full =ah-rest-server --lib=
@@ -43,7 +60,7 @@ same lag.
   projection lacks the status the detail has, this issue's symptom. Run alone at
   =bb7cbe3a2c= it passes (1 of 1).
 
-* Additional evidence, 2026-12-09 (=agents= at =dd4bdf3a3be0=, Linux, nixos-ci-bare-002)
+** Additional evidence, 2026-12-09 (=agents= at =dd4bdf3a3be0=, Linux)
 
   =handlers::sessions::tests::test_ni_m3_a_session_stopped_on_a_question_waits_in_every_channel=
   fails run alone too, not only in a full run under load. An A/B of the test alone
@@ -58,7 +75,26 @@ same lag.
   =asked-then-stopped= case read not waiting in the list, the detail and the inbox alike,
   where the test expects a wait.
 
-* Additional evidence, 2026-12-28 (=agents= at =4450a9fa9d= and =1cf7bbfe42=, Linux)
+** Additional evidence, 2026-12-26 (=agents= at =884200ca67= with unrelated uncommitted changes, Linux)
+
+  Seen. Two tests of this family failed, each in 1 of 3 full =ah-rest-server --lib= runs
+  (=cargo nextest run --profile single=; one run one test at a time, two with
+  =--test-threads=4=), and passed in the other two:
+
+  - =handlers::sessions::tests::test_ni_m7_2_a_crash_keeps_its_wait_and_its_failure_reason_in_every_channel=
+    (=sessions_tests.rs:5974=, the list's =failure_reason=): for the =turn-ended-then-failed=
+    case the list's =failure_reason= is none while the detail's is ="agent exited with status 1"=
+    (paraphrased from the test's report).
+  - =handlers::sessions::tests::test_ni_m3_a_session_stopped_on_a_question_waits_in_every_channel=
+    (=sessions_tests.rs:5525=, the list's =awaiting_input=): for the =asked-then-stopped= case
+    the list is not waiting and reads =stopped=, while the detail is waiting on the operator,
+    and the inbox has no item (paraphrased from the test's report).
+
+  The uncommitted changes of those runs are to the session search, its authorization and the
+  workspace index; none touches =handlers/sessions.rs=, =handlers/sessions_tests.rs= or the
+  session list projection.
+
+** Additional evidence, 2026-12-28 (=agents= at =4450a9fa9d= and =1cf7bbfe42=, Linux)
 
   The =handlers::sessions::tests= group (109 and 111 tests, under the load of other builds),
   20 runs on each commit, in alternating tens. Both commits show the same faults, so the
@@ -80,3 +116,13 @@ same lag.
   wait of a session that asked and then stopped is not recorded, or is overwritten, in some
   orders of the event upload and the last status write. That is a reading of the results;
   the order has not been traced.
+
+* Suggested direction
+If a lag is established, make the tests wait for the list projection of the status they wrote
+(or read it through the same consistency point as the detail), and check whether a real list
+request can observe the same lag.
+
+* Related
+
+  - [[file:../specs/Session-Activity-States.md][Session Activity States]]:
+    the three sections named under =* Expected=.

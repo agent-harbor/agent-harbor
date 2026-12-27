@@ -2,16 +2,16 @@
 
 * Issue
   :PROPERTIES:
-  :status: fixed (2026-11-03, LU-M1; the PATH part of the identity remains, see Remaining gap)
+  :status: open (regressed 2026-12-19 at 0.6.28; see the dated entry)
   :recorded: 2026-11-03
-  :observed_in: fleet pin 7521d7f30 (ah 0.6.16 release) handing over to a debug build of agents 2abe08905, in an isolated AH_HOME on nixos-ci-bare-003
+  :observed_in: agent-harbor @ 7521d7f30 (a pinned release, ah 0.6.16) handing over to a debug build of agents 2abe08905, in an isolated AH_HOME on a Linux CI host
   :area: crates/ah-cli/src/daemon/upgrade.rs (spawn_activation_successor), crates/ah-cli/src/daemon/runtime.rs (DaemonPidFile.version), crates/ah-tui/src/record.rs (daemon_spawn_args_for_recording), crates/ah-server/src/client.rs (payload version policy)
   :related: [[file:2026-10-31-a-daemon-restart-marks-a-running-interactive-session-stopped.org][2026-10-31-a-daemon-restart-marks-a-running-interactive-session-stopped]], [[file:2026-11-02-an-agent-session-keeps-calling-the-ah-it-was-launched-with-after-the-host-upgrades.org][2026-11-02-an-agent-session-keeps-calling-the-ah-it-was-launched-with-after-the-host-upgrades]]
   :END:
 
 * Observed
 
-  Two interactive =ah claude= sessions ran on the fleet-pin daemon.
+  Two interactive =ah claude= sessions ran on the pinned release's daemon.
   =ah daemon activate-installed-version --installed-version-dir /tmp/ahlu/iv-new
   --storage-mode external-immutable= (the new build) completed in 1.5 s: the
   successor served, the predecessor exited, both sessions kept running and
@@ -42,7 +42,7 @@
   terminating and respawning daemon pid=2517878 pid_version=0.6.16 expected_version=0.6.16-dev|bin:/nix/store/03fb...
   #+end_example
 
-  The dotfiles milestone =2026-10-16-Fleet-Agent-Credentials-via-Agent-Harbor=
+  A dotfiles milestone (agent credentials through Agent Harbor)
   records the same symptom on macOS after a hand-over: "the first launch
   afterwards respawned it ... the same binary, recorded under a different
   identity".
@@ -70,7 +70,7 @@
 
 * Evidence
 
-  /tmp/ahlu/evidence on nixos-ci-bare-003 (lab, not kept): H-launch.log,
+  /tmp/ahlu/evidence on the Linux CI host (lab, not kept): H-launch.log,
   G-launch.log, obs-T2-*.txt, T6-activate.out.
 
 * Fix (LU-M1)
@@ -86,7 +86,7 @@
   =successor_behind_a_wrapper_publishes_the_identity_its_clients_compute=
   (the Nix wrapper shape), and =assert_publishes_this_builds_identity= in
   every successful hand-over test. Verified end to end in the lab: the same
-  fleet-pin → fixed-build hand-over followed by an =ah claude= launch of the
+  pinned-release → fixed-build hand-over followed by an =ah claude= launch of the
   fixed build kept the successor (pid unchanged) and the live session
   =running=.
 
@@ -98,3 +98,45 @@
   specs/Live-Upgrades.md OD-18 decided both fixes (LU-M2); until they land, run
   =ah server activate-installed-version= from a shell with the same =PATH=
   as the sessions'.
+
+* Related
+
+  - =issues/2026-11-03-a-launch-whose-path-resolves-other-host-tools-replaces-the-running-daemon-of-the-same-build.org=
+  - =specs/Live-Upgrades.md=, =specs/Daemon-Hot-Upgrades.md=
+
+* 2026-12-19: regressed at 0.6.28, and a hot upgrade can be evicted repeatedly
+
+  On one Linux host, at agent-harbor @ ad7f46c390, a 0.6.28 =ah= client
+  terminated and respawned a running 0.6.28 daemon from the same store path
+  twice on 2026-12-19 (06:28:56 and 11:16:17 UTC), logging:
+
+  : live daemon PID file belongs to a different payload version; terminating and respawning daemon
+
+  At 11:16:17 the daemon ran as =bin/ah= and the client as
+  =bin/.ah-wrapped=, and their runtime tools were the same. The evicted
+  daemon was a hot-upgrade relaunch
+  (=bin/ah … server start --no-access-point-loop --daemon-child --upgrade-from …=).
+  At 06:28:56 the launcher names differed the same way (=bin/ah=,
+  =server start=, against =bin/.ah-wrapped=, =daemon serve=). The hot-upgrade
+  path relaunches the daemon as =bin/ah=
+  (=crates/ah-cli/src/daemon/upgrade_overlap.rs=, =spawn_activation_successor=
+  starts =successor.daemon_bin= with =server start --daemon-child
+  --upgrade-from=), so the next =bin/.ah-wrapped= client evicts it: a hot
+  upgrade followed by an eviction, which can repeat with no version change
+  (inferred: the two evictions observed were about five hours apart).
+
+  Expected: =specs/Live-Upgrades.md= § Daemon identity (LU-M1), "One
+  package, whichever side of the wrapper", specifies that with no build
+  current a strict client keeps a daemon of the package it would start
+  (=KeepSamePackage=), whether that daemon was started through =bin/ah= or
+  =bin/.ah-wrapped=. That rule applies on Linux with no build current, and
+  only when the client's spawn environment names a runtime root (=AH_RUNTIME_ROOT=;
+  "A client whose spawn environment names no runtime root never matches"). So either the
+  LU-M1 fix has regressed or one of its conditions did not hold (a client
+  started by =systemd-run= may lack the variable); which was not recorded. Where in =runs_this_package= or the identity comparison the
+  launcher difference re-keys the identity is not established by reading.
+  Tests: a client run as the wrapper keeps a daemon started as the binary,
+  and the reverse; a hot upgrade followed by a wrapper client keeps the
+  relaunched daemon. The runtime-tools half of the same day's evictions is
+  in the 2026-12-19 entry of
+  =issues/2026-11-03-a-launch-whose-path-resolves-other-host-tools-replaces-the-running-daemon-of-the-same-build.org=.

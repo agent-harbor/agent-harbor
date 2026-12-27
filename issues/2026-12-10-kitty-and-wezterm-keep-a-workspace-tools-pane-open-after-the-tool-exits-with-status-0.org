@@ -56,7 +56,6 @@
 
 * Related
   - =issues/2026-12-10-kitty-open-window-runs-no-init-command-and-drops-env-and-focus-false-so-a-new-kitty-tab-gets-only-a-shell.org=
-  - =issues/2026-12-10-tmux-md-workspace-tool-script-uses-remain-on-exit-failed-and-ah-id-tool-window-names-that-the-adapter-does-not.org=
   - =issues/2026-12-10-wezterm-open-window-types-its-command-into-the-default-shell-and-drops-the-windows-environment.org=
     (WezTerm's =open_window= typing its init command into a default shell)
 

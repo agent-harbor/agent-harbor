@@ -43,7 +43,25 @@
   printed the error above. That file is unchanged on origin/agents
   e6e5ebacd2.
 
+  Still so on 2026-12-26: =ah= 0.6.25-dev prints the same error, and at
+  b2afeb3367ee =ISSUE_STATUS_VALUES= (=crates/ah-cli/src/lint/rules.rs:1057=)
+  has the same three values. Both readers of the status use it: the property
+  drawer (=:1433=) and the older header table (=:1697=). Each takes the first
+  token of the value and compares it with the list. Newer code knows the state:
+  =WorkspaceIssueStatus= (=crates/ah-rest-api-contract/src/workspace_index.rs:20=)
+  has =Provisional=, and the workspace index counts it as live. In =issues/= at
+  that commit 1070 records are =provisional=; 7 of them have no
+  =* Confirmation= section, which the rule for that section would refuse.
+
 * Suggested direction
+
+  The linter follows the specification, not the other way round. The state has
+  rules of its own (it is not confirmable, it requires =* Confirmation=, and it
+  has its own transitions), the guide and the newer code are built on it, and
+  the records use it. Removing it would leave a finding made by reading with
+  =open=, which says that someone saw the defect happen, or =filed=, which says
+  that nobody has investigated it. Issue-Files.md already plans the change
+  (§ "The =provisional= state" under its planned changes).
 
   Add =provisional= to =ISSUE_STATUS_VALUES= and to the admitted-values test
   beside it, and check whatever else the linter requires of a provisional

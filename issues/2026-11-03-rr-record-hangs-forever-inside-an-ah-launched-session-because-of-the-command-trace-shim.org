@@ -4,13 +4,13 @@
   :PROPERTIES:
   :status: open
   :recorded: 2026-11-03
-  :observed_in: agent-harbor @ 7611e7b66 (agents); session shim from =/nix/store/03fbvq7y0pg04155zkjp86z5sa1khram-agent-harbor-cli-0.6.16/lib/libah_command_trace_shim.so=; rr 5.9.0 (codetracer-native-backend soft build) and stock nixpkgs rr 5.9.0; high-mem-server (Linux 6.18, Xeon E5-2650)
-  :area: crates/ah-command-trace-shim (the LD_PRELOAD shim), the =AH_CMDTRACE_SOCKET= handshake; affects CodeTracer's rr backend (=ct record --backend rr=) run by any fleet agent
+  :observed_in: agent-harbor @ 7611e7b66 (agents); session shim from =/nix/store/03fbvq7y0pg04155zkjp86z5sa1khram-agent-harbor-cli-0.6.16/lib/libah_command_trace_shim.so=; rr 5.9.0 (codetracer-native-backend soft build) and stock nixpkgs rr 5.9.0; a Linux host (Linux 6.18, Xeon E5-2650)
+  :area: crates/ah-command-trace-shim (the LD_PRELOAD shim), the =AH_CMDTRACE_SOCKET= handshake; affects CodeTracer's rr backend (=ct record --backend rr=) run by any agent inside an Agent Harbor session
   :END:
 
 * Observed
 
-  A fleet agent launched through =ai --ah-lite= (i.e. =ah claude ...=) runs every
+  An agent launched through =ah claude ...= runs every
   tool command with =LD_PRELOAD=libah_command_trace_shim.so= and a live
   =AH_CMDTRACE_SOCKET=. In that environment =rr record <anything>= never
   finishes: no output, no trace beyond =cpu_lock=, and one inner =rr= process
@@ -32,10 +32,10 @@
 
 * Why it matters
 
-  CodeTracer's rr backend is the obvious post-mortem tool for fleet bugs, and
+  CodeTracer's rr backend is the obvious post-mortem tool for agent bugs, and
   the agents that would use it all run inside ah sessions. Today the first
-  =ct record --backend rr= an agent tries hangs silently, and ah-lite's
-  anti-halt reaper then kills it after 5 minutes with exit 130 — which reads as
+  =ct record --backend rr= an agent tries hangs silently, and the anti-halt
+  reaper of the wrapper that launched the session then kills it after 5 minutes with exit 130 — which reads as
   a CodeTracer failure.
 
 * Reproducer
@@ -70,8 +70,8 @@
   Not only ptrace recorders: a =repro= (reprobuild 0.2.19) build run from a
   Claude Code session under agent-harbor-cli 0.6.16 spun one engine child,
   =__repro-extract-interface=, at 100% CPU for over 30 minutes (state R,
-  ~1690 s CPU) until killed, in codetracer-wasm-recorder's promotion
-  stabilisation on nixos-ci-bare-003. Inside the engine, =LD_PRELOAD= was
+  ~1690 s CPU) until killed, while stabilising a CodeTracer
+  recorder repository on a first Linux CI host. Inside the engine, =LD_PRELOAD= was
   reprobuild's monitor shim plus =libah_command_trace_shim.so=, with a live
   =AH_CMDTRACE_SOCKET= (the socket was listening, owned by the running
   session).
@@ -96,9 +96,9 @@
 
 * 2026-11-07 (later): where it spins -- =ld_preload::later_copy_original=, after a successful connect
 
-  A second, independent hit, while A13 of the ReproOS add-on campaign was
-  running VM gates from a Claude Code session under agent-harbor-cli 0.6.16
-  on nixos-ci-bare-002: each gate's =deploy-agent compile-profile= ran its
+  A second, independent hit, while VM gates were running from a Claude Code
+  session under agent-harbor-cli 0.6.16 on a second Linux CI host: each
+  gate's =deploy-agent compile-profile= ran its
   =__repro-compile-profile= child at ~72% CPU for 85+ minutes with no output
   until killed (reprobuild engines at =dd378b56f1= and =6a18bf8fcb=; the
   first had run the same gates green before the session carried the shim).
@@ -144,7 +144,7 @@
 
   Shim =/nix/store/b4w23maa0xx1ais71xaqypr2bsr0lbc4-agent-harbor-cli-0.6.17/lib/libah_command_trace_shim.so=,
   reprobuild 0.2.19 (=/nix/store/s3izn8451fa3frnf5nrvz8688rma4ypc-reprobuild-0.2.19=),
-  nixos-ci-bare-003, from a Claude Code session. =repro lock refresh= in a
+  the first Linux CI host, from a Claude Code session. =repro lock refresh= in a
   =codetracer-flow-recorder= checkout never finished: its
   =__repro-extract-interface= child (=LD_PRELOAD= = reprobuild's monitor shim,
   then this shim) spun three times for 15, 28 and 43 CPU-minutes, its
@@ -159,7 +159,7 @@
 
 * 2026-11-09: under the 0.6.17 shim, rr replay fails, and a recording made under the shim does not replay without it
 
-  Observed on nixos-ci-bare-002 (Intel i9-13900K) from a session whose
+  Observed on the second Linux CI host (Intel i9-13900K) from a session whose
   =LD_PRELOAD= carries =/nix/store/cf2j2y9cddn4z95vhmz24h091is79qn3-agent-harbor-cli-0.6.17/lib/libah_command_trace_shim.so=,
   while re-grading CodeTracer's mutation harnesses (codetracer =agents= at =1471ea29b=
   plus test-only changes). With both nixpkgs' rr 5.9.0 and the
@@ -182,3 +182,103 @@
   had been made earlier under the shim: replaying that recording without
   the shim fails at the same point. So a recording taken inside an agent
   session is not portable to an ordinary replay.
+
+* Related
+
+  - =specs/Command-Execution-Tracing.md=
+
+* 2026-12-02: the same hang in the negative controls of a profile-compile test
+
+  Two occurrences on one NixOS workstation (Linux 6.12, x86_64), on
+  2026-11-29/30 and 2026-12-02, both in a dotfiles repository's end-to-end
+  test of its reprobuild pin, started from a Claude Code tool call that
+  =ah-command-relay= runs with the 0.6.17 shim in =LD_PRELOAD=. The test's
+  negative controls build reprobuild v0.2.12 and v0.2.18 for Linux and
+  compile a home profile (=home.nim=) with each under =env -i=. Both are
+  expected to fail that compile within seconds (v0.2.12 with "undeclared
+  identifier: 'stow'", v0.2.18 with "cannot classify package 'util-linux'").
+  The test bounds each compile at 900 s. Both controls hit the bound:
+
+  #+begin_example
+  not ok - negative control (the v0.2.12 pin) hung instead of failing its compile: [compile-timeout] v0.2.12's Linux build did not finish compiling home.nim within 900 s (exit 124; killed 2 leftover process(es)); the env -i run still carried LD_PRELOAD=…/libah_command_trace_shim.so, injected by this host: ...
+  not ok - negative control (the v0.2.18 pin) hung instead of failing its compile: [compile-timeout] v0.2.18's Linux build did not finish compiling home.nim within 900 s (exit 124; killed 2 leftover process(es)); the env -i run still carried LD_PRELOAD=…/libah_command_trace_shim.so ...
+  FAIL: 6 check(s) failed
+  #+end_example
+
+  Every positive check passed in the same run (60 ok), including the compile
+  of the same =home.nim= with the current reprobuild build. A rerun in a
+  fresh =systemd-run --user= environment avoided the hang (its output was not
+  kept). On a second Linux host (Arch Linux), with =LD_PRELOAD= unset, the
+  same test passed in full: 66 ok, including both negative controls. That
+  the shim is present under =env -i= is not the defect:
+  =specs/Command-Execution-Tracing.md= § 8 "Propagation Cannot Be Escaped"
+  requires it. At the time the attribution to the shim was inferred (the
+  passing run was on another host, and nothing named the leftover
+  processes); the 2026-12-18 entry below demonstrates it. This entry was
+  first recorded as a separate provisional record and is merged here.
+
+* 2026-12-18: still present in 0.6.26, in a child started with =env -i= through an explicit loader
+
+  Observed with agent-harbor @ a8db5052db (ah 0.6.26, Linux x86_64). Inside
+  a session (command tracing on, no exec veto), a test starts a prebuilt
+  Reprobuild 0.2.12 release with a cleared environment:
+
+  #+begin_example
+  timeout -k 30 1200 env -i HOME=<tmp>/home REPRO_HOME_STATE_DIR=<tmp>/state … \
+    <release>/bin/reprobuild __repro-compile-profile --profile <tmp>/profile/home.nim …
+  #+end_example
+
+  The release's launcher runs its program through the bundled dynamic loader
+  (=<release>/lib/ld-linux-x86-64.so.2 --library-path …=), which runs
+  =/bin/sh=. The innermost process stays runnable (state R, no wait channel)
+  and never reaches =main=. A backtrace of it (gdb started as its ancestor,
+  attached after 420 s) shows a single thread inside the shim's constructor:
+
+  #+begin_example
+  #0  __stackable_dispatch_connect ()                                  libah_command_trace_shim.so
+  #1  <ah_command_trace_client::io_trait::StandardIO as SocketIO>::connect ()
+  #2  ah_command_trace_client::CommandTraceClient<IO>::connect ()
+  #3  ah_command_trace_shim::platform::linux::initialize_shim (the Rust constructor)
+  #4  call_init ()                                                     ld-linux-x86-64.so.2
+  #5  _dl_init ()
+  #6  _dl_start_user ()
+  #+end_example
+
+  As in the 2026-11-07 entries, two stackable-hooks shims are mapped: the
+  release's own =librepro_monitor_shim.so= (which also hooks =connect=),
+  loaded first, and =libah_command_trace_shim.so=. After =env -i= the
+  child's environment held only the variables the test set plus the two the
+  shim puts back (=AH_CMDTRACE_SOCKET= and =LD_PRELOAD=).
+  =AH_CMDTRACE_DISABLE_AUTO_PROPAGATION= was not set. The test hangs past both
+  a 900 s and an 1800 s limit. With that variable set for the child, the
+  same test completes (66 checks pass, 1350 s).
+
+  This is the test of the 2026-12-02 entry above (a reprobuild v0.2.12
+  profile compile of =home.nim= under =env -i=, bounded at 900 s). The two
+  arms and the backtrace here confirm what that entry could only infer: the
+  hang is the shim's, and it is this record's spin. New here: the trigger is
+  a child started with =env -i= through an explicit loader, not only
+  =rr record=. Expected: =specs/Command-Execution-Tracing.md= § 8
+  "Propagation Cannot Be Escaped" puts the shim into such a child, and the
+  same spec's § Goals ("Fail open: when tracing infrastructure is
+  unavailable, the developer workload must continue uninterrupted") and
+  § 2 "Fail-Open Connection Strategy" (the shim connects lazily, makes one
+  handshake, and on failure enters the =Error= state, in which all hooks are
+  no-ops) say what it does there. A constructor that loops in the connect
+  dispatch diverges from § 2: the child must finish, or fail, as it would
+  untraced.
+
+  Inferred, not measured: the constructor connects to the trace socket
+  through the stackable-hooks =connect= dispatch while both stacked shims
+  are still being initialised by =_dl_init=, and the dispatch loops without
+  a system call. Whether the second shim is required is untested: a child
+  that preloads only the command-trace shim has not been tried.
+
+  Suggested test: preload a second stackable-hooks shim that hooks =connect=
+  ahead of the command-trace shim, start a child through =env -i=, and
+  require it to exit within a bound. Add a variant with the command-trace
+  shim alone, to tell whether the second shim is needed. Fix direction as
+  above: the constructor should not call through the dispatch (connect
+  lazily on the first traced event, or use the raw system call for the
+  shim's own socket), and the dispatch should fail rather than loop when
+  entered before its stack is initialised.
