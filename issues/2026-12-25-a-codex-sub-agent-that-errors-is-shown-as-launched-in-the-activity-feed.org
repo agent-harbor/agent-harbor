@@ -1,0 +1,92 @@
+#+TITLE: A Codex sub-agent that reports an error is shown as "Launched" (never reported) in the activity feed, and its error is lost from the row
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 715daf468d
+  :area: assets/activity-presentation.json, webui/shared/src/lib/activity-presentation.ts
+  :observed_with: a =codex_all_events= recording whose sub-agent errored
+  :owner: the activity feed presentation (both UIs)
+  :spec: [[file:../specs/Activity-Feed-Presentation.md][Activity-Feed-Presentation.md]] (AFP-AREQ1, AFP-AREQ3b, AFP-AREQ5)
+  :END:
+
+* Observed
+
+  Codex tells the parent how a sub-agent ended with a thought:
+
+  #+begin_example
+  Sub-agent <id> completed:
+  <its report>
+  #+end_example
+
+  or, when it failed:
+
+  #+begin_example
+  Sub-agent <id> errored:
+  stream disconnected before completion: ...
+  #+end_example
+
+  The sub-agent completion rules know only the first form
+  (=^Sub-agent (\S+) completed:\s*=, by agent id). A sub-agent that errored
+  therefore gets no =doneAt=, and its row reads =Launched= ("a sub-agent that
+  never reported") in a finished session. The error it did report is not on
+  the row at all.
+
+  Seen in a =codex_all_events= recording whose test-writing sub-agent
+  errored: =afp_areq3b= ("a sub-agent of the recordings is one row") expects
+  =Done (…)= and gets =Launched=. (That recording's sub-agent errored for a
+  reason outside the feed; the feed's handling of the error is this issue.)
+
+  Today's WebUI suite does not hit the case. That recording is not one of the
+  four the suite runs over today, and none of those four has a sub-agent that
+  errors (observed). No WebUI test or fixture holds the
+  =Sub-agent <id> errored:= form (source, at 715daf468d). The one test in the
+  repository that holds it is the Codex session watcher's, which checks that
+  the watcher turns Codex's =errored= status into that message
+  (=crates/ah-agents/src/session_watchers/codex.rs= L3893-3894).
+
+* Expected
+
+  A sub-agent that reported an error is a failed row: =Failed (…)= or the
+  error's first line, as =describeSubagent= already does for a failed spawn,
+  with the error text as the row's report, so it can be expanded
+  (AFP-AREQ1). =Launched= stays for a sub-agent that truly never reported.
+  AFP-AREQ5 adopts "a failure on its own red row" and a sub-agent row that
+  "ends in a =Done (…)= summary".
+
+  A completion rule for the =errored:= form (the same id match, marking the
+  result as failed), with a presentation test over a recording or fixture in
+  which a Codex sub-agent errors.
+
+* Evidence
+
+  The recording and the failing run are not attached; the recording was made
+  fresh and is not in the repository. Source lines, read at 715daf468d:
+
+  - =assets/activity-presentation.json= L149: =subagents.completions= has two
+    rules: a =thought= matching =^Sub-agent (\S+) completed:\s*= by =agentId=,
+    and a =user_input= =<task-notification>= by =callId=. Neither matches
+    =Sub-agent <id> errored:=.
+  - =webui/shared/src/lib/activity-presentation.ts= L625 (=mergeSubagents=),
+    L670-694: only a completion rule that matches sets =sub.result=,
+    =sub.status= and =sub.doneAt=.
+  - The same file, L1138-1170 (=describeSubagent=): a failed spawn reads
+    =Failed (<status>)= or its error's first line; with no =doneAt= in a
+    finished session the row reads =Launched= (=ctx: 'a sub-agent that never
+    reported'=); =row.text= is set only from =sub.result=.
+  - =webui/app/src/stories/fixtures/recorded/__tests__/activity-presentation.test.ts=
+    L223-241: =afp_areq3b= requires every sub-agent row's detail to match
+    =/^Done \(.+\)$/=.
+  - =specs/Activity-Feed-Presentation.md= L243-253 (AFP-AREQ5, "Adopted").
+
+  Inferred, not shown: that the =errored:= thought then stands as a message
+  row of its own, apart from the sub-agent's row; the source does not merge
+  it, but the run's rows are not quoted here.
+
+* Related
+
+  - =issues/2026-12-25-the-activity-feed-shows-the-session-account-handoff-as-a-stray-row-and-builds-no-card-for-it.org=:
+    another feed defect found while testing the feed over fresh recordings at
+    the same commit; that one was seen over today's four recordings, not over
+    the recording in which this sub-agent errored.
