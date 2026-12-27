@@ -80,8 +80,18 @@
     =/settings?tab=voice=, over the stand-in services, has General selected.
     A click on Telemetry leaves the address at =/settings?tab=voice=. It is the
     same for every tab, so one change to the page fixes them all.
-  - For the fix: =settings.test.tsx= renders the route without a router, so a
-    route that reads the address with a router hook needs one there.
+  - For the fix: reading and writing the query through the router's search
+    parameters needs a router around the page. Seven test files render the
+    route or the page without one (read at 715daf46):
+    =routes/(app)/__tests__/settings.test.tsx=,
+    =settings.extensions.test.tsx=, =settings.extensions.defaults.test.tsx=,
+    =routes/settings/__tests__/CapabilityPolicy.test.tsx=,
+    =routes/__tests__/settings-voice-resource-errors.test.tsx= and the two
+    telemetry settings tests under =components/telemetry/__tests__/=. They
+    would need a router around them, or the query handling would have to
+    live in a part that only the routed page uses. The theme and motion
+    tests, the Settings stories' test (=stories/__tests__/settings-stories.test.tsx=)
+    and the Storybook preview already render it inside a router.
 
   - Test ideas: a route test that renders =/settings?tab=voice= and asserts
     the Voice tab is =aria-selected=, then clicks Telemetry and asserts
