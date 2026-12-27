@@ -1157,9 +1157,7 @@ When running in local mode with SQLite database:
 
 1. **Task Creation**: Dashboard collects repository, branch, agent, and task description from draft card
 2. **Local Command Execution**: Issues the equivalent of the `ah task` command locally with collected parameters by directly leveraging the `ah-core` crate.
-3. **Multiplexer Integration**: Upon successful task creation, TUI creates new multiplexer window with split panes:
-   - **Left Pane**: Terminal/editor attached to workspace (may run shell or configured editor)
-   - **Right Pane**: Executes `ah agent record` wrapping `ah agent start <task_id>` to launch and record the agent (see [ah-agent-record.md](ah-agent-record.md) for recording details)
+3. **Multiplexer Integration**: Upon successful task creation, the TUI opens one pane per session in the multiplexer, with no shell or editor pane beside it ([TWT-AREQ1](#twt-areq1)). The pane runs `ah agent record`, which records the agent and wraps the command that starts it: `ah <agent>`, `ah acp client` or `ah agent start --agent <type>` (see [ah-agent-record.md](ah-agent-record.md) for recording details)
 4. **Session Monitoring**: Task card in dashboard shows real-time updates via local state and SSE streams
 5. **Window Management**: Multiplexer provides windowing environment; TUI coordinates task creation and monitoring across windows
 
@@ -1170,7 +1168,7 @@ When running in Connected Servers Mode (with one or more servers configured unde
 1. **Daemon-Brokered Task Creation**: Draft cards allow selecting the target server authority (or local workstation). Submitting a task on a remote server calls the local daemon, which dispatches `POST /api/v1/tasks` to the designated upstream server.
 2. **Unified Task Feed**: The dashboard queries `TaskManager::get_initial_tasks()` from the local daemon, which aggregates tasks from all connected servers into a single chronological feed tagged with origin badges (`[local]`, `[work-server]`, etc.).
 3. **Multiplexer vs. Remote Attach Viewer**:
-   - For locally executed tasks: Creates split-pane multiplexer windows (workspace terminal/editor + agent activity).
+   - For locally executed tasks: Opens one pane per session, with no shell or editor pane beside it, as in Local Mode ([TWT-AREQ1](#twt-areq1)).
    - For remote tasks: Attaches to the remote session using the embedded remote attach viewer (`ah session attach <id>` / PTY stream proxied by the local daemon). Keystrokes are relayed back upstream, allowing full interactive terminal control without local checkout.
 4. **Adaptive Session Monitoring**:
    - The dashboard relies on the local daemon's adaptive event streaming. While viewing the task feed, only coarse status updates are consumed.
