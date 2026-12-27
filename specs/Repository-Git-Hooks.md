@@ -131,8 +131,12 @@ facet composition's "What an installer does" says:
   `H/<event>.d` is created, with the per-event checks below, before anything is
   moved into it.
 
-The canonical text is facet-dispatcher v1 revision 3, sha256
-`26bb75665553b4654f23cb2a707a0f1df51ef93b422122c1d3ee5051ba92cc62`. ✓ It is
+The canonical text is facet-dispatcher v1 revision 4, sha256
+`ecd7f422af26466bcbb34e69eaa2bedd769602821235f3c05c91ef3122b6d62c`. ✓ It also
+serves its event under the names `H/<event>.legacy` and `H/<event>.repro-local`,
+where another tool's installer moves it and runs it. Revision 3
+(`26bb75665553b4654f23cb2a707a0f1df51ef93b422122c1d3ee5051ba92cc62`) is
+the one older listed revision: it refuses under `.repro-local`. ✓ It is
 vendored as `scripts/hooks/facet-dispatcher-v1.sh`. The bridge (facet-bridge v1 revision 2) and the superseded stub are
 vendored beside it the same way, each checked against its listed sha256 before
 it is written.
@@ -143,10 +147,12 @@ Serves: RGH-REQ1.
 
 `H/<event>.d/50-agent-harbor`:
 
-- **When it is written.** Only while the slot `H/<event>` holds a listed
-  dispatcher revision. While the slot holds anything else (Reprobuild's earlier
-  dispatcher, a framework's shim, unknown content), `H/<event>.d` does not run,
-  so the installer writes no `50-agent-harbor` for that event. It leaves Agent
+- **When it is written.** Only while a listed dispatcher revision runs
+  `H/<event>.d`: from the slot `H/<event>`, or from `H/<event>.repro-local`
+  behind Reprobuild's earlier dispatcher (see "After Reprobuild's earlier
+  installer"). While the slot holds anything else (Reprobuild's earlier
+  dispatcher alone, a framework's shim, unknown content), `H/<event>.d` does not
+  run, so the installer writes no `50-agent-harbor` for that event. It leaves Agent
   Harbor's earlier wrapper where it is, and that wrapper keeps running its
   checks once.
 - **Header.** Its second line is `# facet-config: .pre-commit-config.yaml`, the
@@ -290,7 +296,8 @@ health` reports each such launcher `warn` (closure rows unreadable) or
   migrations, with the launcher as its facet. The single-checkout body or the
   bridge left in `50-agent-harbor` is replaced by the launcher.
 - **When no launcher is written.** In each case below, the installer writes no
-  launcher, names the reason, and changes nothing in the hooks directory: a
+  launcher, names the reason, and changes nothing in the hooks directory (but
+  for an older dispatcher behind Reprobuild's, which refuses every commit): a
   `50-agent-harbor` already in place stays as it is, whether it is a listed
   launcher, the single-checkout body or the bridge.
   - The configuration the install declares is not one the template lists
@@ -357,6 +364,29 @@ known shape, naming that owner's installer, and leaves it in place. A known
 shape is never adopted as unknown content. Every check that ran before keeps
 running, once: Reprobuild's earlier dispatcher still runs Agent Harbor's wrapper
 from `.repro-local`.
+
+**After Reprobuild's earlier installer** (`repro hooks ensure`), its earlier
+dispatcher holds the slot and runs the facet-dispatcher from
+`H/<event>.repro-local`. ✓ The installer judges and repairs the dispatcher there
+as it does in the slot, and writes `50-agent-harbor` the same, so each check
+runs once.
+
+- ✓ An older listed revision there refuses its new name, so every commit or push
+  is refused. The report fails and names it, and an install replaces it with the
+  current revision. That holds too for an event the configuration does not
+  install, and in a shared hooks directory where no launcher can be written: it
+  is the one change made there.
+- ✓ An unlisted one is moved to `H/<event>.d/.unlisted-dispatcher`, as from the
+  slot. In a shared hooks directory where no launcher can be written, it is a
+  failure, named and left; so is a symbolic link to a dispatcher anywhere.
+- ✓ A `H/<event>.repro-local` that nothing runs (Reprobuild's earlier dispatcher
+  is neither in the slot nor moved aside by a framework's shim) is left, and is
+  no failure.
+- ✓ In the other order (Reprobuild's earlier installer first), the installer
+  writes nothing and says that Agent Harbor's checks do not run.
+- A limit: where Reprobuild's bridge `90-reprobuild` is already in `H/<event>.d`
+  when its earlier installer runs again, Reprobuild's own managed body runs
+  twice. Reprobuild's installer owns both.
 
 **After a bare `prek install`**, prek's shim holds the slot, and the dispatcher
 sits at `<event>.legacy`. prek's shim runs `.legacy` first, so the dispatcher

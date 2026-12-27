@@ -78,7 +78,9 @@ LOG_DIR = (
 # The facet composition's listed texts (Reprobuild's hook specification,
 # §"Facet Composition"): the current dispatcher revision, the bridge and the
 # superseded stub. Earlier dispatcher revisions are never vendored or written.
-DISPATCHER_SHA256 = "26bb75665553b4654f23cb2a707a0f1df51ef93b422122c1d3ee5051ba92cc62"
+DISPATCHER_SHA256 = "ecd7f422af26466bcbb34e69eaa2bedd769602821235f3c05c91ef3122b6d62c"
+# The earlier published revision (3), which an install replaces.
+OLDER_DISPATCHER_SHA256 = "26bb75665553b4654f23cb2a707a0f1df51ef93b422122c1d3ee5051ba92cc62"
 BRIDGE_SHA256 = "d809ac93f2babb7e2a9106f28273ec9892664062f7e3321495488c762eddfc14"
 SUPERSEDED_SHA256 = "32ea2f637c1e361e9335163c2ab5a3d7fa6798d161155040dd282bca302781e5"
 # The pinned launcher's template, with its two per-install lines written as
@@ -842,6 +844,33 @@ class HookFixture(unittest.TestCase):
         self.assertIsNone(shutil.which("nix-store", path=path), "the PATH has a nix-store")
         return path
 
+    def reprobuild_v0(self, events=("pre-commit", "pre-push"), managed: bool = True) -> None:
+        """`repro hooks ensure` of Reprobuild 0.2.38, for `events`:
+        whatever holds the slot becomes `.repro-local` behind its dispatcher."""
+        for event in events:
+            if self.hook(event).exists():
+                os.replace(self.hook(event), self.hook(f"{event}.repro-local"))
+            self.plant(event, k1(event))
+            if managed:
+                self.plant(f"{event}.repro-managed", k2(event))
+
+    def older_dispatcher(self) -> str:
+        """Revision 3's text: revision 4 without the chained name."""
+        text = (ROOT / "scripts" / "hooks" / "facet-dispatcher-v1.sh").read_text()
+        text = text.replace("v1 revision 4", "v1 revision 3", 1)
+        text = text.replace("event=${event%.repro-local}\n", "", 1)
+        self.assertEqual(
+            hashlib.sha256(text.encode()).hexdigest(), OLDER_DISPATCHER_SHA256
+        )
+        return text
+
+    def install_fails(self, *args: str) -> subprocess.CompletedProcess[str]:
+        result = self.run_cmd(
+            [str(self.repo / "scripts" / "install-git-hooks.sh"), *args]
+        )
+        self.assertNotEqual(result.returncode, 0, self.log.hint())
+        return result
+
     def commit(
         self, *, cwd: Path | None = None, expect: int = 0, **extra: str
     ) -> subprocess.CompletedProcess[str]:
@@ -1500,6 +1529,209 @@ class SharedHooksDirectoryTests(HookFixture):
         self.assertEqual(self.snapshot(), before, self.log.hint())
         self.assertIn("shared", result.stderr, self.log.hint())
         self.assertIn(self.NO_ROWS, result.stderr, self.log.hint())
+
+
+class ChainedDispatcherTests(HookFixture):
+    """Reprobuild's earlier installer moved the facet-dispatcher to
+    `<event>.repro-local` behind its own dispatcher (K1): it is judged,
+    repaired and given its facets there as in the slot."""
+
+    BOTH = ["prek:pre-commit", "managed:pre-commit"]
+
+    def assert_checked(self, cwd: Path | None = None) -> None:
+        self.commit(cwd=cwd)
+        self.assertEqual(self.take_marks(), self.BOTH, self.log.hint())
+
+    def test_an_older_dispatcher_in_the_slot_is_replaced(self) -> None:
+        self.install()
+        self.plant("pre-commit", self.older_dispatcher())
+        report = self.install("--report")
+        self.assertIn("older revision", report.stderr, self.log.hint())
+        self.install()
+        self.assert_dispatcher("pre-commit")
+        self.assertFalse(self.hook("pre-commit.d/.unlisted-dispatcher").exists())
+
+    def test_reprobuild_after_agent_harbor_keeps_the_checks(self) -> None:
+        self.install()
+        self.reprobuild_v0()
+        for again in (False, True):
+            with self.subTest(installed_again=again):
+                if again:
+                    before = self.snapshot()
+                    result = self.install()
+                    self.assertEqual(self.snapshot(), before, self.log.hint())
+                    self.assertIn(f"runs {FACET}", result.stderr, self.log.hint())
+                self.assert_checked()
+                self.push()
+                self.assertEqual(
+                    self.take_marks(),
+                    ["prek:pre-push", "managed:pre-push"],
+                    self.log.hint(),
+                )
+
+    def test_agent_harbor_after_reprobuild_says_its_checks_do_not_run(self) -> None:
+        self.reprobuild_v0()
+        before = self.snapshot()
+        result = self.install()
+        self.assertEqual(self.snapshot(), before, self.log.hint())
+        self.assertIn("checks do not run", result.stderr, self.log.hint())
+        self.commit()
+        self.assertEqual(self.take_marks(), ["managed:pre-commit"], self.log.hint())
+
+    def test_an_older_revision_is_named_then_replaced(self) -> None:
+        self.install()
+        for event in ("pre-commit", "pre-push"):
+            self.plant(event, self.older_dispatcher())
+        self.reprobuild_v0()
+        refused = self.commit(expect=1)
+        self.assertIn("is not an event this dispatcher serves", refused.stderr)
+        self.take_marks()
+        before = self.snapshot()
+        report = self.install_fails("--report")
+        self.assertIn("every pre-commit is refused", report.stderr, self.log.hint())
+        self.assertEqual(self.snapshot(), before, self.log.hint())
+        self.install()
+        self.assertEqual(
+            sha256(self.hook("pre-commit.repro-local")), DISPATCHER_SHA256
+        )
+        self.assert_checked()
+
+    def test_an_unlisted_one_is_moved_aside_and_replaced(self) -> None:
+        self.install()
+        spoof = self.older_dispatcher() + "exit 0\n"
+        self.plant("pre-commit", spoof)
+        self.reprobuild_v0()
+        before = self.snapshot()
+        report = self.install_fails("--report")
+        self.assertIn("not listed", report.stderr, self.log.hint())
+        self.assertEqual(self.snapshot(), before, self.log.hint())
+        self.install()
+        aside = self.hook("pre-commit.d/.unlisted-dispatcher")
+        self.assertEqual(aside.read_text(), spoof, self.log.hint())
+        self.assert_checked()
+
+    def test_an_unlisted_one_in_a_shared_directory_without_a_launcher_fails(self) -> None:
+        self.install()
+        self.plant("pre-commit", self.older_dispatcher() + "exit 0\n")
+        self.reprobuild_v0()
+        self.run_ok(["git", "worktree", "add", "-q", str(self.tmp / "linked")])
+        before = self.snapshot()
+        for args in (("--report",), ()):
+            result = self.install_fails(*args)
+            self.assertIn("not listed", result.stderr, self.log.hint())
+            self.assertEqual(self.snapshot(), before, self.log.hint())
+
+    def test_a_leftover_nothing_runs_is_not_a_failure(self) -> None:
+        for text in (self.older_dispatcher(), self.older_dispatcher() + "exit 0\n"):
+            with self.subTest(sha256=hashlib.sha256(text.encode()).hexdigest()):
+                self.install()
+                self.plant("pre-commit.repro-local", text)
+                before = self.snapshot()
+                report = self.install("--report")
+                self.assertNotIn("refused", report.stderr, self.log.hint())
+                self.install()
+                self.assertEqual(self.snapshot(), before, self.log.hint())
+
+    def test_behind_a_framework_shim_it_is_judged_too(self) -> None:
+        """prek's shim in the slot runs Reprobuild's dispatcher at `.legacy`."""
+        for extra, word in (("", "every pre-commit is refused"), ("exit 0\n", "not listed")):
+            with self.subTest(unlisted=bool(extra)):
+                self.plant("pre-commit.repro-local", self.older_dispatcher() + extra)
+                self.plant("pre-commit.legacy", k1("pre-commit"))
+                self.plant("pre-commit", k8("pre-commit"))
+                report = self.install_fails("--report")
+                self.assertIn(word, report.stderr, self.log.hint())
+
+    def test_a_listed_dispatcher_moved_aside_is_not_a_failure(self) -> None:
+        """An installer that lists only an older revision moves the current one there."""
+        self.install()
+        current = self.hook("pre-commit").read_text()
+        self.plant("pre-commit.d/.unlisted-dispatcher", current)
+        self.install("--report")
+        self.plant("pre-commit.d/.unlisted-dispatcher", current + "exit 0\n")
+        self.install_fails("--report")
+
+    def test_a_missing_facet_is_named_and_written(self) -> None:
+        self.install()
+        self.reprobuild_v0()
+        self.hook(f"pre-commit.d/{FACET}").unlink()
+        report = self.install("--report")
+        self.assertIn(f"would write {FACET}", report.stderr, self.log.hint())
+        self.install()
+        self.assert_checked()
+
+    def test_a_moved_checkout_gets_its_facet_again(self) -> None:
+        self.install()
+        self.reprobuild_v0()
+        moved = self.tmp / "moved-checkout"
+        self.repo.rename(moved)
+        try:
+            self.commit(cwd=moved, expect=1)
+            self.take_marks()
+            self.install(cwd=moved)
+            self.assert_checked(cwd=moved)
+        finally:
+            moved.rename(self.repo)
+
+    def test_one_that_is_not_executable_is_made_executable(self) -> None:
+        self.install()
+        self.reprobuild_v0()
+        self.hook("pre-commit.repro-local").chmod(0o644)
+        report = self.install("--report")
+        self.assertIn("not executable", report.stderr, self.log.hint())
+        self.install()
+        self.assert_checked()
+
+    def test_a_symbolic_link_to_one_is_named(self) -> None:
+        self.install()
+        self.reprobuild_v0()
+        real = self.hook("pre-commit.repro-local")
+        real.rename(self.hook("elsewhere"))
+        real.symlink_to("elsewhere")
+        result = self.install_fails()
+        self.assertIn("symbolic link", result.stderr, self.log.hint())
+        self.assertIn("every pre-commit is refused", result.stderr, self.log.hint())
+        self.commit(expect=1)
+
+    def test_one_for_an_event_no_longer_configured_is_replaced(self) -> None:
+        self.install("--hook-type", "commit-msg")
+        self.plant("commit-msg", self.older_dispatcher())
+        self.reprobuild_v0(events=("commit-msg",))
+        self.commit(expect=1)
+        self.take_marks()
+        report = self.install_fails("--report")
+        self.assertIn("every commit-msg is refused", report.stderr, self.log.hint())
+        self.install()
+        self.commit()
+
+    def test_a_post_event_is_not_said_to_be_refused(self) -> None:
+        self.install("--hook-type", "post-commit")
+        self.plant("post-commit", self.older_dispatcher())
+        self.reprobuild_v0(events=("post-commit",))
+        report = self.install_fails("--report")
+        self.assertIn("no facet runs for post-commit", report.stderr, self.log.hint())
+        self.assertNotIn("every post-commit", report.stderr, self.log.hint())
+
+    def test_in_a_shared_directory_without_a_launcher_only_it_is_replaced(self) -> None:
+        self.install()
+        for event in ("pre-commit", "pre-push"):
+            self.plant(event, self.older_dispatcher())
+        self.reprobuild_v0()
+        self.commit(expect=1)
+        self.take_marks()
+        self.run_ok(["git", "worktree", "add", "-q", str(self.tmp / "linked")])
+        before = self.snapshot()
+        report = self.install_fails("--report")
+        self.assertIn("every pre-commit is refused", report.stderr, self.log.hint())
+        self.assertEqual(self.snapshot(), before, self.log.hint())
+        self.install()
+        after = self.snapshot()
+        self.assertEqual(
+            {name for name in after if after[name] != before.get(name)},
+            {"pre-commit.repro-local", "pre-push.repro-local"},
+            self.log.hint(),
+        )
+        self.assert_checked()
 
 
 class MovedCheckoutTests(HookFixture):
@@ -3179,6 +3411,21 @@ class LauncherInstallTests(WorktreeFixture):
         for event in LAUNCHER_EVENTS:
             self.assert_dispatcher(event)
         self.assert_each_tree_runs_its_own_checks(trees)
+
+    def test_behind_reprobuilds_dispatcher_each_work_tree_is_checked_once(self) -> None:
+        """Reprobuild's installer moved the dispatcher, then a worktree was added."""
+        for older in (False, True):
+            with self.subTest(older_revision=older):
+                if older:
+                    for event in LAUNCHER_EVENTS:
+                        self.plant(f"{event}.repro-local", self.older_dispatcher())
+                else:
+                    self.install()
+                    self.reprobuild_v0(events=LAUNCHER_EVENTS, managed=False)
+                    trees = {"main": self.repo, **self.add_worktrees()}
+                self.install()
+                self.assert_launchers()
+                self.assert_each_tree_runs_its_own_checks(trees)
 
     def test_an_install_after_a_worktree_was_added_replaces_the_single_checkout_body(
         self,
