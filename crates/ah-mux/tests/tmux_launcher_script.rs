@@ -74,6 +74,8 @@ exec "$(dirname "$0")/observe" none
         basic_environment::keep_only_basic_variables();
         for (name, value) in [
             ("HOME", fixture.path("home")),
+            ("XDG_CONFIG_HOME", fixture.path("home/.config")),
+            ("XDG_DATA_HOME", fixture.path("home/.local/share")),
             ("TMPDIR", fixture.path("launch")),
             ("TMUX_TMPDIR", fixture.path("sockets")),
             ("TMUX_TEST_SOCKET", SOCKET.into()),
