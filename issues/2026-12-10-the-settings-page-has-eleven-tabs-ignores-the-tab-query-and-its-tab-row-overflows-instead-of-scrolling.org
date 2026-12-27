@@ -3,7 +3,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: provisional
+  :status: open
   :recorded: 2026-12-10
   :observed_in: agent-harbor @ 70a2eb2cae
   :area: =webui/app/src/pages/settings/settings-page-vm.ts= (=SETTINGS_TABS=, =createSettingsPageVM=), =webui/app/src/pages/settings/SettingsPageView.tsx= (tab =nav=), =webui/app/src/routes/(app)/settings.tsx=, =webui/app/src/app.css= (=.tab=)
@@ -73,9 +73,25 @@
 
 * Confirmation
 
-  Not yet confirmed.
+  Delta 2 (=?tab==) was reproduced on 2026-12-24 at 884200ca67; deltas 1 and 3
+  are not yet confirmed.
 
-  - Reproduction (inferred from source, not run): open =/settings?tab=voice=; General opens.
+  - Reproduction: the route rendered in a =MemoryRouter= at
+    =/settings?tab=voice=, over the stand-in services, has General selected.
+    A click on Telemetry leaves the address at =/settings?tab=voice=. It is the
+    same for every tab, so one change to the page fixes them all.
+  - For the fix: reading and writing the query through the router's search
+    parameters needs a router around the page. Seven test files render the
+    route or the page without one (read at 715daf46):
+    =routes/(app)/__tests__/settings.test.tsx=,
+    =settings.extensions.test.tsx=, =settings.extensions.defaults.test.tsx=,
+    =routes/settings/__tests__/CapabilityPolicy.test.tsx=,
+    =routes/__tests__/settings-voice-resource-errors.test.tsx= and the two
+    telemetry settings tests under =components/telemetry/__tests__/=. They
+    would need a router around them, or the query handling would have to
+    live in a part that only the routed page uses. The theme and motion
+    tests, the Settings stories' test (=stories/__tests__/settings-stories.test.tsx=)
+    and the Storybook preview already render it inside a router.
 
   - Test ideas: a route test that renders =/settings?tab=voice= and asserts
     the Voice tab is =aria-selected=, then clicks Telemetry and asserts

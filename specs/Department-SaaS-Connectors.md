@@ -4037,6 +4037,30 @@ it is approved in Xero, so `billing.draft.create` is `unattended` from
 tool names (`cms.publish_post`, `esign.envelopes.send`) name
 `cms.publish.public` and `contracts.send`.
 
+**GitHub through the session's broker (KBR-REQ13, proposed).** _(Agent-proposed
+with KBR-M4, `approval: pending`.)_ The GitHub broker of
+[Key-Broker.md](Sandboxing/Key-Broker.md#github-requests) is not an Extension, but
+its two families take registry entries like a connector's, so that a policy can
+name them. Both are under `publication.approve`, and no approval route is
+added for them.
+
+| Capability                 | Bundle                | Class     | Limit fields | Operations                                                                                                                                                                                                                                    |
+| -------------------------- | --------------------- | --------- | ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `source.read`              | `publication.approve` | `read`    | none         | the five reads of `gh pr create`, `gh pr edit` and `gh pr checks`: a repository's description, the pull request of a branch, a pull request by number with its project items, a pull request's checks, and the field names of GitHub's schema |
+| `source.pull_request.open` | `publication.approve` | `outward` | none         | `pulls.create` and `pulls.edit` (`createPullRequest`, `updatePullRequest`)                                                                                                                                                                    |
+
+- **An unattended allow is not held.** An operation that the session's grant
+  allows in mode `allow` runs without a hold, whatever the capability's bundle
+  says. The bundle decides only a request the grant holds, or an access request.
+- **`source.read` is not a read of the repository's contents.** It covers the
+  five operations above and nothing else: no file, no blob, no tree, no other
+  repository's data. Each one that names a repository is compared with the
+  grant by that repository (`repo:<owner>/<name>`, by node ID where the request
+  names one). The schema read names no repository and returns only GitHub's
+  public schema.
+- **No merge row yet.** Merging (`pulls.merge`, always held) gets its entry with
+  KBR-M11.
+
 **Trigger operations.** No connector declares a `[[trigger_adapters]]` entry
 yet. Every one waits on GW8 of Graph-Workflows-and-Triggers (decisions L and
 N). Each adapter names the family capability of the data it admits. Its

@@ -34,18 +34,28 @@
   component story either follows the architecture or, if an exception is justified, is
   added to the allowlist in the same change, with the reason.
 
-* Impact
+* Evidence
 
-  Every branch that runs the WebUI's architecture tests after merging agents fails on this
-  test, independently of its own change. The landing queue's gate runs them too, so the
-  failure is either masked there or bounces unrelated landings.
+  The output of =yarn vitest run src/architecture= in =webui/app=, as quoted
+  under * Observed and in the dated observations below. The commits named there
+  are those that last added the file.
 
-* Suggested fix
+* Suggested direction
 
   The owners of the two changes (mobile-pwa@voice-mgr for PHN-M4's notes route; the
   extensions plan for M9f/M9d's grants story) move the route onto a View and ViewModel and
   the story into its page's stories, or add each to the allowlist with its reason. Either
   way, add a regression check that runs =src/architecture= in the change's own gate.
+
+* Related
+
+  - [[file:../specs/WebUI-Testing-Architecture.md][WebUI-Testing-Architecture.md]], WTA-AREQ6.
+
+* Impact
+
+  Every branch that runs the WebUI's architecture tests after merging agents fails on this
+  test, independently of its own change. The landing queue's gate runs them too, so the
+  failure is either masked there or bounces unrelated landings.
 
 * Further observations (2026-12-03, HSS4 review, gpu-server-002)
 
@@ -61,3 +71,22 @@
 
   It fails the same way on =hss-search=, whose change (HSS4) touches none of
   these files. So the list of violators on =agents= is still growing.
+
+* Further observations (2026-12-24)
+
+  On =agents= at 884200ca67 the test still fails. Compared with the allowlist,
+  the scan finds one route and 15 =componentStory= files that it does not list,
+  and no listed file that no longer breaks a rule:
+
+  - =routes/(app)/replay/canvas.tsx=, from 3ba417ba5f, 2026-12-17;
+  - =components/task-details/AgentAvatar.stories.tsx= and
+    =stories/design-system/FocusRing.stories.tsx=, both recorded above;
+  - =components/task-details/FeedbackFormFrame.stories.tsx=;
+  - =stories/cloud-fit-monitor/=: =CloudFitInbox=, =CloudFitPanel= and =CloudFitTui=;
+  - =stories/design-system/=: =ExtensionPageKit= and =UiKit=;
+  - =stories/tui/=: =AgentActivity=, =DesignDirections=, =DesignDirections2=,
+    =DesignDirections3=, =DesignDirections4=, =NativeAgents= and =Sessions=.
+
+  =routes/(app)/notes/new.tsx= and
+  =components/marketplace/ExtensionGrants.stories.tsx=, which this issue
+  started with, are no longer reported.

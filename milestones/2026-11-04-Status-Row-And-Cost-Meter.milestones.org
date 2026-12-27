@@ -535,17 +535,19 @@
 
 ** M2j: A usage record is never lost for its size (LRC-AREQ1)
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :landed: 0a007333840b (agents, 2026-12-27)
    :depends_on: M2f
    :END:
 
-   Governing text: LLM-Request-Capture.md LRC-AREQ1, "Records within the hub's bounds"; REST-Service/API.md § Remote LLM Proxy, =POST /api/v1/llm-proxy/usage=. Issue: issues/2026-12-24-a-usage-record-whose-provider-usage-object-is-over-16-kib-is-refused-by-the-hub-and-lost.org. The hub refuses a record whose provider usage object is over 16 KiB, and the proxy then drops it with its token counts. The hub's checks do not change.
+   Governing text: LLM-Request-Capture.md LRC-AREQ1, "Records within the hub's bounds"; REST-Service/API.md § Remote LLM Proxy, =POST /api/v1/llm-proxy/usage=. Issue (closed, its file deleted): issues/2026-12-24-a-usage-record-whose-provider-usage-object-is-over-16-kib-is-refused-by-the-hub-and-lost.org. The hub refuses a record whose provider usage object is over 16 KiB, so every producer brings its records under the hub's bounds. The hub's checks do not change.
 
 *** Deliverables
-    - [ ] =ah_llm_cost= reduces a provider usage object to a byte budget: the members pricing reads are kept, then the smallest others, with the =ah_reduced= marker; =raw_usage_reduction= reads the marker. The price readers take their members through the same list the reduction keeps.
-    - [ ] =ah_llm_usage= brings a wire record under every =LLM_USAGE_*_MAX= bound, in =usage_event=, so the remote proxy, the local capture and the transcript fallback all do.
-    - [ ] The remote proxy's feed applies the same to the items of a backlog file an older proxy wrote.
-    - Deploy: the proxy host's =llm-api-proxy= (remote records). The devices' =ah= carries the same code for local and transcript records, which no hub bound refuses today, so it can follow with the next release. The hub does not change.
+    - [X] =ah_llm_cost= reduces a provider usage object to a byte budget: the members pricing reads are kept, then the smallest others, with the =ah_reduced= marker; =raw_usage_reduction= reads the marker. The price readers take their members through the same list the reduction keeps.
+    - [X] =ah_llm_usage= brings a wire record under every =LLM_USAGE_*_MAX= bound, in =usage_event=, so the remote proxy, the local capture and the transcript fallback all do.
+    - [X] The remote proxy's feed applies the same to the items of a backlog file an older proxy wrote.
+    - Deploy (not done as of 2026-12-27; until then the hub still refuses remote records over a bound, and they are lost): the proxy host's =llm-api-proxy= (remote records). The devices' =ah= carries the same code for local and transcript records, which no hub bound refuses today, so it can follow with the next release. The hub does not change.
+    - Open, not part of this milestone: what makes a provider's usage object that large is unknown. Of six affected sessions looked up, four ran Codex, whose client also passes on usage members the published schema does not list. After the deployment, the =ah_reduced= member of the first reduced record names its largest omitted members.
 
 *** Verification
     - test_name: an_oversized_usage_object_reaches_the_hub_with_its_counts_and_price
@@ -591,6 +593,35 @@
       allowed_mocks: none
       falsifying_mutation: the load does not bound its items.
       vacuity_guard: the file's record is asserted to be over the bound before the feed starts.
+
+** M2k: A deeply nested usage object is brought within the bounds too (LRC-AREQ1)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2j
+   :END:
+
+   Follows M2j. Governing text: LLM-Request-Capture.md LRC-AREQ1, "Records within the hub's bounds", which this milestone extends first: the bounds include a nesting depth, and =ah_reduced= is always Agent Harbor's own marker.
+
+*** Deliverables
+    - [ ] LRC-AREQ1 states both rules.
+    - [ ] A member of the provider's usage object that is nested too deeply for a usage post is left out, and is counted and named in =ah_reduced= like one that is too large. The record keeps its counts and its price, and the other records of its batch arrive.
+    - [ ] A provider's own member named =ah_reduced= is kept under another name, so a reader never takes it for the marker.
+
+*** Verification
+    - test_name: a_usage_object_nested_too_deep_costs_no_record_of_its_batch
+      file: crates/llm-api-proxy/tests/usage_feed_bounds.rs
+      description: The real forwarder posts to the real hub one batch of three records, the middle one with a small, deeply nested usage object. All three arrive with their counts, and the feed counts no refused item.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: the bounding does not look at the depth.
+      vacuity_guard: the three records are asserted to be in one post, and the object to be nested past the bound.
+    - test_name: a_providers_own_marker_member_is_not_read_as_ours
+      file: crates/ah-llm-usage/src/bounds_tests.rs
+      description: A usage object that arrives with a member named =ah_reduced= keeps that member's value under another name; =raw_usage_reduction= finds a marker only when Agent Harbor reduced the object.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: the member is not renamed.
+      vacuity_guard: the member is shaped so that it would be read as a marker.
 
 ** M3: True and clickable N% ctx, context breakdown overlay (LRC-AREQ3, SVSB-AREQ3)
    :PROPERTIES:

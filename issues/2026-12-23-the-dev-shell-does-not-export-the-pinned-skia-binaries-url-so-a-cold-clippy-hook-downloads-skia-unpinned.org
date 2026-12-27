@@ -1,0 +1,83 @@
+#+TITLE: The dev shell does not export the pinned Skia binaries URL, so a cold clippy hook downloads Skia unpinned
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-23
+  :observed_in: agent-harbor @ 68f915d97b
+  :area: nix/devshell.nix, nix/linux-background.nix, .pre-commit-config.yaml
+  :END:
+
+* Observed
+
+  A commit touching =crates/ah-rest-server= ran the pre-commit hook
+  =clippy (touched packages and their dependents)= inside the dev shell,
+  with no earlier build output in the target directory. The hook's clippy
+  run built =skia-bindings=, whose build script tried to download Skia from
+  GitHub, and the hook failed:
+
+  #+begin_example
+  clippy (touched packages and their dependents)..........................Failed
+  - hook id: clippy
+  - exit code: 101
+      Failed to download https://codeload.github.com/rust-skia/skia/tar.gz/m138-0.86.2 (curl command error : Os {
+  #+end_example
+
+  The download failed only because =curl= was not on the hook's =PATH=.
+  Where =curl= is available, the build fetches Skia from GitHub instead of
+  using the Nix-pinned archive the package uses.
+
+  With =SKIA_BINARIES_URL= set to a =file://= URL of the Nix-pinned archive
+  (below), the same hook's =skia-bindings= build script unpacked that
+  archive and downloaded nothing. Its build output reads:
+
+  #+begin_example
+  TRYING TO DOWNLOAD AND INSTALL SKIA BINARIES: 0.87.0/e551f334ad5cbdf43abf-x86_64-unknown-linux-gnu-gl-pdf-textlayout-vulkan
+    FROM: file:///nix/store/fmd4ayy4d9fphiziif61wr3wxxvxipqa-skia-binaries-e551f334ad5cbdf43abf-x86_64-unknown-linux-gnu-gl-pdf-textlayout-vulkan.tar.gz
+  #+end_example
+
+* Expected
+
+  Not specified for the dev shell. Proposed: a dev-shell build uses the same
+  pinned Skia input as the Nix package, and never downloads Skia.
+
+  The Nix package already does this. =nix/linux-background.nix= pins the
+  prebuilt Skia archive as a fixed-output =fetchurl=
+  (=rust-skia/skia-binaries= 0.87.0, the =skia-bindings= version in
+  =Cargo.lock=, with a per-system =sha256=). It passes the archive to the
+  build as =SKIA_BINARIES_URL = "file://${skiaBinaries}"=, with the comment
+  "Cargo must not download Skia from inside the sandbox". =nix/devshell.nix=
+  does not export =SKIA_BINARIES_URL=, so =skia-bindings= falls back to its
+  own download.
+
+* Evidence
+
+  - The hook failure above, from a commit made in a fresh worktree whose
+    target directory had no =skia-bindings= build output.
+  - =grep -rn SKIA_BINARIES_URL nix/ flake.nix= matches only
+    =nix/linux-background.nix= and =nix/macos-app.nix=; neither is the dev
+    shell.
+  - Realising the package's =fetchurl= (same URL and =sha256= as
+    =nix/linux-background.nix=) gave an archive whose =sha256sum= equals the
+    pinned hash. On a second commit attempt with =SKIA_BINARIES_URL= set to
+    its =file://= store URL, the =skia-bindings= build output
+    (=<target>/debug/build/skia-bindings-*/output=) names that URL as its
+    source, and the hook output contains no download.
+  - Inferred, not measured: =skia-bindings= reaches the hook's set through
+    =slint='s =renderer-skia= feature, which =crates/ah-background= enables.
+
+* Suggested direction
+
+  Export =SKIA_BINARIES_URL= from the dev shell, built from the same pinned
+  =fetchurl= the package uses, for example by moving =skiaBinaries= into a
+  shared Nix file that both =nix/linux-background.nix= and =nix/devshell.nix=
+  import. Do the same for macOS, which has its own pin in
+  =nix/macos-app.nix=. Every dev-shell build and hook then reads the
+  hash-checked archive. The cost is one realised store path per host (about
+  16 MB on x86_64 Linux) when the dev shell is entered. This is a Nix change,
+  so it goes through the full gates.
+
+* Related
+
+  - =issues/2026-11-20-the-windows-release-build-stops-on-five-ungated-unix-only-items-in-ah-session-view-ah-rest-server-ah-tui-and-ah-cli.org=
+    (mentions =skia-bindings= building Skia from source on Windows).

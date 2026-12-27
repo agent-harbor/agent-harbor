@@ -755,7 +755,7 @@ fails with `EROFS`, and passes after.
 
 - **Default**: only `lo` is up; no routes except local.
 
-- **Egress (no‑sudo)**: spawn `slirp4netns <sandbox-pid>`; set DNS (e.g., bind‑mount `/etc/resolv.conf` into the netns) and optional per‑session egress allow‑list enforced by slirp or by in‑ns nftables rules.
+- **Egress (no‑sudo)**: spawn `slirp4netns <sandbox-pid>`; set DNS (e.g., bind‑mount `/etc/resolv.conf` into the netns) and optional per‑session egress allow‑list enforced by slirp or by in‑ns nftables rules. ☐ Proposed (KBR-M12): with the unrestricted uplink (`network = host`), when the host's `/etc/resolv.conf` names only loopback name servers (a local caching resolver, such as `systemd-resolved`'s `127.0.0.53`, which the sandbox's network namespace cannot reach), the sandbox's `/etc/resolv.conf` names the uplink's resolver (`10.0.2.3`) instead, keeping the host file's `search` and `options` lines. Programs that resolve names themselves, such as Nix's fetcher, then work as the C library's `getaddrinfo` through `nscd` does. The allowlist and brokered networks keep their own resolvers (EX8b, the egress broker).
 
 - **Egress (privileged option)**: set up `veth` → bridge → NAT on host; keep firewall rules scoped to the netns; optionally expose specific inbound ports via DNAT.
 

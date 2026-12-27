@@ -1,0 +1,90 @@
+#+TITLE: In ACP mode the Manager's forks share one proxy and one spend gate, so no fork's turns can be charged on their own
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-24
+  :observed_in: agent-harbor @ 715daf468df
+  :area: crates/llm-api-proxy/src/mitm.rs (TlsMitmConfig::spend_gate), crates/llm-api-proxy/src/manager_feed.rs, crates/ah-domain-types/src/manager_feed.rs (HostSession), crates/ah-rest-server/src/manager_acp_host.rs
+  :kind: missing-wiring
+  :severity: medium
+  :source: a code read of how the Manager's model requests would reach the spend ledger
+  :owner: Spend Circuit-Breakers: M12 (the session's gate in the proxy that serves it)
+  :spec: specs/Spend-Circuit-Breakers.md § "The session's gate in its proxy" item 5 (pending review)
+  :END:
+
+* Observed
+
+  In ACP mode one agent process runs the Manager's baseline and all its
+  forks behind one capture wrapper (=manager_acp_launch.rs=). Each fork
+  answers one evaluation and has a server session of its own
+  (=manager_acp_recorder.rs=, =open_fork=).
+
+  - The wrapper's =TlsMitmConfig= has one =spend_gate= for the whole
+    listener. It is =None= in production today
+    ([[file:2026-12-07-no-production-session-has-a-spend-gate-installed-in-its-proxy.org][issue]]).
+    Once one is installed there, every fork's turn would be admitted and
+    settled under that one session's scopes, not the fork's.
+  - *Claude Code:* the proxy can already match a top-level request to its
+    fork. The request names its conversation in =X-Claude-Code-Session-Id=,
+    the host registers each fork's conversation (=register_host_session=), and
+    the feed stage reads that registration (=FeedStage::host_fork=). Three
+    things are missing for spend:
+    - =HostSession::Fork= holds the fork's and the baseline's conversation
+      ids, not the fork's server session. It is written before that session
+      exists.
+    - A failed registration is only logged, and the fork's turn still runs.
+    - =top_level_session= leaves out requests that carry
+      =X-Claude-Code-Agent-Id=, so a sub-agent's requests match no fork.
+  - *agy:* a request names its conversation only in the text of its system
+    instruction (=Conversation ID: <uuid>=). The prefix-normalization stage
+    replaces a fork's id with the baseline's
+    (=PrefixRule::AgyConversationId=), and on the HTTP/1.1 and HTTP/2 paths
+    it runs before the spend gate. By then the fork's id is gone.
+  - A baseline's warm call is admitted and settled too (=warm_feed_turn=),
+    under the same shared gate.
+
+* Expected
+
+  [[file:../specs/Spend-Circuit-Breakers.md][Spend-Circuit-Breakers.md]]
+  § "The session's gate in its proxy" item 5 (pending review): an
+  evaluation's session records what it evaluates, and its gate is resolved
+  from that, with "its own session as the branch". The Manager's turns
+  "count against the caps of the campaign it serves". That holds in ACP mode
+  only if each request is matched to its fork.
+
+* Evidence
+
+  Read at =715daf468df=; nothing was run. Not checked: whether every agy
+  request carries the conversation id. Searched =issues/= for "ACP host" and
+  "spend_gate": no record of this.
+
+* Suggested direction
+
+  For the M12 design to settle:
+
+  - Open the fork's server session first, then register that session's id with
+    the fork's conversation, and do not start a fork whose registration
+    failed.
+  - Choose the gate for each request from that registration. Refuse a request
+    that matches no session; do not guess.
+  - Map a sub-agent's request to the fork that started it.
+  - For agy, read the conversation id before prefix normalization. The id is
+    in request text, not in a header, so decide first whether that is reliable
+    enough to charge by.
+  - Decide which scopes pay for the baseline's own requests, which serve every
+    fork.
+
+* Related
+
+  - [[file:2026-12-07-no-production-session-has-a-spend-gate-installed-in-its-proxy.org]]:
+    no production proxy holds a spend gate at all.
+  - [[file:../milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org][Spend Circuit-Breakers milestones]]
+    M12.
+
+* Confirmation
+
+  Not yet confirmed, and not testable before M12: no session's proxy has a
+  gate today. Test idea for it: in ACP mode with a gate installed, let two
+  forks of one baseline each take a turn, and assert that each turn is
+  charged to its own fork's session.

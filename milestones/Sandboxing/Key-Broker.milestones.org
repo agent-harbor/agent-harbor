@@ -1,0 +1,907 @@
+#+TITLE: Key Broker Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: KBR-M1 to KBR-M3 run in parallel; the end-to-end tests of KBR-M4 need KBR-M12 and KBR-M13. KBR-M12 finds out what daily work needs inside a sandbox; the GitHub grant restricts nothing until a session runs in one. KBR-M5 joins the first three.
+  :last_updated: 2026-12-27
+  :current_milestone: KBR-M1
+  :executive_summary: Planned, as an instance of the Negotiated Access Standard. SSH from working sessions on Linux and pull requests with stock gh come first, then pushes and private downloads, commit keys, merging, blocking, macOS and Windows.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Let agents open SSH connections, sign commits and exchange code with GitHub with keys they never hold, decided per session and logged.
+  :related_specs: [[file:../../specs/Sandboxing/Key-Broker.md][Key-Broker.md]], [[file:../../specs/Negotiated-Access-Standard.md][Negotiated-Access-Standard.md]], [[file:../../specs/Department-SaaS-Connectors.md][Department-SaaS-Connectors.md]], [[file:../../specs/Sandboxing/Sudo-Broker.md][Sudo-Broker.md]], [[file:../../specs/Sandboxing/Privileged-Daemon.md][Privileged-Daemon.md]], [[file:../../specs/Sensitive-Store-Key-Custody.md][Sensitive-Store-Key-Custody.md]]
+  :END:
+
+  This plan builds [[file:../../specs/Sandboxing/Key-Broker.md][Key-Broker.md]]. The spec says what the broker is; this file
+  says in which order it is built and which tests prove it. KBR-M1 to KBR-M3
+  are independent, and KBR-M5 joins them. KBR-M4 can be written beside them; its
+  sessions need the anchor, the subtree (KBR-M13) and the sandbox (KBR-M12).
+
+  The scope entry, the grant, the access request and the HTTP gate belong to
+  [[file:../2026-10-22-Department-SaaS-Connectors.milestones.org][the connectors plan]] (M10, M12, M15) and [[file:../2026-12-01-Negotiated-Access-Standard.milestones.org][the standard's plan]] (NM1, NM2). KBR-M4
+  builds the smallest part of them that GitHub needs, in the crates and with the
+  types those milestones name, so that they extend it and nothing is built twice.
+  Each of those milestones says which part comes from here and what stays open; it
+  is closed only when its own named tests pass.
+
+  Tests use keys, certificate authorities and accounts they create themselves.
+  No test reads a key, an agent socket or a credential of the person running it.
+
+  Tests that create cgroups, accounts or services, or that move processes
+  between cgroups, run only inside a disposable virtual machine. No test writes
+  to =cgroup.kill= or =memory.max= of a cgroup it did not create, not even to
+  show that the write is refused: it opens the file for writing and writes
+  nothing.
+
+* Milestones
+
+** KBR-M1: Session anchors on Linux
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+   Spec: [[file:../../specs/Sandboxing/Key-Broker.md][Which session is asking]] (KBR-REQ2).
+
+*** Deliverables
+    - [ ] Crate =ah-session-anchor=: the anchor type, the root helper that creates a root-owned cgroup per session and admits one process of the served user, and the lookup from a message's sender to its session.
+    - [ ] The launcher asks to be anchored before it starts the agent; a launch without the helper behaves as today.
+    - [ ] NixOS module and a plain-systemd install for the helper, off by default.
+    - [ ] Sessions keep the CPU, memory-pressure and out-of-memory placement they have without an anchor.
+
+*** Verification
+    - test_name: e2e_session_anchor_names_the_sending_session
+      description: Two sessions of one user on a real systemd host; a message from each, and from a grandchild of each, is attributed to the right session.
+      status: pending
+      vacuity_guard: Both sessions are seen, with different ids.
+      negative_control: A process outside both has no session.
+      falsifying_mutation: Believing the AH_SESSION_ID the client reports attributes a forged value.
+    - test_name: e2e_session_anchor_cannot_be_entered_or_forged
+      description: An unprivileged process of the same user fails to join another session's anchor by cgroup.procs, by a user-manager scope, by attaching through the system manager, and by asking the helper directly.
+      status: pending
+      vacuity_guard: The same moves succeed between two cgroups the user owns.
+      falsifying_mutation: Delegating the anchor scope to the user lets the attach through the system manager succeed.
+    - test_name: e2e_inherited_socket_is_judged_by_the_sender
+      description: A socket connected in one session and passed to another is judged by the process that writes to it.
+      status: pending
+      falsifying_mutation: Judging by SO_PEERCRED accepts the passed socket.
+    - test_name: e2e_all_sessions_together_count_once
+      description: With the CPU busy, five anchored sessions together get the share of the slice they have in common, and not five times that share. The memory-pressure policy is on that slice.
+      status: pending
+      vacuity_guard: One session alone gets the same share.
+      falsifying_mutation: Each anchor carries the weight and lies beside the user service manager.
+    - test_name: e2e_session_anchor_keeps_resource_placement
+      description: A session launched from a user-manager scope with a CPU weight, memory limits and out-of-memory group keeps them in its anchor, read back from the kernel's cgroup files.
+      status: pending
+      vacuity_guard: An anchor of a session launched without limits shows other values in each of the same files.
+      falsifying_mutation: Not copying memory.max leaves the anchor without the limit.
+    - test_name: e2e_unshared_setting_above_a_launcher_is_named
+      description: A launcher in a slice with an IO weight and a memory limit that the shared slice lacks is anchored, and ah health names both as no longer applying to the sessions together.
+      status: pending
+      negative_control: The CPU weight and memory-pressure policy that the shared slice carries are not named.
+      falsifying_mutation: Nothing is named.
+    - test_name: e2e_helper_ended_mid_anchor_leaves_no_lost_anchor
+      description: The helper is ended after it recorded an anchor but before the process arrived, then after the process arrived, then after it adopted a restore. None leaves an anchor without a record or a record that names a session. At the restart the first is removed and the other two are completed as unverified. A record written before its slice exists is removed at the next start.
+      status: pending
+      negative_control: After the restart the helper anchors a launch as before.
+      falsifying_mutation: Creating the anchor before its record leaves an anchor nobody recorded.
+    - test_name: e2e_a_request_the_broker_gave_up_on_is_not_carried_out
+      description: A request waits behind another one while its broker hangs up. The helper refuses it, makes no record and no anchor, and the process stays where it was.
+      status: pending
+      falsifying_mutation: The helper carries out a request without looking whether the broker is still there.
+      negative_control: The request ahead of it is served.
+    - test_name: e2e_an_answer_the_broker_never_read_leaves_no_vouched_name
+      description: A broker that hangs up after the move, before the helper's answer or right after it without reading it, leaves the anchor unverified.
+      status: pending
+      falsifying_mutation: The helper completes the record as soon as it has sent the answer.
+      negative_control: With a broker that confirms the answer the record keeps its origin.
+    - test_name: e2e_the_launcher_is_answered_only_after_the_record_is_complete
+      description: The helper pauses between the broker's confirmation and storing the completed record. The launcher gets no answer during the pause, and its first question after the answer finds the vouched name.
+      status: pending
+      falsifying_mutation: The broker answers its launcher as soon as it has sent the confirmation.
+      negative_control: During the pause the record is still pending with the vouched origin.
+    - test_name: e2e_restore_program_must_be_the_program_itself
+      description: The system does not build with a restore program that is a wrapper script or a symbolic link, and the message names the file.
+      status: pending
+      falsifying_mutation: The module accepts any existing file.
+      negative_control: The program itself is accepted.
+
+** KBR-M13: Subtrees inside an anchor
+   :PROPERTIES:
+   :status: planned
+   :depends_on: KBR-M1
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+   Spec: [[file:../../specs/Sandboxing/Key-Broker.md][Which session is asking]] (KBR-REQ2, KBR-REQ3).
+   GitHub grants, sandboxed sessions and commits inside a build step need it.
+
+*** Deliverables
+    - [ ] The helper creates a cgroup subtree inside the caller's anchor on request, with optional limits, moves the caller into it and hands it to the user.
+    - [ ] The lookup finds the session of a process at any depth below a recorded subtree.
+    - [ ] The launcher asks for a subtree right after anchoring, also without a sandbox, and names it as RunQuota's place for leases.
+
+*** Verification
+    - test_name: e2e_commit_inside_a_resource_scope_is_signed
+      description: A commit run in a limited scope the helper created inside the session's anchor is signed, and the scope's memory limit holds.
+      status: pending
+      negative_control: The same commit in a scope of the user's service manager is refused with the reason.
+    - test_name: e2e_a_lease_s_memory_limit_ends_the_step_not_the_session
+      description: In an anchored session a step takes more memory than its lease allows. The step is ended, and the session's other processes run on.
+      status: pending
+      falsifying_mutation: The session's own processes sit in the top of its subtree.
+      negative_control: A step that stays below its limit ends normally.
+      vacuity_guard: The kernel shows the lease's limit on the step's cgroup while the step runs.
+    - test_name: e2e_no_step_in_a_lease_swaps
+      description: With the setting, a step in a lease without a cap of its own swaps nothing and is ended over the session's memory, and a step from the session's own part still lands below the leases folder.
+      status: pending
+      negative_control: The same use in the session's own part swaps and ends normally.
+      falsifying_mutation: The setting is taken but the leases folder keeps its swap.
+    - test_name: e2e_a_limit_on_the_session_s_own_part_does_not_move_its_steps
+      description: With a memory limit on the session's own cgroup, a step started from it with a lease still lands below the leases folder.
+      status: pending
+      falsifying_mutation: The launcher does not name the session's own cgroup to RunQuota.
+      negative_control: Without that name the step stays outside the leases folder.
+    - test_name: e2e_step_in_a_lease_keeps_its_session
+      description: In an anchored session, once with a sandbox and once without, a step runs in a real RunQuota lease with a memory limit; the step and a grandchild of it are attributed to the session, and the lease's limit holds.
+      status: pending
+      vacuity_guard: The step's cgroup differs from its caller's.
+      negative_control: The same step in a session without an anchor has no session.
+      falsifying_mutation: Requiring every cgroup below the anchor to be root's refuses the step.
+    - test_name: e2e_subtree_cannot_be_entered_or_left
+      description: Another process of the user fails to enter the subtree directly and through either service manager, and a process inside it fails to move itself out directly; one that a service manager takes out has no session.
+      status: pending
+      vacuity_guard: Moves inside the subtree succeed.
+
+** KBR-M12: Daily work in a sandbox with a home of its own
+   :PROPERTIES:
+   :status: planned
+   :depends_on: KBR-M13
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+   Spec: [[file:../../specs/Sandboxing/Key-Broker.md][What restricts a session]] (KBR-REQ1, KBR-REQ3).
+
+*** Deliverables
+    - [ ] A list, from running real work, of what a development session needs inside the sandbox: the working copy and its siblings, the development shell, the Nix daemon, build caches, resource leases, the agent's own login, messages to its manager, nested sandboxes and virtual machines for tests.
+    - [ ] A sandbox profile for it, naming each socket and directory it binds, and which bound daemon could run a command outside the sandbox.
+    - [ ] On an anchored session the sandbox takes its cgroup subtree from the anchor helper (KBR-M13), and no part of the session leaves the anchor.
+    - [ ] A clone of its own for each session, which no program outside the sandbox runs Git in after the agent has started, and which is not removed while it holds work that is saved nowhere else.
+    - [ ] Recorded sessions with such a clone: every question about the working copy (snapshots, changes, diff, end of session) is answered inside the sandbox. This profile starts recorded sessions once that is built.
+
+*** Verification
+    - test_name: e2e_sandboxed_session_builds_tests_and_commits
+      description: A session in the profile enters the development shell, builds one crate, runs its tests and commits through the hooks.
+      status: pending
+    - test_name: e2e_sandboxed_session_cannot_reach_a_login
+      description: From inside the profile, and from inside the session's Nix daemon, a planted login in the person's home, their keychain service, other sessions' sockets and processes outside the sandbox are out of reach, also through each bound daemon.
+      status: pending
+      vacuity_guard: The planted login is readable from outside.
+      falsifying_mutation: Binding the person's configuration directory exposes it.
+    - test_name: e2e_sandboxed_session_keeps_its_anchor
+      description: On an anchored session in the profile, the sandbox starts, limits and stops its processes, and a message from any of them is attributed to the session.
+      status: pending
+      negative_control: A process of another session cannot enter the sandbox's subtree.
+      falsifying_mutation: Taking the subtree from the user's service manager loses the anchor.
+    - test_name: e2e_nothing_outside_the_sandbox_runs_a_clone_s_commands
+      description: A session plants a file-system monitor, hooks, a filter and an external diff in its clone. None of them runs outside the sandbox while the session works, ends and is cleaned up.
+      status: pending
+      vacuity_guard: A plain Git status in the clone, run outside the sandbox, does start the planted monitor.
+    - test_name: e2e_unsaved_work_survives_the_end_of_the_session
+      description: A clone with uncommitted changes or with a commit on no remote stays after the session, also when the session was killed, and the launcher prints where it is.
+      status: pending
+      negative_control: A clone whose commits are all on the remote is removed.
+      falsifying_mutation: Removing the clone without the check loses the commit.
+    - test_name: test_every_reason_makes_a_launch_not_restricted
+      description: One launch per reason of the closed list is named not restricted with that reason and gets no GitHub grant. A supervisor's start of an agent without the sandbox gets none either when its marker was removed.
+      status: pending
+      negative_control: A launch in the profile with none of the reasons is restricted and gets its grant.
+      falsifying_mutation: Dropping any one check calls its launch restricted.
+    - test_name: e2e_moved_login_location_is_hidden_or_not_restricted
+      description: With AH_HOME, XDG_CONFIG_HOME or GH_CONFIG_DIR, each in turn, set to a directory outside the home that holds a made-up login, the session can't open that login, or the launch is named not restricted and gets no GitHub grant.
+      status: pending
+      falsifying_mutation: The sandbox and the probe use the usual places in the home and ignore the variables.
+      negative_control: The same login opens from outside the sandbox, and with the variables unset the launch gets its grant.
+    - test_name: e2e_login_made_after_the_start_stays_hidden
+      description: A login file in the person's home and a socket in a new directory of /run, both made while the session runs, can't be opened from inside it.
+      status: pending
+      falsifying_mutation: The sandbox hides the entries of the home and of /run that exist at the start, one by one.
+      negative_control: The same file and socket open from outside the sandbox.
+    - test_name: test_restriction_is_proven_inside_the_sandbox
+      description: With settings that claim a hidden home while a planted login stays readable inside, the launch is named not restricted and gets no GitHub grant. The same holds when the probe fails or never reports.
+      status: pending
+      negative_control: With the home hidden, the probe reports and the launch gets its grant.
+      falsifying_mutation: Judging by the settings alone registers the grant.
+    - test_name: test_dev_null_is_writable_only_when_the_request_asks_for_it
+      description: A confined program can write /dev/null only when its profile asks for it, and never another device.
+      status: pending
+      falsifying_mutation: The profile makes every device writable.
+      vacuity_guard: Unconfined, the same program writes them all.
+    - test_name: e2e_sandboxed_session_cannot_answer_the_dialog
+      description: While an access request is shown in a terminal and in a terminal multiplexer, keys sent from inside the sandbox through the multiplexer's socket, the terminal device and /proc change nothing, and the request stays open.
+      status: pending
+      vacuity_guard: The same keys sent from outside the sandbox answer the dialog.
+      falsifying_mutation: Binding the multiplexer's socket directory lets the session approve its own request.
+    - test_name: e2e_sandboxed_session_cannot_reach_a_service_manager
+      description: From inside the sandbox neither the user's service manager nor the system's can be asked to start or move a process.
+      status: pending
+      vacuity_guard: The same requests succeed outside the sandbox.
+
+** KBR-M2: Authority, assignments and certificates
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: large
+   :END:
+
+   Spec: [[file:../../specs/Sandboxing/Key-Broker.md][Assignments]] and Issuing, renewal and outages (KBR-REQ5, KBR-REQ8, KBR-REQ9, KBR-REQ10).
+
+*** Deliverables
+    - [ ] Crate =ah-key-authority=: the assignment store, claim codes, certificate issue with one principal per target, the issue log, and the forced-command entry point.
+    - [ ] =ah keys assign=, =ah keys unassign= and =ah keys show=.
+    - [ ] Target setup: =TrustedUserCAKeys=, =AuthorizedPrincipalsFile= and an empty =RevokedKeys= list, written before =sshd= is reconfigured. The CA is trusted only after the authority's first signed list has been accepted.
+    - [ ] The computer roles in configuration, refusing =broker= and =authority= on a computer marked as running CI jobs.
+    - [ ] Vouching for names: a manager's name is given only by a restore the broker vouches for, an explicit start in the manager role, or the person's approval; a take-over ends the old assignment at once.
+    - [ ] The signer under an account of its own, which holds the CA key and checks the limits of each certificate itself.
+    - [ ] The signed revocation list with a rising version and its fetcher, for targets that run CI jobs too.
+    - [ ] Host keys: =ah keys authority record-target=, and a changed key that only the person confirms.
+
+*** Verification
+    - test_name: e2e_target_accepts_only_its_own_principal
+      description: A real sshd accepts a certificate naming it and refuses one naming another target, one past its end and one from another CA.
+      status: pending
+      vacuity_guard: The accepted login runs a command and returns its output.
+      falsifying_mutation: Issuing a shared principal lets the second login in.
+    - test_name: e2e_only_a_manager_assigns
+      description: A working session's request to assign targets, to itself or another, is refused and logged.
+      status: pending
+      negative_control: The same request from a manager succeeds.
+      falsifying_mutation: A manager check that accepts every caller lets the working session assign.
+    - test_name: test_claim_code_works_once_on_one_computer
+      description: A second use, a use from another computer and a use after ten minutes are refused.
+      status: pending
+      falsifying_mutation: Not deleting the code on use lets the second claim succeed.
+    - test_name: test_certificate_lifetime_never_exceeds_a_day
+      description: No assignment or setting yields a certificate valid for more than 24 hours, or one that permits agent forwarding.
+      status: pending
+      falsifying_mutation: Dropping the one-day clamp lets a longer setting through.
+    - test_name: test_ci_computer_refuses_broker_and_authority_roles
+      description: The module evaluation and the installer both fail on a computer marked as running CI jobs.
+      status: pending
+      negative_control: The target role is accepted on the same computer.
+      falsifying_mutation: Dropping the CI check lets the broker role install.
+    - test_name: test_only_a_vouched_name_makes_a_manager
+      description: A name the session chose, a restored name without a restore id, an id used for a second session or for another session record, and a start by a manager without the manager role each get no manager assignment.
+      status: pending
+      negative_control: A valid restore id restores the assignment, and the old holder is refused at once.
+      falsifying_mutation: Accepting the word restored without an id makes the claimant a manager.
+    - test_name: test_target_records_its_host_keys_the_first_time
+      description: A target's first report of its host keys is recorded at once, without comments and duplicates, and the next certificate naming the target returns them. A report from a computer that is not a target, an empty one and an unreadable one are refused.
+      status: pending
+      falsifying_mutation: A first report waits for the person.
+      negative_control: A second report with other keys is not recorded at once.
+    - test_name: test_changed_host_key_waits_for_the_person
+      description: A manager's confirmation of a changed host key is refused; until the person confirms it, no certificate for that target is issued.
+      status: pending
+      negative_control: The person's confirmation is accepted.
+      falsifying_mutation: Replacing the recorded keys on a second report lets the changed key into a certificate before the person confirms it.
+    - test_name: test_principal_opens_one_account_only
+      description: The certificate opens the configured account, and is refused for another account of the target; the installer refuses root.
+      status: pending
+      negative_control: The configured account logs in.
+      falsifying_mutation: Keeping the principals file of an account no longer configured lets the second login in.
+    - test_name: e2e_authority_role_sets_up_its_computer
+      description: A computer gets the role, a CA key made with the command and one manager, and nothing by hand. A broker then obtains a certificate over its login, and that login opens nothing else.
+      status: pending
+      negative_control: Without the CA key, and without a manager, the service does not start and health names what is missing.
+      falsifying_mutation: The signer makes a missing key when it starts.
+    - test_name: test_person_decides_access_requests_on_the_authority
+      description: An access request a manager may not decide stays open until the person decides it on the authority's computer. A manager's answer to it is refused.
+      status: pending
+      falsifying_mutation: The commands a broker may send include the approval.
+    - test_name: e2e_damaged_revocation_list_never_locks_out_a_target
+      description: A truncated, empty and unreachable list leaves the last good file in place and logins working.
+      status: pending
+      falsifying_mutation: Writing the file in place locks every key out.
+    - test_name: test_older_or_unsigned_revocation_list_is_refused
+      description: A list with a lower version or a bad signature leaves the newer one in place.
+      status: pending
+      falsifying_mutation: Ignoring the version lifts a block with an old list.
+    - test_name: test_health_warns_of_a_stale_list_or_fetch
+      description: Health warns of a list issued more than an hour ago, of an authority whose fetch has not succeeded for an hour, and of one with no list yet.
+      status: pending
+      negative_control: A list issued a minute ago and fetched a minute ago gives no warning.
+    - test_name: test_every_issued_list_has_a_version_of_its_own
+      description: The authority restarts between two issues of a list with the same entries. The second has a higher version and the target accepts it.
+      status: pending
+      falsifying_mutation: Keeping the version when the entries are the same makes the target refuse the second list.
+    - test_name: test_signer_refuses_what_the_authority_may_not_issue
+      description: A description with more than 24 hours, a foreign principal or agent forwarding is refused by the signer itself.
+      status: pending
+      negative_control: A correct description is signed.
+    - test_name: test_signer_does_not_start_without_locked_memory
+      description: With a limit that forbids locked memory the signer refuses to start and offers no socket.
+      status: pending
+      falsifying_mutation: The signer goes on when locking its memory fails.
+      vacuity_guard: The command that prints the public keys runs under the same limit.
+    - test_name: e2e_only_the_signer_reads_the_ca_key
+      description: On a real host the authority's account cannot read the CA key, and an account other than the authority's cannot reach the signer's socket. The authority does not start without a signer.
+      status: pending
+      vacuity_guard: The authority gets a certificate through the signer on the same host.
+    - test_name: test_the_authority_passes_on_only_what_it_described
+      description: A certificate that differs from the description in any one field, or a list with a wrong signature, is not passed on.
+      status: pending
+      falsifying_mutation: The authority checks only that the signature is valid.
+      negative_control: The certificate as described is passed on.
+    - test_name: test_the_authority_keeps_its_signer_s_keys
+      description: A signer that offers another CA key or list key than at the authority's first start is refused, and a signer that signed before makes no new key.
+      status: pending
+      falsifying_mutation: The authority saves the keys anew at every start.
+      negative_control: After the person accepted the change with the command, the new keys are accepted.
+    - test_name: e2e_list_server_reads_only_the_published_files
+      description: The server's account fetches each published file by its name. A folder listing, another path and a write are refused, and the account can read neither the authority's state nor the signer's folder.
+      status: pending
+      falsifying_mutation: The server runs under the authority's account.
+    - test_name: test_publications_land_in_the_order_of_their_versions
+      description: Two publications at once leave the newer list on disk, and a list signed after the authority's state was put back from a copy has a higher version.
+      status: pending
+      falsifying_mutation: Publications run without the lock.
+      negative_control: One publication alone leaves its own list.
+    - test_name: test_signer_stops_for_good_on_a_key_file_it_must_not_use
+      description: A key file of another account, one that others can read and a damaged one each stop the signer once. It is not restarted, and health names the file.
+      status: pending
+      falsifying_mutation: The service restarts after every failure.
+      negative_control: After the file is corrected and the service started, the signer issues again.
+
+** KBR-M3: The broker's SSH agent
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+   Spec: [[file:../../specs/Sandboxing/Key-Broker.md][SSH]], Log and Failure (KBR-REQ1, KBR-REQ3, KBR-REQ4).
+   Session identity and certificates sit behind traits, with test
+   implementations until KBR-M5 joins the real ones.
+
+*** Deliverables
+    - [ ] Crate =ah-key-broker=: the agent protocol with session binding, in-memory session keys, the signing rules, the decision log.
+    - [ ] The generated SSH client configuration.
+    - [ ] =ah server key-broker= under its own account, with a NixOS module and a plain-systemd unit, off by default.
+
+*** Verification
+    - test_name: e2e_stock_ssh_logs_in_through_the_broker
+      description: The unmodified ssh, scp and git-over-ssh reach a real sshd with no broker argument.
+      status: pending
+      vacuity_guard: The target's log names the session's certificate.
+    - test_name: test_agent_signs_only_a_login_bound_to_an_assigned_host_key
+      description: Refuses an unbound request, a binding for forwarding, a binding with a bad server signature, an unassigned host key, and data that is not a login.
+      status: pending
+      negative_control: A correctly bound login to an assigned host key is signed.
+      falsifying_mutation: Skipping the server signature check accepts a forged binding.
+    - test_name: e2e_agent_account_cannot_read_a_broker_key
+      description: From the agents' account, reading the state directory, tracing the broker, reading its memory and every agent-protocol request return no private key.
+      status: pending
+      vacuity_guard: The broker's account reads the state directory, and root finds the session key in the broker's memory.
+    - test_name: test_every_decision_is_logged_without_key_material
+      description: Allowed and refused requests each append one line with session, purpose, target and reason, and no line contains a key, token or password used in the test.
+      status: pending
+
+** KBR-M4: Pull requests with stock gh through the session's broker
+   :PROPERTIES:
+   :status: planned
+   :depends_on: KBR-M1 KBR-M12 KBR-M13
+   :complexity: large
+   :END:
+
+   Spec: [[file:../../specs/Sandboxing/Key-Broker.md][GitHub requests]] and One vocabulary (KBR-REQ1, KBR-REQ6, KBR-REQ13).
+
+*** Deliverables
+    - [ ] Crate =negotiated-access= (NM2's name): the scope entry, the subset check and the access request with its three answers. A first stage of the token: one the broker looks up, bound to one session's socket. The attenuable token of decision NS2 stays with M15.
+    - [ ] The manifest tables of M9 that a route map needs, with their validation.
+    - [ ] The gate stage (M10's): a closed route map with action, risk and resource, REST and GraphQL field paths, over a Unix socket with plain HTTP. It runs in a sandbox without home, network or login, and hands a checked description to the process that holds the login.
+    - [ ] The GitHub profile: the routes of =gh pr create=, =gh pr edit= and =gh pr checks=, the limits on source and target branch, and the check of the login's own exceptions from branch rules.
+    - [ ] The launch: the grant from the profile and =--allow-access=, the broker outside the sandbox, =gh='s settings inside it, and "not restricted" for a session that can read the login.
+    - [ ] =ah agent request-access= over the sudo broker's approval bus.
+
+*** Verification
+    - test_name: e2e_stock_gh_opens_a_pull_request_without_a_login
+      description: The unmodified gh in a real sandboxed session creates and edits a pull request and reads its checks on a GitHub stand-in; the login appears in no output, argument, environment or file of the session.
+      status: pending
+      allowed_mocks: A local server with recorded GitHub answers stands in for GitHub, whose login no test may use.
+      vacuity_guard: The stand-in received the login and the text of the file.
+      negative_control: The same command without the broker fails for lack of a login.
+    - test_name: test_request_outside_the_grant_is_refused
+      description: Another repository, by name and by node ID, a source branch that does not match, another target, a merge, a GraphQL document with one field outside the grant, and an unmapped route are each refused before anything is sent, and logged.
+      status: pending
+      falsifying_mutation: Checking only the first root field of a document lets the second through.
+    - test_name: e2e_access_request_widens_the_running_session
+      description: A refused command names the request; after approval the same command succeeds; a denial, and a request beyond the ceiling, change nothing. A manager's approval of push-workflows or merge changes nothing either.
+      status: pending
+      falsifying_mutation: Taking the mode from the request lets a session turn hold into allow.
+    - test_name: e2e_access_request_approved_for_another_session_changes_nothing_here
+      description: Two sessions send the same request with the same request id, and only the first one's is approved. The second one's access is unchanged and its request stays open, also after a decision sent for it through the first session.
+      status: pending
+      falsifying_mutation: The gate matches a decision by its request id alone.
+      negative_control: The first session's access is widened.
+    - test_name: e2e_session_that_can_read_the_login_gets_no_grant
+      description: A launch with the person's home, without a sandbox, or without a session anchor gets no GitHub grant and says it is not restricted.
+      status: pending
+      negative_control: The same launch with an isolated home gets the grant.
+    - test_name: e2e_reading_process_has_no_login_and_no_network
+      description: From inside the process that reads a session's requests, a planted login, the home and any network connection are out of reach, and an oversized, deeply nested or slow request ends with a refusal.
+      status: pending
+      falsifying_mutation: Starting it without its sandbox exposes the planted login.
+    - test_name: test_connection_from_another_anchor_is_refused_before_the_reader_sees_it
+      description: A connection from no session anchor, or from another session's, is refused with the reason before a byte is read, and GitHub's stand-in receives nothing.
+      status: pending
+      falsifying_mutation: The gate goes by the socket the connection came through alone.
+      negative_control: A connection from the session's own anchor is served.
+    - test_name: test_an_anchored_session_without_a_registration_is_refused
+      description: A session that has an anchor but was not registered as restricted is refused, and the reader never runs.
+      status: pending
+      falsifying_mutation: The gate skips the look into its registrations.
+      negative_control: The same session is served once registered.
+    - test_name: test_reader_that_cannot_confine_itself_is_a_fault_of_the_gate_not_a_refusal
+      description: The reader starts with a descriptor limit that keeps it from confining itself. The gate accepts nothing and reports a fault of its own, not a refused request.
+      status: pending
+      falsifying_mutation: The gate accepts connections before the reader's ready mark.
+    - test_name: e2e_github_socket_refuses_a_caller_outside_the_anchor
+      description: A process of the same user outside the sandbox, one in another session's anchor, and one that reaches the socket through /proc are each refused before a byte of the request is read.
+      status: pending
+      negative_control: A process of the session is served.
+      falsifying_mutation: Going by the socket alone serves the foreign process.
+
+** KBR-M5: First slice: SSH for working sessions on Linux
+   :PROPERTIES:
+   :status: planned
+   :depends_on: KBR-M1 KBR-M2 KBR-M3
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+   Joins the three crates. After this milestone a computer can be switched over
+   (KBR-REQ11).
+
+*** Deliverables
+    - [ ] The broker uses real anchors and the real authority, with renewal at half life.
+    - [ ] =ah health= reports the broker, the authority and, where the agents' account becomes root without a password, that the broker is not relied upon.
+    - [ ] =ah keys on= and =ah keys off= switch a computer to the broker and back, without a rebuild.
+    - [ ] The restore unit of the system, whose processes are anchored for one session record each; without it, a restored manager asks the person.
+    - [ ] Keys in memory are locked against swapping and left out of core dumps, or the service does not start.
+    - [ ] The broker's entry socket, over which a launcher asks to be anchored, also from inside a session, and the origins the broker hands to the helper.
+
+*** Verification
+    - test_name: e2e_keys_on_refuses_a_person_s_overruling_ssh_config
+      description: The person's SSH configuration shares connections to one target. ah keys on refuses, changes nothing and names the option and the target. After the line is taken out it succeeds. When the line comes back later, ah health names it.
+      status: pending
+      negative_control: With the check left out and the shared connection open, a second session reaches the target without asking the broker.
+      falsifying_mutation: The check reads the generated block alone instead of what ssh -G answers.
+    - test_name: e2e_two_sessions_reach_only_their_own_targets
+      description: One user, one computer, two sessions, two real sshd targets; each session reaches its own and is refused the other's by the broker, and by the target when the broker's check is disabled.
+      status: pending
+      vacuity_guard: Both allowed logins succeed in the same run.
+    - test_name: e2e_access_survives_restart_and_authority_outage
+      description: After a broker restart with nobody present a session logs in again; with the authority stopped, a running session keeps its access and a new session is refused with a reason.
+      status: pending
+    - test_name: e2e_only_a_proven_decider_grants_access
+      description: For an ssh entry and for the manager role, a process of the same account outside every anchor answers the request on every path that accepts one, and nothing is granted; neither when the asking session answers.
+      status: pending
+      negative_control: A manager's answer over its own broker, and the person's on the authority's computer, grant it.
+      falsifying_mutation: Counting an answer from outside every anchor as the manager's lets the process through.
+    - test_name: e2e_keys_commands_reach_the_authority_through_the_broker
+      description: The key commands work from a session through its broker to a real authority, and a session without the manager role is refused another session's assignments.
+      status: pending
+      falsifying_mutation: The broker passes the request on without the session's identity.
+      negative_control: A manager sees and removes an assignment of its own.
+    - test_name: e2e_claim_code_cannot_be_taken_from_the_launcher
+      description: Another process of the account tries to read the code from the launcher's descriptors while it waits, and to redeem a code of a manager that did not start it.
+      status: pending
+      vacuity_guard: A dumpable stand-in for the launcher leaks its code to the same process.
+    - test_name: e2e_switching_back_restores_the_old_key
+      description: After =ah keys off= the old key logs in again without a rebuild, a rebuild keeps the switch off, and =ah keys on= brings the broker back.
+      status: pending
+    - test_name: e2e_nested_start_gets_its_own_session
+      description: A session started from a session is told apart from it, has no name and no grant of its parent, and cannot use more memory than its parent could.
+      status: pending
+      negative_control: A re-run of the launcher for the same session keeps its anchor.
+      falsifying_mutation: Allowing the start from a sandbox's subtree lets a sandboxed process out.
+    - test_name: test_a_chosen_name_never_inherits_a_record
+      description: A session that chooses the name of a running or of an ended manager gets a record with a new id, the manager's record stays, and after a restart only the manager's own record brings the role back.
+      status: pending
+      falsifying_mutation: The broker looks the record up by name for a new session.
+      negative_control: A restore for the manager's record keeps its id and its role.
+    - test_name: e2e_a_finished_session_is_not_restored
+      description: A session that ended while the computer ran on is not started after a restart. One that ran until the computer was switched off, and one that ran until an orderly reboot, are.
+      status: pending
+      falsifying_mutation: The restore passes over no record, marked or not.
+      negative_control: Before the time is up, a session that just ended is not marked.
+    - test_name: a_record_of_an_earlier_boot_is_never_marked_ended
+      description: A record of an earlier boot isn't marked as ended, however long its anchor has been gone, and no record is marked while the system is stopping.
+      status: pending
+      falsifying_mutation: The broker looks only at how long the anchor has been gone.
+      negative_control: A record of the present boot is marked once its anchor has been gone for five minutes.
+    - test_name: e2e_user_unit_cannot_restore_a_manager
+      description: A process of the user, a unit of the user's service manager and a process that joins that unit each ask to restore a session record and are refused, and so is an interpreter owned by root that runs in the restore unit itself.
+      status: pending
+      negative_control: The system unit restores the manager with nobody present.
+      falsifying_mutation: Accepting the user's restore unit restores the manager for it.
+    - test_name: e2e_health_says_when_the_broker_is_relied_upon
+      description: As the agents' account, health reports the broker, the authority and that the broker is relied upon. While that account becomes root without a password, health says that the broker is not relied upon and why.
+      status: pending
+      negative_control: When root needs a password again, health says relied upon again.
+      falsifying_mutation: Leaving the check for root out keeps the broker relied upon.
+    - test_name: e2e_broker_memory_is_locked_and_never_dumped
+      description: The running broker has locked memory and a core file limit of zero, and no other process of its account may read its memory.
+      status: pending
+      vacuity_guard: A plain process of the same account can be read.
+      falsifying_mutation: Leaving the process dumpable lets the account read its memory.
+
+** KBR-M6: Commit keys
+   :PROPERTIES:
+   :status: planned
+   :depends_on: KBR-M5 KBR-M13
+   :complexity: medium
+   :END:
+
+   Spec: [[file:../../specs/Sandboxing/Key-Broker.md][Commit signatures]] (KBR-REQ4, KBR-REQ7).
+
+*** Deliverables
+    - [ ] The signing client for =gpg.ssh.program= and the =git= namespace rule.
+    - [ ] A landing queue as an anchored service with a key of its own.
+
+*** Verification
+    - test_name: e2e_commit_is_signed_by_the_commit_key_only
+      description: git commit produces a signature git verify-commit accepts under the computer's commit key; a login key and another namespace are refused.
+      status: pending
+      negative_control: Verification against another computer's key fails.
+    - test_name: test_signing_permit_names_one_key_and_ends
+      description: The broker refuses to sign without a permit, after the permit ended, with another computer's key, and for a session whose manager's grant has no signing.
+      status: pending
+      negative_control: A session with a valid permit signs with its own computer's key, also while the authority is down.
+      falsifying_mutation: Ignoring the end of the permit lets a blocked computer sign for ever.
+    - test_name: e2e_a_session_without_a_permit_commits_unsigned
+      description: The person's configuration signs every commit with a key of their own. A session without a permit commits unsigned and never starts the person's signing program, and the person's own commits stay signed as before.
+      status: pending
+      falsifying_mutation: Leaving commit.gpgsign out makes the session's commit fail at the broker instead of going unsigned.
+    - test_name: e2e_a_session_that_gets_its_permit_later_signs_with_dash_s
+      description: A session started without a permit gets one while it runs. git commit -S then makes a commit that verifies under the computer's commit key.
+      status: pending
+      negative_control: The same command before the permit is refused.
+    - test_name: e2e_an_untrusted_repositorys_configuration_changes_neither_program_nor_proxy
+      description: A repository's own configuration names another signing program and another proxy for GitHub. In the session the broker's signing program and gate are used.
+      status: pending
+      vacuity_guard: Without the session's settings, the repository's program and proxy are used.
+      falsifying_mutation: The settings are written to the person's configuration file instead of the session's environment.
+    - test_name: e2e_landing_queue_signs_with_its_own_key
+      description: A landing commit verifies under the queue's key, and a session cannot obtain a signature with it.
+      status: pending
+
+** KBR-M7: macOS
+   :PROPERTIES:
+   :status: planned
+   :depends_on: KBR-M5
+   :complexity: large
+   :requires: os.macos
+   :END:
+
+*** Deliverables
+    - [ ] A run on a real Mac that confirms how audit sessions treat a keychain, with a made-up keychain of its own.
+    - [ ] The handover of an agent's own login, for each agent that keeps it in the keychain.
+    - [ ] The anchor, the broker's account and its LaunchDaemon.
+    - [ ] A check of the speaking process that holds for the whole connection, and a way for ssh, git and gh to pass it.
+
+*** Verification
+    - test_name: e2e_macos_session_sees_no_login_keychain
+      description: In an anchored session a made-up entry of a keychain that the person's login session unlocked can't be read, and no dialog appears.
+      status: pending
+      negative_control: The login session reads the entry before and after.
+      falsifying_mutation: The agent starts in the launcher's own audit session.
+    - test_name: e2e_macos_agent_gets_its_own_login_only
+      description: An agent that keeps its login in the keychain starts in an anchored session with that login, and a second made-up entry of the same keychain is nowhere in its environment or files.
+      status: pending
+      negative_control: Without the handover the agent has no login.
+      falsifying_mutation: The launcher hands in every entry it can read.
+    - test_name: e2e_macos_session_anchor_cannot_be_forged
+      description: The sessions of one user are told apart by the broker, and an unprivileged process cannot take another's anchor.
+      status: pending
+      negative_control: A process outside every session is refused.
+    - test_name: e2e_macos_relay_serves_its_own_session_only
+      description: Another session's process and a process outside every session connect to a session's relay by its path. Both are refused before a request is read.
+      status: pending
+      negative_control: gh in the relay's own session is served.
+      falsifying_mutation: Without the check of the audit session, the process outside is served.
+    - test_name: e2e_macos_only_the_sessions_own_process_is_served
+      description: Real ssh, git and gh of a session are served; a program outside the session is refused before a request is read, also over a connection another process opened.
+      status: pending
+      falsifying_mutation: Going by the socket alone serves the foreign program.
+
+** KBR-M8: Windows
+   :PROPERTIES:
+   :status: planned
+   :depends_on: KBR-M5
+   :complexity: large
+   :requires: os.windows
+   :END:
+
+*** Deliverables
+    - [ ] A check that the shipped OpenSSH client sends the session binding to an agent on a named pipe.
+    - [ ] The pool of session accounts: made at install, given access per session, and cleared before it is used again.
+    - [ ] The anchor helper with a job per session, the broker's service account and the named-pipe endpoint.
+    - [ ] The handover of an agent's login to the session's account, shared with KBR-M7.
+
+*** Verification
+    - test_name: e2e_windows_session_anchor_cannot_be_forged
+      description: A process of one session, started in its job and through the Task Scheduler, cannot open or inject into another session's process, and the broker refuses the one outside the job.
+      status: pending
+      negative_control: Two processes of one account can open each other, so the test sees the access it says is refused.
+      falsifying_mutation: Both sessions run as the same account, each in its own job.
+    - test_name: e2e_windows_session_account_is_cleared_before_reuse
+      description: A session leaves a process and a scheduled task behind. Its account serves no other session until both are gone and the profile is new.
+      status: pending
+      falsifying_mutation: The account returns to the pool when the job is empty.
+
+** KBR-M9: Blocking, a second authority, and keys with a password
+   :PROPERTIES:
+   :status: planned
+   :depends_on: KBR-M5
+   :complexity: medium
+   :END:
+
+   Spec: [[file:../../specs/Sandboxing/Key-Broker.md][Blocking a computer]] and Keys with a password (KBR-REQ8, KBR-REQ9).
+
+*** Deliverables
+    - [ ] =ah keys authority block= and =unblock=.
+    - [ ] A second authority with its own CA key and a copy of the assignments.
+    - [ ] Protected keys, unlocked as root in a terminal. The prompt on another device is an outstanding task.
+    - [ ] A block that reaches every authority and the list of allowed signers.
+
+*** Verification
+    - test_name: e2e_block_with_disconnect_ends_open_connections
+      description: After a block with =--disconnect= the blocked computer's open session on a target ends within a minute, and the one of another computer goes on.
+      status: pending
+      negative_control: A block without it leaves the open session running.
+    - test_name: e2e_blocked_computer_loses_access_others_keep_it
+      description: After a block, new logins from one computer are refused while an open session from another continues.
+      status: pending
+    - test_name: e2e_protected_key_waits_for_a_person
+      description: A request for a locked key waits, a password offered by the session is not accepted, and the person unlocks it as root in a terminal until restart.
+      status: pending
+    - test_name: test_waiting_for_a_locked_key_blocks_no_other_key
+      description: While as many requests as allowed wait for a locked key, a session with an unlocked key still gets its signature, and a further request for the locked key is refused with the reason.
+      status: pending
+      falsifying_mutation: Without a limit of their own, the waiting requests use up every connection.
+    - test_name: test_a_lifted_block_stays_at_the_other_authority
+      description: A computer is blocked, and both authorities refuse it. After the block is lifted on one, that one serves the computer again and the other still refuses it until the person lifts it there.
+      status: pending
+      falsifying_mutation: The later change of a block wins, as for an assignment.
+    - test_name: e2e_a_block_holds_while_the_other_authority_is_down
+      description: The first authority issued certificates to two computers and is then lost. One computer is blocked at the second authority. A target refuses its certificates of both authorities, and it gets no new one.
+      status: pending
+      falsifying_mutation: A list's entries count only under its own authority's CA.
+      negative_control: The other computer still logs in and renews at the second authority.
+    - test_name: test_a_block_names_the_authority_it_did_not_reach
+      description: With one authority out of reach, a block fails visibly, names it, holds at the other, and arrives by itself once the first one is back.
+      status: pending
+      falsifying_mutation: The command reports success when one authority accepted the block.
+      negative_control: With both in reach the block succeeds at once.
+    - test_name: test_a_returning_authority_catches_up_before_it_issues
+      description: An assignment is removed at the second authority while the first one is down. The first one comes back with its old state and refuses the session.
+      status: pending
+      falsifying_mutation: An authority issues before it has fetched the other's changes.
+      negative_control: A session whose assignment was not removed gets its certificate from the returned authority.
+    - test_name: test_a_second_authority_goes_on_with_an_old_copy
+      description: With the first authority lost for a day, the second one still renews for copied assignments, and health shows the copy's age.
+      status: pending
+      falsifying_mutation: Copied assignments are refused once the copy is fifteen minutes old.
+      negative_control: A session that was never assigned is refused.
+    - test_name: test_a_session_one_authority_refused_is_not_asked_of_the_other_while_it_is_down
+      description: A session the first authority refused gets nothing from the second one after the first can't be reached.
+      status: pending
+      falsifying_mutation: The broker forgets a refusal when the authority goes down.
+      negative_control: A session it had not refused is served by the second one.
+    - test_name: test_a_refusal_is_never_asked_of_the_other_authority
+      description: With two authorities configured, a request the first one refuses is refused, and the second one receives nothing.
+      status: pending
+      falsifying_mutation: Every failed answer passes the request on.
+      negative_control: With the first authority unreachable, the second one answers.
+    - test_name: test_two_authorities_lists_are_joined_and_neither_lifts_the_others
+      description: A newer, empty list of one authority leaves the other's entries in force, and an entry of one does not refuse a certificate of the other with the same serial or key ID.
+      status: pending
+      falsifying_mutation: Applying every entry under one CA refuses the wrong certificate.
+    - test_name: test_block_misses_no_certificate_issued_at_that_moment
+      description: A certificate request waits inside the signer while its computer is blocked. The certificate is refused or on the list. When the authority ends after it saved the block and before it published it, the next start publishes the block.
+      status: pending
+      negative_control: Another computer's request at the same moment gets a certificate that is not on the list.
+      falsifying_mutation: Collecting the serials before the refusal is saved misses the waiting certificate.
+    - test_name: test_a_block_waiting_for_a_publication_is_not_lost
+      description: A block saved while a publication runs is published by the next one.
+      status: pending
+      falsifying_mutation: The running publication counts the block as published.
+      negative_control: A block saved before the publication is in it.
+
+** KBR-M10: Pushes and private downloads
+   :PROPERTIES:
+   :status: planned
+   :depends_on: KBR-M4
+   :complexity: large
+   :END:
+
+   Spec: [[file:../../specs/Sandboxing/Key-Broker.md][How the stock tools reach the broker]] (KBR-REQ3, KBR-REQ6).
+
+*** Deliverables
+    - [ ] The gate for Git over HTTPS: the credential helper, the certificate bundle, the ref check, the comparison with GitHub's real tip, the separate process that receives the pack, and the broker's own repository from which it pushes.
+    - [ ] Private =github:= inputs of Nix through the same broker.
+
+*** Verification
+    - test_name: test_a_new_branch_cannot_bring_back_a_removed_workflow
+      description: A new branch that starts at an old commit of a base branch, with a workflow removed since, is refused, and the refusal says to rebase.
+      status: pending
+      negative_control: A new branch from the present tip of a listed base branch that is not the default branch is accepted, and so is a merge of that tip into an existing branch.
+      falsifying_mutation: Comparing with the merge base only lets the removed workflow run.
+    - test_name: test_a_push_to_a_base_branch_matches_only_its_own_tip
+      description: A push to one base branch whose workflow files are those of another base branch is refused.
+      status: pending
+      falsifying_mutation: Any base branch's tip counts for a push to a base branch.
+      negative_control: A push with the branch's own workflow files passes.
+    - test_name: test_a_push_that_lacks_an_object_is_refused
+      description: A push whose new commit links to an object that neither the push nor GitHub's branches hold is refused before GitHub gets anything.
+      status: pending
+      falsifying_mutation: The check of the links is left out.
+      negative_control: The same push with the object passes.
+    - test_name: e2e_stock_git_push_lands_through_the_broker
+      description: The unmodified git push origin agents from a sandboxed session updates a real git HTTP backend, and a private fetch works.
+      status: pending
+      allowed_mocks: A local git http-backend that checks the login stands in for GitHub.
+      vacuity_guard: The backend's ref moved to the pushed commit.
+    - test_name: test_push_outside_the_grant_sends_nothing
+      description: A push naming agents and dev, a deletion, a tag, a forced push, a false old value, a commit that changes a workflow file, and one that renames a file into or out of =.github/= are refused whole, and the backend receives no request that writes.
+      status: pending
+      falsifying_mutation: Checking only the first ref update lets dev through.
+    - test_name: test_github_login_is_handed_over_by_the_person_only
+      description: A stand-in login handed over from outside every session is kept in a file only the broker's account can read, and the log names its account, not its value. The same command inside a session is refused, and so is the login of another account. After --forget the gate refuses every request.
+      status: pending
+      falsifying_mutation: The broker does not look at which session the process belongs to.
+    - test_name: test_a_failed_probe_leaves_the_gate_folder_empty
+      description: The probe inside the sandbox reaches the person's home, or sends no report in time. The session starts, its gate folder holds no socket, its environment has no Git setting for the gate, and the launch names the reason. With a passing probe both sockets are there.
+      status: pending
+      falsifying_mutation: The gate opens before the report.
+    - test_name: test_the_session_cannot_plant_a_socket_in_its_gate_folder
+      description: From inside the session, creating, renaming and removing an entry of the gate folder all fail, while connecting to the gate works.
+      status: pending
+      falsifying_mutation: The folder belongs to the session's user and is bound writable.
+    - test_name: e2e_nix_forwarder_keeps_the_session_network_rules
+      description: Through the forwarder, Nix reaches a listed GitHub host by the broker's socket and an allowed other host directly. A host that the session's network rules refuse stays refused, and another tool of the session has no proxy variable.
+      status: pending
+      falsifying_mutation: The forwarder runs outside the session's sandbox.
+    - test_name: e2e_private_nix_input_through_the_broker
+      description: Stock Nix locks, updates and evaluates a flake with a private github input in a sandboxed session.
+      status: pending
+      negative_control: Without the broker the same command fails.
+    - test_name: test_ref_that_moves_during_the_check_stops_the_push
+      description: The backend's ref moves after the broker fetched the tip; nothing is overwritten, and no other ref of the same push changes.
+      status: pending
+      falsifying_mutation: Pushing without the lease overwrites the other commit.
+
+** KBR-M11: Merging pull requests
+   :PROPERTIES:
+   :status: planned
+   :depends_on: KBR-M4
+   :complexity: small
+   :END:
+
+   Spec: [[file:../../specs/Sandboxing/Key-Broker.md][Pull requests]] (KBR-REQ13).
+
+*** Deliverables
+    - [ ] =gh pr merge= as an action that is always held, with the conditions of the spec.
+
+*** Verification
+    - test_name: test_merge_needs_every_condition
+      description: A merge is refused when the scope, the approval, a review or a check the target's rules require, or the exact commit is missing, each on its own; also when the login could pass over those rules.
+      status: pending
+      allowed_mocks: Recorded GitHub responses.
+      negative_control: With all of them present the merge is requested for exactly that commit.
+    - test_name: test_merge_approval_counts_once_for_one_commit
+      description: An approval that was used, is older than ten minutes, or was given for a commit that is no longer the head merges nothing, and neither does the approval of a manager whose grant has no merge.
+      status: pending
+      allowed_mocks: Recorded GitHub responses.
+      falsifying_mutation: The broker looks only at whether the pull request was approved.
+      negative_control: A fresh approval of the present head by the person, or by a manager to whom the person gave the right, merges it.
+    - test_name: test_merge_has_no_side_route
+      description: Automatic merging, joining a merge queue and deleting the branch, by REST and by GraphQL, are refused, and GitHub's stand-in receives nothing.
+      status: pending
+      allowed_mocks: Recorded GitHub responses.
+      falsifying_mutation: The route map also takes the call for automatic merging.
+      negative_control: The plain merge call with the commit passes the route map.
+
+** KBR-M14: A role on a Linux without NixOS
+   :PROPERTIES:
+   :status: planned
+   :depends_on: KBR-M5 KBR-M9 KBR-M12
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+   Spec: [[file:../../specs/Sandboxing/Key-Broker.md][Where things run]] (KBR-REQ12).
+
+*** Deliverables
+    - [ ] =ah keys install= with =--dry-run= and =--remove=, for the roles =broker=, =target= and =authority=.
+    - [ ] The packages carry the helper, the signing program, the list fetcher and the units, all switched off.
+    - [ ] One function names the socket on which the broker reaches the anchor helper.
+    - [ ] =ah health= reads the same state on every Linux.
+
+*** Verification
+    - test_name: e2e_programs_from_a_nix_store_survive_a_collection
+      description: On a Linux with a Nix store of root's, the broker's programs come from the store. After a garbage collection inside the test machine the broker still starts, and after --remove the next collection takes the closure away.
+      status: pending
+      falsifying_mutation: Only the program's own file is copied and nothing keeps its interpreter.
+      negative_control: A store that belongs to the served account is refused.
+    - test_name: e2e_roles_install_on_a_linux_without_nixos
+      description: On a plain distribution the command sets up a broker and a target. After the switch a session logs in with stock ssh, and after the removal ssh works as before the installation.
+      status: pending
+      negative_control: Before the switch the same login does not use the broker.
+      vacuity_guard: The computer has no Nix store.
+    - test_name: test_install_refuses_a_program_the_agents_account_can_replace
+      description: A program, or any folder above it, that the agents' account can write is refused, and nothing has been written.
+      status: pending
+      falsifying_mutation: Only the program's own mode is checked.
+    - test_name: e2e_a_failed_install_leaves_logins_working
+      description: With an sshd configuration that does not pass its own check, the command stops, sshd is not reloaded, and the earlier files are back.
+      status: pending
+      falsifying_mutation: sshd is reloaded before the check.
+    - test_name: e2e_only_sessions_use_the_broker
+      description: With the switch on, a session logs in to a target through the broker, while the served user's own terminal, root and a second account log in to the same target with their own keys.
+      status: pending
+      falsifying_mutation: The block applies to every process of the served user.
+      negative_control: The served user's own login never appears in the broker's log.
+    - test_name: e2e_a_damaged_list_keeps_nobody_else_out
+      description: With an unreadable revocation list on a target, root and a second account log in with their own keys, a certificate is refused, and the next round of the fetcher puts the last good list back.
+      status: pending
+      falsifying_mutation: The settings stand outside the block for the one account.
+    - test_name: e2e_a_block_reaches_a_target_without_nixos
+      description: A computer blocked at the authority is refused by a target on a plain distribution after the fetcher's next round.
+      status: pending
+      falsifying_mutation: The installer leaves the fetcher's timer out.
+    - test_name: e2e_an_install_killed_between_two_steps_can_be_undone
+      description: The installer is killed after each of its writes in turn. Every time root and the served user still log in, a second run completes the installation, and --remove brings back the files from before.
+      status: pending
+      falsifying_mutation: A file is written before it is recorded.
+      vacuity_guard: At least one kill lands between a write and the record of the next step.
+    - test_name: e2e_a_removed_broker_does_not_come_back_switched_on
+      description: After installation, switch-on, --remove and a new installation, the broker is off and a session's ssh takes the old path throughout.
+      status: pending
+      falsifying_mutation: --remove leaves the switch's file behind.
+    - test_name: e2e_a_running_sandbox_reaches_a_restarted_broker
+      description: The broker is restarted while a sandboxed session runs; the session then logs in to its target.
+      status: pending
+      falsifying_mutation: The socket's folder is made anew at the start.
+    - test_name: e2e_ssh_in_a_sandbox_reads_the_system_configuration
+      description: With a drop-in of root's in the system's SSH client configuration, ssh and git over ssh work inside a sandbox and use the drop-in's options.
+      status: pending
+      negative_control: Reading the original drop-in inside the sandbox fails with bad owner or permissions.
+    - test_name: e2e_a_sandboxed_session_knows_its_targets_host_keys
+      description: A sandboxed session whose home hides the person's known hosts logs in to its target through the broker.
+      status: pending
+      falsifying_mutation: The block reads the person's known hosts instead of asking the broker.
+      negative_control: A server at the target's address with another host key is refused, although the person's known hosts name that key.
+    - test_name: e2e_a_dev_session_logs_in_to_its_target_through_the_broker
+      description: A session under the real dev-session profile logs in by ssh to a real target, with the host key and the certificate from the installed broker, and again after the broker restarts.
+      status: pending
+      vacuity_guard: The target's log names the session as the certificate's key ID.
+      falsifying_mutation: The launch does not carry the broker's socket folder into the sandbox.
+    - test_name: e2e_a_login_older_than_the_installation_reaches_the_broker
+      description: A session started from a login that was open before the installation logs in to its target through the broker, and a second account's connection is closed before anything is read from it.
+      status: pending
+      falsifying_mutation: The socket belongs to a group the served user joins at the installation.
+
+* Outstanding Tasks
+  - The password prompt on another device ([[file:../../specs/Sandboxing/Sudo-Broker.md][A request from a system service]]): it needs the common proof type of a person's decision, with room for a device signature. Until then a key is unlocked as root in a terminal (KBR-M9).
+  - The open questions of the spec: logins on macOS (KBR-M7), accounts and sandbox limits on Windows (KBR-M8).
+  - Not tested yet: retiring old keys (KBR-REQ11), the full tests of KBR-REQ1 to KBR-REQ3 on macOS and Windows (KBR-REQ12), GitHub's own branch rules (KBR-REQ6), a push after a computer restart (KBR-REQ8), and the limits on a restricted session's prompts and server calls.
