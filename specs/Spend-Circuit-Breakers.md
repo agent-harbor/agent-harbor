@@ -19,7 +19,7 @@ last_updated: 2026-10-22
 > approval); ◐ M6
 > (the Workspace-Template breaker at dispatch, §"Workspace-Template Circuit
 > Breaker"; branch promotion waits on Enabled Practices EP9); ◐ M7 (the trip's escalation page and its escalation down the chain, item 10 of that section, and the
-> approval of the trip's window through the REST route and the CLI, item 11; the WebUI card waits on the currency rule and the WebUI approval path, the refusal of a capped workspace no one can be paged for waits on Workspace Templates, and the round H1 and round I Spec Changes await approval); ◐ M8 (the ledger's spend on the org chart, item 12 of that section; the per-person spend and the dollar figures in the WebUI wait on decisions, and its Spec Changes await approval); ◐ M10 (the task's own ceiling as a turn-gate scope, Boundary 1 item 1; how a raised ceiling resumes the paused session waits on a decision, installing the gate in the proxy that serves a session is an open issue, and its Spec Changes await approval); M11 (the ledger's workspace scope) and M12 (the session's gate in its proxy) are planned, their specifications awaiting approval. Milestones M0–M12 in
+> approval of the trip's window through the REST route and the CLI, item 11; the WebUI card waits on the currency rule and the WebUI approval path, the refusal of a capped workspace no one can be paged for waits on Workspace Templates, and the round H1 and round I Spec Changes await approval); ◐ M8 (the ledger's spend on the org chart, item 12 of that section; the per-person spend and the dollar figures in the WebUI wait on decisions, and its Spec Changes await approval); ◐ M10 (the task's own ceiling as a turn-gate scope, Boundary 1 item 1; how a raised ceiling resumes the paused session waits on a decision, installing the gate in the proxy that serves a session is an open issue, and its Spec Changes await approval); M11 (the ledger's workspace scope) is planned, its specification approved; M12 (the session's gate in its proxy) is planned, its specification awaiting approval. Milestones M0–M12 in
 > [2026-10-22-Spend-Circuit-Breakers.milestones.org](../milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org).
 
 ## Overview
@@ -774,7 +774,14 @@ _approval: pending_, as far as a replacement goes beyond the quoted decisions.
    the metered cost alone (`spent_microdollars - subscription_microdollars`),
    under `"api_equivalent"` and `"both"` the whole of `spent_microdollars`.
    Because both sums are kept, a change of `subscription_accounting` applies
-   to the next check, to the window's turns before it as well.
+   to the next check, to the window's turns before it as well. A pending entry
+   carries the funding of the account it was admitted for. When settlement
+   records another account (§ "Database Tables", "Pending entries", says
+   which it may record), it records the funding the server's own record
+   holds for that account, and `subscription_microdollars` moves by its own
+   difference. An entry written
+   before the ledger recorded funding is `metered`, so its cost counts against
+   every USD cap in every mode.
 
    **The primary window.** `AccountLimitStore::subscription_window_used_percent`
    reads the account's most used account-wide plan window: of its latest
@@ -910,8 +917,8 @@ role, team_id, org_id)`:
    ([issue](../issues/2026-11-30-a-proxied-turn-that-ends-without-a-usage-report-is-never-written-to-the-spend-ledger.org)).
 
    **The scopes a turn is recorded under.** _Pending the operator's review
-   (M6 Spec Changes, round N, M6-3, for the `workspace` scope; M12 Spec
-   Changes, round N, for the rest)._ A turn is recorded under the scopes of
+   (M12 Spec Changes, round N), except the `workspace` scope:_ _Approved
+   2026-12-18 by ZK (M6-3, re-asked)._ A turn is recorded under the scopes of
    its session's gate, which the server resolves
    (§ "The session's gate in its proxy"): the organization (`org_id`); the
    department, the slug of the team that owns its task (`team_id`, as
@@ -921,7 +928,9 @@ role, team_id, org_id)`:
    campaign, its task (`campaign_id`); the role the session runs as, its
    `sdk.role` label; and the branch, the session. A delegated agent's turn is recorded under the
    role `delegated_agent`, the campaign `delegated-agent:<agent_id>`
-   (§ "Current State") and the workspace the agent belongs to. A turn of
+   (§ "Current State") and the workspace the agent belongs to
+   (_routine Design under the operator's ruling of 2026-12-21;
+   independently reviewed 2026-12-25_). A turn of
    the Manager's own model requests is recorded as § "The session's gate
    in its proxy" item 5 says.
 
@@ -1171,45 +1180,26 @@ gate of its own.
    `budget_exhausted`, and never reads as `unlimited`. A workspace deleted from
    the catalog is missing: its tasks and sessions keep its identity
    (`tasks.workspace_uid`), so every later dispatch into them is refused.
-3. **Which spend.** The `daily` and `monthly` rollups of the **`org`** scope in
-   `spend_window_rollups`, for the current UTC windows. The ledger has no
-   workspace scope, because the turn writers (the proxies, M3) do not know a
-   session's workspace. So a workspace's breaker counts all of its
-   organization's spend in those windows, and two workspaces of one
-   organization weigh the same spend against their own ceilings. This is the
-   rule for now (operator decision of 2026-11-24, M6-3): a workspace scope
-   is coming, in which every turn writer records the session's workspace
-   and the rollups carry the scope kind, and its specification is pending
-   (written and reviewed in a separate round before it is built). Spend is the
-   ledger's priced spend (microdollars), as for every USD cap. An unpriced turn
-   adds none.
-
-   _Pending the operator's review (M6 Spec Changes, round N, M6-3): the
-   spend is the `daily` and `monthly` rollups of the **`workspace`** scope
-   keyed by the workspace's uid in `spend_window_rollups`, for the current
-   UTC windows: the turns of the work that runs for this workspace (item 1),
-   whichever turn writer recorded them (§ "Database Tables", "The
+3. **Which spend.** The `daily` and `monthly` rollups of the **`workspace`**
+   scope keyed by the workspace's uid in `spend_window_rollups`, for the
+   current UTC windows: the turns of the work that runs for this workspace
+   (item 1), whichever turn writer recorded them (§ "Database Tables", "The
    `workspace` scope"; § "Boundary 1", item 3, "The scopes a turn is
    recorded under"). Each workspace of an organization weighs its own spend
-   against its own ceilings. On approval this replaces the sentences above
-   from "The `daily` and `monthly` rollups of the **`org`** scope" to
-   "before it is built)."._
+   against its own ceilings, in the workspace scope that the operator's
+   decision of 2026-11-24 (M6-3) announced as coming. Spend
+   is the ledger's priced spend (microdollars), as for every USD cap. An
+   unpriced turn adds none. _Approved 2026-12-18 by ZK (M6-3, re-asked)._
 
 4. **The ceiling in force** is the configured ceiling plus the USD top-ups
-   approved for the same `org` window (`spend_budget_overrides`, M5;
-   `CircuitBreakerPolicy::with_top_ups`). An approval that raises the
-   organization's window therefore raises the breaker's ceiling for that window
-   too. A window with no configured ceiling stays uncapped.
-
-   _Pending the operator's review (M6 Spec Changes, round N, M6-3; open
-   question M6-3-b, M6 Outstanding Tasks): the top-ups are those approved
-   for the same window of the workspace's `workspace` scope, so an approval
-   of the breaker raises this workspace's breaker alone, and neither
-   another workspace's breaker nor a `[spend]` cap of the organization; an
+   approved for the same window of the workspace's `workspace` scope
+   (`spend_budget_overrides`, M5; `CircuitBreakerPolicy::with_top_ups`). A
+   top-up of the breaker raises this workspace's own window alone: not the
+   organization's window and not another workspace's breaker, and an
    approval of the organization's `[spend]` window does not raise the
-   breaker. On approval this replaces "the same `org` window" and the
-   sentence "An approval that raises the organization's window therefore
-   raises the breaker's ceiling for that window too" above._
+   breaker. A window with no configured ceiling stays uncapped.
+   _Approved 2026-12-18 by ZK (M6-3, re-asked)._ _Approved 2026-12-17 by ZK
+   (M6-3-b (a))._
 
 5. **Two independent ceilings.** The breaker's ceilings are not merged into the
    `[spend]` caps of §"Layered Precedence and Monotonic Tightening", and those
@@ -1245,7 +1235,7 @@ gate of its own.
    run once the breaker admits work again (item 8).
 
    The refusal is the `429` `budget_exhausted` of §"Boundary 2" with
-   `unit: "usd"`, `scope: "org"`, `window` set to the refusing window (the most
+   `unit: "usd"`, `scope: "workspace:<workspace uid>"`, `window` set to the refusing window (the most
    used of the tripped windows), `limit` set to the ceiling in force and `spent`
    set to the committed spend. `reserved` and `required` are as above. Its
    `detail` names the workspace and its template. Like any org cap, the refusal
@@ -1253,11 +1243,12 @@ gate of its own.
    apply the breaker, because it does not resolve workspace configuration: a
    session admitted before the trip finishes its turns.
 
-   _Pending the operator's review (M6 Spec Changes, round N, M6-3): the
-   refusal's `scope` is `workspace:<workspace uid>`, the scope its spend is
-   read from (item 3), and the refusal pauses the campaign's graph as an
-   org cap's refusal does, because every campaign of the workspace shares
-   the ceiling. On approval this replaces `scope: "org"` above._
+   The refusal's `scope` is the scope its spend is read from (item 3), and
+   the refusal pauses the campaign's graph as an org cap's refusal does,
+   because every campaign of the workspace shares the ceiling. The `scope`:
+   _Approved 2026-12-18 by ZK (M6-3, re-asked)._ The pause: _routine
+   Design under the operator's ruling of 2026-12-21; independently
+   reviewed 2026-12-25._
 
 7. **The recorded state.** Each measurement is offered to
    `workspace_breaker_states` (§"Database Tables"), which keeps one row per
@@ -1274,8 +1265,8 @@ gate of its own.
    escalation (M7) reads this row; the Org-Chart view draws its own
    measurement, which records the same row (item 12).
 8. **Resumption.** A tripped breaker admits work again when its window rolls
-   over (the next epoch starts at zero spend), or when a top-up of its `org`
-   window raises the ceiling in force above the spend (item 4).
+   over (the next epoch starts at zero spend), or when a top-up of its own
+   `workspace` window raises the ceiling in force above the spend (item 4).
 9. **Not yet frozen: branch promotion.** The freeze depends on Enabled
    Practices EP9 (operator decision of 2026-11-24, M6-1 (a)): it is built
    when EP9's promotion workflow lands, owned by another campaign. EP9's
@@ -2676,12 +2667,29 @@ The milestone that first serves them on the hosted plane designs their grants.
      transaction. A turn that ends without usage turns it `usage_unknown` and
      changes nothing else. Only a `pending` row is settled or marked, so a
      replayed settlement changes nothing.
+     Settlement also replaces the entry's `provider` and `credential_account`
+     with the ones that served the turn, which can differ from the admitted
+     ones when a proxy switches accounts. The model, the scopes and
+     `recorded_at_ms` stay as admitted, so the difference goes to the windows
+     the entry was first counted in. The server records another account
+     only when its own record allows the session that account: an account
+     of the turn's provider that the session's policy permits
+     ([Remote-LLM-Proxy-Account-Selection.md § Which account a session gets](Remote-LLM-Proxy-Account-Selection.md#which-account-a-session-gets)),
+     and for a session whose account was named, that account alone. The
+     entry's `funding` is the one the server's own record holds for the
+     recorded account; no caller of the settle route states it. A
+     settlement that names an account the session may not use, or one the
+     server has no record of, settles the tokens and the cost, keeps the
+     admitted `provider`, `credential_account` and `funding`, and is logged
+     with the ids of the session, the entry, the admitted account and the
+     named one.
    - `team_id` holds the team's key, the department scope's id (the key that
      `[spend.departments.<key>]` names).
    - `workspace_uid TEXT NULL`: the catalog workspace the turn's work runs
      for (`ws_<ULID>`), resolved as § "Workspace-Template Circuit Breaker"
      item 1 resolves it; `NULL` for work that runs for no catalog workspace.
-     _Pending the operator's review (M6 Spec Changes, round N, M6-3)._
+     _Routine Design under the operator's ruling of 2026-12-21;
+     independently reviewed 2026-12-25._
 2. **`spend_window_rollups`** (materialized fast-lookup counters updated in the same
    transaction as `spend_ledger_entries`):
    - `org_id TEXT NOT NULL`, `scope_kind TEXT NOT NULL` (`org`, `department`, `role`,
@@ -2689,7 +2697,9 @@ The milestone that first serves them on the hosted plane designs their grants.
      (`daily`, `weekly`, `monthly`, `per_campaign`, `per_branch`),
      `window_id TEXT NOT NULL DEFAULT ''`, `window_start_ms BIGINT NOT NULL`
    - `scope_kind` also takes `workspace` (below, "The `workspace` scope").
-     _Pending the operator's review (M6 Spec Changes, round N, M6-3)._
+     _Approved 2026-12-18 by ZK (M6-3, re-asked)._ There is no group scope: a team is
+     the group, and its spend is the `department` scope. _Approved
+     2026-12-17 by ZK (M6-3-c (a))._
    - `spent_microdollars BIGINT NOT NULL DEFAULT 0`
    - `subscription_microdollars BIGINT NOT NULL DEFAULT 0` (the part of
      `spent_microdollars` from `subscription` entries)
@@ -2720,8 +2730,7 @@ The milestone that first serves them on the hosted plane designs their grants.
    unpriced turn adds its tokens, no microdollars and one
    `unpriced_requests`.
 
-   **The `workspace` scope.** _Pending the operator's review (M6 Spec
-   Changes, round N, M6-3)._ A turn whose entry carries a `workspace_uid`
+   **The `workspace` scope.** A turn whose entry carries a `workspace_uid`
    also updates the `workspace` scope, keyed by that uid, on every window,
    as it updates the `org` scope: 30 rows for a turn with a task, a team and
    a workspace. Every workspace of an organization therefore has rollups of
@@ -2732,6 +2741,11 @@ The milestone that first serves them on the hosted plane designs their grants.
    The scope is measured by the workspace's circuit breaker
    (§ "Workspace-Template Circuit Breaker", item 3). No `[spend]` cap names
    it, so the turn gate and the dispatch gate weigh no limit on it.
+   That each workspace has a spend of its own: _Approved 2026-12-18 by ZK
+   (M6-3, re-asked)._ The windows and rows, the workspaces' part in the
+   organization's sum, and that no `[spend]` cap names the scope: _routine
+   Design under the operator's ruling of 2026-12-21; independently
+   reviewed 2026-12-25._
 
 3. **`spend_budget_overrides`** (immutable audit log of human top-ups):
    - `override_id TEXT PRIMARY KEY`, `org_id TEXT NOT NULL`, `team_id TEXT NULL`,

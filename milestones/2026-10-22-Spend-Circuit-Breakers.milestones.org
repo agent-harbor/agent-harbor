@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M3 and M4 are completed. M5, M6 and M7 are partially_completed. Round H1 (2026-11-29) recorded the operator's answers of 2026-11-29 (relayed by fm-mgr; operator-questions-2026-11-28.md): approved are round G1's four M5 entries (M5-1 (b), M5-2 (a) and M5-4 implementation details; the M5-5 data source, except the currency) and M7 Spec Changes A and B. The currency (G1-6: show amounts in the currency actually billed, else the user's preference, not fixed subscription-equivalent dollars) and the sessions resumed through another raised ceiling (G1-5: no hard refusal, a would-re-trip preview and the approver's choice, with a proposed wire shape) are pending Spec Changes entries; the currency must be agreed with WUI-AREQ1's owner, the UX campaigns. M7-2 (a) (refuse a capped workspace with no reachable chain) is built in round O (2026-12-09) in Workspace Templates' OrgContext::with_governance_from_config: reachable is a chain role held by a person bound to an account, so a freshly applied capped template (five of the six shipped ones) resolves only once such a person is seated. Its implementer decisions, and whether init or apply seats or asks for that person and how refused existing workspaces are told, are a pending entry in that plan's M4. M7-3 (b) is built: an unacknowledged trip page escalates down the chain after [spend] breaker_escalation_after_secs (default 1800), its implementation details pending. M5 stays open for the money card (the server's plan-cost pricing, owned by the Rust/gaps agent, and the currency rule), the G1-5 build after approval, and M5-6; M6 for deliverable 3 (EP9) and the M6-3 workspace ledger scope. Round I (2026-12-04) built M7 part 2, the trip's approval (M6-2 (a)) through the REST route and the CLI, its implementation entry pending; the WebUI card waits on G1-6 and M5-6. Round J (2026-12-06) built M9, admission serialized by PostgreSQL advisory locks across server processes; its three Spec Changes entries (M9-1 the lock transaction, M9-2 SQLite, M9-3 the implementation decisions) are pending. Round K (2026-12-07) built M8 as partially_completed: the org chart's breaker is the dispatch gate's ledger measurement and each role carries its spend this month and envelope share (REST); the WebUI shows them as percentages. Its three Spec Changes entries (M8-1 the chart measures as a dispatch does, M8-2 the per-role figures, M8-3 percentages only in the WebUI) are pending, and the per-person spend (M8-2) and the spend as money (M8-3, after G1-6) wait on decisions. Round L (2026-12-07) built M10 as partially_completed: the server's turn gate of a session counts the task's own ceiling as a cap on its campaign per_campaign row, and a session that spends it parks in PausedByBudget; Spec Changes M10-1 (that cap, its thresholds and conversion) is pending, and the resume waits on decision M10-2 (no route raises a task's budget.total). No proxy installs a gate for a production session (issues/2026-12-07-no-production-session-has-a-spend-gate-installed-in-its-proxy.org). Round N (2026-12-09) wrote three pending Spec Changes entries, docs only: M5-6 (the WebUI approval path: the signed-in person's own authority, each approval confirmed by the operating system or a hosted passkey; questions M5-6-a and M5-6-b), M6-3 (the ledger's workspace scope, built as the planned M11; questions M6-3-b and M6-3-c, GROUP) and the session's gate in its proxy (the planned M12; questions M12-a to M12-c). Next: the history-ordering hand-over in a separate round; the operator's review of the round H1 pending entries, of M10-1 and M10-2, of the round N entries and questions, and of the round O entry in Workspace Templates M4 (seating a person at init or apply; existing refused workspaces).
+  :next_steps: M3 and M4 are completed. M5, M6 and M7 are partially_completed. Round H1 (2026-11-29) recorded the operator's answers of 2026-11-29: approved are round G1's four M5 entries (M5-1 (b), M5-2 (a) and M5-4 implementation details; the M5-5 data source, except the currency) and M7 Spec Changes A and B. The currency (G1-6: show amounts in the currency actually billed, else the user's preference, not fixed subscription-equivalent dollars) and the sessions resumed through another raised ceiling (G1-5: no hard refusal, a would-re-trip preview and the approver's choice, with a proposed wire shape) are pending Spec Changes entries; the currency must be agreed with WUI-AREQ1's owner, the UX campaigns. M7-2 (a) (refuse a capped workspace with no reachable chain) is built in round O (2026-12-09) in Workspace Templates' OrgContext::with_governance_from_config: reachable is a chain role held by a person bound to an account, so a freshly applied capped template (five of the six shipped ones) resolves only once such a person is seated. Its implementer decisions, and whether init or apply seats or asks for that person and how refused existing workspaces are told, are a pending entry in that plan's M4. M7-3 (b) is built: an unacknowledged trip page escalates down the chain after [spend] breaker_escalation_after_secs (default 1800), its implementation details pending. M5 stays open for the money card (the server's plan-cost pricing, owned by the Rust/gaps agent, and the currency rule), the G1-5 build after approval, and M5-6; M6 for deliverable 3 (EP9) and the M6-3 workspace ledger scope. Round I (2026-12-04) built M7 part 2, the trip's approval (M6-2 (a)) through the REST route and the CLI, its implementation entry pending; the WebUI card waits on G1-6 and M5-6. Round J (2026-12-06) built M9, admission serialized by PostgreSQL advisory locks across server processes; its three Spec Changes entries (M9-1 the lock transaction, M9-2 SQLite, M9-3 the implementation decisions) are pending. Round K (2026-12-07) built M8 as partially_completed: the org chart's breaker is the dispatch gate's ledger measurement and each role carries its spend this month and envelope share (REST); the WebUI shows them as percentages. Its three Spec Changes entries (M8-1 the chart measures as a dispatch does, M8-2 the per-role figures, M8-3 percentages only in the WebUI) are pending, and the per-person spend (M8-2) and the spend as money (M8-3, after G1-6) wait on decisions. Round L (2026-12-07) built M10 as partially_completed: the server's turn gate of a session counts the task's own ceiling as a cap on its campaign per_campaign row, and a session that spends it parks in PausedByBudget; Spec Changes M10-1 (that cap, its thresholds and conversion) is pending, and the resume waits on decision M10-2 (no route raises a task's budget.total). No proxy installs a gate for a production session (issues/2026-12-07-no-production-session-has-a-spend-gate-installed-in-its-proxy.org). Round N (2026-12-09) wrote three pending Spec Changes entries, docs only: M5-6 (the WebUI approval path: the signed-in person's own authority, each approval confirmed by the operating system or a hosted passkey; questions M5-6-a and M5-6-b), M6-3 (the ledger's workspace scope, built as the planned M11; approved 2026-12-18 by ZK (M6-3, re-asked), with M6-3-b (a) and M6-3-c (a), no GROUP scope, answered 2026-12-17) and the session's gate in its proxy (the planned M12; questions M12-a to M12-c). Next: the history-ordering hand-over in a separate round; the operator's review of the round H1 pending entries, of M10-1 and M10-2, of the round N entries and questions, and of the round O entry in Workspace Templates M4 (seating a person at init or apply; existing refused workspaces).
   :last_updated: 2026-12-09
   :current_milestone: M7
   :manager: @fm-mgr
@@ -1171,21 +1171,32 @@
       sections: § "Workspace-Template Circuit Breaker" items 3 (which spend), 4 (the ceiling in force) and 6 (the refusal's scope), each a pending paragraph beside the approved text it would replace; § "Boundary 1" item 3 (new paragraph "The scopes a turn is recorded under", its workspace part); § "Database Tables" (=spend_ledger_entries.workspace_uid=, the =workspace= scope kind of =spend_window_rollups=, new paragraph "The =workspace= scope")
       summary: (Round N, M6-3) Specifies the WORKSPACE ledger scope of the operator's answer M6-3 of 2026-11-24 ("a WORKSPACE scope is coming"). Every ledger entry carries the catalog workspace its work runs for (=workspace_uid=, resolved as item 1 resolves it: =tasks.workspace_uid=, else the session's own workspace; =NULL= for work of no catalog workspace), and a turn with one updates the =workspace= scope keyed by the uid on every window, as it updates =org= (30 rows for a turn with a task, a team and a workspace). The workspace breaker reads the =workspace= scope's =daily= and =monthly= rollups instead of the organization's, so two workspaces of one organization no longer weigh the same spend. No =[spend]= cap names the scope; only the breaker measures it. Its refusal names =scope: "workspace:<uid>"= (was ="org"=) and still pauses the campaign's graph as a shared cap. The turn writers that record it: every turn is recorded under its session's gate's scopes, which the server resolves (=spend_dispatch::session_turn_gate=, whose =DispatchTarget::workspace_uid= is already resolved and dropped by =gate_for=); a delegated agent's turn under the agent's =workspace_id=; the Manager's turns as the M12 entry says. On approval it replaces approved text, which stays in the spec as the rule in force until then, each pending paragraph naming the words it replaces: item 3's "for now the organization's spend counts" rule (entry A, M6-3), which is what is built until M11, item 4's "the same =org= window" and "an approval that raises the organization's window therefore raises the breaker" (entry B), and item 6's =scope: "org"=. The ceiling in force adds the top-ups of the workspace's own window (open question M6-3-b, because item 11's "The record" bullet, pending under M7 round I and not edited here, keys a breaker approval's rows by the organization's window, which would raise every workspace's breaker and the organization's =[spend]= cap). GROUP scope: not specified, open question M6-3-c (Outstanding Tasks). The build is M11. Not decided by the spec, for the build: whether the migration fills the current windows' =workspace= rows from the entries' sessions (M11 Outstanding Tasks).
       commits: 2c1137269f9
+      approval: approved 2026-12-18 by ZK (M6-3, re-asked)
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: § "Workspace-Template Circuit Breaker" items 4 (the ceiling in force) and 8 (resumption); § "Database Tables" (=spend_window_rollups.scope_kind=, the sentence on the group scope)
+      summary: (Round Q, the operator's answers of 2026-12-17) M6-3-b (a): a workspace breaker's top-up raises only that workspace's own window, not the organization's daily window and not another workspace's breaker, and an approval of the organization's =[spend]= window does not raise the breaker; item 4 states it as the rule (the M6 text described the top-up of the organization's window). M6-3-c (a): there is no GROUP scope; a team is the group, through the =department= scope; one sentence where the scope kinds are listed. Item 8 (resumption) names the workspace's own window accordingly. Text of M7 round I and M8, pending and not edited here, still follows the organization's window: item 11's "The surfaces" (=--top-up org==), "The other window" (the =org= level), "The record" and "Sessions paused on the same window", and item 12's "The breaker" (figures from the =org= scope) and "Each role" (which compares a role's scope with the breaker's windows). They follow M6-3 and M6-3-b (a) in the round that builds M11.
+      approval: approved 2026-12-17 by ZK (M6-3-b (a), M6-3-c (a))
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: § "Workspace-Template Circuit Breaker" item 6 (the campaign's pause); § "Boundary 1" item 3 (a delegated agent's workspace); § "Database Tables" (=workspace_uid=, "The =workspace= scope")
+      summary: (Round N, M6-3, the details) The operator was shown three things: every model request records its workspace, a breaker counts only its own workspace's spend, and a refusal names the workspace. The entry "(Round N, M6-3)" above is approved for those. The design that carries them out is recorded here, pending the operator's review.
       approval: pending
+      review: routine Design under the operator's ruling of 2026-12-21; independently reviewed 2026-12-25; covers the =workspace_uid= column and its NULL, the scope's five windows and 30 rows, that no =[spend]= cap names it, a delegated agent's workspace, and the refusal pausing the campaign's graph
 
 *** Outstanding Tasks
     - [X] Operator question 1 (deliverable 3, Verification 2): there is no branch-promotion path to freeze (automatic =agents= -> =dev= promotion is EP9, planned; no manual route; the =engineering-department= template's =continuous-branch-promotion= heartbeat is configuration only). Answered 2026-11-24 (M6-1 (a), relayed by fm-mgr): deliverable 3 depends on EP9, and EP9's workflow, and any manual route it adds, calls =workspace_breaker::measure= plus =WorkspaceBreaker::admit= with a zero reservation. Round G1 amended deliverable 3, Verification 2 and spec item 9.
     - [ ] *Blocked on another campaign*: Enabled Practices EP9 (=specs/Server-Initiated-Workflows.md= § "Agents-to-dev Promotion"). When it lands, write the freeze through the hook above and Verification 2 (=test_tripped_workspace_breaker_freezes_branch_promotion_until_window_rolls_over=).
     - [X] Operator question 2: how a tripped breaker is raised. Answered 2026-11-24 (M6-2 (a)): an approval card in M7 (a =spend.approve= holder raises the breaker's window through the M5 override store and the inbox card). Built in M7, not here.
     - [X] Operator question 3 (Spec Changes A): a workspace scope in the ledger. Answered 2026-11-24 (M6-3): for now the organization's spend counts (entry A and spec item 3 say so); a WORKSPACE scope is coming (and a GROUP scope is to be proposed after the ownership check). Its spec change and a milestone reopening M2 and M3 are written for approval in a separate round, before anything is built (not in round G1).
-    - [ ] The WORKSPACE ledger scope of answer M6-3 (and the GROUP scope to propose, after the ownership check of =specs/Organizations-and-Teams.md= and =specs/Organizational-Context.md= =[[org.bundles]]= and fm-mgr's word on GROUP): write its spec change and a milestone reopening M2 and M3, for approval before anything is built. Round N wrote the spec as the pending Spec Changes entry "(Round N, M6-3)" and the milestone M11 (planned); the GROUP scope is open question M6-3-c below. Stays open until the entry is approved (and M11 is built).
-    - [ ] Operator approval of the round N Spec Changes entry (M6-3, the =workspace= ledger scope).
-    - [ ] Operator question M6-3-b (round N). Which window a workspace breaker's top-up raises. Situation: an organization runs two template workspaces, Docs ($20 a day) and Backend ($200 a day); Docs trips and Bob, who holds =spend.approve=, approves +$10 for it. (a) The top-up is recorded on the Docs workspace's own window: only Docs' breaker rises, Backend's ceiling and the organization's =[spend]= daily cap are unchanged, and an approval of the organization's =[spend]= cap no longer raises a breaker (recommended: with each workspace counting its own spend, a top-up should belong to the workspace that tripped). (b) As built and as item 11's pending "The record" bullet says: the top-up is recorded on the organization's window, so it raises Docs, Backend and the organization's =[spend]= daily cap by $10 each. *Recommendation: (a).* With (a), item 11's "The record" and "Sessions paused on the same window" bullets (M7, round I, pending) are amended to the workspace window in the round that builds M11.
-    - [ ] Operator question M6-3-c (round N, needs fm-mgr's word). The GROUP scope of answer M6-3 ("a GROUP scope is to be proposed"). Ownership check, done: neither =specs/Organizations-and-Teams.md= nor =specs/Organizational-Context.md= defines a group that spend could be counted for. Organizations-and-Teams has the organization (billing and isolation) and the team (owner of workspaces, sessions and tasks; already the ledger's =department= scope, keyed by the team's slug), and no entity between a team and a workspace. =[[org.bundles]]= groups capabilities for roles and people (a bundle is a flat list of capability names): it holds no workspaces, sessions or spend and no spec gives it a budget. So a GROUP scope needs an entity first, and its owner is not this campaign. Situation: a company's Platform department wants one daily ceiling over its three workspaces (Backend, Infra, Docs) while each workspace keeps its own. (a) No GROUP scope: the team is the group, through the existing =department= scope and its =[spend.departments.<slug>]= caps (nothing to build; covers it when the three workspaces belong to one team). (b) A workspace group, a named set of workspaces, defined by Organizations-and-Teams (or Workspaces.md) and owned by that campaign; the ledger gets a =group= scope written by every turn whose workspace belongs to a group, and a template or =[spend]= cap names it. (c) A people group: an =[[org.groups]]= of people in Organizational-Context, its spend the turns of sessions those people started; this needs the ledger to record a person, which it does not (M8 Outstanding Tasks: "the ledger records the role a session runs as, not a person"). *Recommendation: (a)* unless the operator meant workspaces of several teams, then (b), proposed to the owner of Organizations-and-Teams.md. Nothing is written in the spec until the answer.
+    - [X] The WORKSPACE ledger scope of answer M6-3 (and the GROUP scope to propose, after the ownership check of =specs/Organizations-and-Teams.md= and =specs/Organizational-Context.md= =[[org.bundles]]=): write its spec change and a milestone reopening M2 and M3, for approval before anything is built. Round N wrote the spec as the pending Spec Changes entry "(Round N, M6-3)" and the milestone M11 (planned); the GROUP scope is open question M6-3-c below. Stays open until the entry is approved (and M11 is built). The entry was approved 2026-12-18 by ZK (M6-3, re-asked) and GROUP decided 2026-12-17 (M6-3-c (a)); the build is tracked below and in M11.
+    - [X] Operator approval of the round N Spec Changes entry (M6-3, the =workspace= ledger scope). Approved 2026-12-18 by ZK (M6-3, re-asked).
+    - [ ] Build M6-3 with M6-3-b (a): the =workspace= ledger scope and the breaker reading it (milestone M11), each breaker top-up recorded on the workspace's own window; then amend the text that still follows the organization's window: item 11's "The surfaces", "The other window", "The record" and "Sessions paused on the same window" bullets, and item 12's "The breaker" and "Each role".
+    - [X] Operator question M6-3-b (round N). Which window a workspace breaker's top-up raises. Situation: an organization runs two template workspaces, Docs ($20 a day) and Backend ($200 a day); Docs trips and Bob, who holds =spend.approve=, approves +$10 for it. (a) The top-up is recorded on the Docs workspace's own window: only Docs' breaker rises, Backend's ceiling and the organization's =[spend]= daily cap are unchanged, and an approval of the organization's =[spend]= cap no longer raises a breaker (recommended: with each workspace counting its own spend, a top-up should belong to the workspace that tripped). (b) As built and as item 11's pending "The record" bullet says: the top-up is recorded on the organization's window, so it raises Docs, Backend and the organization's =[spend]= daily cap by $10 each. *Recommendation: (a).* With (a), item 11's "The record" and "Sessions paused on the same window" bullets (M7, round I, pending) are amended to the workspace window in the round that builds M11. Answered 2026-12-17 (M6-3-b (a)): only the workspace's own window is raised.
+    - [X] Operator question M6-3-c (round N). The GROUP scope of answer M6-3 ("a GROUP scope is to be proposed"). Ownership check, done: neither =specs/Organizations-and-Teams.md= nor =specs/Organizational-Context.md= defines a group that spend could be counted for. Organizations-and-Teams has the organization (billing and isolation) and the team (owner of workspaces, sessions and tasks; already the ledger's =department= scope, keyed by the team's slug), and no entity between a team and a workspace. =[[org.bundles]]= groups capabilities for roles and people (a bundle is a flat list of capability names): it holds no workspaces, sessions or spend and no spec gives it a budget. So a GROUP scope needs an entity first, and its owner is not this campaign. Situation: a company's Platform department wants one daily ceiling over its three workspaces (Backend, Infra, Docs) while each workspace keeps its own. (a) No GROUP scope: the team is the group, through the existing =department= scope and its =[spend.departments.<slug>]= caps (nothing to build; covers it when the three workspaces belong to one team). (b) A workspace group, a named set of workspaces, defined by Organizations-and-Teams (or Workspaces.md) and owned by that campaign; the ledger gets a =group= scope written by every turn whose workspace belongs to a group, and a template or =[spend]= cap names it. (c) A people group: an =[[org.groups]]= of people in Organizational-Context, its spend the turns of sessions those people started; this needs the ledger to record a person, which it does not (M8 Outstanding Tasks: "the ledger records the role a session runs as, not a person"). *Recommendation: (a)* unless the operator meant workspaces of several teams, then (b), proposed to the owner of Organizations-and-Teams.md. Nothing is written in the spec until the answer. Answered 2026-12-17 (M6-3-c (a)): no GROUP scope; a team is the group. One sentence in § "Database Tables" says so.
     - [X] Operator question 4 (Spec Changes C): unpriced work while armed. Answered 2026-11-24 (M6-4 (b)): it counts as zero while armed, and a tripped breaker still refuses everything. Done in round G1 (=WorkspaceBreaker::admit=; Verification 1 and the =workspace_breaker= unit tests pin both cases).
+    - [ ] Operator question M6-3-d (2026-12-25). Does a workspace's circuit breaker count subscription cost under =subscription_accounting = "quota_only"=? Situation: the Docs workspace has a $20 daily ceiling, the organization's mode is ="quota_only"=, and Dana's sessions there run on a subscription. By noon their turns are worth $20 at API prices, and nothing was billed per token. (a) As built, the whole cost counts: the breaker trips and Docs starts no more work today. (b) Only the metered cost counts: the breaker stays armed and Dana's sessions are held to the subscription's window cap alone. *Recommendation: (b)*, the same rule as the =[spend]= caps. M13 leaves the breaker as built.
     - [X] Operator question 6 (new on 2026-11-24): creating tasks and scheduled fires during a trip. Answered 2026-11-24 (M6-6 (a)): allowed, as built (=create_task= is not a dispatch). Round G1 states it in spec item 6 and pins it in Verification 1 (a task created in the tripped workspace is created and its first dispatch is refused with =429 budget_exhausted=).
     - [X] Operator approval of the four M6 Spec Changes entries (A-D): approved 2026-11-24 (M6-5) after round G1 aligned them with the day's answers.
-    M6 is =partially_completed=: deliverables 1, 2 and 4 are implemented, the first Verification entry passes, and every Spec Changes entry is approved; deliverable 3 and the second Verification entry are blocked on another campaign (EP9), and the workspace-scope spec of M6-3 is written as a pending entry (round N) whose build is M11.
+    M6 is =partially_completed=: deliverables 1, 2 and 4 are implemented, the first Verification entry passes, and every Spec Changes entry is approved except round N's routine-Design details, which are pending; deliverable 3 and the second Verification entry are blocked on another campaign (EP9), and the workspace-scope spec of M6-3 (round N) is approved 2026-12-18 by ZK (M6-3, re-asked), with M6-3-b (a) and M6-3-c (a) of 2026-12-17, and its build is M11.
 
 *** Key Source Files
     - =crates/ah-org-context/src/lib.rs= — =CircuitBreakerPolicy= (=with_top_ups=), =SpentSoFar= (=from_microdollars=), =OrgContext::circuit_breaker_status= and =OrgContext::from_workspace_config=
@@ -1631,10 +1642,13 @@
    workspace's spend instead of its organization's. Spec:
    =specs/Spend-Circuit-Breakers.md= § "Database Tables" ("The =workspace=
    scope"), § "Boundary 1" item 3 ("The scopes a turn is recorded under") and
-   § "Workspace-Template Circuit Breaker" items 3, 4 and 6, pending (M6 Spec
-   Changes, round N, M6-3). Nothing is built before that entry is approved
-   and question M6-3-b (M6 Outstanding Tasks) is answered; the GROUP question
-   M6-3-c does not hold it up.
+   § "Workspace-Template Circuit Breaker" items 3, 4 and 6, approved
+   2026-12-18 by ZK (M6-3, re-asked) (M6 Spec Changes, round N), with the
+   answers of 2026-12-17 M6-3-b (a), a breaker top-up raises only the
+   workspace's own window, and M6-3-c (a), no GROUP scope. The details of
+   that design (M6 Spec Changes "(Round N, M6-3, the details)": the
+   =workspace_uid= column, the scope's windows and rows, the refusal's pause)
+   are routine Design, pending the operator's review.
    M11 changes only the scopes a turn is recorded under: every production
    turn reaches the ledger through a session's gate once M12 installs it, so
    its effect in production waits on M12, as M10's does.
@@ -1677,7 +1691,9 @@
     - =crates/ah-spend-gate/src/lib.rs= — =scope_name=
 
 *** Outstanding Tasks
-    - [ ] Operator approval of M6 Spec Changes "(Round N, M6-3)" and the answer to M6-3-b (which window a breaker top-up raises); nothing is built before them. M6-3-c (GROUP) is decided separately and adds its own milestone if a scope is chosen.
+    - [X] Operator approval of M6 Spec Changes "(Round N, M6-3)" and the answer to M6-3-b (which window a breaker top-up raises). Approved 2026-12-18 by ZK (M6-3, re-asked); M6-3-b answered 2026-12-17 (M6-3-b (a)); M6-3-c (a): no GROUP scope, so no milestone is added for one.
+    - [ ] Build M11 per the spec (the approved scope; its details pending the operator's review, M6 Spec Changes "(Round N, M6-3, the details)"), with M6-3-b (a): =workspace_breaker::measure= adds the top-ups of the workspace's own window.
+    - [ ] Open, to settle before the build: item 6 admits work against a workspace's spend plus the whole organization's in-flight reservations. Situation: Backend has $25 reserved in flight; Docs, with $20 a day and nothing spent, is refused. Either the breaker weighs only the reservations of its own workspace's work, or the organization's reservations keep counting and item 6 says why.
     - [ ] Decide at the build, no spec rule needed: the migration fills the =workspace= rows of the windows in progress from the existing entries (each entry's session's task workspace), or starts them at zero, so that a breaker switched from the organization's spend to the workspace's does not read a partial window as unspent. Filling them is the safer choice; record it in the implementation details.
 
 ** M12: The session's gate in the proxy that serves it
@@ -1715,6 +1731,12 @@
       summary: (Round N) Specifies how a production session's turns are gated, which the spec did not say (the issue's notes). (1) The server that records the session builds its gate (=spend_dispatch::session_turn_gate=: scopes, the role's and branch's policy caps, the task's ceiling, the policy modes); a proxy resolves nothing itself. (2) The proxy holds a per-session gate client (=install_session_spend_gate= by API key on the base-URL path, =TlsMitmConfig.spend_gate= on the MITM path, per capture session on the remote proxy) that calls two new server routes per turn: =POST /api/v1/sessions/{id}/spend/admit= (check and pending entry in one transaction; =200= with notices, or the item 1 refusal and its signal) and =POST /api/v1/sessions/{id}/spend/settle= (usage or =usageUnknown=; the server prices and records it; idempotent). The proxy forwards the signals as today; =ah-active-proxy= settles through the same client. (3) The routes take only a per-session spend credential minted at launch, kept as a digest, revoked at the session's end, handed to the proxy (wrapper environment, =/prepare-session= on this host only since it is plain HTTP, VM local services, the remote proxy's capture session), never into the sandbox. (4) Each admission weighs the limits in force: a cached gate is rebuilt on a policy-layer write, an approval of its windows or a task-ceiling change, and at most 30 s after it was built. (5) The Manager's evaluation sessions record the session they evaluate, and their turns are recorded under the evaluated campaign, department and workspace with role =manager= (question M12-b). (6) Admission fails closed (=503 spend_gate_unavailable=); a settlement is re-sent until answered. (7) A launch no proxy can gate (=--no-monitoring=, a base-URL proxy on another machine) is refused while a cap applies (question M12-c). The scopes paragraph states the scopes a turn is recorded under (organization, department as the task's owning team's slug, workspace, campaign, role, branch; delegated agents). Grounded in code (read at 563ea19e7f1): no production caller of =install_session_spend_gate=; =spend_gate: None= in =llm-api-proxy/src/main.rs= (=run_raw_tls_mitm_launch= and =run_raw_tls_mitm=), =remote/server.rs= (one config for every capture session, so one gate cannot serve per session as built) and =ah-cli/src/server/in_vm_local_services.rs=; =/prepare-session= (=prepare_session_extended=) carries no scopes, limits or ledger; the proxies open a database only as a SQLite path (=SessionAccountBinding.database=), so a VM guest, the remote proxy and a PostgreSQL server cannot reach the ledger directly (question M12-a); the gate's limits are a snapshot when it is built (only top-ups are read live, =SpendGate::effective_limits=); the Manager's model requests run in sessions spawned per evaluation with no =sdk.role=, no budget and no link to the evaluated task (=manager_fresh_spawn=, =parentSessionId= not passed), so =session_turn_gate= would record them under the Manager session's own task and role =unknown=; =ah-active-proxy='s =settle_turn_usage= and =deliver_settled_turn= have no production caller, and =QuotaGate::record_llm_turn= is called only from tests. Driver decisions, beyond the issue: the server prices every turn (one price table for the caps and the costs), and the 30-second bound matches the release pass.
       commits: 2c1137269f9
       approval: pending
+
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: § "Database Tables" item 1 ("Pending entries")
+      summary: Settlement also replaces a pending entry's provider and account with the ones that served the turn; the text named only its tokens and cost, although the settle route of § "The session's gate in its proxy" item 2 already sends both. States what follows from the approved text for a turn that crosses a window boundary: the model, the scopes and =recorded_at_ms= stay as admitted, so the difference goes to the windows the entry was first counted in.
+      approval: pending
+      review: routine Design under the operator's ruling of 2026-12-21; independently reviewed 2026-12-25
 
 *** Verification
     - test_name: test_a_launched_sessions_proxy_refuses_the_turn_its_server_gate_refuses
@@ -1784,3 +1806,131 @@
     - [ ] Operator question M12-c (round N). A session no proxy can gate. Situation: a developer launches with =--no-monitoring=, or points =--llm-api-proxy-url= at a long-running proxy on another machine (whose =/prepare-session= is plain HTTP, so it is never sent the spend credential), while the organization has a $100 daily cap. (a) The launch is refused before the agent starts while any cap applies, naming the missing gate (recommended: the spec's fail-closed stance; remote mode already refuses a launch with no proxy rather than fall back to direct access). (b) The launch runs ungated: its turns are neither refused nor recorded, and the session shows that it is ungated. (c) A gate-only proxy runs for such a launch even with monitoring off (no capture, the gate alone). *Recommendation: (a).*
     - [ ] At the build: the remote proxy's capture session must carry the Agent Harbor session id and its spend credential (=CaptureSessionRequest=); the code read does not show that it carries the session id.
     - [ ] Settle before the build: § "Boundary 1" item 3 (approved) says "A proxy that starts settles the pending entries it left as =usage_unknown=". Under § "The session's gate in its proxy" the server inserts the pending entry at admission and the proxy keeps its unsent settlements only while it runs (item 6), so a proxy that stops with turns in flight leaves pending entries no restarted proxy knows about. The section does not yet say who marks them =usage_unknown= (for example the server when the session ends, or when the spend credential is revoked); add the rule to item 6 with the operator's review of this entry.
+
+** M13: Subscription turns are kept apart from metered turns
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :END:
+
+   Added 2026-12-25 for
+   =issues/2026-12-05-under-quota-only-a-metered-turn-is-weighed-against-spend-that-includes-subscription-equivalents.org=:
+   the ledger does not record how a turn was paid for. Spec:
+   =specs/Spend-Circuit-Breakers.md= § "Precision and Accounting Rules" item 3
+   and § "Database Tables" items 1 and 2. Builds on the ledger's pending
+   entries (=usage_state=, § "Boundary 1" item 3), which land first. No caller
+   tells the gate yet that a subscription serves a turn, so a proxied turn is
+   recorded as =metered= until M14. A workspace's circuit breaker stays as
+   built and counts the whole cost (question M6-3-d, M6 Outstanding Tasks).
+
+*** Deliverables
+    - [ ] Migration (SQLite and PostgreSQL): =spend_ledger_entries.funding= (=metered= | =subscription=, existing rows =metered=) and =spend_window_rollups.subscription_microdollars= (existing rows 0).
+    - [ ] =SpendTurn= carries its funding, and every writer gives it: =SpendGate::settle= from its request's =subscription=, =DelegatedAgentsStore::record_llm_turn_spend=, and the mock ledger. =SpendLedgerStore= adds a subscription entry's cost to =subscription_microdollars=, and settlement of a pending entry moves it by the signed difference, also when the funding changes.
+    - [ ] The turn gate and the dispatch gate weigh a USD cap against =spent_microdollars - subscription_microdollars= under ="quota_only"=, and against =spent_microdollars= otherwise.
+    - [ ] Close the issue above.
+
+*** Spec Changes
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: § "Precision and Accounting Rules" item 3 ("Funding"); § "Database Tables" items 1 and 2 (=funding=, =subscription_microdollars=)
+      summary: Every ledger entry records whether a subscription or a metered account paid for its turn, the rollups keep the subscription part apart, and under ="quota_only"= a USD cap weighs the metered cost alone.
+      commits: 52795d177c
+      approval: pending
+      review: the text landed in 52795d177c on 2026-12-05 without a recorded approval; routine Design under the operator's ruling of 2026-12-21; independently reviewed 2026-12-25
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: § "Precision and Accounting Rules" item 3 ("Funding", settlement and earlier entries)
+      summary: Settlement records the funding of the account that served the turn and moves =subscription_microdollars= by its own difference. Entries written before the ledger recorded funding are =metered=, so they count against every USD cap.
+      approval: pending
+      review: routine Design under the operator's ruling of 2026-12-21; independently reviewed 2026-12-25
+
+*** Verification
+    - test_name: test_ledger_keeps_subscription_cost_apart_from_metered_cost
+      description: A metered turn and a subscription turn of the same scopes are recorded, and a pending subscription entry is settled once for less and once, on a metered account, for more. Each window's =subscription_microdollars= holds exactly the subscription entries' cost and =spent_microdollars= the whole. SQLite and ephemeral PostgreSQL.
+      status: pending
+      file: crates/ah-local-db/src/lib.rs
+      vacuity_guard: Asserts the exact value of both columns in every rollup row of the turns, before and after each settlement.
+      negative_control: A metered turn leaves =subscription_microdollars= unchanged, and a replayed settlement changes no row.
+      falsifying_mutation: Leaving =subscription_microdollars= unchanged when settlement changes the funding fails the assertion after the second settlement.
+      allowed_mocks: None. Real SQLite and ephemeral PostgreSQL.
+
+    - test_name: test_quota_only_weighs_metered_spend_alone
+      description: Under ="quota_only"= and a $50 daily cap, subscription turns worth $50 are settled through the real =SpendGate=, and the next metered turn is admitted. After $50 of metered turns the next one is refused.
+      status: pending
+      file: crates/ah-spend-gate/tests/spend_gate.rs
+      vacuity_guard: The rollup still holds $50 in =spent_microdollars= when the metered turn is admitted.
+      negative_control: Under ="api_equivalent"= the same metered turn is refused with =budget_exhausted=.
+      falsifying_mutation: Weighing =spent_microdollars= in every mode refuses the metered turn and fails the test.
+      allowed_mocks: None.
+
+*** Implementation Details
+    (Populated when milestone work begins.)
+
+*** Key Source Files
+    - =crates/ah-local-db/src/spend_ledger.rs= — =SpendTurn=, =SpendLedgerStore=
+    - =crates/ah-local-db/src/delegated_agents.rs= — =record_llm_turn_spend=
+    - =crates/ah-llm-cost/src/spend.rs= — =check_turn_admission=, =ScopeSpend=
+    - =crates/ah-spend-gate/src/lib.rs= — =SpendGate=
+    - =crates/ah-rest-server/src/spend_dispatch.rs= — =scope_caps= and the dispatch gate
+
+** M14: The gate knows which turns a subscription serves
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M12 M13
+   :END:
+
+   Added 2026-12-25 for
+   =issues/2026-12-11-the-subscription-window-cap-and-the-subscription-accounting-mode-never-reach-a-spend-gate.org=:
+   no caller tells the gate that a subscription serves the turn, so the window
+   cap never trips and =subscription_accounting= changes nothing. The server
+   learns a turn's account in M12's routes. Spec:
+   =specs/Spend-Circuit-Breakers.md= § "Precision and Accounting Rules" items 3
+   and 5, and § "Database Tables" item 1 ("Pending entries": which account a
+   settlement may record, and where its funding comes from).
+
+*** Deliverables
+    - [ ] The server's admit and settle routes tell the gate whether the turn's account is a subscription and pass its window reading (=AccountLimitStore::subscription_window_used_percent=), and the gate's policy carries the resolved =subscription_window_max_percent=.
+    - [ ] The settle route records another account only when the session may use it, takes the entry's funding from the server's own record of that account, and otherwise keeps the admitted account, provider and funding and logs the ids of the session, the entry, the admitted account and the named one.
+    - [ ] Close the issue above.
+
+*** Spec Changes
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: § "Database Tables" item 1 ("Pending entries"); § "Precision and Accounting Rules" item 3 ("Funding")
+      summary: Settlement records another account only when the server's own record allows the session that account, the entry's funding comes from that record and never from the caller, and any other settlement keeps the admitted account, provider and funding and is logged.
+      approval: pending
+      review: routine Design under the operator's ruling of 2026-12-21; independently reviewed 2026-12-25
+
+*** Verification
+    - test_name: test_a_subscription_sessions_turn_is_held_to_its_window_cap
+      description: Through the server's admit and settle routes, a session on a subscription account whose latest window reading is 95 % is refused under =subscription_window_max_percent = 90= and ="quota_only"=, naming =subscription_window_percent=, and its settled turns are recorded as =subscription=.
+      status: pending
+      file: crates/ah-rest-server/tests/sdk_budget.rs
+      vacuity_guard: With the reading at 50 % the same turn is admitted, and its entry's funding is read back.
+      negative_control: A session on an API key with the same policy is held to the USD cap and not to the window cap.
+      falsifying_mutation: Passing =subscription: None= from the routes admits the turn at 95 % and fails the test.
+      allowed_mocks: A local provider-shaped upstream. The server, the routes and the ledger are real.
+
+    - test_name: test_settlement_records_only_an_account_the_session_may_use
+      description: Through the server's admit and settle routes, a session whose policy permits a subscription account A and an API-key account B has a turn admitted on A. Settled naming B, the entry records B and =metered=. A second turn admitted on A and settled naming an account C the policy does not permit records A, =subscription= and the final tokens and cost, and the log line carries the session, the entry, A and C. SQLite and ephemeral PostgreSQL.
+      status: pending
+      file: crates/ah-rest-server/tests/sdk_budget.rs
+      vacuity_guard: Reads back each entry's =provider=, =credential_account=, =funding=, tokens and cost, and both rollup columns of every window of the turns, after each settlement.
+      negative_control: A settlement naming the admitted account A changes only the tokens and the cost.
+      falsifying_mutation: Recording whatever account the settle request names, without the check, records C for the second turn and fails the test.
+      allowed_mocks: A local provider-shaped upstream. The server, the routes and the ledger are real.
+
+    - test_name: test_settlement_takes_funding_from_the_servers_record
+      description: A turn admitted on API-key account B is settled naming subscription account A, which the session's policy permits. The entry records A and =subscription=, and =subscription_microdollars= moves by the turn's cost. A turn admitted on A and settled naming B records =metered= and moves it back by its cost.
+      status: pending
+      file: crates/ah-rest-server/tests/sdk_budget.rs
+      vacuity_guard: Asserts the exact value of =funding= and of both rollup columns before and after each settlement.
+      negative_control: A settlement naming the admitted account keeps its funding.
+      falsifying_mutation: Keeping the admitted account's funding when settlement records another account records =metered= for A and fails the test.
+      allowed_mocks: A local provider-shaped upstream. The server, the routes and the ledger are real.
+
+*** Implementation Details
+    (Populated when milestone work begins.)
+
+*** Key Source Files
+    - =crates/ah-rest-server/src/spend_dispatch.rs= — =scope_caps=, =session_turn_gate=
+    - =crates/ah-spend-gate/src/lib.rs= — =SpendGate=
+    - =crates/ah-llm-cost/src/spend.rs= — =TurnRequest=, =check_turn_admission=
+    - =crates/ah-local-db/src/account_limits.rs= — =subscription_window_used_percent=

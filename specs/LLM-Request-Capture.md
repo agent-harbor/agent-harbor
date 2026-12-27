@@ -3222,8 +3222,9 @@ on the session's event stream; the same test with the setting off reads a
 
 #### LRC-AREQ8: A session's local capture directory is on disk and bounded `[status:approved]`
 
-Proposed 2026-12-09 (milestone M2h of the status-row plan) from
-`issues/2026-12-09-the-local-request-capture-keeps-two-full-copies-of-every-request-body-in-tmp-and-fills-a-hosts-ram.org`;
+Proposed 2026-12-09 (milestone M2h of the status-row plan) from issue
+`2026-12-09-the-local-request-capture-keeps-two-full-copies-of-every-request-body-in-tmp-and-fills-a-hosts-ram`
+(superseded by `5659ebf3528a`);
 the operator decided the open choices on 2026-12-10 ("The specific values are
 good default. Everything could be configurable").
 

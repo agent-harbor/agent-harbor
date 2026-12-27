@@ -1,7 +1,7 @@
 ---
 title: Remote Mode Architecture
 status: Implemented
-last_updated: 2026-11-18
+last_updated: 2026-12-26
 ---
 
 # Remote Mode Architecture
@@ -386,7 +386,7 @@ ah --api-base-url https://harbor.internal.corp session attach <session-id>
 1. **Authentication Options**:
    - **OSS Edition**: Token authentication via `ApiKey <key>` headers or pre-shared JWT secrets (`Bearer <token>`). Optional cooperative identity via `X-User-Id`.
    - **Commercial Platform**: Mutual TLS, OIDC, and asymmetric JWT bearer tokens.
-2. **Local Sandboxing**: Enrolled executors execute untrusted code in localized sandboxes with strictly defined filesystem boundaries and egress broker policies ([`Sandboxing/`](Sandboxing/)).
+2. **Isolation**: An enrolled executor runs each session in a guest VM of its own when it is set to `session-runtime = guest`; a session gets the isolation its executor provides ([Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains)).
 3. **Workstation Sovereignty**:
    - Users control remote task acceptance via `ah server remote-tasks [enable|disable]`.
    - When disabled, the local daemon runs only locally initiated tasks and ignores remote dispatch requests.
