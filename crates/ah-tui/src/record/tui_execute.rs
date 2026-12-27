@@ -2732,6 +2732,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     let mut last_cache_report: Option<ah_rest_api_contract::SessionAgentCacheReportEvent> = None;
     let mut last_session_report: Option<ah_rest_api_contract::SessionAgentSessionReportEvent> =
         None;
+    let mut snapshot_failures = ah_recorder::ipc::SnapshotFailures::default();
     // Whether the agent was launched to resume an earlier conversation
     // (stamped on its session reports, LRC-AREQ2's lineage).
     let launch_resumes = crate::lineage::launch_resumes_a_session(&args.command, &args.args);
@@ -5301,6 +5302,26 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                         warn!(component = "ah-tui", operation = "launch_prompt", %reason, "refused the agent's start report");
                                         ah_recorder::ipc::Response::error(reason)
                                     }
+                                };
+                                let _ = response_tx.send(response);
+                            }
+                            Some(ah_recorder::ipc::IpcCommand::SnapshotFailed { reason, response_tx }) => {
+                                // A snapshot the session asked for was not taken:
+                                // a warning in the session's log, once per reason.
+                                let response = match snapshot_failures.warning(&reason, gate::now_ms()) {
+                                    Some(event) => {
+                                        let tag = ah_recorder::format::session_event_kind_tag(&event);
+                                        let written = write_session_event_record(&session, &event, agent_event_idx, tag);
+                                        agent_event_idx = agent_event_idx.saturating_add(1);
+                                        match written {
+                                            Ok(()) => match send_sse_event(&mut daemon_client, event).await {
+                                                Ok(()) => ah_recorder::ipc::Response::success(0, session.current_byte_offset(), ah_recorder::now_ns()),
+                                                Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
+                                            },
+                                            Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
+                                        }
+                                    }
+                                    None => ah_recorder::ipc::Response::success(0, session.current_byte_offset(), ah_recorder::now_ns()),
                                 };
                                 let _ = response_tx.send(response);
                             }

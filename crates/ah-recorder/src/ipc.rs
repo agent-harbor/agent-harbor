@@ -114,6 +114,14 @@ pub enum Request {
     /// launch"). The payload is the recorder's [`LAUNCH_PROMPT_TOKEN_ENV`],
     /// UTF-8. Appended last, so every earlier variant keeps its union index.
     LaunchPromptAgentStarted(Vec<u8>),
+    /// A snapshot the session asked for was not taken; the payload is the
+    /// reason, UTF-8. The recorder records it as a warning in its own
+    /// session's log ([`SnapshotFailures`]). The agent reaches this socket, so
+    /// the recorder cleans and bounds the text itself
+    /// ([`snapshot_failure_reason`]). Appended last, so every earlier variant
+    /// keeps its union index; a recorder that predates it closes the
+    /// connection unanswered and records on.
+    SnapshotFailed(Vec<u8>),
 }
 
 /// The environment variable a recorder hands the launch it records: the
@@ -304,6 +312,104 @@ pub fn gate_event(
                 timestamp_ms,
             ))
         }
+    }
+}
+
+/// The longest reason of a snapshot that was not taken, in bytes. The reason of
+/// an unusable provider repeats the provider's notes, with the cause last.
+pub const SNAPSHOT_FAILURE_REASON_MAX_BYTES: usize = 1024;
+
+/// The most reasons one recording holds. A reason may carry an id of its own
+/// for every attempt, and the agent can send any number of them.
+pub const SNAPSHOT_FAILURES_PER_RECORDING: usize = 8;
+
+/// `reason` as the session's log holds it: one line, with every run of
+/// whitespace, control and invisible characters ([`escaped_in_summary`], but
+/// for the backslash) as one space, cut at
+/// [`SNAPSHOT_FAILURE_REASON_MAX_BYTES`] on a character boundary with the cut
+/// marked. The operation id of a retained snapshot becomes `*`
+/// ([`without_operation_ids`]). Cleaning a clean reason changes nothing.
+pub fn snapshot_failure_reason(reason: &str) -> String {
+    const CUT: char = '…';
+    let reason = without_operation_ids(reason);
+    let room = SNAPSHOT_FAILURE_REASON_MAX_BYTES - CUT.len_utf8();
+    let mut line = String::new();
+    let mut gap = false;
+    for ch in reason.chars() {
+        if ch.is_whitespace() || (ch != '\\' && escaped_in_summary(ch)) {
+            gap = !line.is_empty();
+            continue;
+        }
+        if line.len() + usize::from(gap) + ch.len_utf8() > room {
+            line.push(CUT);
+            return line;
+        }
+        if gap {
+            line.push(' ');
+            gap = false;
+        }
+        line.push(ch);
+    }
+    if line.is_empty() {
+        line.push_str("no reason given");
+    }
+    line
+}
+
+/// `reason` with the operation id of every retained snapshot it names, in the
+/// snapshot's name or in a request about it, as `*`. The id is new for every
+/// attempt, so repeats of one failure would differ by it, and it tells the
+/// reader of a session's log nothing.
+fn without_operation_ids(reason: &str) -> String {
+    const NAME: &str = "retained-snapshot-";
+    let mut parts = reason.split(NAME);
+    let mut line = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        // The characters of an id (`validate_embeddable_branch_id` of
+        // `ah-fs-snapshots`).
+        let rest = part.trim_start_matches(|ch: char| {
+            ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.')
+        });
+        line.push_str(NAME);
+        if rest.len() < part.len() {
+            line.push('*');
+        }
+        line.push_str(rest);
+    }
+    line
+}
+
+/// The snapshot failures one recording holds. A hook runs after every
+/// tool call and usually fails the same way each time.
+#[derive(Debug, Default)]
+pub struct SnapshotFailures {
+    recorded: Vec<String>,
+}
+
+impl SnapshotFailures {
+    /// The warning to record for `reason` at `timestamp_ms`, or `None` for a
+    /// reason offered before and past [`SNAPSHOT_FAILURES_PER_RECORDING`]. A
+    /// warning counts when it is offered: it can reach the recording and still
+    /// fail on its way to the daemon, and must not be recorded again then. One
+    /// that could not be written to the recording is not offered again either.
+    pub fn warning(
+        &mut self,
+        reason: &str,
+        timestamp_ms: u64,
+    ) -> Option<ah_rest_api_contract::SessionEvent> {
+        let reason = snapshot_failure_reason(reason);
+        if self.recorded.len() >= SNAPSHOT_FAILURES_PER_RECORDING || self.recorded.contains(&reason)
+        {
+            return None;
+        }
+        let event = ah_rest_api_contract::SessionEvent::log(
+            ah_rest_api_contract::SessionLogLevel::Warn,
+            format!("filesystem snapshot failed: {reason}"),
+            None,
+            timestamp_ms,
+        );
+        self.recorded.push(reason);
+        Some(event)
     }
 }
 
@@ -557,6 +663,12 @@ pub enum IpcCommand {
     LaunchPromptAgentStarted {
         /// The token the sender presented ([`LAUNCH_PROMPT_TOKEN_ENV`]).
         token: String,
+        response_tx: tokio::sync::oneshot::Sender<Response>,
+    },
+    /// Record that a snapshot was not taken ([`Request::SnapshotFailed`]).
+    SnapshotFailed {
+        /// The reason as sent; [`SnapshotFailures`] cleans it.
+        reason: String,
         response_tx: tokio::sync::oneshot::Sender<Response>,
     },
     /// Record a gate report, which came on the gate link
@@ -888,6 +1000,10 @@ async fn handle_connection(
                 .await;
             }
         },
+        Request::SnapshotFailed(reason) => IpcCommand::SnapshotFailed {
+            reason: String::from_utf8_lossy(&reason).into_owned(),
+            response_tx,
+        },
         Request::GateParked(_) | Request::GateDecided(_) => unreachable!("answered above"),
         Request::EnsureDaemon(_) => unreachable!("answered above"),
     };
@@ -999,6 +1115,15 @@ impl IpcClient {
             label,
             provider_snapshot_id,
             reclaimable_bytes,
+        ))
+        .await
+    }
+
+    /// Report a snapshot that was asked for and not taken
+    /// ([`Request::SnapshotFailed`]).
+    pub async fn notify_snapshot_failed(&self, reason: &str) -> io::Result<Response> {
+        self.send_request(Request::SnapshotFailed(
+            snapshot_failure_reason(reason).into_bytes(),
         ))
         .await
     }
@@ -1229,6 +1354,137 @@ mod tests {
         ] {
             assert!(cache_report_changed(Some(&report), &changed), "{changed:?}");
         }
+    }
+
+    /// A snapshot failure is appended after every earlier request, and a
+    /// recorder that predates it cannot decode it: the selector is out of its
+    /// range, which is an error, not another request.
+    #[test]
+    fn a_snapshot_failure_is_appended_after_every_earlier_request() {
+        let request = Request::SnapshotFailed(b"no route".to_vec());
+        let bytes = request.as_ssz_bytes();
+        assert_eq!(bytes[0], 14);
+        assert_eq!(
+            Request::LaunchPromptAgentStarted(Vec::new()).as_ssz_bytes()[0],
+            13
+        );
+        assert_eq!(Request::from_ssz_bytes(&bytes).unwrap(), request);
+        let unknown = [&[15u8][..], b"no route"].concat();
+        assert!(Request::from_ssz_bytes(&unknown).is_err());
+    }
+
+    /// A request the recorder does not know is closed unanswered, and the
+    /// recorder goes on answering the next one.
+    #[tokio::test]
+    async fn an_unknown_request_is_dropped_and_the_recorder_goes_on() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let socket_path = dir.path().join("recorder.sock");
+        let (server, mut commands) = IpcServer::start(
+            IpcServerConfig {
+                socket_path: socket_path.clone(),
+                daemon_spawner: None,
+            },
+            Arc::new(AtomicU64::new(0)),
+        )
+        .await
+        .expect("start ipc server");
+
+        let mut stream = ah_ipc::connect(&socket_path).await.expect("connect");
+        stream.write_all(&2u32.to_le_bytes()).await.expect("length");
+        stream.write_all(&[15, b'x']).await.expect("request");
+        stream.flush().await.expect("flush");
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await.expect("the end");
+        assert!(answer.is_empty(), "{answer:?}");
+
+        let recorder = tokio::spawn(async move {
+            match commands.recv().await {
+                Some(IpcCommand::SnapshotFailed {
+                    reason,
+                    response_tx,
+                }) => {
+                    let _ = response_tx.send(Response::success(0, 0, 0));
+                    reason
+                }
+                other => panic!("expected the snapshot failure, got {other:?}"),
+            }
+        });
+        let response = IpcClient::new(socket_path)
+            .notify_snapshot_failed("no\nroute")
+            .await
+            .expect("send");
+        assert!(response.is_success(), "{response:?}");
+        assert_eq!(recorder.await.expect("recorder task"), "no route");
+        server.shutdown().await;
+    }
+
+    /// The reason in the session's log is one bounded line without control or
+    /// invisible characters, and cleaning it twice is cleaning it once.
+    #[test]
+    fn a_snapshot_failure_reason_is_one_bounded_clean_line() {
+        assert_eq!(
+            snapshot_failure_reason("\x1b[31mno\r\n\troute\u{202E} to C:\\pool\0\n"),
+            "[31mno route to C:\\pool"
+        );
+        assert_eq!(snapshot_failure_reason(" \n\x07"), "no reason given");
+        let named = snapshot_failure_reason(
+            "p/d@ah-retained-snapshot-0a1b-2c: http://h/zfs-retained-snapshot-0a1b-2c/allocated",
+        );
+        assert_eq!(
+            named,
+            "p/d@ah-retained-snapshot-*: http://h/zfs-retained-snapshot-*/allocated"
+        );
+        assert_eq!(snapshot_failure_reason(&named), named);
+        let exact = "x".repeat(SNAPSHOT_FAILURE_REASON_MAX_BYTES - '…'.len_utf8());
+        assert_eq!(snapshot_failure_reason(&exact), exact);
+        for long in ["x".repeat(9_000), "é ".repeat(9_000), "📷".repeat(9_000)] {
+            let cut = snapshot_failure_reason(&long);
+            assert!(
+                cut.len() <= SNAPSHOT_FAILURE_REASON_MAX_BYTES,
+                "{}",
+                cut.len()
+            );
+            assert!(cut.ends_with('…'), "the cut is marked: {cut}");
+            assert_eq!(snapshot_failure_reason(&cut), cut);
+        }
+    }
+
+    /// One warning per distinct reason, compared as it is recorded, and a
+    /// bounded number of them.
+    #[test]
+    fn a_recording_holds_each_snapshot_failure_once_and_a_bounded_number() {
+        let mut failures = SnapshotFailures::default();
+        let Some(ah_rest_api_contract::SessionEvent::Log(log)) = failures.warning("no\nroute", 42)
+        else {
+            panic!("a new failure is a warning");
+        };
+        assert_eq!(log.level, ah_rest_api_contract::SessionLogLevel::Warn);
+        assert_eq!(log.timestamp, 42);
+        assert_eq!(
+            String::from_utf8(log.message).unwrap(),
+            "filesystem snapshot failed: no route"
+        );
+        assert!(failures.warning("no route", 43).is_none(), "a repeat");
+        let mut attempts = SnapshotFailures::default();
+        let Some(ah_rest_api_contract::SessionEvent::Log(log)) =
+            attempts.warning("p@retained-snapshot-1a: busy", 43)
+        else {
+            panic!("a new failure is a warning");
+        };
+        assert_eq!(
+            String::from_utf8(log.message).unwrap(),
+            "filesystem snapshot failed: p@retained-snapshot-*: busy",
+            "the session's log does not hold the operation id"
+        );
+        assert!(
+            attempts.warning("p@retained-snapshot-2b: busy", 43).is_none(),
+            "a repeat but for the operation id"
+        );
+        for attempt in 1..SNAPSHOT_FAILURES_PER_RECORDING {
+            let reason = format!("attempt {attempt}");
+            assert!(failures.warning(&reason, 44).is_some(), "{reason}");
+        }
+        assert!(failures.warning("one more", 45).is_none(), "the bound");
     }
 
     /// A sub-agent request round-trips, and the variants before it keep their
