@@ -515,12 +515,12 @@ fn test_click_to_open_builds_editor_command_per_placement() {
     let tmpl = default_open_command("nvim");
     assert_eq!(
         build_open_command(&tmpl, "src/foo.rs", Some(42), None),
-        vec!["nvim", "+42", "src/foo.rs"]
+        vec!["nvim", "+42", "--", "./src/foo.rs"]
     );
     // Column-aware template (VS Code-style) keeps file:line:col.
     assert_eq!(
         build_open_command("code -g {file}:{line}:{col}", "a/b.rs", Some(3), Some(9)),
-        vec!["code", "-g", "a/b.rs:3:9"]
+        vec!["code", "-g", "./a/b.rs:3:9"]
     );
 
     // Every placement resolves to an ExternalMux action (under an external mux)
@@ -551,7 +551,7 @@ fn test_click_to_open_builds_editor_command_per_placement() {
                 ..
             } => {
                 assert_eq!(p, placement, "placement preserved");
-                assert_eq!(command, vec!["nvim", "+42", "src/foo.rs"]);
+                assert_eq!(command, vec!["nvim", "+42", "--", "./src/foo.rs"]);
             }
             other => panic!("expected ExternalMux for {placement:?}, got {other:?}"),
         }
@@ -594,7 +594,7 @@ fn test_click_to_open_uses_external_mux_when_present() {
             assert_eq!(backend, "tmux");
             assert_eq!(
                 command,
-                &vec!["nvim".to_string(), "src/foo.rs".to_string()],
+                &vec!["nvim".to_string(), "./src/foo.rs".to_string()],
                 "the explicitly injected external editor command must be preserved; {}",
                 diagnostics.hint()
             );
@@ -836,7 +836,7 @@ fn test_click_to_open_renders_final_pty_frame_before_reaping_view() {
 #[test]
 fn test_click_to_open_in_viewer_treats_file_name_as_literal_argv() {
     const MALICIOUS_FILE: &str = "$(touch${IFS}CTO-SHELL-INJECTION)";
-    const EXPECTED: &str = "SAFE:$(touch${IFS}CTO-SHELL-INJECTION)";
+    const EXPECTED: &str = "SAFE:./$(touch${IFS}CTO-SHELL-INJECTION)";
 
     let diagnostics = TestDiagnostics::new("in-viewer-literal-file-argv");
     let workspace = tempfile::tempdir().expect("create literal argv workspace");
@@ -1133,4 +1133,242 @@ fn test_click_to_open_drop_terminates_editor_and_detached_descendant() {
         "viewer drop leaked editor processes {leaked_pids:?}; {}",
         diagnostics.hint()
     );
+}
+
+// ---------------------------------------------------------------------------
+// Editor paths are always passed as file operands
+// ---------------------------------------------------------------------------
+
+/// Workspace file names that an editor would otherwise read as an option or a
+/// startup command.
+#[cfg(unix)]
+const OPERAND_FILE_NAMES: [&str; 2] = ["-x", "+!touch X"];
+
+/// The two launch routes of a click.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+enum OpenRoute {
+    /// Under an external multiplexer: the pending launch is run the way a
+    /// multiplexer runs its init command, `sh -c <command line>` in its cwd.
+    ExternalMux,
+    /// Under the built-in multiplexer: the editor runs in a hosted pane's PTY.
+    InViewer,
+}
+
+/// Click the only link of a session showing `file` (at `line`) with the editor
+/// command `template`, in `workspace`, on `route`, and wait for the editor to
+/// finish (or to print `ready`).
+#[cfg(unix)]
+fn click_and_run_editor(
+    route: OpenRoute,
+    workspace: &std::path::Path,
+    template: &str,
+    file: &str,
+    line: Option<u32>,
+    ready: &str,
+    diagnostics: &TestDiagnostics,
+) {
+    let backend = match route {
+        OpenRoute::ExternalMux => "tmux",
+        OpenRoute::InViewer => "ah",
+    };
+    let mut target = LinkTarget::new(file, true);
+    if let Some(line) = line {
+        target.line = line;
+    }
+    let mut session = make_cto_session(
+        backend,
+        EditorPlacement::NewPane,
+        SplitMode::None,
+        template,
+        file,
+        terminal_span(0, file.len() as u32, vec![target]),
+    );
+    session.set_workspace_root(workspace);
+    render(&mut session);
+    let (col, row) = link_cell(&session);
+    session
+        .handle_mouse_click(col, row, &mut RecordingSwitch)
+        .unwrap_or_else(|error| panic!("{route:?} click failed: {error}; {}", diagnostics.hint()));
+
+    match route {
+        OpenRoute::ExternalMux => {
+            use ah_process_output::ReliableOutput;
+
+            let pending = session.take_pending_external_open().unwrap_or_else(|| {
+                panic!("missing pending external launch; {}", diagnostics.hint())
+            });
+            assert_eq!(pending.cwd.as_deref(), Some(workspace));
+            let command_line = shell_words::join(pending.command.iter().map(String::as_str));
+            diagnostics.record(format!("external command={:?}", pending.command));
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&command_line)
+                .current_dir(workspace)
+                .stdin(std::process::Stdio::null())
+                .reliable_output()
+                .expect("run the external launch command line");
+            diagnostics.record(format!(
+                "external status={:?} stdout={:?} stderr={:?}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        OpenRoute::InViewer => {
+            let id = match session.last_open() {
+                Some(LastOpen::InViewer { id, .. }) => id.clone(),
+                other => panic!(
+                    "expected in-viewer open, got {other:?}; {}",
+                    diagnostics.hint()
+                ),
+            };
+            wait_for_hosted_text(&mut session, &id, ready, diagnostics);
+        }
+    }
+}
+
+/// Write a stand-in editor that records its arguments, one per line, to
+/// `<dir>/argv.log` and then prints `ARGV-RECORDED`.
+#[cfg(unix)]
+fn write_argv_recorder(dir: &std::path::Path) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = dir.join("record-argv.sh");
+    let log = dir.join("argv.log");
+    let body = format!(
+        "#!/bin/sh\nlog={}\n: > \"$log.tmp\"\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"$log.tmp\"; done\nmv \"$log.tmp\" \"$log\"\nprintf 'ARGV-RECORDED\\n'\n",
+        shell_words::quote(&log.display().to_string())
+    );
+    fs::write(&script, body).expect("write argv recorder");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
+        .expect("make argv recorder executable");
+    (script, log)
+}
+
+/// On both routes, the editor receives a workspace file name as a
+/// `./`-prefixed file operand, after any location argument.
+#[cfg(unix)]
+#[test]
+fn test_click_to_open_passes_file_names_as_operands_on_both_routes() {
+    let diagnostics = TestDiagnostics::new("file-names-as-operands");
+    let tools = tempfile::tempdir().expect("create recorder directory");
+    let (recorder, log) = write_argv_recorder(tools.path());
+    let template = format!(
+        "{} +{{line}} {{file}}",
+        shell_words::quote(&recorder.display().to_string())
+    );
+
+    for route in [OpenRoute::ExternalMux, OpenRoute::InViewer] {
+        for name in OPERAND_FILE_NAMES {
+            for line in [None, Some(7)] {
+                let workspace = tempfile::tempdir().expect("create operand workspace");
+                fs::write(workspace.path().join(name), "fixture\n").expect("create fixture file");
+                let _ = fs::remove_file(&log);
+                click_and_run_editor(
+                    route,
+                    workspace.path(),
+                    &template,
+                    name,
+                    line,
+                    "ARGV-RECORDED",
+                    &diagnostics,
+                );
+                let recorded = fs::read_to_string(&log).unwrap_or_else(|error| {
+                    panic!(
+                        "{route:?} {name:?}: stand-in editor recorded no argv ({error}); {}",
+                        diagnostics.hint()
+                    )
+                });
+                diagnostics.record(format!("{route:?} {name:?} {line:?} argv={recorded:?}"));
+                let mut expected: Vec<String> = line.map(|l| format!("+{l}")).into_iter().collect();
+                expected.push(format!("./{name}"));
+                assert_eq!(
+                    recorded.lines().collect::<Vec<_>>(),
+                    expected,
+                    "{route:?}: file name {name:?} must reach the editor as a file operand; {}",
+                    diagnostics.hint()
+                );
+                assert!(
+                    workspace.path().join(format!("./{name}")).is_file(),
+                    "the operand names the clicked file"
+                );
+            }
+        }
+    }
+}
+
+/// The `vim` and `nvim` binaries on `PATH`.
+#[cfg(unix)]
+fn vim_family_on_path() -> Vec<(String, PathBuf)> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    ["nvim", "vim"]
+        .iter()
+        .filter_map(|name| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join(name))
+                .find(|candidate| candidate.is_file())
+                .map(|found| (name.to_string(), found))
+        })
+        .collect()
+}
+
+/// With a real vim-family editor, clicking a file named `+!touch X`
+/// opens it as a file on both routes and runs nothing. The template, a user's
+/// own `editor.open-command`, has no `--`, so only the file operand protects it.
+/// Its `+!touch CONTROL` word proves the editor runs `+` commands here.
+#[cfg(unix)]
+#[test]
+fn test_click_to_open_real_vim_runs_no_command_from_a_file_name() {
+    let diagnostics = TestDiagnostics::new("real-vim-file-operand");
+    let editors = vim_family_on_path();
+    if editors.is_empty() {
+        diagnostics.record("skipped: neither nvim nor vim is on PATH");
+        ci_skip_tracker::skip_void!("neither nvim nor vim is on PATH");
+    }
+    let name = "+!touch X";
+    for (editor, binary) in editors {
+        let mode = if editor == "nvim" {
+            "--headless"
+        } else {
+            "-Es"
+        };
+        let template = format!(
+            "{} {mode} -u NONE -i NONE -n '+!touch CONTROL' +{{line}} {{file}} +qa!",
+            shell_words::quote(&binary.display().to_string())
+        );
+        for route in [OpenRoute::ExternalMux, OpenRoute::InViewer] {
+            let workspace = tempfile::tempdir().expect("create vim workspace");
+            fs::write(workspace.path().join(name), "fixture\n").expect("create fixture file");
+            click_and_run_editor(
+                route,
+                workspace.path(),
+                &template,
+                name,
+                None,
+                "\u{0}never printed",
+                &diagnostics,
+            );
+            let control = workspace.path().join("CONTROL");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !control.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            diagnostics.record(format!(
+                "{editor} {route:?}: CONTROL={} X={}",
+                control.exists(),
+                workspace.path().join("X").exists()
+            ));
+            assert!(
+                control.exists(),
+                "{editor} {route:?}: the control `+` command did not run, so the check proves nothing; {}",
+                diagnostics.hint()
+            );
+            assert!(
+                !workspace.path().join("X").exists(),
+                "{editor} {route:?}: a file name ran as an editor command; {}",
+                diagnostics.hint()
+            );
+        }
+    }
 }
