@@ -64,14 +64,46 @@ pub(crate) fn held_question<'a>(
     }
 }
 
+/// Why an answer is not typed into the held question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AnswerRefusal {
+    /// The answer is malformed or names an option the question does not offer
+    /// (a `400`).
+    Invalid(String),
+    /// A `confirm` answer to a permission gate that offers no option a
+    /// confirmation may choose (specs/Agent-Question-Automation.md, rule 3).
+    /// Nothing is typed; the gate stays held until an option is named.
+    NeedsHumanChoice(String),
+}
+
+impl From<String> for AnswerRefusal {
+    fn from(message: String) -> Self {
+        AnswerRefusal::Invalid(message)
+    }
+}
+
+impl From<&str> for AnswerRefusal {
+    fn from(message: &str) -> Self {
+        AnswerRefusal::Invalid(message.to_string())
+    }
+}
+
 /// What the recorder types for `answer` (the WebUI's per-kind payload, or a
 /// bare string): an option's label for a choice (several labels one per
-/// line, in the order given), the text for a free-form answer, and for a confirmation the
-/// label of the option that allows (or rejects), else `Yes` / `No`.
+/// line, in the order given), the text for a free-form answer, and for a
+/// confirmation the label of the option it chooses.
+///
+/// On a permission gate (options carrying permission kinds) a confirmation
+/// chooses as the automation rules do (specs/Agent-Question-Automation.md,
+/// rules 2 and 3): an approval `allow_once` and nothing else, a refusal
+/// `reject_once`, else `reject_always`. When the gate offers no such option
+/// the answer is refused with [`AnswerRefusal::NeedsHumanChoice`]. On any
+/// other question a confirmation types the first option (or `Yes`), and a
+/// refusal the second (or `No`).
 pub(crate) fn answer_text(
     answer: &Value,
     options: &[SessionAgentQuestionOption],
-) -> Result<String, String> {
+) -> Result<String, AnswerRefusal> {
     let label_of = |id: &str| {
         options
             .iter()
@@ -94,30 +126,42 @@ pub(crate) fn answer_text(
                     .iter()
                     .map(|id| id.as_str().ok_or_else(|| "an option id is not a string".to_string()))
                     .map(|id| id.and_then(&label_of))
-                    .collect::<Result<Vec<_>, _>>()?;
+                    .collect::<Result<Vec<_>, String>>()?;
                 if labels.is_empty() {
                     return Err("the answer chooses no option".into());
                 }
                 return Ok(labels.join("\n"));
             }
             if let Some(Value::Bool(confirm)) = map.get("confirm") {
-                // An approval is for this gate only: `allow_once` before any
-                // other option that allows (never `allow_always` first).
-                let pick = |wanted: &dyn Fn(PermissionOptionKind) -> bool| {
-                    options.iter().find(|option| option.permission.is_some_and(wanted))
-                };
-                let chosen = if *confirm {
-                    pick(&|kind| kind == PermissionOptionKind::AllowOnce)
-                        .or_else(|| pick(&|kind| kind.allows()))
-                } else {
-                    pick(&|kind| kind == PermissionOptionKind::RejectOnce)
-                        .or_else(|| pick(&|kind| !kind.allows()))
-                };
-                return Ok(match (chosen, options.first(), confirm) {
-                    (Some(option), _, _) => option.label.clone(),
-                    (None, Some(first), true) => first.label.clone(),
-                    (None, _, true) => "Yes".into(),
-                    (None, _, false) => {
+                if SessionAgentQuestionOption::is_permission_gate(options) {
+                    // Rules 2 and 3: an approval is for this gate only, so it
+                    // chooses `allow_once` and nothing else; `allow_always` is
+                    // chosen only by naming it.
+                    let with_kind = |kind: PermissionOptionKind| {
+                        options.iter().find(|option| option.permission == Some(kind))
+                    };
+                    let chosen = if *confirm {
+                        with_kind(PermissionOptionKind::AllowOnce)
+                    } else {
+                        with_kind(PermissionOptionKind::RejectOnce)
+                            .or_else(|| with_kind(PermissionOptionKind::RejectAlways))
+                    };
+                    return chosen.map(|option| option.label.clone()).ok_or_else(|| {
+                        AnswerRefusal::NeedsHumanChoice(if *confirm {
+                            "This gate offers no option that allows it once. Choose an option \
+                             by name."
+                                .to_string()
+                        } else {
+                            "This gate offers no option that rejects it. Choose an option by \
+                             name."
+                                .to_string()
+                        })
+                    });
+                }
+                return Ok(match (options.first(), confirm) {
+                    (Some(first), true) => first.label.clone(),
+                    (None, true) => "Yes".into(),
+                    (_, false) => {
                         options.get(1).map_or_else(|| "No".to_string(), |o| o.label.clone())
                     }
                 });
@@ -301,7 +345,8 @@ async fn relay_to_origin(
 /// Answer the question this server's recorder of `session_id` holds under
 /// `request_id` with `response` (already in both answer spellings): `accepted:
 /// true` once the recorder took the keystrokes, or `accepted: false` with the
-/// `reason` (`question_not_held`, `no_recorder`). The route's local path, and
+/// `reason` (`question_not_held`, `needs_a_human_choice`, `no_recorder`). The
+/// route's local path, and
 /// what a daemon runs for an answer a hub relays to it (never relayed
 /// further).
 pub async fn answer_held_question_here(
@@ -327,7 +372,19 @@ pub async fn answer_held_question_here(
     };
     let options: Vec<SessionAgentQuestionOption> =
         serde_json::from_slice(&question.options_json).unwrap_or_default();
-    let text = answer_text(&response, &options).map_err(ServerError::BadRequest)?;
+    let text = match answer_text(&response, &options) {
+        Ok(text) => text,
+        Err(AnswerRefusal::Invalid(message)) => return Err(ServerError::BadRequest(message)),
+        // Nothing is typed: the gate stays held for a person to choose.
+        Err(AnswerRefusal::NeedsHumanChoice(message)) => {
+            return Ok(refusal(
+                &session_id,
+                &request_id,
+                "needs_a_human_choice",
+                message,
+            ));
+        }
+    };
     let Some(controller) = state.task_controller.as_ref() else {
         return Ok(refusal(
             &session_id,
@@ -462,14 +519,77 @@ mod tests {
             answer_text(&json!({ "confirm": false }), &gate).unwrap(),
             "Reject once"
         );
-        let only_always = vec![option(
-            "a",
-            "Always",
-            Some(PermissionOptionKind::AllowAlways),
-        )];
+    }
+
+    /// On a permission gate a confirmation chooses only `allow_once` (an
+    /// approval) or `reject_once`, else `reject_always` (a refusal), wherever
+    /// the gate lists them (specs/Agent-Question-Automation.md, rule 3). It
+    /// never chooses `allow_always`, nor the gate's first option: a gate that
+    /// offers no option the confirmation may choose refuses the answer, and
+    /// naming an option still chooses it (rule 1).
+    ///
+    /// Falsifying mutations (each turns this test red): an approval that falls
+    /// back to any option that allows; a confirmation that falls back to the
+    /// first option on a gate; a gate answered as a question without
+    /// permission kinds.
+    #[test]
+    fn a_confirmation_never_chooses_allow_always() {
+        let always = || option("a", "Always", Some(PermissionOptionKind::AllowAlways));
+        let shapes: Vec<(&str, Vec<SessionAgentQuestionOption>)> = vec![
+            ("allow_always alone", vec![always()]),
+            (
+                "allow_always and reject_once",
+                vec![
+                    always(),
+                    option("r", "Reject", Some(PermissionOptionKind::RejectOnce)),
+                ],
+            ),
+            (
+                "an option without a kind first, then allow_always",
+                vec![option("k", "Always allow", None), always()],
+            ),
+            (
+                "reject_always, then allow_always",
+                vec![
+                    option("n", "Never", Some(PermissionOptionKind::RejectAlways)),
+                    always(),
+                ],
+            ),
+        ];
+        for (shape, gate) in &shapes {
+            let chosen = answer_text(&json!({ "confirm": true }), gate);
+            assert!(
+                matches!(chosen, Err(AnswerRefusal::NeedsHumanChoice(_))),
+                "{shape}: a confirmation on a gate that offers no allow_once gave {chosen:?}, \
+                 not a refusal that needs a human choice"
+            );
+        }
         assert_eq!(
-            answer_text(&json!({ "confirm": true }), &only_always).unwrap(),
-            "Always"
+            answer_text(&json!({ "confirm": false }), &shapes[1].1).unwrap(),
+            "Reject"
+        );
+        assert_eq!(
+            answer_text(&json!({ "confirm": false }), &shapes[3].1).unwrap(),
+            "Never"
+        );
+        assert!(matches!(
+            answer_text(&json!({ "confirm": false }), &shapes[0].1),
+            Err(AnswerRefusal::NeedsHumanChoice(_))
+        ));
+        assert_eq!(
+            answer_text(&json!({ "optionIds": ["a"] }), &shapes[0].1).unwrap(),
+            "Always",
+            "naming the option chooses it"
+        );
+
+        let always_listed_first = vec![
+            always(),
+            option("y", "Once", Some(PermissionOptionKind::AllowOnce)),
+            option("r", "Reject", Some(PermissionOptionKind::RejectOnce)),
+        ];
+        assert_eq!(
+            answer_text(&json!({ "confirm": true }), &always_listed_first).unwrap(),
+            "Once"
         );
     }
 

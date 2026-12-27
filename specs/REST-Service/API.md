@@ -6658,7 +6658,8 @@ means the recorder took the `DeliverQuestionAnswer` frame; waiting for the
 recorder's `SessionResumed`, and the `answer_not_recognized` / `answer_not_confirmed` /
 `recorder_timeout` / `session_unreachable` reasons, are not built (AQA-AREQ1). Built reasons:
 `question_not_held` (no open `agent_question` with that request, or the feedback route's
-`409`) and `no_recorder`.
+`409`), `no_recorder`, and `needs_a_human_choice` (a `confirm` answer to a permission gate that
+offers no option the confirmation may choose).
 Requirements: [Agent-Question-Automation.md AQA-AREQ1 – AQA-AREQ3](../Agent-Question-Automation.md#aqa-areq1).
 
 - `POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond`
@@ -6673,7 +6674,11 @@ Requirements: [Agent-Question-Automation.md AQA-AREQ1 – AQA-AREQ3](../Agent-Qu
 
   `response` is exactly one of `{ "text": "…" }`, `{ "optionIds": ["…", …] }` (with `"text"`
   beside it for an option that takes typed text) or `{ "confirm": true | false }`, by the
-  question's `kind`. Any option id the question offers is accepted, an approving one included
+  question's `kind`. On a permission gate `confirm: true` chooses `allow_once` and nothing else
+  (an approval never chooses `allow_always`: Agent-Question-Automation rule 3), and
+  `confirm: false` chooses `reject_once`, else `reject_always`; when the gate offers no such
+  option nothing is typed, the gate stays held, and the answer is `accepted: false` with reason
+  `needs_a_human_choice`. `ah inbox approve`, which answers with `confirm`, behaves the same. Any option id the question offers is accepted, an approving one included
   ([The held prompt](#the-held-prompt)).
   - A feedback id is answered as `POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/respond`
     answers it, on the session's task.
@@ -6706,7 +6711,7 @@ Requirements: [Agent-Question-Automation.md AQA-AREQ1 – AQA-AREQ3](../Agent-Qu
   }
   ```
 
-  `reason` is one of `question_not_held`, `session_closed`, `no_recorder`,
+  `reason` is one of `question_not_held`, `needs_a_human_choice`, `session_closed`, `no_recorder`,
   `answer_not_recognized`, `answer_not_confirmed`, `recorder_timeout`,
   `session_unreachable` (meanings: AQA-AREQ2). The task-scoped route's `409` maps to
   `question_not_held`, its `400` for a rejected answer to `answer_not_recognized`, its transport
@@ -6727,13 +6732,17 @@ gate stayed held. From now on:
 
 - It answers the gate exactly as this route answers it with
   `{"response": {"confirm": <allow>}}`. `{reqId}` is the gate's `request`.
-  `true` chooses the gate's `allow_once` option, or else another option that
-  allows. `false` chooses `reject_once`, or else another option that rejects.
-  An approval never chooses `allow_always` ahead of `allow_once`.
+  `true` chooses the gate's `allow_once` option and nothing else: an
+  approval never chooses `allow_always`, which grants more than this gate
+  ([Agent-Question-Automation](../Agent-Question-Automation.md), rule 3).
+  `false` chooses `reject_once`, or else `reject_always`. When the gate
+  offers no option the answer may choose, nothing is typed, the gate stays
+  held, and the answer is `accepted: false` with reason
+  `needs_a_human_choice`; a person (or a client) then names the option.
 - The response is `200` with
   `{"session_id", "req_id", "allow", "accepted", "reason"?, "message"?}`.
   `accepted`, `reason` and `message` are this route's: `accepted: false` with
-  `question_not_held` or `no_recorder` when nothing took the answer.
+  `question_not_held`, `needs_a_human_choice` or `no_recorder` when nothing took the answer.
 - Manager consent is unchanged: the act is deciding a permission, which
   needs `permissions`.
 

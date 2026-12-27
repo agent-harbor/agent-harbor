@@ -93,6 +93,26 @@ async fn park_on_gate(
     session_id: &str,
     request: &str,
 ) {
+    park_on_gate_offering(
+        store,
+        session_id,
+        request,
+        &[
+            gate_option("allow", "Allow once", "allow_once"),
+            gate_option("always", "Always allow", "allow_always"),
+            gate_option("reject", "Reject", "reject_once"),
+        ],
+    )
+    .await;
+}
+
+/// [`park_on_gate`] with the gate offering `options`.
+async fn park_on_gate_offering(
+    store: &Arc<dyn ah_rest_server::models::SessionStore>,
+    session_id: &str,
+    request: &str,
+    options: &[SessionAgentQuestionOption],
+) {
     let now = chrono::Utc::now().timestamp_millis() as u64;
     for park in SessionEvent::awaiting_input_pair(request, AwaitingInputKind::QuestionPending, now)
     {
@@ -105,16 +125,96 @@ async fn park_on_gate(
                 request,
                 SessionAgentQuestionKind::Confirmation,
                 "Run `rm -rf target`?",
-                &[
-                    gate_option("allow", "Allow once", "allow_once"),
-                    gate_option("always", "Always allow", "allow_always"),
-                    gate_option("reject", "Reject", "reject_once"),
-                ],
+                options,
                 now,
             ),
         )
         .await
         .expect("question");
+}
+
+/// A server whose task controller is an [`AnswerRecorder`], with one session
+/// to hold on gates; [`Gate::answer`] posts to the permission route.
+struct Gate {
+    _temp: tempfile::TempDir,
+    base: String,
+    client: reqwest::Client,
+    store: Arc<dyn ah_rest_server::models::SessionStore>,
+    session_id: String,
+    recorder: Arc<AnswerRecorder>,
+    serving: tokio::task::JoinHandle<()>,
+}
+
+impl Gate {
+    async fn serve() -> Self {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().expect("addr"),
+            database_path: temp.path().join("server.sqlite").to_string_lossy().to_string(),
+            recordings_dir: Some(temp.path().join("recordings")),
+            ..ServerConfig::default()
+        };
+        let recorder = Arc::new(AnswerRecorder::default());
+        let mut state = DefaultServerDependencies::new_read_only(config.clone())
+            .await
+            .expect("deps")
+            .into_state();
+        state.task_controller = Some(recorder.clone());
+        let store = state.session_store.clone();
+        let server = Server::with_state(config, state).await.expect("server");
+        let bound = server.bind().await.expect("bind");
+        let base = format!("http://{}", bound.local_addr());
+        let serving = tokio::spawn(async move {
+            let _ = bound.serve().await;
+        });
+
+        let request: CreateTaskRequest = serde_json::from_value(json!({
+            "prompt": "permission probe",
+            "repo": {"mode": "none"},
+            "runtime": {"type": "local"},
+            "agents": [{"type": "claude", "version": "latest", "count": 1}],
+            "output": {"format": "text", "flavor": "native"}
+        }))
+        .expect("a task request");
+        let session_id = store.create_session(&request).await.expect("create").remove(0);
+        Gate {
+            _temp: temp,
+            base,
+            client: reqwest::Client::new(),
+            store,
+            session_id,
+            recorder,
+            serving,
+        }
+    }
+
+    /// `POST .../permissions/{req}` with `{"allow": allow}`: status and body.
+    async fn answer(&self, req: &str, allow: bool) -> (reqwest::StatusCode, Value) {
+        let url = format!(
+            "{}/api/v1/sessions/{}/permissions/{req}",
+            self.base, self.session_id
+        );
+        let response = self
+            .client
+            .post(url)
+            .json(&json!({"allow": allow}))
+            .send()
+            .await
+            .expect("answer");
+        let status = response.status();
+        let body: Value = response.json().await.unwrap_or_default();
+        (status, body)
+    }
+
+    fn typed(&self) -> Vec<(String, String)> {
+        self.recorder.answers.lock().expect("answers").clone()
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.serving.abort();
+    }
 }
 
 /// An answer through the permission route reaches the gate: `allow: true`
@@ -128,56 +228,17 @@ async fn park_on_gate(
 #[tokio::test(flavor = "multi_thread")]
 async fn a_permission_answer_is_typed_into_the_held_gate() {
     let mut log = TestLog::new("permission_answer");
-    let temp = tempfile::tempdir().expect("tempdir");
-    let config = ServerConfig {
-        bind_addr: "127.0.0.1:0".parse().expect("addr"),
-        database_path: temp.path().join("server.sqlite").to_string_lossy().to_string(),
-        recordings_dir: Some(temp.path().join("recordings")),
-        ..ServerConfig::default()
-    };
-    let recorder = Arc::new(AnswerRecorder::default());
-    let mut state = DefaultServerDependencies::new_read_only(config.clone())
-        .await
-        .expect("deps")
-        .into_state();
-    state.task_controller = Some(recorder.clone());
-    let store = state.session_store.clone();
-    let server = Server::with_state(config, state).await.expect("server");
-    let bound = server.bind().await.expect("bind");
-    let base = format!("http://{}", bound.local_addr());
-    let serving = tokio::spawn(async move {
-        let _ = bound.serve().await;
-    });
+    let gate = Gate::serve().await;
+    let (store, session_id, recorder) = (&gate.store, &gate.session_id, &gate.recorder);
+    let answer = |req: &'static str, allow: bool| gate.answer(req, allow);
 
-    let request: CreateTaskRequest = serde_json::from_value(json!({
-        "prompt": "permission probe",
-        "repo": {"mode": "none"},
-        "runtime": {"type": "local"},
-        "agents": [{"type": "claude", "version": "latest", "count": 1}],
-        "output": {"format": "text", "flavor": "native"}
-    }))
-    .expect("a task request");
-    let session_id = store.create_session(&request).await.expect("create").remove(0);
-    let client = reqwest::Client::new();
-    let answer = |req: &str, allow: bool| {
-        let client = client.clone();
-        let url = format!("{base}/api/v1/sessions/{session_id}/permissions/{req}");
-        async move {
-            let response =
-                client.post(url).json(&json!({"allow": allow})).send().await.expect("answer");
-            let status = response.status();
-            let body: Value = response.json().await.unwrap_or_default();
-            (status, body)
-        }
-    };
-
-    park_on_gate(&store, &session_id, "perm-1").await;
+    park_on_gate(store, session_id, "perm-1").await;
     let (status, body) = answer("perm-1", true).await;
     log.record(format!("allow perm-1: {status} {body}"));
     assert!(status.is_success(), "{status} {body}");
     assert_eq!(body["accepted"], true, "{body}");
 
-    park_on_gate(&store, &session_id, "perm-2").await;
+    park_on_gate(store, session_id, "perm-2").await;
     let (status, body) = answer("perm-2", false).await;
     log.record(format!("reject perm-2: {status} {body}"));
     assert!(status.is_success(), "{status} {body}");
@@ -204,5 +265,73 @@ async fn a_permission_answer_is_typed_into_the_held_gate() {
         2,
         "an answer to a gate that is not held typed something"
     );
-    serving.abort();
+}
+
+/// A confirmation never chooses `allow_always`: on a gate that offers no
+/// `allow_once`, `allow: true` types nothing, the gate stays held, and the
+/// answer is refused with `needs_a_human_choice`
+/// (specs/REST-Service/API.md, the permission route; Agent-Question-Automation
+/// rule 3). Controls: on a gate that lists `allow_always` before `allow_once`,
+/// `allow: true` types the `allow_once` option; `allow: false` on the first
+/// gate types its reject option.
+///
+/// @tag ah-rest-server running-agent
+/// @spec specs/REST-Service/API.md
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_of_a_gate_without_allow_once_needs_a_human_choice() {
+    let mut log = TestLog::new("permission_answer_needs_a_human_choice");
+    let gate = Gate::serve().await;
+
+    park_on_gate_offering(
+        &gate.store,
+        &gate.session_id,
+        "perm-always",
+        &[
+            gate_option("always", "Always allow", "allow_always"),
+            gate_option("reject", "Reject", "reject_once"),
+        ],
+    )
+    .await;
+    let (status, body) = gate.answer("perm-always", true).await;
+    log.record(format!("allow perm-always: {status} {body}"));
+    assert!(status.is_success(), "{status} {body}");
+    assert_eq!(
+        body["accepted"],
+        false,
+        "{body}; log: {}",
+        log.path.display()
+    );
+    assert_eq!(body["reason"], "needs_a_human_choice", "{body}");
+    assert_eq!(gate.typed(), Vec::new(), "the approval typed something");
+
+    let (status, body) = gate.answer("perm-always", false).await;
+    log.record(format!("reject perm-always: {status} {body}"));
+    assert_eq!(body["accepted"], true, "{status} {body}");
+
+    park_on_gate_offering(
+        &gate.store,
+        &gate.session_id,
+        "perm-listed-first",
+        &[
+            gate_option("always", "Always allow", "allow_always"),
+            gate_option("allow", "Allow once", "allow_once"),
+            gate_option("reject", "Reject", "reject_once"),
+        ],
+    )
+    .await;
+    let (status, body) = gate.answer("perm-listed-first", true).await;
+    log.record(format!("allow perm-listed-first: {status} {body}"));
+    assert_eq!(body["accepted"], true, "{status} {body}");
+
+    let typed = gate.typed();
+    log.record(format!("typed: {typed:?}"));
+    assert_eq!(
+        typed,
+        vec![
+            (gate.session_id.clone(), "Reject".to_string()),
+            (gate.session_id.clone(), "Allow once".to_string()),
+        ],
+        "log: {}",
+        log.path.display()
+    );
 }

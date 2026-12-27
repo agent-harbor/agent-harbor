@@ -49,7 +49,8 @@ ah inbox approve <ITEM_ID>           POST /api/v1/sessions/{sessionId}/feedback/
 
 `approve` uses the question-answer route, not `POST /sessions/{id}/permissions/{reqId}`: a
 permission gate is a held agent question whose options carry ACP permission kinds, and answering it
-with `confirm` selects its `allow_once` option (else another allowing option), which releases the
+with `confirm` selects its `allow_once` option and nothing else (never `allow_always`; a gate
+without `allow_once` stays held and `approve` fails with the server's message), which releases the
 agent ([Agent-Question-Automation.md → Answering a permission gate](../Agent-Question-Automation.md#answering-a-permission-gate)).
 The `/permissions/{reqId}` route only records the decision in the session's log and releases
 nothing, so it would approve silently without effect. A sandbox privilege gate or an egress gate has its
