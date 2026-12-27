@@ -473,15 +473,18 @@ of when it was signed:
 
 A completed claim expires `signature-window-seconds` after the later of `ts`
 and its arrival — past the last instant a request with that `ts` could pass
-step 2 — and expired claims are pruned on later claims, so the store stays
-bounded by the request rate times the window. A pending claim does not expire:
-it is completed, released or taken over (above), so a retry re-signed with a
-fresh `ts` while the first request is still dispatching is answered `503`,
-never processed a second time. A retry after expiry needs a fresh `ts` and
-is processed again; dispatch of credential-bearing purposes is single-use
-anyway. Claims live in the server database (`inbound_email_nonces`), so
-replicas that share the hosted PostgreSQL share replay protection, and a
-restart does not reopen the window.
+step 2 — and expired claims are pruned on later claims. A pending claim does
+not expire: it is completed, released or taken over (above), so a retry
+re-signed with a fresh `ts` while the first request is still dispatching is
+answered `503`, never processed a second time. _Proposed 2026-12-26_: a
+pending claim older than the takeover time is pruned with the expired claims,
+since a retry would take it over anyway, so one whose retry never comes (the
+adapter dropped its copy) does not stay. The store therefore stays bounded by
+the request rate times the window or the takeover time, whichever is longer.
+A retry after expiry needs a fresh `ts` and is processed again; dispatch of
+credential-bearing purposes is single-use anyway. Claims live in the server
+database (`inbound_email_nonces`), so replicas that share the hosted
+PostgreSQL share replay protection, and a restart does not reopen the window.
 
 **Adapter keys.** Runtime secrets, never configuration or infrastructure
 state: `AH_INBOUND_EMAIL_KEYS` holds comma-separated `<keyid>=<secret>`
@@ -610,8 +613,8 @@ adapter key id, nonce and the authentication result — is handed to an
 receiver purpose dispatch takes once at startup; a full queue is `503`. Purpose
 dispatch consumes the queue and is not part of ingestion, but ingestion waits
 for it: the sink reports when every recipient of the message has an outcome
-(handled or dropped; a `handler_failed` recipient is not settled, "Email
-Channel handoff" below), and only then is the `202` answered and the claim
+(handled or dropped; a `handler_failed` recipient is not settled, "Failed
+handlers" below), and only then is the `202` answered and the claim
 completed (step 6). The message never waits on disk for dispatch: until the
 `202`, the adapter's own copy is the one that survives a restart. Logs carry
 recipient counts, never addresses, because login addresses are secrets.
@@ -653,14 +656,38 @@ that fails or panics costs only its own recipient:
   has passed ingestion. The failure is temporary, so it is not acknowledged:
   the request is answered `5xx`, which releases its claim, and the adapter
   keeps its copy and retries until the message is dispatched; the
-  `handler_failed` audit record is what an operator sees. Not yet decided:
-  whether that retry dispatches again the message's other recipients, which
-  were already settled; the replay store holds one claim per request, not one
-  per recipient. The gate fetched the same key moments earlier, so
+  `handler_failed` audit record is what an operator sees ("Failed handlers"
+  below). The gate fetched the same key moments earlier, so
   this needs DNS to fail between the two lookups. The handoff deduplicates as
   the relay webhook does ("Delivery dedup"), and takes commands from the
   `Subject:` and the body by the same rules ("Commands from the `Subject:`",
   "Commands from the body").
+- **Failed handlers.** _Proposed 2026-12-26_: a recipient whose handler
+  fails, for a reason that will pass or not (a panic included), is not
+  settled and is audited `handler_failed`. The message is not acknowledged,
+  so its source delivers it again: the inbound message API and the relay
+  webhooks answer `5xx`, and the IMAP source leaves the message unseen. A
+  retry repeats the whole verification order and dispatches every recipient
+  again, since the replay store holds one claim per request, not one per
+  recipient. The recipients already handled are not handled twice: the Email
+  Channel deduplicates per install ("Delivery dedup"), and a login holds one
+  mail ("Single use"). Only a command's reply that a failed dispatch had
+  already sent may be sent again. An earlier delivery's pending claim fails
+  the handler until it is taken over after ten minutes, so an adapter keeps
+  retrying for longer than that. A message whose handler never succeeds ends
+  where its source keeps undelivered mail. For the SES adapter, that is its
+  failure queue. For the relay webhooks, it is the provider, which drops the
+  message at its own retry limit; the `handler_failed` audit records are then
+  the only trace. For the IMAP source, it is the polled mailbox. The IMAP
+  source goes on with the rest of its cycle after a failed handler, so one
+  such message does not hold up the mailbox. Before it tries that message
+  again, it waits a minute, then twice as long after each further failure.
+  The wait is counted in memory, per message, from its first failed handler,
+  as for transient verdicts ("Transient verdicts" under Inbound
+  authentication). A message whose handler has kept failing for a day is
+  marked `\Seen` and logged at warn level with its UID. A restart starts the
+  day again, so no message is given up before a day of tries. Marking the
+  message unseen again replays it.
 - **Unknown mailboxes.** A well-formed address with nothing behind it — an
   unknown purpose or slug (no install claims it; two claiming one mailbox is
   refused as ambiguous), a login token nobody registered — is dropped.
@@ -848,7 +875,8 @@ rebuilt from parsed fields has no verifiable DKIM signature; (3) the
 `recipient`, SendGrid `envelope.to`, Postmark `OriginalRecipient` — never
 `To:`, at most 50, each a single plausible address, routed through the address
 template; (4) `InboundEmailApi::ingest`. Accepted (and DMARC-dropped) mail is
-`200`, as the providers expect; transient failures `503`, which they retry;
+`200`, as the providers expect; transient failures and a failed handler
+("Failed handlers" above) `503`, which they retry;
 the payload may be up to three times `max-message-bytes` plus 1 MiB (the
 providers add parsed copies), the raw message itself at most
 `max-message-bytes` (`413`). Audit records name the source
@@ -895,13 +923,17 @@ of the template, and every purpose still requires a DKIM-authenticated sender.
 Each poll opens one authenticated IMAP session and uses it for the whole
 cycle — providers throttle or lock out accounts that log in repeatedly. It
 fetches up to 100 unseen messages without marking them
-(`UID FETCH BODY.PEEK[]`), passes each through `InboundEmailApi::ingest` and marks it
+(`UID FETCH BODY.PEEK[]`), leaving out those still waiting after a failed
+handler ("Failed handlers" above), so that failing messages cannot crowd out
+new mail, passes each through `InboundEmailApi::ingest` and marks it
 `\Seen` (`UID STORE`, on the same session) once ingestion decided (accepted,
 DMARC-dropped, or permanently unusable); a transient failure leaves it and the
-rest unseen for the next poll. A session failure mid-cycle (dropped
+rest unseen for the next poll, except a failed handler, which leaves only its
+own message ("Failed handlers" above). A session failure mid-cycle (dropped
 connection, timeout) ends the cycle without reconnecting, leaving every
 message not yet marked unseen.
-A crash between dispatch and marking delivers a message twice at most. Audit
+Apart from the retries of a failed handler ("Failed handlers" above), a crash
+between dispatch and marking delivers a message twice at most. Audit
 records carry `adapter_key_id` `imap` and `nonce` `uid-<IMAP UID>`. The server
 refuses to start with an invalid `imap` table, without an address template or
 without the password. Login mail from IMAP reaches the same database-backed
