@@ -403,8 +403,8 @@ different boot or executor to recover it without relying on lost memory:
 Secrets are stored only as references to the existing secret system. Logs,
 events, API projections, and recovery messages never expose secret values.
 
-**Launch capsules.** _Manager decision 2026-12-10, pending the operator's
-review._ A launch capsule is a record of its own, one per profile generation
+**Launch capsules.** _Manager decision 2026-12-10, approved by the operator
+on 2026-12-18._ A launch capsule is a record of its own, one per profile generation
 and execution epoch of the obligation, immutable once written; the
 obligation names its current capsule, and "the launch capsule" elsewhere in
 this specification means that one. A target launch writes the capsule of its
@@ -412,8 +412,8 @@ generation and epoch before it spawns (SS-1); no capsule is rewritten. The
 one replacement is the first launch's: its provisional capsule is replaced
 by the final one exactly once (§3.1 rule 7).
 
-**`ContinuationLaunchSpec`.** _Manager decision 2026-12-10, pending the
-operator's review._ What a target launch consumes: a recovery relaunch (crash,
+**`ContinuationLaunchSpec`.** _Manager decision 2026-12-10, approved by the
+operator on 2026-12-18._ What a target launch consumes: a recovery relaunch (crash,
 OOM, host reboot, maintenance, dormant resume) and the target launch of an
 admitted profile or version transition (§7.5). It is read from the ledger,
 never from the launching process's configuration:
@@ -1074,6 +1074,36 @@ The details below were settled in implementing these requirements (M4 P3,
 - **Replay.** The runner keeps its latest report (an `ended` one is never
   replaced by a heartbeat) and sends it again after every registration of its
   control connection; storing the same report twice changes nothing.
+- **Storing on a busy ledger.** _Amendment (M5a step 5, 2026-12-12),
+  proposed, pending the operator's review._ A report the daemon receives is
+  not lost to a busy ledger: the runner sends it again only after its next
+  registration, and an `ended` report that is not stored leaves its lost
+  session without recovery (§4, "When the supervisor runs"). Storing a
+  report takes the ledger's write lock before it reads
+  the obligation (on SQLite a write as its transaction's first statement,
+  as `BEGIN IMMEDIATE` would), so another writer that commits meanwhile is
+  waited out on the busy timeout instead of failing the store at once with
+  `SQLITE_BUSY_SNAPSHOT`; PostgreSQL's store is unchanged. A store that
+  still fails because the ledger is busy is tried again, at most four
+  attempts in all, 100 ms before the first retry and twice the previous
+  pause before each later one. Each attempt itself waits on the ledger's
+  busy timeout (60 s on the daemon's runtime connections) before it fails
+  busy, so the bound is four such waits with 100, 200 and 400 ms between
+  them, about four minutes in the worst case; the pauses only space the
+  attempts. A report stored with its age (one the daemon held in memory and
+  writes later, rule 3) keeps that age on a retry, plus the time the earlier
+  attempts took, so a retry does not move its arrival time forward. A
+  report still not stored after the last
+  attempt is logged as an error naming its session, its epoch and its kind,
+  and its error is returned to the connection's handler; it is not stored
+  and no ledger record says so (the ledger is the busy resource). An `ended`
+  report lost this way is the case of a gone runner ("What the spool is
+  for", below): its end record stays in the runner's manifest (§3.4) for
+  M5's reconciliation. Whether the daemon must instead keep such a report and
+  store it later is open (milestone M5a, Q18).
+  (`ah_session_supervision::runner_reports::store_carried_report` and
+  `store_carried_report_aged`, `SessionObligationStore::record_runner_report`
+  and `record_runner_report_aged`.)
 - **Settings.** The knobs are the host-scoped keys of
   [Configuration.md § `[supervision]`](Configuration.md#supervision-section):
   `supervision.report-spool` (default `false`),
@@ -1941,6 +1971,16 @@ obligation and by the registry's typed refusals.
   the capsule's policy settings `capabilitySelection = selected` and
   `agentExecutableDigest = <digest>`. The capsule's `executable_identity`
   remains the Agent Harbor runtime that starts the agent.
+  _Amendment (2026-12-09, approved by the operator on 2026-12-18)._ A
+  native-CLI launch also records `agentExecutablePath = <canonical path>` of
+  the executable its resolution found, but only when the digest of the file at
+  that path is the probed `agentExecutableDigest`; otherwise it records no
+  path. The two settings are the "recorded agent executable" of
+  [Live-Upgrades.md § Which Binaries a Restart Uses](Live-Upgrades.md#which-binaries-a-restart-uses).
+  A relaunch that runs the recorded executable points the agent's own
+  resolution at that path and is held to the digest by its own probe; a
+  capsule recorded without a path is still read, and its relaunch can only
+  compare the digest of what it resolves.
 - Supervision is promised only by an entry that is `Supported` and names its
   evidence test. A generated capability report or matrix cell renders every
   other entry (`Unproven`, `Blocked`, or `Supported` without a test) as not
@@ -2427,8 +2467,11 @@ The handoff source is an immutable, content-addressed
 For a current-head operation, AH first quiesces acceptance of new agent effects,
 drains the recorder/uploader until the durable AHR sink acknowledges the cut,
 captures the filesystem at the same fence, and commits the checkpoint before
-stopping or replacing the source. It checkpoints an append-only prefix; it does
-not falsely finalize the logical session's ongoing AHR recording. A historical
+stopping or replacing the source. It checkpoints an append-only prefix and
+finalizes only the source's recording segment, never the logical session's
+recording: a target that continues the same session appends to its next segment,
+and a target that is a new session starts its own segment 1
+([Auto-Daemonization.md § AHR streaming upstream](Auto-Daemonization.md#ahr-streaming-upstream) item 3). A historical
 fork reuses or creates the equivalent checkpoint at the selected moment.
 
 The target is reconstructed from the checkpoint's canonical AHR content. A

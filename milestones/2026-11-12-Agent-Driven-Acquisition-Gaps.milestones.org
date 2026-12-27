@@ -1900,12 +1900,13 @@ without the app bundle is part of the same rule.
 
 NEEDS-LIVE runbook (m3, only after the AQ6 sign-in no longer needs its daemon:
 the first =ah desktop= hands that CLI-started daemon over):
-1. Build the app from this revision: =nix build .#agent-harbor-macos-app=, and
-   install =result/Applications/Agent Harbor.app= as
-   =/Applications/Agent Harbor.app= (or a Developer-ID-signed DMG of the same
-   revision). The grant target is that bundle, =dev.agentharbor.ah=; the daemon
-   executable is =/Applications/Agent Harbor.app/Contents/Resources/cli/ah=.
-   The Nix build is ad-hoc signed: the grant holds until the next rebuild only.
+1. Use the signed release of Agent Harbor installed on the Mac, the first
+   published release that contains AQ7 (see the 2026-12-27 status below), at
+   =/Applications/Agent Harbor.app=. Never install an ad-hoc or Nix build
+   into =/Applications=, and never replace or move the installed app
+   ("never displace the bundle", 2026-11-21). The grant target is that
+   bundle, =dev.agentharbor.ah=; the daemon executable is
+   =/Applications/Agent Harbor.app/Contents/Resources/cli/ah=.
 2. In a tmux window, use that =ah= (PATH or =/usr/local/bin/ah= pointing at it).
    Run =ah server autostart status=; the registration
    (=~/Library/LaunchAgents/com.agent-harbor.daemon.plist=) must name the bundle
@@ -1943,9 +1944,9 @@ route differs, and the push waits for the manager's answer to the AQ7
 QUESTION. AQ7 stays =in_progress=: the second deliverable, the NEEDS-LIVE
 operator run, is pending. It runs on m3 after AQ7 lands and AQ6 no longer
 needs the daemon of its sign-in, following the runbook above:
-1. Install =/Applications/Agent Harbor.app= built by
-   =nix build .#agent-harbor-macos-app=. The grant target is
-   =dev.agentharbor.ah=.
+1. Use the installed signed release that contains AQ7
+   (=/Applications/Agent Harbor.app=); never install a Nix or ad-hoc build in
+   its place or replace the app. The grant target is =dev.agentharbor.ah=.
 2. In tmux, run =ah desktop tree= and =ah desktop click=, with one
    Accessibility grant and one Screen Recording grant to Agent Harbor and no
    grant to the terminal.
@@ -2384,6 +2385,21 @@ Runs on the merged tree (m3):
   and the binary passes 9/9, its eight overflows included.
 - clippy =-D warnings= on all targets of =ah-cli=, =ah-rest-server=,
   =ah-server= and =ah-local-db=: exit 0.
+
+*** Status (2026-12-27, the live check waits for a signed release)
+
+AQ7 stays =in_progress=. Its code has landed on =agents= (=143a9c86ff=,
+2026-11-25). The NEEDS-LIVE operator run waits for the first signed release
+that contains AQ7, installed on the Mac. The latest published release,
+=v0.6.17= (2026-11-08), predates it; the tags =v0.6.18= and =v0.6.19=
+contain AQ7 but have no published release.
+
+Basis: the operator's decision of 2026-11-21, "never displace the bundle",
+and fleet-ask =q-20261219T163209-d7f2d5=, answered "wait" by the principles
+council (not by the operator personally; the operator let its answers
+stand). Step 1 of the NEEDS-LIVE runbook and of its summary in the
+2026-11-23 status now uses the installed signed release and never replaces
+the app; neither installs a Nix or ad-hoc build.
 
 ** AQ8: Compute purchase remedy
 :PROPERTIES:

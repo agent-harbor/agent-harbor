@@ -1,0 +1,114 @@
+#+TITLE: The activity feed shows the session account handoff as a stray "other" row, and the GUI feed builds no card for it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 715daf468d
+  :area: assets/activity-presentation.json, webui/shared/src/hooks/useActivityTimeline.ts
+  :observed_with: the WebUI unit tests over freshly made recordings (=claude_code_all_events=, =webui_feed_coverage=, =webui_feed_runs=, =codex_all_events=)
+  :owner: the activity feed presentation (both UIs)
+  :spec: [[file:../specs/Activity-Feed-Presentation.md][Activity-Feed-Presentation.md]] (AFP-AREQ1, AFP-AREQ2)
+  :END:
+
+* Observed
+
+  Since a session's recording carries its account handoff (the
+  =session_account_handoff= wire event, written when the session starts and
+  whenever the handoff changes; see =crates/ah-rest-api-contract/src/account_handoff.rs=),
+  every recording made today has one. The REST server publishes it on the
+  session's events (=GET /api/v1/sessions/{id}/events=, labelled "Account
+  handoff"). The feed does not know it:
+
+  - the presentation rules have no type for it, so it is an =other= event and
+    takes a visible row at every level, as =event other session_account_handoff=;
+    at level 0 it even opens an empty =Worked ·= group of its own above the
+    user's first message;
+  - =convertSessionEventToCard= has no branch for it and returns =null=, so the
+    GUI feed builds no card: the event is neither shown nor reachable.
+
+  Tests that fail with any fresh recording:
+
+  - =recorded-wire-events.test.ts=, "every non-skipped wire event yields a
+    card", once per recording: =expected [ 'session_account_handoff' ] to deeply equal []=;
+  - the 16 =afp_areq6= presentation snapshots (each recording at levels 0 to
+    3): in all four recordings the only difference is this added row (at level
+    0 with its empty group; at level 3 it takes the first line from the user's
+    message). So the snapshots are not to be re-taken before the handoff is
+    presented, or they record the stray row as correct.
+
+* Expected
+
+  The handoff is recorder bookkeeping (it lets replay, seeding and a
+  leadership migration rebuild the session's accounts), which AFP-AREQ2 names
+  as technical: hidden from the timeline by default, a quiet row at the level
+  that shows technical events, and reachable from the rows around it
+  (AFP-AREQ1: nothing is lost). Concretely:
+
+  - =session_account_handoff= in the =technical= list of
+    =assets/activity-presentation.json= (data shared by both UIs, as AFP-AREQ2
+    requires), so it takes no row at the default level and opens no group;
+  - the GUI feed handles it the same way: either a technical card (hidden by
+    default, reachable) or an entry in the deliberate skip list with the reason
+    stated, so the wire-events test names it on purpose instead of failing;
+  - the presentation snapshots are then re-taken from recordings and checked
+    by eye, not accepted wholesale.
+
+* Evidence
+
+  The failures and the snapshot differences are from the WebUI unit tests run
+  over recordings made fresh at 715daf468d; the recordings and the run's output
+  are not attached. With the recorder used here, the =codex_all_events=
+  recording could not be made without the harness change described in
+  =issues/2026-12-25-the-native-tui-harness-gives-the-codex-recorder-a-piped-stdin-so-the-codex-all-events-recording-stops-at-stdin-is-not-a-terminal.org=;
+  how this run's copy was made is not recorded here. Source lines, read at
+  715daf468d:
+
+  - =assets/activity-presentation.json=: the =technical= list (L69) has 17
+    types, from =log= to =relay=; neither it nor =types= names
+    =session_account_handoff=. No file under =webui/=, =assets/= or =specs/=
+    names it.
+  - =webui/shared/src/lib/activity-presentation.ts= L354: a type that is not in
+    =types= is =other=.
+  - =webui/shared/src/hooks/useActivityTimeline.ts= L881-953:
+    =convertSessionEventToCard= dispatches through
+    =convertSessionEventToCardContent=, which has no branch for the handoff and
+    ends =return null=.
+  - =webui/app/src/hooks/__tests__/recorded-wire-events.test.ts= L26-33: the
+    =SKIPPED= set (=llm_usage=, =session_activity_observation=,
+    =session_awaiting_input=, =session_awaiting_input_kind=, =session_resumed=,
+    =agent_session_report=) does not have it; L40-45 is the failing assertion.
+  - =webui/app/src/stories/fixtures/recorded/__tests__/activity-presentation.test.ts=
+    L172-178: =afp_areq6= snapshots every recording at levels 0 to 3; its
+    =__snapshots__/activity-presentation.test.ts.snap= has 16 entries (four
+    recordings) and none names =session_account_handoff=. A row is written as
+    its kind, category and title, padded (=describeRows=, L67-110), which is the
+    =event other session_account_handoff= line above (quoted there with the
+    padding collapsed to single spaces).
+  - =crates/ah-rest-server/src/handlers/sessions.rs= L2034: =event_label= gives
+    "Account handoff"; L1755: =event_kind= gives =session_account_handoff=.
+  - =specs/Activity-Feed-Presentation.md= L85-107 (AFP-AREQ2): technical kinds
+    include "recorder bookkeeping (snapshot and relay notices)", take no row at
+    the default style, and "The list of technical kinds is data, shared by both
+    UIs".
+
+  Inferred, not shown: that the handoff belongs among AFP-AREQ2's "recorder
+  bookkeeping". The spec lists snapshot and relay notices, not this event by
+  name.
+
+* Related
+
+  - =issues/2026-12-05-a-seed-from-a-parent-on-another-server-carries-only-its-account-not-its-history-exposure.org=:
+    the account handoff that recordings now carry.
+  - =issues/2026-12-25-a-codex-sub-agent-that-errors-is-shown-as-launched-in-the-activity-feed.org=:
+    another feed defect found while testing the feed over fresh recordings at
+    the same commit; this one was seen over today's four recordings, that one
+    over a different recording of the =codex_all_events= scenario, in which a
+    sub-agent errored.
+  - =issues/2026-12-25-the-native-tui-harness-gives-the-codex-recorder-a-piped-stdin-so-the-codex-all-events-recording-stops-at-stdin-is-not-a-terminal.org=:
+    why the =codex_all_events= recording needs a harness change at this commit.
+
+* Notes
+
+  Its content today is small (=workspace_facts= empty in all four
+  recordings), but the same row would appear in every real session's feed.

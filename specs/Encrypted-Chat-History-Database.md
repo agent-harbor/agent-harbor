@@ -2877,7 +2877,10 @@ list`, `search`, `show` and `status` (its record counts, storage totals
     `crates/ah-cli/tests/common/history_db.rs`: `history.sqlite` under the
     key derived from the device's master key file, with `daemon.sqlite`
     attached, and the sealed-column names rewritten to the frames'.
-- **What the live cutover still needs (open, 2026-11-17).** The daemon
+- **What the live cutover still needs (found 2026-11-17; resolved
+  since: decided 2026-11-17, steps 2 and 3 built 2026-11-18/19, the
+  coding-session index on FTS5 by the operator's decision of
+  2026-11-25; see the SDS3 milestone's Outstanding Tasks).** The daemon
   does not open `history.sqlite` yet, and the migration does not run on
   upgrade, for three reasons found while wiring it:
   1. The `/api/v1/chat-history/*` tree, the WebUI sidebar, `ah chat-history`,
@@ -2899,12 +2902,17 @@ list`, `search`, `show` and `status` (its record counts, storage totals
      first foreign open. Partly done (2026-11-17), see "Foreign opens leave
      the daemon" below: the session writers moved to a helper process, and
      the resumed-session sources were found to run in the agent's launch
-     process already. Other daemon paths still open foreign databases and
-     block keying `history.sqlite` in the daemon.
+     process already. As of 2026-11-17, other daemon paths still opened
+     foreign databases and blocked keying `history.sqlite` in the daemon.
+     Done since 2026-11-18: every other foreign parse runs in
+     `ah_foreign_helper`, and the daemon and the standalone
+     `ah-rest-server` fail closed on a foreign open (see below).
   3. The history key is loaded lazily, when history is first read, because
      on macOS loading it may show a Keychain dialog. The migration should
      therefore run on the first history open after an upgrade, not at
-     daemon start (proposed; not built).
+     daemon start (proposed 2026-11-17; decided as decision (4) and built
+     by step 3, 2026-11-19: see "The migration runs on the first open"
+     above).
 - **Foreign opens leave the daemon (SDS3, 2026-11-17).** The daemon process
   must not parse a database Agent Harbor did not create, as
   `ah history read-apple-messages` already ensures for Apple Messages.

@@ -1,0 +1,86 @@
+#+TITLE: A REST task can ask for continuous snapshots only by giving up its working-copy mode
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-24
+  :observed_in: agent-harbor =agents= at =884200ca67=, by reading the code; not reproduced at run time.
+  :area: specs/REST-Service/API.md § Create Task / Session; specs/FS-Snapshots/FS-Snapshots-Overview.md § Continuous snapshots are opt-in; crates/ah-rest-server/src/handlers/tasks.rs (=create_task_from_body=); crates/ah-rest-server/src/auto_snapshot.rs (=requested_continuous_snapshots=); crates/ah-rest-server/src/executor.rs (=parse_working_copy_mode=)
+  :END:
+
+* Observed
+
+  A task created by =POST /api/v1/tasks= has a single field for two
+  decisions: =working_copy_mode=. The server copies it into the session's
+  =workspace.snapshot_provider= (=create_task_from_body=, both session-building
+  paths), and both decisions are read from it:
+
+  1. *Continuous snapshots.* =requested_continuous_snapshots= records
+     =continuousSnapshots: on= exactly when that value names a provider
+     (=zfs=, =btrfs=, =agentharborfs= or =git=; =parse_named_snapshot_provider=).
+  2. *The working copy.* =parse_working_copy_mode= maps the same value to a
+     =WorkingCopyMode=. A provider name is not one of its spellings, so it
+     falls to the catch-all arm, which logs "Unknown working_copy_mode '<v>',
+     defaulting to Auto" and returns =WorkingCopyMode::Isolated=.
+
+  So a task gets continuous snapshots only with an isolated working copy. A
+  task that names =overlay=, =cow-overlay=, =git_worktree= or =in_place= is
+  always off. =workspace.snapshotPreference= chooses the provider of a
+  cow-overlay working copy (=cow_overlay_provider=), but it does not opt in.
+
+  A direct launch has no such coupling. =--working-copy cow-overlay
+  --fs-snapshots zfs= prepares a copy-on-write working copy and turns
+  continuous snapshots on, and =--working-copy in-place --fs-snapshots git=
+  snapshots in place (CLI/direct-launchers.md, =--fs-snapshots=).
+
+  Found while carrying =--fs-snapshots= under =ah agent start --supervised=
+  (Agent Session Supervision M4 deliverable 2, slice c). A supervised launch
+  is created as a REST task, so it cannot carry a launch that names a
+  provider beside any working copy it can carry. Slice c refuses such a
+  launch before anything starts rather than dropping the option.
+
+* Expected
+
+  Not specified. Proposed: the task body can ask for continuous snapshots
+  apart from its working-copy mode, for example a =workspace.continuousSnapshots=
+  (=on|off=, default =off=), or a named snapshot provider beside the mode.
+  The current rule is specified, not a defect of the code:
+  FS-Snapshots-Overview.md § Continuous snapshots are opt-in says "A REST
+  session opts in by naming a provider in its workspace's
+  =snapshot_provider=; a working-copy mode or no value there means off." What
+  it does not decide is how a REST session asks for both a working copy and
+  continuous snapshots. REST-Service/API.md § Create Task / Session has no
+  field for it.
+
+  Smaller, in the same function: the warning in =parse_working_copy_mode=
+  says "defaulting to Auto" while the function returns =Isolated=.
+
+* Evidence
+
+  By reading the code at =884200ca67=:
+  - =crates/ah-rest-server/src/handlers/tasks.rs=: =snapshot_provider:
+    request.working_copy_mode.clone().unwrap_or_else(|| "in_place".to_string())=,
+    and =continuous_snapshots:
+    Some(crate::auto_snapshot::requested_continuous_snapshots(...))= over the
+    same value.
+  - =crates/ah-rest-server/src/auto_snapshot.rs=: =requested_continuous_snapshots=
+    is =ContinuousSnapshots::from_opted_in(parse_named_snapshot_provider(..).is_some())=.
+  - =crates/ah-rest-server/src/executor.rs=: =parse_working_copy_mode=, the
+    catch-all arm.
+
+* Suggested direction
+
+  (a) Add an opt-in field to the task body and keep =working_copy_mode= for
+  the working copy only. This widens REST-Service/API.md and the executor,
+  and needs a spec decision first.
+  (b) Keep the single field and document that a REST task cannot combine
+  continuous snapshots with a non-isolated working copy. Clients that need
+  both (a supervised launch) then refuse, as slice c does.
+
+* Related
+
+  - specs/Agent-Session-Supervision.md, the amendment of M4 box 2, slice c
+    (launcher option =--fs-snapshots=), which refuses what the task cannot
+    express.
+  - issues/2026-11-29-the-acp-launch-path-records-its-resolved-provider-which-opts-an-auto-launch-into-rest-per-event-snapshots.org
+    (the same field read as the opt-in, from the ACP side).

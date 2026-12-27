@@ -1417,6 +1417,17 @@ attention model and RBAC are unchanged and run first.
   two can post it again (at least once); a reply the network refuses is not
   recorded and is retried on the next pass.
 
+_Approved 2026-12-18 by ZK (journaled sessions)._ **A binding that targets a journaled
+session.** A channel registration may name a [journaled session](Journaled-Sessions.md#how-users-reach-a-journaled-session)'s
+handle (`target`) in place of an execution profile. Its dispatch then creates no
+task: it delivers the message as a turn with the session prompt route, addressed
+to the conversation's session id. A chat-style unit goes to the session's main
+conversation, and a thread-style unit to a conversation of its own. The owning
+server's turn router answers it, and the reply the delivery loop posts is the
+serving fork's answer. Everything else above holds: the dispatch row, `seq`
+ordering, draft approval, receipts and the rule that the message text changes
+nothing in the launch. The Manager's main conversation is reached this way.
+
 All of it is read back from the database on every pass, so ordering, pending
 drafts and receipts carry over a server restart. Limits: a delivery loop
 serves its dispatcher's organization and every organization it dispatched for

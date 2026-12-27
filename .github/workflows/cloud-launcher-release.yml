@@ -224,7 +224,7 @@ jobs:
 
   # Attaches the checksums to the GitHub Release (specs/One-Click-Cloud-Launchers.md,
   # "Release Pipeline & Documentation", amended 2026-11-26: decision H, approved
-  # 2026-11-26 by operator, relayed by fm-mgr). This is the ONLY job that can write
+  # 2026-11-26 by operator). This is the ONLY job that can write
   # to the repository's releases, and the only one with `contents: write`; it
   # holds no secret of any kind (it uses the run's own `github.token`, which the
   # job-level permissions narrow to this one permission), no checkout, no attic

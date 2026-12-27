@@ -90,6 +90,11 @@ use crate::response_rehydrate::{ResponseRehydrator, StreamingRehydrator};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// The most a `Content-Length` body read grows its buffer by before the bytes
+/// have arrived. The declared length is the peer's claim, not data: a
+/// request announcing [`MAX_BODY_BYTES`] and sending nothing must cost what
+/// it sent, not 16 MiB, so the buffer grows only with the bytes read.
+const BODY_READ_STEP_BYTES: usize = 64 * 1024;
 const RESPONSE_SUMMARY_BYTES: usize = 64 * 1024;
 
 /// Route for one intercepted origin host.
@@ -1001,6 +1006,7 @@ impl MitmInterceptor {
                 monitor_bootstrap: config.monitor_bootstrap,
                 pin_upstream_origin: false,
                 tunnel_host: None,
+                tunnel_read_timeout: None,
                 upstream_hooks: None,
                 collection_mode: config.collection_mode,
                 overload_policy: crate::overload::OverloadPolicy::default(),
@@ -1101,6 +1107,7 @@ impl MitmInterceptor {
                 monitor_bootstrap: config.monitor_bootstrap,
                 pin_upstream_origin: false,
                 tunnel_host: None,
+                tunnel_read_timeout: None,
                 upstream_hooks: None,
                 collection_mode: config.collection_mode,
                 overload_policy: crate::overload::OverloadPolicy::default(),
@@ -1233,17 +1240,23 @@ impl MitmInterceptor {
     ///
     /// Every request in the tunnel goes upstream through `hooks` (see
     /// [`UpstreamRequestHooks`]).
+    ///
+    /// The client has `read_timeout` to complete the tunnel's TLS handshake
+    /// and to send each HTTP/1.1 request in it (head and body); one that
+    /// takes longer is closed (an unfinished request is answered `408`).
     pub(crate) async fn serve_connect_tunnel<S>(
         &self,
         stream: S,
         host: &str,
         hooks: Arc<dyn UpstreamRequestHooks>,
+        read_timeout: std::time::Duration,
     ) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let mut context = self.context.clone();
         context.tunnel_host = Some(normalize_host(host));
+        context.tunnel_read_timeout = Some(read_timeout);
         context.upstream_hooks = Some(hooks);
         handle_raw_tls_connection(stream, self.acceptor.clone(), context).await
     }
@@ -1895,7 +1908,14 @@ async fn handle_raw_tls_connection<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut tls_stream = acceptor.accept(stream).await.context("accept MITM TLS")?;
+    let accept = acceptor.accept(stream);
+    let mut tls_stream = match context.tunnel_read_timeout {
+        Some(timeout) => tokio::time::timeout(timeout, accept)
+            .await
+            .map_err(|_| anyhow!("the tunnel's TLS handshake timed out"))?,
+        None => accept.await,
+    }
+    .context("accept MITM TLS")?;
     if let (Some(tunnel_host), Some(sni)) = (
         context.tunnel_host.as_deref(),
         tls_stream.get_ref().1.server_name(),
@@ -2085,6 +2105,11 @@ struct MitmProxyContext {
     /// host through it. `None` (the local listener) routes each request by
     /// its own `Host`, as before.
     tunnel_host: Option<String>,
+    /// How long a client may take to complete the TLS handshake of an
+    /// intercepted tunnel and to send each HTTP/1.1 request in it, head and
+    /// body (the remote proxy's tunnels). `None` (the local listener) sets
+    /// no deadline, as before.
+    tunnel_read_timeout: Option<std::time::Duration>,
     notification_injector: Option<Arc<NoteInjector>>,
     /// The session's asynchronous question rewrite (AP-AREQ1;
     /// [`crate::question_rewrite`]). `None` (the default) rewrites nothing.
@@ -4084,12 +4109,54 @@ where
     handle_http11_connection(stream, context).await
 }
 
+/// Serve the HTTP/1.1 request of a TLS connection.
+///
+/// The head is read first: in a tunnel bound to a host, a request naming
+/// another host is answered `421` before its body is read, so a request that
+/// is refused never makes the proxy buffer its body. With
+/// [`MitmProxyContext::tunnel_read_timeout`] the whole request (head and
+/// body) must arrive in time, or it is answered `408` and the connection
+/// closes.
 async fn handle_http11_connection<S>(stream: &mut S, context: MitmProxyContext) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let request = read_http11_request(stream).await?;
-    handle_http11_request(stream, request, context).await
+    let read = read_tunnel_http11_request(stream, &context);
+    let request = match context.tunnel_read_timeout {
+        Some(timeout) => match tokio::time::timeout(timeout, read).await {
+            Ok(read) => read?,
+            Err(_) => {
+                write_error_response(stream, 408, "Request Timeout").await?;
+                return Ok(());
+            }
+        },
+        None => read.await?,
+    };
+    match request {
+        Some(request) => handle_http11_request(stream, request, context).await,
+        None => {
+            write_error_response(stream, 421, "Misdirected Request").await?;
+            Ok(())
+        }
+    }
+}
+
+/// Read an HTTP/1.1 request in `context`'s connection: `None` when its head
+/// names a host other than the tunnel's, with its body left unread.
+async fn read_tunnel_http11_request<S>(
+    stream: &mut S,
+    context: &MitmProxyContext,
+) -> Result<Option<RawHttpRequest>>
+where
+    S: AsyncRead + Unpin,
+{
+    let head = read_http11_head(stream).await?;
+    let named_host = head.host.clone().or_else(|| host_from_absolute_target(&head.target));
+    if named_host.is_some_and(|host| !request_host_matches_tunnel(context, &normalize_host(&host)))
+    {
+        return Ok(None);
+    }
+    read_http11_body(stream, head).await.map(Some)
 }
 
 async fn handle_http11_request<S>(
@@ -6835,18 +6902,7 @@ where
     let body = if is_chunked {
         read_chunked_http11_body(reader, body_prefix).await?
     } else {
-        let mut body = body_prefix;
-        let already_read = body.len();
-        if already_read < content_length {
-            body.resize(content_length, 0);
-            reader
-                .read_exact(&mut body[already_read..])
-                .await
-                .context("read HTTP request body")?;
-        } else {
-            body.truncate(content_length);
-        }
-        body
+        read_sized_http11_body(reader, body_prefix, content_length).await?
     };
 
     let host = host
@@ -6860,6 +6916,38 @@ where
         headers,
         body,
     })
+}
+
+/// Read a `Content-Length` body of `content_length` bytes (at most
+/// [`MAX_BODY_BYTES`], checked on the head), of which `body` already holds
+/// the start. The buffer grows with the bytes that arrive, at most
+/// [`BODY_READ_STEP_BYTES`] per read, never by the declared length up front.
+async fn read_sized_http11_body<R>(
+    reader: &mut R,
+    mut body: Vec<u8>,
+    content_length: usize,
+) -> Result<Vec<u8>>
+where
+    R: AsyncRead + Unpin,
+{
+    if body.len() >= content_length {
+        body.truncate(content_length);
+        return Ok(body);
+    }
+    let mut chunk = vec![0_u8; (content_length - body.len()).min(BODY_READ_STEP_BYTES)];
+    while body.len() < content_length {
+        let wanted = (content_length - body.len()).min(chunk.len());
+        let read = reader.read(&mut chunk[..wanted]).await.context("read HTTP request body")?;
+        if read == 0 {
+            bail!(
+                "connection closed after {} of {} HTTP request body bytes",
+                body.len(),
+                content_length
+            );
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    Ok(body)
 }
 
 async fn read_chunked_http11_body<R>(reader: &mut R, mut buffer: Vec<u8>) -> Result<Vec<u8>>
@@ -12726,6 +12814,7 @@ mod tests {
             prefix_normalization: None,
             pin_upstream_origin: false,
             tunnel_host: None,
+            tunnel_read_timeout: None,
             spend_gate: None,
             notification_injector: None,
             question_rewriter: None,
@@ -12976,6 +13065,7 @@ mod tests {
             prefix_normalization: None,
             pin_upstream_origin: false,
             tunnel_host: None,
+            tunnel_read_timeout: None,
             spend_gate: None,
             notification_injector: None,
             question_rewriter: None,
@@ -16249,6 +16339,7 @@ data: [DONE]
             prefix_normalization: None,
             pin_upstream_origin: false,
             tunnel_host: None,
+            tunnel_read_timeout: None,
             spend_gate: None,
             notification_injector: None,
             question_rewriter: None,
@@ -16262,6 +16353,141 @@ data: [DONE]
             context_holder: None,
             agent_config_delivery: None,
         }
+    }
+
+    /// A peer that sends `data` and then closes, recording the largest read
+    /// buffer the proxy offered it: what the proxy had set aside for bytes
+    /// that had not arrived.
+    struct RecordsReadOffers {
+        data: Vec<u8>,
+        sent: usize,
+        largest_offer: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl tokio::io::AsyncRead for RecordsReadOffers {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let this = &mut *self;
+            this.largest_offer
+                .fetch_max(buf.remaining(), std::sync::atomic::Ordering::SeqCst);
+            let count = buf.remaining().min(this.data.len() - this.sent);
+            buf.put_slice(&this.data[this.sent..this.sent + count]);
+            this.sent += count;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A request that announces the largest body allowed and sends ten bytes
+    /// of it costs the proxy a read buffer of a bounded step, not the
+    /// announced 16 MiB: the body buffer grows with the bytes that arrive.
+    #[tokio::test]
+    async fn an_announced_body_is_buffered_as_it_arrives_not_reserved_up_front() {
+        let mut data = format!(
+            "POST /v1/messages HTTP/1.1\r\nhost: api.test.local\r\ncontent-length: {MAX_BODY_BYTES}\r\n\r\n"
+        )
+        .into_bytes();
+        let head_len = data.len();
+        data.extend_from_slice(b"0123456789");
+        let largest_offer = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut peer = RecordsReadOffers {
+            data,
+            sent: 0,
+            largest_offer: largest_offer.clone(),
+        };
+        let parsed = read_http11_head(&mut peer).await.expect("head");
+        assert_eq!(parsed.body_prefix.len(), peer.sent - head_len);
+        largest_offer.store(0, std::sync::atomic::Ordering::SeqCst);
+        let error = read_http11_body(&mut peer, parsed)
+            .await
+            .expect_err("the peer closed before its announced body ended");
+        let offered = largest_offer.load(std::sync::atomic::Ordering::SeqCst);
+        // Anti-vacuity: the body read did ask the peer for bytes.
+        assert!(offered > 0, "the body read never read: {error:#}");
+        assert!(
+            offered <= 64 * 1024,
+            "the proxy set aside {offered} bytes for a body that had sent 10"
+        );
+    }
+
+    /// Negative control for the test above: a body longer than one read
+    /// step arrives whole and unchanged.
+    #[tokio::test]
+    async fn a_body_longer_than_one_read_step_is_read_whole() {
+        let body: Vec<u8> = (0..200 * 1024).map(|index| (index % 251) as u8).collect();
+        let mut raw = format!(
+            "POST /v1/messages HTTP/1.1\r\nhost: api.test.local\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(&body);
+        raw.extend_from_slice(b"trailing bytes of the next request");
+        let mut reader = std::io::Cursor::new(raw);
+        let request = read_http11_request(&mut reader).await.expect("request");
+        assert_eq!(request.body, body);
+    }
+
+    /// In a tunnel bound to a host, a request naming another host is
+    /// refused `421` on its head: its announced body is never awaited or
+    /// buffered.
+    #[tokio::test]
+    async fn a_tunnel_request_for_another_host_is_refused_before_its_body() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let context = MitmProxyContext {
+            tunnel_host: Some("api.anthropic.com".to_string()),
+            ..plain_context()
+        };
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let serve =
+            tokio::spawn(async move { handle_http11_connection(&mut server, context).await });
+        client
+            .write_all(
+                b"POST /v1/messages HTTP/1.1\r\nhost: other.test.local\r\ncontent-length: 1000000\r\n\r\n",
+            )
+            .await
+            .expect("write head");
+        let mut answer = vec![0_u8; 1024];
+        let read =
+            tokio::time::timeout(std::time::Duration::from_secs(5), client.read(&mut answer))
+                .await
+                .expect("the request is answered without its body")
+                .expect("read answer");
+        let answer = String::from_utf8_lossy(&answer[..read]);
+        assert!(answer.starts_with("HTTP/1.1 421"), "{answer}");
+        serve.abort();
+    }
+
+    /// A tunnel's request must arrive within the tunnel's read timeout: a
+    /// client that opens the request and goes quiet is answered `408` and
+    /// closed instead of holding the tunnel open.
+    #[tokio::test]
+    async fn a_tunnel_request_that_stalls_is_answered_408_at_its_deadline() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let context = MitmProxyContext {
+            tunnel_host: Some("api.anthropic.com".to_string()),
+            tunnel_read_timeout: Some(std::time::Duration::from_millis(300)),
+            ..plain_context()
+        };
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let serve =
+            tokio::spawn(async move { handle_http11_connection(&mut server, context).await });
+        client
+            .write_all(b"POST /v1/messages HTTP/1.1\r\nhost: api.anthropic.com\r\n")
+            .await
+            .expect("write a partial head");
+        let mut answer = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read_to_end(&mut answer),
+        )
+        .await
+        .expect("the stalled request is closed at its deadline")
+        .expect("read answer");
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.starts_with("HTTP/1.1 408"), "{answer}");
+        serve.await.expect("join").expect("a timed-out request is not an error");
     }
 
     /// An agent-facing writer that closes, as Codex does, once it has read

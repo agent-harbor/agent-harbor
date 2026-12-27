@@ -1,7 +1,7 @@
 ---
 title: Agent Feedback Subsystem
 status: Draft
-last_updated: 2026-12-23
+last_updated: 2026-12-26
 ---
 
 <!-- cspell:ignore prenents implemneted configurators WINBOX anwering changable -->
@@ -146,7 +146,7 @@ The portable subset (FastHTML) supports `<audio>` (and `<source>`, with `control
 
 <a id="afb-req8-a-question-carries-free-form-tags-agents-change-at-any-time"></a>
 
-### AFB-REQ8: A question carries free-form tags agents change at any time `[status:proposed]`
+### AFB-REQ8: A question carries free-form tags agents change at any time `[status:approved]`
 
 A question carries free-form tags. Agents change them at any time, and the CLIs
 expose them. The inbox search takes a tag name or a session name. The search half is
@@ -1332,7 +1332,7 @@ the request `pending`; the response, when it comes, is still given with
 `POST /respond`. A comment is
 
 ```json
-{ "id": "c-01JF…", "ts": "2026-12-16T12:30:00Z", "author": "user" | "agent",
+{ "id": "c-01JF…", "ts": "2026-12-16T12:30:00Z", "author": "user" | "agent" | "manager",
   "by": "alice@acme.dev", "surface": "webui" | "tui" | "editor" | "<channel>",
   "revision": 1, "text": "Which commit is this measured on?" }
 ```
@@ -1341,6 +1341,12 @@ kept in order with the request (`GET /api/v1/tasks/{tid}/feedback/{fid}/comments
 `POST` the same path with `{text}` adds one) and mirrored into the content
 directory's `comments.jsonl`, one comment per line, for clients that read the
 directory. A comment's `revision` is the revision the person was looking at.
+
+_Approved 2026-12-20 by ZK (q-20261220T221920-51d647)_: the Manager's comments on a feedback request. A comment posted with a Manager's token is recorded with author `manager`: the
+Manager asking the asker to refine the request before it presents it
+([Manager-Agent.md → Enhancing a question before it is presented](Manager-Agent.md#enhancing-a-question-before-it-is-presented)).
+It is delivered as a person's comment is, framed as the Manager's words, not the
+operator's.
 
 **Delivery.** A person's comment is delivered to the asking session on its
 notification channel as a class 3 event of kind `feedback.commented`
@@ -1392,7 +1398,7 @@ unchanged field kept; revising a responded or withdrawn request is refused with 
 
 ## Tags
 
-_Serves: AFB-REQ8, WINBOX-REQ4._ ☐ Proposed (2026-12-23).
+_Serves: AFB-REQ8, WINBOX-REQ4._ ☐ _Approved 2026-12-26 by ZK (AFB-REQ8, WINBOX-REQ4)._
 
 Tags are free-form strings such as `sitting-at:workstation`, `bios` or
 `release-gate`. The asking agent sets them when it creates the request. Any caller

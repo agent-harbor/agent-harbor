@@ -33,6 +33,10 @@ use std::path::PathBuf;
 /// removed, changed or removed ones restored, and the working directory
 /// changed back.
 ///
+/// Until then the root of the launches' capture directories is a temporary
+/// one: a launch removes closed sessions' directories under it, and a test
+/// that builds a launch must not do that to the developer's own captures.
+///
 /// Only meaningful in a `#[serial_test::serial(env)]` test, where no other
 /// test changes the environment between the snapshot and its restoration.
 pub(crate) struct EnvSnapshot {
@@ -43,10 +47,15 @@ pub(crate) struct EnvSnapshot {
 impl EnvSnapshot {
     /// Remember the current environment and working directory.
     pub(crate) fn take() -> Self {
-        Self {
+        let snapshot = Self {
             vars: std::env::vars_os().collect(),
             cwd: std::env::current_dir().ok(),
-        }
+        };
+        std::env::set_var(
+            ah_domain_types::capture_dir::CAPTURE_ROOT_ENV,
+            std::env::temp_dir().join(format!("ah-test-request-capture-{}", std::process::id())),
+        );
+        snapshot
     }
 }
 

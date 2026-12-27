@@ -560,7 +560,7 @@ ah feedback content delete <FEEDBACK_ID> <PATH> --task <TASK_ID> [--remote-serve
 
 These commands use the M17 feedback request, response, and content endpoints.
 
-**Tags** (☐ proposed 2026-12-23;
+**Tags** (☐ approved 2026-12-26;
 [Agent-Feedback.md → AFB-REQ8](../Agent-Feedback.md#afb-req8-a-question-carries-free-form-tags-agents-change-at-any-time)).
 `ah feedback tag` changes a request's tags at any time, whatever its status
 (`PATCH /api/v1/tasks/{id}/feedback/{fid}/tags`): `--add` and `--remove` (each

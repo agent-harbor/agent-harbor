@@ -63,6 +63,12 @@
 # and the bootstrap token carries the root's SHA-256 SPKI fingerprint
 # (`bootstrap_v1_<secret>_fp_<sha256>`), which `ah login` verifies and pins.
 #
+# nginx connects to the hub from a loopback address of its own
+# (`tls.proxyAddress`), the only address whose `X-Forwarded-For` and
+# `X-Forwarded-Proto` the hub believes, and `ah-hub-proxy-address.service` lets
+# no user but nginx's send from it. So the hub sees each client's own address
+# and that it came over HTTPS, and no other local process can claim either.
+#
 # Runtime selection (`runtimeSelection.enable`, the OSS Hub appliance;
 # specs/One-Click-Cloud-Launchers.md § Runtime Selection of TLS Mode and
 # Database): instead of the build-time `tls.mode` and `database.backend`, one
@@ -319,6 +325,92 @@ let
       "internal-ca";
   internalCa = tlsCfg.enable && tlsMode == "internal-ca";
   tlsDir = "${cfg.stateDir}/identity/tls-internal";
+
+  # ---- The proxy's own address ----------------------------------------------
+  #
+  # The hub believes `X-Forwarded-For` and `X-Forwarded-Proto` from the
+  # addresses in `webui.trusted-proxies` (specs/WebUI-PRD.md, WSIGN-AREQ5).
+  # nginx connects from `tls.proxyAddress` (`proxy_bind`), the list holds that
+  # address alone, and the rule below keeps other users off it.
+  proxyAddressUnit = "ah-hub-proxy-address.service";
+  proxyAddressTable = "ah-hub-proxy-address";
+  nft = "${pkgs.nftables}/bin/nft";
+  # 127.0.0.0/8 without its first and last address and without 127.0.0.1, which
+  # every local process connects from.
+  validProxyAddress =
+    let
+      octets = map lib.toIntBase10 (lib.filter lib.isString (builtins.split "\\." tlsCfg.proxyAddress));
+    in
+    builtins.match "127(\\.[0-9]{1,3}){3}" tlsCfg.proxyAddress != null
+    && lib.all (octet: octet <= 255) octets
+    && !(lib.elem tlsCfg.proxyAddress [
+      "127.0.0.0"
+      "127.0.0.1"
+      "127.255.255.255"
+    ]);
+
+  # The hub reads its configuration from the layers of specs/Configuration.md:
+  # the user file is `$AH_HOME/config.toml`, that is `<stateDir>/config.toml`,
+  # which is the operator's. The list goes into the managed layer below it,
+  # /etc/agent-harbor/users/<account>.toml, and tables merge key by key, so the
+  # operator's other `[webui]` keys stand. Lists do not merge: the key is
+  # pinned (`enforced`), because a list in the operator's file would replace
+  # this one, and one naming 127.0.0.1 would trust every local process.
+  managedConfigName = "agent-harbor/users/${cfg.user}.toml";
+  managedConfigText = ''
+    # Written by services.agent-harbor.fleet-hub (tls.proxyAddress).
+    enforced = ["webui.trusted-proxies"]
+
+    [webui]
+    trusted-proxies = ["${tlsCfg.proxyAddress}"]
+  '';
+
+  # A packet from the address passes when nginx's user owns its socket. A packet
+  # no socket owns (the kernel's own ACK or RST on a connection nginx has
+  # closed) passes unless it opens a connection; `meta skuid` matches no such
+  # packet, whichever way it is compared.
+  #
+  # The table belongs to the nft process that made it (`flags owner`, Linux
+  # 5.12 and later; nft(8), "Tables"): the kernel lets nobody else change or
+  # delete it, skips it when a firewall flushes the whole ruleset, and removes
+  # it when that process ends. A `drop` is final whatever the tables of the
+  # host's firewall accept.
+  proxyAddressRules = pkgs.writeText "ah-hub-proxy-address.nft" ''
+    table ip ${proxyAddressTable} {
+      flags owner
+      chain output {
+        type filter hook output priority filter; policy accept;
+        ip saddr != ${tlsCfg.proxyAddress} accept
+        meta skuid "${config.services.nginx.user}" accept
+        meta skuid != "${config.services.nginx.user}" counter drop
+        tcp flags & syn == 0 accept
+        counter drop
+      }
+    }
+  '';
+  # Interactive nft, so that the process, and with it the table, stays. Its
+  # input is a fifo this process also holds open for writing: it never ends.
+  proxyAddressScript = pkgs.writeShellScript "ah-hub-proxy-address" ''
+    set -eu
+    commands="$RUNTIME_DIRECTORY/commands"
+    rm -f "$commands"
+    mkfifo -m 0600 "$commands"
+    exec 3<>"$commands"
+    echo 'include "${proxyAddressRules}"' >&3
+    exec ${nft} -i <&3
+  '';
+  # Interactive nft reports a rule it cannot load and goes on, so the unit is
+  # started only once the kernel shows the table with its owner.
+  proxyAddressCheck = pkgs.writeShellScript "ah-hub-proxy-address-check" ''
+    for _ in {1..100}; do
+      case "$(${nft} list table ip ${proxyAddressTable} 2>/dev/null)" in
+      *"flags owner"*) exit 0 ;;
+      esac
+      sleep 0.1
+    done
+    echo "ah-hub-proxy-address: the rule for ${tlsCfg.proxyAddress} was not loaded; the hub does not start without it" >&2
+    exit 1
+  '';
   tlsInternalArgs = [
     "${cfg.package}/bin/ah"
     "server"
@@ -1054,6 +1146,52 @@ in
         '';
       };
 
+      proxyAddress = lib.mkOption {
+        type = lib.types.str;
+        default = "127.65.72.1";
+        description = ''
+          The loopback address nginx connects to the hub from, and the one
+          address the hub trusts as a proxy (`webui.trusted-proxies`): from it
+          the hub believes `X-Forwarded-For`, so that the password throttle and
+          the sign-in log see each client's own address, and
+          `X-Forwarded-Proto`, so that the session cookie is `Secure`. Any
+          address in 127.0.0.0/8 but `127.0.0.1` that nothing else on the host
+          uses will do.
+
+          What is protected: only processes of nginx's user can send from this
+          address, so no other local user, the hub's own account and root's
+          processes included, can name a client address or a scheme to the hub.
+          `ah-hub-proxy-address.service` loads the rule into an nftables table
+          of its own, whatever firewall the host uses, before nginx and the hub
+          start, and a reload of that firewall does not remove it. If the rule
+          cannot be loaded, or the unit stops, the hub does not run.
+
+          If that unit's process dies, the hub stops, and systemd starts both
+          again once the rule is loaded. If the process dies, or the rule
+          fails to load, several times within two minutes, the unit stays
+          failed and the hub down.
+          `journalctl -u ah-hub-proxy-address` shows why a rule was not loaded;
+          once that is fixed, run
+          `systemctl reset-failed ah-hub-proxy-address.service` and start the
+          hub.
+
+          Every start of the unit starts the hub too, also one the operator has
+          stopped. Stopping the unit keeps both down until the next boot or
+          `nixos-rebuild switch`; `systemctl start ah-fleet-hub.service` starts
+          both.
+
+          What is not: whatever runs as nginx's user can use the address, other
+          nginx virtual hosts included, and root can stop the unit, which stops
+          the hub. Local processes still reach the hub from `127.0.0.1`; it
+          ignores the two headers from them.
+
+          The module writes the list to the hub account's managed configuration
+          file, `/etc/agent-harbor/users/<user>.toml`, and pins it: a
+          `trusted-proxies` in `<stateDir>/config.toml` has no effect, and the
+          other keys of `[webui]` there keep theirs.
+        '';
+      };
+
       custom = {
         certificateFile = lib.mkOption {
           type = lib.types.nullOr lib.types.path;
@@ -1310,6 +1448,35 @@ in
         message = "services.agent-harbor.fleet-hub.tls.enable: the REST listener must bind a loopback address (rest.host) so that HTTPS through the load balancer is the only way in";
       }
       {
+        # nginx connects from an IPv4 loopback address, and IPv6 has a single
+        # loopback address, which every local process shares.
+        assertion =
+          !tlsCfg.enable
+          || !(lib.elem cfg.rest.host [
+            "::1"
+            "localhost"
+          ]);
+        message = "services.agent-harbor.fleet-hub.tls.enable: nginx reaches the hub from an IPv4 loopback address of its own (tls.proxyAddress), which cannot connect to ::1, and localhost may name it: set rest.host to 127.0.0.1";
+      }
+      {
+        assertion = !tlsCfg.enable || validProxyAddress;
+        message = "services.agent-harbor.fleet-hub.tls.proxyAddress must be an IPv4 address in 127.0.0.0/8 other than 127.0.0.1, which every local process connects from";
+      }
+      {
+        assertion =
+          !tlsCfg.enable || !(config.systemd.services.ah-fleet-hub.environment ? AH_MANAGED_CONFIG);
+        message = "services.agent-harbor.fleet-hub.environment: AH_MANAGED_CONFIG would point the hub away from /etc/${managedConfigName}, which names the address of its proxy (tls.proxyAddress); add your settings to ${cfg.stateDir}/config.toml instead";
+      }
+      {
+        # The owner flag of `proxyAddressRules`. A container runs on the kernel
+        # of its host, which this configuration does not know.
+        assertion =
+          !tlsCfg.enable
+          || config.boot.isContainer
+          || lib.versionAtLeast config.boot.kernelPackages.kernel.version "5.12";
+        message = "services.agent-harbor.fleet-hub.tls.enable needs Linux 5.12 or newer: the rule that reserves tls.proxyAddress for nginx is an nftables table with an owner. boot.kernelPackages is Linux ${config.boot.kernelPackages.kernel.version}; choose a newer one";
+      }
+      {
         assertion = !tlsCfg.enable || tlsMode != "acme" || tlsCfg.publicDomain != null;
         message = "services.agent-harbor.fleet-hub.tls: acme mode needs tls.publicDomain (AH_PUBLIC_DOMAIN); without a domain use the internal CA";
       }
@@ -1412,18 +1579,38 @@ in
     # The hierarchy exists from boot, so units that start independently of the
     # hub (PostgreSQL, the backup job) find it; the hub re-asserts it on every
     # start (`layoutScript`).
-    systemd.tmpfiles.rules = [
-      "d ${cfg.stateDir} 0700 ${cfg.user} ${cfg.group} -"
-    ]
-    ++ lib.optionals volume (
-      map (entry: "d ${layoutPath entry} ${entry.mode} ${cfg.user} ${cfg.group} -") layout
-      # Not with runtime selection: the rule runs before the mount and would
-      # land on the root file system, and `postgresql/` must not exist on the
-      # volume unless PostgreSQL was selected (`ah-hub-postgres-dir`).
-      ++ lib.optional (
-        !rt && cfg.database.backend == "postgresql"
-      ) "d ${postgresParent} 0700 postgres postgres -"
-    );
+    #
+    # Not with runtime selection on a data volume, where no boot-time rule
+    # touches the volume, not even its root. The volume's fstab entry may
+    # carry `nofail` (the appliance's does), and then its mount is only wanted
+    # by local-fs.target, not ordered before it, so
+    # systemd-tmpfiles-setup.service can run after a retained volume (one that
+    # already carries the label) is mounted. The rules would then create the
+    # tree on the volume, and the root's `d` rule would reset the owner and
+    # mode of the volume's existing root (tmpfiles adjusts both on an existing
+    # directory: https://www.freedesktop.org/software/systemd/man/latest/tmpfiles.d.html),
+    # in a boot whose selection is then refused (spec § Runtime Selection,
+    # section 6: a refused selection leaves the volume as it was). The hub
+    # account has no fixed uid, so a root written by another image would be
+    # re-owned. Every unit that uses the volume under runtime selection is
+    # gated on the selection and creates what it needs after the mount:
+    # `layoutScript` in the hub's units and the SQLite backup (the root
+    # first), `ah-hub-postgres-dir` for `postgresql/`. The selection unit runs
+    # as root and creates `config/` itself. Before the mount, the launcher's
+    # payload that cloud-init writes under this path on the root file system
+    # is guarded by its own mode (0600, root) in every launcher document, not
+    # by the directory's.
+    systemd.tmpfiles.rules =
+      lib.optional (!(volume && rt)) "d ${cfg.stateDir} 0700 ${cfg.user} ${cfg.group} -"
+      ++ lib.optionals (volume && !rt) (
+        map (entry: "d ${layoutPath entry} ${entry.mode} ${cfg.user} ${cfg.group} -") layout
+        # Not with runtime selection: the rule runs before the mount and would
+        # land on the root file system, and `postgresql/` must not exist on the
+        # volume unless PostgreSQL was selected (`ah-hub-postgres-dir`).
+        ++ lib.optional (
+          !rt && cfg.database.backend == "postgresql"
+        ) "d ${postgresParent} 0700 postgres postgres -"
+      );
 
     # PostgreSQL profile: the data tier on the volume, started after it is
     # mounted.
@@ -1461,8 +1648,8 @@ in
       # specified.
       database.dataDir = lib.mkDefault "${postgresView}/${config.services.agent-harbor.postgresql.package.psqlSchema}";
       # pgBackRest keeps the PostgreSQL backups (specs/One-Click-Cloud-Launchers.md
-      # § Backups of the PostgreSQL profile; approved 2026-11-26 by operator,
-      # relayed by fm-mgr). The repository is `<stateDir>/postgresql/pgbackrest`
+      # § Backups of the PostgreSQL profile; approved 2026-11-26 by operator).
+      # The repository is `<stateDir>/postgresql/pgbackrest`
       # on the data volume, reached through the same bind view as the cluster
       # (`postgres` cannot traverse the volume's 0700 root). Not encrypted: an
       # appliance has no operator-held secret at first boot to derive a
@@ -1617,10 +1804,11 @@ in
       domain = lib.mkDefault (if tlsCfg.publicDomain != null then tlsCfg.publicDomain else "");
       backends = [
         {
-          address = if cfg.rest.host == "::1" then "[::1]" else cfg.rest.host;
+          address = cfg.rest.host;
           port = cfg.rest.port;
         }
       ];
+      backendSourceAddress = tlsCfg.proxyAddress;
       tls = {
         enable = true;
         # With runtime selection neither the mode nor the domain nor the
@@ -1645,6 +1833,62 @@ in
       # The appliance's observability is its own concern; the exporter is not
       # part of the hub.
       monitoring.enable = lib.mkDefault false;
+    };
+
+    environment.etc.${managedConfigName} = lib.mkIf tlsCfg.enable { text = managedConfigText; };
+
+    # nf_tables cannot be loaded on demand once `security.lockKernelModules` has
+    # taken effect.
+    boot.kernelModules = lib.mkIf tlsCfg.enable [ "nf_tables" ];
+
+    # Keeps every user but nginx's off the address the hub trusts (see
+    # `proxyAddressRules`). The hub is bound to this unit; nginx is only ordered
+    # after it, because without the hub there is nothing it could vouch to.
+    systemd.services.ah-hub-proxy-address = lib.mkIf tlsCfg.enable {
+      description = "Agent Harbor hub: only nginx may use the address the hub trusts";
+      before = [
+        "nginx.service"
+        "ah-fleet-hub.service"
+      ];
+      # A restart then restarts the hub with it, where a separate stop and start
+      # would leave the hub down in between.
+      stopIfChanged = false;
+      # When the process dies, the hub stops (BindsTo=) and systemd starts this
+      # unit again, which brings the hub back once the rule is loaded. Wants=
+      # acts when this unit starts; Upholds= would start a hub the operator has
+      # stopped at once, while this unit just runs.
+      wants = [ "ah-fleet-hub.service" ];
+      # A rule that cannot be loaded takes about 11 s to fail
+      # (`proxyAddressCheck`); the unit then ends as failed instead of trying
+      # for ever. The hub's start, which Wants= requests with each retry,
+      # requests this unit too and counts as well: about three tries.
+      startLimitBurst = 5;
+      startLimitIntervalSec = 120;
+      serviceConfig = {
+        Restart = "always";
+        RestartSec = 1;
+        ExecStart = proxyAddressScript;
+        ExecStartPost = proxyAddressCheck;
+        # The prompts of interactive nft; its errors go to the journal.
+        StandardOutput = "null";
+        StandardError = "journal";
+        SyslogIdentifier = "ah-hub-proxy-address";
+        RuntimeDirectory = "ah-hub-proxy-address";
+        RuntimeDirectoryMode = "0700";
+        # The hub goes down with this process.
+        OOMScoreAdjust = -1000;
+        CapabilityBoundingSet = [ "CAP_NET_ADMIN" ];
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        PrivateDevices = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        ProtectControlGroups = true;
+        RestrictAddressFamilies = [
+          "AF_NETLINK"
+          "AF_UNIX"
+        ];
+      };
     };
 
     # The internal CA (`tls.mode = "internal-ca"`): created on first boot, on the
@@ -1737,15 +1981,28 @@ in
       # `AH_HOME` and `HOME` select the host configuration and the key's
       # storage, and the key file sits beside the database, in `dbDir`, which
       # the unit reads.
+      #
+      # `AH_LOG_FILE`: like every `ah server` command, `backup-database` opens a
+      # log file (and a lock beside it) before it does anything, by default
+      # under `$HOME/.local/share/agent-harbor`. The sandbox below lets the unit
+      # write only to the backups directory, so the default failed every run
+      # ("Read-only file system";
+      # issues/2026-12-24-the-hourly-sqlite-snapshot-fails-because-its-sandbox-cannot-write-the-log-lock.org).
+      # The log goes to the unit's own runtime directory instead, which
+      # systemd creates writable for each run; errors still reach the journal
+      # on stderr.
       environment = {
         AH_HOME = cfg.stateDir;
         HOME = cfg.stateDir;
+        AH_LOG_FILE = "/run/ah-hub-sqlite-backup/backup-database.log";
       }
       // lib.optionalAttrs volume { AH_DAEMON_DB_PATH = dbPath; };
       serviceConfig = {
         Type = "oneshot";
         User = cfg.user;
         Group = cfg.group;
+        RuntimeDirectory = "ah-hub-sqlite-backup";
+        RuntimeDirectoryMode = "0700";
         ExecStart = sqliteBackupScript;
         UMask = "0077";
         NoNewPrivileges = true;
@@ -1844,8 +2101,9 @@ in
     # nginx serves every mode the image realises (the internal CA's chain, the
     # operator's, later the ACME certificate), so it follows the selection
     # without a marker of its own, and reads the slot the next unit fills.
-    systemd.services.nginx = lib.mkIf (rt && tlsCfg.enable) {
-      after = gateUnits;
+    # In every mode it also starts after the rule that reserves its address.
+    systemd.services.nginx = lib.mkIf tlsCfg.enable {
+      after = [ proxyAddressUnit ] ++ gateUnits;
       requires = gateUnits;
     };
 
@@ -1960,6 +2218,7 @@ in
         "network-online.target"
       ]
       ++ gateUnits
+      ++ lib.optional tlsCfg.enable proxyAddressUnit
       ++ lib.optional cfg.bootstrap.enable "ah-hub-first-boot.service"
       ++ lib.optional withPostgres "postgresql.service"
       # The role and the database exist only once the setup unit has run.
@@ -1984,6 +2243,10 @@ in
           "postgresql.service"
           "postgresql-setup.service"
         ];
+      # The hub trusts the address that unit reserves for nginx, so it runs only
+      # while the unit does: it does not start when the unit fails and is
+      # stopped when the unit ends (systemd.unit(5), BindsTo=).
+      bindsTo = lib.optional tlsCfg.enable proxyAddressUnit;
       # Order after the data volume's mount and fail without it
       # (specs/One-Click-Cloud-Launchers.md): not a soft dependency, because a
       # hub that started on the root volume would create a second, empty
@@ -2000,6 +2263,8 @@ in
       # (and revokes a removed client). Replacing a key file's content at an
       # unchanged path is invisible here and needs `systemctl restart`.
       restartIfChanged = true;
+      # The configuration is read at start as well.
+      restartTriggers = lib.optional tlsCfg.enable managedConfigText;
       # SIGTERM lets the hub close its executors' QUIC connections, so they
       # reconnect as soon as the restarted hub listens.
       stopIfChanged = false;

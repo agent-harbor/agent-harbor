@@ -42,14 +42,15 @@ gap is only discovered later.
 ./scripts/install-git-hooks.sh
 ```
 
-Verify with `ls .git/hooks/` — you want `pre-commit` and `pre-push`. For what
-the installer does, its locking between worktrees, and how to read hook
-failures, see
+Verify with `./scripts/install-git-hooks.sh --report`, which writes nothing:
+it prints nothing when `.git/hooks/pre-commit.d/50-agent-harbor` and
+`pre-push.d/50-agent-harbor` are current. For what the installer does and how
+to read its messages, see
 [how-to-fix-pre-commit-issues.md](how-to-fix-pre-commit-issues.md).
 
-In a clone that is a member of a Reprobuild-managed workspace, the hooks are
-owned by `repro hooks ensure --vcs` instead; do not reconcile them from
-`.envrc` as well, which cross-wires the two dispatchers.
+In a clone that is a member of a Reprobuild-managed workspace, run
+`repro hooks ensure --vcs` too, in either order: each tool writes only its own
+facet beside the shared dispatcher. Do not reconcile hooks from `.envrc`.
 
 ## 3. Initialise the `platform` submodule
 

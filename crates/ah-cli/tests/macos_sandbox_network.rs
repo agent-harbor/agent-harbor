@@ -178,6 +178,12 @@ fn launch(fixture: &Fixture) -> Command {
         .current_dir(&fixture.repo)
         .env("AH_HOME", &fixture.ah_home)
         .env("AH_CACHE_HOME", fixture.ah_home.join("cache"))
+        // A captured launch removes closed sessions' directories under this
+        // root, which must not be the developer's own.
+        .env(
+            "AH_REQUEST_CAPTURE_ROOT",
+            fixture.ah_home.join("request-capture"),
+        )
         .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
         .env("AH_CLAUDE_BINARY", &fixture.agent)
         // Uncaptured: the agent's own endpoint is what the profile admits.

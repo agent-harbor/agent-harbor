@@ -55,12 +55,47 @@
   with a conflict, record it on the parent and apply it to the delivery when
   it is created, or acknowledge the delivery the router is about to create).
 
+* Evidence
+
+  The lost acknowledgement: the failed test run under Observed.
+
+  Added on 2026-12-26, from reading the code at agents 309e39e2b06 (not
+  reproduced): the same unconditional writes lose more than an
+  acknowledgement.
+
+  - A person's answer. The recipient sees the item while =sink.deliver= is
+    still running and answers it. =record_response= moves the delivery to
+    =responded= and the notification to =completed=; the router then writes
+    the delivery =delivered= (in publish and in =reassign_deliveries=). The
+    answer stays in the row's payload, but =await_response_in_store= looks
+    for a =responded= delivery. The last state that publish or the
+    reassignment writes then puts the notification back to
+    =awaiting_response=, so a waiter in another process that had not polled
+    in between waits until its deadline; one that polls just before that
+    write ends with "completed without a recorded response". Either way a
+    browser handoff ends as timed out or cancelled although the person
+    answered. Once a reassignment leaves a closed notification closed, only
+    the second happens there.
+    =POST /api/v1/notifications/{id}/reassign= can do the same when it
+    supersedes the former recipient's deliveries from a list it read
+    earlier.
+  - The notification's own state. The last state that a slow publish or a
+    reassignment writes replaces =retracted=, =expired= or =completed= when
+    the notification was closed while the sinks were called; when it expects
+    a response, the closed item is live again.
+  - A delivery made while an answer is being recorded. =record_response=
+    completes the notification only after every sibling sink was told to
+    retract, so a reassignment that ends in between answers =200= and leaves
+    the new recipient an open delivery of a completed item.
+
 * Suggested direction
 
   Make the router's =delivered= transition conditional on the delivery not
   being terminal (a compare-and-set in =update_delivery_state=, in both the
   SQLite and PostgreSQL inbox backends), and decide the no-delivery case
-  above.
+  above. The same condition for =superseded=, and for the state of the
+  notification that publish writes last. Complete the notification before
+  its sibling deliveries are retracted.
 
 * Related
 

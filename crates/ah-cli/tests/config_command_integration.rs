@@ -635,6 +635,11 @@ fn config_sets_and_refuses_the_local_capture_keys() {
             toml::Value::Integer(4096),
         ),
         (
+            "llm-proxy.capture-total-max-bytes",
+            "65536",
+            toml::Value::Integer(65536),
+        ),
+        (
             "llm-proxy.capture-retention-days",
             "7",
             toml::Value::Integer(7),
@@ -679,6 +684,7 @@ fn config_sets_and_refuses_the_local_capture_keys() {
     let before = std::fs::read_to_string(home.path().join("config.toml")).expect("read");
     for (key, value) in [
         ("llm-proxy.capture-max-bytes", "0"),
+        ("llm-proxy.capture-total-max-bytes", "0"),
         ("llm-proxy.capture-retention-days", "0"),
         ("llm-proxy.capture-dir", "relative/dir"),
         ("llm-proxy.request-fixtures", "sometimes"),

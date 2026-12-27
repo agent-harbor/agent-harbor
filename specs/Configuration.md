@@ -2584,15 +2584,59 @@ the operator asked for the hide delay and the summary knob and accepted
   `AH_MANAGER_CONVERSATION_KICKOFF_TURNS`. A count; default `6`.
 - **Precedence and validation** as for `event-forking-ttl`.
 
+How long a conversation stays with the session serving it is set per Manager, in
+`[fleet_manager]` for the fleet manager and in `[manager_agent.campaign]` for a
+campaign manager
+([Manager-Agent.md → The turn router](Manager-Agent.md#the-turn-router)). The full
+block is in [Manager-Agent.md → Configuration](Manager-Agent.md#configuration):
+
+```toml
+[fleet_manager]                                # and [manager_agent.campaign]
+conversation-stickiness-secs = 1800            # idle window after which a message goes to a fresh fork
+conversation-stickiness-journal-tokens = 8000  # journal volume since the session's seed after which it does
+conversation-stickiness-ended-by = ["entry", "index-delta", "behavior-delta", "repo-commit"]  # [fleet_manager] only: the item kinds counted
+
+[manager_agent.distillation]
+mode = "spawn"                                 # "spawn" | "inline" | "both" | "off"
+```
+
+- `conversation-stickiness-secs`: seconds since the conversation's last Manager
+  turn; default `1800`.
+- `conversation-stickiness-journal-tokens`: _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._
+  A token count, estimated as the seed estimates it (bytes / 4), of the counted
+  items recorded since the serving session's seed. While the count stays under
+  it, the turn goes to that session and its prompt carries the items recorded
+  since its last turn; at or above it, the turn goes to a fresh fork. `0` ends
+  stickiness on any counted item, and the default `8000` is a starting value, to
+  be measured (_Manager decision 2026-12-21, open to the operator's veto_).
+- `conversation-stickiness-ended-by`: the item kinds counted toward the volume
+  ([Manager-Agent.md → Commit deltas](Manager-Agent.md#commit-deltas)); default
+  all four.
+- `manager_agent.distillation.mode`: _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._
+  default `"spawn"`, a Manager session spawned after each operator turn;
+  `"inline"` and `"both"` stay for comparison
+  ([Manager-Agent.md → Dual Mechanism](Manager-Agent.md#dual-mechanism-system-prompt-guidance--post-message-fork-to-distill-fm-req28)).
+
 ☐ Proposed: the answering timeline adds three keys beside `auto-answer`, specified in
-[Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline):
+[Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline).
+_Approved 2026-12-20 by ZK (q-20261220T221920-51d647)_: the two keys below the timeline's, `notification-hold` (the urgency-scaled
+hold) and `situation-limit` (the soft `situation` limit of 1200, an ordinary workspace
+configuration value), and how `situation-limit` is resolved.
 
 ```toml
 [manager]
 auto-draft = ["all"]               # categories a manager drafts answers for (engine-derived default)
 time-to-prepare-draft = "1m"       # when the draft is prepared, from the item entering the inbox
 time-to-answer = "10m"             # when an auto-answer category is answered for the operator
+notification-hold = "15m"          # how long the notification waits while the Manager prepares what it presents, at normal priority; other levels scale from it
+situation-limit = 1200             # soft limit on a decision bundle's situation, in characters: longer is accepted with a warning
 ```
+
+`situation-limit` is resolved through the standard workspace configuration layers
+(system, user, repo, repo-user) of the Manager's own workspace (each Manager serves one), with
+its default applied after the layers merge; it has no CLI flag or environment variable
+and is not carried per task. A value that is not a positive integer is an error naming
+its layer ([Manager-Agent.md → The decision bundle](Manager-Agent.md#the-decision-bundle)).
 
 ### `[voice.desktop]` Section: the Manager's name
 
@@ -4211,20 +4255,21 @@ The remote LLM API proxy agent launches route through
 `LlmProxyConfig`, `crates/ah-config-types/src/llm_proxy.rs`; `deny_unknown_fields`).
 Any configuration layer may set it.
 
-| Key                                | Type                   | Purpose                                                                                                                                                                                                                                                                                                                                                                | Default                                                                                                                                      |
-| ---------------------------------- | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| `llm-proxy.url`                    | string                 | The proxy's `https://` origin (`llm-api-proxy serve-remote`): scheme `https`, a host, an optional port, nothing else (no user info, path, query or fragment). Setting it turns remote mode on.                                                                                                                                                                         | none (remote mode off)                                                                                                                       |
-| `llm-proxy.server`                 | string                 | The Agent Harbor server that issues this device's proxy token and reports the proxy's CA fingerprint: a `[servers.<name>]` catalog name or a server URL, resolved like `--server` on REST commands.                                                                                                                                                                    | the server `ah login` resolves                                                                                                               |
-| `llm-proxy.ca-sha256`              | string                 | Optional pin: the 64 hex digits of the SHA-256 of the proxy CA's DER certificate (case-insensitive, stored lowercase). It must agree with the server's report; it never replaces it.                                                                                                                                                                                   | none                                                                                                                                         |
-| `llm-proxy.allow-plain-http`       | boolean                | Allow requesting a device or service proxy token from a server whose URL is plain `http://` to a non-loopback host. Only for a network that protects the traffic itself (an encrypted overlay): the issue response carries the token.                                                                                                                                  | `false`                                                                                                                                      |
-| `llm-proxy.persist-usage`          | boolean                | For a hub `ah server start` runs: the server key of the same name ([`[llm-proxy]` Section (server)](#llm-proxy-section-server)). A device's launches ignore it.                                                                                                                                                                                                        | `false`                                                                                                                                      |
-| `llm-proxy.usage-retention-days`   | integer (≥ 1)          | For a hub `ah server start` runs: the server key of the same name. A device's launches ignore it.                                                                                                                                                                                                                                                                      | `30`                                                                                                                                         |
-| `llm-proxy.capture-dir`            | string (absolute path) | The root of the local capture directories, one per session (`<root>/<agent>/<session>/`, [LLM-Request-Capture.md LRC-REQ8](LLM-Request-Capture.md#lrc-req8)). On disk, never a RAM-backed `/tmp`.                                                                                                                                                                      | `~/.cache/agent-harbor/request-capture` (`$XDG_CACHE_HOME`; `~/Library/Caches/…` on macOS, `%TEMP%\agent-harbor\request-capture` on Windows) |
-| `llm-proxy.capture-max-bytes`      | integer (≥ 1)          | The cap, in bytes, on the request and response bodies a session's capture directory keeps for the recorder's fallback; past it the oldest are evicted first, each logged in `body-evictions.ndjson`.                                                                                                                                                                   | `2147483648` (2 GiB)                                                                                                                         |
-| `llm-proxy.capture-retention-days` | integer (≥ 1)          | How many days a closed session's capture directory is kept after its last write; the next launch removes it. A live session's directory is never removed.                                                                                                                                                                                                              | `30`                                                                                                                                         |
-| `llm-proxy.request-fixtures`       | boolean                | Keep each request's whole body in the session's `requests.jsonl`, for `capture-agent-request-fixtures from-log` ([Agent-Request-Fixtures.md](Agent-Request-Fixtures.md)). It also turns the per-request `plaintext/` files on, which an ordinary session never writes. Off, each line is the request's metadata record and no body. Refused under a third-party grant. | `false`                                                                                                                                      |
-| `llm-proxy.direct-agents`          | array of strings       | Agents (names as `--agent` takes them, e.g. `agy`, `cursor-cli`) that launch directly, with the device's own login, even when remote mode is on. Each such launch prints one line on stderr. An unknown name fails the configuration.                                                                                                                                  | `[]`                                                                                                                                         |
-| `llm-proxy.unserved-agents`        | string                 | `"fail"` or `"direct"`: what a remote-mode launch without `--account` does when the proxy answers `remote_proxy_no_account` (the proxy host has no account for the agent). `"direct"` launches it directly, with a line on stderr; no other refusal falls back.                                                                                                        | `"fail"`                                                                                                                                     |
+| Key                                 | Type                   | Purpose                                                                                                                                                                                                                                                                                                                                                                | Default                                                                                                                                      |
+| ----------------------------------- | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `llm-proxy.url`                     | string                 | The proxy's `https://` origin (`llm-api-proxy serve-remote`): scheme `https`, a host, an optional port, nothing else (no user info, path, query or fragment). Setting it turns remote mode on.                                                                                                                                                                         | none (remote mode off)                                                                                                                       |
+| `llm-proxy.server`                  | string                 | The Agent Harbor server that issues this device's proxy token and reports the proxy's CA fingerprint: a `[servers.<name>]` catalog name or a server URL, resolved like `--server` on REST commands.                                                                                                                                                                    | the server `ah login` resolves                                                                                                               |
+| `llm-proxy.ca-sha256`               | string                 | Optional pin: the 64 hex digits of the SHA-256 of the proxy CA's DER certificate (case-insensitive, stored lowercase). It must agree with the server's report; it never replaces it.                                                                                                                                                                                   | none                                                                                                                                         |
+| `llm-proxy.allow-plain-http`        | boolean                | Allow requesting a device or service proxy token from a server whose URL is plain `http://` to a non-loopback host. Only for a network that protects the traffic itself (an encrypted overlay): the issue response carries the token.                                                                                                                                  | `false`                                                                                                                                      |
+| `llm-proxy.persist-usage`           | boolean                | For a hub `ah server start` runs: the server key of the same name ([`[llm-proxy]` Section (server)](#llm-proxy-section-server)). A device's launches ignore it.                                                                                                                                                                                                        | `false`                                                                                                                                      |
+| `llm-proxy.usage-retention-days`    | integer (≥ 1)          | For a hub `ah server start` runs: the server key of the same name. A device's launches ignore it.                                                                                                                                                                                                                                                                      | `30`                                                                                                                                         |
+| `llm-proxy.capture-dir`             | string (absolute path) | The root of the local capture directories, one per session (`<root>/<agent>/<session>/`, [LLM-Request-Capture.md LRC-REQ8](LLM-Request-Capture.md#lrc-req8)). On disk, never a RAM-backed `/tmp`. Use a directory for captures alone: launches remove old sessions' directories under it.                                                                              | `~/.cache/agent-harbor/request-capture` (`$XDG_CACHE_HOME`; `~/Library/Caches/…` on macOS, `%TEMP%\agent-harbor\request-capture` on Windows) |
+| `llm-proxy.capture-max-bytes`       | integer (≥ 1)          | The cap, in bytes, on the request and response bodies a session's capture directory keeps for the recorder's fallback; past it the oldest are evicted first, each logged in `body-evictions.ndjson`.                                                                                                                                                                   | `2147483648` (2 GiB)                                                                                                                         |
+| `llm-proxy.capture-total-max-bytes` | integer (≥ 1)          | The cap, in bytes, on every session's capture directory under the root together; past it each launch removes the oldest closed sessions' directories first, each logged. A live session's directory is never removed.                                                                                                                                                  | `10737418240` (10 GiB; pending the operator's decision)                                                                                      |
+| `llm-proxy.capture-retention-days`  | integer (≥ 1)          | How many days a closed session's capture directory is kept after its last write; the next launch removes it. A live session's directory is never removed.                                                                                                                                                                                                              | `30`                                                                                                                                         |
+| `llm-proxy.request-fixtures`        | boolean                | Keep each request's whole body in the session's `requests.jsonl`, for `capture-agent-request-fixtures from-log` ([Agent-Request-Fixtures.md](Agent-Request-Fixtures.md)). It also turns the per-request `plaintext/` files on, which an ordinary session never writes. Off, each line is the request's metadata record and no body. Refused under a third-party grant. | `false`                                                                                                                                      |
+| `llm-proxy.direct-agents`           | array of strings       | Agents (names as `--agent` takes them, e.g. `agy`, `cursor-cli`) that launch directly, with the device's own login, even when remote mode is on. Each such launch prints one line on stderr. An unknown name fails the configuration.                                                                                                                                  | `[]`                                                                                                                                         |
+| `llm-proxy.unserved-agents`         | string                 | `"fail"` or `"direct"`: what a remote-mode launch without `--account` does when the proxy answers `remote_proxy_no_account` (the proxy host has no account for the agent). `"direct"` launches it directly, with a line on stderr; no other refusal falls back.                                                                                                        | `"fail"`                                                                                                                                     |
 
 ```toml
 [llm-proxy]
@@ -4265,15 +4310,17 @@ service-token mint` and launches, whether or not remote mode is on; setting only
   layer sets is ignored with a warning. In the environment they are
   `AH_LLM_PROXY_PERSIST_USAGE` and `AH_LLM_PROXY_USAGE_RETENTION_DAYS`
   ([Mapping Rules](#mapping-rules-flags--config--envjson)).
-- `llm-proxy.capture-dir`, `llm-proxy.capture-max-bytes`, `llm-proxy.capture-retention-days`
-  and `llm-proxy.request-fixtures` govern the **local** capture wrapper every launch with
-  transparent capture runs, remote mode or not
-  ([LLM-Request-Capture.md LRC-REQ8](LLM-Request-Capture.md#lrc-req8)). None turns remote mode
+- `llm-proxy.capture-dir`, `llm-proxy.capture-max-bytes`, `llm-proxy.capture-total-max-bytes`,
+  `llm-proxy.capture-retention-days` and `llm-proxy.request-fixtures` govern the **local**
+  capture wrapper every launch with transparent capture runs, remote mode or not
+  ([LLM-Request-Capture.md LRC-REQ8](LLM-Request-Capture.md#lrc-req8) and
+  [LRC-REQ9](LLM-Request-Capture.md#lrc-req9)). None turns remote mode
   on. They are taken only from the layers `persist-usage` is taken from (system and user files,
   environment, command line); a value another layer sets is ignored with a warning, so a
   repository cannot move the directory, lift the cap or turn request bodies on. `ah` exports the
   applied values at startup to `AH_REQUEST_CAPTURE_ROOT`, `AH_REQUEST_CAPTURE_MAX_BYTES`,
-  `AH_REQUEST_CAPTURE_RETENTION_DAYS` and `AH_REQUEST_FIXTURES` (each only when unset), so the
+  `AH_REQUEST_CAPTURE_TOTAL_MAX_BYTES`, `AH_REQUEST_CAPTURE_RETENTION_DAYS` and
+  `AH_REQUEST_FIXTURES` (each only when unset), so the
   launcher, the recorder and the daemon it starts agree; setting one of them for a launch
   (`AH_REQUEST_FIXTURES=1 ah claude`) overrides the configuration for that launch.
 - `llm-proxy.direct-agents` and `llm-proxy.unserved-agents` scope remote mode per agent

@@ -1,7 +1,7 @@
 ---
 title: Fleet Session Archive — Importing Native Sessions into the Central Server
 status: Draft
-last_updated: 2026-10-28
+last_updated: 2026-12-24
 ---
 
 # Fleet Session Archive: Importing Native Sessions into the Central Server
@@ -37,17 +37,22 @@ so the body is in the session that opened the PR.
 
 ## Implementation Status
 
-| Component                                                              | Status | Notes                                                       |
-| ---------------------------------------------------------------------- | ------ | ----------------------------------------------------------- |
-| Import dry-run over real stores (`ah session-file audit`)              | ✓      | FSA1, first audit of 8 Linux hosts 2026-10-21               |
-| Converter fixes found by importing real stores                         | ☐      | FSA2 (Linux) completed 2026-10-22; FSA2m, FSA2w in progress |
-| Faithful import: provenance metadata, sub-agents, original timestamps  | ✓      | FSA3                                                        |
-| Server: imported-session registration + recording upload               | ✓      | FSA4                                                        |
-| Server: full-content session index and `GET /api/v1/search/sessions`   | ✓      | FSA5; see §4                                                |
-| Bulk and incremental import from a host (`ah session import --upload`) | ✓      | FSA6; see §3 "Bulk import"                                  |
-| Resume an archived session on any executor (`resume-ahr`)              | ✓      | FSA7: this machine or an enrolled executor; see §5          |
-| Resume a native session in place on the executor that holds it         | ✓      | FSA7b: `--native <agent>:<id> --executor <e>`; see §5       |
-| Fleet backfill and periodic import                                     | ☐      | Planned (FSA8)                                              |
+| Component                                                              | Status | Notes                                                                                                                                 |
+| ---------------------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------- |
+| Import dry-run over real stores (`ah session-file audit`)              | ✓      | FSA1, first audit of 8 Linux hosts 2026-10-21                                                                                         |
+| Converter fixes found by importing real stores                         | ✓      | FSA2 (Linux), FSA2m (macOS) and FSA2w (Windows)                                                                                       |
+| Faithful import: provenance metadata, sub-agents, original timestamps  | ✓      | FSA3                                                                                                                                  |
+| Server: imported-session registration + recording upload               | ✓      | FSA4                                                                                                                                  |
+| Server: full-content session index and `GET /api/v1/search/sessions`   | ✓      | FSA5; see §4                                                                                                                          |
+| Bulk and incremental import from a host (`ah session import --upload`) | ✓      | FSA6; see §3 "Bulk import"                                                                                                            |
+| Resume an archived session on any executor (`resume-ahr`)              | ✓      | FSA7: this machine or an enrolled executor; see §5                                                                                    |
+| Resume a native session in place on the executor that holds it         | ✓      | FSA7b: `--native <agent>:<id> --executor <e>`; see §5                                                                                 |
+| Fleet backfill and periodic import                                     | ☐      | FSA8, in progress: the hourly import is built (paused since 2026-12-05); the backfill is open; see §3 "The backfill's reconciliation" |
+| Session properties in place of the `imported` marker                   | ✓      | FSA10, and FSA10b for the hosted backfill in `ah-migrate`; see §3 "Session properties"                                                |
+| Masked, audited and budgeted session search on a multi-tenant server   | ✓      | FSA11; see §4 "Access on a multi-tenant server"                                                                                       |
+| Tenant-scoped personal chat history                                    | ✓      | FSA12; see [Encrypted-Chat-History-Database.md](Encrypted-Chat-History-Database.md)                                                   |
+| Import writes that never block the hub's request handling              | ✓      | FSA13                                                                                                                                 |
+| Acceptance: the pull-request runbook on the server                     | ☐      | Planned (FSA9), after FSA8                                                                                                            |
 
 Plan: [2026-10-21-Fleet-Session-Archive.milestones.org](../milestones/2026-10-21-Fleet-Session-Archive.milestones.org).
 
@@ -331,7 +336,10 @@ for each session file:
     recording, for imported sessions only, so that a native file that grew
     can append its new events (Goal 4). The standard append route refuses
     any append to a finalized recording with `409`, and finalizing again
-    re-indexes the session. Live sessions keep today's finalize semantics.
+    re-indexes the session. A live session's recording is finalized by
+    segment, one per run of the session
+    ([Auto-Daemonization.md § AHR streaming upstream](Auto-Daemonization.md#ahr-streaming-upstream)
+    item 3).
   - `origin_node` is the executor id of the importing machine: the one the
     server derives from the machine's device id (`ah_device_id::DeviceId`),
     as self-enrollment does (`device_scoped_executor_id`), or the executor
@@ -588,7 +596,10 @@ for each session file:
   - Sessions whose recording the server ingests from the running session
     (`recording_generation` `NULL`: live, direct and continuation sessions)
     are not affected: their recording routes neither require nor read the
-    header and take no lock across a request.
+    header and take no lock across a request. Their recording is a sequence
+    of segments instead, one per run of the session, and a reader returns
+    the segments in order as one recording
+    ([Auto-Daemonization.md § AHR streaming upstream](Auto-Daemonization.md#ahr-streaming-upstream) item 3).
   - The HTTP routes above are the only upload path of a session under
     recording generations.
     The QUIC ingest helper (`quic_recording_ingest::ingest_recording_stream`,
@@ -1121,6 +1132,50 @@ conversion took longer than <n> s`). Its marker (A converter that dies,
     2026-12-01): it runs on the server's host, by whoever may read that
     host's key storage. A database without the table (no import yet)
     prints no rows and a zero total.
+- **The backfill's reconciliation** (FSA8). The census above and each
+  host's `ah session import --count` report are joined offline into one
+  table that says, per host and agent, whether the server holds what the
+  host would import.
+  - **Command.** `scripts/session_import_reconcile.py --census <file>
+--count <file>... [--org <org_id>] [--json] [--require-reconciled]`.
+    It reads files only: the census (`ah.server-import-census.v1`, taken
+    on the server's host) and one `--count` report per host
+    (`ah.session-import-count.v1`). It calls no server and writes nothing.
+  - **Strict input.** A file whose schema, member types or counts are not
+    as specified is refused: every count is a non-negative integer, and a
+    report's `local` equals the sum of its five categories, per agent and
+    in its totals. Two reports for one host or one `origin_node`, reports
+    against different servers, and a census naming more than one
+    `org_id` without `--org` are refused too. Refused input exits `2`,
+    with the reason on stderr and nothing on stdout.
+  - **The join.** Census rows are summed per `(origin_node, agent)` over
+    `origin_host`. For each host and each agent in its report or in the
+    census rows of its `origin_node`, the row gives the server's
+    `sessions` and `native_bytes`, the host's five categories, `registered`
+    (`held_current + held_older + growing + upload_unfinished`, the host's
+    sessions the server has a row for) and `server_only` (`sessions -
+registered`, rows whose native session the host no longer reports).
+  - **Verdict.** A row is `reconciled` when `missing`, `held_older` and
+    `upload_unfinished` are zero and `server_only` is not negative;
+    `growing` counts as held. A negative `server_only` is `inconsistent`,
+    since the host counts more registered sessions than the server has rows.
+    Anything else is `pending`. A host is reconciled when all its rows
+    are. Each host also shows its report's markers (`retry`,
+    `unconvertible`, `excluded`), because excluded sessions are accounted
+    for there rather than in the counts.
+  - **Census origins with no report.** Census rows whose `origin_node` no
+    report names are listed apart, as `unreported` (a host not counted,
+    or offline). They do not make the table pending.
+  - **Output.** A table by default. With `--json`, one object of schema
+    `ah.session-import-reconcile.v1`, with the members:
+    - `schema`, `org_id`, `server`;
+    - `hosts`, each with `host`, `origin_node`, `rows`, `totals`, `markers`
+      and `reconciled`;
+    - `unreported`;
+    - `totals`;
+    - `reconciled`.
+  - **Exit status.** `0` whatever the counts. With `--require-reconciled`,
+    it is `1` when any host is not reconciled, so a check can gate on it.
 - **Which of a host's sessions the server holds** (HSS1). The census above
   is aggregate and runs on the server's host only. A host also needs to know,
   for each of its own sessions, whether the server holds it as it is now. That
@@ -1830,6 +1885,131 @@ id <id>)`), or the response as JSON. `ah session show <id> --around <query>` (op
   connection-bound GUI token minted over the daemon's control socket, which
   the daemon revokes when the command exits. A remote server, or an explicit
   REST credential, is asked with that credential.
+- **The acceptance comparison** (FSA9). The baseline is what
+  `fleet-session-search find` found for a sample of pull requests by
+  grepping every host's native stores. It is compared offline with what the
+  server's search finds for the same pull requests.
+  - **Command.** `scripts/session_search_baseline_compare.py`, with
+    `--sample <tsv>`, `--baseline <dir>`, `--url-results <dir>` and
+    `--body-results <dir>`, and optionally `--explained <tsv>`, `--json`,
+    `--require-accepted`, `--allow-unknown-completeness` and, once for each
+    host, `--allow-unanswered-host <host>`. It reads files only, calls no
+    server and writes nothing.
+  - **Inputs.** A pull request's _stem_ is `<owner>-<repo>-<number>`, from
+    its URL in the sample.
+    - The sample has the columns `source state url created closed`. Only
+      `url` is used.
+    - The baseline directory holds `<stem>.tsv`. The columns are those
+      of `find`: `rank`, `host`, `agent`, `session`, `touched`, `cwd`, `first`,
+      `last`, `live`, `file`. `<stem>.err` beside it holds what `find`
+      wrote to stderr: a line that begins with `# <url>`, for the pull
+      request's URL, and names its head branch (`head=<branch>`), and a line
+      `# <host>: unreachable` for each host that did not answer. No other
+      file in the directory is read.
+    - Each results directory holds `<stem>.json`, the JSON output of
+      `ah search --sessions` at `--limit 100` ([CLI/search.md](CLI/search.md),
+      "Session search output"): in the first directory for the pull
+      request's URL, in the second for a sentence of its body.
+  - **Reruns are checked, not counted.** A `<stem>.<host>.tsv` beside
+    `<stem>.tsv` is the output of a rerun for a host that did not answer the
+    first time. Its rows must already be in `<stem>.tsv`, where the host may
+    have a shorter name. Every rerun is read, and the input is refused when
+    one holds a session that `<stem>.tsv` lacks, or gives a session a rank it
+    does not have there: the comparison would otherwise never look for that
+    session and could call the pull request complete. The comparison does not
+    merge the rows itself, because that would hide a broken baseline. A
+    rerun's rows add no session and no host to the result.
+  - **Hosts that did not answer.** The baseline can only hold sessions of
+    the hosts that answered, so the comparison proves nothing about the
+    others. It lists, for each pull request, every host that `<stem>.err`
+    calls unreachable, unless a rerun for that host (`<stem>.<host>.tsv`)
+    shows that it answered later: the rerun has a row, or its own
+    `<stem>.<host>.err` has the pull request's line and does not call the
+    host unreachable. When `<stem>.err` is absent, or lacks the pull
+    request's line, which hosts answered is unknown, and the comparison says
+    that, never that all did. Neither changes a pull request's verdict, but
+    the comparison is not accepted while a host is unanswered or unknown.
+    `--allow-unanswered-host <host>` accepts it without that one host. The
+    host must be named, so that another host that drops out later is not
+    excused with it. Nothing excuses unknown hosts: the pull request must be
+    searched again. The output lists every host allowed this way, in the
+    table and in `--json` (`allowed_unanswered_hosts`). `find` does not
+    record the hosts it asked, so a host it never asked is not listed.
+  - **The head branch.** `find` ranks a session `CREATED` only when it knows
+    the pull request's head branch, and writes `head=?` when it searched
+    without it. A creator may then be missing from the required sessions, so
+    the input is refused when `<stem>.err`, or the `<stem>.<host>.err` of a
+    rerun, shows `head=?`, or a `head=` with nothing after it, for the pull
+    request. The pull request must be searched again on all hosts.
+  - **Sessions, not rows.** A row's session is keyed by the agent's native
+    session id, as an import registers it (§3): for `claude` the last
+    component of `session` (`find` writes a sub-agent as
+    `<parent>/agent-<id>`, and a sub-agent is a session of its own); for any
+    other agent the last UUID in `session`, else the last UUID in `file`. A
+    row of another agent with no UUID in either is refused: any other text
+    could match a hit of an unrelated session. Keys ignore case. Rows with
+    one key are one session, whichever hosts hold a copy.
+  - **What must be found.** Every session with a row ranked `LINKED` or
+    `CREATED`: the candidates for the pull request's creator and closer. The
+    baseline cannot narrow them further, because `touched` is when a session
+    _first_ linked the pull request, not when it closed it. A row marked
+    `+TRIAGE` (its session ran the search tool itself) counts too, since a
+    triage session can be the closer. Sessions that must be found only
+    because of such rows are counted apart from the others. Sessions that
+    only mention the pull request (`MENTION`) or were running when it was
+    opened (`ACTIVE`) are counted and do not affect the verdict.
+  - **Found.** A search finds a session when one of its hits has the
+    session's key: a hit's `native_session_id` where it has one, else its
+    `session_id`. Chat hits are not sessions of an agent and are ignored.
+    Both searches must find it.
+  - **Explained differences.** `--explained` has the columns `url`,
+    `session` and `reason`, `session` being a key as `--json` prints it. A
+    missing session listed there is explained. An entry that explains nothing
+    is listed as unused, so that a stale one is seen.
+  - **Verdict.** A pull request is, in this order: `not-searched` when a
+    results file is absent, `incomplete` when a results file reports an
+    `index_pending` above zero, `missing` when a session is missing and not
+    explained, `explained` when every missing one is, `no-candidate` when the
+    baseline has no session that must be found, else `found`. The comparison
+    is accepted when none is `not-searched`, `incomplete` or `missing`, the
+    index is known to have been complete (next item), and every host
+    answered or is allowed not to have ("Hosts that did not answer").
+  - **Incomplete searches.** A server that does not send `index_pending`
+    leaves unknown whether its index was complete: the comparison prints a
+    warning with the number of such results files, and is not accepted.
+    `--allow-unknown-completeness` accepts it all the same. Whenever that
+    flag is given the output says so, in the table and in `--json`
+    (`unknown_completeness_allowed`). It does not excuse an `index_pending`
+    above zero. Where a search may have
+    missed a session for another reason (it was `truncated`, it names
+    `unserved` parts, or its hits reach its `limit`), the pull request is
+    marked `incomplete-search`. Neither changes a pull request's verdict.
+  - **Strict input.** These are refused, with the reason on stderr, nothing on
+    stdout and exit status `2`: a file whose header or columns are not as
+    above, an unknown rank, a row that names no session or whose agent is not
+    `claude` and that holds no UUID (the message names the file, line and
+    agent), a URL that is no GitHub pull request, two
+    sample rows with one stem, a sampled pull request without a baseline
+    file, a `.tsv` in the baseline that belongs to no sampled pull request, a
+    rerun with a row that is not in `<stem>.tsv` (the message names the rerun
+    and the session's key), a `.err` file that shows `head=?` or an empty `head=`, a results file that is malformed, is an error document or whose
+    `schema_version` is not `1`, and one whose echoed query (`request.q`) is
+    not the pull request's URL in the first directory, or contains it in the
+    second.
+  - **Output.** A table with one line per pull request (found of required,
+    for each search, plain and `+TRIAGE` apart) and one per missing
+    session, naming a session as `<host>:<key>`, a UUID cut to its first
+    eight characters. Above the final `ACCEPTED` or `NOT ACCEPTED` stand one
+    `LIMIT` line for each host that did not answer, with the number of pull
+    requests, one for the pull requests where the hosts are unknown, and one
+    line for each host allowed not to have answered. With `--json`, one object of schema
+    `ah.session-search-baseline-compare.v1` with full keys, which
+    `--explained` takes. In it each pull request has `unanswered_hosts`, a
+    list, or `null` when unknown, and `limits` holds the totals. Neither
+    prints a path or a working directory.
+  - **Exit status.** `1` when a pull request is `incomplete`: the searches
+    must be made again. Otherwise `0` whatever the verdicts, and with
+    `--require-accepted` `1` when the comparison is not accepted.
 
 ## 5. Resume
 

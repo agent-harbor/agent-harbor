@@ -340,15 +340,19 @@ Workflows running under `--loop=program` can provide bespoke visual representati
 
 ---
 
-## 7. Retirement of Legacy `--mode=transparent`
+## 7. Runs That Stay on the Loop Driver
 
-All execution of `ah implement` routes strictly through the **Generalized Workflow Engine** (`ah exec implement` / `ah-lib/workflows/implement.ts`).
+`ah implement` runs on the **Generalized Workflow Engine** (`ah exec implement` / `ah-lib/workflows/implement.ts`), with two exceptions ([`specs/CLI/ai-workflow.md`](../CLI/ai-workflow.md)). Each names behavior the engine has no equivalent for, and both run `packages/loop-driver/`:
 
-The legacy `--mode=transparent` flag and the ad-hoc copying of `packages/loop-driver/` into `.ah/workspace-driver/` are retired and removed:
+- **`--milestone-strategy backlog`**, also when `auto` picks it because the first selected milestone has `:complexity: large`: the curated-backlog sub-agent loop.
+- **`--mode transparent`**: `ah` copies the driver into `.ah/workspace-driver/`, so that it can be edited for the run.
 
-- Programmatic inspection and modification are handled by `--loop=program`.
-- Workflow and prompt customization are handled by `--ah-lib-overlay`.
-- The dual-path branching (`stays_on_the_native_driver`) in `crates/ah-cli/src/implement.rs` is eliminated.
+`--loop agentic` is affected by neither: it launches a supervising agent and never uses the loop driver.
+
+These ways to change a run do not move it to the loop driver by themselves:
+
+- Programmatic inspection and modification: `--loop=program`.
+- Workflow and prompt customization: `--ah-lib-overlay`.
 
 ---
 

@@ -176,7 +176,13 @@ In order; the first that applies wins:
      live session (a runtime switch's choice of alternate and its re-bind, a
      lost-account move, an operator switch) takes the same turn, so
      concurrent openings and moves count each other and neither the cap nor
-     the alternates' admission is overrun under concurrency;
+     the alternates' admission is overrun under concurrency on this host.
+     Across the proxy hosts and devices that hold one account, the
+     account's admission owner, where one exists, serializes the openings
+     in the same way (🚧 proposed, MRP8); where none exists, each site
+     admits from its own snapshot with the margin or share of
+     [Credentials-Management.md § Placement](Credentials-Management.md#mas-placement)
+     (`OD-13`);
    - `select_assignments` ranks them (`SelectionStrategy::Auto`): the hard
      per-account cap `[credentials.selection] max-concurrent-per-account`
      of the proxy host's configuration (default 2, as locally), the
@@ -193,9 +199,14 @@ In order; the first that applies wins:
    - 🚧 Proposed: before every stage below, an entitlement gate (`MAS-REQ6`) removes the candidates whose
      current plan does not grant the agent or the requested `model`, or whose entitlement is unknown
      for a need that requires a known one, reading the proxy host's own custody store and limit book
-     (never a device's claim). Named, affinity and hint bindings (steps 1 to 3) are explained, not
-     gated. An interactive opening is never stranded: the device runs the confirm-or-name escalation
-     of [Credentials-Management.md § Entitlement gating](Credentials-Management.md#mas-entitlement),
+     (never a device's claim). A named binding (step 1) is explained, not gated. An affinity or
+     hint (steps 2 and 3) whose account the gate removes is not honored as a preference: a hint
+     that starts a new session leaves the opening to the next step, and the opening's answer lists
+     that account in `selection_excluded` with its reason; the continuing affinity of a live
+     session is re-bound with reason `entitlement_lost` by the runtime-switch path (`OD-21`;
+     interactive: with confirmation). An interactive opening is never stranded: the device runs
+     the confirm-or-name escalation of
+     [Credentials-Management.md § Entitlement gating](Credentials-Management.md#mas-entitlement),
      and a named account then binds at step 1 with a `selection_warning`.
    - ✓ Implemented (`ah_credentials::admission` and `ah_credentials::selection_admission`, applied at
      the proxy host by `candidate_order_admitted`; the deferral is `remote_proxy_admission_deferred`):
@@ -208,11 +219,12 @@ In order; the first that applies wins:
      with `retry_after_ms`. The request type rejects unknown fields today, so a device sends the
      added fields (`model`, `launch_class`, `deferral_age_ms`, `burn_hint`) only to a proxy host
      that advertises them, and only a device that sends a non-interactive `launch_class` can
-     receive the `409`; a repeated opening of one AH session id is answered by step 2 and adds no
-     load. A named binding (step 1) and the continuing affinity of step 2 skip admission and
-     the concurrency bound but count as load; the other hints of steps 2 and 3 skip the
-     ranking but are honoured only below their account's bound and when admission did not
-     refuse it, and step 5 binds only below the bound and keeps its reason.
+     receive the `409`; a repeated opening of one AH session id is answered by step 2 and is not
+     refused for load (step 3 says how it counts). A named binding (step 1) and the continuing
+     affinity of step 2 skip admission and the concurrency bound but count as load; the other
+     hints of steps 2 and 3 skip the ranking but are honoured only below their account's bound
+     and when admission did not refuse it, and step 5 binds only below the bound and keeps its
+     reason.
    - ✓ Implemented, inactive until a claim owner is configured (VAR-REQ3, decisions Q120 and Q121
      of [Vault-Account-Credentials.md](Vault-Account-Credentials.md#pooled-credentials-admission-and-central-assignment-var-req3)):
      the pool's admission hook (`ah_credentials::pool_admission`, `held_after_pool`) acts on the
@@ -227,7 +239,14 @@ In order; the first that applies wins:
    while no account that is not limited is merely at its bound: an account
    that cannot serve the session is no way around the cap; ties:
    preference tier, then earliest weekly reset, then name; the decision reason
-   says when the reset decided, not on the wire), reason `load_fallback`. The
+   says when the reset decided, not on the wire), reason `load_fallback`.
+   Among limited accounts the one whose limit lifts first comes first;
+   load, then preference tier, then earliest weekly reset, then name break
+   its ties (🚧 proposed,
+   [issue](../issues/2026-12-25-with-every-account-limited-the-remote-load-fallback-binds-the-least-loaded-account-not-the-one-whose-limit-lifts-first.org);
+   decision Q98,
+   [Credentials-Management.md § Accounts known to be at a limit](Credentials-Management.md#accounts-known-to-be-at-a-limit)
+   rule 1). The
    fallback never binds an account at its bound or one the gate refused (the
    manager's direction of 2026-11-17: the fail-safe cap holds at every binding
    path). When every remaining account is at its bound, the opening takes the
@@ -421,11 +440,13 @@ re-binds it. The binding is durable on the proxy host:
   records nothing. It is written when a capture session first receives the
   conversation and again on its next request after the session's account
   changed, so it follows runtime switches (a request detoured or replayed on
-  another account moves it only with the binding). The header is the
-  agent's, so the record is bounded: a capture session records at most 64
-  conversations, and a record not written for 24 hours (longer than any
-  provider prompt cache lives) is removed when the proxy opens its state
-  and at most hourly when a new record is written. Two live capture sessions
+  another account moves it only with the binding), and rewritten on a
+  request more than an hour after its last write, so a conversation in use
+  keeps its record. The header is the agent's, so the record is bounded: a
+  capture session records at most 64 conversations, and a record not
+  written for 24 hours (longer than any provider prompt cache lives) is
+  removed when the proxy opens its state and at most hourly when a new
+  record is written. Two live capture sessions
   of one conversation on different accounts leave the record on whichever
   wrote last. A launch whose passthrough arguments continue a
   conversation (`--resume U`, `--resume U --fork-session`, `codex exec resume
@@ -636,10 +657,10 @@ provider that goes through the replay:
   - in OpenAI's `usage_limit_reached` error body, `resets_at` (Unix seconds,
     what Codex shows) and `resets_in_seconds`, each when present.
 
-  Nothing the provider did not send is added. The per-window headers
-  (`anthropic-ratelimit-unified-<window>-*`, `x-codex-*`) still describe the
-  windows of the account that answered last. A named session's `429` is the
-  provider's own, unchanged.
+  Apart from `Retry-After`, nothing the provider did not send is added. The
+  per-window headers (`anthropic-ratelimit-unified-<window>-*`, `x-codex-*`)
+  still describe the windows of the account that answered last. A named
+  session's `429` is the provider's own, unchanged.
 
 A `401` to a login the proxy refreshes, other than the organization refusal
 (§ The organization refusal), is not a switch: the login is refreshed, and a
@@ -698,6 +719,102 @@ accounts stayed healthy and selected while refusing every request
 (2026-11-07,
 [issue](../issues/2026-11-07-an-organization-that-disabled-claude-code-subscription-access-strands-sessions-on-its-accounts.org)).
 
+### Model groups
+
+Serves: RLP-REQ1, RAR-REQ8. Decision Q128.
+☐ [ABG-M2](../milestones/2026-11-30-Account-Binding-and-Selection-Gaps.milestones.org)
+
+Google meters an agy plan in two **model groups**, each with its own 5-hour
+and weekly limit
+([AntiGravity-Cloud.md § Limits & Quota Mechanics](3rd-Party-Agents/AntiGravity-Cloud.md#limits--quota-mechanics)).
+For an agy account the proxy therefore holds a group, not the account. The
+accounts of every other agent have no model groups, and nothing in this
+section applies to them.
+
+**Which group a model belongs to.** The group follows from the model id the
+request names in its body (`model`), compared without case:
+
+| Model id begins with | Group         |
+| -------------------- | ------------- |
+| `gemini`             | `gemini`      |
+| `claude`, `gpt`      | `third_party` |
+| anything else        | none          |
+
+A quota refusal of a request that names no model takes the group of the
+`model` in the refusal's `ErrorInfo.metadata`, when there is one.
+
+**The reset a refusal states.** In a `429` to an agy account the proxy reads
+Google's error details (`error.details[]`, also when the body is an array
+holding one error;
+[error_details.proto](https://github.com/googleapis/googleapis/blob/master/google/rpc/error_details.proto)):
+
+- `quotaResetTimeStamp` (RFC 3339) and `quotaResetDelay` (a duration such as
+  `539.477544ms` or `51h12m3.5s`) in the `metadata` of a
+  `google.rpc.ErrorInfo`;
+- `retryDelay` (`51820.638s`) of a `google.rpc.RetryInfo`, only beside an
+  `ErrorInfo` whose `domain` is `cloudcode-pa.googleapis.com` or a host name
+  ending in `-cloudcode-pa.googleapis.com`.
+
+The reset is the latest of those that lie ahead. A refusal whose `reason` is
+`MODEL_CAPACITY_EXHAUSTED` or `MODEL_CAPACITY_EXCEEDED` states no quota reset.
+A reset stated here takes precedence over `Retry-After`.
+
+This format is known from Google's published types and the open-source Gemini
+CLI, not from a refusal captured in production. When a `429` classified as a
+limit states no reset the proxy recognises, the proxy logs one warning that
+names the body's fields (their paths, and which known `google.rpc` detail
+types are present) and never a value.
+
+**What a hold means.**
+
+- A refusal holds its group on that account until the stated reset, or for
+  five minutes when it states none. The other group stays usable.
+- A stated reset holds the group for at most 8 days from the refusal: the
+  longest window, the weekly one, plus a day. A later reset (a misread unit,
+  a year 9999) is clamped to that, and the proxy logs one warning that says so
+  and names no value from the body. Without the bound, one odd value would
+  withhold the group for ever, since a held group gets no request that could
+  clear the hold.
+- A refusal of a request with no group holds the whole account for five
+  minutes at most, whatever reset it states: the proxy cannot tell what the
+  reset covers.
+- A request is held back when its account is held as a whole, or its group
+  is. A request with no group (`loadCodeAssist`, a quota lookup) is held back
+  only by a hold on the whole account.
+- A `2xx` inference answer clears the hold of its own group, under the
+  ordering rules of [§ Telemetry and health](#telemetry-and-health). It never
+  clears the other group's hold.
+- A choice made before any model is known (a new session, an operator's
+  switch) treats an account as limited when it is held as a whole or both its
+  groups are held, until the first of them is released.
+
+**Restart.** Holds do not survive a restart of the proxy: the limit book is
+in memory ([§ Telemetry and health](#telemetry-and-health)). After one, the
+first request of each group on each account that is still used up is refused
+once and sets the hold again
+([issue](../issues/2026-12-01-the-limit-book-lives-in-the-proxys-memory-so-a-second-proxy-or-a-restart-loses-it.org)).
+
+**Switching.** The rules of § Runtime switching and wait-out apply per group:
+the known-limited check, the alternates and the earliest reset all consider
+the request's group. In addition:
+
+- **All accounts held.** With no alternate for the group, the session stays
+  where it is, and no request moves it until an account's group is released.
+- **Accounts held for different groups.** When the alternate is itself held
+  for the other group, the request alone is sent on it (`request_detoured`,
+  reason `model_group_limited`) and the session keeps its account. Re-binding
+  would move a session that uses both groups back and forth.
+
+**What the session is told.** When every account the session may use is held
+for the request's group, the `429` names the earliest of those groups'
+resets: in `Retry-After` as for every agent, and in `quotaResetTimeStamp`,
+`quotaResetDelay` and `retryDelay`, each where the answer carries it. Google's
+message text is not changed.
+
+**What the operator sees.** In the status document an agy account lists its
+held groups in `limited_groups` (`group`, `until_ms`). `limited_until_ms` and
+`account_limited` describe the account as a choice without a model sees it.
+
 ## Telemetry and health
 
 Serves: RLP-REQ1.
@@ -716,7 +833,9 @@ Serves: RLP-REQ1.
     own slot; non-plan (`overage`) and model-scoped windows never hold the
     account. A body-only or `Retry-After`-only limit, a limit without reset,
     and an account-level `403` (the body names a suspension, billing or the
-    subscription; five-minute back-off) hold the windowless slot.
+    subscription; five-minute back-off) hold the windowless slot. ☐ An agy
+    quota refusal holds the slot of its model group instead
+    ([§ Model groups](#model-groups)).
   - On any non-refused response (not `401` or `403`), each account-wide plan
     window reading whose upstream request started strictly after that window
     slot's recorded time clears the slot when `status != limited` (or its reset
@@ -844,10 +963,16 @@ healthy ----------> suspect -- or the second channel confirms -----> unhealthy
   account, not one this request was sent on): a **detour**
   (`request_detoured`, `from_account` the suspect account, reason
   `suspect_401`). A detour's own fault is recorded (its limit marked, its
-  `401` counted) and its answer goes to the agent: a request is detoured at
-  most once (a detour its organization refuses excepted, § The organization
-  refusal). With no alternate (a named session, a single permitted
-  account) the `401` goes to the agent. A suspect account's first `401` is
+  `401` counted). A `429` it meets rolls over within this request as any
+  `429` does ([§ Runtime switching and wait-out](#runtime-switching-and-wait-out),
+  roll-over bound): as on any roll-over, the session is switched to the
+  account that serves the request (`account_switched`, reason
+  `rate_limit`), and the request reaches the agent with a `429` only when
+  no permitted account is left untried and unlimited. Any other answer of
+  the detour goes to the agent: a request is detoured at most once (a
+  detour its organization refuses excepted, § The organization refusal).
+  With no alternate (a named session, a single permitted account) the
+  `401` goes to the agent. A suspect account's first `401` is
   logged as `account_suspect` (reason: the class) on the session that met
   it. The detoured request's line in `requests.jsonl` names the account
   that served it (the alternate), and its limit headers and its success
@@ -960,16 +1085,22 @@ It is attributed to no capture session and to no device. Its outcome:
 
 - **`refused`**: a `401` or `403` that is the organization refusal
   (`is_organization_refusal`). The mark stays; the record counts the check.
-- **`restored`**: a status below 400, or a `429` that is not the refusal
-  (the provider authenticated the account and answered with a limit). The
-  mark ends with the recovery cause `recheck` at once: the account is
-  selectable again (a `429` marks it limited as any limit does), and the
-  proxy logs `account_recovered` (reason `recheck`) with the episode's
-  duration.
-- **`inconclusive`**: anything else (another `401`/`403`, a `5xx`, a
-  timeout, a credential the proxy cannot load or refresh). The mark stays;
-  the next check runs at the next interval. A check never refreshes the
-  stored login beyond what a request on it would.
+- **`restored`** (🚧 proposed, [issue](../issues/2026-12-25-an-organization-refusal-re-check-ends-the-mark-on-a-redirect-or-after-a-newer-refusal.org)):
+  a `2xx` from the Messages API, or a `429` whose headers or body identify
+  the account's own usage limit (the provider authenticated the account and
+  answered with its limit). The mark ends with the recovery cause `recheck`
+  at once: the account is selectable again (a `429` marks it limited as any
+  limit does), and the proxy logs `account_recovered` (reason `recheck`)
+  with the episode's duration.
+- **`inconclusive`**: anything else (a `3xx`, a `429` that names no limit of
+  the account, another `401`/`403`, a `5xx`, a timeout, a credential the
+  proxy cannot load or refresh). The mark stays; the next check runs at the
+  next interval. A check never refreshes the stored login beyond what a
+  request on it would.
+
+🚧 Proposed (the same issue): a check whose request started before the
+account's latest refusal (`unhealthy_at_ms`) ends nothing, whatever it
+answered: the later refusal is the newer evidence.
 
 The proxy looks for checks that fall due every 30 seconds, so a check starts
 at most that late; it goes to the host the proxy routes `api.anthropic.com`
@@ -1242,8 +1373,10 @@ its session's capture session.
 [crates/llm-api-proxy/tests/remote_account_selection.rs](../crates/llm-api-proxy/tests/remote_account_selection.rs),
 against the real `serve-remote` binary and simulated providers:
 
-- `twelve_sessions_spread_over_three_accounts_within_the_cap`: 12 sessions,
-  3 accounts, cap 4: four each; a 13th takes the load fallback.
+- `twelve_sessions_spread_over_three_accounts_within_the_cap`: 12 interactive
+  sessions, 3 accounts, cap 4, no 5-hour reading (bound 2): two each by
+  `policy`, then two each by `cap_override`; a 13th is still served,
+  `cap_override`.
 - `concurrent_openings_stay_within_the_cap`: the same 12 sessions opened at
   once still spread four each.
 - `a_session_keeps_its_account_across_requests_restart_and_continuations`:
@@ -1357,6 +1490,9 @@ The index of every decision is in
   book; `default-accounts` becomes a preference tier. Load never refuses
   (load fallback). Rationale: one default per agent concentrates every
   device on one account, and no rollover is possible without a choice.
+  _Amended by `OD-25` (2026-11-14):_ load never refuses an interactive
+  opening; an opening of another class that finds every account at its
+  bound is deferred (step 5).
 - **Q34. Affinity key and precedence.** _Resolved:_ named account, then the
   proxy's affinity record for `(agent, ah_session_id)`, then the device's
   `associated_account` hint, then selection. Rationale: the AH session id is
@@ -1551,3 +1687,17 @@ The index of every decision is in
   it, so a baseline none of whose turns reach the provider still records its
   account, and its forks land there
   ([Active-Proxy.md § Journal-feed turns](Active-Proxy.md#journal-feed-turns-manager-proxy-fed-baseline)).
+- **Q128. An agy quota refusal holds a model group until the reset Google
+  states.** _Resolved (2026-12-24, fleet issue
+  [2026-12-24 an agy quota refusal holds the whole account](../issues/2026-12-24-an-agy-quota-refusal-holds-the-whole-account-for-five-minutes-instead-of-its-model-group-until-the-stated-reset.org)):_
+  the limit book holds an agy account per model group (`gemini`,
+  `third_party`) until the reset read from Google's error details, for at
+  most 8 days, and for five minutes when none is stated ([§ Model groups](#model-groups)).
+  Rationale: the two groups have separate quotas that can stay used up for
+  days. A five-minute hold on the whole account expired and was renewed again
+  and again, which moved sessions between two spent accounts and withheld the
+  group that still had quota. A request whose alternate is held for the other
+  group is detoured rather than re-bound, because a session that uses both
+  groups would otherwise change accounts on every request. A model outside
+  both groups keeps the five-minute hold on the whole account: guessing its
+  group could withhold a usable group for days.

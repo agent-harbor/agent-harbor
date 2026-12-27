@@ -18,6 +18,9 @@
 //! - [`classify`]: hit / partial / miss classification with the reason for
 //!   each miss, per-prefix last write/read and predicted expiry;
 //! - [`prices`]: the versioned price table and per-request cost;
+//! - [`raw_usage`]: which members of the provider's usage object pricing
+//!   reads, and the reduction of an object over the hub's bound that keeps
+//!   them (LRC-AREQ1, "Records within the hub's bounds");
 //! - [`quota`]: the plan-quota line of a subscription report;
 //! - [`spend`]: the spend circuit-breaker's pre-turn admission decision
 //!   (`specs/Spend-Circuit-Breakers.md`), over committed spend and live
@@ -51,6 +54,7 @@ pub mod plan_worth;
 pub mod prices;
 pub mod prompt;
 pub mod quota;
+pub mod raw_usage;
 pub mod session_cost;
 pub mod shell_words;
 pub mod side_calls;
@@ -72,6 +76,7 @@ pub use observation::{
 pub use prices::{CostBreakdown, PriceTable, PricingModifiers, ResolvedRates, reported_cost_usd};
 pub use prompt::{CacheDirectives, CachePoint};
 pub use quota::{PlanQuota, QuotaStatus};
+pub use raw_usage::{PricedMember, RawUsageReduction, raw_usage_reduction, reduce_raw_usage};
 pub use spend::{
     DispatchAdmission, DispatchRefusal, DispatchScope, RoleReservation, ScopeSpend, SpendCrossing,
     SpendEnforcer, SpendEnforcerPolicy, SpendLimit, SpendNotice, SpendRefusal, SpendUtilization,

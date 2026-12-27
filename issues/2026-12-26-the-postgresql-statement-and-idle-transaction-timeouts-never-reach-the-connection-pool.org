@@ -1,0 +1,76 @@
+#+TITLE: The PostgreSQL statement and idle-in-transaction timeouts never reach the connection pool
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-26
+  :observed_in: agent-harbor @ b2afeb3367
+  :area: crates/ah-local-db/src/connection.rs (PostgresConfig, Database::open_postgres, Database::connect, Database::connect_existing_postgres)
+  :END:
+
+* Observed
+
+  =PostgresConfig= has a =statement_timeout= (30 s by default) and an
+  =idle_in_transaction_timeout= (60 s by default), documented as "Statement
+  timeout in seconds" and "Idle in transaction session timeout in seconds".
+
+  =Database::open_postgres= sets both with =SET= on one connection, the probe
+  that checks the server first. That connection is then closed. The pool that
+  =open_postgres= returns is opened from the URL alone and gets neither.
+
+  The two functions that open PostgreSQL for a server, =Database::connect= and
+  =Database::connect_existing_postgres=, take a =PoolConfig=, which has no such
+  setting. They set neither timeout.
+
+  So a statement that waits for a lock keeps its connection for as long as the
+  lock is held, and a transaction left open keeps its connection and its locks.
+  Only the server's own defaults end either, and PostgreSQL's default for both
+  is no limit. Once every connection of the pool waits, each further request
+  fails with an acquire timeout.
+
+* Expected
+
+  Every connection that serves requests has both timeouts, whichever function
+  opened the pool, and =0= still means no timeout.
+
+* Evidence
+
+  Read in the code, not measured:
+
+  - =open_postgres= runs =SET statement_timeout= and =SET
+    idle_in_transaction_session_timeout= on =probe=, then =probe.close()=;
+    below "Reopen as AnyPool" it builds the pool without an =after_connect=
+    hook.
+  - The PostgreSQL branch of =Database::connect= and all of
+    =connect_existing_postgres= have no such hook either. The hooks in this
+    file are for SQLite.
+  - No other place in =crates/= sets either timeout for a pool. One transaction
+    in =spend_admission_lock.rs= sets the idle timeout to zero for itself.
+  - =open_postgres= is called only by tests and by the history measurement, so
+    a change there alone changes nothing for a running server.
+  - The tests of the two settings check the values in =PostgresConfig=, not
+    what a pooled connection reports.
+
+* Suggested direction
+
+  Set both on every pooled connection, in an =after_connect= hook that the
+  three functions share, and give servers a way to configure them.
+
+  *The database upgrades need a connection without the statement timeout.* Some
+  build indexes, which can take longer than 30 seconds on a large table. They
+  already run on a pool of their own (=recreate_and_migrate_postgres=), so the
+  limit must stay off that one. Work that holds a transaction open on purpose,
+  such as the spend admission lock, needs its exception from the idle timeout
+  kept.
+
+  Tests, on a real PostgreSQL:
+
+  - =SHOW statement_timeout= and =SHOW idle_in_transaction_session_timeout= on
+    a pooled connection, for each function that opens a pool;
+  - a statement that waits for a locked table fails in time, and its connection
+    then serves the next statement;
+  - an upgrade step that takes longer than the statement timeout completes.
+
+* Related
+
+  - =crates/ah-local-db/src/spend_admission_lock.rs=

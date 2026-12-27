@@ -672,6 +672,11 @@ test-nixos-fleet-hub:
 test-nixos-fleet-hub-volume:
     {{root-dir}}/tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh volume
 
+# The address the fleet hub's own nginx connects from (client addresses, Secure
+# cookie, other local users kept off it) in NixOS VMs against the local `ah`.
+test-nixos-fleet-hub-proxy-address:
+    {{root-dir}}/tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh proxy-address
+
 # The OSS Hub appliance configuration booted in a NixOS VM on a launcher's
 # cloud-init document and a blank data volume, against the local `ah` (M6).
 test-nixos-oss-hub-appliance:
@@ -789,13 +794,14 @@ clean:
 generate-completions shell:
     cargo run --package ah-cli --bin ah -- completions --shell {{ shell }}
 
-# Install the git hooks: prek's shims, wrapped so that a commit or push made
-# outside the dev shell enters it first (scripts/install-git-hooks.sh). The
-# dev shell also runs the installer on entry.
+# Install the git hooks: Agent Harbor's facet `<hooks>/<event>.d/50-agent-harbor`
+# beside the shared facet-dispatcher, for every event in the configuration's
+# `default_install_hook_types`; a commit or push made outside the dev shell
+# enters it first (scripts/install-git-hooks.sh, specs/Repository-Git-Hooks.md).
+# Entering the dev shell only reports. No core.hooksPath setting is changed: one
+# set outside the repository is reported, with its remedy.
 reinstall-pre-commit-hooks:
-    git config --unset-all --local core.hooksPath || true
-    git config --unset-all --global core.hooksPath || true
-    ./scripts/install-git-hooks.sh {{PRECOMMIT_CONFIG}} -f --hook-type pre-commit --hook-type pre-push
+    ./scripts/install-git-hooks.sh {{PRECOMMIT_CONFIG}} --install-hooks
 
 # Configure the custom merge driver for spell-check dictionaries (.cspell.json, .dic files)
 # This enables automatic merging of dictionary files by unioning words from both branches
@@ -964,6 +970,14 @@ check-workspace-dep-alignment:
 # $GITHUB_STEP_SUMMARY and $GITHUB_OUTPUT); empty means none.
 check-cache-substitution report publisher="unknown" summary="" outputs="":
     python3 "{{root-dir}}/scripts/check_cache_substitution.py" "{{report}}" --publisher="{{publisher}}" --summary="{{summary}}" --outputs="{{outputs}}"
+
+# The fleet backfill reconciliation's tests (Fleet-Session-Archive.md §3, "The backfill's reconciliation").
+test-session-import-reconcile:
+    cd "{{root-dir}}" && python3 -m unittest scripts/test_session_import_reconcile.py
+
+# The session search's acceptance comparison's tests (Fleet-Session-Archive.md §4, "The acceptance comparison").
+test-session-search-baseline-compare:
+    cd "{{root-dir}}" && python3 -m unittest scripts/test_session_search_baseline_compare.py
 
 # The cache-substitution verdict's tests, three real build reports included.
 test-check-cache-substitution:
@@ -5469,6 +5483,11 @@ test-install-script-release-contract:
 test-public-pages-stale-routes:
     @python3 -I "{{root-dir}}/tests/public_pages_stale_routes_test.py"
 
+# The APT and DNF steps of the public pages use the key files that the package
+# repositories serve and the keys of packaging/keys/. Reads the tree.
+test-published-key-routes:
+    @python3 -I "{{root-dir}}/tests/published_key_routes_test.py"
+
 # The end-user Docker image is discontinued: no release job builds or pushes
 # it, no Nix output or recipe builds it, the installer does not offer it,
 # packaging/docker/ is gone and the Helm chart is marked deprecated. Reads the
@@ -5811,6 +5830,11 @@ test-webui-sw-notes-bundle:
 test-notify-macos-backend-contract:
     @bash "{{root-dir}}/tests/notify-macos-backend-contract"
 
+# The macOS CLI launcher (cli/ah-launcher) finds the bundled `ah` when started
+# through symbolic links, as the Homebrew cask links it; runs on Linux and macOS.
+test-macos-launcher-links:
+    @python3 "{{root-dir}}/tests/macos_launcher_links_test.py"
+
 # Pin the memory budget of the three Linux arm64 release jobs (one compiler at a time).
 test-arm64-release-parallelism-contract:
     @python3 "{{root-dir}}/tests/arm64_release_parallelism_contract.py"
@@ -5941,9 +5965,10 @@ test-migration-range-check:
 test-ah-lint-gate:
     cd "{{root-dir}}" && python3 -m unittest -q scripts.test_ah_lint_gate
 
-# The installed git hooks enter the dev shell when run outside it
-# (scripts/install-git-hooks.sh): re-entry happens once, not inside the shell,
-# and a shell that cannot be entered is reported as such. Stub prek and stub
+# The git hook installer's facet composition (scripts/install-git-hooks.sh,
+# specs/Repository-Git-Hooks.md): the facet beside the vendored dispatcher,
+# the migrations, refusals and report, against a stub Reprobuild installer.
+# Fixture repositories with their own HOME and git config; stub prek and stub
 # nix-env.sh; one log per test under .result/test-logs/git-hook-install/.
 test-git-hook-install:
     cd "{{root-dir}}" && python3 -m unittest -q scripts.test_install_git_hooks

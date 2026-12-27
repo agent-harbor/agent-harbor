@@ -1,0 +1,84 @@
+#+TITLE: A 401 detour that meets a usage limit passes the 429 on while an untried, unlimited account is left
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 2b6689751f
+  :area: crates/llm-api-proxy/src/remote/injection.rs, specs/Remote-LLM-Proxy-Account-Selection.md
+  :kind: divergence
+  :severity: medium
+  :source: specification review of Remote-LLM-Proxy-Account-Selection.md (account-selection policy), 2026-12-25
+  :END:
+
+* Observed
+
+  In =crates/llm-api-proxy/src/remote/injection.rs=, the fault handler of a
+  request that was already detoured (=history.detour= is set) detours again
+  only for the organization refusal and otherwise ends with
+
+  #+begin_src rust
+  return self.pass_on(status, headers, body, now_ms, PassOnCause::Detour).await;
+  #+end_src
+
+  under the comment "One detour per request (decision Q95): the detour's own
+  fault was recorded and marked above, and its answer goes to the agent." A
+  detour's =429= is therefore passed on to the agent at once.
+
+  Sequence: session on A; A answers its first =401= (A becomes suspect); the
+  request is detoured to B; B answers =429= with a reset beyond the wait-out
+  threshold; C is permitted, untried and not limited. The agent gets B's =429=.
+
+* Expected
+
+  =specs/Remote-LLM-Proxy-Account-Selection.md= § "Runtime switching and
+  wait-out", roll-over bound, "The last =429=": "A =429= reaches the agent only
+  when no permitted account is left untried and unlimited"; § Decisions Q114:
+  "The provider's =429= reaches the agent only when there is no permitted
+  alternate". § "What each state does" (Suspect) now says: "A =429= it meets
+  rolls over within this request as any =429= does ...: as on any roll-over,
+  the session is switched to the account that serves the request
+  (=account_switched=, reason =rate_limit=), and the request reaches the agent
+  with a =429= only when no permitted account is left untried and unlimited.
+  Any other answer of the detour goes to the agent". In the sequence, the
+  request is replayed on C and the session is switched to C.
+
+* Evidence
+
+  Inferred from reading the specification and the code at =agents=
+  2b6689751f; nothing was built or run. An independent reader upheld the
+  contradiction between the detour rule and the roll-over rule as the spec
+  stood, and found the code following the detour rule. The Suspect paragraph
+  was brought in line with the roll-over rule in the change that filed this
+  record.
+
+  #+begin_src sh
+  git show origin/agents:crates/llm-api-proxy/src/remote/injection.rs | grep -n -B4 -A8 'PassOnCause::Detour'
+  #+end_src
+
+* Suggested direction
+
+  When the detour's fault is a =429=, fall through to the ordinary roll-over
+  decision with the request's replay history (A and B tried) instead of
+  passing it on; keep the one-detour bound for =401= and =403= answers.
+
+* Related
+
+  - =specs/Remote-LLM-Proxy-Account-Selection.md= § "Account health" (Q95), § Decisions Q94, Q114
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: an integration test in
+  =crates/llm-api-proxy/tests/remote_account_selection.rs= beside
+  =a_401_moves_sessions_only_when_it_persists=, against =serve-remote= and the
+  simulated provider, with three Claude accounts A, B, C. A answers one =401=;
+  B answers a Claude-shaped =429= (=anthropic-ratelimit-unified-*= naming a
+  rejected window resetting in an hour); C answers =200=. Assert that the agent
+  receives =200= from C, that each account received exactly one attempt, that
+  =requests.jsonl= names C as the serving account, and that no
+  =limits_passed_on_total= series counts the request. Assert that the
+  session is switched to C (=account_switched=, reason =rate_limit=) and
+  that no =limits_passed_on_total{cause="detour"}= is counted. Today the agent
+  receives B's =429= and C gets no attempt. Control: with C absent the agent
+  gets one =429= naming B's reset. Exact comparison; all platforms the
+  integration suite runs on.

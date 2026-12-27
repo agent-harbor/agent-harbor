@@ -501,13 +501,17 @@ For a local launch, native discovery is fail-closed and requires all of:
    (`ah claude -- --resume <id>`, without `--fork-session`) names the id
    instead (`ah agent record --resume-native-session <id>`). So does a runner
    that adopts a session in a live upgrade, whose hand-off's argv resumes the
-   session in place (Live-Upgrades.md § Stop and resume, step 4). The recorder
-   takes that session's one main transcript (`<id>.jsonl`) from the
-   baseline of the launch's own native roots and follows it, as an
-   in-place resume, under the rules below, provided it declares that id
-   and no live process owns it (a Claude Code session registry entry or an
-   open descriptor). When it may not (no such transcript, several, a rule
-   below fails, a live owner), the launch is not refused, since the agent's
+   session in place (Live-Upgrades.md § Stop and resume, step 4). That runner
+   continues the same Agent Harbor session, so its recording opens the
+   session's next segment; the other launches above start a new session, whose
+   recording starts at its segment 1
+   ([Auto-Daemonization.md § AHR streaming upstream](Auto-Daemonization.md#ahr-streaming-upstream),
+   item 3). The recorder takes the named session's one main transcript
+   (`<id>.jsonl`) from the baseline of the launch's own native roots and
+   follows it, as an in-place resume, under the rules below, provided it
+   declares that id and no live process owns it (a Claude Code session registry
+   entry or an open descriptor). When it may not (no such transcript, several, a
+   rule below fails, a live owner), the launch is not refused, since the agent's
    own resume is not the recorder's to stop: it records as a launch that
    resumes nothing, with the transcript ignored, and logs why. It is followed from its length when the
    launch was prepared, so only what the child appends is forwarded and the

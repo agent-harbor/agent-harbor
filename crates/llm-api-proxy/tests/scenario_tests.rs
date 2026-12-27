@@ -1975,7 +1975,7 @@ async fn test_session_preparation_and_retrieval() {
 
 /// Tests different API keys get separate sessions even with same config.
 #[tokio::test]
-async fn test_session_config_deduplication() {
+async fn sessions_prepared_alike_are_separate() {
     let session_manager = SessionManager::new();
 
     // Create identical session configs

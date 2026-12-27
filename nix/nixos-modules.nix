@@ -23,6 +23,8 @@
 #   image configurations (nix/ah-oss-hub-images.nix), both architectures
 # - checks.ah-oss-hub-image-formats-test: runs the provider disk format conversions
 #   (nix/image-formats.nix) on a 64 MiB synthetic disk and verifies each output
+# - checks.ah-fleet-hub-proxy-address-eval-test: evaluation test of the address the hub's nginx connects from
+# - checks.ah-fleet-hub-proxy-address-test: NixOS VM test of that address (throttle, cookie, local users)
 # - checks.ah-fleet-hub-volume-test: NixOS VM test of the hub's appliance mode (separate data volume)
 # - checks.ah-oss-hub-appliance-boot-test: NixOS VM test that boots the OSS Hub appliance
 #   configuration on a launcher's cloud-init document and a blank data volume
@@ -115,6 +117,17 @@
           # ah-fleet-hub-volume-eval-test). `just test-nixos-fleet-hub-volume`
           # runs the same test against a local build.
           ah-fleet-hub-volume-test = import ./nixos-modules/tests/ah-fleet-hub-volume-test.nix {
+            inherit pkgs system;
+            ahPackage = self'.packages.ah;
+          };
+        }
+        // pkgs.lib.optionalAttrs (self'.packages ? ah) {
+          # The address the hub's own nginx connects from: two clients through
+          # HTTPS, the throttle and the cookie, and the rule that keeps other
+          # local users off the address (the evaluation counterpart is
+          # ah-fleet-hub-proxy-address-eval-test). `just
+          # test-nixos-fleet-hub-proxy-address` runs it against a local build.
+          ah-fleet-hub-proxy-address-test = import ./nixos-modules/tests/ah-fleet-hub-proxy-address-test.nix {
             inherit pkgs system;
             ahPackage = self'.packages.ah;
           };
@@ -235,6 +248,15 @@
           # (One-Click-Cloud-Launchers M2).
           ah-load-balancer-tls-modes-eval-test =
             import ./nixos-modules/tests/ah-load-balancer-tls-modes-eval-test.nix
+              {
+                inherit pkgs system;
+              };
+
+          # Evaluation test (no VM, a stub binary): in every configuration with
+          # nginx in front of the hub, the hub trusts exactly the address nginx
+          # connects from.
+          ah-fleet-hub-proxy-address-eval-test =
+            import ./nixos-modules/tests/ah-fleet-hub-proxy-address-eval-test.nix
               {
                 inherit pkgs system;
               };

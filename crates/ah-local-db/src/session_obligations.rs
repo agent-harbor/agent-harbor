@@ -43,6 +43,10 @@ use crate::{Database, Error, Result};
 // "Transition and fork evidence"): the recovery-evidence ledger and the typed
 // records of the continuation races.
 mod recovery_evidence;
+// M4 deliverable 8 (Agent Session Supervision §3 "Launch capsules"): one
+// immutable launch capsule record per profile generation and execution epoch.
+mod launch_capsules;
+pub use launch_capsules::{LaunchCapsuleKey, LaunchCapsuleRecord};
 pub use recovery_evidence::{
     COMMIT_TERMINAL_EVIDENCE_SOURCE, NewRecoveryEvidence, StoredRecoveryEvidence, TerminalCommit,
 };
@@ -71,7 +75,7 @@ const SESSION_OBLIGATION_SELECT: &str = "obligation_id, CAST(org_id AS TEXT) AS 
     CAST(blocked_retryable AS TEXT) AS blocked_retryable_text, \
     CAST(blocked_attempts_exhausted AS TEXT) AS blocked_attempts_exhausted_text, \
     prerequisite_digest, prerequisite_ready_generation, admitted_at, updated_at, \
-    last_event_id, revision";
+    last_event_id, revision, current_capsule_generation, current_capsule_epoch";
 
 const RECOVERY_ATTEMPT_SELECT: &str = "recovery_attempt_id, session_id, execution_epoch, \
     attempt_number, cause, state, effect_idempotency_key, instruction_id, request_disposition, \
@@ -93,13 +97,15 @@ pub const MAX_RECOVERY_LEASE_SECONDS: i64 = 3_600;
 /// components share this one list: `ah-migrate` converges their forced-RLS
 /// posture, and the real-hosted `ah-rest-server` boot refuses to start when
 /// that posture drifts.
-pub const HOSTED_SESSION_SUPERVISION_LEDGER_TABLES: [&str; 5] = [
+pub const HOSTED_SESSION_SUPERVISION_LEDGER_TABLES: [&str; 6] = [
     "session_obligations",
     "session_continuation_operations",
     "session_recovery_attempts",
     "executor_session_assignments",
     // M3 deliverable 1: the append-only recovery-evidence ledger (§5).
     "session_recovery_evidence",
+    // M4 deliverable 8: the launch capsule records (§3 "Launch capsules").
+    "session_launch_capsules",
 ];
 
 const MAX_REDACTION_DOCUMENT_BYTES: usize = 1_048_576;
@@ -748,6 +754,11 @@ pub struct SessionObligation {
     pub updated_at: String,
     pub last_event_id: Option<String>,
     pub revision: u64,
+    /// The launch capsule record the obligation names as its current one
+    /// (§3 "Launch capsules"; [`LaunchCapsuleRecord`]). `None` for an
+    /// obligation admitted before those records existed or by an older
+    /// build: its current capsule is [`Self::launch_capsule`].
+    pub current_capsule: Option<LaunchCapsuleKey>,
 }
 
 impl SessionObligation {
@@ -1397,6 +1408,12 @@ pub trait SessionObligationLifecycleProbe: Send + Sync {
     /// Observe a failed publication after transaction completion/rollback.
     /// This boundary performs no reconciliation reads or filesystem deletion.
     async fn pin_publication_failed(&self, _session_id: &str) {}
+
+    /// Observe [`SessionObligationStore::record_runner_report`] between its
+    /// read of the obligation row and its conditional write of the report,
+    /// inside its transaction, so a test can commit a concurrent writer at
+    /// exactly that point (internal issue record).
+    async fn runner_report_read(&self, _session_id: &str) {}
 }
 
 impl SessionObligationStore {
@@ -1474,6 +1491,7 @@ impl SessionObligationStore {
             ("session_continuation_operations", "org_id"),
             ("executor_session_assignments", "org_id"),
             ("session_recovery_evidence", "org_id"),
+            ("session_launch_capsules", "org_id"),
         ] {
             let sql = format!(
                 "SELECT DISTINCT {column} AS org_id FROM {table} WHERE lower({column}) IN (?, ?, ?, ?)"
@@ -1692,6 +1710,15 @@ impl SessionObligationStore {
         if changed != 1 {
             return Err(cas_lost("bind launch capsule", &admission.session_id));
         }
+        // The capsule record is replaced with the column, once (§3.1 rule 7).
+        launch_capsules::bind_launch_capsule_record_in_tx(
+            &mut tx,
+            org_id.as_str(),
+            &current,
+            provisional_revision,
+            &admission.launch_capsule,
+        )
+        .await?;
         let bound = get_obligation_in_tx(&mut tx, org_id.as_str(), &admission.session_id)
             .await?
             .ok_or_else(|| Error::generic("obligation vanished after capsule binding"))?;
@@ -3062,11 +3089,14 @@ impl SessionObligationStore {
     /// transition, and a heartbeat every five seconds must not make a
     /// concurrent claim's compare-and-swap fail. The update is itself
     /// conditioned on the epoch and on the report it replaces, so a claim
-    /// that advanced the epoch in between wins.
+    /// that advanced the epoch in between wins. On SQLite the transaction
+    /// takes the write lock before it reads, so a concurrent writer is waited
+    /// out on the busy timeout rather than failing the store.
     ///
     /// # Errors
     ///
-    /// An invalid report, a database error, or a lost race with another
+    /// An invalid report, a database error (a busy ledger that outlasted the
+    /// busy timeout is [`Error::is_busy`]), or a lost race with another
     /// writer of the same column.
     pub async fn record_runner_report(
         &self,
@@ -3111,6 +3141,26 @@ impl SessionObligationStore {
             }
         }
         let (org_id, mut tx) = self.begin_operation().await?;
+        // On SQLite, take the write lock before the read. The write below is
+        // conditional on what this transaction reads, and a WAL transaction
+        // that has read cannot wait for the write lock: when another writer
+        // commits between its read and its write, SQLite fails the write at
+        // once with SQLITE_BUSY_SNAPSHOT (517), whatever the busy timeout,
+        // and the report would be lost. A write as the first statement waits
+        // on the busy timeout with a fresh snapshot, as `BEGIN IMMEDIATE`
+        // would (<https://www.sqlite.org/rescode.html#busy_snapshot>). The
+        // lock is a no-op update of the obligation row
+        // (`lock_obligation_in_tx`), which changes neither `revision` nor the
+        // observed state, so storing a report still never makes a
+        // concurrent claim's compare-and-swap fail. PostgreSQL keeps its
+        // behaviour: READ COMMITTED re-reads the row the conditional update
+        // targets, so a concurrent commit cannot fail it this way.
+        if !conn_is_postgres(tx.as_mut())
+            && !lock_obligation_in_tx(&mut tx, org_id.as_str(), &report.session_id).await?
+        {
+            tx.commit().await?;
+            return Ok(RunnerReportRecording::NoObligation);
+        }
         let org_bind = uuid_bind(tx.as_mut());
         let sql = portable_conn(
             tx.as_mut(),
@@ -3128,6 +3178,9 @@ impl SessionObligationStore {
             tx.commit().await?;
             return Ok(RunnerReportRecording::NoObligation);
         };
+        if let Some(probe) = self.lifecycle_probe.as_ref() {
+            probe.runner_report_read(&report.session_id).await;
+        }
         let current: i64 = row.try_get("execution_epoch")?;
         let desired: String = row.try_get("desired_progress")?;
         let stored: Option<String> = row.try_get("latest_heartbeat_json")?;
@@ -6285,7 +6338,9 @@ async fn insert_managed_obligation(
         .bind(&admission.last_event_id)
         .execute(&mut **tx)
         .await?;
-    Ok(())
+    // The first launchs capsule is its own record of the admissions
+    // generation and epoch, named current (§3 "Launch capsules").
+    launch_capsules::record_admission_capsule_in_tx(tx, org_id, &admission.session_id).await
 }
 
 async fn get_payload_release_authority_in_tx(
@@ -6494,6 +6549,21 @@ fn row_to_obligation(row: &sqlx::any::AnyRow) -> Result<SessionObligation> {
             ));
         }
     }
+    let current_capsule = match (
+        row.try_get::<Option<i64>, _>("current_capsule_generation")?,
+        row.try_get::<Option<i64>, _>("current_capsule_epoch")?,
+    ) {
+        (Some(generation), Some(epoch)) => Some(LaunchCapsuleKey {
+            profile_generation: as_u64(generation, "current_capsule_generation")?,
+            execution_epoch: as_u64(epoch, "current_capsule_epoch")?,
+        }),
+        (None, None) => None,
+        _ => {
+            return Err(Error::generic(
+                "the current launch capsule generation and epoch must appear together",
+            ));
+        }
+    };
     Ok(SessionObligation {
         obligation_id: row.try_get("obligation_id")?,
         org_id: row.try_get("org_id_text")?,
@@ -6561,6 +6631,7 @@ fn row_to_obligation(row: &sqlx::any::AnyRow) -> Result<SessionObligation> {
         updated_at: row.try_get("updated_at")?,
         last_event_id: row.try_get("last_event_id")?,
         revision: as_u64(row.try_get("revision")?, "revision")?,
+        current_capsule,
     })
 }
 

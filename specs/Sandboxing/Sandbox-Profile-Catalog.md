@@ -1,3 +1,5 @@
+<!-- cspell:words gpgsign -->
+
 # Sandbox Profile Catalog
 
 > **Status:** 🚧 In progress (configuration, built-ins and resolution: SBP-M2) — designed by the [Sandbox Profiles](../Sandbox-Profiles.md)
@@ -57,7 +59,28 @@ Fields:
 | `image`, `vm-orchestrator`, `vm-guest-os`                             | as for `ah agent start`, by `kind`              | backend default         |
 | `description`                                                         | free text, shown in pickers                     | none                    |
 | `agent-harbor-ui`                                                     | `allowed` \| `refused`                          | `refused`               |
+| `home` (☐ proposed, KBR-M12)                                          | `launcher` \| `own`                             | `launcher`              |
+| `nix-daemon` (☐ proposed, KBR-M12)                                    | `host` \| `untrusted` \| `hidden`               | `host`                  |
 | every key of [`[sandbox]`](../Configuration.md#sandbox-configuration) | as documented there                             | as documented there     |
+
+☐ Proposed (KBR-M12, [Key-Broker.md § What restricts a session](Key-Broker.md#what-restricts-a-session)).
+`home = "own"` gives the workload a home of its own: `ah agent start` uses
+the managed home (`--home-isolation isolated`, and refuses `host`), and its
+developer caches (`XDG_CACHE_HOME`, `CARGO_HOME`, `RUSTUP_HOME`, `GOPATH`)
+lie in that home rather than the launcher's. In that home the launcher sets
+`XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` to
+directories of its own, and writes its Git configuration: `user.name` and
+`user.email` as the person's Git configuration gives them, and
+`commit.gpgsign = false` and `tag.gpgSign = false`, nothing else of the
+person's configuration (no includes, credential helpers, URL rewrites or
+signing keys). Commits therefore appear under the person's name, unsigned,
+until the key broker signs them. A launch path that cannot give a home of its
+own refuses the profile, naming `home`. `nix-daemon = "untrusted"` binds a
+per-launch `nix daemon --force-untrusted` at the daemon's socket path in place
+of the host's. Through it, the workload's Nix settings are those of an
+untrusted user. That process reads what the workload
+sends, so it runs in a sandbox of its own: no home, no user settings of Nix, no
+access token, and only the host daemon's socket. `hidden` binds no daemon socket.
 
 The `[sandbox]` key set is reused unchanged (`mode`, `debug`, `containers`,
 `vm`, `allow-kvm`, `tmpfs-size`, `rw-paths`, `overlay-paths`,
@@ -95,14 +118,15 @@ Built-ins are embedded in `ah`, sit below the system scope, and their names are
 **reserved**: a layer that defines `[sandbox-profiles.<built-in>]` is a
 validation error. To customize one, define a new name with `extends`.
 
-| Name                            | Definition                                                                                                                                                   | `overrides`                |
-| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------- |
-| `disabled`                      | `kind = "disabled"`                                                                                                                                          | n/a                        |
-| `local`                         | `kind = "local"`, all `[sandbox]` defaults                                                                                                                   | `any`                      |
-| `devcontainer`                  | `kind = "devcontainer"`                                                                                                                                      | `any`                      |
-| `vm`                            | `kind = "vm"`                                                                                                                                                | `any`                      |
-| `default-tight`                 | `kind = "local"`, `network = "none"`, `host-view = "system"`, `mode = "static"`, `allow-escape = false`                                                      | `tighten-only`             |
-| `third_party_native_minimal_v1` | `confinement = third_party_native_minimal_v1`, per [Sandbox-Profiles § third-party confinement](../Sandbox-Profiles.md#named-versioned-confinement-profiles) | pinned by the policy floor |
+| Name                                | Definition                                                                                                                                                          | `overrides`                |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------- |
+| `disabled`                          | `kind = "disabled"`                                                                                                                                                 | n/a                        |
+| `local`                             | `kind = "local"`, all `[sandbox]` defaults                                                                                                                          | `any`                      |
+| `devcontainer`                      | `kind = "devcontainer"`                                                                                                                                             | `any`                      |
+| `vm`                                | `kind = "vm"`                                                                                                                                                       | `any`                      |
+| `default-tight`                     | `kind = "local"`, `network = "none"`, `host-view = "system"`, `mode = "static"`, `allow-escape = false`                                                             | `tighten-only`             |
+| `dev-session` (☐ proposed, KBR-M12) | `kind = "local"`, `host-view = "system"`, `mode = "static"`, `network = "host"`, `home = "own"`, `nix-daemon = "untrusted"`, `debug = true`, `allow-escape = false` | `tighten-only`             |
+| `third_party_native_minimal_v1`     | `confinement = third_party_native_minimal_v1`, per [Sandbox-Profiles § third-party confinement](../Sandbox-Profiles.md#named-versioned-confinement-profiles)        | pinned by the policy floor |
 
 `third_party_native_minimal_v1` is `kind = "local"` with the confinement
 profile, `network = "brokered"`, `host-view = "none"`, `mode = "static"`, and
@@ -144,6 +168,8 @@ of its order. The orders reuse the policy floor's `Monotonicity` machinery
 | -------------------------------------------------------- | ----------------------------------------- |
 | `network`                                                | to `none`; `egress-allowlist` to a subset |
 | `host-view`                                              | `full` → `system` → `none`                |
+| `home` (☐ proposed)                                      | `launcher` → `own`                        |
+| `nix-daemon` (☐ proposed)                                | `host` → `untrusted` → `hidden`           |
 | `mode`                                                   | `dynamic` → `static` (the floor's ladder) |
 | `rw-paths`, `overlay-paths`                              | to a subset                               |
 | `blacklist-paths`                                        | to a superset                             |

@@ -1,12 +1,15 @@
 ---
 status: Draft
-last_updated: 2026-11-09
+last_updated: 2026-12-27
 ---
 
 # Fleet Capacity
 
 > **Status:** ☐ Proposed, 2026-10-21; host room revised 2026-11-09 to the
-> operator's CPU-headroom decision of 2026-11-06. Nothing here is implemented.
+> operator's CPU-headroom decision of 2026-11-06, and amended 2026-12-27 after
+> the review the operator asked for on 2026-11-16 (the five rules under
+> [Amendments of the review](#amendments-of-the-review); approval: pending).
+> Nothing here is implemented.
 > Executors already report `load` and `free_slots` in their heartbeat
 > (`ah_connectivity::control_messages::Heartbeat`); the CPU counters, memory and
 > disk figures below are the `ResourceUsage` block
@@ -73,7 +76,9 @@ placement in addition to the verdict.
 
 **Measures.** The heartbeat carries cumulative counters
 ([Executor-Enrollment.md §6.7](Executor-Enrollment.md#67-scheduling-hook)), and
-the server derives from them, over `fleet.capacity.window` (default 6 hours):
+the server derives from them, over the **long window** `fleet.capacity.window`
+(default 6 hours) and the **short window** `fleet.capacity.full-window` (default 15
+minutes):
 
 | Measure        | Definition                                                                                                                                          |
 | -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -88,15 +93,44 @@ Headroom and busy cores come from per-mode CPU time, which Linux, macOS and
 Windows all report. Pressure exists only on Linux. Elsewhere the pressure terms
 are absent and the verdict uses the other measures.
 
-| Verdict   | Rule (all thresholds configurable)                                                                                                         |
-| --------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `full`    | `cpu_headroom` under 0.30, or `cpu_pressure` over 0.25, or `io_pressure` over 0.10, or under 10% of memory available, or under 50 GiB free |
-| `room`    | Not `full`, more than 30% of memory available, and more than 100 GiB free                                                                  |
-| `ok`      | Neither                                                                                                                                    |
-| `unknown` | No heartbeat within the liveness window, or the counters cover less than half the window and the fallback below has no answer either       |
+| Verdict   | Rule (all thresholds configurable)                                                                                                                                                                                                                                                                      |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `full`    | Over the short window: `cpu_headroom` under 0.30, or `cpu_pressure` over 0.25 where it counts (below), or `io_pressure` over 0.10. Or, now: available memory under 10% or under 4 GiB (macOS: the system's memory-pressure level is critical), or free space under the executor's `full` floor (50 GiB) |
+| `room`    | Not `full`, no CPU or I/O rule of `full` met over the long window either, more than 30% of memory available (macOS: the memory-pressure level is normal), and free space over the executor's `room` floor (100 GiB)                                                                                     |
+| `ok`      | Neither                                                                                                                                                                                                                                                                                                 |
+| `unknown` | No heartbeat within the liveness window, or the counters cover less than half the short window and the fallback below has no answer either                                                                                                                                                              |
+
+<a id="amendments-of-the-review"></a>
+
+**Amendments of the review** (proposed 2026-12-27; approval: pending):
+
+- **CPU pressure counts only when the cores are busy too.** PSI `cpu some` rises
+  as soon as one task waits, so work pinned to a few cores reads as pressure on an
+  idle host: one host read 0.35 with a headroom of 1.00. `cpu_pressure` therefore
+  counts toward `full` only while `cpu_headroom` is under
+  `fleet.capacity.pressure-headroom` (default 0.50). Where the sessions' cgroup has
+  a CPU quota, the host's headroom says nothing about the quota, so the cgroup's PSI
+  `cpu full` (the share of the time in which all its tasks waited) is compared with
+  the same threshold instead, whatever the headroom.
+- **Two windows.** A host that has been saturated for ten minutes must stop
+  attracting work now, and a 6-hour mean hides it. The short window makes an
+  executor `full`; `room` needs the long window to be clear as well, so an executor
+  leaving `full` is `ok` first and does not alternate between `full` and `room`.
+  An executor whose counters cover less than half the long window is no better
+  than `ok`.
+- **macOS memory.** macOS keeps memory filled with cached and compressed pages, so
+  the available share misreads it. The executor reports the system's own
+  memory-pressure level (`kern.memorystatus_vm_pressure_level`: 1 normal, 2 warning,
+  4 critical) and the verdict uses that in place of the shares and the GiB floor.
+- **An absolute memory floor.** On a small host 10% of memory is less than one
+  session needs, so under `fleet.capacity.full-memory-floor` (default 4 GiB)
+  available the executor is `full` whatever the share.
+- **Disk floors per executor.** One pair of floors does not fit a laptop and a
+  build server. `[fleet.capacity.executors.<name>]` sets `room-disk` and `full-disk`
+  for one executor; the fleet-wide keys are the defaults.
 
 **Fallback.** An executor that does not yet send the CPU counters, or whose
-counters cover less than half the window, is judged on its load average instead.
+counters cover less than half the short window, is judged on its load average instead.
 It is `full` when the minimum of its 1-minute load over the last hour exceeds its
 core count, and otherwise no better than `ok`. The verdict records its source
 (`cpu_source: headroom | load`). Load average is only a fallback because on
@@ -234,20 +268,24 @@ may enumerate. The fleet manager's envelope includes all of the operator's.
 
 ## Configuration
 
-| Key                                | Default  | Purpose                                          |
-| ---------------------------------- | -------- | ------------------------------------------------ |
-| `fleet.capacity.window`            | `6h`     | Window of the CPU measures                       |
-| `fleet.capacity.min-headroom`      | `0.30`   | CPU headroom under which an executor is full     |
-| `fleet.capacity.max-cpu-pressure`  | `0.25`   | CPU pressure over which it is full               |
-| `fleet.capacity.max-io-pressure`   | `0.10`   | I/O pressure over which it is full               |
-| `fleet.capacity.room-memory`       | `0.3`    | Available memory fraction for room               |
-| `fleet.capacity.full-memory`       | `0.1`    | Available memory fraction under which it is full |
-| `fleet.capacity.room-disk`         | `100GiB` | Free space for room                              |
-| `fleet.capacity.full-disk`         | `50GiB`  | Free space under which it is full                |
-| `fleet.capacity.surplus-threshold` | `0.3`    | Projected unused window fraction for surplus     |
-| `fleet.capacity.surplus-horizon`   | `48h`    | Only windows resetting within this count         |
-| `fleet.capacity.backlog-threshold` | `2.0`    | Ready work per running session that is pressure  |
-| `fleet.capacity.backlog-window`    | `2h`     | How long pressure must hold                      |
+| Key                                | Default  | Purpose                                                        |
+| ---------------------------------- | -------- | -------------------------------------------------------------- |
+| `fleet.capacity.window`            | `6h`     | Long window of the CPU and I/O measures; `room` needs it clear |
+| `fleet.capacity.full-window`       | `15m`    | Short window over which an executor becomes full               |
+| `fleet.capacity.pressure-headroom` | `0.50`   | CPU pressure counts only with headroom under this              |
+| `fleet.capacity.full-memory-floor` | `4GiB`   | Available memory under which it is full, whatever the share    |
+| `fleet.capacity.executors.<name>`  | none     | `room-disk` and `full-disk` of one executor                    |
+| `fleet.capacity.min-headroom`      | `0.30`   | CPU headroom under which an executor is full                   |
+| `fleet.capacity.max-cpu-pressure`  | `0.25`   | CPU pressure over which it is full                             |
+| `fleet.capacity.max-io-pressure`   | `0.10`   | I/O pressure over which it is full                             |
+| `fleet.capacity.room-memory`       | `0.3`    | Available memory fraction for room                             |
+| `fleet.capacity.full-memory`       | `0.1`    | Available memory fraction under which it is full               |
+| `fleet.capacity.room-disk`         | `100GiB` | Free space for room                                            |
+| `fleet.capacity.full-disk`         | `50GiB`  | Free space under which it is full                              |
+| `fleet.capacity.surplus-threshold` | `0.3`    | Projected unused window fraction for surplus                   |
+| `fleet.capacity.surplus-horizon`   | `48h`    | Only windows resetting within this count                       |
+| `fleet.capacity.backlog-threshold` | `2.0`    | Ready work per running session that is pressure                |
+| `fleet.capacity.backlog-window`    | `2h`     | How long pressure must hold                                    |
 
 ## Testing Strategy
 
@@ -261,6 +299,14 @@ Per [Designing Automated Tests](../docs/contributors/Designing-Automated-Tests.m
   without CPU counters takes the load fallback and never reaches `room`. Many
   sessions on a host with headroom do not refuse placement unless `free_slots`
   is configured.
+- **Pressure needs busy cores.** Pressure 0.35 with headroom 1.00 is not `full`;
+  with headroom 0.40 it is. A sessions' cgroup at its CPU quota on an idle host is
+  `full` through PSI `cpu full`.
+- **Two windows.** Fifteen saturated minutes after six idle hours are `full`. An
+  executor whose short window is clear and whose long window is not is `ok`.
+- **Memory and disk.** 3 GiB available of 16 GiB is `full`. A macOS executor with
+  5% available and a normal pressure level has room; at the critical level it is
+  `full`. An executor's own disk floors replace the fleet's.
 - **Heartbeat to verdict.** A real executor daemon connected to a test hub, with its
   resource probe pointed at fixture values, asserting the REST verdict and the SSE
   event; a twin with a stale heartbeat asserting `unknown`.

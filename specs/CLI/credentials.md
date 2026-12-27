@@ -1824,13 +1824,23 @@ ah credentials recovery export [--passphrase <P>]
 ah credentials recovery rotate [--passphrase <P>]
 ah credentials recovery shard --threshold <K> --of <N> --custodian <LABEL=HEX_PUBLIC_KEY>... [--recovery-key <KEY>]
 ah credentials recovery org-escrow-enable --org-id <ID> --org-public <HEX_PUBLIC_KEY> [--passphrase <P>]
-ah credentials recovery org-escrow-disable
+ah credentials recovery org-escrow-disable --org-id <ID>
 ah credentials recovery status
 
 DESCRIPTION
   Manage zero-knowledge recovery paths: Emergency Kit export/rotation, Shamir shards,
   and opt-in organizational escrow.
+
+  org-escrow-enable wraps the Team Keys the user holds in the named organization's
+  teams to that organization's recovery public key. Before it writes anything it
+  states that reach and asks for consent: the organization's admin can then open
+  that organization's team secrets, and nothing else (not the personal vault, not
+  the identity keys, not another organization's teams). org-escrow-disable deletes
+  the organization's escrow entry.
 ```
+
+What escrow wraps is defined in
+[Platform-Login-and-Credential-Sync.md § Recovery](../Platform-Login-and-Credential-Sync.md#recovery).
 
 ### ah credentials init
 

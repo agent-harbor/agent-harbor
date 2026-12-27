@@ -13,7 +13,8 @@
 //! LOSS-T-19 of `specs/Loss-Metrics.md` (milestone LSM8): a running
 //! `serve-remote` whose service token carries `account-limits:read` exports the
 //! unspent-limits-loss series from the hub's history; one whose token only
-//! writes exports none.
+//! writes keeps them at 0. LOSS-T-31 (milestone LSM9): the window of an account
+//! disabled in the proxy host's registry is counted as unreachable.
 //!
 //! # Mocks
 //!
@@ -585,8 +586,8 @@ async fn serve_remote_server_verifier_refuses_revoked_token_before_upstream_and_
         "a revoked token cannot open a capture session"
     );
 
-    // The capture session issued under the token is closed: the tunnel opened
-    // before the revocation carries nothing more.
+    // The capture session issued under the token is closed, and so is the
+    // tunnel opened before the revocation.
     let session_dir = setup.state_dir.join("capture-sessions").join(&session_id);
     let deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
     while !session_dir.join("session.closed.json").exists() {
@@ -596,12 +597,9 @@ async fn serve_remote_server_verifier_refuses_revoked_token_before_upstream_and_
         );
         sleep(Duration::from_millis(100)).await;
     }
-    let (status, body) = h2_post(&mut inner, PROVIDER_HOST, "ah-proxy-managed", "{}").await;
-    log.line(format!("in-tunnel after revocation: {status} {body}"));
-    assert_eq!(status, 502, "the stale tunnel is refused: {body}");
     assert!(
-        body.contains("remote_proxy_capture_session_expired"),
-        "{body}"
+        h2_connection_closed(&mut inner, PROVIDER_HOST).await,
+        "the tunnel opened before the revocation is closed"
     );
     sleep(Duration::from_millis(300)).await;
     assert_eq!(
@@ -650,14 +648,9 @@ async fn serve_remote_server_verifier_refuses_revoked_token_before_upstream_and_
         }
         sleep(Duration::from_millis(100)).await;
     }
-    let (status, body) = h2_post(&mut other_inner, PROVIDER_HOST, "ah-proxy-managed", "{}").await;
-    assert_eq!(
-        status, 502,
-        "the open tunnel is refused after revalidation: {body}"
-    );
     assert!(
-        body.contains("remote_proxy_capture_session_expired"),
-        "{body}"
+        h2_connection_closed(&mut other_inner, PROVIDER_HOST).await,
+        "revalidation closes the open tunnel"
     );
     sleep(Duration::from_millis(300)).await;
     assert!(
@@ -1071,43 +1064,26 @@ fn has_nonzero_samples(text: &str, family: &str) -> bool {
     })
 }
 
-/// LOSS-T-19 (`specs/Loss-Metrics.md`; milestones LSM2b and LSM8). Two real
-/// `serve-remote` processes verify device tokens at the real hub; one's
-/// service token carries `account-limits:read` and `account-limits:write`,
-/// the other's only `account-limits:write`. Each serves one Claude response
-/// whose weekly window stands at 40% and resets six seconds later; each
-/// reports it to the hub. Once the hub holds the reading and the reset has
-/// passed, the first proxy's `/metrics` counts one ended window as a loss of
-/// 0.60 (the hub's history, read with its token); the second exports the two
-/// families with no sample, because the hub refuses it the read.
-///
-/// Mocks: the simulated provider (this file's header), which supplies the
-/// limit headers; everything else is real: both proxy binaries, the hub, its
-/// mint, ingest and history routes, and the clock (the reset is six seconds
-/// away, not simulated).
-#[tokio::test]
-async fn serve_remote_exports_the_unspent_limit_loss_from_the_hub() {
-    let mut log = TestLog::new("serve_remote_exports_the_unspent_limit_loss_from_the_hub");
-    let server = Server::start().await;
-    let reset_secs = chrono::Utc::now().timestamp() + 6;
-    let account_id = format!("claude:{HOST_CLAUDE_ACCOUNT}");
-    let ratio = format!(
-        "ah_llm_proxy_account_unspent_limit_loss_ratio_total{{agent=\"claude\",account=\"{HOST_CLAUDE_ACCOUNT}\",window=\"weekly\",cause=\"expired\"}}"
-    );
-    let ended = format!(
-        "ah_llm_proxy_account_windows_ended_total{{agent=\"claude\",account=\"{HOST_CLAUDE_ACCOUNT}\",window=\"weekly\",outcome=\"loss\"}}"
-    );
-    let reads_ok = "ah_llm_proxy_loss_history_reads_total{result=\"ok\"}".to_string();
-    let reads_failed = "ah_llm_proxy_loss_history_reads_total{result=\"failed\"}".to_string();
+/// A running `serve-remote` that verifies its device tokens at the hub and has
+/// served one Claude response whose weekly window stands at 40%.
+struct WeeklyProxy {
+    proxy: ProxyProcess,
+    ca_pem: String,
+    setup: ProxySetup,
+    _provider: ProviderSim,
+    _work: tempfile::TempDir,
+}
 
-    let mut proxies = Vec::new();
-    for (name, scopes) in [
-        (
-            "reader",
-            &["account-limits:write", "account-limits:read"][..],
-        ),
-        ("writer", &["account-limits:write"][..]),
-    ] {
+impl WeeklyProxy {
+    /// Start it with a service token of `scopes`; the window resets at
+    /// `reset_secs` (Unix seconds).
+    async fn start(
+        server: &Server,
+        name: &str,
+        scopes: &[&str],
+        reset_secs: i64,
+        log: &mut TestLog,
+    ) -> Self {
         let work = tempfile::tempdir().expect("tempdir");
         let provider = ProviderSim::start_with(
             work.path(),
@@ -1160,7 +1136,7 @@ async fn serve_remote_exports_the_unspent_limit_loss_from_the_hub() {
             "--admin-auth".to_string(),
             format!("token-hashes:{}", hashes.display()),
         ]);
-        let proxy = setup.start(&mut log, name).await;
+        let proxy = setup.start(log, name).await;
         let ca_pem = setup.ca_pem();
         let (token, _) = server.device_token(&device_id()).await;
         let session = open_capture_session(
@@ -1179,15 +1155,52 @@ async fn serve_remote_exports_the_unspent_limit_loss_from_the_hub() {
         let auth = basic(&capture_session_id(&session), &token);
         let served = provider_request(&proxy, &ca_pem, &auth).await;
         assert_eq!(served.status, 200, "served: {}", served.body_text());
-        proxies.push((name, proxy, ca_pem, provider, setup, work));
+        Self {
+            proxy,
+            ca_pem,
+            setup,
+            _provider: provider,
+            _work: work,
+        }
     }
 
-    // The hub holds the reading, and the window has reset. The first scrape
-    // starts the background refresh (the counters are then kept for a refresh
-    // interval, LOSS-AREQ6), so nothing is scraped before.
+    /// The `/metrics` text once a refresh has counted a read as `settled`. A
+    /// scrape never waits on the hub (LOSS-AREQ6): the first one starts the
+    /// refresh and serves the series at 0.
+    async fn settled_metrics(&self, name: &str, settled: &str, log: &mut TestLog) -> String {
+        let request = format!(
+            "GET /.well-known/agent-harbor/metrics HTTP/1.1\r\nHost: proxy\r\nAuthorization: {}\r\nConnection: close\r\n\r\n",
+            bearer(LOSS_ADMIN_TOKEN)
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let response = fetch(self.proxy.addr(), &self.ca_pem, &request).await;
+            assert_eq!(
+                response.status,
+                200,
+                "{name} metrics: {}",
+                response.body_text()
+            );
+            let text = response.body_text();
+            if sample(&text, settled).is_some_and(|reads| reads >= 1.0) {
+                log.line(format!("{name} metrics:\n{text}"));
+                return text;
+            }
+            if std::time::Instant::now() > deadline {
+                log.fail(format!("{name}: no {settled} after 30 s:\n{text}"));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+}
+
+/// Wait until the hub holds a weekly reading of `account_id` and the window has
+/// reset. The first scrape starts the background refresh (the counters are then
+/// kept for a refresh interval, LOSS-AREQ6), so nothing is scraped before.
+async fn wait_for_the_reset(server: &Server, account_id: &str, reset_secs: i64, log: &mut TestLog) {
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
-        let stored = server.history_rows(&account_id, "weekly").await;
+        let stored = server.history_rows(account_id, "weekly").await;
         if stored > 0 && chrono::Utc::now().timestamp() > reset_secs + 1 {
             log.line(format!(
                 "the hub holds {stored} weekly reading(s); the window has reset"
@@ -1199,40 +1212,62 @@ async fn serve_remote_exports_the_unspent_limit_loss_from_the_hub() {
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+}
 
-    for (name, proxy, ca_pem, ..) in &proxies {
-        let request = format!(
-            "GET /.well-known/agent-harbor/metrics HTTP/1.1\r\nHost: proxy\r\nAuthorization: {}\r\nConnection: close\r\n\r\n",
-            bearer(LOSS_ADMIN_TOKEN)
-        );
-        // A scrape never waits on the hub (LOSS-AREQ6): the first one starts
-        // the refresh and serves no ULL series, so scrape until the refresh
-        // has counted its read, `ok` for the reader and `failed` for the
-        // writer (whose read the hub refuses).
+/// LOSS-T-19 (`specs/Loss-Metrics.md`; milestones LSM2b and LSM8). Two real
+/// `serve-remote` processes verify device tokens at the real hub; one's
+/// service token carries `account-limits:read` and `account-limits:write`,
+/// the other's only `account-limits:write`. Each serves one Claude response
+/// whose weekly window stands at 40% and resets six seconds later; each
+/// reports it to the hub. Once the hub holds the reading and the reset has
+/// passed, the first proxy's `/metrics` counts one ended window as a loss of
+/// 0.60 (the hub's history, read with its token); the second keeps the
+/// two families at 0, because the hub refuses it the read.
+///
+/// Mocks: the simulated provider (this file's header), which supplies the
+/// limit headers; everything else is real: both proxy binaries, the hub, its
+/// mint, ingest and history routes, and the clock (the reset is six seconds
+/// away, not simulated).
+#[tokio::test]
+async fn serve_remote_exports_the_unspent_limit_loss_from_the_hub() {
+    let mut log = TestLog::new("serve_remote_exports_the_unspent_limit_loss_from_the_hub");
+    let server = Server::start().await;
+    let reset_secs = chrono::Utc::now().timestamp() + 6;
+    let account_id = format!("claude:{HOST_CLAUDE_ACCOUNT}");
+    let ratio = format!(
+        "ah_llm_proxy_account_unspent_limit_loss_ratio_total{{agent=\"claude\",account=\"{HOST_CLAUDE_ACCOUNT}\",window=\"weekly\",cause=\"expired\"}}"
+    );
+    let ended = format!(
+        "ah_llm_proxy_account_windows_ended_total{{agent=\"claude\",account=\"{HOST_CLAUDE_ACCOUNT}\",window=\"weekly\",outcome=\"loss\"}}"
+    );
+    let reads_ok = "ah_llm_proxy_loss_history_reads_total{result=\"ok\"}".to_string();
+    let reads_failed = "ah_llm_proxy_loss_history_reads_total{result=\"failed\"}".to_string();
+
+    let mut proxies = Vec::new();
+    for (name, scopes) in [
+        (
+            "reader",
+            &["account-limits:write", "account-limits:read"][..],
+        ),
+        ("writer", &["account-limits:write"][..]),
+    ] {
+        proxies.push((
+            name,
+            WeeklyProxy::start(&server, name, scopes, reset_secs, &mut log).await,
+        ));
+    }
+
+    wait_for_the_reset(&server, &account_id, reset_secs, &mut log).await;
+
+    for (name, weekly) in &proxies {
+        // `ok` for the reader and `failed` for the writer, whose read the hub
+        // refuses.
         let settled = if *name == "reader" {
             &reads_ok
         } else {
             &reads_failed
         };
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        let text = loop {
-            let response = fetch(proxy.addr(), ca_pem, &request).await;
-            assert_eq!(
-                response.status,
-                200,
-                "{name} metrics: {}",
-                response.body_text()
-            );
-            let text = response.body_text();
-            if sample(&text, settled).is_some_and(|reads| reads >= 1.0) {
-                break text;
-            }
-            if std::time::Instant::now() > deadline {
-                log.fail(format!("{name}: no {settled} after 30 s:\n{text}"));
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        };
-        log.line(format!("{name} metrics:\n{text}"));
+        let text = weekly.settled_metrics(name, settled, &mut log).await;
         log.check(
             // A sample line, not the family's HELP or TYPE line.
             sample(&text, "ah_llm_proxy_loss_last_refresh_timestamp_seconds").is_some()
@@ -1272,4 +1307,91 @@ async fn serve_remote_exports_the_unspent_limit_loss_from_the_hub() {
             }
         }
     }
+}
+
+/// LOSS-T-31 (`specs/Loss-Metrics.md`; milestone LSM9), the wiring: the real
+/// `serve-remote` reads the standing records of its own registry. Its account
+/// serves one response whose weekly window stands at 40%, is then disabled
+/// through the registry's write path (`set_standing`) before the window resets,
+/// and `/metrics` counts the window as unreachable and no loss. LOSS-T-19 above
+/// is the vacuity guard: the same window of an account with no record is a loss
+/// of 0.60.
+///
+/// Mocks: the simulated provider, as in LOSS-T-19.
+#[tokio::test]
+async fn serve_remote_reads_the_recorded_standing() {
+    use ah_credentials::standing::{StandingChange, StandingSource, StandingState, set_standing};
+    let mut log = TestLog::new("serve_remote_reads_the_recorded_standing");
+    let server = Server::start().await;
+    let reset_secs = chrono::Utc::now().timestamp() + 20;
+    let account_id = format!("claude:{HOST_CLAUDE_ACCOUNT}");
+    let weekly = WeeklyProxy::start(
+        &server,
+        "standing",
+        &["account-limits:write", "account-limits:read"],
+        reset_secs,
+        &mut log,
+    )
+    .await;
+
+    let config = ah_credentials::CredentialsConfig {
+        storage_path: Some(weekly.setup.credentials_dir.clone()),
+        ..Default::default()
+    };
+    let disabled_ms = chrono::Utc::now().timestamp_millis();
+    let write = set_standing(
+        &config,
+        HOST_CLAUDE_ACCOUNT,
+        ah_credentials::AgentSoftware::Claude,
+        StandingChange {
+            state: StandingState::Disabled,
+            detail: String::new(),
+            source: StandingSource::Operator,
+            actor: "device-a/operator".to_string(),
+        },
+        disabled_ms,
+    )
+    .await
+    .expect("disable the account");
+    // Vacuity guard: the record is written, and it began before the reset.
+    assert!(write.changed, "{write:?}");
+    assert!(
+        disabled_ms < reset_secs * 1000,
+        "the window reset before the account was disabled"
+    );
+    wait_for_the_reset(&server, &account_id, reset_secs, &mut log).await;
+
+    let text = weekly
+        .settled_metrics(
+            "standing",
+            "ah_llm_proxy_loss_history_reads_total{result=\"ok\"}",
+            &mut log,
+        )
+        .await;
+    let ended = |outcome: &str| {
+        sample(
+            &text,
+            &format!(
+                "ah_llm_proxy_account_windows_ended_total{{agent=\"claude\",account=\"{HOST_CLAUDE_ACCOUNT}\",window=\"weekly\",outcome=\"{outcome}\"}}"
+            ),
+        )
+    };
+    let (unreachable, lost) = (ended("unreachable"), ended("loss"));
+    log.check(
+        unreachable == Some(1.0) && lost == Some(0.0),
+        format!("the window is unreachable: {unreachable:?}, not lost: {lost:?}"),
+    );
+    log.check(
+        !has_nonzero_samples(&text, "ah_llm_proxy_account_unspent_limit_loss_ratio_total"),
+        "a disabled account's window adds no loss",
+    );
+    // The host's other accounts have no history at the hub.
+    let failed = sample(
+        &text,
+        "ah_llm_proxy_loss_history_reads_total{result=\"failed\"}",
+    );
+    log.check(
+        failed == Some(0.0),
+        format!("no history is not a failed read: {failed:?}"),
+    );
 }

@@ -155,6 +155,15 @@ pub struct LlmProxyConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_max_bytes: Option<std::num::NonZeroU64>,
 
+    /// The cap, in bytes, on every session's local capture directory under
+    /// the root together (LRC-AREQ9); past it each launch removes the oldest
+    /// closed sessions' directories first, each logged, and never a live
+    /// one. At least 1; 10 GiB when unset.
+    ///
+    /// Key: `llm-proxy.capture-total-max-bytes`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_total_max_bytes: Option<std::num::NonZeroU64>,
+
     /// How many days a closed session's local capture directory is kept
     /// after its last write; the next launch removes it (LRC-AREQ8). At
     /// least 1; 30 when unset.
@@ -814,16 +823,22 @@ mod tests {
         assert_eq!(defaults.capture_dir, None);
         assert_eq!(defaults.capture_max_bytes, None, "2 GiB applies when unset");
         assert_eq!(
+            defaults.capture_total_max_bytes, None,
+            "10 GiB applies when unset"
+        );
+        assert_eq!(
             defaults.capture_retention_days, None,
             "30 days apply when unset"
         );
         assert!(!defaults.request_fixtures, "no request bodies by default");
 
         let text = "[llm-proxy]\ncapture-dir = \"/srv/capture\"\ncapture-max-bytes = 1048576\n\
-                    capture-retention-days = 7\nrequest-fixtures = true\n";
+                    capture-total-max-bytes = 8388608\ncapture-retention-days = 7\n\
+                    request-fixtures = true\n";
         let set = section(text).expect("valid").expect("present");
         assert_eq!(set.capture_dir.as_deref(), Some("/srv/capture"));
         assert_eq!(set.capture_max_bytes.map(u64::from), Some(1_048_576));
+        assert_eq!(set.capture_total_max_bytes.map(u64::from), Some(8_388_608));
         assert_eq!(set.capture_retention_days.map(u32::from), Some(7));
         assert!(set.request_fixtures);
         assert!(schema_accepts(text), "the schema accepts every key");
@@ -835,6 +850,8 @@ mod tests {
 
         for refused in [
             "[llm-proxy]\ncapture-max-bytes = 0\n",
+            "[llm-proxy]\ncapture-total-max-bytes = 0\n",
+            "[llm-proxy]\ncapture-total-max-bytes = \"10GiB\"\n",
             "[llm-proxy]\ncapture-retention-days = 0\n",
             "[llm-proxy]\nrequest-fixtures = \"yes\"\n",
             "[llm-proxy]\ncapture-max-bytes = \"2GiB\"\n",
@@ -916,6 +933,7 @@ mod tests {
             usage_retention_days: None,
             capture_dir: None,
             capture_max_bytes: None,
+            capture_total_max_bytes: None,
             capture_retention_days: None,
             request_fixtures: false,
             direct_agents: Vec::new(),

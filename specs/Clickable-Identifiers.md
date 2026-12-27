@@ -674,6 +674,12 @@ kind a command changes no other. The command runs in a view opened through the
 reaches an editor server (`nvim --server … --remote`, `emacsclient`, `code -g`) opens in an existing
 editor instance, and falls back to the default placement when none is reachable.
 
+Editor paths are always passed as file operands. `{file}` expands to `./<path>` for a relative path
+that does not already start with `./` or `../`, and to the path as it is otherwise, in every file
+command, a configured one included, so no file name is read as an option or a `+` command. The path itself is inserted unchanged: a name
+ending in `:` or `+`, or containing a placeholder's spelling, reaches the command as it is. The
+default file command for `vim` and `nvim` also puts `--` before the path.
+
 Backend selection honors the `terminal-multiplexer` key (`tmux` | `zellij` | `ah` | …;
 [Configuration.md](Configuration.md)). When Agent Harbor was launched under an external multiplexer,
 that multiplexer is used regardless of the key, so views land in the user's real session. The outer

@@ -1,0 +1,58 @@
+#+TITLE: The fleet balance records =quota_expired= waste for a disabled account's window, and keeps a row that a later scan judges otherwise
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-24
+  :observed_in: the sources at milestone LSM9 (in =milestones/2026-11-15-Loss-Metrics.milestones.org=), by reading; not reproduced
+  :area: =crates/ah-rest-server/src/fleet_balance/history.rs= (=record_quota_expired=, =QuotaExpired::waste_row=), =crates/ah-local-db/src/fleet_balance_history.rs= (=record_waste=)
+  :END:
+
+* Observed
+
+  - =record_quota_expired= runs the rollover detector (=detect_windows=) over
+    the hub's limit history with =NoStandingSource= and no fault spans. Every
+    window the detector then judges a =loss= becomes a =quota_expired= waste
+    row. The unspent quota of an account disabled with a recorded reason is
+    therefore recorded as waste, where the loss metrics call the same window
+    =unreachable= (LOSS-INV5 of =specs/Loss-Metrics.md=).
+  - =record_waste= inserts with =ON CONFLICT (org_id, kind, dedupe_key) DO
+    NOTHING=, and nothing updates or withdraws a row; only the retention
+    (400 days by default) removes it. The detector never changes a window it has
+    reported while the stored history stays the same (LOSS-AREQ1), but that
+    history changes: a device uploads readings late, and the hub thins them
+    after 48 hours. A scan over the changed history can judge a recorded
+    loss otherwise, for example as =limited= when the late reading is a limit;
+    the row stays.
+  - The dedupe key holds the reset to the millisecond, while the detector takes
+    resets up to five minutes apart for one window and reports the last
+    one read. A window that a changed history gives a reset some seconds away
+    is a second row.
+
+* Expected
+
+  - The scan reads the accounts' standing records, which the hub stores, and
+    records no waste for a window of an account that was not in good standing
+    at its end.
+  - A row whose window a later scan judges otherwise is corrected or removed;
+    one window has at most one row, whatever the reset's jitter.
+  - Tests cover the three cases against the real store.
+
+* Evidence
+
+  - Read from the sources: the module documentation of
+    =fleet_balance/history.rs= already states the first point for a suspended
+    account ("The hub has no account-health records, so the detector gets no
+    account-fault spans and no standing") and calls =quota_expired= an upper
+    bound. The standing records are since kept in the hub's database
+    (=account_standings=, =crates/ah-domain-types/src/account_standing.rs=).
+
+* Related
+
+  - =specs/Loss-Metrics.md= LOSS-AREQ1 ("One window stands at a time"),
+    LOSS-AREQ7, LOSS-INV5, LD-14 and LD-15.
+
+* Notes
+
+  - The proxy's exporter had the same two faults; LSM9 gives it the registry's
+    standing records and a ledger with one outcome per window.

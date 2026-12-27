@@ -309,6 +309,16 @@ mutations are additionally encrypted and queued for sync.
   ciphertext, wrapping blobs, public keys, and membership metadata, and may be
   malicious. It must not be able to decrypt any secret, nor forge a credential
   that a client will accept as authentic.
+- **Hosted login mail.** A hosted login mailbox
+  ([Email-Login-Link-Forwarding.md](Email-Login-Link-Forwarding.md)) runs in an
+  AgentHarborOS instance in a confidential VM
+  ([Sensitive-Store-Key-Custody.md § An AgentHarborOS confidential VM as holder](Sensitive-Store-Key-Custody.md#an-agentharboros-confidential-vm-as-holder)).
+  The instance receives the provider's mail itself, so the sign-in link or code
+  exists in the clear only inside it, and it seals each message on arrival to
+  the mailbox owner's public key. The platform's operators and the cloud host
+  cannot read it, and the owner's client verifies the instance's attestation
+  against the published measurement log before registering the mailbox. The
+  claim above therefore holds for login mail too.
 - **Network attacker.** Defeated by TLS plus the E2E layer; the E2E layer is the
   real boundary.
 - **Lost device / removed team member.** A removed member retains any plaintext
@@ -461,8 +471,9 @@ the UMK wrapped to its public key:
   keys, and the revoking device rotates the vault so that the revoked device,
   which may have cached the UMK, every personal DEK and the identity private
   keys, can decrypt nothing written afterwards and sign nothing accepted:
-  - a new UMK, wrapped to the remaining devices and to every recovery path
-    (recovery key, org escrow); the wraps of the old UMK are deleted;
+  - a new UMK, wrapped to the remaining devices and to the recovery key; the
+    wraps of the old UMK are deleted (organizational escrow holds Team Keys,
+    not the UMK, so it needs no new wrap);
   - every personal secret re-encrypted under a fresh DEK (re-wrapping the old
     DEK is not enough, since the revoked device may hold it);
   - new X25519 and Ed25519 identity keypairs, published as the user's keys, with
@@ -485,10 +496,15 @@ All recovery paths preserve zero-knowledge — none let the server decrypt:
   _n_ shares with threshold _k_ (Shamir Secret Sharing); shares are encrypted to
   trusted contacts' public keys. Any _k_ reconstruct; no single custodian learns
   anything.
-- **Organizational escrow (opt-in policy).** For teams, the UMK may additionally
-  be wrapped to an **org recovery public key** so an admin can re-grant access.
-  This _changes the trust model_ (the admin becomes a decryption path) and is
-  therefore opt-in per org policy and surfaced explicitly.
+- **Organizational escrow (opt-in, per organization).** A user may wrap the
+  Team Keys they hold in an organization's teams to that organization's **org
+  recovery public key**, so its admin can re-grant access to those teams.
+  Escrow never wraps the UMK, the user's identity private keys or personal
+  objects, and one organization's escrow reaches no other organization's Team
+  Keys. The admin becomes a decryption path for that organization's team
+  secrets only, which `ah credentials recovery org-escrow-enable` states when it
+  asks for consent. When an escrowed Team Key rotates, the member who rotates it
+  wraps the new key to the same org recovery public key.
 
 ## Team Sharing Model
 
@@ -656,9 +672,15 @@ directory entries (the members and refresher of a sharing team) and team
 objects (the versioned ciphertext shared with a team). Each record
 has exactly one of the two owner kinds this spec defines: **a user** (the
 personal vault) or **an organization** (a vault inside an org, whose team
-directory belongs to a team in that org). The bearer token selects the vault:
-a token with no organization claim reaches the caller's personal vault, a
-token scoped to an organization reaches that organization's vault.
+directory belongs to a team in that org). A vault request names its vault in
+the path: `/api/v1/vault/personal/…` or `/api/v1/vault/orgs/{org_id}/…`. The
+server resolves an organization against the caller's live `org_members` row
+and that organization's `access_epoch` before it signs the transaction; a
+caller who is not an active member is refused, and no request falls back to
+the personal vault. No token claim selects the vault, so one token serves every
+vault its holder may reach. Not yet: the vault-sync client and server routes
+still select the vault by a token claim (gap:
+`issues/2026-11-29-hosted-vault-storage-selects-the-vault-by-an-organization-claim-that-the-normative-identity-contract-says-no-human-token-carries.org`).
 
 **Storage.** Each kind of
 record is stored in **two relation families**, split by owner kind, and no row
@@ -711,10 +733,10 @@ organization relations as class R, the personal relations as class S
 refuses to start when it drifts.
 
 **Request transaction.** `ah-vault-sync` runs each request in one transaction
-signed for its scope (`begin_vault_tx`). For an organization token the
-membership guard runs first, inside that transaction: the caller needs an
+signed for its scope (`begin_vault_tx`). For a request under
+`/api/v1/vault/orgs/{org_id}/` the membership guard runs first, inside that transaction: the caller needs an
 **active** membership in an **active** organization, so a removed member's
-unexpired token is refused (`403`). Each audit row commits with the request's
+unexpired token is refused (`403`) for that organization's vault. Each audit row commits with the request's
 transaction
 ([Audit in the request transaction](Hosted-Tenant-Isolation.md#audit-in-the-request-transaction)):
 an organization-vault event's `audit_events` row is inserted inside it, and a

@@ -1,0 +1,80 @@
+#+TITLE: Next never opens the task's page of an inbox request that names no session, so its form is out of reach from the inbox
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-26
+  :observed_in: agent-harbor @ b2afeb3367
+  :area: webui/app/src/lib/inbox-page-path.ts (inboxItemHref), webui/app/src/pages/inbox/InboxCardBody.tsx (SessionlessBody), js-libs/rest-client/src/types.ts (InboxItem), crates/ah-tui/src/view_model/agents_selector_model.rs (inbox_next), crates/ah-cli/src/inbox_cmd.rs (item_session)
+  :kind: missing-wiring
+  :severity: medium
+  :source: review of the status marks of milestone MQ3
+  :owner: AH Manager Questions, MQ3
+  :spec: specs/Inbox-Prioritization.md § "How the server serves it" and its rule for Next; specs/Agent-Feedback.md § "1. Create the request"
+  :END:
+
+* Observed
+
+  A feedback request the server raises outside a session (a human-response
+  wait's) is listed by =GET /api/v1/inbox= as =feedback:<requestId>=, with
+  =taskId= and =taskTitle= and no =session=. The task's page draws the
+  request's form for a task with no session. No client leads from the item to
+  that page:
+
+  - WebUI: =inboxItemHref= sends an item to =/tasks/<id>= only when it has a
+    =session=, and a note to the Notes page. Every other item goes to
+    =/inbox?item=<key>=. For this kind that page shows a summary without a
+    form (=SessionlessBody=), and the card's title and its "Open session"
+    button lead back to the same page. Next and Prev use this function too. The
+    client's =InboxItem= type has no =taskId= or =taskTitle=.
+  - TUI: =inbox_next= passes over every item that has no session, so Next
+    never stops at the request.
+  - CLI: =ah inbox answer= refuses the item, because it "belongs to no
+    session".
+
+  So the inbox leads to no place where the request can be answered. The answer
+  still works on the task's page itself and through
+  =ah feedback respond <id> --task <taskId>=. The message on the channel the
+  task came from links to that page.
+
+* Expected
+
+  [[file:../specs/Inbox-Prioritization.md][Inbox-Prioritization.md]]
+  § "How the server serves it": "*Next* opens it on its task's page, where the
+  parts that need a session (the activity feed, the instructions composer, the
+  terminal) are empty or absent and its form works as usual."
+  [[file:../specs/Agent-Feedback.md][Agent-Feedback.md]]
+  § "1. Create the request": "It is listed and answered like any other, and
+  opens on its task's page."
+
+  [[file:../specs/CLI/inbox.md][CLI/inbox.md]] is less clear: =answer= "takes
+  a =blocked_question= or an =async_feedback= item", but the command's
+  ={sessionId}= "is the item's session", and "An item that names none cannot
+  be answered or approved by the command and is refused". "None" can mean the
+  request or the session, so it is open whether =answer= must take an
+  =async_feedback= item that has no session.
+
+* Evidence
+
+  Read at =b2afeb3367=, not run. =inbox-page-path.test.ts= covers a session's
+  item and notes only. =task-details-sessionless-task.test.tsx= mounts the
+  task's page directly, so it proves the page and not the way to it. No test of
+  =ah inbox= lists an =async_feedback= item. Searched =issues/= for the words
+  session-less, "no session" and "task's page": no record of this gap.
+
+* Related
+
+  None found: =issues/= was searched as described under Evidence.
+
+* Resolution criteria
+
+  - In the WebUI, Next, Prev and the card's title open =/tasks/<taskId>= for a
+    local item with a =taskId= and no =session=, and the same page under
+    =serverOrigin= for a connected server's item (Inbox-Prioritization.md § "A
+    fleet's inbox through the local daemon"). A test starts from the inbox and
+    answers the request on the page it reaches.
+  - Next pressed on that page goes on to the following item.
+  - The TUI's Next reaches the item. Where the TUI has no page for a task with
+    no session, it says where to answer.
+  - =ah inbox answer= either answers the item or names the page that does.
+    Which one is an open question to the operator; CLI/inbox.md then says so.

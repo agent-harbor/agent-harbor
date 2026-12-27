@@ -1,0 +1,58 @@
+#+TITLE: A sink that is asked to retract while its receipt is stored does not learn which message to take back
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-26
+  :observed_in: agent-harbor agents @ 309e39e2b06, found by reading the code; not reproduced
+  :area: crates/ah-notification-routing/src/router.rs (retract_siblings, retract_open_notification, retract_by_correlation)
+  :END:
+
+* Observed
+
+  When a notification is answered or withdrawn, the router reads its
+  deliveries, moves each open one to =superseded= and passes the row it
+  read earlier to =Sink::retract=. A sink that is still delivering at that
+  moment stores its receipt, =external_ref=, on its own. If that happens
+  after the router's read and before the move to =superseded=, the row
+  handed to the sink has no =external_ref= although the store holds one.
+
+  The Screen, Push, chat-session and agent-session sinks find the message
+  they sent through =external_ref=. Without it they return =Ok= and do
+  nothing. The message stays visible, for example a ring that somebody has
+  answered on another device, until it expires or the person dismisses it.
+  What the same window does to the stored states is the subject of the
+  record below.
+
+* Expected
+
+  specs/Notification-Routing.md § "Retraction semantics": the router calls
+  =Sink::retract= for each sibling that is not yet terminal; a =Screen=
+  delivery is retracted by a =retracted= event on the client's stream and a
+  Web Push delivery by a =retract= push with the same =tag=. A message that
+  was sent is taken back also when its receipt was stored a moment ago.
+
+* Evidence
+
+  At 309e39e2b06, in =crates/ah-notification-routing/src=:
+
+  - =router.rs:986=, =:1366= and =:861= read the deliveries; =:1008=,
+    =:1379= and =:877= pass the same rows to =sink.retract(&d)= after the
+    state was written.
+  - =router.rs:480=, =:759= and =:950= store the receipt after
+    =sink.deliver= returned, in another task or process.
+  - =sinks/screen.rs:250= and =sinks/push/mod.rs:408= return =Ok(())= when
+    =external_ref= is absent; =sinks/chat_session.rs:192= and
+    =sinks/agent_session.rs:214= read it the same way.
+
+* Suggested direction
+
+  Read the delivery again after it was moved to =superseded= and pass that
+  row to the sink. A receipt stored later still needs the other half: the
+  code that stores it sees that the delivery is superseded and asks the
+  sink to retract then.
+
+* Related
+
+  - issues/2026-11-29-an-acknowledgement-before-or-during-a-notifications-delivery-is-lost.org
+    (the same window, for the delivery's state).

@@ -1,0 +1,117 @@
+#+TITLE: fleet_remedy_store_sqlite times out because its refused insert waits out SQLite's busy timeout behind the test's own open write transaction
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ ee1b05e836
+  :area: crates/ah-local-db/tests/fleet_remedies.rs
+  :kind: divergence
+  :severity: medium
+  :source: a run of the test alone on plain agents, 2026-12-25
+  :END:
+
+* Observed
+
+  Run alone, three times in a row, on a clean checkout of =agents= at
+  ee1b05e8365ba9fe70d8be13ac5ca62cbcea4f64 (no other change, no submodule edits),
+  on Linux, =fleet_remedies::fleet_remedy_store_sqlite= was terminated at the
+  60 s limit of nextest's =default= profile every time. Run 1:
+
+  #+begin_example
+          SLOW [> 30.000s] (───) ah-local-db::fleet_remedies fleet_remedy_store_sqlite
+   TERMINATING [> 60.000s] (───) ah-local-db::fleet_remedies fleet_remedy_store_sqlite
+       TIMEOUT [  60.006s] (1/1) ah-local-db::fleet_remedies fleet_remedy_store_sqlite
+    stdout ───
+
+      running 1 test
+
+      (test timed out)
+
+       Summary [  60.055s] 1 test run: 0 passed, 1 timed out, 1 skipped
+  #+end_example
+
+  Runs 2 and 3:
+
+  #+begin_example
+       TIMEOUT [  60.010s] (1/1) ah-local-db::fleet_remedies fleet_remedy_store_sqlite
+       Summary [  60.057s] 1 test run: 0 passed, 1 timed out, 1 skipped
+       TIMEOUT [  60.007s] (1/1) ah-local-db::fleet_remedies fleet_remedy_store_sqlite
+       Summary [  60.047s] 1 test run: 0 passed, 1 timed out, 1 skipped
+  #+end_example
+
+  The timeout was first seen on a branch based on 6b20250a40. Between that commit
+  and ee1b05e836, four commits touch files that mention the fleet remedies
+  (59ec8ad0ce, 02f411e9e7, 050642d095, b2afeb3367). All four change only the
+  shared =crates/ah-local-db/src/lib.rs= and the migration checksum manifest.
+  None of them touches the test, =crates/ah-local-db/src/fleet_remedies.rs= or the
+  fleet-remedy migrations, and the test file is unchanged since 9d26c729e9, which
+  added it. The timeout is therefore not caused by any branch.
+
+* Expected
+
+  The test's own contract (=crates/ah-local-db/tests/fleet_remedies.rs=, module
+  documentation): "Every test runs against the real migrated schema, on a SQLite
+  file and on PostgreSQL." The assertion in question is
+  =assert!(... .is_err(), "an empty org_id is refused")=. It is meant to show that
+  the schema refuses the row (=CHECK (length(org_id) > 0)= in
+  =crates/ah-local-db/migrations/20261211140000_fleet_remedies.up.sql=), and to do
+  so at once.
+
+* Evidence
+
+  Measured: the three runs above, with
+  =scripts/run-test-suite.sh cargo nextest run --locked --no-fail-fast -p ah-local-db --test fleet_remedies -E 'test(=fleet_remedy_store_sqlite)'=,
+  on a clean clone at the commit named in =:observed_in:=.
+
+  The cause below is INFERRED from reading the test, the pool defaults and the
+  connection pragmas at =ee1b05e836=. It is supported by a SQLite probe, but the
+  Rust test was not instrumented. The PostgreSQL variant was not run: the filter
+  selected only the SQLite test, and the summary's "1 skipped" is
+  =fleet_remedy_store_postgres=.
+
+  In =remedies()=, transaction A (=db.pool().begin()=, "transaction A") inserts
+  three rows and stays open. The test then opens a SECOND transaction on another
+  pooled connection (the =refused= block, "In a transaction of its own: a refused
+  statement aborts a PostgreSQL transaction") and inserts a row with an empty
+  =org_id=. On SQLite, A's uncommitted insert holds the database's single write
+  lock. The second connection's INSERT must take that lock before the CHECK is
+  evaluated, so it waits =PRAGMA busy_timeout = 60000=
+  (=crates/ah-local-db/src/connection.rs=, =SQLITE_RUNTIME_CONNECTION_PRAGMAS=). The
+  pool allows ten connections (=PoolConfig::default=), so the second transaction
+  does get its own connection. The 60 s wait equals the limit the runs hit.
+
+  A probe with Python's sqlite3 (SQLite 3.51.2, WAL, busy_timeout 2000 ms) shows
+  the mechanism:
+
+  #+begin_example
+  with A open: error after 2.00s: database is locked
+  control, A committed: error after 0.00s: CHECK constraint failed: org <> ''
+  #+end_example
+
+  So when the wait does end, the assertion still passes for the wrong reason: the
+  error is a lock timeout ("database is locked"), not the schema's refusal. The
+  =is_err()= check does not tell the two apart. On PostgreSQL the second
+  transaction's insert should be refused by the constraint at once, because row
+  locks do not block an insert of a different row (read, not run).
+
+* Suggested direction
+
+  On SQLite, run the refused insert where it cannot wait on A. That means either
+  after =tx.commit()= of A, or inside A under a savepoint, which aborts the
+  statement and not the transaction on both engines (=SAVEPOINT= /
+  =ROLLBACK TO SAVEPOINT=). Then assert the error IS the constraint violation (the
+  database error's kind or code), not merely an error, so a lock timeout can no
+  longer satisfy it. The regression test is this test itself: it must finish well
+  under the limit on SQLite, and the refusal assertion must fail if the CHECK is
+  removed from the migration. That is the control. Lowering =busy_timeout= or
+  raising the nextest limit would hide the wait and keep the vacuous assertion, so
+  neither is a fix.
+
+* Related
+
+  No existing record. At =ee1b05e836=, no file in =issues/= names =fleet_remed= in
+  its filename or its contents, and no deleted issue in the history did.
+  =issues/2026-11-09-a-workspace-delete-racing-another-sqlite-writer-answers-500-database-is-locked.org=
+  involves the same SQLite single-writer wait in different code (a REST handler),
+  so it is related, not a duplicate.

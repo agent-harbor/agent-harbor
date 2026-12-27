@@ -13,6 +13,28 @@ variable "name" {
   }
 }
 
+variable "existing_data_volume_id" {
+  type        = string
+  default     = ""
+  description = "Recovery: the ID (a UUID, the data_volume output) of a retained data volume to attach instead of creating one. It must be detached and in region; the module checks both before it creates the Droplet."
+  validation {
+    condition     = can(regex("^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$", var.existing_data_volume_id))
+    error_message = "existing_data_volume_id is a DigitalOcean volume ID (a UUID) or empty."
+  }
+}
+
+# DigitalOcean's volume data source finds a volume by name (and region) only,
+# so the region check of existing_data_volume_id needs the volume's name too.
+variable "existing_data_volume_name" {
+  type        = string
+  default     = ""
+  description = "Recovery: the name of the volume existing_data_volume_id names, when it is not <name>-data (the name this module gives its volume). Ignored without existing_data_volume_id."
+  validation {
+    condition     = can(regex("^([a-z0-9][a-z0-9-]{0,63})?$", var.existing_data_volume_name))
+    error_message = "existing_data_volume_name is a DigitalOcean volume name (lowercase letters, digits and dashes, at most 64) or empty."
+  }
+}
+
 variable "region" {
   type        = string
   default     = "nyc3"

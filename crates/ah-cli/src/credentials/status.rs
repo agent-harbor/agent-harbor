@@ -326,6 +326,9 @@ async fn run_daemon_view(
     // Held logins (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure behaviour of held
     // logins): their state comes from this host's registry, not the daemon.
     let held = HeldCells::load(credentials).await;
+    if let Some(note) = held.registry_note() {
+        eprintln!("{note}");
+    }
     let printer = Printer::new(&options, held, selection.is_some(), None);
     let mut interrupt = Interrupt::install()?;
     let mut out = std::io::stdout();
@@ -418,6 +421,9 @@ async fn run_hub_view(
     }
     let query = options.query();
     let held = HeldCells::load(credentials).await;
+    if let Some(note) = held.registry_note() {
+        eprintln!("{note}");
+    }
     let printer = Printer::new(
         &options,
         held,
@@ -2473,9 +2479,7 @@ where
     F: Fn(String, ah_rest_api_contract::AccountLimitHistoryQuery) -> Fut,
     Fut: std::future::Future<Output = Result<ah_rest_api_contract::AccountLimitHistory>>,
 {
-    use ah_credentials::unspent_loss::{
-        FixedClock, NoStandingSource, WindowHistory, last_ended_window,
-    };
+    use ah_credentials::unspent_loss::{FixedClock, Outcome, WindowHistory, last_ended_window};
     use futures_util::StreamExt as _;
     let query = ah_rest_api_contract::AccountLimitHistoryQuery {
         window_kind: Some("weekly".to_string()),
@@ -2484,6 +2488,7 @@ where
         ..Default::default()
     };
     let clock = FixedClock::new(now_ms);
+    let standings = held.recorded_standings();
     let answers: Vec<_> =
         futures_util::stream::iter(list.accounts.iter().map(|a| a.account_id.clone()))
             .map(|id| {
@@ -2506,8 +2511,16 @@ where
             continue;
         };
         window.faults = held.fault_spans(&id, now_ms);
-        if let Ok(Some(ended)) = last_ended_window(&window, &NoStandingSource, &clock) {
-            cells.insert(id, ended.describe());
+        if let Ok(Some(ended)) = last_ended_window(&window, &standings, &clock) {
+            let cell = match (ended.outcome, ended.unspent) {
+                // Without the registry nobody can say that the quota was
+                // reachable, so the window is not called lost.
+                (Outcome::Loss, Some(unspent)) if held.registry_error.is_some() => {
+                    format!("{:.0}% unspent, standing unknown", unspent * 100.0)
+                }
+                _ => ended.describe(),
+            };
+            cells.insert(id, cell);
         }
     }
     cells
@@ -2545,6 +2558,9 @@ pub struct HeldCells {
     /// account id (`specs/Account-Onboarding.md` § Shown; `MAS-AREQ8`): the
     /// default (`active`) for an account that has none.
     standings: std::collections::BTreeMap<String, ah_credentials::standing::AccountStanding>,
+    /// Why this host's registry could not be read, when it could not: the
+    /// standings are then unknown, not `active`.
+    registry_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2595,13 +2611,17 @@ impl HeldCells {
             .and_then(|dir| ah_credentials::account_admissions::read_account_admissions(&dir))
             .map(|file| file.accounts)
             .unwrap_or_default();
-        let Ok(registry) = ah_credentials::storage::load_registry(credentials).await else {
-            return Self {
-                health,
-                bindings,
-                admissions,
-                ..Self::default()
-            };
+        let registry = match ah_credentials::storage::load_registry(credentials).await {
+            Ok(registry) => registry,
+            Err(error) => {
+                return Self {
+                    health,
+                    bindings,
+                    admissions,
+                    registry_error: Some(format!("{error:#}")),
+                    ..Self::default()
+                };
+            }
         };
         let mut cells = std::collections::BTreeMap::new();
         let mut notes = std::collections::BTreeMap::new();
@@ -2663,13 +2683,37 @@ impl HeldCells {
             admissions,
             standings,
             last_windows: Default::default(),
+            registry_error: None,
         }
+    }
+
+    /// The note printed (on stderr, as [`OFFLINE_NOTE`] is) when this host's
+    /// registry could not be read, so that what is missing is not taken for
+    /// "every account is active".
+    fn registry_note(&self) -> Option<String> {
+        self.registry_error.as_ref().map(|error| {
+            format!(
+                "this host's account registry cannot be read, so standings, notes and held logins \
+                 are not shown: {error}"
+            )
+        })
     }
 
     /// The standing record of `account_id`, when this host's registry lists
     /// the account.
     fn standing(&self, account_id: &str) -> Option<&ah_credentials::standing::AccountStanding> {
         self.standings.get(account_id)
+    }
+
+    /// This host's standing records as the loss detector's standing source
+    /// (`specs/Loss-Metrics.md` § Design, "Standing").
+    fn recorded_standings(&self) -> ah_credentials::unspent_loss::RecordedStandings {
+        ah_credentials::unspent_loss::RecordedStandings::new(self.standings.iter().filter_map(
+            |(id, record)| {
+                let (agent, account) = id.split_once(':')?;
+                Some((agent.to_string(), account.to_string(), record.clone()))
+            },
+        ))
     }
 
     /// The AVAILABLE cell of `account_id` (the table's and the single view's):
@@ -6184,5 +6228,91 @@ claude:work-a
         })
         .await;
         assert!(unreadable.is_empty());
+    }
+
+    /// LOSS-AREQ1 (rule D): the last weekly window of an account that was
+    /// disabled before it ended reads as unreachable, not as lost; a record
+    /// that began after the end says nothing about it.
+    #[tokio::test]
+    async fn the_last_weekly_window_of_a_disabled_account_is_unreachable() {
+        use ah_credentials::standing::{AccountStanding, StandingState};
+        let list = AccountLimitsList {
+            now_ms: NOW,
+            accounts: vec![account(vec![window("weekly", "", "fresh")])],
+            sync_status: None,
+            view: None,
+        };
+        let id = list.accounts[0].account_id.clone();
+        let cell = |standing: Option<AccountStanding>| {
+            let (list, id) = (&list, &id);
+            async move {
+                let mut held = HeldCells::default();
+                held.standings.extend(standing.map(|record| (id.clone(), record)));
+                last_window_cells(list, &held, NOW, |_, _| async {
+                    Ok(weekly_history(3 * HOUR, 62.0))
+                })
+                .await
+                .remove(id)
+            }
+        };
+        let disabled_since = |since_ms: i64| {
+            Some(AccountStanding {
+                state: StandingState::Disabled,
+                since_ms,
+                ..AccountStanding::default()
+            })
+        };
+        // Vacuity guard: the same window without a record is a loss.
+        assert_eq!(cell(None).await.as_deref(), Some("38% unspent, lost"));
+        assert_eq!(
+            cell(disabled_since(NOW - DAY)).await.as_deref(),
+            Some("unreachable (disabled)")
+        );
+        assert_eq!(
+            cell(disabled_since(NOW - HOUR)).await.as_deref(),
+            Some("38% unspent, lost")
+        );
+    }
+
+    /// LOSS-AREQ1 (rule D): a registry that cannot be read is said so, and its
+    /// accounts' windows are not called lost.
+    #[tokio::test]
+    async fn an_unreadable_registry_is_shown_and_no_last_window_is_called_lost() {
+        let dir = tempfile::tempdir().expect("a scratch store");
+        let credentials = CredentialsConfig {
+            storage_path: Some(dir.path().to_path_buf()),
+            ..CredentialsConfig::default()
+        };
+        let list = AccountLimitsList {
+            now_ms: NOW,
+            accounts: vec![account(vec![window("weekly", "", "fresh")])],
+            sync_status: None,
+            view: None,
+        };
+        let cell = |held: HeldCells| {
+            let list = &list;
+            async move {
+                last_window_cells(list, &held, NOW, |_, _| async {
+                    Ok(weekly_history(3 * HOUR, 62.0))
+                })
+                .await
+                .remove(&list.accounts[0].account_id)
+            }
+        };
+        // Vacuity guard: a store without a registry is readable and empty.
+        let held = HeldCells::load(&credentials).await;
+        assert_eq!(held.registry_note(), None);
+        assert_eq!(cell(held).await.as_deref(), Some("38% unspent, lost"));
+
+        let registry = credentials.accounts_file().expect("the registry's path");
+        std::fs::create_dir_all(registry.parent().expect("its folder")).expect("create it");
+        std::fs::write(&registry, "not a registry [").expect("write a broken registry");
+        let held = HeldCells::load(&credentials).await;
+        let note = held.registry_note().expect("the note");
+        assert!(note.contains("registry cannot be read"), "{note}");
+        assert_eq!(
+            cell(held).await.as_deref(),
+            Some("38% unspent, standing unknown")
+        );
     }
 }

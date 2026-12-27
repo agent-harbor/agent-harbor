@@ -18,7 +18,10 @@
 //! Consumers: the session viewer's context occupancy (LRC-AREQ3) and cost
 //! (LRC-AREQ2) and the account-limits plan-cost calibration read the ledger.
 
+mod bounds;
+
 pub use ah_llm_cost::live_usage::*;
+pub use bounds::bound_usage_event;
 
 use ah_domain_types::TokenUsage;
 use ah_rest_api_contract::SessionLlmUsageEvent;
@@ -149,6 +152,8 @@ fn request_id_of(captured: &CapturedUsage<'_>, source: UsageSource) -> Vec<u8> {
 /// The usage record of one captured exchange: the one constructor every
 /// producer (the local capture's recorder, the remote proxy) builds the
 /// wire record with, so a record reads the same whichever proxy served it.
+/// The record is within every bound the hub checks ([`bound_usage_event`]);
+/// its token counts are read from the provider's whole object first.
 pub fn usage_event(captured: &CapturedUsage<'_>, source: UsageSource) -> SessionLlmUsageEvent {
     let optional = |bytes: &[u8]| (!bytes.is_empty()).then(|| bytes.to_vec());
     let role = if captured.role.is_empty() {
@@ -157,7 +162,7 @@ pub fn usage_event(captured: &CapturedUsage<'_>, source: UsageSource) -> Session
         captured.role.to_vec()
     };
     let completed_at_ms = captured.completed_at_ns / 1_000_000;
-    SessionLlmUsageEvent {
+    let mut record = SessionLlmUsageEvent {
         request_id: request_id_of(captured, source),
         role,
         model: captured.model.to_vec(),
@@ -181,7 +186,9 @@ pub fn usage_event(captured: &CapturedUsage<'_>, source: UsageSource) -> Session
         // A capture session's number travels on the remote proxy's post item,
         // not in the record it builds here (LRC-AREQ1, "Record numbers").
         number: None,
-    }
+    };
+    bound_usage_event(&mut record);
+    record
 }
 
 /// The usage record of one Claude Code transcript entry (the fallback of

@@ -2802,7 +2802,7 @@ Apple's platform imposes constraints that fundamentally shape the macOS packagin
    extension as a standalone binary.
    ([Apple docs: Installing System Extensions and Drivers](https://developer.apple.com/documentation/systemextensions/installing-system-extensions-and-drivers))
 
-2. **App must be in `/Applications`** — System extension activation only works when the
+2. **App must be in `/Applications`** — FSKit extension enablement only works when the
    host app is installed in `/Applications` (or a subdirectory of it). Running from
    `~/Downloads` or a build directory will fail to register the extension.
 
@@ -3079,7 +3079,9 @@ and it is deleted from the tap. With only the cask left,
 The DMG uses a drag-to-Applications layout (not `.pkg` installer). Rationale:
 
 - FSKit extensions are managed at runtime by the app — no installer actions needed
-- The app registers the extension via the SystemExtensions framework on first launch
+- The extension is an ExtensionKit app extension in `Contents/Extensions/`. It
+  is enabled per user (`ah system enable-extensions`, below), not installed
+  through the SystemExtensions framework
 - This is the same approach used by
   [Tailscale's standalone macOS variant](https://tailscale.com/kb/1065/macos-variants)
 
@@ -3201,10 +3203,8 @@ evaluation fails when the YAML no longer contains that value verbatim.
   why `adapters/macos/xcode/AgentHarborFSKitExtension/build.sh` deliberately
   pins the system Xcode toolchain, which the Nix sandbox does not have. The
   extension is also useless without signing: its
-  `com.apple.developer.fskit.fsmodule` entitlement and the host's
-  `com.apple.developer.system-extension.install` are restricted entitlements
-  that need a Developer ID signature and provisioning profiles, which are
-  secrets. The derivation therefore accepts a separately built and signed
+  `com.apple.developer.fskit.fsmodule` entitlement is restricted and needs a
+  Developer ID signature and a provisioning profile, which are secrets. The derivation therefore accepts a separately built and signed
   extension, `agent-harbor-macos-app.override { fskitExtension = <path to
 AgentHarborFSKitExtension.appex>; }`, places it at `Contents/Extensions/`,
   and keeps its signature out of the ad-hoc pass. Activating it still requires
@@ -3224,12 +3224,13 @@ in the sandbox without a Keychain. Every nested framework, helper app and loose
 Mach-O file (`cli/`, `sandbox-tools/`) is signed before the main executable and
 the resource seal. The main app and the helpers carry only the unrestricted
 entitlements of `entitlements.mac.inherit.plist` (JIT and unsigned executable
-memory). The restricted entitlements of `entitlements.mac.plist` are omitted,
-because AMFI refuses to launch an ad-hoc-signed binary that claims them. The
-hardened runtime is not enabled. An ad-hoc signature is enough on Apple Silicon
-for a bundle that arrives without the quarantine attribute, which is the case
-for a bundle copied out of the Nix store. Gatekeeper rejects it if it is
-downloaded through a browser.
+memory). The app-group entitlement of `entitlements.mac.plist` is omitted: it
+belongs to a Developer ID signature. (`entitlements.mac.plist` claims no
+restricted entitlement; AMFI refuses to launch a binary claiming one that no
+profile authorizes.) The hardened runtime is not enabled. An ad-hoc signature
+is enough on Apple Silicon for a bundle that arrives without the quarantine
+attribute, which is the case for a bundle copied out of the Nix store.
+Gatekeeper rejects it if it is downloaded through a browser.
 
 Developer ID signing and notarization cannot happen in the sandbox, because
 they need the signing key, provisioning profiles and network access to Apple's
@@ -4330,10 +4331,12 @@ Every host that is not NixOS takes this flow ([Installation Method Selection](#i
    - On failure: Print warning with manual install instructions
 
 8. **Enable FSKit extension**
-   - The FSKit extension lives in `Contents/Extensions/` and must be activated
-     via the SystemExtensions framework before it can mount filesystems.
+   - The FSKit extension lives in `Contents/Extensions/` and must be enabled
+     for the user before it can mount filesystems.
    - Execute: `/Applications/Agent Harbor.app/Contents/Resources/cli/ah system enable-extensions`
-   - Does not require `sudo` — SystemExtensions activation is user-scoped.
+     (it writes the per-user FSKit enabled-modules setting and checks the
+     result with `pluginkit`; `crates/agentharborfs/src/modes/fskit_enablement.rs`).
+   - Does not require `sudo` — the setting is user-scoped.
    - On success: Extension registered and active
    - On failure: Print warning with manual activation instructions
      (System Settings → General → Login Items & Extensions)
@@ -5451,7 +5454,12 @@ sign nested bundles and executables first, then the containing bundle. Do **not*
   every nested bundle inside out. rcodesign does not carry a nested bundle's
   existing entitlements over, so each nested bundle with entitlements of its own is
   given them by a scoped `--entitlements-xml-file <bundle-relative path>:<file>`:
-  the FSKit extension and the Background Process bundle.
+  the FSKit extension, the Background Process bundle, the bundled Claude Code, and
+  the four Electron helpers (`Contents/Frameworks/Agent Harbor Helper{, (GPU),
+(Plugin), (Renderer)}.app`), which get `entitlements.mac.inherit.plist`
+  (`allow-jit` and `allow-unsigned-executable-memory`, nothing else): without
+  them their V8 cannot start under the hardened runtime.
+  `tests/macos_release_helper_entitlements_contract_test.py` checks the helpers.
 - **Background Process check**: after that re-sign, and again on the signed DMG,
   `scripts/check-macos-background-process.py` fails the workflow unless
   `Contents/Library/LoginItems/Agent Harbor Background Process.app` exists, its
@@ -5477,14 +5485,27 @@ signing and `rcodesign notary-submit --staple` for notarization. See
 The Electron host app and the FSKit extension each have their own entitlements file.
 The host app entitlements include Electron-specific exceptions for the V8 JavaScript engine.
 
+The host app claims no restricted entitlement (any `com.apple.developer.*` key,
+`keychain-access-groups` or `com.apple.application-identifier`). macOS
+refuses to launch a Developer ID program that claims one unless a provisioning
+profile embedded in its bundle authorizes it, and notarization, `spctl` and
+`codesign --verify` all accept such an app, so the failure would first show on a
+user's Mac. The host needs neither FSKit's entitlement nor
+`system-extension.install`: `fskit.fsmodule` belongs to the extension, and the
+extension is an ExtensionKit app extension in `Contents/Extensions/`, enabled by
+the user, never installed through `OSSystemExtensionRequest`. The release check
+`tests/macos_release_entitlements_contract_test.py` fails when `build-macos`
+names, for any program but the extension, an entitlements file that claims a
+restricted entitlement while the job embeds no profile for it. It reads only the
+files the sign step names, so a nested program signed without a scoped file is
+not covered.
+
 **Host app** (`electron-app/build-resources/entitlements.mac.plist`):
 
 | Entitlement                                              | Purpose                                                               |
 | -------------------------------------------------------- | --------------------------------------------------------------------- |
 | `com.apple.security.cs.allow-jit`                        | JIT compilation for Chromium's V8 engine (Electron requirement)       |
 | `com.apple.security.cs.allow-unsigned-executable-memory` | V8 requires loading unsigned executable memory (Electron requirement) |
-| `com.apple.developer.fskit.fsmodule`                     | Core FSKit filesystem module capability                               |
-| `com.apple.developer.system-extension.install`           | Allows installing/activating the FSKit extension                      |
 | `com.apple.security.application-groups`                  | IPC with extension via `group.com.agentharbor.AgentHarbor`            |
 
 **FSKit extension** (`adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension.entitlements`):
@@ -5534,17 +5555,18 @@ It carries none of the host app's other entitlements: no
 system-extension entitlement and no provisioning profile. Library validation
 stays on, so it loads only the team-signed framework.
 
-The `system-extension.install` entitlement is **restricted** — it requires explicit
-approval from Apple before it can be included in a Developer ID provisioning profile.
-The `fskit.fsmodule` entitlement may also require approval (FSKit is new as of
-macOS 15.4). See M9 in [../milestones/Packaging.plan.org](../milestones/Packaging.plan.org) for the approval
+The extension's `fskit.fsmodule` entitlement is restricted: the extension's
+Developer ID provisioning profile must authorize it, and it may require approval
+from Apple (FSKit is new as of macOS 15.4). See M9 in [../milestones/Packaging.plan.org](../milestones/Packaging.plan.org) for the approval
 process.
 
 **Electron build signing architecture (inside-out, per Apple TN2206):**
 
 electron-builder uses `entitlementsInherit` (set to a separate
 `entitlements.mac.inherit.plist` with only JIT + unsigned-executable-memory) for
-Electron helper processes (Renderer, GPU, Plugin). The FSKit extension requires
+Electron helper processes (Renderer, GPU, Plugin) when it signs. The release
+does not sign with electron-builder: its single rcodesign re-sign gives the
+helpers that file itself (see "One re-sign of the whole app"). The FSKit extension requires
 different entitlements (`app-sandbox` + `fskit.fsmodule`) that are incompatible with
 the helper entitlements — so it must be signed separately.
 
@@ -6089,7 +6111,7 @@ the post-build check stay, so the runtime keeps a known source.
 | `scripts/collect-electron-artifacts.sh`                       | Copies one AppImage, `.deb` and `.rpm` of an architecture into the release   |
 | `scripts/electron-builder-windows-toolsets.sh`                | Points electron-builder's Windows toolsets at the realized packages          |
 | `electron-app/scripts/check-build-outputs.mjs`                | The list of run-time outputs the windows load, and the check of it           |
-| `electron-app/build-resources/entitlements.mac.plist`         | macOS host app entitlements (Electron + FSKit + system-extension)            |
+| `electron-app/build-resources/entitlements.mac.plist`         | macOS host app entitlements (Electron + app group)                           |
 | `electron-app/build-resources/entitlements.mac.inherit.plist` | Electron helper entitlements (JIT + unsigned-memory only)                    |
 | `electron-app/src/main/ah-webui-subprocess.ts`                | Runtime `ah` binary resolution                                               |
 | `nix/packages.nix`                                            | Package derivations, composition, portable/musl builds, sandbox-tools        |

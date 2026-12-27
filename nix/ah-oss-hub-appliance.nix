@@ -177,6 +177,20 @@ in
     # `ah-data` label starts as soon as it has formatted the volume. Started any
     # earlier, this unit finds the label too and mounts the volume a second
     # time on top of systemd's own mount (observed: two stacked mounts).
+    #
+    # There is one mounter here: the script never mounts the device when the
+    # image has a mount unit for the volume (it has, `fileSystems` above); it
+    # starts that unit, which waits for systemd's fsck of the label and joins a
+    # mount already under way, and it moves cloud-init's payload onto the
+    # volume only once the volume is mounted, reading the hidden root copy
+    # through a bind mount of `/`. Ordering this unit after the fsck or the
+    # mount is not needed and not possible statically (the label, and with it
+    # the fsck and mount jobs, may not exist until cloud-init or this script
+    # formats the volume). Two races it used to lose are gone with it: a
+    # staging mount of the device refused while the fsck held it ("Can't open
+    # blockdev"), and the payload hidden by systemd's mount between the
+    # script's check and its copy
+    # (issues/2026-11-24-ah-hub-volume-mount-races-the-cloud-init-write-of-bootstrap-json.org).
     after = [
       "cloud-init.service"
       "cloud-config.service"
@@ -228,6 +242,11 @@ in
   services.agent-harbor.enrollment-daemon = {
     package = hub.package;
     stateDir = "/var/lib/ah/enrollment-daemon";
+    # Created by `ah-bootstrap-from-carrier` (below), after the selection: a
+    # boot-time rule could run after the retained volume is mounted (its
+    # `nofail` mount is not ordered before systemd-tmpfiles-setup.service) and
+    # put the directory on the volume in a boot whose selection is refused.
+    createStateDirAtBoot = false;
   };
 
   # `ah server bootstrap-from-carrier` ends by starting the enrollment daemon
@@ -261,7 +280,7 @@ in
 
   # The creator's break-glass key, independent of the selection (spec Runtime
   # Selection section 4 item 3 and section 6; decision G, approved 2026-11-26 by
-  # operator, relayed by fm-mgr). A boot whose selection was refused must still
+  # operator). A boot whose selection was refused must still
   # let the operator log in as `admin` to read the refusal and correct the
   # launcher file, so this unit does NOT order itself after, or require, the
   # selection. It installs the key only; staging the payload, seeding the

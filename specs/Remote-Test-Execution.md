@@ -204,8 +204,9 @@ run that ends while being cancelled keeps the outcome it reported first
 **Selection.** For each requested platform Agent Harbor picks a backend: the
 request's `backend` if given; else the first backend in the configured preference
 order (`[test-execution] backends = ["reprobuild", "ah-executors"]`) whose
-capabilities cover the platform, the runners of the selected tests and the record
-mode. Selection is recorded on the platform run and shown, so the user can see
+capabilities cover the platform, the runners of the selected tests, the record
+mode and the confinement of obligation 6. A backend first in the order that does not
+cover them is skipped. Selection is recorded on the platform run and shown, so the user can see
 which backend ran what.
 
 **Obligations of every backend.**
@@ -218,6 +219,13 @@ which backend ran what.
    cancellation.
 5. Results never depend on state left by an earlier run (fresh checkout or
    snapshot per platform run).
+6. The code under test is confined on every platform it runs on (☐ Proposed
+   2026-12-21, pending the operator). A backend declares in its capabilities the
+   confinement it gives per platform. For code an agent wrote, that confinement is
+   at least the sandbox of obligation 1, and no platform lease that carries the
+   submitter's or the fleet's own trust runs it. Selection skips a backend that
+   cannot declare this for a platform; when no configured backend can, the platform
+   run is reported `unavailable` with that reason.
 
 ### Backend: Agent Harbor executors
 
@@ -284,6 +292,21 @@ verifies it before it reports reuse) is reported
 `passed` with `reused: true` and the certificate's reference, and is not run. A
 recorded request never reuses: a certificate has no trace. `reuse: "never"`
 always runs.
+
+A certificate is verified against the **certificate key store** (☐ Proposed
+2026-12-21, pending the operator): the public keys the
+operator has registered for certificates (`[test-execution] certificate-keys`). Each
+key records the repositories and platforms it may attest and its **class**. A key of
+a developer's own machine and a key of a controlled build host are different
+classes, and `[test-execution] reuse-key-classes` lists the classes whose
+certificates may be reused; the default is the controlled class only. A certificate
+signed by a key outside the store, or outside that key's repositories and platforms,
+is not reused, and the test runs. A certificate is matched to a test by the request's
+test id, the tree id, the platform and the runner, and each of these must be a field
+the certificate's signature covers; a certificate for another id, tree, platform or
+runner is not reused. Removing a key from the store ends the reuse of every
+certificate it signed. The reuse report carries the key id beside the certificate's
+reference.
 
 ## Front-ends
 

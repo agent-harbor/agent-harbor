@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
+use crate::raw_usage::PricedMember;
 use crate::usage::UsageBreakdown;
 
 /// The table shipped with this build.
@@ -230,8 +231,9 @@ pub struct PricingModifiers {
 
 impl PricingModifiers {
     /// The modifiers of one typed usage record: `inference_geo` and `speed`
-    /// from the provider's usage object kept verbatim in
-    /// `raw_provider_usage_json` (Anthropic reports them there, beside the
+    /// from the provider's usage object kept in `raw_provider_usage_json`
+    /// (whole, or reduced to at least the members read here,
+    /// [`crate::raw_usage::PricedMember`]; Anthropic reports them there, beside the
     /// counts; <https://platform.claude.com/docs/en/build-with-claude/fast-mode>,
     /// <https://platform.claude.com/docs/en/manage-claude/data-residency>),
     /// the search count from its typed field.
@@ -241,15 +243,15 @@ impl PricingModifiers {
             .as_deref()
             .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok());
         let raw = raw.as_ref().map(|value| crate::usage_object(value).unwrap_or(value));
-        let text = |name: &str| {
-            raw.and_then(|usage| usage.get(name))
+        let text = |member: PricedMember| {
+            raw.and_then(|usage| member.of(usage))
                 .and_then(serde_json::Value::as_str)
                 .map(|value| value.trim().to_ascii_lowercase())
                 .filter(|value| !value.is_empty())
         };
         Self {
-            inference_geo: text("inference_geo"),
-            fast: text("speed").as_deref() == Some("fast"),
+            inference_geo: text(PricedMember::InferenceGeo),
+            fast: text(PricedMember::Speed).as_deref() == Some("fast"),
             web_search_requests: usage.server_web_search_requests.unwrap_or(0),
         }
     }
@@ -265,8 +267,8 @@ pub fn reported_cost_usd(usage: &ah_domain_types::TokenUsage) -> Option<f64> {
     let raw = serde_json::from_str::<serde_json::Value>(usage.raw_provider_usage_json.as_deref()?)
         .ok()?;
     let usage = crate::usage_object(&raw).unwrap_or(&raw);
-    usage
-        .get("cost")
+    PricedMember::Cost
+        .of(usage)
         .and_then(serde_json::Value::as_f64)
         .filter(|cost| cost.is_finite() && *cost >= 0.0)
 }

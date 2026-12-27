@@ -107,7 +107,10 @@ Measured on `pages-taskdetails--default` (viewport height 1000):
   unaffected. No story today.
 - **TDP-6 Stale sessions list**
   ([TDP-REQ12](../../WebUI-Task-Details-Page.md#tdp-req12-the-sessions-sidebar-never-silently-empties)):
-  the last good list stays with a one-line stale notice and Retry. No story.
+  after a failed refresh the last good list stays with a one-line stale
+  notice and Retry, except where TDP-REQ12 says
+  otherwise (a refusal removes the refused sessions; a `401` on a server that
+  requires sign-in leads to sign-in). No story.
 - **TDP-7 Page error** (TDP-REQ1 failure isolation): "This page could not be
   shown" with **Try again**, inside the shell (top bar and status bar stay);
   a centred empty-state composition, not a raw stack. No story.

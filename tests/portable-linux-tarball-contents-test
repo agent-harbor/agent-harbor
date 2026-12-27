@@ -149,7 +149,7 @@ printf '=== recipe\n%s\n' "$recipe" >>"$log_file"
   fail "just verify-portable-linux-tarballs does not run the contents check"
 #    The aarch64 release job builds no static tarball, so it runs the
 #    contents check through its own recipe.
-grep -q 'just verify-portable-linux-tarball-contents "${GITHUB_REF_NAME#v}" aarch64' \
+grep -q 'just verify-portable-linux-tarball-contents "${TARBALL_VERSION}" aarch64' \
   "${root}/.github/workflows/release.yml" ||
   fail "the aarch64 release job does not run the contents check"
 

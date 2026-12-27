@@ -52,6 +52,8 @@ pub struct FilesystemPolicy {
     pub overlay_paths: Vec<HostPath>,
     pub hidden_paths: Vec<HostPath>,       // config key: blacklist-paths
     pub tmpfs_size: ByteSize,
+    pub home: HomePolicy,                  // Launcher | Own (proposed, KBR-M12)
+    pub nix_daemon: NixDaemonAccess,       // Host | Untrusted | Hidden (proposed, KBR-M12)
 }
 
 pub enum NetworkPolicy {
@@ -194,6 +196,8 @@ capability.
 | `filesystem.host_view`                       | ✓                                                   | ☐ measure     | ☐ measure       | refused        | refused |
 | `filesystem.access` (`mode`)                 | ✓                                                   | ☐ measure     | ☐ measure       | refused        | refused |
 | `filesystem.tmpfs_size`                      | ✓                                                   | ☐ measure     | ☐ measure       | refused        | refused |
+| `filesystem.home` (☐ proposed)               | `ah agent start` only ²                             | refused       | refused         | refused        | refused |
+| `filesystem.nix_daemon` (☐ proposed)         | `ah agent start` only ²                             | refused       | refused         | refused        | refused |
 | `network: Allowlist`                         | ✓ dns+nft                                           | ☐ measure     | ☐ measure       | refused        | refused |
 | `network: Brokered`                          | ✓ egress broker                                     | ☐ measure     | ☐ measure       | refused        | refused |
 | `nesting` (`containers`, `vms`, `kvm`)       | refused: `vms` off ¹                                | ☐ measure     | ☐ measure       | refused        | refused |
@@ -204,6 +208,14 @@ capability.
 | `confinement`                                | ✓ (gated)                                           | refused       | refused         | refused        | refused |
 
 ¹ The Linux `local` launch paths, below.
+
+² ☐ Proposed (KBR-M12; [Sandbox Profile Catalog](Sandbox-Profile-Catalog.md#configuration-representation)).
+`ah agent start` realizes `home = own` with its managed home and
+`nix_daemon = untrusted` with a per-launch untrusting daemon it starts outside
+the sandbox and stops with it; `ah sandbox` has no managed home and refuses
+both. The JSON form carries `home` and `nix_daemon` in `filesystem` only when
+they are not the default (`launcher`, `host`), so a spec that sets neither
+keeps the digest it had before these fields existed.
 
 A ✓ cell is backed by an end-to-end test that observes the enforcement from
 inside the sandbox against an unconfined control. A "refused" or

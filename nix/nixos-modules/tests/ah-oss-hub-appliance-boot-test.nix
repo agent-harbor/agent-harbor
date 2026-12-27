@@ -48,10 +48,31 @@
 #   shipped rules are present.
 # * `retained`: the AWS document with a disk that already carries an `ah-data`
 #   file system and a sentinel file, as a retained volume re-attached to a new
-#   instance does. It must be mounted as it is: same UUID, sentinel intact (the
-#   volume is formatted only when blank). It then also covers decision L
-#   (approved 2026-11-26): a different launch's root-owned handoff on the
-#   volume keeps the volume's staged state and still installs its creator key.
+#   instance does. It must be mounted as it is: same UUID, sentinel intact, and
+#   cloud-init must not even try to format it (the volume is formatted only
+#   when blank). It then also covers decision L (approved 2026-11-26): a
+#   different launch's root-owned handoff on the volume keeps the volume's
+#   staged state and still installs its creator key.
+# * `recoverold` and `recovernew` (milestone M8, the test
+#   retained_volume_recovery_boots_the_same_hub; spec § Recovering a hub onto a
+#   retained data volume): ONE writable data volume, a raw file in the test
+#   driver's shared directory, attached to two instances in turn, as a
+#   launcher's `existing_data_volume_id` attaches a retained volume to a new
+#   instance. `recoverold` boots on it blank, is claimed (its bootstrap token
+#   redeemed for an API key that writes a draft) and is powered off;
+#   `recovernew`, a fresh root disk with another launcher document (another
+#   vm_id and creator key, PostgreSQL asked for), boots on the written volume
+#   and must be the same hub: same file system, the record applied with the
+#   new document's drift logged (internal CA and SQLite stay), the claim, the
+#   owner's key hash, the internal CA's root and the enrollment state byte for
+#   byte, the owner's API key and its draft still served, no bootstrap token,
+#   the first-boot unit skipped, and the new creator key accepted for `admin`.
+#   The volume also carries an unconsumed handoff of the former launch (as a
+#   refused boot leaves it): the new launch's handoff replaces it, and the
+#   former creator key is refused. A probe then puts a handoff on the root
+#   file system under the mount, as cloud-init leaves it when it writes before
+#   the mount, and restarts the mount unit: this launch's copy must replace
+#   the one on the volume.
 #
 # Runtime selection (specs/One-Click-Cloud-Launchers.md § Runtime Selection of
 # TLS Mode and Database, § 8 scenarios internal-ca/sqlite and the refusals that
@@ -153,7 +174,10 @@
 #   touched;
 # * `sqlitevolpg`: a retained volume that holds SQLite hub state, asked for
 #   PostgreSQL: refused likewise, the SQLite file untouched and no
-#   `postgresql/` created.
+#   `postgresql/` created. The volume's root is owned by a uid that is not
+#   this image's `ah` and has an unusual mode (another image wrote it): the
+#   refused boot leaves both as they were, and no boot-time tmpfiles rule
+#   names the volume.
 #
 # Changing the choice on purpose (spec § 5, `ah server hub-select --reset`; at
 # the end of the `aws` machine's run, after its reboot): the command refuses
@@ -270,6 +294,7 @@ let
       certificateFile ? "",
       keyFile ? "",
       databaseBackend ? "sqlite",
+      sshPublicKey ? operatorKey,
     }:
     builtins.replaceStrings
       [
@@ -286,7 +311,7 @@ let
       ]
       [
         vmId
-        operatorKey
+        sshPublicKey
         "127.0.0.0/8"
         publicAddress
         mode
@@ -488,6 +513,8 @@ let
         truncate -s 256M "$out"
         mkfs.ext4 -q -L ah-data -d content "$out"
       '';
+  retainedRootOwner = "4242:4242";
+  retainedRootMode = "40751";
   retainedSqliteVolume =
     pkgs.runCommand "ah-data-retained-sqlite.raw"
       {
@@ -501,7 +528,14 @@ let
         sqlite3 content/db/daemon.sqlite \
           "CREATE TABLE ah_schema_migrations (version INTEGER NOT NULL); INSERT INTO ah_schema_migrations VALUES (1); CREATE TABLE sessions (id TEXT); INSERT INTO sessions VALUES ('earlier-instance');"
         truncate -s 256M "$out"
-        mkfs.ext4 -q -L ah-data -d content "$out"
+        # The root as another image's hub left it: an owner that is not this
+        # image's `ah` (the account has no fixed uid) and a mode no rule here
+        # sets. `mkfs.ext4 -d` does not copy the source directory's mode to
+        # the root, so debugfs sets it.
+        mkfs.ext4 -q -L ah-data -E root_owner=${retainedRootOwner} -d content "$out"
+        debugfs -w -R 'sif / mode 0${retainedRootMode}' "$out"
+        debugfs -w -R 'sif / uid ${lib.head (lib.splitString ":" retainedRootOwner)}' "$out"
+        debugfs -w -R 'sif / gid ${lib.last (lib.splitString ":" retainedRootOwner)}' "$out"
       '';
 
   # A volume retained from an earlier instance: an ext4 file system labelled
@@ -522,7 +556,15 @@ let
     {
       name,
       seed,
-      volume,
+      # A volume image in the store, attached with `snapshot=on` (writes go to a
+      # throw-away overlay)…
+      volume ? null,
+      # … or the name of a writable raw file in the test driver's shared
+      # directory ($SHARED_DIR, the same directory for every machine of the
+      # test), which a machine started later attaches with what an earlier one
+      # wrote: the data volume that outlives its instance (milestone M8). The
+      # test script creates the file before the first of those machines boots.
+      sharedVolume ? null,
       vendor ? "HC",
       sdfLink ? false,
       postgres ? false,
@@ -583,7 +625,12 @@ let
         # (vendor HC, product Volume, serial 12345678 -> by-id scsi-0HC_Volume_12345678).
         qemu.options = [
           "-device virtio-scsi-pci,id=scsi-ah"
-          "-drive file=${volume},format=raw,if=none,id=ahvol,snapshot=on"
+          (
+            if sharedVolume != null then
+              "-drive file=\"$SHARED_DIR\"/${sharedVolume},format=raw,if=none,id=ahvol"
+            else
+              "-drive file=${volume},format=raw,if=none,id=ahvol,snapshot=on"
+          )
           "-device scsi-hd,bus=scsi-ah.0,drive=ahvol,vendor=${vendor},product=Volume,serial=12345678"
         ];
       };
@@ -710,7 +757,7 @@ let
       sdfLink = true;
       postgres = true;
     };
-    # Decision K (approved 2026-11-26 by operator, relayed by fm-mgr): PostgreSQL
+    # Decision K (approved 2026-11-26 by operator): PostgreSQL
     # on an instance below the memory minimum (this VM has 2 GiB; the module's
     # threshold is its default) is refused, fail-closed.
     pgsmall = mkNode {
@@ -738,6 +785,29 @@ let
       vendor = "AWS";
       sdfLink = true;
     };
+    # Milestone M8, retained_volume_recovery_boots_the_same_hub: one data
+    # volume, two instances. `recoverold` launches on it blank and is claimed;
+    # `recovernew` is a new instance (a fresh root disk) launched with another
+    # launcher document (another vm_id, another creator key, PostgreSQL asked
+    # for) on the same, now written, volume.
+    recoverold = mkNode {
+      name = "recoverold";
+      seed = mkSeed "recoverold" (awsDocumentWith { vmId = "ah-hub-recoverold"; }) [ ];
+      sharedVolume = "ah-data-recovery.raw";
+      vendor = "AWS";
+      sdfLink = true;
+    };
+    recovernew = mkNode {
+      name = "recovernew";
+      seed = mkSeed "recovernew" (awsDocumentWith {
+        vmId = "ah-hub-recovernew";
+        databaseBackend = "postgresql";
+        sshPublicKey = keys.snakeOilPublicKey;
+      }) [ ];
+      sharedVolume = "ah-data-recovery.raw";
+      vendor = "AWS";
+      sdfLink = true;
+    };
     customrefused = mkNode {
       name = "customrefused";
       seed = mkSeed "customrefused" customRefusedDocument customRefusedFiles;
@@ -760,6 +830,8 @@ pkgs.testers.runNixOSTest {
 
       VOL = "/var/lib/ah"
       KEY = "${keys.snakeOilEd25519PrivateKey}"
+      # The creator key of the second launch on a retained volume (M8).
+      RECOVERY_KEY = "${keys.snakeOilPrivateKey}"
       PG_BIN = "${applianceEval.config.services.agent-harbor.postgresql.package}/bin"
       PUBLIC_ADDRESS = "${publicAddress}"
       RETAINED_UUID = "${retainedUuid}"
@@ -862,7 +934,7 @@ pkgs.testers.runNixOSTest {
           )
 
       def check_different_payload(machine):
-          """Decision L (approved 2026-11-26 by operator, relayed by fm-mgr).
+          """Decision L (approved 2026-11-26 by operator).
 
           A new launch on a retained volume: its root-owned handoff holds another
           vm_id and another creator key. The volume keeps its staged state and
@@ -1000,7 +1072,7 @@ pkgs.testers.runNixOSTest {
           for marker in ("tls-acme", other, "refusal") + (("tls-internal-ca",) if custom else ("tls-custom",)):
               expect(machine, f"the marker {marker} does not exist", f"test ! -e {RUN}/{marker}")
           if postgres:
-              check_postgres_selected(machine)
+              check_postgres_selected(machine, domain=CUSTOM_DOMAIN if custom else None)
           else:
               expect(machine, "hub.env names no PostgreSQL database", f"! grep -q AH_HUB_POSTGRES_URL {RUN}/hub.env")
               expect(machine, "no PostgreSQL directory was created", f"test ! -e {VOL}/postgresql")
@@ -1011,6 +1083,14 @@ pkgs.testers.runNixOSTest {
                   if state in ("active", "activating") or entered not in ("", "0"):
                       problems.append(f"[{machine.name}] {unit} started although SQLite was selected (state {state}, entered {entered})")
               expect(machine, "the SQLite snapshot timer is the selected database's", "systemctl is-active ah-hub-sqlite-backup.timer")
+              # The snapshot itself, run once here: its timer is hourly, so
+              # whether a machine of this test lives through the top of an
+              # hour is up to the clock (issues/2026-12-24-the-hourly-sqlite-
+              # snapshot-fails-because-its-sandbox-cannot-write-the-log-lock.org).
+              expect(machine, "the SQLite snapshot unit runs", "systemctl start ah-hub-sqlite-backup.service", timeout=180)
+              expect(machine, "the SQLite snapshot ran (its conditions held)", "test \"$(systemctl show -p ConditionResult --value ah-hub-sqlite-backup.service)\" = yes")
+              expect(machine, "the SQLite snapshot succeeded", "test \"$(systemctl show -p Result --value ah-hub-sqlite-backup.service)\" = success")
+              expect(machine, "a SQLite snapshot exists", f"ls {VOL}/db/backups/daemon-*.sqlite.zst")
           # What each TLS mode creates on the volume (spec section 2): the
           # internal CA its directory, `acme/` only ACME; custom creates neither.
           expect(machine, "no acme/ directory exists", f"test ! -e {VOL}/acme")
@@ -1057,13 +1137,25 @@ pkgs.testers.runNixOSTest {
               return ""
           return output.strip()
 
-      def check_postgres_selected(machine):
+      def hub_env_lines(domain):
+          """The lines hub.env holds when PostgreSQL is selected: the URL over the
+          local socket and, when a domain is selected, the host the hub answers
+          (crates/ah-cli/src/server/hub_selection.rs, write_runtime_outputs:
+          `AH_DAEMON_ALLOWED_HOSTS=<domain>` follows the URL)."""
+          lines = ["AH_HUB_POSTGRES_URL=postgresql:///ah?host=/run/postgresql&port=5432&user=ah"]
+          if domain:
+              lines.append(f"AH_DAEMON_ALLOWED_HOSTS={domain}")
+          return lines
+
+      def check_postgres_selected(machine, domain=None):
           """Spec section 2, postgresql: the cluster is on the volume, the units
-          run in order after the selection and the hub reads its URL from hub.env."""
+          run in order after the selection and the hub reads its URL from hub.env.
+          `domain` is the selected domain, if any."""
           n = machine.name
           env = machine.execute(f"cat {RUN}/hub.env")[1]
-          if not re.fullmatch(r"AH_HUB_POSTGRES_URL=postgresql:///ah\?host=/run/postgresql&port=5432&user=ah\n", env):
-              problems.append(f"[{n}] hub.env is not the hub's PostgreSQL URL over the local socket: {env!r}")
+          # Exactly these lines, in this order, and nothing else.
+          if env != "".join(line + "\n" for line in hub_env_lines(domain)):
+              problems.append(f"[{n}] hub.env is not the hub's PostgreSQL URL over the local socket (plus the allowed host when a domain is selected): {env!r}")
           expect(machine, "the cluster is on the volume", f"test -s {VOL}/postgresql/16/PG_VERSION")
           expect(machine, "postgresql/ and its cluster are 0700 postgres", f"test \"$(stat -c '%a %U:%G' {VOL}/postgresql {VOL}/postgresql/16 | tr '\\n' ' ')\" = '700 postgres:postgres 700 postgres:postgres '")
           expect(machine, "the volume's root stays the hub account's private directory", f"test \"$(stat -c '%a %U:%G' {VOL})\" = '700 ah:ah'")
@@ -1075,9 +1167,11 @@ pkgs.testers.runNixOSTest {
           entered = [int(unit_prop(machine, unit, "ActiveEnterTimestampMonotonic") or 0) for unit in chain]
           if not (0 < selected < entered[0] <= entered[1] <= entered[2] <= entered[3]):
               problems.append(f"[{n}] the PostgreSQL units and the hub did not start in order after the selection: selection {selected}, {dict(zip(chain, entered))}")
-          # The hub's process has the URL from hub.env; nothing else carries it.
+          # The hub's process has every line of hub.env (the URL among them) as
+          # one variable each; nothing else carries the URL. Line by line: the
+          # file has more than one line when a domain is selected.
           pid = unit_prop(machine, "ah-fleet-hub.service", "MainPID")
-          expect(machine, "the hub process reads AH_HUB_POSTGRES_URL from hub.env", f"tr '\\0' '\\n' < /proc/{pid}/environ | grep -qx \"$(cat {RUN}/hub.env | tr -d '\\n')\"")
+          expect(machine, "the hub process has every line of hub.env in its environment", f"test -s {RUN}/hub.env && while IFS= read -r line; do tr '\\0' '\\n' < /proc/{pid}/environ | grep -qxF -- \"$line\" || exit 1; done < {RUN}/hub.env")
           expect(machine, "the unit's own environment names no PostgreSQL URL", "! systemctl show -p Environment --value ah-fleet-hub.service | grep -q AH_HUB_POSTGRES_URL")
           # PostgreSQL's backups are pgBackRest's; the SQLite snapshot never ran.
           for unit in ("ah-hub-sqlite-backup.timer", "ah-hub-sqlite-backup.service"):
@@ -1088,7 +1182,7 @@ pkgs.testers.runNixOSTest {
           expect(machine, "no SQLite snapshot exists", f"test -z \"$(ls -A {VOL}/db/backups 2>/dev/null)\"")
 
       def check_pgbackrest(machine):
-          """Decision J (approved 2026-11-26 by operator, relayed by fm-mgr): the
+          """Decision J (approved 2026-11-26 by operator): the
           PostgreSQL profile keeps its backups with pgBackRest, in a repository on
           the data volume. Writes data, takes a backup, writes more, archives its
           WAL, restores into a FRESH directory and a second server on another
@@ -1276,7 +1370,7 @@ pkgs.testers.runNixOSTest {
           expect(machine, "the break-glass account exists", "id admin")
           if not ssh:
               return
-          # Decision G (approved 2026-11-26 by operator, relayed by fm-mgr): the
+          # Decision G (approved 2026-11-26 by operator): the
           # creator key is installed whatever the selection did, so the operator
           # can log in as admin, read the refusal and correct the file, while the
           # hub, and the consumer that enrolls, stay down (spec section 6).
@@ -1339,7 +1433,23 @@ pkgs.testers.runNixOSTest {
           if code != "308":
               problems.append(f"[{machine.name}] a POST to port 80 did not answer 308: {code!r}")
 
+      def check_volume_mount_unit(machine):
+          """ah-hub-volume-mount.service runs on every boot of every hub machine
+          here (each has a data volume), refused boots included, and must succeed
+          whichever of it and systemd's own fsck and mount of the label gets to
+          the volume first
+          (issues/2026-11-24-ah-hub-volume-mount-races-the-cloud-init-write-of-bootstrap-json.org).
+          Checked on every machine: a failure that no later check happened to
+          notice went unreported before."""
+          expect(machine, "ah-hub-volume-mount.service finished", poll_cmd("test \"$(systemctl show -p ActiveState --value ah-hub-volume-mount.service)\" != activating", tries=150), timeout=320)
+          expect(machine, "ah-hub-volume-mount.service is not failed", "! systemctl is-failed --quiet ah-hub-volume-mount.service")
+          expect(machine, "ah-hub-volume-mount.service succeeded", "test \"$(systemctl show -p Result --value ah-hub-volume-mount.service)\" = success")
+          # A unit that never started is inactive with Result=success too; the
+          # oneshot unit has RemainAfterExit, so a run that succeeded leaves it active.
+          expect(machine, "ah-hub-volume-mount.service ran and stays active", "test \"$(systemctl show -p ActiveState --value ah-hub-volume-mount.service)\" = active")
+
       def finish(machine):
+          check_volume_mount_unit(machine)
           # Journal and cloud-init logs belong to the evidence of a failing run.
           if problems:
               for cmd in (
@@ -1492,6 +1602,13 @@ pkgs.testers.runNixOSTest {
       check_volume(retained)
       expect(retained, "the retained volume keeps its UUID (not reformatted)", f"test \"$(blkid -s UUID -o value $(findmnt -no SOURCE {VOL} | head -1))\" = {RETAINED_UUID}")
       expect(retained, "the retained volume keeps its content", f"grep -qx retained-from-an-earlier-instance {VOL}/sentinel")
+      # fs_setup must leave a file system it finds alone (spec § First-boot
+      # UserData), whether or not the image has mounted the volume yet. With
+      # `partition: none` cloud-init ran `mkfs.ext4 -F` on this volume and only
+      # the earlier mount refused it, so the check reads cloud-init's attempt,
+      # not only the surviving UUID.
+      expect(retained, "cloud-init did not try to format the retained volume", "! journalctl -b -u cloud-config --no-pager | grep -qi 'creating file system ah-data'")
+      expect(retained, "cloud-init found the retained file system and skipped formatting", "journalctl -b -u cloud-config --no-pager | grep -q 'Found filesystem match, skipping formatting'")
       check_bootstrap_consumed(retained)
       check_polish(retained)
       check_selection(retained)
@@ -1515,6 +1632,7 @@ pkgs.testers.runNixOSTest {
       refused.succeed("printf 'AH_TLS_MODE internal-ca\\n' > /etc/ah/hub-launcher.env")
       refused.execute("systemctl restart ah-hub-selection.service", timeout=120)
       check_refused(refused, "line 1")
+      check_volume_mount_unit(refused)
       refused.shutdown()
 
       # ------------------------------------------------------------------- absent
@@ -1523,6 +1641,7 @@ pkgs.testers.runNixOSTest {
       expect(absent, "cloud-init wrote no hub-launcher.env", "test ! -e /etc/ah/hub-launcher.env")
       check_refused(absent, "/etc/ah/hub-launcher.env")
       check_status(absent, [r"not running", r"selection: refused", r"ah-hub-selection refused: /etc/ah/hub-launcher.env: .*"], forbidden=[r"tls: .*"], exit_code=1)
+      check_volume_mount_unit(absent)
       absent.shutdown()
 
       # ------------------------------------------------------------------- custom
@@ -1719,6 +1838,14 @@ pkgs.testers.runNixOSTest {
       sqlite_before = sqlitevolpg.execute(f"sha256sum {VOL}/db/daemon.sqlite")[1]
       expect(sqlitevolpg, "the document asks for PostgreSQL", "grep -qx 'AH_DATABASE_BACKEND=postgresql' /etc/ah/hub-launcher.env")
       check_refused(sqlitevolpg, "AH_DATABASE_BACKEND", "holds hub state in db/daemon.sqlite, but PostgreSQL is requested", ssh=False, retained=("db/daemon.sqlite",))
+      # Spec section 6, "exactly what it held": the root's owner and mode too.
+      # A boot-time `d` rule for the state directory would re-own and re-mode
+      # it whenever tmpfiles runs after the `nofail` mount, so none may exist.
+      expect(sqlitevolpg, "the fixture's root owner is not this image's ah", "test \"$(id -u ah)\" != ${lib.head (lib.splitString ":" retainedRootOwner)}")
+      expect(sqlitevolpg, "the refused boot left the volume root's owner and mode as the volume had them", f"test \"$(stat -c '%u:%g %a' {VOL})\" = '${retainedRootOwner} ${
+        lib.substring 2 3 retainedRootMode
+      }'")
+      expect(sqlitevolpg, "no boot-time tmpfiles rule names the data volume", f"! systemd-tmpfiles --cat-config | grep -E '^[^#]*[[:space:]]{VOL}(/|[[:space:]]|$)'")
       if sqlitevolpg.execute(f"sha256sum {VOL}/db/daemon.sqlite")[1] != sqlite_before:
           problems.append("[sqlitevolpg] the refused boot touched the SQLite database")
       expect(sqlitevolpg, "the SQLite data is intact", f"test \"$(sqlite3 {VOL}/db/daemon.sqlite 'SELECT id FROM sessions')\" = earlier-instance")
@@ -1770,6 +1897,152 @@ pkgs.testers.runNixOSTest {
               problems[i] = f"(case: {what}) " + problems[i]
       finish(customrefused)
       customrefused.shutdown()
+
+      # ---------------------------------------------- recovery onto a retained volume
+      # Milestone M8, test retained_volume_recovery_boots_the_same_hub
+      # (specs/One-Click-Cloud-Launchers.md § Recovering a hub onto a retained
+      # data volume, § Runtime Selection § 5, § Initial Admin Bootstrap Token):
+      # a hub claimed on its data volume is powered off; a new instance with
+      # another launcher document attaches the same volume (what the launchers'
+      # existing_data_volume_id input does) and comes up as the same hub: the
+      # recorded TLS mode and database, the same owner and API key, the same
+      # internal CA, no new bootstrap token, the new launch's creator key. The
+      # launchers' refusal of a volume still attached to another instance is
+      # not a property of the image: it is planned by the Terraform modules and
+      # tested in packaging/cloud-launchers/terraform-tests/.
+      recovery_volume = recoverold.shared_dir / "ah-data-recovery.raw"
+      with open(recovery_volume, "wb") as f:
+          f.truncate(256 * 1024 * 1024)  # blank and sparse, like a new volume
+
+      boot(recoverold)
+      check_cloud_init(recoverold)
+      check_volume(recoverold)
+      check_bootstrap_consumed(recoverold)
+      check_admin(recoverold)
+      check_services(recoverold)
+      check_selection(recoverold)
+      rest = "http://127.0.0.1:3001"
+      # The owner claims the hub: the bootstrap token is redeemed for an API key,
+      # which then writes hub state (a draft) to the volume's SQLite database.
+      token = read_token(recoverold)
+      body = json.dumps({"bootstrap_token": token, "device_name": "vm-test"})
+      code = recoverold.execute(f"curl -sS -o /tmp/redeem.json -w '%{{http_code}}' -X POST -H 'Content-Type: application/json' -d '{body}' {rest}/api/v1/auth/bootstrap-token/redeem")[1].strip()
+      owner_key = ""
+      draft_id = ""
+      if code != "200":
+          problems.append(f"[recoverold] the bootstrap token did not redeem: {code} {recoverold.execute('cat /tmp/redeem.json')[1][-200:]}")
+      else:
+          owner_key = json.loads(recoverold.succeed("cat /tmp/redeem.json"))["api_key"]
+          draft = json.dumps({"prompt": "state on the retained volume", "repo": {"mode": "none"}, "agents": [], "runtime": {"type": "local"}, "delivery": {"mode": "patch"}})
+          reply = recoverold.succeed(f"curl -sS -X POST -H 'Content-Type: application/json' -H 'Authorization: ApiKey {owner_key}' -d '{draft}' {rest}/api/v1/drafts")
+          draft_id = json.loads(reply)["id"]
+      claimed_state = [
+          RECORD,
+          VOL + "/bootstrap/redeemed.marker",
+          VOL + "/api-keys/owner.hash",
+          VOL + "/identity/tls-internal/root-ca.crt",
+          VOL + "/enrollment-daemon/bootstrap.json",
+          VOL + "/enrollment-daemon/enrollments.toml",
+      ]
+      claimed_before = expect(recoverold, "the claimed hub's state is on the volume", "sha256sum " + " ".join(claimed_state))
+      uuid_before = recoverold.execute(f"blkid -s UUID -o value $(findmnt -no SOURCE {VOL} | head -1)")[1].strip()
+      finish(recoverold)
+      # The volume also carries an unconsumed handoff of the former launch, as a
+      # launch whose boot was refused leaves it: the former vm_id and creator
+      # key (the staged copy is that launch's payload). On this retained volume
+      # systemd mounts the label before cloud-init writes, so cloud-init writes
+      # the new launch's handoff straight over it; the other order (cloud-init
+      # first, the handoff on the root file system under the mount) is
+      # `move_payload`'s, probed after the checks of the new instance below.
+      recoverold.succeed(f"install -m 0600 -o root -g root {VOL}/enrollment-daemon/bootstrap.json {VOL}/bootstrap.json && grep -q ah-hub-recoverold {VOL}/bootstrap.json && sync")
+      # Powered off: the volume is detached from a stopped instance.
+      recoverold.shutdown()
+
+      boot(recovernew)
+      check_cloud_init(recovernew)
+      check_volume(recovernew)
+      expect(recovernew, "the new instance has the old instance's volume (same file system UUID)", f"test -n '{uuid_before}' && test \"$(blkid -s UUID -o value $(findmnt -no SOURCE {VOL} | head -1))\" = '{uuid_before}'")
+      # fs_setup must leave the existing file system alone (spec § First-boot
+      # UserData). cloud-init's own log says whether it tried: a `mkfs.ext4 -F`
+      # that the image's earlier mount of the volume happened to refuse is a
+      # failure too, so the check reads the attempt, not only the result.
+      expect(recovernew, "cloud-init did not try to format the retained volume", "! journalctl -b -u cloud-config --no-pager | grep -qi 'creating file system ah-data'")
+      expect(recovernew, "cloud-init found the retained file system and skipped formatting", "journalctl -b -u cloud-config --no-pager | grep -q 'Found filesystem match, skipping formatting'")
+      expect(recovernew, "the new document asks for PostgreSQL", "grep -qx 'AH_DATABASE_BACKEND=postgresql' /etc/ah/hub-launcher.env")
+      expect(recovernew, "the selection applied the record of the volume", "journalctl -b --no-pager -o cat -u ah-hub-selection.service | grep -q 'from the record'")
+      expect(recovernew, "the selection logged the new document's drift", "journalctl -b --no-pager -o cat -u ah-hub-selection.service | grep -q 'AH_DATABASE_BACKEND'")
+      claimed_after = expect(recovernew, "the claimed hub's state on the new instance", "sha256sum " + " ".join(claimed_state))
+      if claimed_after != claimed_before:
+          problems.append(f"[recovernew] the claimed hub's state changed on the new instance:\n{claimed_before}\n{claimed_after}")
+      # The new launch's creator key is installed (§ 5, a retained volume with a
+      # different payload), and the handoff is consumed.
+      recovernew.copy_from_host(RECOVERY_KEY, "/root/operator-key")
+      recovernew.succeed("chmod 600 /root/operator-key")
+      expect(recovernew, "ssh as admin with the NEW launch's creator key", ADMIN_SSH + "id -un | grep -qx admin", timeout=120)
+      # The former launch's key is not installed, although its unconsumed
+      # handoff was on the volume: the key comes only from this launch's
+      # handoff (spec § 5, "A retained volume with a different payload").
+      recovernew.copy_from_host(KEY, "/root/former-key")
+      recovernew.succeed("chmod 600 /root/former-key")
+      expect(recovernew, "ssh as admin with the FORMER launch's creator key is refused", "! " + ADMIN_SSH.replace("/root/operator-key", "/root/former-key") + "true")
+      expect(recovernew, "the former launch's handoff left no trace in admin's keys", "! grep -qF \"$(ssh-keygen -y -f /root/former-key | cut -d' ' -f2)\" ~admin/.ssh/authorized_keys")
+      expect(recovernew, "the new launch's handoff is consumed", f"test ! -e {VOL}/bootstrap.json")
+      expect(recovernew, "the payload consumer did not fail", "! systemctl is-failed --quiet ah-bootstrap-from-carrier.service")
+      check_services(recovernew)
+      # The recorded TLS mode and database, not the new document's PostgreSQL.
+      check_selection(recovernew, claimed=True)
+      check_status(
+          recovernew,
+          [
+              r"running",
+              r"tls: internal-ca",
+              r"database: sqlite",
+              r"database connectivity: ok \(.*\)",
+              r"selection: recorded \S+, from the launcher document",
+              r"selection drift: changed .*AH_DATABASE_BACKEND.*; the recorded choice stays in force",
+          ],
+          forbidden=[r"selection drift: none", r"database: postgresql", r"selection: refused"],
+          admin=True,
+          exit_code=0,
+      )
+      check_tls_chain(recovernew)
+      # A claimed hub is not bootstrapped again: no token is minted, and the
+      # first-boot unit is skipped by its condition.
+      expect(recovernew, "no bootstrap token exists on the new instance", "test ! -e /run/ah-bootstrap/initial-token")
+      tokens = re.findall(r"bootstrap_v1_[A-Za-z0-9_]+", recovernew.execute("ah server bootstrap-token 2>&1", timeout=120)[1])
+      if tokens:
+          problems.append(f"[recovernew] a claimed hub printed a bootstrap token on the new instance: {tokens[0][:24]}...")
+      expect(recovernew, "the first-boot unit was skipped (the hub is claimed)", "test \"$(systemctl show -p ConditionResult --value ah-hub-first-boot.service)\" = no")
+      # The owner's API key still works, and the hub's data is there.
+      if owner_key and draft_id:
+          got = recovernew.execute(f"curl -sS -o /dev/null -w '%{{http_code}}' -H 'Authorization: ApiKey {owner_key}' {rest}/api/v1/drafts/{draft_id}")[1].strip()
+          if got != "200":
+              problems.append(f"[recovernew] the owner's API key or the draft did not survive the recovery: GET answered {got}")
+      failed = recovernew.execute("systemctl --failed --no-legend --plain")[1].strip()
+      if failed:
+          problems.append(f"[recovernew] failed units:\n{failed}")
+      # `move_payload` (ah-hub-volume-mount.sh): a handoff that cloud-init wrote
+      # onto the root file system before the mount replaces an older one on the
+      # volume, which a launch whose boot was refused leaves unconsumed. The
+      # root file system's copy is reached through a bind mount of / (the volume
+      # hides it), and the unit is run again: its already-mounted branch moves
+      # the payload. The probe's files are removed afterwards.
+      recovernew.succeed(f"install -m 0600 -o root -g root {VOL}/enrollment-daemon/bootstrap.json {VOL}/bootstrap.json && grep -q ah-hub-recoverold {VOL}/bootstrap.json")
+      recovernew.succeed(
+          "mkdir -p /root/rootview && mount --bind / /root/rootview && "
+          "install -d -m 0700 /root/rootview/var/lib/ah && "
+          "printf '%s' '{\"probe\":\"this-launch-handoff\"}' > /root/probe-handoff.json && "
+          "install -m 0600 -o root -g root /root/probe-handoff.json /root/rootview/var/lib/ah/bootstrap.json && "
+          "umount /root/rootview"
+      )
+      expect(recovernew, "the mount unit runs again on the mounted volume", "systemctl restart ah-hub-volume-mount.service", timeout=120)
+      expect(recovernew, "this launch's handoff replaced the volume's older one", f"cmp -s /root/probe-handoff.json {VOL}/bootstrap.json")
+      expect(recovernew, "the moved handoff is root's and 0600", f"test \"$(stat -c '%u:%g %a' {VOL}/bootstrap.json)\" = '0:0 600'")
+      expect(recovernew, "no temporary handoff is left on the volume", f"test ! -e {VOL}/.bootstrap.json.new")
+      expect(recovernew, "the handoff is gone from the root file system", "mount --bind / /root/rootview && test ! -e /root/rootview/var/lib/ah/bootstrap.json; rc=$?; umount /root/rootview; exit $rc")
+      recovernew.succeed(f"rm -f {VOL}/bootstrap.json /root/probe-handoff.json")
+      finish(recovernew)
+      recovernew.shutdown()
 
       # ==== ACME-BEGIN
       # ------------------------------------------------------------------- acme

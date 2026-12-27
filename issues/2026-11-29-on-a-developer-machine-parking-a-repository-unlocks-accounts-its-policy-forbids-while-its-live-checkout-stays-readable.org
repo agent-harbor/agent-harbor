@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (awaiting decision)
+  :status: open (decided 2026-12-19: a parked repository stays governed when focus-only)
   :recorded: 2026-11-29
   :observed_in: agent-harbor @ 8b3c12e15
   :area: specs/Workspace-Repositories.md, specs/Credentials-Management.md, crates/ah-execution-profiles/src/session_policy.rs
@@ -118,6 +118,24 @@
   not duplicate:
   =issues/2026-11-16-ah-sandbox-on-linux-does-not-enforce-the-path-classes-sandbox-path-classes-tests.org=
   (the parking directory itself is readable on Linux).
+
+* Suggested direction
+
+  2026-12-19: the operator decided "No: stays governed when focus-only".
+  The commits "docs(specs): a parked repository governs on a focus-only
+  machine" (=specs/Credentials-Management.md=: $\text{RemainingRepos}(S)$
+  drops a parked repository only under =selection_isolation = "enforced"=;
+  item 4 refuses a focus-only launch that needs the exclusion, naming the
+  focus-only limit; RAR-AREQ3's rationale is qualified) and "docs(specs):
+  parking excludes a repository only where enforced"
+  (=specs/Workspace-Repositories.md=, the parked-repositories bullet points
+  there) state it. What remains is code:
+  =ah_execution_profiles::session_policy::resolve_session_llm_policy= reads
+  the session's =selection_isolation= and keeps parked members governed when
+  it is =focus=, and the refusal carries the focus-only reason. The test
+  under "Confirmation" is owed with the fix; it is not written as an
+  expected failure because Rust's test harness has no marker that keeps the
+  assertion and reports an unexpected pass.
 
 * Related
 

@@ -65,16 +65,17 @@ installation instructions below.
 ### Debian / Ubuntu (APT)
 
 ```bash
-# Download and install the GPG key
-curl -fsSL https://apt.agent-harbor.com/gpg-key.asc | sudo gpg --dearmor -o /etc/apt/keyrings/agent-harbor.gpg
+# Install the signing key
+sudo curl -fsSL https://apt.agent-harbor.com/agent-harbor-archive-keyring.pgp -o /usr/share/keyrings/agent-harbor-archive-keyring.pgp
+sudo chmod 0644 /usr/share/keyrings/agent-harbor-archive-keyring.pgp
 
 # Add the repository
-echo "deb [signed-by=/etc/apt/keyrings/agent-harbor.gpg] https://apt.agent-harbor.com stable main" | \
+echo "deb [signed-by=/usr/share/keyrings/agent-harbor-archive-keyring.pgp] https://apt.agent-harbor.com stable main" | \
     sudo tee /etc/apt/sources.list.d/agent-harbor.list
 
 # Update and install
 sudo apt update
-sudo apt install agent-harbor
+sudo apt install agent-harbor-archive-keyring agent-harbor
 ```
 
 ### Fedora / RHEL / CentOS (YUM/DNF)
@@ -83,12 +84,12 @@ sudo apt install agent-harbor
 # Download repository configuration
 sudo curl -fsSL https://yum.agent-harbor.com/agent-harbor.repo -o /etc/yum.repos.d/agent-harbor.repo
 
-# Import the GPG key
-sudo rpm --import https://yum.agent-harbor.com/gpg-key.asc
+# Install the signing key
+sudo curl -fsSL https://yum.agent-harbor.com/agent-harbor-archive-keyring.asc -o /etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor
 
 # Install
-sudo dnf install agent-harbor
-# Or on older systems: sudo yum install agent-harbor
+sudo dnf install agent-harbor-archive-keyring agent-harbor
+# Or on older systems: sudo yum install agent-harbor-archive-keyring agent-harbor
 ```
 
 ### Alpine Linux (APK)
@@ -181,26 +182,26 @@ not on the repository host that serves the key:
 
 ```bash
 # Download the key
-curl -fsSL https://apt.agent-harbor.com/gpg-key.asc -o agent-harbor.asc
+curl -fsSL https://apt.agent-harbor.com/agent-harbor-archive-keyring.pgp -o agent-harbor-archive-keyring.pgp
 
 # Show the key fingerprint; it must match the installation page's
-gpg --show-keys agent-harbor.asc
+gpg --show-keys agent-harbor-archive-keyring.pgp
 
-# After verification, import the key
-sudo gpg --dearmor -o /etc/apt/keyrings/agent-harbor.gpg agent-harbor.asc
+# After verification, install the key
+sudo install -m 0644 agent-harbor-archive-keyring.pgp /usr/share/keyrings/agent-harbor-archive-keyring.pgp
 ```
 
 ### YUM
 
 ```bash
 # Download the key
-curl -fsSL https://yum.agent-harbor.com/gpg-key.asc -o agent-harbor.asc
+curl -fsSL https://yum.agent-harbor.com/agent-harbor-archive-keyring.asc -o agent-harbor-archive-keyring.asc
 
 # Show the key fingerprint; it must match the installation page's
-gpg --show-keys agent-harbor.asc
+gpg --show-keys agent-harbor-archive-keyring.asc
 
-# After verification, import the key
-sudo rpm --import agent-harbor.asc
+# After verification, install the key
+sudo install -m 0644 agent-harbor-archive-keyring.asc /etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor
 ```
 
 ### Alpine
@@ -297,12 +298,11 @@ sudo pacman -Syu
 
 ```bash
 # Debian/Ubuntu
-sudo apt remove agent-harbor
 sudo rm /etc/apt/sources.list.d/agent-harbor.list
-sudo rm /etc/apt/keyrings/agent-harbor.gpg
+sudo apt remove agent-harbor agent-harbor-archive-keyring
 
 # Fedora/RHEL
-sudo dnf remove agent-harbor
+sudo dnf remove agent-harbor agent-harbor-archive-keyring
 sudo rm /etc/yum.repos.d/agent-harbor.repo
 
 # Alpine

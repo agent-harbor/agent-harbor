@@ -1,0 +1,101 @@
+#+TITLE: The test cleanup reads the arguments and environment of processes that are not the run's
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 715daf46 (=agents=); source read
+  :area: scripts/cleanup-test-processes.sh (proc_source, read_proc_suite_identity, send_signal), called by scripts/run-test-suite.sh at start and at exit
+  :END:
+
+* Observed
+
+  =scripts/run-test-suite.sh= runs =scripts/cleanup-test-processes.sh= when
+  it starts and when it ends. The cleanup scans every process of the user
+  before it knows whether a process belongs to the run:
+
+  - =proc_source=: one =grep= over every =/proc/<pid>/comm= keeps the
+    processes whose name is one of =ah=, =ah-rest-server=, =scripted-agent=,
+    =amp=, =claude=, =codex=, =copilot=, =gemini=, =llm-api-proxy=,
+    =ah-fs-snapshot*=, =agentharborfs-daemon=, =node= or =wezterm-mux-ser=.
+    It then reads the whole command line of each (=/proc/<pid>/cmdline=).
+  - =read_proc_suite_identity= then reads each candidate's environment
+    (=/proc/<pid>/environ=) for the run's identity entries.
+  - Without =/proc= (macOS), it reads =ps= output with command lines.
+
+  The list names the coding-agent CLIs and =node=, so every agent session or
+  Node process of the same user is read, whoever started it. A command line
+  or an environment can hold credentials, such as an API key in an argument
+  or a variable. The script uses only the entries it looks for, but reading
+  the file is already a read of everything in it, and a process the run does
+  not own gives the cleanup no reason to look.
+
+  The run-end daemon check (=scripts/check-test-daemons.sh=) has the same
+  kind of scan; its fix is reviewed but has not landed yet.
+
+* Expected
+
+  Not specified. Proposed: the cleanup acts only on the run's own processes,
+  as the run's own register names them:
+
+  - Each process the run starts is recorded in the run's register with its
+    pid and start time. The cleanup reads that register, never the process
+    table.
+  - The cleanup reads no other process's command line or environment, and
+    never a candidate's environment to decide ownership.
+  - It signals a registered process only after checking that the pid still
+    has the recorded start time, and through a pidfd opened for that process
+    (=pidfd_open(2)=, =pidfd_send_signal(2)=,
+    <https://man7.org/linux/man-pages/man2/pidfd_send_signal.2.html>). A
+    recycled pid is never signalled.
+  - Leftovers of an earlier run that was killed are found through that run's
+    register. A register whose owner (pid and start time) is gone names
+    processes that may remain, and each is checked and signalled as above.
+    Nothing scans other processes' arguments for a run id.
+
+  A test should hold this. It starts a decoy process of the same user,
+  outside the run, whose name is on today's candidate list (for example
+  =node=), with a recognisable marker in its arguments and environment. The
+  wrapper's startup and exit cleanups run. Then:
+  - the decoy is still running;
+  - the cleanup did not read its =cmdline= or =environ=. Show this by
+    tracing the cleanup's file reads, or by making the decoy's files
+    unreadable and checking that the cleanup neither fails nor changes its
+    result.
+  A second case registers a process, lets it exit, and starts another with
+  the same pid if the test can arrange it. That process must not be
+  signalled.
+
+* Evidence
+
+  - =scripts/cleanup-test-processes.sh=, =proc_source= (about lines 279 to
+    333): the =comm= name list, then =/proc/$pid/cmdline=.
+  - =scripts/cleanup-test-processes.sh=, =read_proc_suite_identity= (about
+    lines 154 to 184): =grep -z ... /proc/$pid/environ=.
+  - =scripts/run-test-suite.sh=: =cleanup_test_processes startup=, and the
+    exit trap =cleanup_test_suite=, which calls it again.
+  - The run's register already exists (=another_live_suite_is_registered=,
+    =prune_stale_suite_registry=: one record per run with the owner's pid
+    and start time). It records the run's owner, not the processes the run
+    started.
+
+* Suggested direction
+
+  - Record every process the run starts in the run's register (pid and
+    start time), and make that register the cleanup's only input.
+  - Signal through a pidfd after checking the start time.
+  - Drop the =comm=, =cmdline= and =environ= scans.
+  - Until then, run the wrapper in a private pid namespace on a shared
+    account, so that the scans see only the run's own processes.
+
+* Related
+
+  - =issues/2026-11-14-the-test-cleanup-signals-unmarked-processes-on-the-absence-of-another-live-suite-not-on-proof-of-ownership.org=:
+    the same cleanup's *signals*, sent without proof that a process is the
+    run's. This record is about its *reads*. The register proposed here is
+    also the positive proof of ownership that record asks for.
+  - =issues/2026-10-20-macos-withholds-another-process-environment.org=: on
+    macOS another process's environment is often unreadable, another reason
+    not to decide ownership by reading it.
+  - Searched before filing: =issues/= for =cleanup-test-processes=,
+    =environ= and =cmdline=. No record covers the reads.

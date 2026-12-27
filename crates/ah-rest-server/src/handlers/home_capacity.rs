@@ -238,6 +238,8 @@ fn read_host_memory_gib() -> Option<(f64, f64)> {
     }
 }
 
+// Only the Linux reader calls this; the unit test exercises the parser on every OS.
+#[cfg(any(target_os = "linux", test))]
 fn parse_proc_meminfo_gib(content: &str) -> Option<(f64, f64)> {
     let mut total_kib = None;
     let mut avail_kib = None;

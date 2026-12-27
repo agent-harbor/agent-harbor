@@ -101,7 +101,8 @@ def to_python(expr: str) -> tuple[str, dict[str, str]]:
             placeholder = f"ctx{len(names)}"
             names[placeholder] = match.group("name")
             out.append(placeholder)
-    return "".join(out), names
+    # Stripped: a leading `!` becomes " not ", which Python reads as an indent.
+    return "".join(out).strip(), names
 
 
 def walk(node: ast.AST, values: dict[str, str]) -> str | bool:

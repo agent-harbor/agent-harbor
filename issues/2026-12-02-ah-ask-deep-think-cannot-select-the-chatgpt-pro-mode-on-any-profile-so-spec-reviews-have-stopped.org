@@ -1,0 +1,46 @@
+#+TITLE: `ah ask --deep-think` cannot select the ChatGPT Pro mode on any profile, so spec reviews have stopped
+
+* Issue
+  :PROPERTIES:
+  :status: filed
+  :recorded: 2026-12-02
+  :observed_in: agent-harbor-cli 0.6.17 (=ah-merged ask --service chatgpt --deep-think=), three working ChatGPT browser profiles, 2026-11-30 22:19 to 2026-12-02
+  :area: [[file:../specs/Browser-Automation/Browser-Command.md][browser automation]], =crates/ah-cli/src/ask.rs= (the "Intelligence mode" selector for =deep-think=)
+  :END:
+
+  Every review attempt on all three working profiles ends in about 20 seconds with nothing sent. A one-line probe
+  prompt fails the same way, so the size of the attached bundle is not the cause. Rounds 12 and 13 of the campaign
+  ran through the same profiles until about 18:00 on 2026-11-30.
+
+* Observed
+
+  - The error is
+    =Research brief error: Element not found: power slider or menuitemradio matching Pro Extended | Pro (Intelligence mode option for "deep-think")=
+    and the delivery record says the message was not sent.
+  - A review that gets past it runs normally for about an hour (the other failure seen on these profiles: a first
+    attempt that hangs to the one-hour timeout).
+  - Round 15 of the campaign, with the five new ReproOS clusters first in its queue, has had 0 of 11 answers for
+    over a day. A probe every 25 minutes keeps failing on all three profiles.
+
+  2026-12-24 re-check: one probe (a one-line prompt, on one of the three profiles, =ah 0.6.17-dev=)
+  ended after 7.7 seconds with the same error, nothing sent and no fallback to a weaker mode, so the selector fails
+  closed. The probe passed on 2026-12-13 on the same profile, so the page's menu changed or the Pro entry is hidden
+  since then. The failure message still does not say which. The proposed fix is specified in
+  [[file:../specs/Browser-Automation/ChatGPT-Intelligence-Mode.md][ChatGPT Intelligence Mode]].
+
+* Expected
+
+  =--deep-think= selects the strongest reasoning mode the account offers, or fails with a message that names the cause
+  (the option is hidden by a usage limit, with its reset time if the page shows it, or the menu changed), so that a
+  person or a driver can tell waiting from fixing.
+
+* Evidence
+
+  The campaign's per-attempt logs (every attempt), its probe log (one probe every 25
+  minutes since 2026-12-01 02:58), and the campaign's =submission-log.tsv=. Unconfirmed: the cause is not known. Two readings fit: the account's Pro usage limit was reached and the page hides
+  the option, or the page's menu changed. To demonstrate which: open one profile (=ah browser-profiles login=) and look
+  at the model menu. A fix that lists the options the selector sees, in the failure message, settles it without a person.
+
+* Related
+
+  The spec-review campaign, =milestones/2026-11-25-Spec-Review-Campaign.data/friction-log.md= (2026-12-01).

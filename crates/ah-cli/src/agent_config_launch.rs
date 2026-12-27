@@ -240,6 +240,11 @@ pub struct AgentConfigSessionGuard {
 }
 
 impl AgentConfigSessionGuard {
+    /// The session directory of the delivered files, if one was written.
+    pub fn session_dir(&self) -> Option<&Path> {
+        self.delivered.session_dir()
+    }
+
     /// Remove the delivered files now (before an `exec` or `process::exit`
     /// that would skip `Drop`). Idempotent.
     pub fn teardown_now(&mut self) {
@@ -735,6 +740,9 @@ impl start::AgentStartArgs {
         // `ProxyDeliverySpec` (Proxy-Delivery.md § Start and lifecycle).
         if !applied.experiment_flag.is_empty() {
             let _ = self.agent_config_experiment_flag.set(applied.experiment_flag);
+        }
+        if let Some(dir) = applied.guard.as_ref().and_then(AgentConfigSessionGuard::session_dir) {
+            let _ = self.agent_config_session_dir.set(dir.to_path_buf());
         }
         Ok(applied.guard)
     }

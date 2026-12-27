@@ -321,7 +321,8 @@ X-AH-Signature: keyid=<id>, ts=<unix>, nonce=<random>, sig=<hex>
   window and replayed nonces. Each adapter has its own key, stored only in that
   adapter's secret store and the server's runtime secrets, never in
   infrastructure state.
-- Responses: `202` accepted for processing; `400` malformed; `401` signature
+- Responses: `202` accepted, once dispatch has settled every recipient (step 6
+  below); `400` malformed; `401` signature
   failure; `413` over the size limit; `5xx` retryable (adapters retry with
   backoff; the nonce makes retries safe to deduplicate). A `429` from the
   server's front-door rate limiting is retryable like a `5xx`.
@@ -435,7 +436,11 @@ request is authenticated:
 5. The body must parse as an RFC 5322 message with a header section (`400`);
    the sender is verified (below) and the recipients routed through the address
    model.
-6. The message is handed to the dispatch seam: `202 {"status":"accepted"}`.
+6. The message is handed to the dispatch seam, and `202 {"status":"accepted"}`
+   is answered once dispatch has settled every recipient; until then the nonce
+   claim is pending, so a retry after the claim is taken over is processed,
+   not answered `duplicate`. An adapter's request timeout covers that dispatch
+   time.
 
 Every `401` has the same body (`{"error":"unauthorized"}`); the reason is
 logged with the key id, never the secret. `400`, `413` and `503` bodies carry a
@@ -454,20 +459,32 @@ of when it was signed:
 - the same nonce with a different digest (other body, recipients, sender or
   receipt time) is a replayed nonce: `401`;
 - the same nonce and digest while the first request is still being processed
-  is `503` (retry later);
+  (its claim pending) is `503` (retry later);
 - a request answered `5xx` releases its claim, so the retry is processed; one
   refused `400`/`401`/`413` before the claim never consumes the nonce. A claimed
   request is processed to completion even if the adapter disconnects, so its
-  claim is always settled.
+  claim is always settled while its server runs. A pending claim carries its
+  own token (the time it was written); one older than ten minutes (its process
+  stopped before dispatch settled) is taken over by the next retry, which is
+  processed, and completing or releasing a claim acts only while the row is
+  still that claim's, as for the Email Channel handoff below. The dispatch of a
+  claimed message is bounded below the takeover time, and an adapter's request
+  timeout covers that bound.
 
-A claim expires `signature-window-seconds` after the later of `ts` and its
-arrival — past the last instant a request with that `ts` could pass step 2 —
-and expired claims are pruned on later claims, so the store stays bounded by
-the request rate times the window. A retry after expiry needs a fresh `ts` and
-is processed again; dispatch of credential-bearing purposes is single-use
-anyway. Claims live in the server database (`inbound_email_nonces`), so
-replicas that share the hosted PostgreSQL share replay protection, and a
-restart does not reopen the window.
+A completed claim expires `signature-window-seconds` after the later of `ts`
+and its arrival — past the last instant a request with that `ts` could pass
+step 2 — and expired claims are pruned on later claims. A pending claim does
+not expire: it is completed, released or taken over (above), so a retry
+re-signed with a fresh `ts` while the first request is still dispatching is
+answered `503`, never processed a second time. _Proposed 2026-12-26_: a
+pending claim older than the takeover time is pruned with the expired claims,
+since a retry would take it over anyway, so one whose retry never comes (the
+adapter dropped its copy) does not stay. The store therefore stays bounded by
+the request rate times the window or the takeover time, whichever is longer.
+A retry after expiry needs a fresh `ts` and is processed again; dispatch of
+credential-bearing purposes is single-use anyway. Claims live in the server
+database (`inbound_email_nonces`), so replicas that share the hosted
+PostgreSQL share replay protection, and a restart does not reopen the window.
 
 **Adapter keys.** Runtime secrets, never configuration or infrastructure
 state: `AH_INBOUND_EMAIL_KEYS` holds comma-separated `<keyid>=<secret>`
@@ -594,8 +611,13 @@ names no original recipient), envelope sender, receipt time,
 adapter key id, nonce and the authentication result — is handed to an
 `InboundMessageSink`. The server's sink is a bounded in-process queue whose
 receiver purpose dispatch takes once at startup; a full queue is `503`. Purpose
-dispatch consumes the queue and is not part of ingestion. Logs carry recipient
-counts, never addresses, because login addresses are secrets.
+dispatch consumes the queue and is not part of ingestion, but ingestion waits
+for it: the sink reports when every recipient of the message has an outcome
+(handled or dropped; a `handler_failed` recipient is not settled, "Failed
+handlers" below), and only then is the `202` answered and the claim
+completed (step 6). The message never waits on disk for dispatch: until the
+`202`, the adapter's own copy is the one that survives a restart. Logs carry
+recipient counts, never addresses, because login addresses are secrets.
 
 **Purpose dispatch.** The server (`ah-rest-server`, and the `ah` daemon,
 which runs the same server) starts the dispatcher when it starts; it drains the
@@ -631,16 +653,41 @@ that fails or panics costs only its own recipient:
   is mallory's to `mailparse` and alice's to `mail-parser` — is therefore not
   a pass for either, and acts for nobody bound. A transient key failure on
   this second verification fails the handler (`handler_failed`): the message
-  was already accepted. _Proposed 2026-12-11 (security fix)_: the handler
-  runs after the inbound API has answered `202` (the message is queued for
-  purpose dispatch), so it has no status to make the adapter retry with; the
-  message is then not dispatched to the Email Channel at all — lost for that
-  recipient, never dispatched twice — and the `handler_failed` audit record
-  is what an operator sees. The gate fetched the same key moments earlier, so
+  has passed ingestion. The failure is temporary, so it is not acknowledged:
+  the request is answered `5xx`, which releases its claim, and the adapter
+  keeps its copy and retries until the message is dispatched; the
+  `handler_failed` audit record is what an operator sees ("Failed handlers"
+  below). The gate fetched the same key moments earlier, so
   this needs DNS to fail between the two lookups. The handoff deduplicates as
   the relay webhook does ("Delivery dedup"), and takes commands from the
   `Subject:` and the body by the same rules ("Commands from the `Subject:`",
   "Commands from the body").
+- **Failed handlers.** _Proposed 2026-12-26_: a recipient whose handler
+  fails, for a reason that will pass or not (a panic included), is not
+  settled and is audited `handler_failed`. The message is not acknowledged,
+  so its source delivers it again: the inbound message API and the relay
+  webhooks answer `5xx`, and the IMAP source leaves the message unseen. A
+  retry repeats the whole verification order and dispatches every recipient
+  again, since the replay store holds one claim per request, not one per
+  recipient. The recipients already handled are not handled twice: the Email
+  Channel deduplicates per install ("Delivery dedup"), and a login holds one
+  mail ("Single use"). Only a command's reply that a failed dispatch had
+  already sent may be sent again. An earlier delivery's pending claim fails
+  the handler until it is taken over after ten minutes, so an adapter keeps
+  retrying for longer than that. A message whose handler never succeeds ends
+  where its source keeps undelivered mail. For the SES adapter, that is its
+  failure queue. For the relay webhooks, it is the provider, which drops the
+  message at its own retry limit; the `handler_failed` audit records are then
+  the only trace. For the IMAP source, it is the polled mailbox. The IMAP
+  source goes on with the rest of its cycle after a failed handler, so one
+  such message does not hold up the mailbox. Before it tries that message
+  again, it waits a minute, then twice as long after each further failure.
+  The wait is counted in memory, per message, from its first failed handler,
+  as for transient verdicts ("Transient verdicts" under Inbound
+  authentication). A message whose handler has kept failing for a day is
+  marked `\Seen` and logged at warn level with its UID. A restart starts the
+  day again, so no message is given up before a day of tries. Marking the
+  message unseen again replays it.
 - **Unknown mailboxes.** A well-formed address with nothing behind it — an
   unknown purpose or slug (no install claims it; two claiming one mailbox is
   refused as ambiguous), a login token nobody registered — is dropped.
@@ -701,10 +748,13 @@ that fails or panics costs only its own recipient:
   mail); any other server seals with a key of its own process, which suffices
   for one process on SQLite (held mail then does not outlive a restart, and its
   login expires); when inbound mailboxes are configured it logs a warning
-  naming the variable at startup. A held mail that does not open with the
-  server's key is left in place and expires with its login; until then the
-  account's authenticator reports the key mismatch instead of taking a later
-  held mail of the same account.
+  naming the variable at startup. On the hosted platform no server holds
+  login mail under this key: the login-mail instance (§ Adapters) seals each
+  held mail to the mailbox owner's X25519 public key, and only a device or
+  executor where the owner is logged in opens it. A held mail that does not
+  open with the server's key is left in place and expires with its login;
+  until then the account's authenticator reports the key mismatch instead of
+  taking a later held mail of the same account.
 - **Bounded growth.** Every delivery to a registered login address, every
   login opened and every take deletes the logins whose window has passed,
   with their held mail, so `inbound_login_requests` is bounded by the logins
@@ -771,6 +821,19 @@ message API. It deletes the stored copy on `202` and keeps it on `401`, `403`,
 `404` or exhausted retries, which go to a failure queue for replay. The
 implementation lives in the `agent-harbor/infra` repository.
 
+Login mail is the exception: SES never receives it. The hosted login-mail
+domain's MX is the AgentHarborOS login-mail instance, an attested confidential
+VM ([Sensitive-Store-Key-Custody.md § An AgentHarborOS confidential VM as holder](Sensitive-Store-Key-Custody.md#an-agentharboros-confidential-vm-as-holder)).
+It terminates SMTP itself (STARTTLS ends inside the TEE, and an MTA-STS policy
+in `enforce` mode makes senders require TLS to it), runs the login-mail steps
+of the pipeline (DKIM and DMARC, correlation, extraction) inside the instance,
+and seals each held mail to its owner's public key (§ "Held mail is
+encrypted"). Apart from a device or executor where the owner is logged in, which
+opens it, nothing outside the instance sees a login link or code in the clear
+([Platform-Login-and-Credential-Sync.md § Threat model](Platform-Login-and-Credential-Sync.md#threat-model)).
+The instance answers the sender's `250` only once the mail is sealed and
+dispatched, so a sender's retry is safe: delivery is at least once.
+
 Cloudflare Email Routing does not fit the hosted shape: its rules match either
 one literal address or, with the catch-all, every address of the zone, and the
 catch-all exists only for the zone apex
@@ -812,7 +875,8 @@ rebuilt from parsed fields has no verifiable DKIM signature; (3) the
 `recipient`, SendGrid `envelope.to`, Postmark `OriginalRecipient` — never
 `To:`, at most 50, each a single plausible address, routed through the address
 template; (4) `InboundEmailApi::ingest`. Accepted (and DMARC-dropped) mail is
-`200`, as the providers expect; transient failures `503`, which they retry;
+`200`, as the providers expect; transient failures and a failed handler
+("Failed handlers" above) `503`, which they retry;
 the payload may be up to three times `max-message-bytes` plus 1 MiB (the
 providers add parsed copies), the raw message itself at most
 `max-message-bytes` (`413`). Audit records name the source
@@ -859,13 +923,17 @@ of the template, and every purpose still requires a DKIM-authenticated sender.
 Each poll opens one authenticated IMAP session and uses it for the whole
 cycle — providers throttle or lock out accounts that log in repeatedly. It
 fetches up to 100 unseen messages without marking them
-(`UID FETCH BODY.PEEK[]`), passes each through `InboundEmailApi::ingest` and marks it
+(`UID FETCH BODY.PEEK[]`), leaving out those still waiting after a failed
+handler ("Failed handlers" above), so that failing messages cannot crowd out
+new mail, passes each through `InboundEmailApi::ingest` and marks it
 `\Seen` (`UID STORE`, on the same session) once ingestion decided (accepted,
 DMARC-dropped, or permanently unusable); a transient failure leaves it and the
-rest unseen for the next poll. A session failure mid-cycle (dropped
+rest unseen for the next poll, except a failed handler, which leaves only its
+own message ("Failed handlers" above). A session failure mid-cycle (dropped
 connection, timeout) ends the cycle without reconnecting, leaving every
 message not yet marked unseen.
-A crash between dispatch and marking delivers a message twice at most. Audit
+Apart from the retries of a failed handler ("Failed handlers" above), a crash
+between dispatch and marking delivers a message twice at most. Audit
 records carry `adapter_key_id` `imap` and `nonce` `uid-<IMAP UID>`. The server
 refuses to start with an invalid `imap` table, without an address template or
 without the password. Login mail from IMAP reaches the same database-backed

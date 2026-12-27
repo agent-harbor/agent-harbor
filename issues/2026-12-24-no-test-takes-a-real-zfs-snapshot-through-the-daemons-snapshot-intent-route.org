@@ -1,0 +1,58 @@
+#+TITLE: No test takes a real ZFS snapshot through the daemon's snapshot-intent route
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-24
+  :observed_in: agent-harbor @ 73c4d10d1c
+  :area: =crates/ah-snapshot-service/src/lib.rs= (=take_durable_zfs_snapshot_through_daemon=), =crates/ah-cli/tests/sds3_sandboxed_daemon_routes.rs=
+  :kind: missing-test
+  :severity: low
+  :source: SDS3 evidence check (=milestones/2026-10-16-Sensitive-Data-Sources.milestones.org=)
+  :END:
+
+* Observed
+
+  In an agent's sandbox a retained ZFS snapshot commits its intent through
+  the daemon (=/api/v1/session-snapshot-intents=) and makes the ZFS call
+  itself, between the commit and the record of the snapshot's identity.
+
+  The one test of this route covers the ledger rows. Closures stand in for the
+  ZFS allocation, the cleanup and the absence check, so the real path is
+  untested end to end.
+
+* Expected
+
+  =specs/Encrypted-Chat-History-Database.md= § "Who loads the daemon key",
+  item 8: the sandboxed process plans the snapshot and makes the ZFS call
+  between the two writes, and the intent is closed only after the caller
+  confirmed the snapshot absent.
+
+  Proposed: on a host with a ZFS test pool, a process marked sandboxed takes
+  and deletes a retained snapshot through the route. The test checks that the
+  snapshot exists while the intent is running, that it is gone once the intent
+  is terminated, and that the recorded identity is the snapshot's name.
+
+* Evidence
+
+  Read at the commit above:
+
+  - =crates/ah-cli/tests/sds3_sandboxed_daemon_routes.rs=
+    (=a_sandboxed_snapshot_intent_is_committed_and_closed_through_the_daemon=
+    and its child =sandboxed_snapshot_intent_child=): the closures. The module
+    documentation, "Mock justification", gives the reason: the hosts these
+    suites run on have no ZFS dataset an unprivileged test may snapshot.
+  - =crates/ah-snapshot-service/src/lib.rs=
+    (=take_durable_zfs_snapshot_through_daemon= and
+    =delete_retained_snapshot_through_daemon=): the real path. No other
+    integration test under =crates/= and =tests/= uses
+    =SessionSnapshotIntents=.
+
+* Suggested direction
+
+  =crates/ah-cli/tests/fs_snapshot_leak_zfs.rs= (=zfs_test_pool=) already finds
+  such a pool, and skips when there is none.
+
+* Related
+
+  - =milestones/2026-10-16-Sensitive-Data-Sources.milestones.org= (SDS3).

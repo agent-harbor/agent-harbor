@@ -1,7 +1,7 @@
 # Session Activity States
 
 > **Status:** ☐ Proposed, 2026-11-05 (operator request R15). Serves
-> [NI-REQ1 and NI-REQ2](WebUI-PRD.md#needs-input-authoritative-requirements)
+> [NI-REQ1 and NI-REQ2](WebUI-PRD.md#needs-input-requirements)
 > and the safe checkpoint of
 > [LU-REQ8](Live-Upgrades.md#lu-req8-a-safe-checkpoint-is-the-end-of-a-turn).
 > Open decisions: [NI-OD1 to NI-OD6](#open-decisions) (NI-OD5 and NI-OD6 decided by
@@ -181,7 +181,7 @@ agent's question as blocking live
 ### An expired login
 
 > _Approved 2026-12-10 by ZK (login_expired)._ Relayed by fm-mgr. Serves
-> [NI-REQ3](WebUI-PRD.md#needs-input-authoritative-requirements).
+> [NI-REQ3](WebUI-PRD.md#needs-input-requirements).
 
 When a turn ends because the provider no longer accepts the agent's login, the
 session waits on the operator with the wait reason `login_expired`. This is a

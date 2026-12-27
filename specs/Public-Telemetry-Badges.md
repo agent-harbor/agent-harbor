@@ -331,8 +331,7 @@ When an Agent Harbor session executes on an enrolled executor, local daemon, or 
        request the owner's sessions recorded, at a head they produced or saw (§2 item 2), and a
        user who wants forge-confirmed merges alone sets `require_forge_verified_commits`
        (§ "Configuration Schema").
-     - **Periodic detection** (☐ planned, badge milestone M6; approved 2026-11-19 by operator,
-       relayed by fm-mgr). Besides the finalization check, the daemon (and a single-tenant
+     - **Periodic detection** (☐ planned, badge milestone M6; approved 2026-11-19 by operator). Besides the finalization check, the daemon (and a single-tenant
        server) runs the same checks periodically as a consumer of the
        [repository state fetcher](Repository-State-Fetcher.md#badge-merge-detection-public-telemetry-badges-m6-the-periodic-detector),
        so a request merged after its last session ended is observed within one fetch interval
@@ -343,15 +342,14 @@ When an Agent Harbor session executes on an enrolled executor, local daemon, or 
        round confirmed) instead of a checkout's remote-tracking refs. The checks run in the
        fetcher's mirror, with the session's checkout as a transient alternate when the head is only
        there. Such an observation belongs to no session; §2 item 2, "Session-less merge
-       observations", says where it is recorded. As implemented (amended in M6, approved 2026-11-24 by operator,
-       relayed by fm-mgr): the checkout is one this machine's fetcher maps to the request's remote (the fold
+       observations", says where it is recorded. As implemented (amended in M6, approved 2026-11-24 by operator): the checkout is one this machine's fetcher maps to the request's remote (the fold
        does not say which session saw the head), used as the alternate whenever one exists so a
        blob-less mirror's missing blobs are read from it first; the candidates are those of
        requests opened within the badge's longest window (90 days); a candidate is judged when its
        deciding commit moved since it was last judged, which the detector remembers in its process
        alone; and the detector runs only where the fetcher runs (the daemon and a single-tenant
        server), never on a multi-tenant or real-hosted server. Configurable (operator decision
-       2026-11-24, D7, relayed by fm-mgr; keys, bounds and readers: approved 2026-11-26 by operator, relayed by fm-mgr): the cadence
+       2026-11-24, D7; keys, bounds and readers: approved 2026-11-26 by operator): the cadence
        of the full pass (default one minute, at least 10 seconds) and the lookback (default and
        at most 90 days) are the daemon-wide keys `badges.merge-detector-interval` and
        `badges.merge-detector-lookback`
@@ -480,7 +478,7 @@ or `/finalize`:
      commit and request observation, so one finds the row of a request that another session of
      the set opened.
    - **Session-less merge observations** (☐ planned, badge milestone M6; operator decision
-     2026-11-19, option (a), relayed by fm-mgr). A merge the periodic detector observes (§1
+     2026-11-19, option (a)). A merge the periodic detector observes (§1
      item 5, "Periodic detection") is not a session event and is recorded in no session's
      recording. It carries the fields of `SessionPullRequestMergeObserved` without
      `session_id`: `repo_fingerprint`, `forge_kind`, `pr_number`, `head_sha`, `evidence` and
@@ -1036,8 +1034,7 @@ milestone.
 
 ### 4. `POST /api/v1/user/badge-observations`
 
-☐ Planned (badge milestone M6; the route is the operator's decision of 2026-11-19, option (a),
-relayed by fm-mgr). The authenticated route by which a daemon delivers its periodic detector's
+☐ Planned (badge milestone M6; the route is the operator's decision of 2026-11-19, option (a)). The authenticated route by which a daemon delivers its periodic detector's
 session-less merge observations (§2 item 2, "Session-less merge observations") to a badge
 ledger on this server.
 
@@ -1048,7 +1045,7 @@ ledger on this server.
 - **Body**: `{"observations": [ … ]}`, each observation an object with exactly
   `repo_fingerprint`, `forge_kind`, `pr_number`, `head_sha`, `evidence` and `timestamp`: at
   most 256 observations and 64 KiB; `repo_fingerprint` 64 lowercase hex characters, `head_sha` 40 or 64, `forge_kind` and `evidence` from their
-  enumerations (§1 item 4), `pr_number` at least 1 (amended in M6, approved 2026-11-24 by operator, relayed by fm-mgr: a
+  enumerations (§1 item 4), `pr_number` at least 1 (amended in M6, approved 2026-11-24 by operator: a
   request number is never 0, §1 item 4), `timestamp` in Unix seconds. Unknown fields, and a
   malformed body or field, are refused with `400` and nothing is written.
 - **Effect**: each observation goes through the update-only merge-observation rule of §2 item 2

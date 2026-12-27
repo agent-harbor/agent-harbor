@@ -147,6 +147,20 @@
   signed `org_id` claim checked against live membership; the contradiction this
   record measures is with ECP § 1.2, which says no human-held token carries one.
 
+* Suggested direction
+
+  2026-12-20: the operator chose "Path segment". The commit "docs(vault): a
+  hosted vault request names its vault in the path" states it in
+  =specs/Platform-Login-and-Credential-Sync.md= § "Hosted vault storage":
+  =/api/v1/vault/personal/…= and =/api/v1/vault/orgs/{org_id}/…=, the
+  organization resolved against the caller's live =org_members= row and
+  its =access_epoch=, no fallback to the personal vault and no token claim.
+  What remains is code in the vault-sync client and the server routes in
+  the platform repository (an API shape change, before release), and
+  whatever the platform repository's control-plane spec says about the
+  token claim, which this edit could not read (a private repository). The
+  test under "Confirmation" judges against the section as now written.
+
 * Related
 
   - =platform/issues/2026-11-28-a-third-party-grant-records-no-acting-organization-or-access-epoch-so-nothing-rechecks-the-users-right-to-the-credential-it-spends.md=

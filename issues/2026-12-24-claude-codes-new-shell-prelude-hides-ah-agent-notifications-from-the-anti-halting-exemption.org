@@ -1,0 +1,114 @@
+#+TITLE: Claude Code's new shell prelude hides =ah agent notifications= from the anti-halting exemption, so the idle channel is monitored as a command
+
+* Issue
+  :PROPERTIES:
+  :status: fixed (2026-12-24)
+  :recorded: 2026-12-24
+  :observed_in: agent-harbor @ 715daf468d and release 0.6.28 (code); Claude Code 2.1.358 (wrapper)
+  :area: crates/ah-command-trace-proto/src/command_selection.rs (=runs_agent_harbor_notifications=)
+  :spec: specs/Agent-Anti-Halting.md § "What is not a command although the agent starts it as a shell"
+  :END:
+
+* Observed
+
+  An agent session on macOS (=ah= 0.6.28, Claude Code 2.1.358) reported on
+  2026-12-24 that its own =ah agent monitor= and
+  =ah agent notifications= commands drew =stall.concluded=, then
+  =process.timeout= reminders 30 minutes apart, while they only waited for
+  events.
+
+  64ea64f8f8 was to prevent this: a shell whose command string runs only the
+  notification channel is internal and is never monitored. Release 0.6.28
+  contains it (its =libah_command_trace_shim.so= holds the exemption's reason
+  text). The exemption reads the whole command string, and Claude Code now
+  writes one it refuses.
+
+* Cause
+
+  Claude Code's tools still end the string with
+  =… && eval '<command>' < /dev/null && pwd -P >| <file>=, but the part before
+  it now runs programs and shell syntax of its own. Abridged:
+
+  #+begin_example
+  source <home>/.claude/shell-snapshots/<file>.sh 2>/dev/null || true && …
+  && { 'eval' 'case ":${LD_LIBRARY_PATH:-/}:" in … while :; do … esac' 2>/dev/null || :; }
+  && { { \builtin test -x <home>/.claude/rm-guard/<id>/rm && PATH="/bin:${PATH-}"
+         <home>/.claude/rm-guard/<id>/rm -f >/dev/null && … ; } 2>/dev/null || :; }
+  && eval '<command>' < /dev/null && pwd -P >| <file>
+  #+end_example
+
+  =shell_runs_only_notifications= returns =None= ("runs another command") at
+  the first command word outside =SETUP_COMMANDS=. Each new part has one:
+
+  - the library-path part: =case=, inside the first =eval=;
+  - the =rm-guard= part: the guard's own =rm=.
+
+  So the shell is an ordinary command. An idle channel then reaches its
+  deadline and is concluded stalled, as in
+  [[file:2026-12-16-stall-detector-flags-the-idle-notifications-monitor.org]].
+
+  The second exemption (=is_agent_harbor_monitor=, on a child =ah= process
+  joining the tree) does not help where that child is never reported, the case
+  64ea64f8f8 was written for.
+
+* Evidence
+
+  A line-by-line port of the matcher, not the Rust code itself, was run on
+  these strings (=ah agent notifications= as the command unless stated):
+
+  | Wrapper                                              | Channel recognised       |
+  |------------------------------------------------------+--------------------------|
+  | the one in the existing unit test                    | yes                      |
+  | a 2026-12-24 session's, complete                     | no, refused at =case=    |
+  | the same without the two new parts                   | yes                      |
+  | the same with only the library-path part             | no, refused at =case=    |
+  | the same with only the =rm-guard= part               | no, refused at that =rm= |
+  | without the new parts, running =cargo test= (control) | no, as it should be      |
+
+  The wrapper was read from a Bash tool shell on Linux. The macOS session that
+  reported the stalls has the prelude in its shells too. Not established: the
+  exact command string of its channel, and the first Claude Code version with
+  the prelude.
+
+* Expected
+
+  Agent-Anti-Halting.md: the notification channel "waits by design" and its
+  shell is internal, "in the argument of an =eval=, which is how Claude Code's
+  tools wrap every command". What the harness itself runs before that =eval=
+  does not make the channel a command.
+
+* Resolution
+
+  =claude_code_command= (=command_selection.rs=) recognises the shell a Claude
+  Code tool starts: its string begins by sourcing a shell snapshot
+  (=…/shell-snapshots/snapshot-…=) and ends with
+  =&& eval '<command>' < /dev/null && pwd -P >| <file>=. Only that =eval='s
+  argument is then judged, by the same strict rule as before. Every other
+  string is read whole, as before. =SETUP_COMMANDS= is unchanged: adding
+  =case=, =while= or the guard's =rm= to it would exempt shells that do real
+  work, and would break again at the next prelude.
+
+  The spawn-time selection of the =auto_background= takeover
+  (=command_relay.rs=) uses the same predicate, so it no longer takes the
+  channel for a command either.
+
+  Tests, with the prelude kept as a fixture
+  (=crates/ah-command-trace-proto/tests/fixtures/claude-code-shell-prelude.txt=):
+  - =the_channel_is_recognised_behind_claude_codes_prelude=: the complete
+    prelude, and each of the two new parts alone;
+  - =other_commands_behind_claude_codes_prelude_stay_commands=: =cargo test=,
+    the channel beside other work, a mention of it, and a command whose own
+    text looks like the wrapper's end;
+  - =test_the_notification_monitor_behind_claude_codes_prelude_is_never_monitored=
+    (=live_anti_halting.rs=): the live monitor, with =sleep 600= behind the
+    same prelude still monitored.
+
+  Remaining: the rule depends on the wrapper's first and last commands. If
+  Claude Code changes those, the channel is monitored again. The declared-wait
+  proposal of the 2026-12-16 issue would remove that dependence.
+
+* Related
+
+  - [[file:2026-12-09-the-anti-halting-monitor-concludes-the-sessions-own-notification-monitor-stalled.org]]
+  - [[file:2026-12-06-the-bootstrapped-ah-agent-monitor-runs-as-ah-wrapped-so-anti-halting-concludes-it-deadlocked.org]]
+  - Commits f4ce2d3d6e, 678c622ba6, 64ea64f8f8.

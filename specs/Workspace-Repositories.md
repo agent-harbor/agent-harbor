@@ -1171,10 +1171,15 @@ participates in LLM provider and account selection:
   $\bigcap_{r \in \text{GovernedRepos}(S)} \text{AllowedAccounts}(r)$.
 - For a newly spawned implementation sub-session with a clean history
   ($\text{HistoryExposedRepos}(S) = \emptyset$), parked repositories in `.ah-parked/`
-  are hidden by the sandbox and **excluded** from the intersection, so a workspace
-  that mixes personal, open-source, and company-governed repositories can run
-  implementation sessions on a coherent subset whose allowed accounts intersect
-  non-emptily.
+  are hidden by the sandbox and, where the selection is enforced
+  (`selection_isolation = "enforced"`), **excluded** from the intersection, so a
+  workspace that mixes personal, open-source, and company-governed repositories can
+  run implementation sessions on a coherent subset whose allowed accounts intersect
+  non-emptily. On a focus-only executor (a developer's own machine) they stay
+  readable at the live checkout and so stay in $\text{GovernedRepos}(S)$; a launch
+  whose only admissible accounts need the exclusion is refused, naming the
+  focus-only limit ([Credentials Management → Intersection Over the Remaining Repository Set and History Taint](Credentials-Management.md#intersection-over-the-remaining-repository-set-and-history-taint-)
+  owns the rule).
 - Because an agent cannot restore a parked repository in place, expanding the
   repository selection creates a **new preparation with a new recorded contract**.
   If the expanded preparation carries parent transcript history (e.g. via fork or

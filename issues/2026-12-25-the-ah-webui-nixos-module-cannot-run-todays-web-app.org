@@ -1,0 +1,94 @@
+#+TITLE: The ah-webui NixOS module cannot run today's web app
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 715daf468d
+  :area: nix/nixos-modules/ah-webui.nix, nix/nixos-modules/tests/ah-webui-test.nix, webui/app
+  :kind: defect
+  :severity: medium
+  :source: reading the module against the web app's sources, 2026-12-25
+  :END:
+
+* Observed
+
+  =services.agent-harbor.webui= runs the web app as a Node.js server behind
+  nginx. Three things keep it from working with the app in =webui/app=:
+
+  1. There is no server for it to start. The unit runs
+     =node <package>/server.js= (=ah-webui.nix:330=). The app builds with the
+     preset =cloudflare-pages= (=webui/app/app.config.ts:156=), not a Node.js
+     one, and nothing in the tree makes a =server.js= from it. The option's
+     default, =pkgs.ah-webui= (=ah-webui.nix:59=), is defined nowhere in the
+     tree. Evaluating the unit without a package of one's own stops with:
+
+     #+begin_example
+     error: ah-webui package not available
+     #+end_example
+
+  2. Its API settings have no effect. With
+     =settings.apiBaseUrl = "http://127.0.0.1:9443"= the unit's environment
+     file is:
+
+     #+begin_example
+     NODE_ENV=production
+     PORT=3002
+     HOST=127.0.0.1
+     API_BASE_URL=http://127.0.0.1:9443
+     #+end_example
+
+     The app reads =API_SERVER_URL=, then =SSR_SERVER_URL=, and otherwise
+     uses =http://localhost:3001= (=webui/app/src/lib/api-target.ts:13= and
+     =:6=). =settings.adminApiBaseUrl= becomes =ADMIN_API_BASE_URL=
+     (=ah-webui.nix:49=), which the app does not read either.
+
+  3. The browser's API requests reach no API. In the browser the app calls
+     =/api/v1= on its own origin (=webui/app/src/lib/api.ts:21=). The
+     module's nginx sends those requests to the Node.js server
+     (=ah-webui.nix:456=), and the app has no route for them. Its only
+     forwarder is Vite's =server.proxy= (=webui/app/app.config.ts:209=),
+     which belongs to the development server.
+
+  The module's VM test shows none of this. It runs a stand-in =server.js=
+  written in the test itself (=ah-webui-test.nix:30-35=). Its header names
+  the check =ah-webui-test= (=:14=), but the test is in neither the flake's
+  checks nor the =Justfile=.
+
+* Expected
+
+  The module's own text says what it should do: "This should be the built
+  SolidJS application with SSR support", and =apiBaseUrl= is the "Base URL
+  for the Access Point REST API. The WebUI makes server-side requests to this
+  URL." The milestone that added it (M33 in
+  =milestones/Multi-Tenant-Access-Point.plan.org=) asks for "NixOS modules for
+  deploying the admin dashboard services in production environments".
+
+* Evidence
+
+  - Items 1 and 2: the module evaluated with =nix-instantiate --eval= on
+    x86_64-linux with nixpkgs' =nixos/lib/eval-config.nix=, reading the
+    unit's =ExecStart= without a package, and its =EnvironmentFile= with an
+    unrelated package set. The output is quoted above.
+  - Which variables the app reads, its build preset and item 3 are read from
+    the sources. The real app was not built or started under the module.
+  - =git grep -n "ah-webui-test"= finds the test's own header and the
+    milestone, and no check or recipe.
+
+* Suggested direction
+
+  The hub serves the web app itself, beside its API
+  (=crates/ah-rest-server/src/server.rs:1434=), so a hub does not need this
+  module. The maintainer chooses:
+
+  - Remove the module, its import (=nix/nixos-modules/default.nix:61=) and its
+    test. A configuration that sets =services.agent-harbor.webui= then fails
+    at evaluation, and should be told what to use instead.
+  - Make it run the real app: a package built with a Node.js preset, the
+    variable names the app reads, and =/api/v1= sent to the API. Its test then
+    runs that package against a real API server, and is in the flake's checks
+    and the =Justfile=.
+
+* Related
+
+  - =milestones/Multi-Tenant-Access-Point.plan.org=, M33.

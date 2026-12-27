@@ -2176,11 +2176,13 @@ kill`), never by pid or process group: the manager reaps a unit's main
      disconnected-recorder grace does not end the session while the new runner
      starts.
 
-The session keeps its id, row, recording (one `.ahr` continues across
-runner generations, with the upgrade events between them), hub identity and
-priority. Event sequence numbers continue across generations: the new runner
-starts at the old runner's last emitted frame sequence plus one, read from
-the final manifest.
+The session keeps its id, row, recording (one `.ahr` continues across runner generations, with the
+upgrade events between them), hub identity and priority. On a server the hand-off is a segment
+boundary: the daemon finalizes the segment holding the old runner's records and uploads the new
+runner's into the session's next segment ([Auto-Daemonization.md § AHR streaming
+upstream](Auto-Daemonization.md#ahr-streaming-upstream) item 3). Event sequence numbers continue
+across generations: the new runner starts at the old runner's last emitted frame sequence plus one,
+read from the final manifest.
 _Amendment (LU-M6 slice 3a, approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades):_
 the last emitted frame sequence is **exact**, not a reading taken after a
 pause: an event is numbered when the uplink queues it, before any attempt to
@@ -2436,8 +2438,8 @@ capsule but did not say which binary a restart runs.
   in the current epoch's launch capsule (Agent-Session-Supervision.md §3),
   the one the session's agent last ran. Capsules are kept one per profile
   generation and epoch, immutable, and the obligation names the current one
-  (§3 "Launch capsules", manager decision 2026-12-10, pending the operator's
-  review); a target launch consumes it as its `ContinuationLaunchSpec`.
+  (§3 "Launch capsules", manager decision 2026-12-10, approved by the
+  operator on 2026-12-18); a target launch consumes it as its `ContinuationLaunchSpec`.
 - **Current agent executable**: what a new launch of the same agent with
   the same launch environment resolves now (§ Detecting a pending upgrade).
 - **Recorded runner payload** and **current runner payload**: the same pair

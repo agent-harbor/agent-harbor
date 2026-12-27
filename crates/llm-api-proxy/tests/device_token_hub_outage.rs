@@ -742,11 +742,9 @@ async fn a_hub_answer_of_revoked_ends_the_token_before_and_after_an_outage() {
         || first_dir.join("session.closed.json").exists(),
     )
     .await;
-    let (status, body) = h2_post(&mut first_tunnel, PROVIDER_HOST, PLACEHOLDER, "{}").await;
-    assert_eq!(status, 502, "{body}");
     assert!(
-        body.contains("remote_proxy_capture_session_expired"),
-        "{body}"
+        h2_connection_closed(&mut first_tunnel, PROVIDER_HOST).await,
+        "the rejected token's open tunnel is closed"
     );
     let (status, head, _) = connect_tunnel(
         proxy.addr(),
@@ -787,11 +785,9 @@ async fn a_hub_answer_of_revoked_ends_the_token_before_and_after_an_outage() {
         || second_dir.join("session.closed.json").exists(),
     )
     .await;
-    let (status, body) = h2_post(&mut second_tunnel, PROVIDER_HOST, PLACEHOLDER, "{}").await;
-    assert_eq!(status, 502, "{body}");
     assert!(
-        body.contains("remote_proxy_capture_session_expired"),
-        "{body}"
+        h2_connection_closed(&mut second_tunnel, PROVIDER_HOST).await,
+        "the rejected token's open tunnel is closed"
     );
     let refused = provider_request(&proxy, &ca_pem, &second_auth).await;
     assert_eq!(refused.status, 401, "{}", refused.body_text());
@@ -850,8 +846,10 @@ async fn an_inactive_answer_with_an_unknown_reason_still_ends_the_token() {
     )
     .await;
     assert!(hub.answered() > answered, "the hub answered");
-    let (status, body) = h2_post(&mut tunnel, PROVIDER_HOST, PLACEHOLDER, "{}").await;
-    assert_eq!(status, 502, "{body}");
+    assert!(
+        h2_connection_closed(&mut tunnel, PROVIDER_HOST).await,
+        "the rejected token's open tunnel is closed"
+    );
     let refused = provider_request(&proxy, &ca_pem, &auth).await;
     log.line(format!(
         "after the inactive answer: {} {}",
@@ -932,8 +930,10 @@ async fn an_expiry_the_hub_gave_is_honoured_during_an_outage() {
         Utc::now() >= expires_at,
         "closed before the expiry the hub gave"
     );
-    let (status, body) = h2_post(&mut tunnel, PROVIDER_HOST, PLACEHOLDER, "{}").await;
-    assert_eq!(status, 502, "{body}");
+    assert!(
+        h2_connection_closed(&mut tunnel, PROVIDER_HOST).await,
+        "the rejected token's open tunnel is closed"
+    );
     let refused = provider_request(&proxy, &ca_pem, &auth).await;
     assert_eq!(refused.status, 401, "{}", refused.body_text());
     assert!(

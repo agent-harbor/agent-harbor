@@ -5,10 +5,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: ABG-M1: the launched fork and the switch ordering are done; the process, --btw and ACP fork forms remain untested. Each milestone brings code that diverges from an account-selection or session-binding spec into line with it; take them in any order, each beginning with its failing test.
-  :last_updated: 2026-12-01
-  :executive_summary: Planned: gaps between the account-selection and session-binding specs and the code (ABG-M1).
-  :current_milestone: ABG-M1
+  :next_steps: ABG-M2: implement the model-group hold, red tests first. ABG-M1: the launched fork and the switch ordering are done; the process, --btw and ACP fork forms remain untested. Each milestone brings code that diverges from an account-selection or session-binding spec into line with it; take them in any order, each beginning with its failing test.
+  :last_updated: 2026-12-24
+  :executive_summary: Planned: gaps between the account-selection and session-binding specs and the code (ABG-M1), and agy quota holds per model group until the stated reset (ABG-M2).
+  :current_milestone: ABG-M2
   :END:
 
 * Introduction
@@ -75,3 +75,111 @@
 
 *** Outstanding Tasks
     - [ ] Write the two tests above first; both fail on today's code, which has no =forked_from= and writes =session.json= before the affinity record.
+
+** ABG-M2: An agy quota refusal holds its model group until the reset Google states
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :executor: the ABG-M2 driver
+   :END:
+
+   The rule is
+   [[file:../specs/Remote-LLM-Proxy-Account-Selection.md][Remote-LLM-Proxy-Account-Selection.md]]
+   § Model groups (decision Q128); the defect is
+   [[file:../issues/2026-12-24-an-agy-quota-refusal-holds-the-whole-account-for-five-minutes-instead-of-its-model-group-until-the-stated-reset.org][issue 2026-12-24]].
+   Only accounts of agy change. =classify_upstream_fault= and local mode stay
+   as they are. The order in which limit readings supersede each other is
+   other work and is not touched.
+
+*** Deliverables
+    - [ ] =ah-credentials=: a function beside =classify_upstream_fault= that reads the reset and the model from Google's error details, and one that describes a body by its field names only.
+    - [ ] =llm-api-proxy= limit book: a hold slot per model group, with the group's own clearing by a =2xx= and its own guard against a late refusal.
+    - [ ] A stated reset holds for at most 8 days from the refusal; clamping one logs a warning without values from the body.
+    - [ ] The model a request names reaches the check before sending, the replay decision and the response observation. A request without a readable body (a WebSocket upgrade, a streamed gRPC request) names none.
+    - [ ] The known-limited check, the alternates, the =moved_on= check and the earliest reset consider the request's group; a choice made before a model is known follows the spec's rule.
+    - [ ] A request whose alternate is held for the other group is detoured, before sending when the hold is already known, and logged and measured against the account it was sent on.
+    - [ ] The passed-on =429= names the earliest reset of the group in Google's fields too.
+    - [ ] The status document lists =limited_groups=; the warning for a refusal without a recognised reset.
+    - [ ] The issue file is deleted by the change that completes this milestone.
+
+*** Verification
+    - test_name: google_error_details_state_the_quota_reset
+      file: crates/ah-credentials/src/limit_reset.rs
+      description: The reset is read from quotaResetTimeStamp, from quotaResetDelay in every Go duration unit, and from retryDelay beside a Cloud Code domain, in an object and in a one-element array; the latest one ahead wins, and the model is read from the metadata.
+      status: pending
+      falsifying_mutation: Reading only retryDelay makes the timestamp and quotaResetDelay cases fail
+      vacuity_guard: Each case states a different reset and asserts its exact millisecond
+      negative_control: A capacity reason, a retryDelay without a Cloud Code domain, a malformed duration and a timestamp already past state no reset
+    - test_name: an_unrecognised_refusal_is_described_by_its_field_names_only
+      file: crates/ah-credentials/src/limit_reset.rs
+      description: The description of a body lists its field paths and known detail types; a distinct marker placed in every value, an unknown type name and an over-long key never appears in it.
+      status: pending
+      falsifying_mutation: Appending a field's value to its path makes a marker appear
+      vacuity_guard: Asserts that the expected paths are present
+      negative_control: A body that is not JSON is described as such, with nothing of its content
+    - test_name: a_model_id_belongs_to_one_group_or_none
+      file: crates/llm-api-proxy/src/remote/selection.rs
+      description: Gemini ids map to gemini, Claude and GPT ids to third_party, and other or empty ids to none; an account of another agent has no group for any of them.
+      status: pending
+      falsifying_mutation: Mapping an unknown id to gemini fails the none cases
+      vacuity_guard: The table holds at least one id per row of the spec's table
+      negative_control: A Gemini CLI account with a Gemini model has no group
+    - test_name: a_group_hold_lasts_until_its_reset_and_only_its_own_success_clears_it
+      file: crates/llm-api-proxy/src/remote/selection.rs
+      description: With synthetic times, a Gemini hold with a reset 51 hours ahead still holds after five minutes and one minute before the reset, and is released at it. A third_party success leaves it, a Gemini success that started later clears it, and a late refusal that started before that success does not restore it.
+      status: pending
+      falsifying_mutation: Clearing every slot on any success releases the hold on the third_party success
+      vacuity_guard: The hold is asserted present before each step that must keep or clear it
+      negative_control: The account is not held for third_party or as a whole at any point
+    - test_name: an_agy_refusal_holds_its_group_until_the_stated_reset
+      file: crates/llm-api-proxy/tests/remote_agy_model_groups.rs
+      description: Against the real serve-remote and a simulated Cloud Code host, account A refuses a Gemini request with a reset two days ahead. The session moves to B once and is served; the status document lists A's gemini group with that reset; a second Gemini session costs A no request; a Claude request of a session on A is served by A.
+      status: pending
+      falsifying_mutation: Restoring BACKOFF_WITHOUT_RESET for a stated reset changes the listed reset; holding the whole account moves the Claude request off A
+      vacuity_guard: The simulated provider counts requests per account and model, and A's first refusal is asserted
+      negative_control: A request that names no model is still sent on A
+    - test_name: sessions_stay_put_while_every_accounts_group_is_held
+      file: crates/llm-api-proxy/tests/remote_agy_model_groups.rs
+      description: With both accounts held for Gemini, ten more Gemini requests from two sessions record no account_switched event, and each 429 names the earlier of the two resets in Retry-After and in every Google reset field the answer carries.
+      status: pending
+      falsifying_mutation: Ignoring the group in the alternate's check brings the switches back
+      vacuity_guard: The switch counter is read before and after, and the ten refusals are counted at the agent
+      negative_control: A Claude request in the same state is served
+    - test_name: accounts_held_for_different_groups_detour_and_never_rebind
+      file: crates/llm-api-proxy/tests/remote_agy_model_groups.rs
+      description: A is held for Gemini and B for Claude. A session on A that alternates Gemini and Claude requests is served every time, its Gemini requests by B as request_detoured, with no attempt on a held group and no account_switched event.
+      status: pending
+      falsifying_mutation: Re-binding in place of the detour records a switch per request
+      vacuity_guard: Asserts the number of detours and which account served each request
+      negative_control: With B held for nothing, the first Gemini request re-binds the session once
+    - test_name: an_agy_refusal_without_a_reset_holds_its_group_for_five_minutes
+      file: crates/llm-api-proxy/tests/remote_agy_model_groups.rs
+      description: A refusal with no reset holds its group for five minutes, a refusal of a model outside both groups holds the whole account for five minutes even when it states two days, and each refusal without a recognised reset logs one warning with field names and none of the body's values.
+      status: pending
+      falsifying_mutation: Dropping the five-minute cap holds the account for two days
+      vacuity_guard: The hold's end is asserted within a bounded interval on both sides, and the warning's text is matched
+      negative_control: A refusal with a recognised reset logs no such warning
+    - test_name: a_stated_reset_is_held_for_at_most_eight_days
+      file: crates/llm-api-proxy/tests/remote_agy_model_groups.rs
+      description: A refusal that states a reset in year 9999 and one whose quotaResetDelay overflows each hold only their group, until 8 days after the refusal, and each logs one clamp warning with none of the body's values.
+      status: pending
+      falsifying_mutation: Removing the cap leaves the year-9999 hold in place
+      vacuity_guard: The hold and the warning are asserted present, and the hold's end is bounded on both sides
+      negative_control: A reset 7 days ahead is held unchanged and logs no clamp warning
+    - test_name: google_error_details_change_nothing_for_other_agents
+      file: crates/llm-api-proxy/tests/remote_agy_model_groups.rs
+      description: The same refusal body to a Gemini CLI account holds the whole account for five minutes, as before, and lists no groups.
+      status: pending
+      falsifying_mutation: Dropping the agent condition holds the Gemini CLI account's group until the stated reset
+      vacuity_guard: Asserts that the account is held
+      negative_control: The existing suites remote_account_selection and remote_google_login pass unchanged
+
+*** Key Source Files
+    - crates/ah-credentials/src/limit_reset.rs - the reset in Google's error details.
+    - crates/llm-api-proxy/src/remote/selection.rs - =LimitBook=, =HoldKey=, the model group.
+    - crates/llm-api-proxy/src/remote/injection.rs - =skip_known_limited=, =decide_replay=, =alternate_for=, =earliest_release=, =account_limited_until=.
+    - crates/llm-api-proxy/src/mitm.rs - =UpstreamRequestHooks=, =send_upstream_with_replays=.
+    - crates/llm-api-proxy/src/remote/observability.rs - the status document.
+
+*** Outstanding Tasks
+    - [ ] Confirm the refusal's format in production after deployment: either a hold with the reset agy shows, or the warning's field names.

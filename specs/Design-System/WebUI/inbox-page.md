@@ -163,7 +163,7 @@ question form, approval card, composer, terminal or activity feed.
 
 **Implements:**
 [WebUI-PRD.md → WINBOX-REQ4](../../WebUI-PRD.md#winbox-req4-the-inbox-is-searched-by-tag-or-session-and-next-and-back-walk-the-matches)
-(proposed); the grammar and the scoped walk are
+(approved 2026-12-26); the grammar and the scoped walk are
 [Inbox-Prioritization.md § Searching the inbox](../../Inbox-Prioritization.md#searching-the-inbox).
 
 - **INBP-14 The search field.** The toolbar's first control (INBP-4 keeps its one

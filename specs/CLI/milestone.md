@@ -169,9 +169,9 @@ DESCRIPTION
   Announce a milestone the file records as completed on the agent notification
   channel (`workflow.milestone_landed`). `ah milestone complete` and
   `ah review milestone` announce the milestone they close by themselves; this is
-  for a workflow that records a milestone's completion without that gate — the
-  native loop driver's planning strategy runs it for every milestone its
-  supervisor accepts. Refused, naming the recorded status, for a milestone the
+  for a milestone a person closed by hand. Orchestrators, the native loop
+  driver's planning strategy included, close through `ah milestone complete`,
+  which announces. Refused, naming the recorded status, for a milestone the
   file does not record as completed: nothing landed. A completed milestone with
   no session to tell is not an error, and says so.
 

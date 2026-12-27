@@ -101,7 +101,11 @@
 //! closed, so a request inside a tunnel opened earlier is refused before
 //! anything goes upstream. The tokens of open connections are also verified
 //! again every [`RemoteProxyConfig::token_revalidate_interval`], so a revoked
-//! token stops even when its device opens no new connection. A verifier that
+//! token stops even when its device opens no new connection. Revalidation
+//! asks past the verifier's positive cache
+//! ([`DeviceTokenVerifier::verify_fresh`]), and a rejection, at admission or
+//! at revalidation, also closes every connection open under the token, its
+//! tunnels included. A verifier that
 //! cannot decide never closes a session (decision Q117,
 //! `specs/LLM-Request-Capture.md` § Remote proxy service, "Hub outages"):
 //! while the server does not answer, the server verifier answers a token it
@@ -110,6 +114,20 @@
 //! the server's answer of revoked, expired or unknown ends a token. A device
 //! revocation on the server revokes all of the device's tokens, so it closes
 //! every session the device holds.
+//!
+//! # Bounds
+//!
+//! [`ListenerLimits`] bounds what a client can hold: a connection that has
+//! not authenticated yet takes one of
+//! [`ListenerLimits::max_pre_auth_connections`] slots, from its accept until
+//! its request is authenticated, and must finish its TLS handshake and send
+//! its request head within short deadlines; with every slot taken a new
+//! connection is closed at once. An authenticated request (an open tunnel or
+//! shim link until it closes) takes one of its device's
+//! [`ListenerLimits::max_open_requests_per_device`] slots and one of
+//! [`ListenerLimits::max_open_requests`], or is refused `503`
+//! `remote_proxy_too_many_open_requests`. A body is buffered only as its
+//! bytes arrive, and a tunnel's requests have their own read deadline.
 //!
 //! # CA rotation
 //!
@@ -190,10 +208,70 @@ pub const BASE_URL_PREFIX: &str = "/p/";
 /// Authentication realm named in `407`/`401` challenges.
 pub const AUTH_REALM: &str = "agent-harbor-llm-proxy";
 
-/// How long a client may take to complete the listener's TLS handshake.
-const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long a client may take to send its request head and body.
-const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(120);
+/// The refusal code of an authenticated request over the open-request
+/// bounds ([`ListenerLimits::max_open_requests_per_device`],
+/// [`ListenerLimits::max_open_requests`]).
+pub const TOO_MANY_OPEN_REQUESTS: &str = "remote_proxy_too_many_open_requests";
+
+/// What one client can hold of the listener (module documentation,
+/// "Bounds"). [`Default`] is what `serve-remote` runs with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListenerLimits {
+    /// How long a client may take to complete the listener's TLS handshake.
+    pub tls_handshake_timeout: Duration,
+    /// How long a client may take, after the handshake, to send its request
+    /// head (read before the token is checked).
+    pub request_head_timeout: Duration,
+    /// How long a client may take to send its request head and body.
+    pub request_read_timeout: Duration,
+    /// Connections accepted but not authenticated yet, at most. A connection
+    /// over it is closed at accept.
+    pub max_pre_auth_connections: usize,
+    /// Authenticated requests open at once over every device (an open
+    /// tunnel or shim link counts until it closes).
+    pub max_open_requests: usize,
+    /// Authenticated requests one device has open at once.
+    pub max_open_requests_per_device: usize,
+    /// How long a client may take to complete the TLS handshake inside a
+    /// `CONNECT` tunnel and to send each HTTP/1.1 request in it.
+    pub tunnel_read_timeout: Duration,
+}
+
+impl ListenerLimits {
+    /// Default TLS handshake deadline.
+    pub const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Default request head deadline.
+    pub const DEFAULT_REQUEST_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Default request (head and body) deadline.
+    pub const DEFAULT_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(120);
+    /// Default bound on unauthenticated connections.
+    pub const DEFAULT_MAX_PRE_AUTH_CONNECTIONS: usize = 256;
+    /// Default bound on open authenticated requests.
+    pub const DEFAULT_MAX_OPEN_REQUESTS: usize = 4096;
+    /// Default bound on one device's open authenticated requests: many
+    /// concurrent agent sessions, each with several tunnels, a shim link and
+    /// a capture-records read.
+    pub const DEFAULT_MAX_OPEN_REQUESTS_PER_DEVICE: usize = 512;
+    /// Default tunnel request deadline.
+    pub const DEFAULT_TUNNEL_READ_TIMEOUT: Duration = Duration::from_secs(120);
+}
+
+impl Default for ListenerLimits {
+    fn default() -> Self {
+        Self {
+            tls_handshake_timeout: Self::DEFAULT_TLS_HANDSHAKE_TIMEOUT,
+            request_head_timeout: Self::DEFAULT_REQUEST_HEAD_TIMEOUT,
+            request_read_timeout: Self::DEFAULT_REQUEST_READ_TIMEOUT,
+            max_pre_auth_connections: Self::DEFAULT_MAX_PRE_AUTH_CONNECTIONS,
+            max_open_requests: Self::DEFAULT_MAX_OPEN_REQUESTS,
+            max_open_requests_per_device: Self::DEFAULT_MAX_OPEN_REQUESTS_PER_DEVICE,
+            tunnel_read_timeout: Self::DEFAULT_TUNNEL_READ_TIMEOUT,
+        }
+    }
+}
+
+/// How long the admin socket waits for a request head.
+const ADMIN_REQUEST_READ_TIMEOUT: Duration = ListenerLimits::DEFAULT_REQUEST_READ_TIMEOUT;
 /// How long a connection kept alive after a capture-records read waits for
 /// the device's next request before it is closed. A device relay reads
 /// every 15 s (`traffic_report::REPORT_INTERVAL`), so its one connection
@@ -222,6 +300,66 @@ impl KeptConnections {
     /// A slot, or `None` when every slot is held.
     fn try_keep(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         Arc::clone(&self.0).try_acquire_owned().ok()
+    }
+}
+
+/// The slots of authenticated requests open now, over every device and per
+/// device ([`ListenerLimits::max_open_requests`],
+/// [`ListenerLimits::max_open_requests_per_device`]).
+struct OpenRequests {
+    total: Arc<tokio::sync::Semaphore>,
+    per_device: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    max_per_device: usize,
+}
+
+/// One open authenticated request's slots, freed when it drops.
+struct OpenRequestSlot {
+    _total: tokio::sync::OwnedSemaphorePermit,
+    per_device: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    device_id: String,
+}
+
+impl OpenRequests {
+    fn new(max_total: usize, max_per_device: usize) -> Self {
+        Self {
+            total: Arc::new(tokio::sync::Semaphore::new(max_total)),
+            per_device: Arc::default(),
+            max_per_device,
+        }
+    }
+
+    /// A slot for a request of `device_id`, or `None` when the device or
+    /// the listener has every slot open.
+    fn try_open(&self, device_id: &str) -> Option<OpenRequestSlot> {
+        let total = Arc::clone(&self.total).try_acquire_owned().ok()?;
+        let mut per_device =
+            self.per_device.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let open = per_device.entry(device_id.to_string()).or_insert(0);
+        if *open >= self.max_per_device {
+            if *open == 0 {
+                per_device.remove(device_id);
+            }
+            return None;
+        }
+        *open += 1;
+        Some(OpenRequestSlot {
+            _total: total,
+            per_device: self.per_device.clone(),
+            device_id: device_id.to_string(),
+        })
+    }
+}
+
+impl Drop for OpenRequestSlot {
+    fn drop(&mut self) {
+        let mut per_device =
+            self.per_device.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(open) = per_device.get_mut(&self.device_id) {
+            *open = open.saturating_sub(1);
+            if *open == 0 {
+                per_device.remove(&self.device_id);
+            }
+        }
     }
 }
 
@@ -301,6 +439,9 @@ pub struct RemoteProxyConfig {
     /// A separate plain-HTTP socket serving only the admin surface (a
     /// local collector scrapes it). Needs an enabled [`Self::admin`].
     pub admin_listen: Option<SocketAddr>,
+    /// What one client can hold of the listener (module documentation,
+    /// "Bounds").
+    pub limits: ListenerLimits,
 }
 
 /// Errors starting a remote proxy.
@@ -608,6 +749,13 @@ struct Shared {
     live_tokens: Arc<LiveTokens>,
     /// The slots of the connections kept alive after capture-records reads.
     kept_connections: KeptConnections,
+    /// The listener's bounds.
+    limits: ListenerLimits,
+    /// The slots of connections not authenticated yet
+    /// ([`ListenerLimits::max_pre_auth_connections`]).
+    pre_auth: Arc<tokio::sync::Semaphore>,
+    /// The slots of open authenticated requests.
+    open_requests: OpenRequests,
     /// Who may read the admin surface.
     admin: Arc<AdminAuth>,
     /// The unspent-limits-loss counters of the metrics exposition
@@ -622,14 +770,23 @@ struct Shared {
 /// connections hold each. Kept in memory only, so the revalidation task can
 /// ask the verifier about them again; a token leaves when its last
 /// connection ends. The verifier is told which tokens are held, so it never
-/// forgets their last good answers (decision Q117, "Bounds").
+/// forgets their last good answers (decision Q117, "Bounds"). Each token has
+/// a cancellation its connections watch: [`Self::end`] closes them all.
 struct LiveTokens {
-    tokens: std::sync::Mutex<HashMap<String, (DeviceToken, usize)>>,
+    tokens: std::sync::Mutex<HashMap<String, LiveToken>>,
     verifier: Arc<dyn DeviceTokenVerifier>,
 }
 
+/// One token of [`LiveTokens`].
+struct LiveToken {
+    token: DeviceToken,
+    connections: usize,
+    /// Cancelled when the token is rejected; its connections then close.
+    ended: tokio_util::sync::CancellationToken,
+}
+
 impl LiveTokens {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, (DeviceToken, usize)>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, LiveToken>> {
         self.tokens.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
@@ -642,12 +799,36 @@ impl LiveTokens {
 
     fn register(self: &Arc<Self>, token: DeviceToken) -> LiveTokenGuard {
         let digest = token.sha256_hex();
-        self.lock().entry(digest.clone()).or_insert((token, 0)).1 += 1;
+        let ended = {
+            let mut tokens = self.lock();
+            let entry = tokens.entry(digest.clone()).or_insert_with(|| LiveToken {
+                token,
+                connections: 0,
+                ended: tokio_util::sync::CancellationToken::new(),
+            });
+            // A token accepted again after it was ended starts afresh; the
+            // connections that were ended hold the old cancellation.
+            if entry.ended.is_cancelled() {
+                entry.ended = tokio_util::sync::CancellationToken::new();
+            }
+            entry.connections += 1;
+            entry.ended.clone()
+        };
         self.verifier.hold(&digest);
         LiveTokenGuard {
             live: self.clone(),
             digest,
+            ended,
         }
+    }
+
+    /// Close every connection open under the token with SHA-256 `digest`.
+    /// Returns how many there were.
+    fn end(&self, digest: &str) -> usize {
+        self.lock().get(digest).map_or(0, |entry| {
+            entry.ended.cancel();
+            entry.connections
+        })
     }
 
     /// (distinct tokens, connections holding them).
@@ -655,14 +836,14 @@ impl LiveTokens {
         let tokens = self.lock();
         (
             tokens.len(),
-            tokens.values().map(|(_, connections)| connections).sum(),
+            tokens.values().map(|entry| entry.connections).sum(),
         )
     }
 
     fn snapshot(&self) -> Vec<(String, DeviceToken)> {
         self.lock()
             .iter()
-            .map(|(digest, (token, _))| (digest.clone(), token.clone()))
+            .map(|(digest, entry)| (digest.clone(), entry.token.clone()))
             .collect()
     }
 }
@@ -671,6 +852,8 @@ impl LiveTokens {
 struct LiveTokenGuard {
     live: Arc<LiveTokens>,
     digest: String,
+    /// Cancelled when the token is rejected ([`LiveTokens::end`]).
+    ended: tokio_util::sync::CancellationToken,
 }
 
 impl Drop for LiveTokenGuard {
@@ -678,8 +861,8 @@ impl Drop for LiveTokenGuard {
         self.live.verifier.release(&self.digest);
         let mut tokens = self.live.lock();
         if let Some(entry) = tokens.get_mut(&self.digest) {
-            entry.1 = entry.1.saturating_sub(1);
-            if entry.1 == 0 {
+            entry.connections = entry.connections.saturating_sub(1);
+            if entry.connections == 0 {
                 tokens.remove(&self.digest);
             }
         }
@@ -909,6 +1092,14 @@ impl RemoteProxyServer {
                 settings,
                 live_tokens: Arc::new(LiveTokens::new(config.verifier.clone())),
                 kept_connections: KeptConnections::new(MAX_KEPT_CAPTURE_CONNECTIONS),
+                limits: config.limits,
+                pre_auth: Arc::new(tokio::sync::Semaphore::new(
+                    config.limits.max_pre_auth_connections,
+                )),
+                open_requests: OpenRequests::new(
+                    config.limits.max_open_requests,
+                    config.limits.max_open_requests_per_device,
+                ),
                 verifier: config.verifier,
                 capture_sessions,
                 accounts,
@@ -1155,9 +1346,17 @@ impl RemoteProxyServer {
                     continue;
                 }
             };
+            // A connection is held unauthenticated only while a slot is
+            // free; past the bound it is closed at once, before its TLS
+            // handshake (module documentation, "Bounds").
+            let Ok(pre_auth) = Arc::clone(&self.shared.pre_auth).try_acquire_owned() else {
+                tracing::debug!(%peer, "every unauthenticated connection slot is held; closing");
+                drop(stream);
+                continue;
+            };
             let shared = self.shared.clone();
             tokio::spawn(async move {
-                if let Err(error) = handle_connection(shared, stream, peer).await {
+                if let Err(error) = handle_connection(shared, stream, peer, pre_auth).await {
                     tracing::debug!(%peer, error = %format!("{error:#}"), "remote proxy connection ended with an error");
                 }
             });
@@ -1169,10 +1368,14 @@ async fn handle_connection(
     shared: Arc<Shared>,
     stream: TcpStream,
     peer: SocketAddr,
+    pre_auth: tokio::sync::OwnedSemaphorePermit,
 ) -> anyhow::Result<()> {
+    // Held until the first request is authenticated.
+    let mut pre_auth = Some(pre_auth);
     let generation = shared.generation();
+    let limits = shared.limits;
     let tls = tokio::time::timeout(
-        TLS_HANDSHAKE_TIMEOUT,
+        limits.tls_handshake_timeout,
         generation.listener_acceptor.accept(stream),
     )
     .await
@@ -1198,13 +1401,19 @@ async fn handle_connection(
         // proxy buffer a request body. On a connection kept alive the deadline
         // also bounds the wait for the next request, and running out of it, or
         // the device closing, ends the connection without an answer.
-        let read_deadline = tokio::time::Instant::now()
-            + if kept_alive {
-                CAPTURE_READ_KEEP_ALIVE
-            } else {
-                REQUEST_READ_TIMEOUT
-            };
-        let read = tokio::time::timeout_at(read_deadline, read_http11_head(&mut tls)).await;
+        // A new connection's head, read before its token is checked, has a
+        // shorter deadline of its own (module documentation, "Bounds").
+        let now = tokio::time::Instant::now();
+        let (head_deadline, read_deadline) = if kept_alive {
+            (now + CAPTURE_READ_KEEP_ALIVE, now + CAPTURE_READ_KEEP_ALIVE)
+        } else {
+            let read_deadline = now + limits.request_read_timeout;
+            (
+                read_deadline.min(now + limits.request_head_timeout),
+                read_deadline,
+            )
+        };
+        let read = tokio::time::timeout_at(head_deadline, read_http11_head(&mut tls)).await;
         let head = if kept_alive {
             match read {
                 Ok(Ok(head)) => head,
@@ -1327,7 +1536,7 @@ async fn handle_connection(
                     // The token is revoked, expired or unknown now: whatever was
                     // issued under it stops (module documentation, "Revocation").
                     if let Ok(credentials) = proxy_credentials(&head.headers) {
-                        close_sessions_of_token(
+                        end_token(
                             &shared,
                             &credentials.token.sha256_hex(),
                             rejection_reason(*rejection),
@@ -1337,46 +1546,97 @@ async fn handle_connection(
                 return respond_auth_failure(&mut tls, &failure).await;
             }
         };
+        // Authenticated: the connection no longer counts against the
+        // unauthenticated bound, and its request takes an open-request slot
+        // instead, held until the request (an open tunnel: the tunnel) ends.
+        drop(pre_auth.take());
+        let Some(_open_slot) = shared.open_requests.try_open(&device.identity.device_id) else {
+            tracing::info!(
+                %peer,
+                device_id = %device.identity.device_id,
+                code = TOO_MANY_OPEN_REQUESTS,
+                "refused a request over the open-request bound"
+            );
+            return Refusal {
+                status: 503,
+                reason: "Service Unavailable",
+                code: TOO_MANY_OPEN_REQUESTS,
+                message: "too many requests of this device, or of all devices, are open on this \
+                          proxy; retry once one has ended"
+                    .to_string(),
+                retry_after_secs: Some(1),
+                deferral: None,
+            }
+            .send(&mut tls)
+            .await;
+        };
         // Held for the connection's lifetime, so the revalidation task can ask
-        // about this token again while its tunnel is open.
-        let _live = proxy_credentials(&head.headers)
+        // about this token again while its tunnel is open, and can close the
+        // connection when the token is rejected.
+        let live = proxy_credentials(&head.headers)
             .ok()
             .map(|credentials| shared.live_tokens.register(credentials.token));
+        let ended = live.as_ref().map(|live| live.ended.clone());
         // Counted as in flight until the request (an open tunnel: the tunnel)
         // ends.
         let _in_flight = shared.accounts.traffic.in_flight();
         tracing::debug!(%peer, device_id = %device.identity.device_id, method = %head.method, "authenticated request");
 
-        let read = tokio::time::timeout_at(read_deadline, read_http11_body(&mut tls, head)).await;
-        let request = request_read_step(&mut tls, read).await?;
-        return if request.target == WELL_KNOWN_CAPTURE_SESSIONS {
-            serve_capture_session_request(&shared, &generation, tls, &request, &device).await
-        } else if let Some((id, after)) = capture_requests_route(&request.target) {
-            // Kept only when asked, and only while a slot is free; otherwise
-            // answered and closed, as every read was before keep-alive.
-            let keep_alive = asks_keep_alive(&request.headers)
-                && (kept_slot.is_some()
-                    || {
-                        kept_slot = shared.kept_connections.try_keep();
-                        if kept_slot.is_none() {
-                            tracing::debug!(%peer, "every keep-alive slot is held; closing after this read");
-                        }
-                        kept_slot.is_some()
-                    });
-            if serve_capture_requests(&shared, &mut tls, &request, &device, id, after, keep_alive)
-                .await?
-            {
-                kept_alive = true;
-                continue;
+        let serve = async {
+            let read =
+                tokio::time::timeout_at(read_deadline, read_http11_body(&mut tls, head)).await;
+            let request = request_read_step(&mut tls, read).await?;
+            if request.target == WELL_KNOWN_CAPTURE_SESSIONS {
+                serve_capture_session_request(&shared, &generation, &mut tls, &request, &device)
+                    .await?;
+            } else if let Some((id, after)) = capture_requests_route(&request.target) {
+                // Kept only when asked, and only while a slot is free; otherwise
+                // answered and closed, as every read was before keep-alive.
+                let keep_alive = asks_keep_alive(&request.headers)
+                    && (kept_slot.is_some()
+                        || {
+                            kept_slot = shared.kept_connections.try_keep();
+                            if kept_slot.is_none() {
+                                tracing::debug!(%peer, "every keep-alive slot is held; closing after this read");
+                            }
+                            kept_slot.is_some()
+                        });
+                return serve_capture_requests(
+                    &shared, &mut tls, &request, &device, id, after, keep_alive,
+                )
+                .await;
+            } else if request.target == super::shim_link::CREDENTIAL_SHIM_PATH {
+                serve_credential_shim(&shared, &mut tls, &request, &device).await?;
+            } else if request.method.eq_ignore_ascii_case("CONNECT") {
+                serve_connect(&shared, &generation, &mut tls, &request, &device).await?;
+            } else {
+                serve_base_url(&shared, &generation, &mut tls, request, &device).await?;
             }
-            Ok(())
-        } else if request.target == super::shim_link::CREDENTIAL_SHIM_PATH {
-            serve_credential_shim(&shared, tls, &request, &device).await
-        } else if request.method.eq_ignore_ascii_case("CONNECT") {
-            serve_connect(&shared, &generation, tls, &request, &device).await
-        } else {
-            serve_base_url(&shared, &generation, tls, request, &device).await
+            anyhow::Ok(false)
         };
+        // A rejection of the token (at revalidation, or another connection's
+        // admission) closes this connection, whatever it is doing.
+        let keep_alive = tokio::select! {
+            biased;
+            () = async {
+                match &ended {
+                    Some(ended) => ended.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                tracing::info!(
+                    %peer,
+                    device_id = %device.identity.device_id,
+                    "closed a connection whose device token is no longer accepted"
+                );
+                return Ok(());
+            }
+            served = serve => served?,
+        };
+        if !keep_alive {
+            return Ok(());
+        }
+        kept_alive = true;
     }
 }
 
@@ -1452,7 +1712,8 @@ async fn handle_admin_connection(
     peer: SocketAddr,
 ) -> anyhow::Result<()> {
     let mut stream = Answered::new(stream);
-    let read = tokio::time::timeout(REQUEST_READ_TIMEOUT, read_http11_head(&mut stream)).await;
+    let read =
+        tokio::time::timeout(ADMIN_REQUEST_READ_TIMEOUT, read_http11_head(&mut stream)).await;
     let _unread = read.as_ref().map_or(true, Result::is_err).then(|| {
         let record = shared.requests.begin("", Route::UNMATCHED, CredentialKind::None);
         stream.watch(&record);
@@ -1585,9 +1846,10 @@ fn rejection_reason(rejection: TokenRejection) -> &'static str {
     }
 }
 
-/// Close the capture sessions issued under a token that may no longer carry
-/// requests (`reason` is recorded in each session's close marker).
-fn close_sessions_of_token(shared: &Shared, token_sha256: &str, reason: &'static str) {
+/// End a token that may no longer carry requests: close the capture
+/// sessions issued under it (`reason` is recorded in each session's close
+/// marker) and every connection open under it, its tunnels included.
+fn end_token(shared: &Shared, token_sha256: &str, reason: &'static str) {
     let closed = shared.capture_sessions.close_bound_to_token(token_sha256, reason);
     if closed > 0 {
         tracing::info!(
@@ -1596,11 +1858,21 @@ fn close_sessions_of_token(shared: &Shared, token_sha256: &str, reason: &'static
             "closed the capture sessions of a device token that is no longer accepted"
         );
     }
+    let connections = shared.live_tokens.end(token_sha256);
+    if connections > 0 {
+        tracing::info!(
+            connections,
+            reason,
+            "closing the open connections of a device token that is no longer accepted"
+        );
+    }
 }
 
-/// Ask the verifier about every token an open connection holds. A rejection
-/// (revoked, expired, unknown) closes the token's capture sessions, which
-/// refuses the next request in any tunnel opened under it. A verifier that
+/// Ask the verifier about every token an open connection holds, past its
+/// positive cache ([`DeviceTokenVerifier::verify_fresh`]), so a revocation is
+/// seen at the next revalidation. A rejection (revoked, expired, unknown)
+/// closes the token's capture sessions and its open connections
+/// ([`end_token`]). A verifier that
 /// cannot decide closes nothing (decision Q117: only the server's answer
 /// ends a token). The server verifier already answers from a token's last
 /// good answer while the server does not answer, so an error here means it
@@ -1613,7 +1885,7 @@ async fn revalidate_live_tokens(shared: &Shared) {
         "revalidating the device tokens of open connections"
     );
     for (digest, token) in live {
-        let verdict = shared.verifier.verify(&token).await;
+        let verdict = shared.verifier.verify_fresh(&token).await;
         if let Err(error) = &verdict {
             tracing::warn!(
                 %error,
@@ -1622,7 +1894,7 @@ async fn revalidate_live_tokens(shared: &Shared) {
             );
         }
         if let Some(reason) = revalidation_close_reason(&verdict) {
-            close_sessions_of_token(shared, &digest, reason);
+            end_token(shared, &digest, reason);
         }
     }
 }
@@ -2369,7 +2641,10 @@ where
                 .context("write CONNECT response")?;
             // The tunnel is bound to the host it was authorised for: neither
             // the inner SNI nor any request's Host may name another one.
-            generation.interceptor.serve_connect_tunnel(stream, &host, hooks).await
+            generation
+                .interceptor
+                .serve_connect_tunnel(stream, &host, hooks, shared.limits.tunnel_read_timeout)
+                .await
         }
         // Unreachable under `DenyUnrouted`. The policy alone decides, so the
         // listener's behaviour cannot drift from the policy it names.

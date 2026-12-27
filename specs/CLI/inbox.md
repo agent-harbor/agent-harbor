@@ -5,7 +5,7 @@
 ---
 
 > **Status:** ☐ Proposed (2026-10-23), except `answer` and `approve`, approved 2026-11-26
-> (below); `tag` and the search options of `list` were proposed 2026-12-23
+> (below); `tag` and the search options of `list` were approved 2026-12-26
 > (below). `ah inbox list` is implemented (Inbox
 > Prioritization M4, 2026-11-04) without `--executor` and `--launched-by`;
 > `watch`, `next` and `prev` are not. Behaviour is specified in
@@ -141,7 +141,7 @@ server filter is `GET /api/v1/inbox?live_blocking=true`. `ah inbox answer`
 reaches a fleet item's own server through a daemon, and a daemon's session
 through a hub.
 
-**Tags and search** (☐ proposed 2026-12-23;
+**Tags and search** (☐ approved 2026-12-26;
 [Agent-Feedback.md → AFB-REQ8](../Agent-Feedback.md#afb-req8-a-question-carries-free-form-tags-agents-change-at-any-time),
 [Inbox-Prioritization.md → Searching the inbox](../Inbox-Prioritization.md#searching-the-inbox)).
 A row whose item carries tags ends with them, `#bios #release-gate`, and every item
@@ -207,7 +207,7 @@ OPTIONS
   The code takes `--server` until the rename lands.
 ```
 
-☐ Proposed (2026-12-23; AFB-REQ8). `--set` and `--clear` exclude each other; with
+☐ _Approved 2026-12-26 by ZK (AFB-REQ8)._ `--set` and `--clear` exclude each other; with
 neither, `--add` and `--remove` change the tags in place, and at least one option is
 required. The rules a tag must meet are the server's
 ([Agent-Feedback.md § Tags](../Agent-Feedback.md#tags)); a refused tag fails the

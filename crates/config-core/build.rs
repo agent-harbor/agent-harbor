@@ -952,6 +952,12 @@ mod schema {
         /// first, each logged (at least 1; default 2 GiB).
         #[schemars(range(min = 1))]
         pub capture_max_bytes: Option<u64>,
+        /// The cap, in bytes, on every session's capture directory under the
+        /// root together (LRC-AREQ9): past it each launch removes the oldest
+        /// closed sessions' directories first, each logged, never a live one
+        /// (at least 1; default 10 GiB).
+        #[schemars(range(min = 1))]
+        pub capture_total_max_bytes: Option<u64>,
         /// The days a closed session's capture directory is kept after its last
         /// write; the next launch removes it (at least 1; default 30).
         #[schemars(range(min = 1))]

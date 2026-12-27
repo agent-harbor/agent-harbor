@@ -2678,6 +2678,23 @@ mod tests {
 
     const ID: &str = "0190f1d2-3a4b-7c5d-8e6f-0123456789ab";
 
+    /// The sweeps of closed sessions' directories know a remote launch's
+    /// directory by the files the relay and `ah` write into it, so a renamed
+    /// file must be renamed there too.
+    #[test]
+    fn the_capture_sweeps_know_a_relays_directory() {
+        for name in [
+            REMOTE_CA_FILE_NAME,
+            CAPTURE_SESSION_REQUEST_FILE_NAME,
+            super::super::relay_log::TUNNEL_LOG_FILE_NAME,
+        ] {
+            assert!(
+                crate::capture_dir::LAUNCH_ARTIFACTS.contains(&name),
+                "{name}"
+            );
+        }
+    }
+
     /// A loopback TLS listener presenting a `localhost` leaf of `ca`, which
     /// completes each handshake and then holds the connection open.
     async fn tls_listener(ca: &crate::mitm::GeneratedCa) -> SocketAddr {

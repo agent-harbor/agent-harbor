@@ -110,7 +110,12 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 - [ ] FM23: A Manager Starts Workers with the Ordinary CLI and Labels Them with Their Conversation (Bridge Manager BRM2)
 - [ ] FM25: The Manager Sees and Answers Fleet Sessions Through the Substrate (Bridge Manager BRM8)
 - [ ] FM26: The Conversation Router, "Send to … Instead" and the Start Page Setting
+- [ ] FM28: ah manager ask: One-Shot Questions, Follow-Up Threads and Enhance Threads
+- [ ] FM29: The Old-School Fleet Workflow Asks the Manager Through ah manager ask
+- [ ] FM30: Comments and In-Place Revisions of Feedback Requests (AFB-REQ4, AFB-REQ5)
+- [ ] FM31: The Manager Enhances an Inbox Item Before Presenting It
 - [ ] FM32: Commits Reach the Manager as Deltas in Its Pre-Fork Baseline
+- [ ] FM33: Journaled Sessions: the Manager's Journal-and-Fork Strategy for Any Session
 
 ** FM0: Specification and Prompt Alignment for Fleet & Campaign Manager
    :PROPERTIES:
@@ -1309,13 +1314,12 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: passed
       negative_control: Not a red-green test; it pins existing behaviour the prefix rule relies on
       evidence: 2026-12-04, slice FM2-R16: passed before the change (the red harness run) and after it (the green run, 5 of 5).
-    - test_name: crates/llm-api-proxy/tests/monitor_bootstrap.rs (the whole binary, regression)
+    - test_name: just test-rust-package-focused llm-api-proxy --test monitor_bootstrap
       file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
-      description: Record 16 leaves the proxy's re-arm unchanged: it already resumes with =--since <monitor-delivered>= (asserted there as =<bound command> --since 41=) and repeats the bound command exactly without the database. Run for regressions.
+      description: Record 16 leaves the proxy's re-arm unchanged: it already resumes with =--since <monitor-delivered>= (asserted there as =<bound command> --since 41=) and repeats the bound command exactly without the database. Run as the whole test binary, for regressions.
       status: passed
       evidence: 2026-12-04, slice FM2-R16: =just test-rust-package-focused llm-api-proxy --test monitor_bootstrap= exit 0, 13 of 13.
-    - test_name: clippy (ah-agents, ah-cli)
-      file: crates/ah-agents, crates/ah-cli
+    - test_name: cargo clippy --locked -p ah-agents -p ah-cli --lib --tests
       description: =cargo clippy --locked -p ah-agents -p ah-cli --lib --tests= over the slice's changes.
       status: passed
       evidence: 2026-12-04, slice FM2-R16: no warning in =ah-agents= or =ah-cli=; the only warnings are in =vendor/crossterm= and the =ah-static-inject= C build, outside the slice.
@@ -1350,24 +1354,17 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       negative_control: Pins behaviour that already existed; not a red-green test
       falsifying_mutation: Dropping the governing-source check from =SessionAccountAffinity::permits= fails it ("the data source in the exposure set excludes it")
       evidence: 2026-12-05, slice FM2-R17c, the working tree on =a53e829a02= (fm2-r17c): green exit 0, 1 of 1; the mutation exit 100 (run with the seed test's mutation; each fails on its own assertion).
-    - test_name: clippy (workspace)
-      file: Justfile (lint-rust)
+    - test_name: just lint-rust
+      file: Justfile
       description: =just lint-rust= over the slice's changes.
       status: passed
       evidence: 2026-12-05, slice FM2-R17c: exit 0; no warning in the changed files.
-    - test_name: test_a_seed_takes_the_parents_handoff_from_its_recording_as_of_the_cut (record 22 half)
+    - test_name: just test-rust-package-focused ah-cli --lib -E 'test(session_seed)'
       file: crates/ah-cli/src/session_seed.rs
-      description: Record 22. The test's second half: a recording that carries no handoff is refused with =no_account_handoff("parent-session")=, exact text, and no plan is made. The other seed tests' recordings now carry an empty handoff first (=with_handoff=); =test_seed_refuses_a_recording_with_no_completed_turn= keeps none and still gets =NO_COMPLETED_TURN=, which pins that the cut is judged before the handoff.
+      description: Record 22. The test's second half: a recording that carries no handoff is refused with =no_account_handoff("parent-session")=, exact text, and no plan is made. The other seed tests' recordings now carry an empty handoff first (=with_handoff=); =test_seed_refuses_a_recording_with_no_completed_turn= keeps none and still gets =NO_COMPLETED_TURN=, which pins that the cut is judged before the handoff. The test is =test_a_seed_takes_the_parents_handoff_from_its_recording_as_of_the_cut= in =crates/ah-cli/src/session_seed.rs= (its record 22 half; the first half is the entry above). In the evidence, "the test below" is the record 22 test =test_a_seed_from_an_imported_recording_without_a_handoff_is_refused=, now folded into the =test_a_seed_from_an_imported_recording_takes_its_handoff= entry.
       status: passed
       falsifying_mutation: Taking an empty handoff for a recording that carries none (=recorded_handoff(&events).unwrap_or_default()=) fails it ("a recording without an account handoff is refused: SeedPlan { … }")
       evidence: 2026-12-05, slice FM2-R22, the working tree on =cfd68fa6d8= (fm2-r22): red (before the change, the caller's described affinity kept): =just test-rust-package-focused ah-cli --lib -E 'test(session_seed)'= exit 100, 10 of 11 passed, this test failing on =expect_err=; green exit 0, 12 of 12 (with the test below); the mutation exit 100, 10 of 12 (this test and the one below).
-    - test_name: test_a_seed_from_an_imported_recording_without_a_handoff_is_refused
-      file: crates/ah-cli/src/session_seed.rs
-      description: Record 22, pinning today's behaviour for the open operator question on imported sessions. A Claude Code transcript with a completed turn, converted by the production importer (=convert_native_session=, =write_frames_to_ahr=), carries no handoff; a seed from it is refused with =no_account_handoff=.
-      status: passed
-      negative_control: Added after the implementation (the coordinator asked for it once the open question surfaced); its falsification is the mutation
-      falsifying_mutation: The same mutation fails it ("a seed from an imported recording without a handoff is refused: SeedPlan { … }")
-      evidence: 2026-12-05, slice FM2-R22, the working tree on =cfd68fa6d8= (fm2-r22): green exit 0, 12 of 12; the mutation exit 100, 10 of 12.
     - test_name: switch_os_refuses_a_session_whose_recording_carries_no_handoff
       file: crates/ah-rest-server/tests/switch_os_handoff.rs
       description: Record 22, Session Leadership Migration step 6. The held, flushed recording carries no handoff while the row binds a vault-synced account that would migrate: the request fails with =RecordingCarriesNoAccountHandoff= naming the session, a =409 Conflict=; nothing provisioned or torn down, the session still Live, the row's account, lineage and status unchanged, no migration event.
@@ -1380,18 +1377,31 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: passed
       falsifying_mutation: Skipping an empty affinity in =record_account_handoff= again fails it ("left: [started, input, result]")
       evidence: 2026-12-05, slice FM2-R22, the working tree on =cfd68fa6d8= (fm2-r22): red in the run above ("left: [started, input, result]"); green in the run above; the mutation in the run above.
-    - test_name: switch_os suites and e2e_seed_from_same_and_cross_agent with handoff fixtures
-      file: crates/ah-rest-server/tests/{switch_os_handoff,switch_os_placement,switch_os_rest_e2e}.rs, crates/ah-cli/tests/session_new_seed_from.rs
-      description: Record 22. Every migrated session now announces its start (the empty handoff is written), and the e2e's imported parent gets an empty handoff before upload, so the suites keep exercising what they did. =e2e_seed_from_same_and_cross_agent= ran the real =claude= and =codex= (no skip).
+    - test_name: just test-rust-package-focused ah-rest-server --test switch_os_placement
+      file: crates/ah-rest-server/tests/switch_os_placement.rs
+      description: Record 22. Every migrated session now announces its start (the empty handoff is written), and the e2e's imported parent gets an empty handoff before upload, so the suites keep exercising what they did. =e2e_seed_from_same_and_cross_agent= ran the real =claude= and =codex= (no skip). The file list was =crates/ah-rest-server/tests/{switch_os_handoff,switch_os_placement,switch_os_rest_e2e}.rs= and =crates/ah-cli/tests/session_new_seed_from.rs= (with =e2e_seed_from_same_and_cross_agent=); =switch_os_handoff='s tests have their own entries above.
       status: passed
       evidence: 2026-12-05, slice FM2-R22, the working tree on =cfd68fa6d8= (fm2-r22): =--test switch_os_placement= exit 0, 2 of 2; =--test switch_os_rest_e2e= exit 0, 4 of 4; =ah-cli --test session_new_seed_from= exit 0, 2 of 2 (after =cargo build -p llm-api-proxy --bin llm-api-proxy=; the first run timed out building it inside the test, as in R17c's review).
-    - test_name: suites that observe session events (the writer's extra event)
-      file: crates/ah-rest-server, crates/ah-cli, crates/ah-server
-      description: Record 22's writer change adds one =SessionAccountHandoff= event to every session with a row. Run to see whether any count or sequence assertion depended on its absence.
+    - test_name: just test-rust-package-focused ah-rest-server --test switch_os_rest_e2e
+      file: crates/ah-rest-server/tests/switch_os_rest_e2e.rs
+      description: Record 22. Every migrated session now announces its start (the empty handoff is written), and the e2e's imported parent gets an empty handoff before upload, so the suites keep exercising what they did. =e2e_seed_from_same_and_cross_agent= ran the real =claude= and =codex= (no skip). The file list was =crates/ah-rest-server/tests/{switch_os_handoff,switch_os_placement,switch_os_rest_e2e}.rs= and =crates/ah-cli/tests/session_new_seed_from.rs= (with =e2e_seed_from_same_and_cross_agent=); =switch_os_handoff='s tests have their own entries above.
+      status: passed
+      evidence: 2026-12-05, slice FM2-R22, the working tree on =cfd68fa6d8= (fm2-r22): =--test switch_os_placement= exit 0, 2 of 2; =--test switch_os_rest_e2e= exit 0, 4 of 4; =ah-cli --test session_new_seed_from= exit 0, 2 of 2 (after =cargo build -p llm-api-proxy --bin llm-api-proxy=; the first run timed out building it inside the test, as in R17c's review).
+    - test_name: just test-rust-package-focused ah-cli --test session_new_seed_from
+      file: crates/ah-cli/tests/session_new_seed_from.rs
+      description: Record 22. Every migrated session now announces its start (the empty handoff is written), and the e2e's imported parent gets an empty handoff before upload, so the suites keep exercising what they did. =e2e_seed_from_same_and_cross_agent= ran the real =claude= and =codex= (no skip). The file list was =crates/ah-rest-server/tests/{switch_os_handoff,switch_os_placement,switch_os_rest_e2e}.rs= and =crates/ah-cli/tests/session_new_seed_from.rs= (with =e2e_seed_from_same_and_cross_agent=); =switch_os_handoff='s tests have their own entries above.
+      status: passed
+      evidence: 2026-12-05, slice FM2-R22, the working tree on =cfd68fa6d8= (fm2-r22): =--test switch_os_placement= exit 0, 2 of 2; =--test switch_os_rest_e2e= exit 0, 4 of 4; =ah-cli --test session_new_seed_from= exit 0, 2 of 2 (after =cargo build -p llm-api-proxy --bin llm-api-proxy=; the first run timed out building it inside the test, as in R17c's review).
+    - test_name: just test-rust-package-focused ah-rest-server --test sse_event_filtering_tests --test resume_dormant_continuation --test wait_state_ingest --test complete_rest_task_operational_reads --test session_prompt_delivery --test sdk_budget --test conversation_export_m5 --test workspace_feed_sessions --test sdk_branch_admission --test session_sharing_share_roster_runner_ws13 --test draft_store_request_role_pg
+      description: Record 22's writer change adds one =SessionAccountHandoff= event to every session with a row. Run to see whether any count or sequence assertion depended on its absence. Was one entry over =crates/ah-rest-server=, =crates/ah-cli= and =crates/ah-server=. The partial runs (=ah-rest-server --lib= 2565 of 2568, =ah-cli --test complete_rest_m18_cli= 3 of 4, failures not this slice's) stay in the evidence and are not claimed here.
+      status: passed
+      evidence: 2026-12-05, slice FM2-R22, the working tree on =cfd68fa6d8= (fm2-r22): =ah-rest-server --test= =sse_event_filtering_tests= 7/7, =resume_dormant_continuation= 9/9, =wait_state_ingest= 13/13, =complete_rest_task_operational_reads= 2/2, =session_prompt_delivery= 13/13, =sdk_budget= 45/45, =conversation_export_m5= 2/2, =workspace_feed_sessions= 1/1, =sdk_branch_admission= 6/6, =session_sharing_share_roster_runner_ws13= 1/1, =draft_store_request_role_pg= 19/19; =ah-server --test= =badge_observations_reach_streamed_servers= 1/1, =direct_upstream_m20= 49/49; =ah-rest-server --lib= 2565 of 2568 and =ah-cli --test complete_rest_m18_cli= 3 of 4, the failures not this slice's (Implementation Notes, the R22 note).
+    - test_name: just test-rust-package-focused ah-server --test badge_observations_reach_streamed_servers --test direct_upstream_m20
+      description: Record 22's writer change adds one =SessionAccountHandoff= event to every session with a row. Run to see whether any count or sequence assertion depended on its absence. Was one entry over =crates/ah-rest-server=, =crates/ah-cli= and =crates/ah-server=. The partial runs (=ah-rest-server --lib= 2565 of 2568, =ah-cli --test complete_rest_m18_cli= 3 of 4, failures not this slice's) stay in the evidence and are not claimed here.
       status: passed
       evidence: 2026-12-05, slice FM2-R22, the working tree on =cfd68fa6d8= (fm2-r22): =ah-rest-server --test= =sse_event_filtering_tests= 7/7, =resume_dormant_continuation= 9/9, =wait_state_ingest= 13/13, =complete_rest_task_operational_reads= 2/2, =session_prompt_delivery= 13/13, =sdk_budget= 45/45, =conversation_export_m5= 2/2, =workspace_feed_sessions= 1/1, =sdk_branch_admission= 6/6, =session_sharing_share_roster_runner_ws13= 1/1, =draft_store_request_role_pg= 19/19; =ah-server --test= =badge_observations_reach_streamed_servers= 1/1, =direct_upstream_m20= 49/49; =ah-rest-server --lib= 2565 of 2568 and =ah-cli --test complete_rest_m18_cli= 3 of 4, the failures not this slice's (Implementation Notes, the R22 note).
     - test_name: the_full_recorders_stream_carries_the_rows_account_handoff
-      file: crates/ah-tui/src/record.rs
+      file: crates/ah-tui/src/record/daemon_session_client_migration_tests/account_handoff.rs
       description: Records 20 and 22 for a launch on this machine recorded by the full recorder (R17c's gap). The production projection (=DaemonEventForwarder=) and session client, with =AH_DAEMON_DB_PATH= naming a real SQLite daemon database, record through the in-process daemon's real aggregator. A row bound to an account with an exposure gives =[started, handoff, input, handoff, result, result]= (a data source read during the turn, a row change no event announces, is numbered before the next tool result); a row with no account gives =[started, handoff, input, result, result]= (the empty handoff, not repeated); each recording replays to its row's handoff.
       status: passed
       falsifying_mutation: Not queuing the handoff before a refresh point in =DaemonEventForwarder::send= fails it ("timed out waiting for 6 events … got 5")
@@ -1408,8 +1418,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: passed
       negative_control: A unit test of the rule moved out of =models.rs=; the writers' behaviour is pinned by the tests above and by =switch_os_handoff=
       evidence: 2026-12-05, slice FM2-R22, the working tree on =cfd68fa6d8= (fm2-r22): =just test-rust-package-focused ah-rest-api-contract --lib -E 'test(account_handoff)'= exit 0, 1 of 1; =ah-rest-server --test switch_os_handoff= with =DatabaseSessionStore= on the shared rule exit 0, 10 of 10.
-    - test_name: clippy (ah-cli, ah-rest-server)
-      file: crates/ah-cli, crates/ah-rest-server
+    - test_name: cargo clippy --locked -p ah-cli -p ah-rest-server --lib --tests
       description: =cargo clippy --locked -p ah-cli -p ah-rest-server --lib --tests= over the slice's changes (the whole =just lint-rust= was not run, to spare the host's memory).
       status: passed
       evidence: 2026-12-05, slice FM2-R22, the working tree on =cfd68fa6d8= (fm2-r22): exit 0; no warning in =ah-cli= or =ah-rest-server=; the only warnings are in =vendor/crossterm= and the =ah-static-inject= C build.
@@ -1433,25 +1442,50 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       negative_control: Added with the implementation; its falsification is the mutations
       falsifying_mutation: Not unioning the repositories fails it (left ["docs", "api"]); returning the incoming allow-list fails it ("unrestricted meets a list at the list", left None)
       evidence: 2026-12-06, slice FM2-R23a, the working tree on =7f05edd0dd= (fm2-r23a): =just test-rust-package-focused ah-domain-types --lib -E 'test(session_account)'= exit 0, 8 of 8; each mutation with =-E 'test(keep_exposure_of)'= exit 100, 0 of 1.
-    - test_name: suites over the affinity writers (regressions)
-      file: crates/ah-local-db, crates/ah-cli
-      description: The suites that write or read the session affinity, run to see whether any depended on the shrinking writes.
+    - test_name: just test-rust-package-focused ah-local-db --test data_source_governing_set
+      file: crates/ah-local-db/tests/data_source_governing_set.rs
+      description: The suites that write or read the session affinity, run to see whether any depended on the shrinking writes. Was one entry over =crates/ah-local-db= and =crates/ah-cli=; =switch_os_handoff='s tests have their own entries above.
       status: passed
       evidence: 2026-12-06, slice FM2-R23a, the working tree on =7f05edd0dd= (fm2-r23a): =ah-local-db --test data_source_governing_set= exit 0, 1 of 1 (SQLite and PostgreSQL); =ah-local-db --lib -E 'test(affinity) | test(crash_recovery) | test(fork_sessions) | test(account) | test(session_events) | test(insert)'= exit 0, 38 of 38; =ah-cli --lib -E 'test(session_affinity) | test(session_seed) | test(run_sessions) | test(exposure)'= exit 0, 51 of 51; =ah-rest-server --test switch_os_handoff= 11 of 11 (above). No existing assertion encoded the shrinking.
-    - test_name: clippy (ah-domain-types, ah-local-db, ah-rest-server)
-      file: crates/ah-domain-types, crates/ah-local-db, crates/ah-rest-server
+    - test_name: just test-rust-package-focused ah-local-db --lib -E 'test(affinity) | test(crash_recovery) | test(fork_sessions) | test(account) | test(session_events) | test(insert)'
+      description: The suites that write or read the session affinity, run to see whether any depended on the shrinking writes. Was one entry over =crates/ah-local-db= and =crates/ah-cli=; =switch_os_handoff='s tests have their own entries above.
+      status: passed
+      evidence: 2026-12-06, slice FM2-R23a, the working tree on =7f05edd0dd= (fm2-r23a): =ah-local-db --test data_source_governing_set= exit 0, 1 of 1 (SQLite and PostgreSQL); =ah-local-db --lib -E 'test(affinity) | test(crash_recovery) | test(fork_sessions) | test(account) | test(session_events) | test(insert)'= exit 0, 38 of 38; =ah-cli --lib -E 'test(session_affinity) | test(session_seed) | test(run_sessions) | test(exposure)'= exit 0, 51 of 51; =ah-rest-server --test switch_os_handoff= 11 of 11 (above). No existing assertion encoded the shrinking.
+    - test_name: just test-rust-package-focused ah-cli --lib -E 'test(session_affinity) | test(session_seed) | test(run_sessions) | test(exposure)'
+      description: The suites that write or read the session affinity, run to see whether any depended on the shrinking writes. Was one entry over =crates/ah-local-db= and =crates/ah-cli=; =switch_os_handoff='s tests have their own entries above.
+      status: passed
+      evidence: 2026-12-06, slice FM2-R23a, the working tree on =7f05edd0dd= (fm2-r23a): =ah-local-db --test data_source_governing_set= exit 0, 1 of 1 (SQLite and PostgreSQL); =ah-local-db --lib -E 'test(affinity) | test(crash_recovery) | test(fork_sessions) | test(account) | test(session_events) | test(insert)'= exit 0, 38 of 38; =ah-cli --lib -E 'test(session_affinity) | test(session_seed) | test(run_sessions) | test(exposure)'= exit 0, 51 of 51; =ah-rest-server --test switch_os_handoff= 11 of 11 (above). No existing assertion encoded the shrinking.
+    - test_name: cargo clippy --locked -p ah-domain-types -p ah-local-db -p ah-rest-server --all-targets -- -D warnings
       description: =cargo clippy --locked -p ah-domain-types -p ah-local-db -p ah-rest-server --all-targets -- -D warnings= over the slice's changes (the whole =just lint-rust= was not run, to spare the host's memory).
       status: passed
       evidence: 2026-12-06, slice FM2-R23a, the working tree on =7f05edd0dd= (fm2-r23a): exit 0 ("Finished"); no warning in =ah-domain-types=, =ah-local-db= or =ah-rest-server=; the only warnings are in =vendor/crossterm= and the =ah-static-inject= C build.
-    - test_name: test_workspace_facts_are_the_launchs_own_and_survive_a_write_without_them, test_a_fork_inherits_the_exposure_set_but_not_the_workspace_facts, test_workspace_facts_are_serde_compatible_with_older_records
+    - test_name: test_workspace_facts_are_the_launchs_own_and_survive_a_write_without_them
       file: crates/ah-domain-types/src/session_account.rs
-      description: Record 23. =keep_exposure_of= keeps the row's facts when the write carries none and the write's own when it carries some, without touching the exposure set or the allow-lists; =inherited_by_fork= gives the child the parent's set and no facts; an affinity without =workspace_facts= parses as =None=, recorded facts round-trip, and empty facts (={}=) stay apart from none.
+      description: Record 23. =keep_exposure_of= keeps the row's facts when the write carries none and the write's own when it carries some, without touching the exposure set or the allow-lists; =inherited_by_fork= gives the child the parent's set and no facts; an affinity without =workspace_facts= parses as =None=, recorded facts round-trip, and empty facts (={}=) stay apart from none. Shares this description and evidence with =test_a_fork_inherits_the_exposure_set_but_not_the_workspace_facts=, =test_workspace_facts_are_serde_compatible_with_older_records=.
       status: passed
       falsifying_mutation: M1, not keeping the stored facts in =keep_exposure_of=, fails the first (left =None=); M2, copying the parent's facts in =inherited_by_fork=, fails the second
       evidence: 2026-12-07, slice FM2-R23b, the working tree on =e73a21160e= (fm2-r23b): red (facts not kept, fork copies them) =just test-rust-package-focused ah-domain-types --lib -E 'test(workspace_facts) | test(exposure_set)'= exit 100, 1 of 3; green =-E 'test(session_account)'= exit 0, 11 of 11; M1+M2 together exit 100, 9 of 11 (exactly these two failing).
-    - test_name: the_workspace_facts_travel_in_the_handoff, a_handoff_without_workspace_facts_still_parses
+    - test_name: test_a_fork_inherits_the_exposure_set_but_not_the_workspace_facts
+      file: crates/ah-domain-types/src/session_account.rs
+      description: Record 23. =keep_exposure_of= keeps the row's facts when the write carries none and the write's own when it carries some, without touching the exposure set or the allow-lists; =inherited_by_fork= gives the child the parent's set and no facts; an affinity without =workspace_facts= parses as =None=, recorded facts round-trip, and empty facts (={}=) stay apart from none. Shares this description and evidence with =test_workspace_facts_are_the_launchs_own_and_survive_a_write_without_them=, =test_workspace_facts_are_serde_compatible_with_older_records=.
+      status: passed
+      falsifying_mutation: M1, not keeping the stored facts in =keep_exposure_of=, fails the first (left =None=); M2, copying the parent's facts in =inherited_by_fork=, fails the second
+      evidence: 2026-12-07, slice FM2-R23b, the working tree on =e73a21160e= (fm2-r23b): red (facts not kept, fork copies them) =just test-rust-package-focused ah-domain-types --lib -E 'test(workspace_facts) | test(exposure_set)'= exit 100, 1 of 3; green =-E 'test(session_account)'= exit 0, 11 of 11; M1+M2 together exit 100, 9 of 11 (exactly these two failing).
+    - test_name: test_workspace_facts_are_serde_compatible_with_older_records
+      file: crates/ah-domain-types/src/session_account.rs
+      description: Record 23. =keep_exposure_of= keeps the row's facts when the write carries none and the write's own when it carries some, without touching the exposure set or the allow-lists; =inherited_by_fork= gives the child the parent's set and no facts; an affinity without =workspace_facts= parses as =None=, recorded facts round-trip, and empty facts (={}=) stay apart from none. Shares this description and evidence with =test_workspace_facts_are_the_launchs_own_and_survive_a_write_without_them=, =test_a_fork_inherits_the_exposure_set_but_not_the_workspace_facts=.
+      status: passed
+      falsifying_mutation: M1, not keeping the stored facts in =keep_exposure_of=, fails the first (left =None=); M2, copying the parent's facts in =inherited_by_fork=, fails the second
+      evidence: 2026-12-07, slice FM2-R23b, the working tree on =e73a21160e= (fm2-r23b): red (facts not kept, fork copies them) =just test-rust-package-focused ah-domain-types --lib -E 'test(workspace_facts) | test(exposure_set)'= exit 100, 1 of 3; green =-E 'test(session_account)'= exit 0, 11 of 11; M1+M2 together exit 100, 9 of 11 (exactly these two failing).
+    - test_name: the_workspace_facts_travel_in_the_handoff
       file: crates/ah-rest-api-contract/tests/account_handoff_recording.rs
-      description: Record 23. A row's facts reach its handoff (=from_affinity=), survive the recording's JSON and SSZ forms and the replay, and come back in =policy()= beside the exposure set (the parked repository not in it); a handoff without the key parses with none; the import's empty facts round-trip.
+      description: Record 23. A row's facts reach its handoff (=from_affinity=), survive the recording's JSON and SSZ forms and the replay, and come back in =policy()= beside the exposure set (the parked repository not in it); a handoff without the key parses with none; the import's empty facts round-trip. Shares this description and evidence with =a_handoff_without_workspace_facts_still_parses=.
+      status: passed
+      falsifying_mutation: =from_affinity= dropping the facts fails the first (left =None=); this was the red run
+      evidence: 2026-12-07, slice FM2-R23b, the working tree on =e73a21160e= (fm2-r23b): red exit 100, 3 of 4; green exit 0, 4 of 4.
+    - test_name: a_handoff_without_workspace_facts_still_parses
+      file: crates/ah-rest-api-contract/tests/account_handoff_recording.rs
+      description: Record 23. A row's facts reach its handoff (=from_affinity=), survive the recording's JSON and SSZ forms and the replay, and come back in =policy()= beside the exposure set (the parked repository not in it); a handoff without the key parses with none; the import's empty facts round-trip. Shares this description and evidence with =the_workspace_facts_travel_in_the_handoff=.
       status: passed
       falsifying_mutation: =from_affinity= dropping the facts fails the first (left =None=); this was the red run
       evidence: 2026-12-07, slice FM2-R23b, the working tree on =e73a21160e= (fm2-r23b): red exit 100, 3 of 4; green exit 0, 4 of 4.
@@ -1461,9 +1495,15 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: passed
       falsifying_mutation: =record_workspace_facts= writing no facts fails it (left =None=); this was the red run
       evidence: 2026-12-07, slice FM2-R23b, the working tree on =e73a21160e= (fm2-r23b): red =just test-rust-package-focused ah-local-db --test session_exposure_never_shrinks= exit 100, 1 of 2; the first green run failed on the test's own expected order of the merged set (the merge puts the incoming write's repositories first; the expectation was corrected); green exit 0, 2 of 2.
-    - test_name: test_launch_workspace_facts_are_read_whether_or_not_a_policy_applies, test_a_launch_records_its_workspace_facts_beside_the_exposure_set
+    - test_name: test_launch_workspace_facts_are_read_whether_or_not_a_policy_applies
       file: crates/ah-cli/src/agent/repo_llm_policy.rs
-      description: Record 23. In a workspace no layer gives a policy (=launch_policy_inputs= is =None=) the facts are both members with a whole view, then with one parked both members and a subset view; outside a workspace they are empty; a manifest-only triage root lists every membership repository with a subset view. Through =LaunchAccountAffinity= on a real daemon database, a launch with =personal= parked records facts naming =personal= while =record_launch= leaves the exposure set =company-a=, =shared-oss=.
+      description: Record 23. In a workspace no layer gives a policy (=launch_policy_inputs= is =None=) the facts are both members with a whole view, then with one parked both members and a subset view; outside a workspace they are empty; a manifest-only triage root lists every membership repository with a subset view. Through =LaunchAccountAffinity= on a real daemon database, a launch with =personal= parked records facts naming =personal= while =record_launch= leaves the exposure set =company-a=, =shared-oss=. Shares this description and evidence with =test_a_launch_records_its_workspace_facts_beside_the_exposure_set=.
+      status: passed
+      falsifying_mutation: Ma, not counting membership repositories that are neither present nor parked, fails the first (the triage root's facts are empty)
+      evidence: 2026-12-07, slice FM2-R23b, the working tree on =e73a21160e= (fm2-r23b): red (=launch_workspace_facts= returning empty facts, =record_workspace_facts= writing none) =just test-rust-package-focused ah-cli --lib -E '…'= exit 100, 0 of 7 (the seven R23b tests of the crate); green, with the =session_seed=, =session_import=, =session_affinity=, =run_sessions=, =repo_llm_policy=, =session_file_cmd= and =session_file_audit= suites, exit 0, 197 of 197; Ma–Md together exit 100, 0 of 4 (each test fails on its own mutation).
+    - test_name: test_a_launch_records_its_workspace_facts_beside_the_exposure_set
+      file: crates/ah-cli/src/agent/repo_llm_policy.rs
+      description: Record 23. In a workspace no layer gives a policy (=launch_policy_inputs= is =None=) the facts are both members with a whole view, then with one parked both members and a subset view; outside a workspace they are empty; a manifest-only triage root lists every membership repository with a subset view. Through =LaunchAccountAffinity= on a real daemon database, a launch with =personal= parked records facts naming =personal= while =record_launch= leaves the exposure set =company-a=, =shared-oss=. Shares this description and evidence with =test_launch_workspace_facts_are_read_whether_or_not_a_policy_applies=.
       status: passed
       falsifying_mutation: Ma, not counting membership repositories that are neither present nor parked, fails the first (the triage root's facts are empty)
       evidence: 2026-12-07, slice FM2-R23b, the working tree on =e73a21160e= (fm2-r23b): red (=launch_workspace_facts= returning empty facts, =record_workspace_facts= writing none) =just test-rust-package-focused ah-cli --lib -E '…'= exit 100, 0 of 7 (the seven R23b tests of the crate); green, with the =session_seed=, =session_import=, =session_affinity=, =run_sessions=, =repo_llm_policy=, =session_file_cmd= and =session_file_audit= suites, exit 0, 197 of 197; Ma–Md together exit 100, 0 of 4 (each test fails on its own mutation).
@@ -1473,15 +1513,27 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: passed
       falsifying_mutation: M2 (the fork inheriting facts) makes =seed_affinity= carry the parent's facts, which its first assertion refuses; the red run (facts not recorded) failed it
       evidence: 2026-12-07, slice FM2-R23b, the working tree on =e73a21160e= (fm2-r23b): red exit 100 (in the 0 of 7 above); green in the 197 of 197.
-    - test_name: frame_two_is_the_account_less_handoff_with_the_imports_workspace_facts, the_handoff_names_the_repository_a_codex_rollout_names, a_line_that_is_not_json_is_carried_raw
+    - test_name: frame_two_is_the_account_less_handoff_with_the_imports_workspace_facts
       file: crates/ah-cli/src/session_import.rs
-      description: Record 24. Frame 2 of a Claude Code conversion is the handoff of a session with no account with facts of no repository and a whole view, at frame 1's timestamp, the only handoff; two conversions give equal frames and a one-line prefix gives a prefix of them. A Codex =session_meta= naming =https://user:secret@…/org/app.git= gives facts naming =https://example.invalid/org/app.git=; a pre-0.32 untyped header names its scp-style remote. The raw-record test now reads the raw record at =frames[2]= (it encoded the old layout at =frames[1]=).
+      description: Record 24. Frame 2 of a Claude Code conversion is the handoff of a session with no account with facts of no repository and a whole view, at frame 1's timestamp, the only handoff; two conversions give equal frames and a one-line prefix gives a prefix of them. A Codex =session_meta= naming =https://user:secret@…/org/app.git= gives facts naming =https://example.invalid/org/app.git=; a pre-0.32 untyped header names its scp-style remote. The raw-record test now reads the raw record at =frames[2]= (it encoded the old layout at =frames[1]=). Shares this description and evidence with =the_handoff_names_the_repository_a_codex_rollout_names=, =a_line_that_is_not_json_is_carried_raw=.
       status: passed
       falsifying_mutation: Mb, recording the repository unredacted, fails the second (left names =user:secret=); without frame 2 (the red run) all three fail
       evidence: 2026-12-07, slice FM2-R23b, the working tree on =e73a21160e= (fm2-r23b): red exit 100 (in the 0 of 7 above); green in the 197 of 197; Mb exit 100 (in the 0 of 4 above).
-    - test_name: test_a_seed_from_an_imported_recording_takes_its_handoff (was test_a_seed_from_an_imported_recording_without_a_handoff_is_refused), test_a_seed_takes_the_parents_handoff_from_its_recording_as_of_the_cut
+    - test_name: the_handoff_names_the_repository_a_codex_rollout_names
+      file: crates/ah-cli/src/session_import.rs
+      description: Record 24. Frame 2 of a Claude Code conversion is the handoff of a session with no account with facts of no repository and a whole view, at frame 1's timestamp, the only handoff; two conversions give equal frames and a one-line prefix gives a prefix of them. A Codex =session_meta= naming =https://user:secret@…/org/app.git= gives facts naming =https://example.invalid/org/app.git=; a pre-0.32 untyped header names its scp-style remote. The raw-record test now reads the raw record at =frames[2]= (it encoded the old layout at =frames[1]=). Shares this description and evidence with =frame_two_is_the_account_less_handoff_with_the_imports_workspace_facts=, =a_line_that_is_not_json_is_carried_raw=.
+      status: passed
+      falsifying_mutation: Mb, recording the repository unredacted, fails the second (left names =user:secret=); without frame 2 (the red run) all three fail
+      evidence: 2026-12-07, slice FM2-R23b, the working tree on =e73a21160e= (fm2-r23b): red exit 100 (in the 0 of 7 above); green in the 197 of 197; Mb exit 100 (in the 0 of 4 above).
+    - test_name: a_line_that_is_not_json_is_carried_raw
+      file: crates/ah-cli/src/session_import.rs
+      description: Record 24. Frame 2 of a Claude Code conversion is the handoff of a session with no account with facts of no repository and a whole view, at frame 1's timestamp, the only handoff; two conversions give equal frames and a one-line prefix gives a prefix of them. A Codex =session_meta= naming =https://user:secret@…/org/app.git= gives facts naming =https://example.invalid/org/app.git=; a pre-0.32 untyped header names its scp-style remote. The raw-record test now reads the raw record at =frames[2]= (it encoded the old layout at =frames[1]=). Shares this description and evidence with =frame_two_is_the_account_less_handoff_with_the_imports_workspace_facts=, =the_handoff_names_the_repository_a_codex_rollout_names=.
+      status: passed
+      falsifying_mutation: Mb, recording the repository unredacted, fails the second (left names =user:secret=); without frame 2 (the red run) all three fail
+      evidence: 2026-12-07, slice FM2-R23b, the working tree on =e73a21160e= (fm2-r23b): red exit 100 (in the 0 of 7 above); green in the 197 of 197; Mb exit 100 (in the 0 of 4 above).
+    - test_name: test_a_seed_from_an_imported_recording_takes_its_handoff
       file: crates/ah-cli/src/session_seed.rs
-      description: Record 24: a recording the production importer converts from a Claude Code transcript carries the account-less handoff with empty facts, the seed plan takes it, and the seeded affinity is empty (no account, no exposure, no facts). Record 22, kept: a non-imported recording without a handoff is still refused with =no_account_handoff=.
+      description: Record 24: a recording the production importer converts from a Claude Code transcript carries the account-less handoff with empty facts, the seed plan takes it, and the seeded affinity is empty (no account, no exposure, no facts). Record 22, kept: a non-imported recording without a handoff is still refused with =no_account_handoff=. Renamed from =test_a_seed_from_an_imported_recording_without_a_handoff_is_refused=, which record 22 added on 2026-12-05 (slice FM2-R22) to pin the opposite behaviour, a refusal; record 24 changed the behaviour and the name, so that entry is folded into this one. The record 22 half, =test_a_seed_takes_the_parents_handoff_from_its_recording_as_of_the_cut=, has its own entries above and passed in this run too. The folded entry's negative control read: added after the implementation (the coordinator asked for it once the open question surfaced); its falsification is the mutation.
       status: passed
       falsifying_mutation: Mc, taking an empty affinity instead of refusing a recording without a handoff, fails the second ("a recording without an account handoff is refused")
       evidence: 2026-12-07, slice FM2-R23b, the working tree on =e73a21160e= (fm2-r23b): red (no frame 2) exit 100, left =None=; green in the 197 of 197; Mc exit 100 (in the 0 of 4 above).
@@ -1491,20 +1543,44 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: passed
       falsifying_mutation: Md, decoding the handoff as =NotImported= again, fails it (=account_handoffs= left 0)
       evidence: 2026-12-07, slice FM2-R23b, the working tree on =e73a21160e= (fm2-r23b): green in the 197 of 197; Md exit 100 (in the 0 of 4 above).
-    - test_name: suites over the import, the seed and the session row (regressions)
-      file: crates/ah-cli, crates/ah-local-db, crates/ah-rest-server, crates/ah-rest-api-contract
-      description: The suites a new frame, a new session column or a new handoff field could affect. A read-only audit predicted =session_supervision_ahr_import= would break (the handoff made every imported recording lossy); the coverage change above keeps it green.
+    - test_name: just test-rust-package-focused ah-cli --test session_supervision_ahr_import --test session_import_fidelity --test session_new_seed_from
+      description: The suites a new frame, a new session column or a new handoff field could affect. A read-only audit predicted =session_supervision_ahr_import= would break (the handoff made every imported recording lossy); the coverage change above keeps it green. Was one entry over =crates/ah-cli=, =crates/ah-local-db=, =crates/ah-rest-server= and =crates/ah-rest-api-contract=.
       status: passed
       evidence: 2026-12-07, slice FM2-R23b, the working tree on =e73a21160e= (fm2-r23b): =ah-cli --test session_supervision_ahr_import= exit 0, 3 of 3; =ah-cli --test session_import_fidelity= exit 0, 20 of 20; =ah-cli --test session_new_seed_from= (the parent seeded from the import's own output, no injected handoff) exit 0, 2 of 2, after a first run timed out building =llm-api-proxy= inside the test and the proxy was built as its own step; =ah-local-db --test migration_policy= exit 0, 6 of 6, after the migration was renumbered from =20261207000100= (taken on =origin/agents=) to =20261207002000=; =ah-rest-server --test switch_os_handoff= exit 0, 11 of 11; =ah-rest-api-contract --test public_contract_tests= exit 0, 9 of 9, with =public-repo/api/openapi.json= regenerated (=cargo run --example dump_openapi -p ah-rest-api-contract --features utoipa=).
-    - test_name: a_handoff_without_workspace_facts_keeps_the_facts_an_earlier_one_carried, a_later_smaller_handoff_does_not_shrink_the_replayed_exposure
+    - test_name: just test-rust-package-focused ah-local-db --test migration_policy
+      file: crates/ah-local-db/tests/migration_policy.rs
+      description: The suites a new frame, a new session column or a new handoff field could affect. A read-only audit predicted =session_supervision_ahr_import= would break (the handoff made every imported recording lossy); the coverage change above keeps it green. Was one entry over =crates/ah-cli=, =crates/ah-local-db=, =crates/ah-rest-server= and =crates/ah-rest-api-contract=.
+      status: passed
+      evidence: 2026-12-07, slice FM2-R23b, the working tree on =e73a21160e= (fm2-r23b): =ah-cli --test session_supervision_ahr_import= exit 0, 3 of 3; =ah-cli --test session_import_fidelity= exit 0, 20 of 20; =ah-cli --test session_new_seed_from= (the parent seeded from the import's own output, no injected handoff) exit 0, 2 of 2, after a first run timed out building =llm-api-proxy= inside the test and the proxy was built as its own step; =ah-local-db --test migration_policy= exit 0, 6 of 6, after the migration was renumbered from =20261207000100= (taken on =origin/agents=) to =20261207002000=; =ah-rest-server --test switch_os_handoff= exit 0, 11 of 11; =ah-rest-api-contract --test public_contract_tests= exit 0, 9 of 9, with =public-repo/api/openapi.json= regenerated (=cargo run --example dump_openapi -p ah-rest-api-contract --features utoipa=).
+    - test_name: just test-rust-package-focused ah-rest-server --test switch_os_handoff
+      file: crates/ah-rest-server/tests/switch_os_handoff.rs
+      description: The suites a new frame, a new session column or a new handoff field could affect. A read-only audit predicted =session_supervision_ahr_import= would break (the handoff made every imported recording lossy); the coverage change above keeps it green. Was one entry over =crates/ah-cli=, =crates/ah-local-db=, =crates/ah-rest-server= and =crates/ah-rest-api-contract=.
+      status: passed
+      evidence: 2026-12-07, slice FM2-R23b, the working tree on =e73a21160e= (fm2-r23b): =ah-cli --test session_supervision_ahr_import= exit 0, 3 of 3; =ah-cli --test session_import_fidelity= exit 0, 20 of 20; =ah-cli --test session_new_seed_from= (the parent seeded from the import's own output, no injected handoff) exit 0, 2 of 2, after a first run timed out building =llm-api-proxy= inside the test and the proxy was built as its own step; =ah-local-db --test migration_policy= exit 0, 6 of 6, after the migration was renumbered from =20261207000100= (taken on =origin/agents=) to =20261207002000=; =ah-rest-server --test switch_os_handoff= exit 0, 11 of 11; =ah-rest-api-contract --test public_contract_tests= exit 0, 9 of 9, with =public-repo/api/openapi.json= regenerated (=cargo run --example dump_openapi -p ah-rest-api-contract --features utoipa=).
+    - test_name: just test-rust-package-focused ah-rest-api-contract --test public_contract_tests
+      file: crates/ah-rest-api-contract/tests/public_contract_tests.rs
+      description: The suites a new frame, a new session column or a new handoff field could affect. A read-only audit predicted =session_supervision_ahr_import= would break (the handoff made every imported recording lossy); the coverage change above keeps it green. Was one entry over =crates/ah-cli=, =crates/ah-local-db=, =crates/ah-rest-server= and =crates/ah-rest-api-contract=.
+      status: passed
+      evidence: 2026-12-07, slice FM2-R23b, the working tree on =e73a21160e= (fm2-r23b): =ah-cli --test session_supervision_ahr_import= exit 0, 3 of 3; =ah-cli --test session_import_fidelity= exit 0, 20 of 20; =ah-cli --test session_new_seed_from= (the parent seeded from the import's own output, no injected handoff) exit 0, 2 of 2, after a first run timed out building =llm-api-proxy= inside the test and the proxy was built as its own step; =ah-local-db --test migration_policy= exit 0, 6 of 6, after the migration was renumbered from =20261207000100= (taken on =origin/agents=) to =20261207002000=; =ah-rest-server --test switch_os_handoff= exit 0, 11 of 11; =ah-rest-api-contract --test public_contract_tests= exit 0, 9 of 9, with =public-repo/api/openapi.json= regenerated (=cargo run --example dump_openapi -p ah-rest-api-contract --features utoipa=).
+    - test_name: a_handoff_without_workspace_facts_keeps_the_facts_an_earlier_one_carried
       file: crates/ah-rest-api-contract/tests/account_handoff_recording.rs
-      description: Records 20 and 23, in the recording: =replay_account_handoff= folds every handoff with the row's merge. An executor handoff with facts followed by a server handoff without replays to the server's handoff with the executor's facts, and a later handoff with other facts replaces them (and survives a later one without). An executor handoff with two repositories, a data source and narrowed allow-lists followed by the server's empty handoff replays to the full set and the narrowed lists, with the last handoff's binding; a later handoff that adds a repository adds it, and disjoint account lists leave an empty list.
+      description: Records 20 and 23, in the recording: =replay_account_handoff= folds every handoff with the row's merge. An executor handoff with facts followed by a server handoff without replays to the server's handoff with the executor's facts, and a later handoff with other facts replaces them (and survives a later one without). An executor handoff with two repositories, a data source and narrowed allow-lists followed by the server's empty handoff replays to the full set and the narrowed lists, with the last handoff's binding; a later handoff that adds a repository adds it, and disjoint account lists leave an empty list. Shares this description and evidence with =a_later_smaller_handoff_does_not_shrink_the_replayed_exposure=.
       status: passed
       falsifying_mutation: Reverting the replay to last-wins (=handoff = Some(recorded)=) fails both
       evidence: 2026-12-07, slice FM2-R23b, the working tree on =e73a21160e= (fm2-r23b): red (facts) exit 100, 4 of 5; green with a facts-only carry-forward exit 0, 5 of 5; red (fold) exit 100, 5 of 6 (replayed repositories =[]=); green exit 0, 6 of 6; the mutation exit 100, 4 of 6 (exactly these two). With the fold: =ah-rest-server --test switch_os_handoff= exit 0, 11 of 11 (also 11 of 11 after the facts step); =ah-rest-server --lib -E 'test(account) | test(switch_os) | test(handoff)'= exit 0, 117 of 117 (run after the facts step); =ah-cli --lib -E 'test(session_seed) | test(session_import) | test(seed)'= exit 0, 80 of 80.
-    - test_name: clippy (ah-domain-types, ah-local-db, ah-rest-api-contract, ah-core, ah-cli, ah-rest-server) and the e2e crate's agent_fork
-      file: crates/ah-domain-types, crates/ah-local-db, crates/ah-rest-api-contract, crates/ah-core, crates/ah-cli, crates/ah-rest-server, tests/e2e-tests/acp-client-runs-scenario
-      description: =cargo clippy --locked -p ah-domain-types -p ah-local-db -p ah-rest-api-contract -p ah-core -p ah-cli -p ah-rest-server --all-targets -- -D warnings=, and =cargo check --locked -p acp-client-runs-scenario --test agent_fork= (its =SessionRecord= literal gained the field); =cargo fmt= over the slice's crates.
+    - test_name: a_later_smaller_handoff_does_not_shrink_the_replayed_exposure
+      file: crates/ah-rest-api-contract/tests/account_handoff_recording.rs
+      description: Records 20 and 23, in the recording: =replay_account_handoff= folds every handoff with the row's merge. An executor handoff with facts followed by a server handoff without replays to the server's handoff with the executor's facts, and a later handoff with other facts replaces them (and survives a later one without). An executor handoff with two repositories, a data source and narrowed allow-lists followed by the server's empty handoff replays to the full set and the narrowed lists, with the last handoff's binding; a later handoff that adds a repository adds it, and disjoint account lists leave an empty list. Shares this description and evidence with =a_handoff_without_workspace_facts_keeps_the_facts_an_earlier_one_carried=.
+      status: passed
+      falsifying_mutation: Reverting the replay to last-wins (=handoff = Some(recorded)=) fails both
+      evidence: 2026-12-07, slice FM2-R23b, the working tree on =e73a21160e= (fm2-r23b): red (facts) exit 100, 4 of 5; green with a facts-only carry-forward exit 0, 5 of 5; red (fold) exit 100, 5 of 6 (replayed repositories =[]=); green exit 0, 6 of 6; the mutation exit 100, 4 of 6 (exactly these two). With the fold: =ah-rest-server --test switch_os_handoff= exit 0, 11 of 11 (also 11 of 11 after the facts step); =ah-rest-server --lib -E 'test(account) | test(switch_os) | test(handoff)'= exit 0, 117 of 117 (run after the facts step); =ah-cli --lib -E 'test(session_seed) | test(session_import) | test(seed)'= exit 0, 80 of 80.
+    - test_name: cargo clippy --locked -p ah-domain-types -p ah-local-db -p ah-rest-api-contract -p ah-core -p ah-cli -p ah-rest-server --all-targets -- -D warnings
+      description: =cargo clippy --locked -p ah-domain-types -p ah-local-db -p ah-rest-api-contract -p ah-core -p ah-cli -p ah-rest-server --all-targets -- -D warnings=, and =cargo check --locked -p acp-client-runs-scenario --test agent_fork= (its =SessionRecord= literal gained the field); =cargo fmt= over the slice's crates. Was one entry over the six crates and =tests/e2e-tests/acp-client-runs-scenario=.
+      status: passed
+      evidence: 2026-12-07, slice FM2-R23b, the working tree on =e73a21160e= (fm2-r23b): the first clippy run refused one =assert_eq!= with a literal =false= in a new domain test (made =assert!=); the second exit 0 ("Finished"), the only warnings in =vendor/crossterm=; the check exit 0; after the replay fold, the same clippy again exit 0.
+    - test_name: cargo check --locked -p acp-client-runs-scenario --test agent_fork
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs
+      description: =cargo clippy --locked -p ah-domain-types -p ah-local-db -p ah-rest-api-contract -p ah-core -p ah-cli -p ah-rest-server --all-targets -- -D warnings=, and =cargo check --locked -p acp-client-runs-scenario --test agent_fork= (its =SessionRecord= literal gained the field); =cargo fmt= over the slice's crates. Was one entry over the six crates and =tests/e2e-tests/acp-client-runs-scenario=.
       status: passed
       evidence: 2026-12-07, slice FM2-R23b, the working tree on =e73a21160e= (fm2-r23b): the first clippy run refused one =assert_eq!= with a literal =false= in a new domain test (made =assert!=); the second exit 0 ("Finished"), the only warnings in =vendor/crossterm=; the check exit 0; after the replay fold, the same clippy again exit 0.
 
@@ -1734,8 +1810,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 *** Verification
     - test_name: test_fork_to_distill_routing_approval_modes_and_host_memory_prohibition
-      file: crates/ah-manager-agent/src/distill.rs
-      description: Unit test verifying `Fork-to-Distill` routes a product requirement to `<NS>-REQ<n>`, an autonomy rule to `.ah/autonomy.md`, and a RAM limit to `.ah/host-memory/<hostname>.md`; returns `NO_DISTILLATION_NEEDED` on tactical commands; stages without mutating files under `approval = "require-approval"`; and NEVER writes project/workspace rules to `.ah/host-memory/`.
+      description: Unit test verifying `Fork-to-Distill` routes a product requirement to `<NS>-REQ<n>`, an autonomy rule to `.ah/autonomy.md`, and a RAM limit to `.ah/host-memory/<hostname>.md`; returns `NO_DISTILLATION_NEEDED` on tactical commands; stages without mutating files under `approval = "require-approval"`; and NEVER writes project/workspace rules to `.ah/host-memory/`. Planned file: =crates/ah-manager-agent/src/distill.rs= (not created yet).
       status: pending
       falsifying_mutation: Allowing project rules into `.ah/host-memory/<hostname>.md` fails the host-memory prohibition assertion
       negative_control: Distilling a project architecture rule leaves `.ah/host-memory/<hostname>.md` non-existent / byte-identical
@@ -1744,17 +1819,14 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       description: Unit test verifying `milestone_parser` extracts `SpecChanges`, `Deliverables`, `VerificationItems`, and `KeySourceFiles` across Single-File, Indexed Root, and Split-Only Directory Milestone Wiki layouts with zero LLM calls (`FM-REQ11`). Each layout is one connected plan (index, stub and detail page), and the test asserts the same resolved milestones, statuses and dependencies as `ah-cli`'s resolver (`crates/ah-cli/src/milestone.rs`) for it; it also rejects one plan per rule of `ah-lib/specs/Milestones-Files.md` § Ordered Milestone Extraction, step 6, each differing from a valid plan by one change.
       status: pending
     - test_name: test_index_free_git_revert_clean_and_409_conflict
-      file: crates/ah-rest-server/src/session_git_mutate.rs
-      description: Unit + rejection-twin test verifying `revert_commit_index_free` cleanly creates a revert commit via `git merge-tree --write-tree` when non-conflicting, and returns `409 Conflict` with conflicting file paths while leaving `HEAD` unchanged when a subsequent commit modified the same lines.
+      description: Unit + rejection-twin test verifying `revert_commit_index_free` cleanly creates a revert commit via `git merge-tree --write-tree` when non-conflicting, and returns `409 Conflict` with conflicting file paths while leaving `HEAD` unchanged when a subsequent commit modified the same lines. Planned file: =crates/ah-rest-server/src/session_git_mutate.rs= (not created yet).
       status: pending
       vacuity_guard: Asserts `HEAD` SHA before and after a conflicting revert attempt are identical
     - test_name: review sidebar scenario
-      file: webui/app/src/test/__tests__/review-sidebar-scenario.test.ts
-      description: Vitest YAML timeline scenario test verifying that when a `Fork-to-Distill` spec change and a completed milestone arrive over SSE, `ReviewSidebar` renders the spec diff, wide-blast-radius files, and verification matrix.
+      description: Vitest YAML timeline scenario test verifying that when a `Fork-to-Distill` spec change and a completed milestone arrive over SSE, `ReviewSidebar` renders the spec diff, wide-blast-radius files, and verification matrix. Planned file: =webui/app/src/test/__tests__/review-sidebar-scenario.test.ts= (not created yet).
       status: pending
     - test_name: e2e_webui_review_sidebar_undo_request_changes_and_reopen
-      file: webui/e2e-tests/tests/review-sidebar.spec.ts
-      description: Playwright E2E test against the WebUI mock server verifying 1-click **Undo**, **Request Changes**, and **Reopen Milestone** in `ReviewSidebar.tsx` (`FM-REQ7`).
+      description: Playwright E2E test against the WebUI mock server verifying 1-click **Undo**, **Request Changes**, and **Reopen Milestone** in `ReviewSidebar.tsx` (`FM-REQ7`). Planned file: =webui/e2e-tests/tests/review-sidebar.spec.ts= (not created yet).
       status: pending
       allowed_mocks: WebUI mock server, the established WebUI E2E harness
 
@@ -1828,8 +1900,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       description: Unit test verifying `CLI > env > repo-user > repo > user > system > engine default` precedence for `--auto-draft`, `--time-to-prepare-draft`, `--time-to-answer`, and `--drafter`.
       status: pending
     - test_name: e2e_post_reboot_automatic_session_resumption
-      file: crates/ah-rest-server/tests/session_reboot_recovery.rs
-      description: Higher-layer crate integration test simulating an unclean daemon restart while two sessions (`Running` and `AwaitingInput`) are active, verifying `session_recovery` automatically resumes the `Running` session with its persisted transcript and leaves `AwaitingInput` parked (`FM-REQ29`).
+      description: Higher-layer crate integration test simulating an unclean daemon restart while two sessions (`Running` and `AwaitingInput`) are active, verifying `session_recovery` automatically resumes the `Running` session with its persisted transcript and leaves `AwaitingInput` parked (`FM-REQ29`). Planned file: =crates/ah-rest-server/tests/session_reboot_recovery.rs= (not created yet).
       status: pending
       vacuity_guard: Asserts `SessionResumed` event with `reason = "host_reboot_recovery"` is recorded in the resumed session's timeline
 
@@ -1921,12 +1992,13 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
    :complexity: medium
    :END:
 
-   /Superseded in part (=specs/Fleet-Capacity.md= § Signal 1: Host Room, revised 2026-11-09): host room is a per-executor verdict (=full=, =room=, =ok=, =unknown=) from CPU headroom, pressure, memory fraction and free disk, with no session cap, and placement orders candidates by verdict. The aggregate =can_start_more_work= flag, its hysteresis band (free slots >= 2), the =[fleet.capacity]= keys and the slot-based placement filter below predate that and must not be built; the cited sections =§Fleet Capacity Aggregation= and =§Hysteresis= no longer exist. Re-plan the Deliverables and Verification against Fleet-Capacity.md § Signal 1, § Delivery, § Surfaces and § Configuration before starting./
+   /Superseded in part (=specs/Fleet-Capacity.md= § Signal 1: Host Room, revised 2026-11-09): host room is a per-executor verdict (=full=, =room=, =ok=, =unknown=) from CPU headroom, pressure, memory fraction and free disk, with no session cap, and placement orders candidates by verdict. The aggregate =can_start_more_work= flag, its hysteresis band (free slots >= 2), the =[fleet.capacity]= keys and the slot-based placement filter below predate that and must not be built; the cited sections =§Fleet Capacity Aggregation= and =§Hysteresis= no longer exist. Re-plan the Deliverables and Verification against Fleet-Capacity.md § Signal 1, § Delivery, § Surfaces and § Configuration before starting. The re-plan includes the amendments of 2026-12-27: CPU pressure counts only with low headroom, a short and a long window, the macOS memory-pressure level, a 4 GiB memory floor and disk floors per executor, each with its test from § Testing Strategy./
 
    Implement host resource capacity and usage telemetry across both the executor enrollment heartbeat protocol (`ah-executor-control-proto`) and the access-point control channel (`ah-connectivity`), expose fleet-wide capacity aggregation (`GET /api/v1/fleet/capacity` and `ah fleet capacity`) with anti-thrashing hysteresis and sleeping-workstation handling, enforce placement pressure thresholds, and wake `@fleet-manager` on `CapacityAlert` (`FM-REQ3`, `FM-REQ6`).
 
 *** Spec Changes
     - =specs/Fleet-Capacity.md= (`§Per-Executor Resource Telemetry`, `§Fleet Capacity Aggregation`, `§Hysteresis`)
+    - =specs/Fleet-Capacity.md= (§ Signal 1: Host Room, "Amendments of the review"; § Configuration; § Testing Strategy), =specs/Executor-Enrollment.md= (§ 6.7) and =specs/Fleet-Balance/Fleet-Summary.md= ("Overloaded"): five amendments of 2026-12-27 from the review the operator asked for on 2026-11-16. The defaults and key names are proposals. approval: pending
     - =specs/Manager-Agent.md= (`FM-REQ3`, `FM-REQ6`)
 
 *** Deliverables
@@ -2070,12 +2142,10 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       description: Unit test verifying `MuxCapabilities` returned by `TmuxMux` (Tier 1), `ScreenMux`/`ZellijMux` (Tier 2), and `AhMux` (Tier 3) selects the corresponding layout strategy and groups a manager's sessions into `Needs You`, `Active`, and `Stalled` (`FM-REQ21`).
       status: pending
     - test_name: snapshot_tui_three_group_tree_and_managers_strip
-      file: crates/ah-tui/tests/snapshot_three_group_and_managers.rs
-      description: Ratatui `TestBackend` + `insta` golden snapshot test with `#[tokio::test(start_paused = true)]` verifying the TUI Managers Strip, 3-group session headers (`NEEDS YOU`, `ACTIVE`, `STALLED`), and `F5` tree view toggle with observed sub-agents (`FM-REQ20`, `FM-REQ21`, `FM-REQ25`).
+      description: Ratatui `TestBackend` + `insta` golden snapshot test with `#[tokio::test(start_paused = true)]` verifying the TUI Managers Strip, 3-group session headers (`NEEDS YOU`, `ACTIVE`, `STALLED`), and `F5` tree view toggle with observed sub-agents (`FM-REQ20`, `FM-REQ21`, `FM-REQ25`). Planned file: =crates/ah-tui/tests/snapshot_three_group_and_managers.rs= (not created yet).
       status: pending
     - test_name: e2e_webui_managers_strip_session_tree_and_fleet_overview
-      file: webui/e2e-tests/tests/managers-strip-and-fleet-overview.spec.ts
-      description: Playwright E2E test against the WebUI mock server verifying `ManagersStrip.tsx` filters into the 3-group view (`Needs You`, `Active`, `Stalled`), `SessionTreeSidebar.tsx` renders observed sub-agents, and `FleetOverview.tsx` renders per-host capacity and account cooldowns (`FM-REQ20`, `FM-REQ21`, `FM-REQ25`).
+      description: Playwright E2E test against the WebUI mock server verifying `ManagersStrip.tsx` filters into the 3-group view (`Needs You`, `Active`, `Stalled`), `SessionTreeSidebar.tsx` renders observed sub-agents, and `FleetOverview.tsx` renders per-host capacity and account cooldowns (`FM-REQ20`, `FM-REQ21`, `FM-REQ25`). Planned file: =webui/e2e-tests/tests/managers-strip-and-fleet-overview.spec.ts= (not created yet).
       status: pending
       allowed_mocks: WebUI mock server, the established WebUI E2E harness
 
@@ -2152,8 +2222,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       vacuity_guard: Asserts `wiremock` received the outbound comment POST with the milestone completion summary and that an invalid HMAC signature is rejected with 401
       allowed_mocks: wiremock at the outbound GitHub/Linear HTTP edge only
     - test_name: e2e_starter_packs_and_ah_connect_flow
-      file: crates/ah-cli/tests/starter_packs_and_connect.rs
-      description: Higher-layer CLI integration test verifying all 4 starter packs in `ah-lib/templates/starter-packs/` initialize valid workspaces via `ah init --template <pack>` and pass `ah lint`, and testing `ah connect github --dry-run` against a `wiremock` endpoint (`FM-REQ26`, `FM-REQ27`).
+      description: Higher-layer CLI integration test verifying all 4 starter packs in `ah-lib/templates/starter-packs/` initialize valid workspaces via `ah init --template <pack>` and pass `ah lint`, and testing `ah connect github --dry-run` against a `wiremock` endpoint (`FM-REQ26`, `FM-REQ27`). Planned file: =crates/ah-cli/tests/starter_packs_and_connect.rs= (not created yet).
       status: pending
       allowed_mocks: wiremock for the GitHub webhook registration endpoint
 
@@ -2267,8 +2336,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 *** Verification
     - test_name: e2e_manager_visualizer_tabs_follow_spawned_sessions
-      file: crates/ah-tui/tests/manager_visualizer.rs
-      description: Spawning two Manager sessions from scenario files adds two tabs showing their TUI output; ending one removes its tab.
+      description: Spawning two Manager sessions from scenario files adds two tabs showing their TUI output; ending one removes its tab. Planned file: =crates/ah-tui/tests/manager_visualizer.rs= (not created yet).
       status: pending
       allowed_mocks: LLM API Proxy scenario mock for the LLM only
       negative_control: A non-Manager session started meanwhile gets no tab
@@ -2402,12 +2470,10 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: pending
       allowed_mocks: WebUI mock server, the established WebUI E2E harness
     - test_name: review_record_scopes_by_branch_milestone_commit
-      file: crates/ah-rest-server/tests/review_record_scopes.rs
-      description: The main Manager conversation's record groups changes by every active branch the Manager created through any conversation, session or campaign (two conversations' branches both appear by default); another conversation's record shows only its own branches until switched to all; a branch session's record groups by milestone and by commit.
+      description: The main Manager conversation's record groups changes by every active branch the Manager created through any conversation, session or campaign (two conversations' branches both appear by default); another conversation's record shows only its own branches until switched to all; a branch session's record groups by milestone and by commit. Planned file: =crates/ah-rest-server/tests/review_record_scopes.rs= (not created yet).
       status: pending
     - test_name: questions_rows_read_the_wait_state
-      file: crates/ah-rest-server/tests/review_record_scopes.rs
-      description: The centre column's Questions rows equal the inbox's items for the scope, from the persisted wait state only; neither sidebar lists them.
+      description: The centre column's Questions rows equal the inbox's items for the scope, from the persisted wait state only; neither sidebar lists them. Planned file: =crates/ah-rest-server/tests/review_record_scopes.rs= (not created yet).
       status: pending
       falsifying_mutation: Rows fed from their own query diverge after a wait-state change.
 
@@ -2442,12 +2508,12 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       note: beside `manager_conversation_stays_in_its_session_over_rest`, sharing its scripted session host (the module header says why it stands in for the proxy's scenario mock); nine turns, the last six inline by their headers, the latest journal entry in the fresh fork's seed
       allowed_mocks: LLM API Proxy scenario mock for the LLM only
     - test_name: manager_conversation_settle_sinks_hides_and_reopens
-      file: crates/ah-rest-server/tests/manager_conversations.rs
+      file: crates/ah-rest-server/src/manager_conversations.rs
       description: Settling sorts a conversation below the active ones; after the hide delay it leaves the list but not the history; a new message reopens it; settle is refused while a proposed requirement belongs to it.
       status: passed
       note: in `crates/ah-rest-server/src/manager_conversations.rs` (module tests)
     - test_name: manager_conversation_summary_on_expiry_knob
-      file: crates/ah-rest-server/tests/manager_conversations.rs
+      file: crates/ah-rest-server/src/manager_conversation_summary.rs
       description: With the knob on, hiding writes a summary and a journal entry pointing to it; with it off, nothing is written.
       status: passed
       note: in `crates/ah-rest-server/src/manager_conversation_summary.rs` (module tests)
@@ -2514,8 +2580,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 *** Verification
     - test_name: tui_home_conversation_layout_snapshot
-      file: crates/ah-tui/tests/home_conversation_layout.rs
-      description: Snapshot at 160 and 100 columns: tree, conversation, changes pane; overlays below 120 columns; `A` on a proposed requirement approves it through the REST mock.
+      description: Snapshot at 160 and 100 columns: tree, conversation, changes pane; overlays below 120 columns; `A` on a proposed requirement approves it through the REST mock. Planned file: =crates/ah-tui/tests/home_conversation_layout.rs= (not created yet).
       status: pending
       allowed_mocks: REST mock server of the TUI test harness
 
@@ -2573,9 +2638,9 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: passing
       allowed_mocks: LLM API Proxy scenario mock for the LLM only
       negative_control: The same seed whose Read names a missing file records manager_seed_failed, forwards nothing and refuses the next turn
-    - test_name: seed script stage unit tests
+    - test_name: just test-rust-package-focused llm-api-proxy --lib -E 'test(manager_seed::tests)'
       file: crates/llm-api-proxy/src/manager_seed_tests.rs
-      description: Step selection from the request (first turn, step k results, retries, side requests), failure on an error or missing result or an absent tool or an interruption, hand-off then the fixed reply, strict id parsing, wire bytes stable and the stream reassembling to the JSON turn.
+      description: Step selection from the request (first turn, step k results, retries, side requests), failure on an error or missing result or an absent tool or an interruption, hand-off then the fixed reply, strict id parsing, wire bytes stable and the stream reassembling to the JSON turn. The module's unit tests as one run (was named "seed script stage unit tests"). The file is included as =mod tests= of =manager_seed= (=#[path = "manager_seed_tests.rs"]=), so its tests are named =manager_seed::tests::<fn>=.
       status: passing
 
     - test_name: e2e_fleet_proxy_plays_the_seed_for_the_real_claude_code
@@ -2657,8 +2722,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 *** Verification
     - test_name: seeded_launch_fork_runs_a_tool_on_the_launch_path
-      file: tests/e2e-tests/acp-client-runs-scenario/tests/manager_seeded_launch.rs
-      description: Launched in a directory with a tool on PATH, a fork at an event can run that tool, and its first request's prefix is served from the cache.
+      description: Launched in a directory with a tool on PATH, a fork at an event can run that tool, and its first request's prefix is served from the cache. Planned file: =tests/e2e-tests/acp-client-runs-scenario/tests/manager_seeded_launch.rs= (not created yet).
       status: pending
       allowed_mocks: scenario LLM mock for the upstream provider
     - test_name: every_process_runs_on_the_launchs_one_account
@@ -3066,9 +3130,9 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: passed 2026-11-29 (26/26 of the filtered ah-cli lib run, exit 0; written with the change, so its red run is the mutation below)
       allowed_mocks: test LocalServices and redeemer
       falsifying_mutation: skipping the redemption (the executor drops the resume's reference without redeeming it) turns it red, exit 100 ("left: [[]]", the resume ran with no credential; reviewed 2026-11-29). Restored, cmp equal.
-    - test_name: the_manager_session_env_carries_credentials_the_ordinary_cli_accepts, a_relaunch_mints_a_fresh_token_of_the_session_tokens_lifetime, a_manager_session_placed_on_a_remote_executor_gets_its_credential, a_re_dispatch_mints_a_fresh_remote_manager_credential (changed in step 5)
+    - test_name: just test-rust-package-focused ah-rest-server --test manager_session_env
       file: crates/ah-rest-server/tests/manager_session_env.rs
-      description: Step 5, Q4 (ruling of 2026-11-29, option (a)): the local token lives the session capability token's TTL (asserted different from =max_session_lifetime_secs=) from the launch, the relaunch's later; the remote and re-dispatched tokens expire exactly at the placement's deadline.
+      description: Step 5, Q4 (ruling of 2026-11-29, option (a)): the local token lives the session capability token's TTL (asserted different from =max_session_lifetime_secs=) from the launch, the relaunch's later; the remote and re-dispatched tokens expire exactly at the placement's deadline. The step 5 re-run of =the_manager_session_env_carries_credentials_the_ordinary_cli_accepts=, =a_relaunch_mints_a_fresh_token_of_the_session_tokens_lifetime=, =a_manager_session_placed_on_a_remote_executor_gets_its_credential=, =a_re_dispatch_mints_a_fresh_remote_manager_credential= (changed in step 5); each has its own entry above.
       status: passed 2026-11-29 (step 5 before the ruling: red before, exit 100, "expires at ..., the session's lifetime ends at ..." for the placed sessions; after the Q4 ruling the local assertion is the session token's TTL again, green; red under D2: "the token lives 86400s, a session token lives 2592000s")
       allowed_mocks: as in step 2 / 4b
       falsifying_mutation: (D1) a fixed 30-day exp everywhere turns the four placed-session tests red (=a_manager_session_placed_on_a_remote_executor_gets_its_credential=, =a_re_dispatch_mints_a_fresh_remote_manager_credential=, =a_manager_credential_survives_a_restart_with_fresh_state=, =a_resumed_manager_session_gets_a_fresh_credential=; 4/15 red, exit 100) while the local ones stay green; (D2) the placement lifetime (=max_session_lifetime_secs=) used for a local launch turns the two local tests red (=the_manager_session_env_carries_credentials_the_ordinary_cli_accepts=, =a_relaunch_mints_a_fresh_token_of_the_session_tokens_lifetime=; 2/15 red, exit 100). Checked 2026-11-29 after the Q4 ruling; restored, cmp equal after each.
@@ -4387,8 +4451,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 *** Verification
     - test_name: conversation_router_trigger_words_and_fallback
-      file: crates/ah-rest-server/tests/conversation_router.rs
-      description: Trigger words force their mode without a model call; an unsure answer, a timeout and an error go to a Manager conversation; the router's answer never changes the workspace or account.
+      description: Trigger words force their mode without a model call; an unsure answer, a timeout and an error go to a Manager conversation; the router's answer never changes the workspace or account. Planned file: =crates/ah-rest-server/tests/conversation_router.rs= (not created yet).
       status: pending
       allowed_mocks: LLM API Proxy scenario mock for the LLM only
       negative_control: `@claude` in the middle of a message does not force web chat.
@@ -4476,17 +4539,349 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       falsifying_mutation: left_out in manager_conversation_stream.rs answering false (the server's prompts kept), 2026-12-11. Red, "a server prompt reached the stream".
       allowed_mocks: none. It uses the real server, its session store and its Manager-session credentials. No agent process runs; the sessions' events are written to the store as a recording writes them.
       negative_control: an event of a session that served another conversation never appears in this one's stream
-    - test_name: manager_conversation_stream::tests
+    - test_name: just test-rust-package-focused ah-rest-server --lib -E 'test(manager_conversation_stream::tests)'
       file: crates/ah-rest-server/src/manager_conversation_stream_tests.rs
-      description: Slice 1. fuse and Cursor. A session is named before its first event. Prompts are left out but still move the cursor. A kept session is named again for the next turn. A resumed read gets the rest from any frame. A session keeps its store order whatever its stamps say. A foreign id is refused.
+      description: Slice 1. fuse and Cursor. A session is named before its first event. Prompts are left out but still move the cursor. A kept session is named again for the next turn. A resumed read gets the rest from any frame. A session keeps its store order whatever its stamps say. A foreign id is refused. The module's unit tests as one run (was named =manager_conversation_stream::tests=).
       status: passing
       allowed_mocks: none (pure functions)
     - test_name: a_turn_after_the_stickiness_window_lands_in_a_new_fork
-      file: crates/ah-rest-server/tests/manager_turn_router.rs
-      description: Slice 2. A turn within conversation-stickiness-secs reaches the live serving session (reused). A turn after the window reaches a fresh fork whose kick-off names the conversation. Every operator turn starts one distillation session. The client's fused stream stays one continuous conversation, and only its lineage frames differ.
+      description: Slice 2. A turn within conversation-stickiness-secs reaches the live serving session (reused). A turn after the window reaches a fresh fork whose kick-off names the conversation. Every operator turn starts one distillation session. The client's fused stream stays one continuous conversation, and only its lineage frames differ. Planned file: =crates/ah-rest-server/tests/manager_turn_router.rs= (not created yet).
       status: pending
       allowed_mocks: ScriptedManagerLlm; a manual clock
       negative_control: a turn inside the window after the journal moved on also gets a fresh fork
+
+** FM28: ah manager ask: One-Shot Questions, Follow-Up Threads and Enhance Threads
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FM17 FM25 FM27
+   :complexity: high
+   :END:
+
+   The operator's request of 2026-12-17 (=specs/Manager-Agent.md= =FM-REQ57=..=FM-REQ59=): a CLI API to the Manager for one-shot questions with follow-up threads, and the enhancement of a question before it is presented (a well-formed question with a decision bundle). This milestone builds =ah manager ask= and its =enhance= threads; the enhancement of inbox items is FM31. =ah manager ask= is one more entry point into the routing every message to the Manager takes: it resolves its sender and calls the conversation routes and the turn router, as the WebUI, the TUI, the ACP facade and channel bindings do, and adds no route or router of its own (the operator's direction of 2026-12-18).
+
+   Approvals, all relayed by fm-mgr. 2026-12-17: an agent's thread is the asking agent's conversation (agent origin, no main-conversation announcement, no inbox item for being started, opened from the asking session); the command blocks until the answer, prints only the thread id on =--timeout= (default =10m=, exit 3) and =--thread <id> --wait= collects the answer; agent turns are untrusted input and start no distillation; in an agent's thread the Manager takes no consent-guarded act or product decision and sends the asker to a feedback request; =--agent <name>= asks any journal-mode agent; one Manager per hub answers the questions of every executor's sessions, may run on any executor and is pinned by =[manager] executor=; the =situation= limit is soft, default 1200. 2026-12-18: =--file=, =--mandate= and its threads, =--title=, =--asker=, =--hub=, =--json=, the names =--agent= takes with its refusals and the =agent= field, the other exit statuses and FM29's flow; that a daemon forwards a session's question to the hub, an unreachable hub exits 5, and a session the hub does not know or a server with no hub is answered by its own Manager; the =situation= limit as an ordinary workspace configuration value. Approved later on 2026-12-18: the mandate value =enhance= (the word "Secretary" leaves every API name, the operator's rework of 2026-12-18); the statement of the shared routing; the conversation list filters; the refusal of an =agent= conversation to a Manager's token. Pending: how the forwarded call crosses to the hub and names the asking session; the session listener admitting the conversation routes. Approved 2026-12-20 by ZK (q-20261220T221920-51d647): the =[manager]= configuration entry for =situation-limit= (=specs/Configuration.md=).
+
+   This milestone does not need FM30's comments and revisions of feedback requests: only the negotiation over a feedback request does, and that is FM31's. The disagreement between chat dispatch and the Manager's main conversation (=issues/2026-12-18-chat-dispatch-and-the-manager-main-conversation-disagree.org=) does not block it: =ah manager ask= already uses the conversation routes and the turn router.
+
+*** Spec Changes
+    - spec: specs/Manager-Agent.md
+      sections: FM-REQ57; The turn router; Manager Conversations (Questions from the command line); Enhancing a question before it is presented (The decision bundle)
+      summary: ah manager ask is one more entry point into the routing every message to the Manager or a journal-mode agent takes: it resolves its sender (the user, an agent session by its capability token, a relayed label) and calls the same conversation routes and turn router. A question is a conversation turn and follows every conversation rule; --agent asks any journal-mode agent under the same rules. An agent's thread has origin agent, is the asking agent's conversation, and its turns start no distillation; in it the agent takes no consent-guarded act and sends the asker to a feedback request. A session's question goes to its hub's Manager, which answers the sessions of every executor and may itself run on any executor; the session's daemon forwards the conversation calls to the hub over its fleet connection, naming the asking session. An enhance thread's Manager turns carry a decision bundle of links and a short situation, never an answer; the situation's limit is soft (manager.situation-limit, default 1200, a workspace configuration value). Approved 2026-12-17 and 2026-12-18 by ZK (relayed by fm-mgr) as the description lists, the mandate value enhance and the statement of the shared routing included; pending: how the forwarded call crosses and names the session.
+      commits: 3c1e91ee64, cf0e8667d7, d41c2d93bf and the commit that applies the operator's rework of 2026-12-18
+      approval: pending
+    - spec: specs/CLI/manager.md
+      sections: ah manager ask; ah agent conversation (reply --bundle-file)
+      summary: ah manager ask is a thin client of the conversation routes with --thread, --wait, --timeout (default 10m), --agent, --mandate answer|enhance, --asker and --hub, printing the answer and the thread id, only the thread id on a timeout, and exit statuses 0 to 5. --agent names a journal-mode agent (manager, or a journal-mode voice app's id); an unknown or session-mode agent is refused by the server (exit 4), and --mandate enhance with another agent is a usage error (exit 2). Inside a session the hub's Manager answers through the session's own listener; an unreachable hub exits 5. A bundle whose situation is over manager.situation-limit is sent with the server's warning printed on stderr. Approved 2026-12-17 and 2026-12-18, the mandate value enhance included; pending: how the call crosses to the hub.
+      commits: 3c1e91ee64, cf0e8667d7, d41c2d93bf and the commit that applies the operator's rework of 2026-12-18
+      approval: pending
+    - spec: specs/REST-Service/API.md
+      sections: Manager Conversations (ConversationSummary, Turn, DecisionBundle, GET and POST /manager/conversations, POST turns)
+      summary: Conversations gain origin agent, askedBy, agent and mandate (answer or enhance); the conversation routes serve every journal-mode agent's conversations, chosen by agent on creation and listing (404 unknown_agent, 400 not_journal_mode); turns gain author agent and a bundle; a session capability token creates and follows only its own agent conversations; a daemon forwards a session's conversation calls to the hub over its fleet connection, naming the session, which the hub accepts only for a session on that executor (502 hub_unreachable); a situation over manager.situation-limit is stored with a situation_over_limit warning. Approved 2026-12-17 and 2026-12-18: origin agent, askedBy, author agent, the session-token rules, agent, mandate, bundle, asker, the forwarding to the hub and its 502, the soft situation limit, the value enhance, the list filters, and the refusal of an agent conversation to a Manager's token; pending: how the forwarded call crosses and names the session.
+      commits: 3c1e91ee64, cf0e8667d7, d41c2d93bf and the commit that applies the operator's rework of 2026-12-18
+      approval: pending
+    - spec: specs/Sensitive-Data-Sources.md
+      sections: Session listener: the only daemon port a sandbox reaches
+      summary: The session listener admits a session token on the Manager conversation routes a session asks on, for ah manager ask.
+      commits: the commit that applies the operator's rework of 2026-12-18
+      approval: pending
+    - spec: specs/Configuration.md
+      sections: [manager] Section (answering timeline keys: situation-limit)
+      summary: manager.situation-limit, the soft limit on a decision bundle's situation (default 1200 characters), an ordinary workspace configuration value resolved through the system, user, repo and repo-user layers for the workspace whose Manager writes the bundle; a longer situation is accepted with a warning. Proposed, not yet approved: the operator approved the soft limit and that it is an ordinary workspace configuration value, and this entry is derived from that.
+      commits: cf0e8667d7 and the commit that applies the operator's rework of 2026-12-18
+      approval: approved 2026-12-20 by ZK (q-20261220T221920-51d647)
+
+*** Deliverables
+    - [ ] Slice 1, =ah manager ask= with the =answer= mandate: the agent origin, =askedBy= and =agent= turns in the conversation store and routes; the session-token rules; the session listener admitting the conversation routes for a session token; no distillation for agent turns; agent turns through the same turn router as operator turns; agent conversations left out of the default list and listed with the asking session; the kick-off naming the asker and the mandate; the CLI with its output, =--json=, timeout, =--wait= and exit statuses. Built on FM27's turn router, with no route or router of its own.
+    - [ ] Slice 1, =--agent <name>=: =agent= on =ConversationSummary=, on =POST /manager/conversations= and as a list filter; resolution by name among the journal-mode agents the server operates (=manager=, a journal-mode voice app's id); =unknown_agent= and =not_journal_mode= refusals; =--mandate enhance= with another agent refused; the CLI flag and its exit statuses.
+    - [ ] Slice 1, the hub's Manager answers every executor's sessions: a daemon connected to a hub forwards the conversation calls of a session the hub placed or registered to the same routes on the hub over its fleet connection, naming the asking session, and streams the answer back; the hub accepts the name only for a session on the forwarding executor; =502 hub_unreachable= when the hub cannot be reached; a session the hub does not know, or a server with no hub, is answered by its own Manager.
+    - [ ] Slice 2, =enhance= threads: =mandate=, =DecisionBundle= validation, =ah agent conversation reply --bundle-file=, and the bundle printed by =ah manager ask=; the soft =situation= limit (=manager.situation-limit=, default 1200, resolved from the workspace's configuration layers) with the =situation_over_limit= warning on the answer and on the tool's stderr.
+    - [ ] The template =ah-lib/agents/manager/Enhance-Question.md= and its invocation for an =enhance= thread in =specs/Manager-Agent-Invocations.md= (a spec change of its own, recorded here when written), and the kick-off template's mandate instructions (FM-REQ49).
+    - [ ] The WebUI and TUI open an agent's threads from the asking session's page; designed in Storybook first.
+
+*** Verification
+    - test_name: an_agents_question_opens_a_conversation_that_is_never_announced_and_never_an_inbox_item
+      file: crates/ah-rest-server/tests/manager_ask_conversations.rs
+      description: Slice 1. A session token's POST /manager/conversations makes an agent conversation naming that session, whatever origin the body claims. The main conversation gets no announcement, the inbox gets no item when it starts or when the Manager's turn ends, and the default list leaves it out while askedBy=<session> lists it.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm for the Manager's replies
+      negative_control: an operator conversation created the same way is listed by default and its ended Manager turn enters the inbox
+    - test_name: a_session_token_reads_and_follows_only_the_conversations_it_asked
+      file: crates/ah-rest-server/tests/manager_ask_conversations.rs
+      description: Slice 1. With its token a session reads, streams and adds agent turns to its own conversations; another session's conversation is 404, an operator conversation is 404, and settle, reopen and a manager-authored turn are 403.
+      status: pending
+      allowed_mocks: none; the real server and its session capability tokens
+    - test_name: an_agent_turn_starts_no_distillation_session
+      file: crates/ah-rest-server/tests/manager_turn_router.rs
+      description: Slice 1. An agent turn goes through the turn router like an operator turn (sticky within the window, a fresh fork after it) and starts no distillation session; an operator turn in the same setup starts one.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm; a manual clock
+      falsifying_mutation: routing agent turns through the operator-turn path starts a distillation session and fails the assertion
+    - test_name: the_kickoff_names_the_asker_and_the_mandate
+      file: crates/ah-rest-server/src/manager_conversation_reply.rs
+      description: Slice 1 and 2. A fresh fork's kick-off for an agent conversation names the asking session or label and the mandate; for an operator conversation it names neither.
+      status: pending
+      allowed_mocks: none (template rendering)
+    - test_name: ah_manager_ask_prints_the_answer_and_the_thread_and_follows_up_like_the_ui
+      file: crates/ah-cli/tests/manager_ask.rs
+      description: Slice 1. Against a real local daemon, ah manager ask prints the Manager turn and thread: <id>, and --json carries thread, status, turn, author, answer and servedBy. A --thread follow-up within the stickiness window is served by the same session and after it by a fresh fork, with the same lineage frames a WebUI turn gets.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm for the Manager's replies; no other mock
+    - test_name: ah_manager_ask_on_timeout_prints_only_the_thread_and_wait_collects_the_answer
+      file: crates/ah-cli/tests/manager_ask.rs
+      description: Slice 1. With a reply delayed past --timeout the command prints exactly the thread id and exits 3; the reply lands as a turn; ah manager ask --thread <id> --wait then prints it and exits 0, and prints it at once when run again.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm with a scripted delay
+      vacuity_guard: asserts stdout is the single line <id> and that the later --wait output contains the delayed reply's text
+    - test_name: ah_manager_ask_exit_statuses
+      file: crates/ah-cli/tests/manager_ask.rs
+      description: Slice 1. A system turn (no Manager) exits 1 with its text on stderr; --wait without --thread, --mandate with --thread and --hub inside a session exit 2; another session's thread exits 4; an unreachable hub exits 5; inside a Manager session the command is refused.
+      status: pending
+      allowed_mocks: none; a daemon without a Manager LLM gives the system turn
+    - test_name: an_enhance_thread_accepts_only_bundles
+      file: crates/ah-rest-server/tests/manager_ask_conversations.rs
+      description: Slice 2. A manager turn of an enhance conversation without a bundle, or with an extra field (answer, recommendation), is 400; a valid bundle is stored and streamed; a bundle on an answer conversation is 400; ah manager ask prints the bundle's links one per line.
+      status: pending
+      allowed_mocks: none
+    - test_name: conversations_of_a_journal_mode_agent_are_created_and_listed_by_agent
+      file: crates/ah-rest-server/tests/manager_ask_conversations.rs
+      description: Slice 1. POST /manager/conversations with agent naming a journal-mode voice app creates that app's conversation (agent on the summary), listed with agent=<id> and not in the Manager's list; an unknown name is 404 unknown_agent, a session-mode app is 400 not_journal_mode, and mandate enhance with the app is 400. A session token's question to the app is an agent conversation with the same rules as the Manager's.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm standing in for the app's model
+    - test_name: ah_manager_ask_agent_reaches_a_journal_mode_agent
+      file: crates/ah-cli/tests/manager_ask.rs
+      description: Slice 1. ah manager ask --agent <app> prints the app's answer and the thread id, and --thread follows up in the app's conversation; --agent with --thread and --mandate enhance --agent <app> exit 2; an unknown name and a session-mode app exit 4 naming unknown_agent and not_journal_mode on stderr.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm for the app's replies; no other mock
+    - test_name: a_situation_over_the_soft_limit_is_kept_with_a_warning
+      file: crates/ah-rest-server/tests/manager_ask_conversations.rs
+      description: Slice 2. With the default limit, a bundle whose situation is 1534 characters is stored whole and its 201 Turn carries warnings [{code situation_over_limit, limit 1200, length 1534}]; a 1200-character situation carries no warnings field; with manager.situation-limit = 2000 the 1534-character situation carries none; ah agent conversation reply --bundle-file prints the warning on stderr and exits 0.
+      status: pending
+      allowed_mocks: none
+      negative_control: a server that refuses an over-limit situation (the hard limit this replaces) answers 400 and fails the stored-whole assertion
+    - test_name: an_executor_sessions_question_is_answered_by_the_hubs_manager
+      file: crates/ah-rest-server/tests/manager_ask_conversations.rs
+      description: Slice 1. With a hub running the Manager and a daemon connected to it, a session the hub placed on the daemon asks through its own session listener with its token; the daemon runs no Manager evaluation and forwards the call over its fleet connection; the conversation is created on the hub with askedBy naming the session, the answer comes back on the daemon's events route, and a --thread follow-up and GET of the thread through the daemon reach the hub's conversation. A forwarded call naming a session that is not on the forwarding executor is 403 on the hub. A session started on the daemon and never registered with the hub, and a daemon connected to no hub, are answered by the daemon's own Manager. With the hub stopped, the create is 502 hub_unreachable.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm for the hub Manager's replies; two real servers in one test
+      negative_control: a daemon that answers with its own Manager while connected to the hub leaves the hub with no conversation and fails the assertion
+    - test_name: an agent's thread opens from the asking session's page
+      file: webui/app/src/pages/task-details/__tests__/session-agent-threads.test.tsx
+      description: Slice 1. The task-details page of a session that asked lists its agent threads (GET /manager/conversations?origin=agent&askedBy=<session>) with their titles and states; opening one shows its turns with the agent turns labelled as the session's; the sidebar's conversations group does not list it; a session that asked nothing shows no thread list.
+      status: pending
+      allowed_mocks: the task-details page's service fixture (the page under test is the real component)
+      vacuity_guard: asserts the fixture holds an operator conversation too, and that it is not in the session's thread list
+    - test_name: the_tui_session_view_opens_the_sessions_agent_threads
+      file: crates/ah-tui/src/view_model/session_viewer_model.rs
+      description: Slice 1. The TUI session view of a session that asked lists its agent threads and opens one with its turns; the conversations list leaves it out.
+      status: pending
+      allowed_mocks: none (view-model test over constructed conversations)
+
+** FM29: The Old-School Fleet Workflow Asks the Manager Through ah manager ask
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FM28
+   :complexity: medium
+   :END:
+
+   Later work, after FM28. The operator, 2026-12-17: "Once we have this, I think it would be possible to gradually start introducing the agent harbor manager as a helpful oracle in the old school fleet development workflow. [...] We'll then build the manager/secretary invocation within the old school fleet development workflow through the newly developed CLI for interacting with manager-like fork-to-answer agents in agent harbor." The first client is the =fleet-ask= prototype in the dotfiles repository (=docs/fleet-ask.md=, its manager-triage flow, § 6). The work lands in the dotfiles repository; this milestone tracks it because it consumes =ah manager ask=. It needs FM28's =enhance= threads, not FM31: a =refine= bundle becomes a comment in =fleet-ask='s own question store, not on an Agent Harbor feedback request. No spec of this repository changes. The operator approved this flow (S5) as drafted on 2026-12-18, relayed by fm-mgr.
+
+*** Deliverables
+    - [ ] On a driver's question entering triage, =fleet-ask= asks =ah manager ask --mandate enhance --asker <asker>= with the question and its packaged files, and records the thread id in =request.json=.
+    - [ ] A =refine= bundle becomes a comment on the question (its =comments.jsonl= and =notify-comment=); the driver's =push= follows up on the thread with =--thread=; a =ready= bundle is shown with the question in the questions app's sidebar as links.
+    - [ ] A manager in that workflow asks =ah manager ask= (the =answer= mandate) for spec questions, with =--thread= follow-ups.
+    - [ ] A timeout leaves the question in triage with the thread id, and a later =--thread <id> --wait= collects the bundle.
+
+*** Verification
+    - test_name: verify_fleet_ask_enhance_round_trip
+      file: tests/verify_fleet_ask.sh (the dotfiles repository)
+      description: In the dotfiles repository's tests/verify_fleet_ask.sh, against a local daemon with a scripted Manager, a triaged question asked with ah manager ask --mandate enhance gets a refine bundle as a comment, the pushed revision follows up on the same thread, and the ready bundle's links appear in request.json.
+      status: pending
+      allowed_mocks: a scripted Manager LLM on the local daemon
+
+** FM30: Comments and In-Place Revisions of Feedback Requests (AFB-REQ4, AFB-REQ5)
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+   The operator's requirements of 2026-12-16 (=specs/Agent-Feedback.md= =AFB-REQ4=, =AFB-REQ5=; operator-requests ledger R79): a person comments on a pending feedback request without answering it, the comment reaches the asking session on its notification channel, and the asker revises the request in place while every surface reloads it and keeps the person's draft. The design is =specs/Agent-Feedback.md= § Comments and in-place revisions, which also serves =AFB-REQ3= (comments and revisions cross hosts). FM31's enhancement negotiates with the asker through both, so FM31 depends on this milestone.
+
+   No spec changes: the requirements and the design are already in the specs, and this milestone implements them as written. The design section is marked ☐ Proposed; its approval travels with R79, not with this milestone, and the work starts once it is approved. The spec names no CLI verb for posting a comment or for revising (the asker revises through =PATCH=), so none is built here. The notification channel's class 3 delivery and the content directory already exist (=2026-09-26-Agent-Notification-Channel.milestones.org= M7 and M17, completed).
+
+*** Deliverables
+    - [ ] Comments: the comment record (=id=, =ts=, =author= =user= or =agent=, =by=, =surface=, =revision=, =text=), kept in order with the request; =GET= and =POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/comments=; the request stays =pending=; the content directory's =comments.jsonl=, one comment per line; the wire types in =ah-rest-api-contract=.
+    - [ ] Delivery: a person's comment published to the asking session as the class 3 event =feedback.commented=, quoting at most 160 characters only inside a frame naming the commenter the hub vouches for, else a pointer alone; a session with no active channel gets it on its next turn through the durable inbox; =ah feedback show <id>= prints the thread, =--comments= asks for it, and the JSON form always has =comments=.
+    - [ ] Revisions: =PATCH /api/v1/tasks/{taskId}/feedback/{feedbackId}= from the asking session's task credentials; =409= with the current revision for a stale =revision=, and =409= for a request that is not =pending=; the new content staged beside the old and swapped in by renames, every entry but =comments.jsonl=, the request record last; the referenced files packaged again and the portable check run again; a =note= appended to the thread as the agent's comment; the =Revision N= entry in the =* Feedback Log=; the SSE event =feedback_updated=.
+    - [ ] A response carries the revision it was given on, and a response to a stale revision is =409=.
+    - [ ] Surfaces: the comment strip below the form on every surface that shows a pending request (the WebUI's feedback view and the inbox card); on =feedback_updated= the WebUI reloads the iframe or the native form at the new revision, restoring each field whose =name= and control type the revision kept, dropping a removed field's value and keeping a changed option field's value only while it is still an option; designed in Storybook first.
+    - [ ] Across hosts (=AFB-REQ3=): a comment on, and a revision of, a request asked from a session on another server reach the server that shows the request and the asking session through the substrate.
+
+*** Verification
+    - test_name: a_comment_leaves_the_request_pending_and_keeps_its_order
+      file: crates/ah-rest-server/tests/feedback_comments_and_revisions.rs
+      description: POST /comments on a pending request returns the comment with the revision the person saw; GET /comments lists the thread in order; the request is still pending and is answered afterwards with POST /respond; comments.jsonl holds one line per comment.
+      status: pending
+      allowed_mocks: none; the real server and content directory
+    - test_name: a_persons_comment_reaches_the_asker_as_feedback_commented
+      file: crates/ah-rest-server/tests/feedback_comments_and_revisions.rs
+      description: A user's comment publishes one feedback.commented class 3 event to the asking session, naming ah feedback show <id> --comments; the quote is at most 160 characters and appears only inside the frame naming the commenter; a session with no active channel gets the comment on its next turn through the durable inbox.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: dropping the commenter frame and appending the raw text to the summary fails the frame assertion
+    - test_name: ah_feedback_show_prints_the_comment_thread
+      file: crates/ah-cli/tests/feedback_show.rs
+      description: ah feedback show <id> prints the thread whenever there is one, --comments asks for it, and --json always carries comments (empty when there are none).
+      status: pending
+      allowed_mocks: none; a real local daemon
+    - test_name: a_revision_replaces_the_request_in_place_and_keeps_the_thread
+      file: crates/ah-rest-server/tests/feedback_comments_and_revisions.rs
+      description: PATCH from the asking session bumps revision, swaps the content directory so a concurrent reader sees either the old or the new revision and never half of one, keeps comments.jsonl, appends the note as the agent's comment, re-packages the referenced files from the new page, re-runs the portable check, writes the Revision 2 entry in the Feedback Log and sends feedback_updated on SSE.
+      status: pending
+      allowed_mocks: none
+      vacuity_guard: asserts the referenced files differ between revision 1 and revision 2 pages, so re-packaging is observable
+    - test_name: a_stale_or_closed_revision_and_a_stale_response_are_409
+      file: crates/ah-rest-server/tests/feedback_comments_and_revisions.rs
+      description: A PATCH from a stale revision is 409 with the current revision; a PATCH of a responded, expired or withdrawn request is 409 and changes nothing; a response given on revision 1 after revision 2 is 409; another session's PATCH is refused.
+      status: pending
+      allowed_mocks: none
+    - test_name: feedback_comment_and_revision_wire_types_round_trip
+      file: crates/ah-rest-api-contract/tests/feedback_m17_contract.rs
+      description: The comment, the PATCH body and response and the feedback_updated event serialize to the shapes the spec shows, and an unknown author is rejected.
+      status: pending
+      allowed_mocks: none (serde round trip)
+    - test_name: a_revision_reloads_the_form_and_keeps_the_draft_of_unchanged_fields
+      file: webui/app/src/components/task-details/__tests__/feedback-revision-reload.test.ts
+      description: On feedback_updated the form reloads at the new revision; a field with the same name and control type keeps its value, a removed field drops it, and a changed option field keeps it only while it is still an option.
+      status: pending
+      allowed_mocks: a scripted SSE source in the view-model test; the form rendering is real
+    - test_name: feedback comments and in-place revisions
+      file: webui/e2e-tests/tests/feedback-comments-and-revisions.spec.ts
+      description: Against the real server, a comment sent from the comment strip leaves the request pending, and an agent revision reloads the open request with revision 2 shown and the typed draft of an unchanged field kept.
+      status: pending
+      allowed_mocks: none; mock-agent stands in for the asking agent
+    - test_name: a_comment_and_a_revision_cross_hosts
+      file: crates/ah-rest-server/tests/feedback_comments_and_revisions.rs
+      description: AFB-REQ3. With a hub and a daemon whose session asked the request, a comment given on the hub reaches the session on the daemon, and the session's revision reloads the request the hub shows.
+      status: pending
+      allowed_mocks: none; two real servers in one test
+
+** FM31: The Manager Enhances an Inbox Item Before Presenting It
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FM28 FM30
+   :complexity: high
+   :END:
+
+   The enhancement of inbox items (=specs/Manager-Agent.md= =FM-REQ58=, =FM-REQ59=; § Enhancing a question before it is presented), split out of FM28 so that =ah manager ask= does not wait for FM30. Before the Manager presents an item to the operator (a draft, a reframe or a pass-on), its evaluation enhances the question: it studies it, negotiates its refinement with the asker through comments on the feedback request and its in-place revisions (FM30), and attaches a decision bundle. It does not enhance an item it answers itself. Under =auto-draft= (the operator's "secretary mode") the bundle sits beside the draft, so the operator judges the draft with it. The operator's notification is held, scaled by the item's effective priority, while the Manager prepares what it will present.
+
+   Approvals. The operator's answers of 2026-12-17 (relayed by fm-mgr) approved what one enhancement does, the decision bundle, the urgency-scaled hold, the "still working" indicator with the partial bundle, opening and answering an item at any time, and the soft =situation= limit; those of 2026-12-18 approved the bundle tool, the bundle route and the item's record as drafted, and the =situation= limit as an ordinary workspace configuration value. The operator's rework of 2026-12-18 (relayed by fm-mgr, verbatim in =FM-REQ59=) removed the separate Secretary: no configuration key or API name says "Secretary", the Manager enhances only before presenting, and auto-drafting is the secretary mode. Approved later on 2026-12-18: what ends the hold, and the new names (=manager.notification-hold=, the item's =enhancement= record, =PUT /inbox/items/{itemId}/enhancement=, =ah agent bundle=, the "Manager preparing" label). Approved 2026-12-20 by ZK (q-20261220T221920-51d647): the text written from that rework on when the Manager enhances, the Manager's comments on a feedback request with the comment author =manager= (=specs/Agent-Feedback.md=), the =high= and =low= hold multipliers, and the =[manager]= configuration entry (=specs/Configuration.md=).
+
+*** Spec Changes
+    - spec: specs/Manager-Agent.md
+      sections: FM-REQ55; FM-REQ58; FM-REQ59; Enhancing a question before it is presented (The decision bundle)
+      summary: Before the Manager presents a question to the operator it enhances it (studies it, gets it refined by the asker, attaches a decision bundle of links and a short situation), as a step of its FM-REQ55 evaluation; it does not when it answers the item itself. Under auto-draft (the secretary mode) the bundle helps the operator judge the draft; with neither auto-draft nor auto-answer the item reaches the operator as it arrived. The notification is held while the Manager prepares what it presents, for an urgency-scaled hold from manager.notification-hold, and ends when the Manager presents or answers the item or the hold passes. An item being prepared is listed with a "Manager preparing" indicator and its partial bundle, and the operator may answer it at any time. Approved 2026-12-17 and 2026-12-18 by ZK (relayed by fm-mgr) as the section's note lists, what ends the hold and the new names included; pending: when the Manager enhances; proposed, not yet approved: the high and low hold multipliers.
+      commits: 3c1e91ee64, cf0e8667d7, d41c2d93bf and the commit that applies the operator's rework of 2026-12-18
+      approval: approved 2026-12-20 by ZK (q-20261220T221920-51d647)
+    - spec: specs/CLI/manager.md
+      sections: ah agent bundle
+      summary: ah agent bundle attaches a bundle to an inbox item and, with refine, comments its requests on the item's feedback request; a situation over manager.situation-limit is attached with a warning on stderr. Approved 2026-12-18 by ZK, the command's name included.
+      commits: 3c1e91ee64 and the commits that apply the operator's answers of 2026-12-17 and 2026-12-18
+      approval: approved 2026-12-18 by ZK (manager ask and the Secretary)
+    - spec: specs/REST-Service/API.md
+      sections: Inbox (enhancement); Attach the Manager's bundle to an item; Manager token allowlist
+      summary: Inbox items carry the Manager's enhancement record (state, bundle, fork session, rounds, holdUntil, times), set through PUT /inbox/items/{itemId}/enhancement, whose answer carries the situation_over_limit warning; an item the Manager answers without presenting it has none; while the state is studying or refining a client shows the "Manager preparing" indicator and labels the bundle partial. Approved 2026-12-17 and 2026-12-18, the record's, route's and label's names included; pending: when the record is present.
+      commits: 3c1e91ee64 and the commits that apply the operator's answers of 2026-12-17 and 2026-12-18
+      approval: approved 2026-12-20 by ZK (q-20261220T221920-51d647)
+    - spec: specs/Agent-Feedback.md
+      sections: Comments and in-place revisions
+      summary: A comment posted with a Manager's token has author manager and is delivered as the Manager's words, not the operator's. Proposed, not yet approved.
+      commits: 3c1e91ee64 and the commit that applies the operator's rework of 2026-12-18
+      approval: approved 2026-12-20 by ZK (q-20261220T221920-51d647)
+    - spec: specs/Agent-Question-Automation.md
+      sections: The answering timeline
+      summary: Adds manager.notification-hold (how long the notification waits while the Manager prepares what it presents, at normal effective priority, default 15m, from which the other levels scale), carried per task, and states that the Manager enhances what it presents and that auto-draft is the mode in which every question is enhanced with a proposed answer. Approved 2026-12-17: the urgency-scaled hold; 2026-12-18: what ends the hold and the key's name; pending: when the Manager enhances.
+      commits: 3c1e91ee64 and the commits that apply the operator's answers of 2026-12-17 and 2026-12-18
+      approval: approved 2026-12-20 by ZK (q-20261220T221920-51d647)
+    - spec: specs/Configuration.md
+      sections: [manager] Section (answering timeline keys)
+      summary: Lists notification-hold and situation-limit beside the answering timeline's keys; situation-limit is an ordinary workspace configuration value (system, user, repo, repo-user layers; default 1200; soft). Proposed, not yet approved.
+      commits: 3c1e91ee64 and the commits that apply the operator's answers of 2026-12-17 and 2026-12-18
+      approval: approved 2026-12-20 by ZK (q-20261220T221920-51d647)
+
+*** Deliverables
+    - [ ] Slice 1, enhancement before presenting: the FM-REQ55 evaluation enhances the question at the draft step (=auto-draft=) and before a reframe or pass-on (=auto-answer=), and skips it when it answers (including an =auto= draft step that answers at once); the item's =enhancement= record; =PUT /inbox/items/{itemId}/enhancement=; =ah agent bundle=; the comment with author =manager=, through FM30's comment route; a revision while =refining= starts a new evaluation at once.
+    - [ ] Slice 1, the hold: =manager.notification-hold= through the precedence chain and =CreateTaskRequest=; for an item in =auto-draft= or =auto-answer=, the notification held from entry until the Manager presents it, answers it, or the hold for its =effectivePriority= passes (=urgent= none, =high= a third, =normal= the key, =low= twice), including the asker's boost; =holdUntil= recomputed on =PriorityChanged= and when a boost starts or ends, releasing at once when the new hold has passed.
+    - [ ] Slice 1, answering while the Manager prepares: the operator's send on a =studying= or =refining= item is accepted, cancels the evaluation and makes its later bundle =409=.
+    - [ ] Slice 1, =manager.situation-limit= resolved from the workspace's configuration layers for the bundle routes, with the =situation_over_limit= warning.
+    - [ ] The enhancement's instructions, =manager/Enhance-Question.md=, and their place in the draft and answer invocations of =specs/Manager-Agent-Invocations.md= (a spec change of its own, recorded here when written; FM-REQ49).
+    - [ ] The WebUI and TUI show the enhancement's state and the bundle on an item, beside the draft under =auto-draft=; designed in Storybook first.
+    - [ ] The "Manager preparing" indicator on every surface that lists or opens an item (the WebUI and TUI inbox, the session's page, =ah inbox=) while its state is =studying= or =refining=; the item opens with its bundle so far labelled partial, and its answer controls stay enabled.
+
+*** Verification
+    - test_name: test_enhancement_runs_only_before_presenting
+      file: crates/ah-manager-agent/src/decision/enhancement.rs
+      description: Slice 1. Over every combination of auto-draft and auto-answer and every evaluation outcome (answer, draft, reframe, pass-on, an auto draft step that answers at once), the evaluation enhances exactly when it presents: at the draft step under auto-draft, before a reframe or pass-on under auto-answer, never before an answer; with neither set the Manager does not evaluate the item.
+      status: pending
+      allowed_mocks: none (pure function)
+    - test_name: a_drafted_item_is_presented_with_its_bundle_beside_the_draft
+      file: crates/ah-rest-server/tests/inbox_enhancement.rs
+      description: Slice 1. With auto-draft = all and auto-answer = none, an async feedback request enters listed and marked studying with its notification held; the draft step's refine bundle posts a manager comment that reaches the asker's ah agent notifications; the asker's revision starts a new evaluation whose ready bundle and draft are attached together, the notification is released then, and the item shows the bundle beside the draft.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm for the forks' decisions; a manual clock
+      negative_control: with auto-draft = none and auto-answer = none the same request is notified at entry and gets no enhancement record
+    - test_name: an_auto_answering_manager_that_answers_does_no_enhancement
+      file: crates/ah-rest-server/tests/inbox_enhancement.rs
+      description: Slice 1. With the item's category in auto-answer only, an evaluation that answers delivers the answer with no enhancement record, no bundle and no notification; an evaluation that passes the item on enhances it first and presents it with a ready bundle, releasing the notification then.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm
+      falsifying_mutation: enhancing before every evaluation leaves an enhancement record on the answered item and fails the assertion
+    - test_name: the_hold_presents_an_item_that_is_not_ready
+      file: crates/ah-rest-server/tests/inbox_enhancement.rs
+      description: Slice 1. An item still refining at manager.notification-hold is notified with the bundle so far; the answering timeline's times count from entry.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm; a manual clock
+    - test_name: test_notification_hold_per_effective_priority
+      file: crates/ah-manager-agent/src/decision/notification_hold.rs
+      description: Slice 1. The hold for urgent, high, normal and low with the default and with manager.notification-hold = 30m (0, 10m, 30m, 60m); a recomputation after a priority change that has already passed returns release-now.
+      status: pending
+      allowed_mocks: none (pure function)
+    - test_name: the_hold_scales_with_the_items_effective_priority
+      file: crates/ah-rest-server/tests/inbox_enhancement.rs
+      description: Slice 1. With auto-draft = all, items of urgent, high, normal and low sessions whose draft step keeps refining are notified at entry, at 5m, at 15m and at 30m; a low session's request the asker boosted is held for 15m; raising a held normal item to high at 7m notifies it at once, and lowering a high item to low at 2m moves holdUntil to 30m.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm keeping the evaluation refining; a manual clock
+      negative_control: with the hold computed from the session's own level instead of effectivePriority, the boosted low request is notified at 30m and the test fails
+    - test_name: the_operators_answer_ends_the_managers_preparation
+      file: crates/ah-rest-server/tests/inbox_enhancement.rs
+      description: Slice 1. The operator answers an item the Manager is studying, and another it is refining, before the hold ends; each answer is delivered, the evaluation is cancelled and its later PUT /enhancement is 409. A held question's refine is 400 and its ready bundle names the gaps.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm
+    - test_name: an_item_bundle_over_the_situation_limit_is_kept_with_a_warning
+      file: crates/ah-rest-server/tests/inbox_enhancement.rs
+      description: Slice 1. A PUT /enhancement whose situation is 1534 characters is stored whole and its 200 carries the situation_over_limit warning with limit 1200; with situation-limit = 2000 in the repo's configuration file it carries none; with 2000 in the user layer and 1000 in the repo-user layer the limit is 1000.
+      status: pending
+      allowed_mocks: none
+    - test_name: test_notification_hold_and_situation_limit_resolve_through_their_layers
+      file: crates/ah-cli/src/common_agent_flags.rs
+      description: Slice 1. manager.notification-hold resolves CLI > env > repo-user > repo > user > system with its default 15m applied after the merge and is carried on CreateTaskRequest as notificationHold; manager.situation-limit resolves repo-user > repo > user > system with default 1200 and has no CLI flag or environment variable; a malformed value is an error naming its layer.
+      status: pending
+      allowed_mocks: none (pure resolution over constructed layers)
+    - test_name: an item the Manager still prepares shows the indicator and the partial bundle
+      file: webui/app/src/pages/inbox/__tests__/inbox-page.test.tsx
+      description: An item whose enhancement.state is studying or refining shows "Manager preparing" in the list and on the opened card, with the bundle labelled partial and the reply controls enabled; a ready item shows the bundle beside its draft without the indicator or the label.
+      status: pending
+      allowed_mocks: the inbox page's service fixture (the view under test is the real component)
+    - test_name: the_tui_inbox_marks_an_item_the_manager_still_prepares
+      file: crates/ah-tui/src/view_model/dashboard_inbox_tests.rs
+      description: The TUI inbox row and its popup show the Manager-preparing marker and the partial bundle for a studying or refining item, and not for a ready one.
+      status: pending
+      allowed_mocks: none (view-model test over a constructed item)
+    - test_name: ah_inbox_list_marks_an_item_the_manager_still_prepares
+      file: crates/ah-cli/tests/manager_inbox_commands.rs
+      description: ah inbox lists a studying item with the Manager-preparing marker and its --json carries the enhancement record with holdUntil.
+      status: pending
+      allowed_mocks: none; a real local daemon with a seeded item
 
 ** FM32: Commits Reach the Manager as Deltas in Its Pre-Fork Baseline
    :PROPERTIES:
@@ -4513,6 +4908,11 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       summary: Manager decisions of 2026-12-19, open to the operator's veto. The tracked branches are mainline and unstable, and -wip branches, cache refs and tags are excluded. A promotion adds only its merge commit, and a force-push retracts nothing. Commit deltas never move the baseline. A fresh spawn gets the items in its next seed. The stickiness list also governs the live event fork. One launch per item is the fallback for agents without a stream tool. Per-kind composition records are kept at each restart.
       commits: (this change)
       approval: pending
+    - spec: specs/Manager-Agent.md
+      sections: Commit deltas (Full or short messages); Configuration (manager-commit-delta-messages)
+      summary: A setting for both message policies, as the operator asked on 2026-12-18 ("We should have options for both policies."). The full message stays the default; "subject" delivers the first line only. The key's name, its values and the moment a change takes effect are proposals.
+      commits: (this change)
+      approval: pending
     - spec: specs/Workspace-Feed.md
       sections: Delivery to a long-lived manager (The Manager's baseline)
       summary: A proxy-fed Manager baseline gets each event as soon as it is recorded. The feed's log order is the journal part's order. The Manager's tracked branches are mainline and unstable (a Manager decision, open to the operator's veto).
@@ -4528,6 +4928,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - [ ] The Manager subscribes to its workspace's feed with a durable checkpoint. It renders the feed's =commit= and =merge= events of tracked branches as [REPO-COMMIT] items, and places a workspace root repository commit's entries and index and behaviour deltas at that commit's position in the log. It runs no fetch or poll of its own. A Manager on another server reads the hub's feed through the substrate.
     - [ ] Each repository's =mainline= and =unstable= branches are tracked for the Manager. The Reprobuild adapter's =track= is Workspace-and-Execution-Profiles WA2b; until it lands, the plain membership's =track= declares them.
     - [ ] The [REPO-COMMIT] rendering with external-data markers, and the role prompt's line about reading external data as data.
+    - [ ] =manager-commit-delta-messages= (="full"=, the default, or ="subject"=): how much of a commit message an item carries. A change applies from the next rolling restart.
     - [ ] The rolling restart folds commit deltas while the baseline still moves by entries. A focused scope admits its governed repositories' commits.
     - [ ] The single baseline instance: a scripted feed-stage turn starts the =Monitor= on =ah agent notifications=, with one notification per item and the proxy answering each. A fork starts between two notifications. One launch per item stays the fallback for agents without a stream tool. This replaces the Claude Code host's one launch per entry.
     - [ ] Stickiness and the live event fork end on the item kinds in =conversation-stickiness-ended-by= (default: all four).
@@ -4536,8 +4937,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 *** Verification
     - test_name: a_landed_commit_reaches_the_next_fork_through_the_baseline
-      file: crates/ah-rest-server/tests/manager_commit_deltas.rs
-      description: A commit lands on a tracked branch of a workspace repository (a real git remote on disk, fetched by the server's repository state fetcher). The workspace feed records it. Before any event, the baseline instance receives one [REPO-COMMIT] notification with the full message, repository, branch, commit id, author and date between the external-data markers. The next event's fork request carries it in the feed's order relative to the journal entries recorded before and after it.
+      description: A commit lands on a tracked branch of a workspace repository (a real git remote on disk, fetched by the server's repository state fetcher). The workspace feed records it. Before any event, the baseline instance receives one [REPO-COMMIT] notification with the full message, repository, branch, commit id, author and date between the external-data markers. The next event's fork request carries it in the feed's order relative to the journal entries recorded before and after it. Planned file: =crates/ah-rest-server/tests/manager_commit_deltas.rs= (not created yet).
       status: pending
       allowed_mocks: the scenario-file upstream provider (the proxy answers feed turns itself; no real model is needed to prove the fed order)
       negative_control: a commit pushed to a -wip branch, and a refs/cache/ ref, never reaches the baseline
@@ -4547,19 +4947,174 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: pending
       allowed_mocks: the scenario mock for the end-to-end run; none for the live measurement
       negative_control: an agent without a stream tool is fed by one launch per item
+    - test_name: commit_messages_are_full_or_subject_only
+      file: crates/ah-manager-agent/src/seed_tests.rs
+      description: With manager-commit-delta-messages = "subject" an item carries the message's first line, the commit id and the external-data markers, and none of the body. With "full", and with the key unset, it carries the message verbatim. Changing the key does not change the bytes of the items the current baseline holds; the next restart renders with the new value.
+      status: pending
+      allowed_mocks: none (pure functions)
+      negative_control: the same commit under "full" does carry its body
     - test_name: commit_deltas_share_the_window_and_fold_at_restart
       file: crates/ah-manager-agent/src/seed_tests.rs
       description: Commit deltas count toward manager-journal-window-tokens. A restart triggered by them keeps the entries the retain budget fits, with the commit deltas between them. Older commit deltas leave the seed, and the baseline moves only by entries.
       status: pending
       allowed_mocks: none (pure functions)
     - test_name: a_commit_delta_ends_stickiness_unless_configured_otherwise
-      file: crates/ah-rest-server/tests/manager_turn_router.rs
-      description: After a commit delta arrives, a conversation's next turn inside the stickiness window gets a fresh fork whose kick-off carries the last conversation-kickoff-turns turns and the history pointers. With conversation-stickiness-ended-by = ["entry"], the same turn stays in its session.
+      description: After a commit delta arrives, a conversation's next turn inside the stickiness window gets a fresh fork whose kick-off carries the last conversation-kickoff-turns turns and the history pointers. With conversation-stickiness-ended-by = ["entry"], the same turn stays in its session. Planned file: =crates/ah-rest-server/tests/manager_turn_router.rs= (not created yet).
       status: pending
       allowed_mocks: ScriptedManagerLlm; a manual clock
       negative_control: with repo-commit removed from the list, a new journal entry still ends stickiness
     - test_name: journal_composition_is_recorded_at_each_restart
-      file: crates/ah-cli/tests/manager_journal_composition.rs
-      description: After a restart, ah manager journal --composition (text and --json) prints per-kind counts and tokens for the current part, and for the parts before and after the restart. The figures equal the seed's own estimate.
+      description: After a restart, ah manager journal --composition (text and --json) prints per-kind counts and tokens for the current part, and for the parts before and after the restart. The figures equal the seed's own estimate. Planned file: =crates/ah-cli/tests/manager_journal_composition.rs= (not created yet).
       status: pending
       allowed_mocks: none
+** FM33: Journaled Sessions: the Manager's Journal-and-Fork Strategy for Any Session
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FM14 FM27 FM32
+   :complexity: large
+   :END:
+
+   The operator's direction of 2026-12-18: the Manager's fork-to-answer machinery is a context-management strategy for any agent session, named the *journaled session*. A session's persisted records are watched resources (loaded in full at a context reset) and journals (a tail loaded); the base context learns of changes through delta notifications until the reset threshold; each input is answered by a fork; a session can set up its own records and turn itself into a journaled session with an =ah= command. The Manager and =journal=-mode voice apps become configurations of it. Sessions in general carry a human-readable handle beside their id, which Session-Handles.md already defines. Each slice lands on its own, test-first.
+
+   What exists: the Manager's seed (=crates/ah-manager-agent/src/seed.rs=, =seed_source.rs=), its scoped seeds (FM2), the seeded launch (FM21), the proxy-fed baseline (FM20, FM21), event forks (FM14) and conversations as sessions with the turn router (FM27, in progress). They are written for the Manager's three file groups. The work is to make them records-generic, then add the transition, the launch options and the surfaces.
+
+*** Spec Changes
+    - spec: specs/Journaled-Sessions.md
+      sections: The records configuration ([[feeds]]); Terms (Feed); Delta notifications (a feed's event; a session that follows a feed); The context reset (the new base context); The Manager as a journaled session (the workspace feed)
+      summary: A feed is a third record kind with no seed part: [[feeds]] feed = "workspace" makes the workspace feed's commits delta notifications ([REPO-COMMIT]), and a configuration that names a feed takes the feed's log order as its delta order. The Manager names the workspace feed, so it stays one journaled session. FM32's commit-deltas text stays the owner of the items and the order and is linked, not restated. Decided by fm-mgr 2026-12-21 under Design Principle 14 (single contract ownership) and the operator's direction to generalize the Manager's strategy.
+      commits: 31ec8d33db
+      approval: pending
+    - spec: specs/Journaled-Sessions.md
+      sections: all (new spec; JS-REQ1..JS-REQ10)
+      summary: A journaled session is a session whose memory is its persisted records (watched resources and journals) declared by a records configuration. Its base context is the seed (strategy prompt, resources in full, each journal's tail) plus delta notifications in commit order; it resets at reset.threshold-tokens. Every input is answered by its own fork; conversations use the turn router. A session becomes one by configuration, by ah session new --records, or by calling ah agent journaled enter (launched for it with ah session new --journaled). Its handle names the journaled session; forks and non-main conversations are child sessions. Users reach it through the WebUI, ACP, ah session prompt/attach and ah manager ask --agent. The Manager's settings map onto a records configuration. Decisions approved 2026-12-18 by ZK (relayed by the campaign manager); the text is written from them and awaits review.
+      commits: c48e4ed28a d0e0a1b93b 78fda3da49 5fb82fad9e fb0199928f 123ff86c48 31ec8d33db
+      approval: pending
+    - spec: specs/Manager-Agent.md
+      sections: FM-REQ23 (delta notifications paragraph); The conversation model is a context-management strategy (What the strategy is); The Manager's Three-Part Context (lead paragraph); The seed (parts 4 and 7; how the journal is read); The seed script (steps 3 and 4)
+      summary: The strategy is the journaled session, specified in Journaled-Sessions.md; the Manager is a journaled session whose records are its three file groups. Decisions approved 2026-12-18 by ZK (relayed by the campaign manager); the text is written from them and awaits review.
+      commits: c48e4ed28a d0e0a1b93b 78fda3da49 5fb82fad9e fb0199928f 123ff86c48 31ec8d33db
+      approval: pending
+    - spec: specs/Voice-Apps.md
+      sections: Operating modes (journal); Packaging as Extensions (example)
+      summary: A journal-mode app is a journaled session; its records key names its records configuration and its id is the session's handle. Decisions approved 2026-12-18 by ZK (relayed by the campaign manager); the text is written from them and awaits review.
+      commits: c48e4ed28a d0e0a1b93b 78fda3da49 5fb82fad9e fb0199928f 123ff86c48 31ec8d33db
+      approval: pending
+    - spec: specs/Persistent-Agents.md
+      sections: Two Ways to Hold Context
+      summary: The Three-Group Rolling kind becomes the Journaled kind, with the Manager, journal-mode voice apps and ad-hoc journaled sessions as instances. Decisions approved 2026-12-18 by ZK (relayed by the campaign manager); the text is written from them and awaits review.
+      commits: c48e4ed28a d0e0a1b93b 78fda3da49 5fb82fad9e fb0199928f 123ff86c48 31ec8d33db
+      approval: pending
+    - spec: specs/ACP.md
+      sections: The Manager's conversations as ACP sessions (opening paragraph)
+      summary: The ACP host offers every journaled session the caller can see, ad-hoc ones included, as an agent named by its handle. Decisions approved 2026-12-18 by ZK (relayed by the campaign manager); the text is written from them and awaits review.
+      commits: c48e4ed28a d0e0a1b93b 78fda3da49 5fb82fad9e fb0199928f 123ff86c48 31ec8d33db
+      approval: pending
+    - spec: specs/CLI/session.md
+      sections: Planned Changes: Session Names, Descriptions, and Questions
+      summary: ah session new gains --journaled and --records; ah session prompt to a journaled session goes through its turn router, and --inline and --btw are refused there. Decisions approved 2026-12-18 by ZK (relayed by the campaign manager); the text is written from them and awaits review.
+      commits: c48e4ed28a d0e0a1b93b 78fda3da49 5fb82fad9e fb0199928f 123ff86c48 31ec8d33db
+      approval: pending
+    - spec: specs/Session-Handles.md
+      sections: SH-REQ1
+      summary: A journaled session's handle names the journaled session; its answering forks are child sessions, so concurrent forks never contend for the handle. Decisions approved 2026-12-18 by ZK (relayed by the campaign manager); the text is written from them and awaits review.
+      commits: c48e4ed28a d0e0a1b93b 78fda3da49 5fb82fad9e fb0199928f 123ff86c48 31ec8d33db
+      approval: pending
+    - spec: specs/Glossary.md
+      sections: Journaled Session
+      summary: The term, pointing to Journaled-Sessions.md and to handles as the alias. Decisions approved 2026-12-18 by ZK (relayed by the campaign manager); the text is written from them and awaits review.
+      commits: c48e4ed28a d0e0a1b93b 78fda3da49 5fb82fad9e fb0199928f 123ff86c48 31ec8d33db
+      approval: pending
+    - spec: specs/External-Conversation-Routing.md
+      sections: Conversation dispatch
+      summary: A channel binding's target may be a journaled session's handle; its dispatch then delivers a turn to the turn router through the session prompt route, keeping the dispatch's durable row, ordering, drafts and receipts. Decisions approved 2026-12-18 by ZK (relayed by the campaign manager); the text is written from them and awaits review.
+      commits: c48e4ed28a d0e0a1b93b 78fda3da49 5fb82fad9e fb0199928f 123ff86c48 31ec8d33db
+      approval: pending
+
+*** Implementation Notes
+    - The operator's words (2026-12-18, verbatim) are in Journaled-Sessions.md § Summary, abridged, and in full in the operator's direction of that day. Related ruling of the same day: one event, one fork, with no batching without a strong relatedness signal (FM3 R1).
+    - Coordination: =ah manager ask --agent= is FM28's; FM33 only widens the names it takes to journaled sessions' handles. Role aliases as handles are FM3's (pending); FM33's "the handle names the journaled session" answers FM3's open "a handle names one live session" if a role is served by one journaled session.
+    - Operator answers of 2026-12-18 (journaled sessions, situations 1 and 2): forks start from the records only, the setup reaching them through the charter and the entries it wrote; records may live in a git repository (any host, first-parent order) or in a plain directory (its host only, entry-timestamp order, no edit-versus-append distinction), chosen by the records configuration's =store= key. Situations 3 to 6, approved the same day: each Manager role is one journaled session (alias = handle, forks are child sessions); =ah manager ask --agent= takes any journaled session's handle, and an ask opens a thread of its own as FM28 defines it, while =ah session prompt @handle= reaches its main conversation; distillation is off for other journaled sessions unless their records name a prompt; turns are delivered through the ordinary session-prompt path, and a channel binding may target a handle. The approved passages are marked in the specs; the rest stays pending. Second round, the same day: the record keys, the CLI subcommands, a voice app's id as its handle, threads as child sessions and ACP offering every visible journaled session are approved; =volatile= is dropped ("Why do we need the volatile category? The filesystem is a place where the agents can store anything."), so a file rewritten in place is a resource or not a record; and the ACP entry point gets two modes like the TUI's pinned and manager windows ("it may be useful to have flags that control the ACP visibility"). Both follow-ups were approved later that day: the Manager's =standing-state.org= is a resource after the Workspace Index, and =ah manager acp --session <HANDLE>= (pinned) and plain =ah manager acp= (the control center) are the two ACP modes. Every passage of the spec text is decided; ACP thread modelling belongs to FM28.
+    - Slice 1 changes the Manager's prefix in one way only: =standing-state.org= becomes a resource after the Workspace Index. Its derived records configuration otherwise reproduces today's seed byte for byte, which the parity test proves before any other slice lands.
+    - Feeds (decided by fm-mgr 2026-12-21 under Design Principle 14): a records configuration may name =[[feeds]] feed = "workspace"=, whose events are =[REPO-COMMIT]= delta notifications with no seed part, in the feed's log order. FM32 (commit deltas) owns the items, their source and their order; slice 1c reads them through the records configuration, so the Manager stays one journaled session and the parity test covers its commits. Slice 1c follows FM32's feed subscription.
+
+*** Deliverables
+    - [ ] Slice 1: records-generic seed. A =RecordsConfig= (parse, validate, refuse naming the key) and a seed builder over resources (ordered), journals (tail by tail-tokens, scope filter) and the delta part (entries and resource diffs in first-parent commit order), extracted from =seed.rs= / =seed_source.rs= into =crates/ah-journaled-session=. The Manager derives its RecordsConfig from its existing settings.
+    - [ ] Slice 1c: feeds. =[[feeds]] feed = "workspace"= in =RecordsConfig= (refused with a directory store or a root the feed does not follow); the delta part takes the feed's log order, with each records commit's entries and resource edits at its position and =[REPO-COMMIT]= items between them, rendered by FM32's code. The Manager's derived RecordsConfig names the workspace feed.
+    - [ ] Slice 1b: the directory store: entries ordered by their file-name timestamps, resource changes noticed at fork time against the content last delivered, and the host's change log from which the base context and the reset point are rebuilt after a restart.
+    - [ ] Slice 2: the context reset generalized: reset.threshold-tokens over the delta part, each journal's tail-tokens, the refusal when the threshold does not exceed the tails' sum.
+    - [ ] Slice 3: the server's journaled-session host: a registry of journaled sessions (id, handle, records configuration, mechanism), answering forks as child sessions =<handle>.f<n>=, the [answering] knobs per session, the FM-REQ25 / FM27 router reused with the session's own settings. The Manager is registered through it.
+    - [ ] Slice 4: =ah agent journaled enter= / =show= and =ah agent journal add=, the transition at the end of the calling turn (lineage frame, the session's stream becoming its main conversation), and =ah-lib/agents/Journaled-Session.md= and =Journaled-Session-Setup.md=.
+    - [ ] Slice 5: =ah session new --journaled= and =--records=; =ah session prompt= / =attach= on a journaled session; =ah session stop= and relaunch with =--name <handle> --replace=.
+    - [ ] Slice 6: surfaces: the ACP host offers journaled sessions by handle, in the pinned mode (=ah manager acp --session <handle>=) and the manager mode (every journaled session the caller may prompt, selected by =<handle>/= model prefix); =ah manager ask --agent <handle>= resolves them (needs FM28; add it to :depends_on: when FM28 is in this plan); the WebUI and TUI tree shows a journaled session with its conversations.
+    - [ ] Slice 6b: one routing pipeline: a chat or mail binding may target a journaled session's handle; its conversation dispatch delivers a turn through the session prompt route to the turn router instead of creating a task, and keeps its durable row, ordering and approval mode. The REST turn route and ah session prompt on a conversation's session id are one call into the turn router; a prompt to a journaled session on another server takes the existing hub relay.
+    - [ ] Slice 7 (prerequisite: the voice-app validator VA-I3, which builds after GW5 to GW8): journal-mode voice apps through the host, with the =records= key in =[[voice_apps]]=.
+    - [ ] Slice 8: a live end-to-end run with the real Claude Code over the proxy-fed baseline: a session launched with =--journaled= sets up its records, enters, answers two inputs from two forks reading the cached prefix, and survives a reset.
+
+*** Verification
+    - test_name: records_config_refuses_bad_configurations_and_names_the_key
+      description: Slice 1. A path outside the repository, a missing resource or journal directory, a journal inside a resource directory, an unknown key, and a threshold not above the tails' sum are each refused with the key at fault. A valid configuration parses to the declared order. Planned file: =crates/ah-journaled-session/tests/records_config.rs= (not created yet).
+      status: pending
+      allowed_mocks: none (a temporary git repository on the real filesystem)
+      negative_control: the valid example of Journaled-Sessions.md § The records configuration is accepted
+    - test_name: the_manager_records_config_reproduces_the_manager_seed_byte_for_byte
+      description: Slice 1. For the FM2 scoped-seed fixtures and a journal with entries and index and Behavior File deltas, the seed built from the Manager's derived RecordsConfig equals the seed seed.rs built before the change, byte for byte, except that standing-state.org moves from the per-spawn part to a resource after the Workspace Index (its rewrites as diffs), for the fleet scope and a campaign scope. With slice 1c the fixtures add [REPO-COMMIT] items of a second repository from a recorded workspace feed, and the two seeds still match. Planned file: =crates/ah-manager-agent/tests/journaled_manager_seed_parity.rs= (not created yet).
+      status: pending
+      allowed_mocks: none (real git fixture repositories)
+      falsifying_mutation: swap the order of the Workspace Index and the Behavior Files in the derived config; the test must go red
+    - test_name: a_feed_places_records_commits_at_their_log_position
+      description: Slice 1c. A records configuration with [[feeds]] feed = "workspace" over a git store and a recorded feed log interleaving the records repository's commits with another repository's: the delta part holds each records commit's entries and resource edits at its log position and the other commits' [REPO-COMMIT] items between them, and a reset leaves none of the feed's items in the seed. A feed with store = "directory" is refused, naming =feeds=. Planned file: =crates/ah-journaled-session/tests/feeds.rs= (not created yet).
+      status: pending
+      allowed_mocks: none (real git fixture repositories and a recorded feed log)
+      falsifying_mutation: order the delta part by the records repository's first-parent walk and append the feed's items after it; the test must go red
+      negative_control: the same configuration without [[feeds]] gives the first-parent order and no [REPO-COMMIT] item
+    - test_name: the_base_context_loads_resources_in_full_and_each_journal_tail
+      description: Slice 1. Resources appear in full in configured order with the charter first, and each journal contributes its newest entries within tail-tokens after a line stating the cut. Planned file: =crates/ah-journaled-session/tests/base_context.rs= (not created yet).
+      status: pending
+      allowed_mocks: none
+      vacuity_guard: the fixture's journal holds more entries than fit tail-tokens, so the cut is exercised
+    - test_name: deltas_append_in_commit_order_and_never_rewrite_the_seed
+      description: Slice 1. Commits adding entries to two journals and editing a resource yield entries verbatim and resource diffs in first-parent commit order; the base context after each commit has the previous one as a byte prefix; an edit to a committed entry is reported by ah lint. Planned file: =crates/ah-journaled-session/tests/delta_notifications.rs= (not created yet).
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: rewrite the resource in place instead of appending a diff; the prefix assertion must go red
+    - test_name: a_directory_store_orders_by_entry_timestamp_and_survives_a_restart
+      description: Slice 1b. Entries written out of name order are delivered in file-name timestamp order; a resource edit between two forks becomes one diff against the content last delivered; after the store is reopened from its change log the next base context is byte-identical; an entry edited after delivery produces no notification. Planned file: =crates/ah-journaled-session/tests/directory_store.rs= (not created yet).
+      status: pending
+      allowed_mocks: none (a temporary directory on the real filesystem)
+      negative_control: the same records in a git store order by commit, not by file name
+    - test_name: a_reset_at_the_threshold_folds_deltas_and_keeps_each_tail
+      description: Slice 2. When the delta part would pass reset.threshold-tokens, the new base holds each resource as it stands after the folded deltas and each journal's tail within tail-tokens; the reset point is recomputed identically from the history alone. Planned file: =crates/ah-journaled-session/tests/context_reset.rs= (not created yet).
+      status: pending
+      allowed_mocks: none
+      negative_control: one commit below the threshold leaves the base unchanged
+    - test_name: a_session_enters_journaled_mode_and_keeps_its_id_and_handle
+      description: Slices 3 and 4. A session calls ah agent journaled enter with committed records; after its turn ends its id and handle are unchanged, its stream shows the transition lineage, and the next prompt is answered by a child fork <handle>.f1 whose prompt starts with the seed built from the records and not the setup history. Uncommitted records and a second enter are refused with their exit statuses. Planned file: =crates/ah-rest-server/tests/journaled_session_enter.rs= (not created yet).
+      status: pending
+      allowed_mocks: ScriptedLlm for the agent's replies (no model call is needed to test routing); the real server, store and git repository
+      negative_control: a session that never called enter answers a prompt with an ordinary turn
+    - test_name: each_input_gets_its_own_fork_and_the_handle_never_moves
+      description: Slice 3. Two events arriving together are answered by two forks at fork-ttl 0; @handle resolves to the journaled session throughout, never to a fork; a conversation turn within stickiness reuses its fork and after a new journal entry gets a fresh one. Planned file: =crates/ah-rest-server/tests/journaled_session_answering.rs= (not created yet).
+      status: pending
+      allowed_mocks: ScriptedLlm; a manual clock
+      falsifying_mutation: batch the two events into one fork; the test must go red
+    - test_name: journal_add_writes_exclusively_and_commits_one_path
+      description: Slice 4. Two adds with one slug in one second produce -2, each entry validates against the schema, and each commit touches exactly the entry's path. Planned file: =crates/ah-cli/tests/agent_journal_add.rs= (not created yet).
+      status: pending
+      allowed_mocks: none
+    - test_name: session_new_records_and_prompt_reach_a_journaled_session
+      description: Slice 5. ah session new --records starts a journaled session; ah session prompt @handle prints the main conversation's answer; --inline and --btw are refused; --records with --journaled is a usage error; stop and relaunch with --replace give the same seed. Planned file: =crates/ah-cli/tests/session_new_journaled.rs= (not created yet).
+      status: pending
+      allowed_mocks: ScriptedLlm
+    - test_name: a_bound_chat_message_reaches_the_journaled_sessions_main_conversation
+      description: Slice 6b. A private-chat binding targeting @handle dispatches a message as a turn of the session's main conversation through the turn router (no task is created); a thread-style unit gets its own conversation; the reply is delivered by the channel's delivery loop in seq order and held as a draft under approval = draft; a redelivered webhook delivers no second turn. Planned file: =crates/ah-rest-server/tests/journaled_session_channel_dispatch.rs= (not created yet).
+      status: pending
+      allowed_mocks: the chat network adapter's Mock impl (External-Conversation-Routing.md § Testing strategy); ScriptedLlm
+      negative_control: a binding targeting an execution profile still creates one task per message
+    - test_name: acp_offers_an_ad_hoc_journaled_session_by_handle
+      description: Slice 6. Pinned mode (--session) lists only that session's conversations; manager mode offers every journaled session the caller may prompt as <handle>/<model>, and refuses none it may prompt; an unknown or unpromptable --session fails before ACP starts. The ACP host lists an ad-hoc journaled session as an agent named by its handle; session/new starts a conversation of it and session/prompt is routed by its turn router. Planned file: =crates/ah-acp-bridge/tests/journaled_session_agents.rs= (not created yet).
+      status: pending
+      allowed_mocks: ScriptedLlm
+    - test_name: bash tests/journaled-session-live/run.sh
+      description: Slice 8. The real Claude Code over the proxy-fed baseline: --journaled setup, enter, two answers from two forks whose usage shows the base read from cache, and a reset forced by a low threshold. Planned file: =tests/journaled-session-live/run.sh= (not created yet).
+      status: pending
+      allowed_mocks: none (live provider; run by hand, not in CI)

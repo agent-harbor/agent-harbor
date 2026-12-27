@@ -1,0 +1,91 @@
+#+TITLE: =ah config set= cannot write an approval chain, and its refusal advises a step that fails
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-24
+  :observed_in: agent-harbor @ 715daf468df5
+  :area: crates/config-core/src/cli_value.rs (toml_literal, interpret), crates/config-core/src/writer.rs (dotted_segments), crates/ah-cli/src/config_commands.rs
+  :kind: defect
+  :severity: medium
+  :source: found while checking how an administrator would apply an organization's settings
+  :END:
+
+* Observed
+
+  An approval chain, such as =spend.approve= under =[org.escalation]=, can only
+  be written by editing the configuration file by hand.
+
+  1. =ah config set org.escalation '{ ... }'= is refused, because the command
+     writes no table. The refusal says "a table (set its keys one at a time)".
+  2. Following that advice fails too. The key is split at every dot, so
+     =org.escalation.spend.approve= means a key =approve= inside a table
+     =spend=, not the category =spend.approve=. The schema takes a list of roles
+     at =org.escalation.spend=, so the write is refused. The command has no
+     quoted form for a key segment that holds a dot.
+
+  The same holds for every key whose name contains a dot. In =[org.escalation]=
+  that is every request category (=product.decision=, =legal.approve=, ...);
+  only =default= can be set.
+
+  Two effects for a person who applies settings from another place, for example
+  a list that a tool or a document gives them:
+  - A table has to be taken apart into one command per key, and part of it cannot
+    be applied at all.
+  - A list of tables such as =org.roles= is accepted in TOML's inline form only.
+    The same list as JSON (="id": "founder"=) is refused.
+
+* Expected
+
+  =specs/Configuration.md= § "Typed values on the command line" at 715daf468df5:
+  "Tables (=object=) are not written from the command line; set their keys one at
+  a time." The advice has to work for every table the schema describes, and the
+  same document's =[org.escalation]= example uses categories with a dot in their
+  names.
+
+  Not specified: how a key segment that holds a dot is written on the command
+  line. The JSON form of a list is not promised either; the section names TOML
+  literals only.
+
+* Evidence
+
+  Found by reading the code at 715daf468df5; nothing was run.
+
+  - =crates/config-core/src/cli_value.rs:383-395=: =toml_literal= gives no value
+    for a table. =interpret= (398) then finds none for a key that takes one, and
+    the unit test at 547 pins it.
+  - =crates/config-core/src/cli_value.rs:89=: the text of the refusal.
+  - =crates/config-core/src/writer.rs:507=: =dotted_segments= is
+    =dotted.split('.')=. =key_shape_in= in =cli_value.rs= splits the key the same
+    way before the schema is looked up.
+  - =crates/ah-config-types/src/org.rs=, =OrgEscalation=: a map from category to
+    a list of role ids.
+
+* Suggested direction
+
+  1. Accept TOML's quoted key form, =org.escalation."spend.approve"=, wherever
+     the command line takes a configuration key: set, delete, get and explain.
+     One parser for all of them; the writer already has a form that takes
+     separate segments (=set_item_at=).
+  2. Until then, the refusal for a table names the configuration file to edit.
+  3. A tool that prints settings for a person to apply prints them as a TOML
+     block to paste, not as arguments to this command.
+
+  Decide the key syntax in =specs/Configuration.md= first.
+
+* Related
+
+  - [[file:../specs/Configuration.md][Configuration.md]], the =[org.escalation]= example.
+  - [[file:2026-11-29-a-capped-workspace-with-no-reachable-spend-approve-chain-is-not-refused.org]]:
+    what follows when a workspace has no such chain.
+
+* Confirmation
+
+  Not yet confirmed by a run.
+
+  - Reproduction (inferred from source): =ah config set
+    'org.escalation."spend.approve"' '["founder"]'= is refused, and so is the
+    unquoted key.
+  - Test ideas: a unit test that sets, reads and deletes a category with a dot in
+    its name through the command's own functions, and one that applies each key of
+    the =[org.escalation]= example in =specs/Configuration.md=.

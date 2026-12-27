@@ -1,0 +1,62 @@
+#+TITLE: The inbox kinds table says a call verdict to confirm exists only once the call has ended
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 715daf46 (=agents=); specs read
+  :area: specs/Inbox-Prioritization.md (§ Inbox Items, the kinds table)
+  :END:
+
+* Observed
+
+  The table of item kinds in =specs/Inbox-Prioritization.md= § Inbox Items
+  has the row
+
+  | Call verdict to confirm | none (the call has ended) | no |
+
+  The "Agent state" column reads as if such an item exists only after its
+  call has ended. For a prepared call that is how it is. An inbox voice mode
+  call, though, is one call over several items, and it writes a verdict per
+  item while it runs:
+  - =specs/Voice-Channel.md= § The Inbox Voice Mode, "After each item, or
+    after the mode ends": with =verdict_review = "per_item"= a verdict is
+    reviewed after each item, before the next one opens, during the call;
+  - =specs/REST-Service/API.md= § Inbox: a =call_verdict= item has the id
+    =verdict:<callId>/<n>= for item =n= of an inbox voice mode call, and it
+    leaves only when it is confirmed or discarded.
+
+  The hub lists such a verdict as an inbox item from the moment the call
+  engine writes it, while the call is still running. Its hub test expects
+  item 1's verdict in the inbox once item 2 has become current.
+
+* Expected
+
+  The table agrees with the item's definition (§ Inbox Items, "A call
+  verdict to confirm ... is the verdict of a call that the user has not yet
+  confirmed or discarded") and with the inbox voice mode. An item of an
+  inbox voice mode call can wait in the inbox while its call still runs. The
+  column should say what the row means for both kinds of call: no agent
+  waits on it.
+
+* Evidence
+
+  - =specs/Inbox-Prioritization.md=, the row "Call verdict to confirm" in
+    the § Inbox Items table (about line 97).
+  - =specs/Voice-Channel.md=, "After each item, or after the mode ends" and
+    =verdict_review=.
+  - =specs/REST-Service/API.md= § Inbox, the =call_verdict= bullet.
+
+* Suggested direction
+
+  Reword the column for that row, for example "none (no agent waits on
+  it)". The "(the call has ended)" wording would then not imply an order
+  that the inbox voice mode does not have. A spec change, so it needs the
+  spec owner's approval.
+
+* Related
+
+  - =issues/2026-12-11-an-unconfirmed-call-verdict-leaves-the-inbox-and-can-no-longer-be-confirmed-once-the-hub-forgets-its-call.org=
+    and =issues/2026-12-11-a-confirmed-call-verdict-whose-origin-is-a-session-never-reaches-the-sessions-owning-manager.org=:
+    other gaps of the same item kind; neither covers this wording.
+  - Searched before filing: =issues/= for =call_verdict= and "call verdict".

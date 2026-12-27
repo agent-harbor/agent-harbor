@@ -1,0 +1,69 @@
+#+TITLE: The Git HTTP test remote reads the host's system Git configuration, so tests that use it can depend on the machine
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 715daf468d
+  :area: =crates/ah-repo/src/test_helpers/git_http.rs= (=serve_one=)
+  :kind: defect
+  :severity: low
+  :source: a check that the tests do not read the machine's Git configuration
+  :END:
+
+* Observed
+
+  - =GitHttpServer= serves each request with =git http-backend=. It clears
+    the environment and then sets only the CGI variables. It sets neither
+    =GIT_CONFIG_NOSYSTEM= nor =GIT_CONFIG_GLOBAL=.
+  - Git therefore reads the host's system configuration
+    (=/etc/gitconfig= or the path Git was built with). A caller that sets
+    =GIT_CONFIG_NOSYSTEM= for the test run does not help, because clearing
+    the environment removes it.
+  - A setting there changes what the remote does. With
+    =http.uploadpack = false= in the system configuration, the remote
+    refuses every fetch with =403 Forbidden=.
+  - The user's global configuration should not be found, because the helper
+    sets no =HOME= and no =XDG_CONFIG_HOME=. Nothing in the helper states
+    that this is intended.
+
+* Expected
+
+  Not specified. Proposed:
+
+  - The test remote behaves the same on every machine: it reads no system
+    and no global Git configuration.
+  - =crates/ah-rest-server/tests/common/git_http_server.rs= already does
+    this for the same Git program.
+
+* Evidence
+
+  - Read from the source: =cgi.env_clear()= in =serve_one=, followed only by
+    CGI variables.
+  - Measured with Git 2.54.0. =git http-backend= was started with the
+    helper's variables for =/app.git/info/refs?service=git-upload-pack=, and
+    =GIT_CONFIG_SYSTEM= named a file with =http.uploadpack = false= in place
+    of the host's own file:
+    - without the two variables below: =Status: 403 Forbidden=;
+    - with them: the normal =application/x-git-upload-pack-advertisement=
+      answer.
+  - No test failure caused by this has been seen.
+
+* Suggested direction
+
+  Two lines after =cgi.env_clear()=:
+
+  #+begin_src rust
+    cgi.env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+  #+end_src
+
+* Related
+
+  - Git's variables:
+    <https://git-scm.com/docs/git#Documentation/git.txt-GITCONFIGNOSYSTEM>.
+  - Users of the helper:
+    =crates/ah-git-materializer/tests/wa3_contract_preparation.rs=,
+    =crates/ah-git-materializer/tests/wa5_confined_fetch_e2e.rs= and
+    =tests/e2e-tests/acp-client-runs-scenario/tests/wa5_admission_e2e.rs=.

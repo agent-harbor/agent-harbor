@@ -77,7 +77,7 @@ finding comes back two iterations in a row (it records its decision on
 it as a known issue), or when it judges that another round would not
 improve the file; `auto` has no iteration cap by decision
 ([`Iterative-Planning.md`](Iterative-Planning.md) § "Flags"). A user who
-needs a hard bound passes `--iterations N` (exactly N review-and-fix
+needs a hard bound passes `--iterations N` (at most N review-and-fix
 cycles) or runs `ah plan refine --rounds N`. In every mode the agent
 runs a final review-only pass after the last fix unless
 `--no-final-review` is given (Phase E), and whatever is still

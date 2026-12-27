@@ -18,7 +18,8 @@ token**:
 - Only the server's answer ends a token (decision Q117,
   [LLM-Request-Capture.md § Hub outages](LLM-Request-Capture.md#device-token-hub-outages)):
   an introspection answer of revoked, expired or unknown, at admission or at
-  revalidation, refuses it (`401`) and closes its capture sessions. While the
+  revalidation, refuses it (`401`) and closes its capture sessions and the
+  connections open under it; revalidation asks past the positive cache. While the
   server does not answer, a token it accepted before keeps working on that
   last good answer (until the expiry the answer carried), and a token it never
   accepted is refused `503` `remote_proxy_token_verifier_unavailable`. So

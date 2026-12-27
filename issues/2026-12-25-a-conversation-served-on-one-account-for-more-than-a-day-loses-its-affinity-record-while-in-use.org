@@ -1,0 +1,75 @@
+#+TITLE: A conversation served on one account for more than a day loses its affinity record while in use
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 2b6689751f
+  :area: crates/llm-api-proxy/src/remote/capture.rs, specs/Remote-LLM-Proxy-Account-Selection.md
+  :kind: divergence
+  :severity: medium
+  :source: specification review of Remote-LLM-Proxy-Account-Selection.md (account-selection policy), 2026-12-25
+  :END:
+
+* Observed
+
+  =CaptureSessions::note_conversation= (=crates/llm-api-proxy/src/remote/capture.rs=)
+  returns before writing when the session's cache already holds the
+  conversation on the same account:
+
+  #+begin_src rust
+  match seen.get(&id) {
+      Some(recorded) if recorded == account => return,
+  #+end_src
+
+  The pruning (=prune_records_older_than=, =NATIVE_AFFINITY_RETENTION= of 24
+  hours) removes a record by its file's modification time. A conversation
+  that keeps receiving requests on one account is written once, so its record
+  is pruned 24 hours after its first request although it is still in use. A
+  later =--resume <id>= or fork of it (=continues_native_session=) then finds
+  no record and is placed by scored selection, losing the prompt cache.
+
+* Expected
+
+  =specs/Remote-LLM-Proxy-Account-Selection.md= § "Affinity": the record is
+  "rewritten on a request more than an hour after its last write, so a
+  conversation in use keeps its record", and "a record not written for 24
+  hours ... is removed". The record expires 24 hours after the conversation's
+  last request.
+
+* Evidence
+
+  Inferred from reading the specification and the code at =agents=
+  2b6689751f; nothing was run on this host. An independent reader upheld the
+  expiry part of the claim and confirmed the early return in
+  =note_conversation=; the fork part of the original claim was already fixed
+  (forks follow =forked_from=). The spec's § Affinity gained the rewrite rule
+  in the change that filed this record.
+
+* Related
+
+  - =specs/Remote-LLM-Proxy-Account-Selection.md= § "Affinity", decision Q119
+  - =specs/LLM-Request-Capture.md= (capture-session idle TTL, one day)
+
+* Confirmation
+
+  Not yet confirmed. The test exists and has not been run: branch
+  =provisional/conversation-in-use-keeps-its-affinity-record=, one commit on
+  =agents=, adds =a_conversation_in_use_keeps_its_record_past_the_retention=
+  to the unit tests of =crates/llm-api-proxy/src/remote/capture.rs=. It
+  records a conversation, ages its record past the retention (its =updated_at=
+  and its file's modification time), sends the conversation's next request on
+  the same account, reopens the state and asserts the record is still there.
+  Expected today: the assertion fails with the record gone (=None= instead of
+  =Some("alpha")=), because the second =note_conversation= writes nothing. The
+  fix flips it. Control, in the same test: a second conversation aged the same
+  way, with no further request, is gone after the reopen.
+
+  #+begin_src sh
+  just test-rust-package-focused llm-api-proxy a_conversation_in_use_keeps_its_record_past_the_retention
+  #+end_src
+
+  Not covered: a conversation that changes account (already tested by
+  =a_conversation_record_follows_the_account_that_served_it=), and the
+  one-hour rewrite interval itself (a record written less than an hour ago is
+  not rewritten). Platform-independent.

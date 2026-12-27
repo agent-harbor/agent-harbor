@@ -149,6 +149,19 @@ pub trait DeviceTokenVerifier: Send + Sync {
         token: &'a DeviceToken,
     ) -> BoxFuture<'a, Result<TokenVerdict, VerifierError>>;
 
+    /// Verify `token` again for a connection that is already open: from the
+    /// source of truth, never from a cache of earlier positive answers, so a
+    /// revocation ends the connection at the next revalidation rather than
+    /// when a cached answer lapses. A rejection also drops any cached
+    /// acceptance of the token. A verifier without such a cache (the default)
+    /// verifies as [`Self::verify`] does.
+    fn verify_fresh<'a>(
+        &'a self,
+        token: &'a DeviceToken,
+    ) -> BoxFuture<'a, Result<TokenVerdict, VerifierError>> {
+        self.verify(token)
+    }
+
     /// An open connection now holds the token with SHA-256 `digest`; a
     /// verifier that bounds what it remembers must not forget that token
     /// while it is held (decision Q117, "Bounds"). Calls nest: each `hold`

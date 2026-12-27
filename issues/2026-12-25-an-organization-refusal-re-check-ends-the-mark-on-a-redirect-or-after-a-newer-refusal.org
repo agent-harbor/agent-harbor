@@ -1,0 +1,71 @@
+#+TITLE: An organization-refusal re-check ends the mark on a redirect, or after a newer refusal
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 2b6689751f
+  :area: crates/llm-api-proxy/src/remote/recheck.rs, crates/ah-credentials/src/account_health.rs, specs/Remote-LLM-Proxy-Account-Selection.md
+  :kind: divergence
+  :severity: low
+  :source: specification review of Remote-LLM-Proxy-Account-Selection.md (account-selection policy), 2026-12-25
+  :END:
+
+* Observed
+
+  The re-check's classifier in =crates/llm-api-proxy/src/remote/recheck.rs=
+  takes any status below 400 as =Restored=:
+
+  #+begin_src rust
+  if status < 400 {
+      let mut finding = Finding::new(RecheckOutcome::Restored, status.to_string());
+  #+end_src
+
+  The re-check "follows no redirect", so a =3xx= serves no inference and
+  still ends the mark. A =429= that is not the refusal ends the mark too,
+  whether or not its headers or body identify the account's own usage limit,
+  so a gateway's throttle that names no limit of the account restores a
+  refused account. The independent reader also found that the recording of a
+  re-check's outcome does not compare the check's start with the account's
+  latest refusal: =AccountHealthBook::record_recheck=
+  (=crates/ah-credentials/src/account_health.rs=) takes no start time and
+  ends the mark on any =Restored= outcome, so a check in flight when live
+  traffic meets a new refusal can end the mark that refusal just set.
+
+* Expected
+
+  =specs/Remote-LLM-Proxy-Account-Selection.md= § "Tracking a refusal to its
+  resolution": "=restored= ...: a =2xx= from the Messages API, or a =429=
+  whose headers or body identify the account's own usage limit";
+  "=inconclusive=: anything else (a =3xx=, a =429= that names no limit of the
+  account, ...)"; and "a check whose request started before the account's
+  latest refusal (=unhealthy_at_ms=) ends nothing, whatever it answered". The
+  section's rationale: "an inference answer is the very thing the refusal
+  withheld, so it is first-hand evidence that the access is back".
+
+* Evidence
+
+  Inferred from reading the specification and the code at =agents=
+  2b6689751f; nothing was run. The reader rated the harm low: a refusal that
+  recurs marks the account again at its first answer, and that request is
+  replayed on another account. The spec text was tightened in the change
+  that filed this record.
+
+* Related
+
+  - =specs/Remote-LLM-Proxy.md= RLP-AREQ7
+  - =issues/2026-11-07-an-organization-that-disabled-claude-code-subscription-access-strands-sessions-on-its-accounts.org=
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: (1) a unit test of the
+  classifier in =crates/llm-api-proxy/src/remote/recheck.rs=: a =302= with
+  no body classifies as =Inconclusive=, today =Restored=, and so does a
+  =429= that names no limit of the account, while a =429= naming the
+  account's rejected window classifies as =Restored=; (2) a unit test of
+  =record_recheck= in =crates/ah-credentials/src/account_health.rs= (it
+  needs the start time the fix adds): a =Restored= re-check that started
+  before the record's =unhealthy_at_ms= leaves the account unhealthy with
+  cause =organization_refused=, today it ends the mark with cause =recheck=.
+  Control: a =200= started after the latest refusal ends the mark. Exact
+  comparison of the outcome and the recorded cause; all platforms.

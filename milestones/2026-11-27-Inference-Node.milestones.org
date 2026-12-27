@@ -70,16 +70,16 @@
 
 ** IN0: The operator approves Inference-Node.md and the amendments
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on:
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] specs/Inference-Node.md, the Voice-Backend-System.md amendments and
+    - [x] specs/Inference-Node.md, the Voice-Backend-System.md amendments and
           this plan, approved by name (ZK, 2026-11-27, question 2)
           and landed on =agents=.
-    - [ ] The Packaging.md input handed to BPP; the AgentHarborOS text handed
+    - [x] The Packaging.md input handed to BPP; the AgentHarborOS text handed
           to the operator for the platform repository.
 
 *** Verification

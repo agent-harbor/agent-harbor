@@ -200,8 +200,8 @@ impl AdminAuthConfig {
         let mode = match self {
             Self::Disabled => Mode::Disabled,
             Self::None => Mode::Open,
-            Self::TokenFile { path } => Mode::Tokens(read_token_file(path)?),
-            Self::TokenHashes { path } => Mode::Tokens(read_token_hashes(path)?),
+            Self::TokenFile { path } => Mode::Tokens(read_token_file(path, "admin")?),
+            Self::TokenHashes { path } => Mode::Tokens(read_token_hashes(path, "admin")?),
         };
         if matches!(&mode, Mode::Tokens(tokens) if tokens.is_empty()) {
             tracing::warn!(
@@ -212,12 +212,16 @@ impl AdminAuthConfig {
     }
 }
 
-/// Errors loading the admin authentication.
+/// Errors loading a bearer token table: the admin surface's, or the
+/// forwarding proxy's client tokens ([`crate::client_auth`]). `what` names
+/// which (`admin`, `client`) in the message.
 #[derive(Debug, thiserror::Error)]
-pub enum AdminAuthError {
+pub enum TokenTableError {
     /// The file cannot be read (or, for a token file, is not owner-only).
-    #[error("admin token file {path}: {reason}")]
+    #[error("{what} token file {path}: {reason}")]
     Read {
+        /// Which table.
+        what: &'static str,
         /// The file.
         path: PathBuf,
         /// What is wrong (secret-free).
@@ -225,13 +229,20 @@ pub enum AdminAuthError {
     },
     /// A token file that does not hold one printable token.
     #[error(
-        "admin token file {0}: expected one printable token of at most {MAX_ADMIN_TOKEN_BYTES} \
-         bytes"
+        "{what} token file {path}: expected one printable token of at most \
+         {MAX_ADMIN_TOKEN_BYTES} bytes"
     )]
-    MalformedToken(PathBuf),
+    MalformedToken {
+        /// Which table.
+        what: &'static str,
+        /// The file.
+        path: PathBuf,
+    },
     /// A line of a token hashes file is malformed.
-    #[error("admin token hashes file {path} line {line}: {reason}")]
+    #[error("{what} token hashes file {path} line {line}: {reason}")]
     Line {
+        /// Which table.
+        what: &'static str,
         /// The file.
         path: PathBuf,
         /// 1-based line number.
@@ -241,38 +252,92 @@ pub enum AdminAuthError {
     },
 }
 
-/// The admin token table: SHA-256 digest to label. Only digests are kept in
-/// memory, also for a token file.
+/// Errors loading the admin authentication.
+pub type AdminAuthError = TokenTableError;
+
+/// A bearer token table: SHA-256 digest to label. Only digests are kept in
+/// memory, also for a token file. Shared by the admin surface and the
+/// forwarding proxy's client authentication ([`crate::client_auth`]).
 #[derive(Debug, Clone, Default)]
-struct AdminTokens {
+pub(crate) struct TokenTable {
     by_digest: HashMap<String, String>,
 }
 
-impl AdminTokens {
-    fn is_empty(&self) -> bool {
+impl TokenTable {
+    pub(crate) fn from_digests<I, D, L>(entries: I) -> Self
+    where
+        I: IntoIterator<Item = (D, L)>,
+        D: Into<String>,
+        L: Into<String>,
+    {
+        Self {
+            by_digest: entries
+                .into_iter()
+                .map(|(digest, label)| (digest.into(), label.into()))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
         self.by_digest.is_empty()
     }
 
-    fn label_of(&self, token: &str) -> Option<&str> {
-        // A lookup by digest: the comparison time depends on the digest, not
-        // on how much of a guessed token is right.
-        self.by_digest.get(&sha256_hex(token)).map(String::as_str)
+    /// The label of `token`, if the table lists it. The presented token is
+    /// hashed and its digest compared with every listed digest in constant
+    /// time, so neither how much of a guessed token is right nor which entry
+    /// it is close to shows in the comparison time.
+    pub(crate) fn label_of(&self, token: &str) -> Option<&str> {
+        let digest = sha256_hex(token);
+        let mut found = None;
+        for (listed, label) in &self.by_digest {
+            if constant_time_eq(listed.as_bytes(), digest.as_bytes()) {
+                found = Some(label.as_str());
+            }
+        }
+        found
+    }
+
+    /// Read a token file: one bearer token in a file owned by this user with
+    /// no group or other permission bit.
+    pub(crate) fn read_token_file(
+        path: &Path,
+        what: &'static str,
+    ) -> Result<Self, TokenTableError> {
+        read_token_file(path, what)
+    }
+
+    /// Read a token hashes file: `<sha256-hex> <label>` per line.
+    pub(crate) fn read_token_hashes(
+        path: &Path,
+        what: &'static str,
+    ) -> Result<Self, TokenTableError> {
+        read_token_hashes(path, what)
     }
 }
 
-fn sha256_hex(value: &str) -> String {
+/// Whether `left` and `right` are equal, in a time that depends only on
+/// their lengths (equal-length digests here).
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let difference = left.iter().zip(right).fold(0_u8, |acc, (l, r)| acc | (l ^ r));
+    std::hint::black_box(difference) == 0
+}
+
+pub(crate) fn sha256_hex(value: &str) -> String {
     hex::encode(Sha256::digest(value.as_bytes()))
 }
 
 /// Whether `token` is usable as a bearer token: non-empty, bounded, printable
 /// ASCII without whitespace.
-fn is_token_shaped(token: &str) -> bool {
+pub(crate) fn is_token_shaped(token: &str) -> bool {
     !token.is_empty()
         && token.len() <= MAX_ADMIN_TOKEN_BYTES
         && token.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
-fn read_token_file(path: &Path) -> Result<AdminTokens, AdminAuthError> {
+fn read_token_file(path: &Path, what: &'static str) -> Result<TokenTable, TokenTableError> {
     use crate::remote::state::OwnerOnlyReadError;
     let text = crate::remote::state::read_owner_only(path).map_err(|error| {
         let reason = match error {
@@ -282,40 +347,46 @@ fn read_token_file(path: &Path) -> Result<AdminTokens, AdminAuthError> {
                  chmod 600)"
             ),
         };
-        AdminAuthError::Read {
+        TokenTableError::Read {
+            what,
             path: path.to_path_buf(),
             reason,
         }
     })?;
     let token = text.trim();
     if !is_token_shaped(token) {
-        return Err(AdminAuthError::MalformedToken(path.to_path_buf()));
+        return Err(TokenTableError::MalformedToken {
+            what,
+            path: path.to_path_buf(),
+        });
     }
-    Ok(AdminTokens {
+    Ok(TokenTable {
         by_digest: HashMap::from([(sha256_hex(token), "token-file".to_string())]),
     })
 }
 
-fn read_token_hashes(path: &Path) -> Result<AdminTokens, AdminAuthError> {
-    let text = std::fs::read_to_string(path).map_err(|error| AdminAuthError::Read {
+fn read_token_hashes(path: &Path, what: &'static str) -> Result<TokenTable, TokenTableError> {
+    let text = std::fs::read_to_string(path).map_err(|error| TokenTableError::Read {
+        what,
         path: path.to_path_buf(),
         reason: error.to_string(),
     })?;
     let by_digest = crate::remote::auth::parse_digest_table(&text).map_err(|(line, reason)| {
-        AdminAuthError::Line {
+        TokenTableError::Line {
+            what,
             path: path.to_path_buf(),
             line,
             reason,
         }
     })?;
-    Ok(AdminTokens { by_digest })
+    Ok(TokenTable { by_digest })
 }
 
 #[derive(Debug, Clone)]
 enum Mode {
     Disabled,
     Open,
-    Tokens(AdminTokens),
+    Tokens(TokenTable),
 }
 
 /// The loaded admin authentication of one proxy process.
@@ -454,12 +525,7 @@ impl AdminAuth {
         L: Into<String>,
     {
         Self {
-            mode: Mode::Tokens(AdminTokens {
-                by_digest: entries
-                    .into_iter()
-                    .map(|(digest, label)| (digest.into(), label.into()))
-                    .collect(),
-            }),
+            mode: Mode::Tokens(TokenTable::from_digests(entries)),
         }
     }
 
@@ -1062,7 +1128,7 @@ mod tests {
         std::fs::write(&path, "two tokens\n").expect("write");
         assert!(matches!(
             config.load(),
-            Err(AdminAuthError::MalformedToken(_))
+            Err(AdminAuthError::MalformedToken { .. })
         ));
     }
 

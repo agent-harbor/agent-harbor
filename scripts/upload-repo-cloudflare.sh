@@ -600,7 +600,7 @@ if [[ "${DRY_RUN}" == "false" ]]; then
   echo "Repository URLs:"
   if [[ "${UPLOAD_APT}" == "true" ]]; then
     echo "  APT:    https://apt.agent-harbor.com"
-    echo "          deb [signed-by=/etc/apt/keyrings/agent-harbor.gpg] https://apt.agent-harbor.com stable main"
+    echo "          deb [signed-by=/usr/share/keyrings/agent-harbor-archive-keyring.pgp] https://apt.agent-harbor.com stable main"
   fi
   if [[ "${UPLOAD_YUM}" == "true" ]]; then
     echo "  YUM:    https://yum.agent-harbor.com"

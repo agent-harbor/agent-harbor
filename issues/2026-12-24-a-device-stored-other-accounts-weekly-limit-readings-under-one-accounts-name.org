@@ -1,0 +1,58 @@
+#+TITLE: A device stored other accounts' weekly limit readings under one account's name
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-24
+  :observed_in: a hub's weekly history of one Claude account, 2026-12-09 to 2026-12-13; the proxy exporting from it ran =ah= 0.6.24
+  :area: =crates/llm-api-proxy/src/account_limits.rs= (=proxy_header= observations), =crates/ah-account-limits=, =crates/ah-local-db/src/account_limits.rs=
+  :END:
+
+* Observed
+
+  - The account's weekly window stood at one reset throughout, read by four
+    devices. Between those readings the history holds nine readings of five
+    other resets. All nine come from one of the four devices, with the source
+    =proxy_header=. That device also stored correct readings of the account.
+  - Six of the nine equal, in reset and in used percent, what another account
+    of the fleet read at that moment. Two equal only another account's reset,
+    and one equals no account's.
+  - The rollover detector of that version took each such reset for a window of
+    its own. In one refresh on 2026-12-13 the account's counters rose by 14
+    =loss= and 12 =unknown= weekly windows, although its reset had not moved
+    (agent-harbor issue 728).
+  - The rows that are left explain only five of those 26 ends. The other 21
+    stay unexplained: after 48 hours the hub keeps the last row of each hour
+    (AL18), and the last row of that hour is a correct one read after the
+    refresh.
+  - On 2026-12-24 the last 48 hours of the weekly history of 28 Claude accounts
+    held no such reading (one account could not be read). That does not show
+    a fix: the device in question had stored no row in those hours.
+
+* Expected
+
+  - A reading taken from response headers is stored under the account whose
+    credential made the request, also when an account is switched or a request
+    is retried on another account while the answer is on its way.
+  - A test covers it: two accounts whose answers carry different resets, with
+    a switch between request and answer; each account's history holds only its
+    own reset.
+
+* Evidence
+
+  - The hub's 95 weekly rows of the account over those days, compared with the
+    weekly =hours_to_reset= and =unspent_ratio= series of every account at the
+    time of each stray reading.
+  - A replay of the detector's old and new rules over the rows: six ended
+    windows with the old rules, of which one was real, and that one alone with
+    the new rules.
+  - Not known: how the readings came under the wrong name, and whether it still
+    happens. The code path was not examined.
+
+* Related
+
+  - LSM9 in =milestones/2026-11-15-Loss-Metrics.milestones.org= and
+    [[file:../specs/Loss-Metrics.md][specs/Loss-Metrics.md]] LOSS-AREQ1 ("Another reset is no proof of a loss"):
+    such a reading no longer makes a window that stood a =loss=. It can still end
+    one early as =unknown=, and can still count as a =loss= in the cases listed
+    there as known limits. Other readers of the history can be misled by it too.

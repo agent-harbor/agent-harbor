@@ -1,0 +1,118 @@
+#+TITLE: The ReframedQuestionManagerTui page story runs past Vitest's default 5-second test timeout in the stories smoke test
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 715daf468d
+  :area: webui/app/src/stories/__tests__/page-stories-smoke.test.tsx, webui/app/src/stories/pages/TaskDetailsQuestions.stories.tsx
+  :observed_with: =yarn vitest run= with one worker over the four real recordings
+  :story: =ReframedQuestionManagerTui=
+  :owner: the WebUI story tests
+  :spec: [[file:../specs/WebUI-Testing-Architecture.md][WebUI-Testing-Architecture.md]] (WTA-AREQ10)
+  :END:
+
+* Observed
+
+  In =page-stories-smoke.test.tsx=, "page stories run over their stand-ins >
+  task details questions ReframedQuestionManagerTui" fails in every run:
+
+  #+begin_example
+  Error: Test timed out in 5000ms.
+  #+end_example
+
+  - It failed in 9 of 9 runs: two whole-suite runs, six runs of this file
+    together with =task-details-top-bar.test.tsx=, and one of this file alone.
+    The runs were with and without an unrelated WebUI change, and the test
+    failed the same way on both sides.
+  - Its recorded duration, in the seven runs with a JSON report: 5.09, 5.14,
+    5.25, 5.31, 5.60, 5.78 and 5.85 s.
+  - Its neighbours, the other =Reframed*= question stories, take 3.9 to 5.9 s.
+    Several of them cross 5 s in some runs and not in others, so which of them
+    fail changes from run to run. The other question stories take 2.0 to 4.2
+    s.
+  - Conditions: one Vitest worker, a 4096 MB Node heap, a 32-core Linux host
+    with other work running. The 1-minute load average was 4.0 to 12.8 at the
+    start of these runs.
+
+  From the source at the commit above:
+
+  - the test (line 114, =it(`${file} ${name}`, async () => …)=) passes no
+    per-test timeout;
+  - neither =webui/app/vitest.config.ts= nor =src/test/setup.ts= sets
+    =testTimeout=, so Vitest's default of 5 s applies;
+  - for comparison, =task-details-stories-views.test.tsx= gives each story
+    90 s (=}, 90_000)=) and its waits 20 s, and the Storybook test runner is
+    started with =--testTimeout 30000= (=package.json=);
+  - the story renders the task page with the Manager's terminal in the centre
+    column (=centerView: 'terminal'=) and the asking session's viewer in the
+    form. Its =play= waits for =manager-view-terminal= and its
+    =terminal-panel=, checks the panel's session, then opens the embedded
+    terminal (=showEmbedded('terminal')=). The smoke test then waits 50 ms
+    more before it judges.
+
+* Expected
+
+  [[file:../specs/WebUI-Testing-Architecture.md][WebUI-Testing-Architecture.md]]
+  (WTA-AREQ10, its Design note): the page-stories smoke test "fails a page
+  story that makes any request (fetch, EventSource or WebSocket)". It sets no
+  time budget for a story.
+
+  Not specified. Proposed: the result does not depend on host load; a page
+  story either renders within the smoke test's stated budget, or the budget is
+  stated for pages of this size.
+
+* Evidence
+
+  The failures, the durations, the neighbours' times and the conditions are
+  observed in runs made on 2026-12-25 at 715daf468d (the WebUI tree there),
+  with and without an unrelated WebUI change; the JSON reports and the runs'
+  output are not attached. Source lines, read at 715daf468d:
+
+  - =webui/app/src/stories/__tests__/page-stories-smoke.test.tsx= L114: the
+    =it= call passes no timeout; L151 =vi.waitFor= for the page's landmark
+    (=[data-testid="feedback-requests"]= for this file, L107), L152 the
+    story's =play=, L154 the 50 ms wait, all inside that one test.
+  - =webui/app/vitest.config.ts= (=test= block, L44-64) and
+    =webui/app/src/test/setup.ts=: no =testTimeout=. The 5 s default is
+    Vitest's own (=vitest= =^3.2.4= in =webui/app/package.json=); it is
+    not set in the repository.
+  - =webui/app/src/stories/__tests__/task-details-stories-views.test.tsx=
+    L56 (=TIMEOUT = { timeout: 20_000 }=) and L87 (=}, 90_000)=);
+    =webui/app/package.json= L27-28: =test-storybook ... --testTimeout 30000=.
+  - =webui/app/src/stories/pages/TaskDetailsQuestions.stories.tsx= L268-280:
+    =ReframedQuestionManagerTui= sets =centerView: 'terminal'= with
+    =openFeedbackId: REFRAMED=; its =play= finds =manager-view-terminal=,
+    then its =terminal-panel=, checks =data-session-id= against
+    =STAND_IN_MANAGER_SESSION=, then runs =showEmbedded('terminal')= (L185).
+
+  A search of issues/ at 715daf468d for =ReframedQuestionManagerTui=,
+  =ReframedQuestionManager=, =page-stories-smoke=, =stories-smoke=,
+  =TaskDetailsQuestions= and story timeouts found no record of it.
+
+* Suggested direction
+
+  Once the cause is known (see * Not shown yet below), one of:
+
+  - if the limit is too tight for a page this size: a stated per-test timeout
+    in the smoke test (as the views test has), with the reason next to it;
+  - if the story is slower than it needs to be: that fixed, so it renders
+    within the default.
+
+* Related
+
+  - =issues/2026-12-25-the-task-details-stories-views-test-runs-out-of-nodes-default-heap-with-real-recordings.org=:
+    another WebUI story test issue from the same runs (the 4096 MB heap under
+    Conditions above).
+
+* Not shown yet
+
+  It is not shown whether the story is slow or the limit too tight:
+
+  - no run on an idle host;
+  - no profile of where the story's time goes;
+  - no run with a larger timeout to see how long it takes when allowed to finish.
+
+  One guess, not checked: the story mounts two terminals (the Manager's and the
+  asker's) where its neighbours mount one, which would make it the slowest of
+  the family.

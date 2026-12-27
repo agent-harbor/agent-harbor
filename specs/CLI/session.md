@@ -2743,7 +2743,20 @@ options) accepts:
   --description <TEXT>        One-line description shown by `ah session list`
   --prompt-mode <turn|fork>   How prompts from others are handled (default: turn)
   --seed-from <SESSION_ID>    Start with that session's history, imported (`ah session new` only)
+  --journaled                 Start with the journaled-session setup prompt before PROMPT (`ah session new` only)
+  --records <FILE>            Start a journaled session from this records configuration (`ah session new` only)
 ```
+
+**Journaled sessions** (_Approved 2026-12-18 by ZK (journaled sessions)._;
+[Journaled-Sessions.md → Becoming a journaled session](../Journaled-Sessions.md#becoming-a-journaled-session)).
+`--journaled` launches a session that sets up its own persisted records and turns
+itself into a journaled session with `ah agent journaled enter`; `PROMPT` says what
+the session is for. `--records` starts one from a records configuration that already
+exists, and is refused with `--journaled`, `--seed-from` and `--prompt-mode`. A
+journaled session takes prompts through its turn router: `ah session prompt` to one
+posts a turn to its main conversation and prints the answer (_Approved
+2026-12-18 by ZK (journaled sessions)._), and `--inline` and `--btw` are
+refused, since every input is already answered in a fork.
 
 ✓ `--description` is implemented (2026-10-31) for `ah session new` and every
 direct launcher, with `list` and `show` printing it; see

@@ -4,7 +4,7 @@ status: Draft
 last_updated: 2026-11-26
 ---
 
-<!-- cspell:ignore jornal makese overriden principes reivewed shoudl usuing aksing -->
+<!-- cspell:ignore jornal makese overriden principes reivewed shoudl usuing aksing distilation -->
 
 # Manager Agent
 
@@ -288,6 +288,12 @@ _Superseded (operator decision, 2026-11-13): this requirement delivered the delt
 live, by an `ah agent notifications` command in the canonical Manager session. There is no
 long-lived Manager session to deliver them to._
 
+_Approved 2026-12-18 by ZK (journaled sessions)._ The "delta notifications" of
+[Journaled-Sessions.md](Journaled-Sessions.md#delta-notifications) are these same
+entries and deltas, appended to the base context a mechanism keeps (the proxy-fed
+baseline's feed turns) or to the next fresh spawn's seed. The base context is the
+mechanism's, not a long-lived Manager session that takes events.
+
 ### FM-REQ24: Zero-compaction rolling restart: when to start the cached prefix over
 
 The rolling restart is **the decision of when to throw away the cached prefix and
@@ -425,6 +431,94 @@ requirement read "Each event spawns a Manager session from the journal" and
 stated a fresh session per event as the design; it is now the
 `manager-event-forking-ttl = 0` case._
 
+<a id="fm-req60-a-fork-made-for-a-system-event-is-announced-to-the-origin"></a>
+
+### FM-REQ60: A fork made for a system event is announced to the origin `[status:proposed]`
+
+_Follows from the operator's answer of 2026-12-27 (q-20261226T080106-fd96cd); approval: pending._ _Proposed 2026-12-27; approval: pending:_ the parts marked (P).
+
+The operator's ruling of 2026-12-26 (verbatim): "Regarding the
+handling of concurrent forks, I think the correct model is that each time the
+operator sends a message, we should start a fork while delivering a notification
+for the operator message in the proxy-driven fork origin session. The
+notification should provide enough detail, so CLI and REST commands can be used
+to obtain the latest state of the forked session. The idea here is that a new
+fork asked to act upon something related to another fork can figure out the
+latest state of the other fork, including the ability to deliver messages to the
+forked sessions." The operator's answer of 2026-12-27 (verbatim), which sets its
+scope: "No, the sticky sessions are still part of the design. The new rules I
+described govern forks produced by events with system origin such as alerts that
+wake up the manager, incoming questions from the fleet, etc. We also don't need
+to repeat the commands that the manager should use to interact with a fork in
+every single notification message. These instructions will be present once in
+the system prompt of the manager."
+
+This applies
+[Journaled-Sessions.md → JS-REQ11](Journaled-Sessions.md#js-req11-a-fork-made-for-an-input-of-system-origin-is-announced-to-the-base-context)
+and [Event-fork notices](Journaled-Sessions.md#event-fork-notices) to the
+Manager. Conversations, their sessions and the turn router are as FM-REQ27,
+FM-REQ45..FM-REQ49 and [Manager Conversations](#manager-conversations) say;
+this requirement changes nothing in them.
+
+- **Which forks.** The event forks of FM-REQ25 whose event has system origin:
+  an inbox item coming due for evaluation (a question from the fleet), an inbox
+  item's brief needed for the inbox voice mode, a proactive wake (an alert, a
+  stalled task, a raised question, a step transition), and any later event of
+  that kind; with `manager-event-forking-ttl` above `0`, also such an event that
+  the live event fork takes in turn. An operator message is not one: where it
+  goes is FM-REQ27's and FM-REQ47's. (P) A distillation step is not one
+  either: it follows a conversation message, and what it finds reaches later
+  forks through its commits, which arrive as commit deltas
+  ([Dual Mechanism](#dual-mechanism-system-prompt-guidance--post-message-fork-to-distill-fm-req28)).
+- **The origin.** The proxy-fed baseline S ([the proxy-fed baseline
+  host](#the-seed-fixed-order-append-only)), or the long-lived ACP agent host's
+  base for claude-code-acp and agy. The fresh spawn keeps no origin: the next
+  spawn's seed holds the same notices in the same places.
+- **The notice.** `[EVENT-FORK]`, as Event-fork notices gives it: the event, who
+  or what sent it and the fork's session id, with no command. (P) Who or
+  what sent it is the session that raised the inbox item, by its handle; the
+  hub's inbox voice mode; or the monitor or schedule that woke the Manager.
+- **The instructions, once.** The Manager's shared system prompt
+  (`ah-lib/agents/Manager-Agent.md`, FM-REQ49) says once how a fork reads
+  another fork whose notice it holds (`ah agent status --session <FORK>`, a read
+  the Manager token's allowlist admits, FM-REQ52) and how it writes to it (the
+  briefing of FM-REQ52's table, "Brief any session of the tenant"), and that a
+  notice reports another fork's work, which the fork acts on only when its own
+  input asks it to.
+- **A conversation the fork starts.** The notice is in the origin before the
+  fork decides anything, so it cannot name a conversation the fork starts.
+  FM-REQ45 records the start in a journal entry, which reaches the origin as a
+  delta notification. (P) That entry names the starting fork's session id
+  and the event, so a later fork links the two.
+- **The steps on the proxy-fed baseline.** (P) The host takes, as the sign
+  that the fork F has read S, the first answer the provider gives to F's first
+  request: F's capture proxy records it once in F's own synthesized-turn ledger as
+  `manager_fork_read` (a `2xx`), or as `manager_fork_refused` (a refusal, a `429`
+  among them, an answer by the proxy itself, or none), naming F as its
+  `conversation` and S as its `baseline`. The fork's process reads S's transcript
+  when it is launched, but the host sees no event for that; the first answered
+  request is the first sign it can read. The first record counts; a repeat, or the
+  other kind after it, is ignored. Nothing is fed into S until every fork
+  launched from it has one of the two records. A conversation's fork made
+  meanwhile is launched from S as it stands, without first bringing S up to the
+  seed, and never waits for a record; it lacks the items recorded since, which
+  reach the forks after it. The next event fork waits: once every launched fork
+  has a record, S is brought up to the seed, the notice among the items, and the
+  event fork is launched. A fork with neither record within two minutes ends S,
+  and the next fork is made from a rebuilt baseline, which holds the notice. ☐ In
+  fleet mode a fork's ledger is on the fleet proxy, which the host does not read
+  yet: there the host feeds no event-fork notice and waits for no record, a gap
+  until it can read that ledger.
+- **Budget and folding.** A notice counts toward `manager-journal-window-tokens`
+  like every journal part item and folds at a rolling restart as the commit
+  deltas do; the event fork's journal entry stays.
+- **What gets no notice.** A fork's outcome reaches the origin through its
+  journal entry ([Journaled-Sessions.md → Answering](Journaled-Sessions.md#answering),
+  "The journal duty"). Turns from other people and from chat channels are
+  conversation turns, routed as
+  [External-Conversation-Routing.md](External-Conversation-Routing.md),
+  FM-REQ27 and FM-REQ47 say. Neither gets a notice.
+
 ### FM-REQ26: Mandatory spec/log reading before deciding and pointer-rich Manager Journal entries
 
 Every time a Manager session is spawned to perform actual work, its prompt instructs it to
@@ -447,8 +541,13 @@ delegated result before reporting it (operator, 2026-12-04).
 ### FM-REQ27: Sticky Manager conversations, restarted from the latest journal
 
 Active back-and-forth conversations remain sticky to their spawned Manager session
-within the stickiness window. After the window, or when the journal has moved on
-since that session was spawned, the developer's next message spawns a fresh Manager
+by time and journal volume. _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._
+Inside `conversation-stickiness-secs`, a message goes to the session serving the
+conversation while that session is alive and the journal items recorded since its
+seed stay under `conversation-stickiness-journal-tokens`. The session's next
+prompt carries the items recorded since its last turn
+([The turn router](#the-turn-router)). After the window, or once those items reach
+the volume, the developer's next message spawns a fresh Manager
 session from the latest journal baseline, and its restart prompt tells it which
 Agent Harbor commands retrieve the previous conversation's history, so the resumed
 thread acts on up-to-date workspace state and a warm prompt cache (operator decision,
@@ -460,7 +559,12 @@ latest journal seed, whose kick-off prompt names it and its history
 [Manager Conversations](#manager-conversations)). Stickiness is independent of
 `manager-event-forking-ttl` and `manager-max-tokens-in-fork` (FM-REQ25): a
 conversation's session is not an event fork, keeps its own
-`conversation-stickiness-secs`, and is never handed other events.
+`conversation-stickiness-secs` and `conversation-stickiness-journal-tokens`, and is
+never handed other events. The operator (2026-12-20, answering
+q-20261220T215936-bd8b20): "The journal
+will be always moving. What's why the stickiness is based on time and journal
+volume." _Until 2026-12-20, any new journal item ended stickiness ("when the
+journal has moved on since that session was spawned")._
 
 <a id="fm-req28-evaluating-every-operator-message-for-requirements-manager-behavior-or-host-memory-fork-to-distill"></a>
 
@@ -479,8 +583,21 @@ check whether it contains durable statements that should be captured in:
 3. **Host-specific memory files** (`.ah/host-memory/<hostname>.md` — the rarest case,
    used strictly for machine-specific facts about the current host and **never** for
    project- or workspace-specific information).
-   When the distillation session makes updates, it records a journal entry, which
-   the next spawned Manager session reads.
+
+_Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._ **Distillation writes no
+journal entry.** Its edits are commits, one per edit, and their commit messages are
+the record; they reach every Manager session as commit deltas
+([Commit deltas](#commit-deltas)). The session ends with a verdict:
+`NO_DISTILLATION_NEEDED`, or the edits it made or staged. A positive verdict becomes
+a notification to the Manager session serving the conversation (§ Dual Mechanism).
+The spawned session is the default (`mode = "spawn"`); the in-prompt guidance
+stays available for comparison. The operator (2026-12-20, answering q-20261220T215936-bd8b20): "the distillation
+process's aim is to amend specs, propose areqs, etc. It's not about adding new
+entries to the manager journal." And: "One possible design here is that
+distilation agent can provide a verdict that ends up as a notification for the
+manager agent (when positive, indicating that spec and areq updates are
+necessary)." _Until 2026-12-20: "When the distillation session makes updates,
+it records a journal entry, which the next spawned Manager session reads."_
 
 ### FM-REQ29: At-a-glance review and post-hoc undo/refinement for requirement and wide-blast-radius changes
 
@@ -937,11 +1054,11 @@ act writes `[origin:developer]`.
 **Change rules, by class.** Requirements, agent-added ones included, stay
 harder to change than the designs that satisfy them:
 
-| Class                                                 | Who may change it, and how                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Operator-stated requirement (`[origin:developer]`)    | Never changed by an agent. An agent proposes a change as a `requirements.change` decision ([Organizational-Context.md → Request categories](Organizational-Context.md#request-categories); [Spec-Writing.md → Findings against requirements](Spec-Writing.md#findings-against-requirements)), and the operator decides.                                                                                                                                                                                                                                                                                                                                                            |
-| Agent-added requirement (`[origin:agent]`)            | An agent may revise it when a design, a test or new evidence shows the requirement is wrong or incomplete: it writes the reason into the card, appends a journal entry, and the revision passes the approval policy again like a new AREQ. A revision the policy approves replaces the card's text. One that lands proposed is a new `[status:proposed]` card whose journal entry names the card it revises; the approved card stays in force, unchanged, until the revision is approved, and approving the revision marks it `[status:superseded by <ID>]`. The revision shows in the Requirements tab for post-hoc review. Removing one is `[status:withdrawn]` with the reason. |
-| Design (any spec text that is not a requirement card) | Revised by agents in the ordinary course of work, through the usual review, with no approval; it must keep serving the requirements it cites (`Serves:`). A design change that would need a requirement to change first is a requirement change of the row above.                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Class                                                 | Who may change it, and how                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Operator-stated requirement (`[origin:developer]`)    | Never changed by an agent. An agent proposes a change as a `requirements.change` decision ([Organizational-Context.md → Request categories](Organizational-Context.md#request-categories); [Spec-Writing.md → Findings against requirements](Spec-Writing.md#findings-against-requirements)), and the operator decides.                                                                                                                                                                                                                                                                                                                                                                   |
+| Agent-added requirement (`[origin:agent]`)            | An agent may revise it when a design, a test or new evidence shows the requirement is wrong or incomplete: it writes the reason into the card, appends a journal entry, and the revision passes the approval policy again like a new requirement. A revision the policy approves replaces the card's text. One that lands proposed is a new `[status:proposed]` card whose journal entry names the card it revises; the approved card stays in force, unchanged, until the revision is approved, and approving the revision marks it `[status:superseded by <ID>]`. The revision shows in the Requirements tab for post-hoc review. Removing one is `[status:withdrawn]` with the reason. |
+| Design (any spec text that is not a requirement card) | Revised by agents in the ordinary course of work, through the usual review, with no approval; it must keep serving the requirements it cites (`Serves:`). A design change that would need a requirement to change first is a requirement change of the row above.                                                                                                                                                                                                                                                                                                                                                                                                                         |
 
 **Who approved it, and with what authority.** Next to its provenance mark,
 an approved card records its approver and the approver's role in the
@@ -1397,6 +1514,13 @@ takes one action:
 | Both                                                                    | the draft step, then the answer step                                                                   | the draft step writes the proposal and may reframe or pass on; the answer step follows, and a pass-on at the draft step does not end it                 |
 | Neither                                                                 | —                                                                                                      | the Manager is not spawned; the item is the sub-agent's own                                                                                             |
 
+_Approved 2026-12-20 by ZK (q-20261220T221920-51d647)._ Under FM-REQ59 the fork
+[enhances](#enhancing-a-question-before-it-is-presented) a question before it presents
+it to the operator, and only then: before a proposal, a reframe or a pass-on, never
+before an answer it delivers. It may ask the asker to refine the question first, and the
+operator's notification is held while it prepares what it will present. Under "Neither"
+the item reaches the operator as it arrived.
+
 - **Reframe.** The specs leave a gap only the operator can close, and the question as
   asked does not put that gap plainly. The Manager asks a reframed question
   ([A sub-agent's question](#a-sub-agents-question-answer-reframe-or-pass-on-fm-req55))
@@ -1459,6 +1583,87 @@ passed `expect_input_by` are "stalled task" wakes (§ Triggers).
   launched with `edit_drought off`; and whether the expectations survive a relaunch of the
   session (proposed: they are part of its launch capsule,
   [Agent-Session-Supervision.md §3](Agent-Session-Supervision.md#3-durable-supervision-record)).
+
+### FM-REQ57: One-shot questions to the Manager from the command line, continued by thread id `[status:approved]`
+
+Origin: operator, 2026-12-17, the mgr-ask request.
+_Approved 2026-12-17 by ZK (manager ask and the Secretary)._
+
+`ah manager ask` asks the Manager one question and prints its answer with a thread
+id. The thread id continues the thread, under the rules of a follow-up in a Manager
+conversation through the UI. `--agent <name>` asks another agent operated in journal
+mode instead, such as a voice app in `journal` mode, under the same rules for its
+conversations; the Manager is the default. The operator's words: "one way to make the manager
+session quite useful is to expose it as a CLI API I think that would allow one-shot
+questions to be asked and answered. Each response can include a thread ID that would
+allow the user to follow up (if desired). All the rules for how the follow up is
+handled are still the same rules as following up in a regular manager conversation
+through the UI." Design:
+[Questions from the command line](#questions-from-the-command-line-ah-manager-ask);
+syntax: [CLI/manager.md → ah manager ask](CLI/manager.md#ah-manager-ask).
+
+### FM-REQ58: Before the Manager presents a question to the operator, it makes it well-formed and gathers what the operator needs to decide it `[status:approved]`
+
+Origin: operator, 2026-12-17, the mgr-ask request; reworked by the operator 2026-12-18.
+_Approved 2026-12-17 by ZK (manager ask and the Secretary)_: the enhancement itself, the
+decision bundle, the urgency-scaled hold, the indicator and answering at any time.
+_Approved 2026-12-20 by ZK (q-20261220T221920-51d647)_: that the Manager, not a separate Secretary, does it, and only before it
+presents a question (FM-REQ59).
+
+Before the Manager presents a question to the operator, it **enhances** it: it studies
+the question until it understands it fully, reading the specs and the asking session's
+state, and negotiates with the asker until the question is refined (for example, it
+asks for screenshots when the question asks the operator to choose between UI designs).
+It then attaches a **decision bundle**: links to the relevant specs, docs and files, and
+a few lines of situation. The bundle is never long prose and never an answer. The
+enhancement runs on the Manager's own seed, from the same Workspace Index, and learns of
+spec changes the same way. The operator calls this work the secretary's. The operator's
+words (2026-12-17): "The goal of the secretary is to ensure that each question is
+well-formed with a complete bundle of linked files, so the operator can have
+everything necessary to make an informed decision. [...] The goal of one secretary
+awakening is to fully understand the question. [...] it is not producing blocks of
+text the operator has to read through, but rather links to relevant specs and docs
+(which the operator may already be familiar with, so it can selectively choose what
+to read)."
+
+How long the operator's notification waits on the enhancement depends on the asking
+session's urgency. The operator may open an item the Manager is still preparing,
+clearly marked as such, and answer it, which ends the Manager's work on it. The
+operator's words (2026-12-17): "the delay may depend on the urgency status of the
+originating session I guess. I may also be allowed to see something the secretary is
+still working on as long as there is a clear indicator for this. I should be allowed to
+answer even if the secretary is still working towards improving the question".
+
+The bundle's situation has a soft length limit, 1200 characters by default, set as any
+other workspace configuration value: a longer one is accepted with a warning. The
+operator's words: "soft configurable limit (defaults to 1200)" (2026-12-17); "The soft
+limit is no different than any other workspace configuration value. It should be
+handled through the existing means for configuring the workspace." (2026-12-18). Design:
+[Enhancing a question before it is presented](#enhancing-a-question-before-it-is-presented).
+
+### FM-REQ59: The Manager enhances a question only when it presents it, and auto-drafting presents every question enhanced with a proposed answer `[status:approved]`
+
+Origin: operator, 2026-12-17 and 2026-12-18, the mgr-ask request. _Approved 2026-12-20 by ZK (q-20261220T221920-51d647)_: this text,
+written from the operator's rework of 2026-12-18.
+
+The enhancement is a step of the Manager's own evaluation, not a separate agent or
+role, and nothing in Agent Harbor's configuration or API is named "Secretary". The
+Manager enhances a question when it is about to present it to the operator, and does
+not when it answers the question itself. Under auto-drafting it enhances the question
+and proposes the draft answer, and the bundle helps the operator judge the draft: this
+is the mode the operator calls the secretary. With neither auto-drafting nor
+auto-answering the Manager does not evaluate the item, and it reaches the operator as
+it arrived. The default is the standard Manager: a fresh install drafts and answers
+under the engine-derived `auto-draft` and `auto-answer` defaults. The operator's
+notification is held, scaled by the item's urgency, while the Manager prepares what it
+will present. The operator's words (2026-12-18): "The manager should not bother to
+enhance the question if it decide to answer it. It enhances it before presenting it to
+the operator. Secretary is a term I use. It doesn't have to appear in the agent harbor
+configuration. I guess the existing auto-drafting is the secretary mode, because the
+manager would then enhance the question and propose the answer. The enhancements would
+help the operator decide whether to accept the drafted answer." Earlier (2026-12-17):
+"The default is the standard manager on." Design:
+[Enhancing a question before it is presented](#enhancing-a-question-before-it-is-presented).
 
 ## Manager Roles
 
@@ -1728,6 +1933,13 @@ the Manager Agent's own cached prefix eliminates the standalone oracle tax and g
 every spawned Manager session immediate awareness of both governing specs and recent
 fleet events.
 
+The Manager is a [journaled session](Journaled-Sessions.md) whose records are these
+three file groups: the Workspace Index and the Behavior Files are its watched resources and
+the Manager Journal is its journal
+([Journaled-Sessions.md → The Manager as a journaled session](Journaled-Sessions.md#the-manager-as-a-journaled-session);
+_Approved 2026-12-18 by ZK (journaled sessions)._). This section and the next state the Manager's
+configuration of that strategy.
+
 Every spawned Manager session is seeded with **three file groups**, in the fixed
 order of [The seed](#the-seed-fixed-order-append-only) below:
 
@@ -1970,6 +2182,8 @@ conversation S, which the host chooses (a new UUID) when it starts a baseline:
   while a fork is being started. It delivers the item only once the fork's process has
   read S. So a fork never reads S in the middle of a notification turn, and its seed
   is every item fed before it.
+- _Follows from the operator's answer of 2026-12-27 (q-20261226T080106-fd96cd); approval: pending._ The item delivered right after an event fork of FM-REQ60 has read S
+  is that fork's own notice.
 - ☐ Not yet shown live: a fork's session events hold only its own turn, not the
   baseline's fed turns its conversation was copied from (a fed turn's end would be
   read as the evaluation's reply). The recorder forwards only the records of the
@@ -2205,11 +2419,11 @@ server's Manager forks an adopted S at events, in its launch configuration;
    command.
 2. One step of Reads of the Behavior Files, in the order of `manager-behavior-paths`
    (a directory: its files by path).
-3. One step: a Read of `standing-state.org`, and a Bash call of
-   `ah manager journal --workspace <dir>`, which prints the journal window
+3. One step: a Bash call of `ah manager journal --workspace <dir>`, which prints the journal window
    (`manager-journal-window-tokens`) entry by entry, each under its path, after one
    line stating the cut ("the last N of M entries; older ones in `<dir>`").
-4. One step of Reads of the Workspace Index.
+4. One step of Reads of the Workspace Index, then of `standing-state.org`, a
+   resource (part 4 of [The seed](#the-seed-fixed-order-append-only)).
 5. The hand-off turn. `watches` comes from `[manager_agent.seed] watches`.
 
 The workspace configures it in its repository configuration
@@ -2637,7 +2851,10 @@ which we should have suitable UI."
    only with an Agent Harbor release.
 3. The Manager Behavior Files, in the order of `manager-behavior-paths`, each
    directory's files by path.
-4. The Workspace Index.
+4. The Workspace Index, then `standing-state.org`, a resource of the Manager's
+   journaled session whose rewrites reach the seed as diffs in part 6
+   ([Journaled-Sessions.md → The Manager as a journaled session](Journaled-Sessions.md#the-manager-as-a-journaled-session);
+   _Approved 2026-12-18 by ZK (journaled sessions)._).
 5. The journal, from the baseline (§ Zero-Compaction Rolling Session Restart) on,
    one entry after another in the order the entries were added to the workspace
    root repository's history. That order is append-only on a direct-push `latest`
@@ -2657,7 +2874,7 @@ which we should have suitable UI."
    there is an entry no journal part's cache depends on them, and folding them puts
    the files in parts 3 and 4 rather than as creation diffs in part 6.
 7. What changes on every spawn, after the seed and outside the shared prefix:
-   `standing-state.org`, which is rewritten in place; the Manager context's
+   the Manager context's
    uncommitted work, its new entries by file name and then each edited index or
    Behavior File as one diff against the last commit; and the event's own prompt
    (the evaluation prompt, the operator's message, the wake or the distillation
@@ -2671,8 +2888,8 @@ which we should have suitable UI."
 `crates/ah-manager-agent/src/seed_source.rs`; the seed itself in `seed.rs`). The
 history of `HEAD` is walked along its first parents, oldest first, and each
 commit that changes the Manager context against its first parent yields the
-entries it added, by path, then its edit to the Workspace Index, then its edits to
-the Behavior Files in part 3's order. A merge is one change, its first parent's
+entries it added, by path, then its edit to the Workspace Index, then its edit
+to `standing-state.org`, then its edits to the Behavior Files in part 3's order. A merge is one change, its first parent's
 tree to its own, so an index edited on both sides reaches the seed as the merged
 file, and an entry merged in lands at the merge. That order is the same on every
 host sharing the history; a host that rewrites its own commits (a rebase onto
@@ -2713,7 +2930,8 @@ news (commits, journal entries, other deltas, etc)."
   - the full commit id;
   - the author;
   - the author date;
-  - the **full** commit message, verbatim.
+  - the commit message: by default the **full** message, verbatim
+    (`manager-commit-delta-messages`, below).
 
   The diff is not included; a session reads it with git.
 
@@ -2763,9 +2981,19 @@ news (commits, journal entries, other deltas, etc)."
   the retained entries leaves the seed and stays reachable through git. _Manager decision 2026-12-19, open to the operator's veto._
   Commit deltas never decide where the baseline moves. The baseline is still the
   oldest _entry_ that fits the retain budget, and the commit deltas between
-  kept entries stay with them. The messages are delivered in full. The
+  kept entries stay with them. The messages are delivered in full by default. The
   composition is measured (§ Zero-Compaction Rolling Session Restart, item 6)
   before any cap or filter is considered.
+- **Full or short messages.** The operator (2026-12-18): "I think seeing the
+  full commit message may create deeper understanding of the projects in the
+  pre-fork state. We should have options for both policies."
+  ☐ Proposed, for the operator: the key's name, its values and when a change
+  takes effect. `manager-commit-delta-messages` is `"full"` (the default: the
+  message verbatim) or `"subject"` (its first line only; the commit id leads to
+  the rest through git). The rest of the item, its external-data markers
+  included, is the same in both. A change applies from the next rolling restart:
+  the items a baseline already holds are never rendered again, so its cached
+  prefix stays valid.
 - **Scoped seeds.** _Approved 2026-12-19 by ZK (FM32 commit deltas)._ A focused scope admits a commit delta of one of its
   governed repositories. The fleet scope admits every one.
 - **Delivered as they happen.** Delivery waits for no spawn and no heartbeat.
@@ -2778,9 +3006,14 @@ news (commits, journal entries, other deltas, etc)."
   session, that is already running (FM-REQ25: no journal delta is delivered to
   a live fork). The baseline takes one notification at a time. A fork is
   started from the baseline between two notifications, never during one. The
-  next spawn has every item recorded before it.
+  next spawn has every item recorded before it. _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._ A conversation's session kept under the volume rule
+  ([The turn router](#the-turn-router)) gets the items recorded since its last
+  turn in its next turn's prompt, never during a turn.
 - **Stickiness.** A commit delta is news the conversation's session does not
-  have, so by default it ends stickiness like an entry. The operator: "Yes,
+  have, so by default it ends stickiness like an entry. _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._ It counts toward
+  `conversation-stickiness-journal-tokens` like an entry, and stickiness ends
+  when the counted items reach that volume. `0` keeps the rule above, where any
+  counted item ends it (_Manager decision 2026-12-21, open to the operator's veto_). The operator: "Yes,
   we'll tweak the stickiness parameters after gaining experience with the
   manager. A fresh fork doesn't really have high cost. The risk is that the
   manager forgets detail from the sticky conversation, but this is why we seed
@@ -2790,10 +3023,16 @@ news (commits, journal entries, other deltas, etc)."
   - `conversation-stickiness-secs` (FM-REQ27);
   - `conversation-stickiness-ended-by`: the item kinds whose arrival ends a
     conversation's stickiness. It is a list of `entry`, `index-delta`,
-    `behavior-delta` and `repo-commit`, and defaults to all four.
+    `behavior-delta` and `repo-commit`, and defaults to all four. _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._ For a conversation, they are the kinds
+    counted toward `conversation-stickiness-journal-tokens`;
+  - _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._
+    `conversation-stickiness-journal-tokens` (FM-REQ27): the volume of counted
+    items, recorded since the session's seed, at which stickiness ends.
 
   _Manager decision 2026-12-19, open to the operator's veto._ The same list governs the live event fork
-  (`manager-event-forking-ttl`, FM-REQ25). The fresh fork that follows is seeded as
+  (`manager-event-forking-ttl`, FM-REQ25). For the event fork the list keeps
+  its meaning: any item of a listed kind retires it, and the volume does not
+  apply (_Manager decision 2026-12-21, open to the operator's veto_). The fresh fork that follows is seeded as
   [FM-REQ47](#fm-req47-a-continued-conversation-starts-from-the-fresh-journal-and-is-told-where-its-history-is)
   says. Its kick-off carries:
   - the conversation's last `manager.conversation-kickoff-turns` turns
@@ -3066,14 +3305,27 @@ which is the `manager-event-forking-ttl = 0` case. With a TTL above zero:
      - **High signal only**: Record decisions, state transitions, premise changes,
        cross-campaign interventions, and resolved or newly discovered blockers; never
        log raw tool output or routine no-op checks.
+     - _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._ **Not what a commit
+       records**: no entry is written for what a commit message already records,
+       written to the commit message guidelines; the commit reaches every Manager
+       session as a commit delta ([Commit deltas](#commit-deltas)). An entry is
+       written only for what no commit carries: a decision, a state transition, a
+       hand-off. The operator (2026-12-20, answering q-20261220T215936-bd8b20): "The
+       manager should generally have a guidelines for how to write journal entries.
+       This guideline should state that if anything was already recorded in a
+       commit message (according to our commit message guidelines), separate
+       journal entries are not needed."
 5. **Sticky conversations and resuming stale Manager threads (`FM-REQ27`)**:
    - While an operator is actively conversing with the Manager (within the
-     conversation stickiness window, default 30 minutes, and while the journal has
-     not moved on since the conversation's session was spawned), follow-up messages
+     conversation stickiness window, default 30 minutes, and while the journal items
+     recorded since the conversation's session was seeded stay under
+     `conversation-stickiness-journal-tokens`), follow-up messages
      continue in that spawned session, so back-and-forth chat feels immediate and
-     preserves conversational flow.
-   - After the window, or once an entry has been appended to the journal since the
-     session was spawned, continuing in it would miss recent fleet and spec state.
+     preserves conversational flow. _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._ The volume bound is approved with its delivery rule: each follow-up's prompt carries the items
+     recorded since the session's last turn, so the session acts on them.
+   - After the window, or once the items recorded since the session was seeded
+     reach that volume, continuing in it would carry too much the session has not
+     seen.
      The next message **spawns a fresh Manager session from the latest journal
      baseline** (operator decision, 2026-11-13, replacing "forks the latest state of
      the canonical Manager session").
@@ -3084,8 +3336,11 @@ which is the `manager-event-forking-ttl = 0` case. With a TTL above zero:
      `ah session logs <prior-session-id>`
      ([CLI/session.md → ah session transcript](CLI/session.md#ah-session-transcript)).
    - ☐ Open, for the operator: whether an entry the conversation's own session wrote
-     counts as the journal moving on. Counted, a conversation that records a decision
-     would restart at its next message.
+     counts as the journal moving on. ☐ Proposed (pending the operator,
+     q-20261220T233755-d75c2e): an entry the session wrote in a turn that
+     overlapped no other is known to it, and is neither counted nor carried in its
+     next prompt. Counted, a conversation that records a decision would restart
+     at its next message.
 
 <a id="capturing-operator-statements-req-behavior-and-host-memory-distillation"></a>
 
@@ -3109,7 +3364,15 @@ Harbor solves this by evaluating **every developer/operator message** against a 
 
 Agent Harbor supports capturing operator statements through two complementary mechanisms
 (configurable via `[manager_agent.distillation] mode = "spawn" | "inline" | "both" | "off"`,
-default `"both"`; `"spawn"` was `"fork"` until the operator decision of 2026-11-13):
+default `"spawn"`; `"spawn"` was `"fork"` until the operator decision of 2026-11-13).
+_Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._ The default is `"spawn"`: the duty runs in a session whose only
+job it is, so a turn busy with other tasks cannot crowd it out. `"inline"` and
+`"both"` stay available for comparison, and `"both"` is kept only if a measurement
+shows the in-prompt guidance catches statements the spawned session misses. The
+operator (2026-12-20, answering q-20261220T215936-bd8b20) on the in-prompt design:
+"this has a higher risk that the manager may fail to perform this duties when
+asked to perform many other tasks as well." _Until 2026-12-20 the default was
+`"both"`._
 
 1. **In-prompt guidance in the Manager's system instructions**: The Manager Agent's
    shared system prompt defines the three-destination taxonomy above so that when the
@@ -3125,12 +3388,106 @@ default `"both"`; `"spawn"` was `"fork"` until the operator decision of 2026-11-
      at once with `NO_DISTILLATION_NEEDED` (costing only a cached read of the seed).
    - If the message states a durable requirement, behavior rule, or host constraint not
      yet recorded, the session edits the target `<NS>-REQ<n>` requirement spec section, Manager behavior
-     file, or `.ah/host-memory/<hostname>.md` file and records a 2-line Manager Journal
-     entry pointing to the diff. Distillation sessions can run concurrently, so each
+     file, or `.ah/host-memory/<hostname>.md` file. Distillation sessions can run concurrently, so each
      edit is its own commit made on the head the session read; when the file has
      changed since, the session re-reads it and redoes the edit, never overwriting a
-     newer version. Undo reverts that commit alone. The next spawned Manager session's seed carries both
-     (a behavior-file edit as a delta; [The seed](#the-seed-fixed-order-append-only)).
+     newer version. Undo reverts that commit alone. _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._
+     The session writes no Manager Journal entry: the commit message is the record,
+     and the commit reaches the Manager as a commit delta
+     ([Commit deltas](#commit-deltas); a behavior-file edit also as a delta,
+     [The seed](#the-seed-fixed-order-append-only)). _Until 2026-12-20 the session
+     also recorded a 2-line Manager Journal entry pointing to the diff._
+   - _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._ **The verdict.** The session's final message is its
+     verdict: `NO_DISTILLATION_NEEDED`, or the edits it made or staged, each with its
+     file, its AREQ or section, and its commit.
+
+     _Manager decision 2026-12-21, open to the operator's veto._ The positive verdict's form is `DISTILLED` followed by one
+     line per edit:
+
+     ```text
+     DISTILLED
+     - made <repo>@<commit> <path> <NS-AREQn | § section> [approval-needed]
+     - staged <proposal-id> <path> <NS-AREQn | § section> approval-needed
+     ```
+
+     `made` is an edit that landed as a commit; `approval-needed` marks one that
+     landed `[status:proposed]` (FM-REQ50). `staged` is a patch staged under
+     `approval = "require-approval"`, which waits for the developer.
+
+   - _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._ **The notification.** A positive verdict becomes a
+     notification to the Manager session serving the conversation whose turn started
+     the distillation: spec or AREQ updates were made, or approval is needed, with
+     the verdict's lines. `NO_DISTILLATION_NEEDED` notifies nobody.
+
+     _Approved 2026-12-21 by ZK (FM27 distillation verdict delivery; q-20261220T232342-cf7e44)._ The server publishes a positive verdict
+     **as soon as the distillation finishes**, on the standard agent notification
+     channel (`ah agent notifications`), to the Manager session serving the
+     conversation. Like any message on the channel it may reach that session in the
+     middle of a turn
+     ([Agent-Notification-Channel.md → ANC-REQ7](Agent-Notification-Channel.md#anc-req7-a-message-to-an-agent-travels-on-its-notification-channel-ah-agent-notifications-statusapproved)).
+     _Manager decision 2026-12-21, open to the operator's veto._ The server, not the distillation session, publishes it: only the server knows
+     which session serves the conversation now. The operator (2026-12-21, answering
+     q-20261220T232342-cf7e44): "Actually, the sooner the verdict arrives the better because ideally it will change the course of the manager on time instead of forcing it to correct a mistake. The delivery channel is the standard one we use for agent notifications (`ah agent notifications` and friends)."
+     - **The event.** _Manager decision 2026-12-21, open to the operator's veto._ The verdict travels as the class 3 kind
+       `distillation.verdict`
+       ([Agent-Notification-Channel.md → 3. Messages addressed to this agent](Agent-Notification-Channel.md#3-messages-addressed-to-this-agent)),
+       whose summary Agent Harbor composes from the verdict's checked identifiers
+       and never from the distillation's words.
+     - **The live serving session.** _Manager decision 2026-12-21, open to the operator's veto._ It is the session the turn
+       router would give the conversation's next turn: the one that served the
+       conversation's latest Manager turn, still alive, inside
+       `conversation-stickiness-secs` and under
+       `conversation-stickiness-journal-tokens`. The notice is appended to its queue
+       at once.
+     - **No live serving session.** _Manager decision 2026-12-21, open to the operator's veto._ Otherwise, the last serving
+       session has been let go, and a notice appended to an ended session's queue is
+       never read. So the server holds the notice with the conversation, and appends
+       it to the queue of the next session that serves the conversation as soon as
+       that session exists. The session is started with its kick-off, so the notice
+       may arrive during its first turn, like any notice. After holding a notice the
+       server looks again for a live serving session, so a session started just
+       before the notice was held still gets it at once. It is never put in the
+       kick-off prompt. A queue row waits for a registered session
+       whose reader has not started yet, and a reader without `--since` starts at
+       the beginning of its queue, so the channel needs nothing new for this.
+     - **Once, or until read.** _Manager decision 2026-12-21, open to the operator's veto._ Its `correlation_id` is
+       `distillation:<conversation>:<turn seq>`. A verdict whose lines are all
+       `made` without `approval-needed` is appended once, live or held, and a held
+       one is delivered once, to the first session that serves the conversation
+       after it was held: if that session ends unread, its commits still reach
+       every later session as commit deltas ([Commit deltas](#commit-deltas)). A
+       verdict with any `staged` line, or any line that needs approval, has no
+       such backup: a staged patch is no commit, and a commit delta does not say
+       that its AREQ waits for the developer. So it is delivered at least once.
+       The server keeps it with the conversation until the reader of a session it
+       was appended to has passed it, that is until one of that session's own
+       readers (its monitor, its Active Proxy note, its notification hook or its
+       TUI injection) has delivered the event
+       ([Agent-Notification-Channel.md → The command](Agent-Notification-Channel.md#the-command)).
+       A session that ends before that returns the notice to the hold, and it is
+       appended again, under the same `correlation_id`, to the next session that
+       serves the conversation. The channel coalesces by `correlation_id`, so a
+       repeat in one queue refreshes its one line instead of adding another.
+       _Manager decision 2026-12-21, open to the operator's veto._ The server
+       settles a conversation's unread verdicts, returning those whose session
+       ended unread and dropping those a reader passed, at three moments:
+       - when a session starts serving the conversation;
+       - when a session the turn router let go has actually ended. Being let go
+         is not ending: the session can still read its queue until its host
+         reports it ended, so a verdict is not returned before then.
+         _Manager decision 2026-12-21, open to the operator's veto._ A one-off
+         session the Manager starts beside a busy serving session, and ends after
+         its turn, is the Manager's own end like a let-go, and settles the same
+         way once it has ended. The server re-reads the host's status for a few
+         seconds after an end call returns, because a host may report the end a
+         moment late; this tolerance is internal, not a configuration key. A
+         session the host ends on its own is settled at the next of the other two
+         moments, with no watcher: no session can read the verdict in between;
+       - when a kept session is handed a turn, so a returned verdict is appended
+         to that session at once rather than waiting for a fresh one.
+     - **Nothing else.** `NO_DISTILLATION_NEEDED` publishes nothing. _Manager decision 2026-12-21, open to the operator's veto._ A verdict
+       in neither form is a failed distillation, logged as such, which publishes
+       nothing either.
 
 #### Post-Hoc Review, At-a-Glance Visibility, and 1-Click Undo (`FM-REQ29`)
 
@@ -3249,7 +3606,7 @@ from.
 
 ### Manager Conversations
 
-_Serves: `FM-REQ27`, `FM-REQ45`..`FM-REQ49`_
+_Serves: `FM-REQ27`, `FM-REQ45`..`FM-REQ49`, `FM-REQ57`_
 
 Decided (operator, 2026-11-18; details decided 2026-11-19). A **Manager conversation** is a named,
 durable thread between the operator and the workspace's Manager: an id, a
@@ -3335,6 +3692,11 @@ and the WebUI and TUI list the active conversations at the top of the left tree
   - a seed with a journal;
   - a fork to answer each input;
   - a sticky session for a live back-and-forth.
+
+  _Approved 2026-12-18 by ZK (journaled sessions)._ The strategy is the **journaled session**, specified
+  in [Journaled-Sessions.md](Journaled-Sessions.md): persisted records (watched resources and
+  journals) seed a base context, and a fork of it answers each input.
+
 - **What it carries.** Conversations as sessions, the fused stream, the turn router, the main
   conversation and the ACP facade
   ([ACP.md → Journal-mode agents as ACP sessions](ACP.md#the-managers-conversations-as-acp-sessions))
@@ -3352,12 +3714,31 @@ and the WebUI and TUI list the active conversations at the top of the left tree
 
 **The turn router.** _Approved 2026-12-11 by ZK (FM27 Manager conversations)._ One function of
 the server decides where every operator turn goes. Every entry point calls it:
-the REST turn route, the ACP facade and the TUI.
+the REST turn route, the ACP facade and the TUI. _Approved 2026-12-18 by ZK (manager ask and the Secretary)._
+`ah manager ask` is a client of the REST turn route, and an asking agent's turn goes
+through the router as an operator turn does
+([Questions from the command line](#questions-from-the-command-line-ah-manager-ask)).
 
 - **Within the window.** Inside `conversation-stickiness-secs` of the
   conversation's last Manager turn, a turn goes to the session that served that
   turn, provided it is still alive and the journal has not moved on since its
-  seed (FM-REQ27).
+  seed (FM-REQ27). _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._
+  "Moved on" is measured by volume:
+  - **What is counted.** The items recorded since the session's seed, of the
+    kinds in `conversation-stickiness-ended-by`, estimated as the seed estimates
+    them (bytes / 4). ☐ Proposed (pending the operator,
+    q-20261220T233755-d75c2e): an entry the session wrote in a turn that
+    overlapped no other is known to it and is not counted.
+  - **Kept.** While the count stays under
+    `conversation-stickiness-journal-tokens`, the turn goes to the session, and
+    its prompt carries the counted items recorded since the session's last
+    turn, ahead of the operator's message.
+  - **Fresh.** Once the count reaches that volume, the turn goes to a fresh
+    fork, as below. `0` restores the earlier rule: any counted item ends
+    stickiness (_Manager decision 2026-12-21, open to the operator's veto_).
+
+  _Until 2026-12-20, any new item ended stickiness._
+
 - **Otherwise.** The turn goes to a fresh fork from the latest journal seed,
   whose kick-off prompt names the conversation (FM-REQ47).
 - **Distillation.** Every operator turn also starts the FM-REQ28 distillation
@@ -3379,6 +3760,129 @@ fresh journal seed state, but when I continue an existing conversation the kick
 off prompt gives the manager instructions regarding which conversation this is
 and how its history can be accessed (we can perhaps summarize conversations as
 well when they are about to expire - could be a knob)."
+
+<a id="questions-from-the-command-line-ah-manager-ask"></a>
+
+#### Questions from the command line (`ah manager ask`)
+
+_Serves: `FM-REQ57`._ _Approved 2026-12-17 by ZK (manager ask and the Secretary)_, except
+the points marked ☐ pending; not built. Syntax:
+[CLI/manager.md → ah manager ask](CLI/manager.md#ah-manager-ask).
+
+- **One more entry point into the same routing** (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._). Every way a message reaches the
+  Manager or another journal-mode agent resolves who sends it and then calls the same
+  conversation routes and the same [turn router](#the-turn-router): the WebUI and TUI
+  with the user's credential, the ACP facade, an external channel binding (which
+  delivers to the main conversation, § Manager Conversations), and `ah manager ask`.
+  `ah manager ask` adds no route and no router of its own. Its senders are the user,
+  an agent session by its capability token, or a label a user relays; each becomes the
+  conversation's origin and the turn's author, as a channel binding's resolved user
+  becomes the sender of a chat message. The conversation-kind router of
+  [External-Conversation-Routing.md](External-Conversation-Routing.md) (`[router]`)
+  only picks between the Manager and web chat for a new conversation and is not
+  involved: `ah manager ask` names its agent.
+- **A question is a conversation turn.** `ah manager ask` starts a conversation whose
+  first turn is the question or, with `--thread`, adds a turn to one. It then waits for
+  the next Manager turn on the fused stream. The thread id is the conversation id. Every
+  rule of a conversation applies unchanged: the turn router, the kick-off of a fresh
+  fork (FM-REQ47), settling and hiding (FM-REQ46). The kick-off also names the asker
+  and the mandate.
+- **The operator asks** with a user credential: the conversation is an ordinary
+  operator conversation, in the sidebar, and its turns start distillation (FM-REQ28).
+- **An agent asks** from inside a session, with the session's capability token. The
+  conversation has origin `agent`, names the asking session (`askedBy`) and is the
+  asking agent's conversation: it is not announced in the
+  [main conversation](#the-main-conversation), it gets no inbox item for being started,
+  and it is opened from the asking session
+  (_Approved 2026-12-17 by ZK (mgr-ask ruling 1: an agent's thread is the asking agent's conversation)._).
+  - Its Manager turns wait on the asker, not on the operator, so the ended-turn rule
+    never puts it in the inbox either.
+  - It is not in the sidebar's conversations group. It is listed with the asking
+    session, and every surface that shows that session opens it.
+- **A script relays an agent's question** (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._) with `--asker <LABEL>` and a user
+  credential: origin `agent`, `askedBy` holding the label, and the same rules. It is
+  found with `GET /api/v1/manager/conversations?origin=agent` and in the history search.
+- **An agent's turn is not the operator's.** Its author is `agent`. It starts no
+  distillation session, and the Manager reads it as `Trust::External` data
+  (§ What a Manager may assert). The turn router routes it as any turn.
+- **The Manager's answer is its own.** It answers from the specs and what it can
+  establish (FM-REQ26), citing artifacts. In an agent's thread it takes no
+  consent-guarded act and makes no product decision. When the answer turns on a gap only
+  the operator can close, it names the gap in the specs' vocabulary and tells the asker
+  to raise a feedback request ([Agent-Feedback.md](Agent-Feedback.md)), which then
+  follows the answering timeline.
+- **Mandate** (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._).
+  A conversation is created with the mandate `answer` (default) or `enhance`, fixed for
+  its life. In an `enhance` thread each Manager turn carries a
+  [decision bundle](#the-decision-bundle) and no answer: the Manager
+  [enhances](#enhancing-a-question-before-it-is-presented) the question for the asker to
+  present to the operator. The
+  client that asked presents the question with the bundle; the thread puts nothing in
+  the inbox.
+- **Blocking.** _Approved 2026-12-17 by ZK (mgr-ask ruling 2: blocking with `--timeout`)._
+  The command blocks until the answer, at most `--timeout` (default `10m`). On timeout
+  it prints only the thread id and exits 3. The fork goes on, its answer arrives as a
+  turn, and `ah manager ask --thread <id> --wait` prints it.
+- **Which Manager.** _Approved 2026-12-17 by ZK (manager ask and the Secretary)._ One
+  Manager answers every question asked through a hub: the hub's Manager, which for each
+  workspace is that workspace's Manager ("One Manager per workspace",
+  [The evaluation scheduler](#the-evaluation-scheduler)). It gets the questions of the
+  sessions on every executor of the hub.
+  - **Where the Manager runs** does not change which Manager answers. The hub's Manager
+    session is placed like any session (FM-REQ51): it may run on any executor, and the
+    `[manager] executor` key pins it to one.
+  - **Inside a session** (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._), the command asks the server whose session
+    listener the session has. A daemon connected to a hub forwards the conversation
+    calls of a session the hub placed or that is registered with the hub (creating the
+    conversation, adding turns, reading it and its events stream) to the hub, and a
+    session the hub does not know (one started on a user's daemon and never registered)
+    or a server connected to no hub is answered by that server's own Manager. ☐ Pending
+    (how the call crosses, the operator's direction of 2026-12-18): the daemon forwards
+    the call over its fleet connection, as a server-to-server call on the hub's own
+    route with the fleet-connection credential, the way the evaluation scheduler's
+    decisions and a relayed prompt already travel ("Sessions on other servers"), and
+    streams the hub's events back to the caller. The one new element is that the
+    forwarded call names the asking session: the hub accepts that name only for a
+    session on the forwarding executor, and records it as `askedBy`. A relayed prompt
+    today carries no sender and is taken as the user's at the owner
+    ([REST-Service/API.md → Claim an inbox item](REST-Service/API.md#claim-an-inbox-item)); the same
+    sender field would carry it. This narrows only who answers `ah manager ask`: a
+    daemon's Manager still evaluates the inbox items it sees ("Sessions on other
+    servers").
+  - **Outside a session**, the asker is the operator: the local daemon's Manager answers
+    or the Manager of the hub `--hub` names (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._).
+  - A hub that runs no Manager answers with a `system` turn, as for any turn.
+
+  The operator's words (2026-12-17): "There is one manager session at the hub and it
+  gets the questions from all executors. it doesn't need to run on the same machine as
+  the hub. it could run on any executor. the configuration can pin to a specific
+  executor".
+
+- **Which agent.** `--agent <name>` asks another agent operated in journal mode instead
+  of the Manager, which is the default. Every such agent has conversations, the fused
+  stream and the turn router
+  ([The conversation model is a context-management strategy](#the-conversation-model-is-a-context-management-strategy)),
+  so its conversations follow the rules above: the thread is one of that agent's
+  conversations, an agent's thread there is the asking agent's, and agent turns start no
+  distillation.
+  - Such an agent is not a Manager: it answers from its own seed and prompt, has no
+    Manager claim and acts only within its own execution profile
+    ([Voice-Apps.md → Operating modes](Voice-Apps.md#operating-modes)). Enhancing is the
+    Manager's, so `--mandate enhance` with another agent is refused.
+  - **How the agent is named and reached** (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._). `<name>` is `manager` for the
+    Manager and, for a voice app in `journal` mode, its `[[voice_apps]]` `id`
+    ([Extensions.md](Extensions.md#voice_apps)); the ACP facade offers each of these
+    agents as its own agent
+    ([ACP.md → The Manager's conversations as ACP sessions](ACP.md#the-managers-conversations-as-acp-sessions)).
+    The thread is created and continued through the conversation routes, with the agent
+    named on creation
+    ([REST-Service/API.md → Manager Conversations](REST-Service/API.md#manager-conversations)),
+    and the server that answers resolves the name among the agents it operates. An
+    unknown name, or an agent operated in `session` mode, is refused by the server.
+
+The operator's words (2026-12-17): "Once we have this, I think it would be possible to
+gradually start introducing the agent harbor manager as a helpful oracle in the old
+school fleet development workflow."
 
 <a id="executive-ceo-scheduled-trajectory-reviews-and-premise-invalidation-rewind"></a>
 
@@ -3464,6 +3968,7 @@ A Manager session holds nothing the next one needs. Its memory is files, in laye
 | **Agent notes**                         | What agents noted for themselves, unconfirmed ([Agent Memory](Agent-Memory.md))                                                                                                      | `.ah/memory/`                                                                                                                                 | Read on demand (`expertise.md` by the `judgement` approval policy) and searched with `ah search --memory`                                                                    |
 
 - **Pointers, not copies.** A journal entry points into the long-term layers and does not restate them. A fact that must outlive the journal's tail is written to the document that owns it, by the taxonomy of [FM-REQ28](#fm-req28-evaluating-every-operator-message-for-requirements-manager-behavior-or-host-memory-fork-to-distill), and the entry names that document.
+- **Not what a commit records.** _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._ A journal entry is not written for what a commit message already records: the commit reaches the Manager as a commit delta ([Commit deltas](#commit-deltas)). An entry records what no commit carries: a decision, a state transition, a hand-off ([FM-REQ26](#fm-req26-mandatory-speclog-reading-before-deciding-and-pointer-rich-manager-journal-entries)).
 - **Only the seed layers are in the cached prefix.** Everything else is read on demand, which keeps the prefix byte-stable across spawns ([FM-REQ25](#fm-req25-events-are-processed-by-short-lived-event-forks-seeded-from-the-journal-how-long-a-fork-lives-is-a-knob---loop-smart)).
 - **Notes become knowledge by confirmation.** An agent note enters the knowledge base only through an operator interview.
 
@@ -3646,9 +4151,13 @@ When a task starts and is received by the Manager session:
        trusted routing rules `[[credentials.routing.rules]]`, workspace membership metadata, DB repo
        fragments, and in-repo `[repo.llm-policy]`).
      - The implementation session's effective allowed LLM providers and accounts are the
-       **intersection** across the remaining repositories. Because parked repositories are excluded,
-       reducing a mixed workspace to a single company's repository subset allows the implementation
-       session to select that company's LLM account cleanly.
+       **intersection** across the remaining repositories. Where the narrowed selection is enforced,
+       parked repositories are excluded, so reducing a mixed workspace to a single company's
+       repository subset allows the implementation session to select that company's LLM account
+       cleanly. On a focus-only executor (a developer's own machine) they stay readable and govern,
+       and a launch that needs their exclusion is refused
+       ([Credentials Management → Intersection Over the Remaining Repository Set and History Taint](Credentials-Management.md#intersection-over-the-remaining-repository-set-and-history-taint-)
+       owns the rule).
      - If the Manager selects a subset of repositories whose `allowed-providers` or
        `allowed-accounts` have an empty intersection, sub-session admission fails closed with
        `disjoint-repository-llm-policy` naming the conflicting repositories so the Manager can split
@@ -3967,6 +4476,163 @@ reason, the spec references, the sources and, for `reframed`, the reframed reque
 [REST-Service/API.md → Inbox](REST-Service/API.md#inbox)). The Manager may also record it in
 the journal, as the journal's guidelines say; the flow requires no entry. Progress and stalls
 stay with `ah agent notifications`.
+
+<a id="enhancing-a-question-before-it-is-presented"></a>
+
+### Enhancing a question before it is presented
+
+_Serves: `FM-REQ58`, `FM-REQ59`._ Not built. _Approved 2026-12-17 by ZK (manager ask and
+the Secretary)_: what one enhancement does, the negotiation with the asker, the decision
+bundle, the urgency-scaled hold, the indicator, opening and answering an item at any
+time. What ends the hold and the names below: _Approved 2026-12-18 by ZK (manager ask and the Secretary)._ When the Manager enhances:
+_Approved 2026-12-20 by ZK (q-20261220T221920-51d647)._
+
+**A step of the Manager's evaluation.** Before the Manager presents a question to the
+operator, it **enhances** it: it makes the question well-formed and attaches a
+[decision bundle](#the-decision-bundle). The enhancement is part of the Manager's own
+evaluation (FM-REQ55), on the configured Manager's machinery, the journal
+context-management strategy
+([The conversation model is a context-management strategy](#the-conversation-model-is-a-context-management-strategy)):
+its seed, its event forks and its conversations. So it is seeded from the same
+Workspace Index, Behavior Files and journal as every Manager fork (FM-REQ22), and
+learns of spec changes as every spawn does: an Index edit or a journal entry reaches
+the next fork's seed (FM-REQ23), and the specs themselves are read on demand
+(FM-REQ26). There is no separate agent, role, seed, index or configuration key for it.
+
+**When the Manager enhances.** Only when it is about to present the question to the
+operator, and never when it answers the question itself:
+
+| The item's category is in                           | The Manager enhances                                                                                                                                    | and presents                                                                              |
+| --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `auto-answer` only                                  | only when its answer step decides not to answer: before a reframe or a pass-on                                                                          | the reframed or passed-on question with the bundle; an answered item is not presented     |
+| `auto-draft` only (the operator's "secretary mode") | at the draft step, before it writes the draft                                                                                                           | the question with the bundle and the draft; the bundle helps the operator judge the draft |
+| both                                                | at the draft step, after it judges whether it will answer at once (`time-to-answer = auto` and the specs settle it): if so it answers without enhancing | as `auto-draft`; the answer step follows as FM-REQ55 says                                 |
+| neither                                             | never: the Manager does not evaluate the item                                                                                                           | nothing; the item reaches the operator as it arrived                                      |
+
+The default is the standard Manager: under the `agent-harbor` and `manager-harness`
+engines `auto-draft` and `auto-answer` default to `all`, so a fresh install's Manager
+evaluates every item and enhances what it presents; under the `native` engine both
+default to `none`. A question in an [`enhance` thread](#questions-from-the-command-line-ah-manager-ask)
+(`ah manager ask --mandate enhance`) is enhanced at its first turn and each follow-up,
+through the [turn router](#the-turn-router), for the asker to present.
+
+**One enhancement.** Its goal is to understand the question fully. The fork reads the
+governing specs (FM-REQ26), the docs, milestones, issues and files the question names or
+implies, and the asking session's state (`ah session status`, `transcript` and `diff`;
+§ Reading structured status). It judges the question against
+[Authoring Questions for Operators](../ah-lib/guides/Authoring-Questions-For-Operators.md),
+and ends in one of two states:
+
+- **`ready`**: the question is well-formed. The bundle is attached, and the Manager
+  presents the question with what it prepared (its draft, reframe or pass-on).
+- **`refining`**: the operator would lack something to decide. The requests go to the
+  asker, and the bundle so far is attached. Asking the asker to refine is no
+  consent-guarded act: it is a message the asking session may ignore, like a briefing
+  (FM-REQ54, B33).
+
+**Negotiating with the asker** goes back by the way the question came:
+
+- **A feedback request:** a comment on it
+  ([Agent-Feedback.md → Comments and in-place revisions](Agent-Feedback.md#comments-and-in-place-revisions)),
+  author `manager`, delivered to the asking session as `feedback.commented`. The asker
+  revises in place
+  ([Agent-Feedback.md → AFB-REQ5](Agent-Feedback.md#afb-req5-the-asker-revises-a-pending-request-in-place-and-every-surface-reloads-it)),
+  and a revision while the item is `refining` starts a new evaluation at once.
+- **A held question:** it cannot be revised. The Manager names what it lacks in the
+  bundle's `gaps` and presents it `ready`.
+- **An `enhance` thread:** the Manager turn's bundle has `verdict: refine` and the
+  requests. The asker follows up on the thread.
+
+Each request names what to add and why the operator needs it: "a screenshot of each of
+the three layouts at one width: the question asks the operator to choose between them".
+
+**Presenting an inbox item.**
+
+- **Listed at once, marked as being prepared.** The item is listed from the moment it
+  enters. While its enhancement state is `studying` or `refining`, every surface that
+  lists or opens it (the WebUI and TUI inbox, the session's page, `ah inbox`) shows a
+  "Manager preparing" indicator beside it (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._).
+- **Open while prepared.** The operator may open the item at any time. It shows the
+  bundle so far, labelled partial, with the requests sent to the asker.
+- **Answer at any time.** The operator may answer the item while the Manager prepares
+  it. The answer ends the Manager's work on it ([The user's send wins](#the-users-send-wins)),
+  and a later bundle for the item is refused.
+- **The notification is held while the Manager prepares what it will present.** For an
+  item the Manager evaluates (its category is in `auto-draft` or `auto-answer`), the
+  operator's notification ([Notification-Routing.md](Notification-Routing.md)) waits from
+  entry until the first of: the Manager presents the item with a `ready` bundle (its
+  draft, reframe or pass-on); the Manager answers it, and the item leaves the inbox
+  without a notification, as an auto-answered item does; the hold for the item's
+  effective priority passes, and the item is presented as it is, with the partial
+  bundle. A `refine` verdict keeps the hold (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._). The effective
+  priority is the one the inbox orders by: the session's level raised by a boost,
+  including the asker's
+  ([Inbox-Prioritization.md → Order](Inbox-Prioritization.md#order), rule 1;
+  `effectivePriority` on the item). `manager.notification-hold` (default `15m`; the
+  name: _Approved 2026-12-18 by ZK (manager ask and the Secretary)._) sets the `normal` hold, and the others scale from it
+  (_Approved 2026-12-20 by ZK (q-20261220T221920-51d647)_: the `high` hold as a third of it and the `low` hold as twice it):
+
+  | Effective priority | Hold                                   | With the default |
+  | ------------------ | -------------------------------------- | ---------------- |
+  | `urgent`           | none: notified at entry                | `0`              |
+  | `high`             | a third of `manager.notification-hold` | `5m`             |
+  | `normal`           | `manager.notification-hold`            | `15m`            |
+  | `low`              | twice `manager.notification-hold`      | `30m`            |
+
+  When the effective priority changes while the notification is held (the session's
+  priority is set, or a boost starts or ends), the hold is recomputed for the new level,
+  still from entry; a hold that has already passed releases the notification at once.
+  The answering timeline's times still count from entry.
+
+<a id="the-decision-bundle"></a>
+
+**The decision bundle** is links plus a few lines, never prose to read through and never
+an answer:
+
+| Field       | Content                                                                                                                                                                                                                                                          |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `verdict`   | `ready` or `refine`                                                                                                                                                                                                                                              |
+| `links`     | most relevant first; each `{target, label, why?}`. `target` is `path#heading`, `path:line`, a URL or a session id. `why` is at most 80 characters. A path opens read-only in the files sidebar ([WebUI-Terminal-Links.md → TLINK-REQ3](WebUI-Terminal-Links.md)) |
+| `situation` | a few lines, under a soft limit of `manager.situation-limit` characters (default `1200`): the personas and components the decision affects, and what each option does                                                                                            |
+| `gaps`      | the points the specs leave open, named in their vocabulary (as a reframed question's item 1)                                                                                                                                                                     |
+| `requests`  | with `refine`: what the asker must add or change                                                                                                                                                                                                                 |
+
+The bundle has no answer and no recommendation field. The operator already knows many
+of the linked specs, so the links let them choose what to read. Under `auto-draft` the
+bundle stays beside the draft, so the operator judges the draft with it; an item the
+Manager answers without presenting it has none.
+
+The `situation` limit is soft (_Approved 2026-12-17 by ZK (manager ask and the Secretary)._):
+a longer `situation` is accepted and stored whole, and the answer to the call that
+attached it carries a `situation_over_limit` warning naming the limit and the length,
+which the tool prints so the fork can shorten it. `manager.situation-limit` is an
+ordinary workspace configuration value
+([Configuration.md → `[manager]` Section](Configuration.md#manager-section)), resolved
+for the Manager's own workspace (each Manager serves one workspace, § The evaluation
+scheduler, "One Manager per workspace"; _Approved 2026-12-18 by ZK (manager
+ask and the Secretary)._).
+
+**Tools** (FM-REQ49; _Approved 2026-12-18 by ZK (manager ask and the Secretary)._): `ah agent bundle <ITEM> --file <BUNDLE>` attaches the bundle to an
+item and, with `refine`, comments the requests on its feedback request;
+`ah agent conversation reply --bundle-file <BUNDLE>` answers a turn of an `enhance`
+thread ([CLI/manager.md → ah agent bundle](CLI/manager.md#ah-agent-bundle)). The
+instructions are the template `manager/Enhance-Question.md`
+([Manager-Agent-Invocations.md](Manager-Agent-Invocations.md)). The item records the
+enhancement as `enhancement` (state, bundle, fork session, rounds, hold, times;
+[REST-Service/API.md → Inbox](REST-Service/API.md#inbox)). The journal's guidelines
+decide whether a journal entry is written; the flow requires none.
+
+The operator's words (2026-12-17): "I'll have a manager-like agent (CLI-driven
+fork-to-answer session) that acts as my secretary. The secretary is seeded from the
+same spec index the manager uses and it learns about spec changes just like the
+manager. [...] The secretary should be able to negotiate with the agent asking the
+question, so the question gets refined if necessary (for example, if the question asks
+for alternative UI designs to be chosen, the secretary may ask for screenshots or other
+media that will facilitate the operator's decision). The goal of one secretary
+awakening is to fully understand the question. It will read specs, it will consult the
+state of the remote session asking the question, etc. In the process of fully
+understanding the question it will collect what's relevant for the operator when the
+question is presented."
 
 ### Autonomy bias
 
@@ -5100,7 +5766,14 @@ manager-journal-dir = ".ah/manager-journal" # optional override
 manager-journal-window-tokens = 40000   # the seed's journal part past which a spawn makes a rolling restart (FM-REQ24)
 manager-journal-retain-tokens = 20000   # the journal a rolling restart keeps in the new seed
 conversation-stickiness-secs = 1800     # idle window before a chat message spawns from the latest journal
-conversation-stickiness-ended-by = ["entry", "index-delta", "behavior-delta", "repo-commit"]  # item kinds whose arrival ends stickiness (FM32)
+conversation-stickiness-ended-by = ["entry", "index-delta", "behavior-delta", "repo-commit"]  # item kinds whose arrival ends stickiness (FM32); for a conversation, the kinds counted toward the volume below
+manager-commit-delta-messages = "full"  # "full" | "subject": how much of a commit message a [REPO-COMMIT] item carries (FM32)
+# Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d).
+# Manager decision 2026-12-21, open to the operator's veto: the default 8000 is a starting
+# value, to be measured; 0 ends stickiness on any counted item. It is measured against the
+# input tokens a kept follow-up spends on the items it carries, per turn, compared with the
+# uncached seed and kick-off tokens of the fresh spawn that turn avoids.
+conversation-stickiness-journal-tokens = 8000  # volume of counted items since the session's seed at which a chat message spawns from the latest journal
 # agent and model: the Manager session's are manager.agent and manager.model
 # (Configuration.md → [manager] Section; operator decision, 2026-11-10)
 
@@ -5109,13 +5782,14 @@ conversation-stickiness-ended-by = ["entry", "index-delta", "behavior-delta", "r
 manager-journal-window-tokens = 30000
 manager-journal-retain-tokens = 15000
 conversation-stickiness-secs = 1800
+conversation-stickiness-journal-tokens = 8000
 
 # ☐ Proposed (operator, 2026-11-18): the event-fork knobs of FM-REQ25 are keys of
 # Configuration.md's [manager] section, which owns them.
 
 # ☐ Proposed: operator message distillation (FM-REQ28, FM-REQ29)
 [manager_agent.distillation]
-mode = "both"                           # "spawn" | "inline" | "both" | "off"
+mode = "spawn"                          # "spawn" | "inline" | "both" | "off"
 approval = "post-hoc-review"            # "post-hoc-review" | "require-approval"
 
 # ☐ Proposed: self-adjusting autonomy signals (FM-REQ30)

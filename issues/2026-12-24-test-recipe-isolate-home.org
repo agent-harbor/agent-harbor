@@ -1,0 +1,83 @@
+#+TITLE: test recipe: isolate HOME
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-24
+  :observed_in: agent-harbor @ 715daf468d (agents), by reading; no test was seen touching a real file
+  :area: scripts/run-test-suite.sh (environment isolation), every `just test-*` recipe
+  :END:
+
+* Observed
+
+  The test recipe moves =AH_HOME= and the XDG cache, data and state directories, but not =HOME=. A
+  test that starts a real server can therefore read or change the user's own files, or reach the
+  user's daemon.
+
+  `scripts/run-test-suite.sh` points =AH_HOME=, =AH_SOCKET_DIR=, =AH_DAEMON_CONTROL_SOCK=,
+  =AH_MANAGED_CONFIG=, =TMPDIR= and the XDG cache, data and state directories into the run's
+  temporary directory. It leaves these as the user has them:
+
+  - =HOME=, and =_AH_TEST_HOME= unset, so the code that asks the account database for the home
+    finds the real one;
+  - =XDG_CONFIG_HOME=, on purpose: the script says that tests which commit or fetch need the
+    developer's git configuration;
+  - =XDG_RUNTIME_DIR=, below which the snapshots daemon's per-user socket is looked for
+    (=DaemonPaths::for_current_platform= in =crates/ah-domain-types/src/workspace.rs=).
+
+  Tests that start a real server inherit all of them. `ah-rest-server` alone reads =HOME= in
+  =resolve_shared_fskit_mount= (=src/executor.rs=) and the user's configuration directory in
+  =src/handlers/user.rs=. Whether a given test gets there can only be told by reading what it
+  calls, and nothing stops a later change from getting there.
+
+  The script's checks after a run (=scripts/check-real-agent-homes.sh=,
+  =scripts/check-real-git-worktrees.sh=, =scripts/check-test-daemons.sh=) look for particular
+  traces in the real home. They do not see a read, or a write anywhere else.
+
+* Expected
+
+  A test never reads or writes the developer's home and never reaches the developer's daemons,
+  whichever recipe starts it.
+
+* Evidence
+
+  By reading, at the revision above:
+
+  - =scripts/run-test-suite.sh= exports none of =HOME=, =_AH_TEST_HOME= and =XDG_RUNTIME_DIR=; its
+    comment on =XDG_CONFIG_HOME= says it "is left alone".
+  - =crates/ah-core/src/user_home.rs=, =resolve_real_user_home=: without =_AH_TEST_HOME= the home
+    comes from the account database, whatever =HOME= says.
+  - =crates/ah-rest-server/src/handlers/user.rs=, =single_user_preferences_path=: the preferences
+    file is in the user's configuration directory unless its own variable names another.
+  - =crates/ah-domain-types/src/workspace.rs=, =socket_path_for=: outside dev mode a client uses the
+    machine-wide snapshots socket whenever one exists.
+
+* Suggested direction
+
+  The fix:
+
+  - The recipe sets =HOME= to a directory of the run, and with it =_AH_TEST_HOME= and every XDG
+    directory, the runtime directory included. =CARGO_HOME= and =RUSTUP_HOME= stay explicit.
+  - It refuses to run when =HOME= equals the account's own home (from the account database, not
+    from the variable), or when a daemon socket exists at a path this environment resolves to.
+  - Compiling can stay under the normal =HOME=: nextest runs built tests without the compiler when
+    given =--binaries-metadata= and =--cargo-metadata=.
+  - Tests that commit need a git identity of their own instead of the developer's.
+
+  Its test:
+
+  - It makes a fake "real" home, plants a marker file in it, starts the recipe from there, and
+    shows that the run neither reads the marker nor changes it. A child that prints what it finds
+    at =$HOME/<marker>= shows the read; the file's content and times, and the directory's listing,
+    show the write.
+  - Falsifying mutation: remove the line that sets =HOME=. The child then finds the marker, and the
+    test fails.
+  - The refusals are tested with =HOME= set to the account's home and with a planted socket. Without
+    the planted socket the run starts, so the refusal is not vacuous.
+
+* Related
+
+  - issues/2026-10-16-host-home-launches-and-tests-still-write-into-the-users-real-agent-homes.org
+    (launchers writing into the real agent homes; its canary covers one file)
+  - issues/2026-12-03-test-daemons-signed-in-to-the-production-hub-through-the-hosts-managed-config-security.org
+    (the same kind of gap, closed for the managed configuration)

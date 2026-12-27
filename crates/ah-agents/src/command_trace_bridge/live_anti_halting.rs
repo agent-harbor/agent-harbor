@@ -5562,6 +5562,37 @@ mod tests {
         );
     }
 
+    /// The same behind the prelude Claude Code 2.1.358 runs before every
+    /// command, which starts programs of its own (`command_selection.rs`
+    /// describes the fixture). Another command behind it is still monitored.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_the_notification_monitor_behind_claude_codes_prelude_is_never_monitored() {
+        let prelude = include_str!(
+            "../../../ah-command-trace-proto/tests/fixtures/claude-code-shell-prelude.txt"
+        )
+        .trim_end();
+        let shell = |command: &str| {
+            format!("{prelude} && eval '{command}' < /dev/null && pwd -P >| /tmp/claude-1-cwd")
+        };
+        let mut live = scripted(
+            Some(HOST),
+            8,
+            &[(AGENT, HOST), (9_101, AGENT), (9_102, AGENT)],
+        );
+        start(
+            &mut live,
+            AGENT,
+            HOST,
+            &["/usr/local/bin/node", "claude.js"],
+        );
+        let channel = shell("ah agent notifications --session=s");
+        start(&mut live, 9_101, AGENT, &["/bin/zsh", "-c", &channel]);
+        let command = shell("sleep 600");
+        start(&mut live, 9_102, AGENT, &["/bin/zsh", "-c", &command]);
+        assert_eq!(monitored(&live), [9_102]);
+    }
+
     /// Without an agent host (a synthetic feed) every command-string shell is
     /// a command.
     #[test]

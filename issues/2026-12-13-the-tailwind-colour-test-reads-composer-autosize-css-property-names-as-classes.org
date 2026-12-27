@@ -8,13 +8,6 @@
   :area: =webui/shared/src/lib/composer-autosize.ts= (from 6d585eacd5, "every composer wraps long lines and grows upwards") and =webui/app/src/architecture/tailwind-colour-classes.test.ts=
   :END:
 
-* Expected
-
-  The architecture test "tailwind colour utilities > every colour class in the
-  markup generates CSS with the theme" passes on =agents=. It scans the app's
-  and the shared library's sources for colour-class candidates and checks that
-  Tailwind generates CSS for each, skipping the strings in =NOT_CLASSES=.
-
 * Observed
 
   It fails with ten candidates that are not classes at all. They are CSS
@@ -38,9 +31,41 @@
   are unchanged on =origin/agents= (732bd38a6d). Under load the test also
   reaches 30–80 s, close to its 60 s limit.
 
-* Next
+* Expected
+
+  The architecture test "tailwind colour utilities > every colour class in the
+  markup generates CSS with the theme" passes on =agents=. It scans the app's
+  and the shared library's sources for colour-class candidates and checks that
+  Tailwind generates CSS for each, skipping the strings in =NOT_CLASSES=.
+
+* Evidence
+
+  The output of =webui/app/src/architecture/tailwind-colour-classes.test.ts=,
+  run alone, as quoted under * Observed.
+
+* Suggested direction
 
   The owner of the composer change or of the test decides which side moves:
   add these property names to =NOT_CLASSES=, or tighten the candidate pattern
   so a CSS property name in a string array is not read as a utility class.
   Either way the test should run green on =agents= again.
+
+* Related
+
+  - [[file:2026-12-24-the-onboarding-page-uses-physical-direction-utilities-so-the-right-to-left-check-fails-on-agents.org][The onboarding page uses physical-direction utilities]]:
+    another architecture test that fails on =agents=.
+
+* Further observations (2026-12-24)
+
+  On =agents= at 884200ca67 the test fails with 14 candidates: the ten above
+  and four more. None of the four is a class in markup either:
+
+  - =border-top=, =border-width= and =text-align= in
+    =webui/shared/src/lib/feedback-portable-subset.ts= (lines 441, 445 and
+    460): CSS property names in a list;
+  - =text-keyed= in =webui/shared/src/l10n/tooling/extract.ts= (line 138): a
+    word in a comment, "A text-keyed literal".
+
+  So the pattern also reads comments. Adding names to =NOT_CLASSES= has to be
+  repeated for each new list of CSS properties; reading only markup and class
+  strings would not.

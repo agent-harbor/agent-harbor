@@ -1,0 +1,40 @@
+#+TITLE: The inference node's =/v1/node= manifest carries no revision of its configuration
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-24
+  :observed_in: agent-harbor @ 884200ca67
+  :area: =crates/ah-inference-node/src/server.rs= (=Manifest=)
+  :severity: low
+  :classification: MISSING
+  :found_by: IN1 gap audit against specs/Inference-Node.md
+  :END:
+
+* Observed
+
+  =struct Manifest= (crates/ah-inference-node/src/server.rs:165-170@884200ca67) has the
+  fields =schema=, =version=, =exposure= and =capabilities=. Nothing in the manifest names
+  the revision of the node's configuration. Per-capability =settings_digest= exists, but no
+  node-wide configuration revision does (=git grep -n config.revision crates/ah-inference-node=
+  finds nothing).
+
+* Expected
+
+  specs/Inference-Node.md@884200ca67, IN-AREQ4 :138: the manifest lists "the node's version
+  and the revision of its configuration."
+
+* Evidence
+
+  Code reading at 884200ca67 (read, not run).
+
+* Related
+
+  - milestones/2026-11-27-Inference-Node.milestones.org IN1 (planned)
+
+* Confirmation
+
+  Not yet confirmed by a test. What would show it: in crates/ah-inference-node/tests/node.rs,
+  =the_manifest_and_health_describe_what_is_served= asserts a configuration-revision field
+  in =/v1/node= that changes when one setting changes and stays the same otherwise. Today the
+  field is absent. Control: =settings_digest= of the capability already changes with the
+  setting (=the_settings_digest_follows_the_configuration=).

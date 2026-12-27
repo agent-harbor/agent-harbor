@@ -1255,7 +1255,7 @@ somehow" (operator, 2026-12-03). Design brief: INBP-13.
 
 <a id="winbox-req4-the-inbox-is-searched-by-tag-or-session-and-next-and-back-walk-the-matches"></a>
 
-### WINBOX-REQ4: The inbox is searched by tag or session, and Next and Back walk the matches `[status:proposed]`
+### WINBOX-REQ4: The inbox is searched by tag or session, and Next and Back walk the matches `[status:approved]`
 
 The inbox search takes a tag name or a session name. While a search has matches, Next
 and Back step only through them. A displayed question shows its tags and its

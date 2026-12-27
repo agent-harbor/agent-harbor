@@ -32,6 +32,12 @@ pub const DEFAULT_CAPTURE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// (`llm-proxy.capture-retention-days`): 30 (operator, 2026-12-10).
 pub const DEFAULT_CAPTURE_RETENTION_DAYS: u32 = 30;
 
+/// The default host-wide cap on every session's capture directory together
+/// (`llm-proxy.capture-total-max-bytes`, LRC-AREQ9): 10 GiB, the proposed
+/// value. Pending the operator's decision. The configuration's documentation
+/// and schema state the number too.
+pub const DEFAULT_CAPTURE_TOTAL_MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
 /// The root of every launch's directory: [`CAPTURE_ROOT_ENV`] when it is set
 /// to an absolute path, else [`platform_capture_root`] of this process's
 /// environment.

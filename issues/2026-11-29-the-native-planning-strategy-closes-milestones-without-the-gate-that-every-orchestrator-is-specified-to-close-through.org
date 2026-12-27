@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (awaiting decision)
+  :status: open (decided 2026-12-19: the planning strategy closes through the gate)
   :recorded: 2026-11-29
   :observed_in: agent-harbor @ 7243c538f
   :area: specs/Long-Horizon-Task-Execution.md, specs/CLI/milestone.md, specs/Task-Orchestration-SDK.md, packages/loop-driver/src/strategies/planning.ts
@@ -145,6 +145,22 @@
   =appendMilestoneEntry=, =milestone_completed=). The only hits are
   unrelated (=ah milestone check= on pre-gate records, FC4 host-home launch
   gaps).
+
+* Suggested direction
+
+  2026-12-19: the operator decided "No: it closes through the gate".
+  The commit "docs(cli): the planning strategy closes milestones through
+  the gate" rewrites =specs/CLI/milestone.md= § "ah milestone announce":
+  announce is for a milestone a person closed by hand, and orchestrators,
+  the planning strategy included, close through =ah milestone complete=,
+  which announces. What remains is code: =persistAcceptedMilestone= in
+  =packages/loop-driver/src/strategies/planning.ts= runs
+  =ah milestone complete <id> <file>= instead of writing =:status:= and
+  calling =announceLandedMilestone=, and treats a refusal of the gate as a
+  milestone not accepted. No expected-failure test is written: the
+  behaviour runs only with a real =ah= binary under =ah implement=, and the
+  fix's test (a planning run whose accepted milestone fails the gate stays
+  not completed) belongs with the fix.
 
 * Related
 

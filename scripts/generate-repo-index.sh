@@ -129,11 +129,12 @@ $(html_head "Agent Harbor APT Repository")
   <p><span class="badge">v${VERSION}</span> Debian / Ubuntu package repository</p>
 
   <h2>Quick Install</h2>
-  <pre><code>curl -fsSL https://apt.agent-harbor.com/gpg-key.asc | sudo gpg --dearmor -o /etc/apt/keyrings/agent-harbor.gpg
-echo "deb [signed-by=/etc/apt/keyrings/agent-harbor.gpg] https://apt.agent-harbor.com stable main" | \\
+  <pre><code>sudo curl -fsSL https://apt.agent-harbor.com/agent-harbor-archive-keyring.pgp -o /usr/share/keyrings/agent-harbor-archive-keyring.pgp
+sudo chmod 0644 /usr/share/keyrings/agent-harbor-archive-keyring.pgp
+echo "deb [signed-by=/usr/share/keyrings/agent-harbor-archive-keyring.pgp] https://apt.agent-harbor.com stable main" | \\
     sudo tee /etc/apt/sources.list.d/agent-harbor.list
 sudo apt update
-sudo apt install agent-harbor</code></pre>
+sudo apt install agent-harbor-archive-keyring agent-harbor</code></pre>
 
   <h2>Available Packages</h2>
   <p><code>agent-harbor</code> &mdash; Agent Harbor: the CLI and the desktop app (install this)</p>
@@ -144,7 +145,7 @@ sudo apt install agent-harbor</code></pre>
   <p>Ubuntu 22.04+, Debian 12+, Pop!_OS, Linux Mint, and other Debian-based distributions.</p>
 
   <h2>GPG Key</h2>
-  <p>Repository packages are signed. The public key is available at <a href="/gpg-key.asc">/gpg-key.asc</a>.</p>
+  <p>Repository packages are signed. The public key is available at <a href="/agent-harbor-archive-keyring.asc">/agent-harbor-archive-keyring.asc</a>.</p>
 
   <h2>Documentation</h2>
   <p>See the <a href="https://docs.agent-harbor.com/getting-started/installation">installation guide</a> for detailed instructions.</p>
@@ -165,8 +166,8 @@ $(html_head "Agent Harbor YUM Repository")
 
   <h2>Quick Install</h2>
   <pre><code>sudo curl -fsSL https://yum.agent-harbor.com/agent-harbor.repo -o /etc/yum.repos.d/agent-harbor.repo
-sudo rpm --import https://yum.agent-harbor.com/gpg-key.asc
-sudo dnf install agent-harbor</code></pre>
+sudo curl -fsSL https://yum.agent-harbor.com/agent-harbor-archive-keyring.asc -o /etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor
+sudo dnf install agent-harbor-archive-keyring agent-harbor</code></pre>
 
   <h2>Available Packages</h2>
   <p><code>agent-harbor</code> &mdash; Agent Harbor: the CLI and the desktop app (install this)</p>
@@ -177,7 +178,7 @@ sudo dnf install agent-harbor</code></pre>
   <p>Fedora 39+, RHEL 8+, CentOS Stream, Rocky Linux, AlmaLinux, Amazon Linux 2023.</p>
 
   <h2>GPG Key</h2>
-  <p>Repository packages are signed. The public key is available at <a href="/gpg-key.asc">/gpg-key.asc</a>.</p>
+  <p>Repository packages are signed. The public key is available at <a href="/agent-harbor-archive-keyring.asc">/agent-harbor-archive-keyring.asc</a>.</p>
 
   <h2>Documentation</h2>
   <p>See the <a href="https://docs.agent-harbor.com/getting-started/installation">installation guide</a> for detailed instructions.</p>

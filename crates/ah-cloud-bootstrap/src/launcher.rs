@@ -631,14 +631,24 @@ pub fn render_launcher_cloud_config(
     let mut doc = Mapping::new();
     doc.insert(s("write_files"), Value::Sequence(files));
     if let Some(device) = fixed_device {
-        // `overwrite` is left at cloud-init's default (false): a volume that
-        // already holds a file system (a retained volume re-attached to a new
-        // instance) is never reformatted.
+        // `partition: any` is what keeps a retained volume (one re-attached
+        // to a new instance) from being reformatted. cloud-init's
+        // cc_disk_setup.mkfs looks at what the device holds only for a
+        // partition number or `auto`/`any`; with `none` it takes the raw
+        // device without any check and runs `mkfs.ext4 -F` on it, whatever
+        // `overwrite` says (cloud-init 25.2; a boot test of a retained volume
+        // was spared only because the image had already mounted it). With
+        // `any`, find_device_node reuses a device or partition that holds an
+        // ext4 file system of any label, formats a blank raw device (or the
+        // first partition that holds no file system), and skips a device that
+        // holds another file system. `overwrite` stays at its default
+        // (false).
+        // https://cloudinit.readthedocs.io/en/latest/reference/modules.html#disk-setup
         let mut fs = Mapping::new();
         fs.insert(s("label"), s(DATA_VOLUME_LABEL));
         fs.insert(s("filesystem"), s("ext4"));
         fs.insert(s("device"), s(device));
-        fs.insert(s("partition"), s("none"));
+        fs.insert(s("partition"), s("any"));
         doc.insert(s("fs_setup"), Value::Sequence(vec![Value::Mapping(fs)]));
     } else {
         // The unit mounts the volume (formatting it only when blank) on this

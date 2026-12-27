@@ -1,0 +1,137 @@
+#+TITLE: The native-TUI harness gives the Codex recorder a piped stdin, so the codex_all_events recording stops at "stdin is not a terminal" and every story test file that imports a recording fails to load
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 846adff432af
+  :area: tests/e2e-tests/acp-client-runs-scenario/src/native_tui_harness.rs, tests/e2e-tests/acp-client-runs-scenario/src/recorder_handle.rs, scripts/record-webui-fixtures.sh, webui/app/vite/ah-recording-plugin.ts
+  :observed_with: =agents= at 846adff432af and a branch on it whose change touches none of the files in =:area:=; installed =ah= 0.6.28, =codex= 0.180.0; the WebUI recording cache (=webui/app/vite/ah-recording-plugin.ts=) run by hand, as Vitest's global setup runs it
+  :rechecked_at: agent-harbor @ 715daf468d (the source lines cited in Evidence)
+  :owner: the WebUI recorded fixtures and the native-TUI harness of =tests/e2e-tests/acp-client-runs-scenario=
+  :spec: [[file:../specs/WebUI-Testing-Architecture.md][WebUI-Testing-Architecture.md]] (recorded fixtures); [[file:../specs/CLI/direct-launchers.md][direct-launchers.md]] (a recorded launch's stdin)
+  :END:
+
+* Observed
+
+  With =TERM= set to a terminal type (the dumb-terminal stop of the issue
+  below no longer happens), the =codex_all_events= recording still fails.
+  The recording test =record_interactive_session_for_the_webui= exits 101
+  about 3 s after it starts, before the Codex composer is ready. The
+  recorder's screen and its stdout log end:
+
+  #+begin_example
+  WARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary dir ...
+  Error: stdin is not a terminal
+  #+end_example
+
+  and the test reports
+  =Codex recorder exited before composer readiness=. The three other
+  recordings the stories import (=claude_code_all_events=,
+  =webui_feed_coverage=, =webui_feed_runs=) record in the same run.
+
+  The harness starts =ah agent record= with a piped stdin:
+  =NativeTuiHarness= builds its =RecorderOptions= without =null_stdin=, so
+  =RecorderHandle::spawn= gives the recorder =Stdio::piped()=
+  (=src/recorder_handle.rs=). =null_stdin= exists for exactly this case. Its
+  documentation: "an agent that needs its terminal on fd 0 (a TUI that reads
+  it in raw mode) must not get the pipe; =/dev/null= keeps the terminal".
+  Only =notification_inject_matrix.rs= sets it. Codex's error names stdin;
+  that its interactive TUI checks fd 0 itself and refuses a non-terminal is
+  inferred, not shown (see Evidence).
+
+  A one-line change that sets =null_stdin= for Codex in the harness's
+  =RecorderOptions= (=null_stdin: matches!(self.agent_type, AgentType::Codex)=)
+  was used to record the fixture. With it, all four recordings were made,
+  =codex_all_events= among them (about a minute), and the stories test that
+  imports them passed (29 of 29), both on the branch and on its base.
+  Nothing else changed between the failing and the passing run: the
+  recorder's stdin was =/dev/null= instead of a pipe.
+
+  Because the recording fails, the =ah-recording:codex_all_events= import
+  fails. Every test file whose import chain reaches
+  =webui/app/src/stories/fixtures/recorded/index.ts= then fails to load
+  before any of its tests run: one failed recording takes down whole files.
+  For example =src/stories/promotion-monitor/promotion-monitor-stories.test.tsx=
+  fails with
+  =ah-recording:codex_all_events: `just record-webui-fixtures codex_all_events` exited 1; its log is ...=.
+
+* Expected
+
+  - The harness records an interactive Codex session the way the recorder
+    expects a TUI agent to be launched: with =null_stdin= set, or an
+    equivalent, so that the agent keeps the terminal on fd 0. The harness
+    types only through the session socket, so the pipe is not needed.
+  - [[file:../specs/CLI/direct-launchers.md][direct-launchers.md]] says an
+    interactive recorded launch keeps the pseudo-terminal as its agent's
+    input even when its own stdin is a pipe ("Nothing else is handed
+    over"), and the workspace's =stdin_is_handed_to_the_agent= hands stdin
+    over only for a one-shot launch. If the recorder that ran gave this
+    interactive launch's pipe to Codex, that contradicts the spec; if
+    Codex's fd 0 was not a terminal for another reason, that reason belongs
+    here.
+
+    Likely root (observed, not proven in today's source): the installed
+    recorder, =ah= 0.6.28, appears to hand this interactive launch's piped
+    stdin to the agent. Observed: with a piped stdin Codex 0.180.0 stops at
+    "stdin is not a terminal"; with =/dev/null= as the recorder's stdin, and
+    nothing else changed, it starts and records. In the current workspace
+    source the handoff is scoped to one-shot launches
+    (=stdin_is_handed_to_the_agent= in =crates/ah-tui/src/record.rs=) and
+    =ah agent record= passes no one-shot agent, so today's source would not
+    hand the pipe over. Whether 0.6.28 predates that scope or classifies this
+    launch as one-shot is not established. Either way the recorder should
+    keep the pseudo-terminal for an interactive launch, and the harness
+    should not depend on it.
+
+* Evidence
+
+  The run: =record_interactive_session_for_the_webui= started through
+  =webui/app/vite/ah-recording-plugin.ts= (=just record-webui-fixtures
+  codex_all_events=) at 846adff432af and on a branch on it, then the stories
+  test with and without the one-line change in Observed. The output quoted
+  in Observed is from that run's recorder screen, stdout log and test
+  report; the logs are not attached.
+
+  Source lines, re-checked at 715daf468d (line numbers as of that commit):
+  - =tests/e2e-tests/acp-client-runs-scenario/src/native_tui_harness.rs=
+    L3038-3057: =let options = RecorderOptions { ... }= sets =out_file=
+    through =session_id= and ends =..Default::default()=; no =null_stdin=.
+    =agent_type: AgentType= is a field of =NativeTuiHarness= (L1702).
+  - =tests/e2e-tests/acp-client-runs-scenario/src/recorder_handle.rs=
+    L458-465: the =null_stdin= field and the documentation quoted in
+    Observed; L715-719: =cmd.stdin(if options.null_stdin { Stdio::null() }
+    else { Stdio::piped() })=.
+  - =tests/e2e-tests/acp-client-runs-scenario/notification_inject_matrix.rs=
+    L520: =null_stdin: true=, the only place that sets it.
+  - =crates/ah-tui/src/record.rs= L4641-4647: =stdin_is_handed_to_the_agent=
+    returns =one_shot && !non_interactive && stdin_is_a_stream=; its test
+    =only_a_one_shot_launch_fed_from_a_stream_hands_its_stdin_over= (L4658)
+    asserts that an interactive launch from a pipe does not hand it over.
+    =crates/ah-tui/src/record/tui_execute.rs= L1521-1522 calls it with
+    =args.one_shot_agent.is_some()=; =one_shot_agent= is =#[arg(skip)]=
+    (=record.rs= L5274-5275), so =ah agent record= never sets it from its
+    command line.
+  - =specs/CLI/direct-launchers.md= L731: "Nothing else is handed over. An
+    interactive recorded launch keeps the pseudo-terminal as its agent's
+    input even when its own stdin is a pipe".
+
+  At 715daf468d the first sentence of the =null_stdin= documentation still
+  reads "A recorder hands a piped stdin to the agent it records
+  (=specs/CLI/direct-launchers.md=, "the agent gets the pipe itself")"; that
+  quoted phrase does not occur in =specs/CLI/direct-launchers.md= at that
+  commit, which scopes the handoff to one-shot launches.
+
+  Inferred, not shown: that Codex checks fd 0 itself. The observation is
+  only that its error names stdin, and that =/dev/null= as the recorder's
+  stdin removes it.
+
+* Related
+
+  - =issues/2026-12-07-the-codex-all-events-webui-recording-stops-at-codexs-dumb-terminal-prompt-and-40-vitest-suites-fail.org=:
+    the same recording, stopped earlier at Codex's dumb-terminal prompt, and
+    the 40 suites that then fail to load. This issue is the next stop once
+    =TERM= is a terminal type.
+  - =issues/2026-12-09-a-recorded-launch-gives-the-agent-no-input-from-a-pipe.org=:
+    the change that lets a one-shot recorded launch hand its piped stdin to
+    the agent.

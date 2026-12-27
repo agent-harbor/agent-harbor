@@ -1,0 +1,82 @@
+#+TITLE: An agy quota refusal holds the whole account for five minutes instead of its model group until the stated reset
+
+* Issue
+  :PROPERTIES:
+  :status: in_progress (milestones/2026-11-30-Account-Binding-and-Selection-Gaps.milestones.org, ABG-M2)
+  :recorded: 2026-12-24
+  :observed_in: agent-harbor @ 715daf468d
+  :area: crates/ah-credentials/src/limit_reset.rs, crates/llm-api-proxy/src/remote/selection.rs, crates/llm-api-proxy/src/remote/injection.rs
+  :kind: bug
+  :severity: high -- sessions are refused and moved between accounts for as long as the quota is used up
+  :END:
+
+* Observed
+
+  Measured on a production remote proxy (0.6.24) on 2026-12-24, with two agy
+  accounts serving:
+
+  - 128 quota refusals were passed on to agy sessions between 14:00 and
+    19:55, 10 an hour at first and 33 an hour at the end.
+  - Both accounts were marked limited for about two thirds of a three-hour
+    span, and sessions were switched between them 188 times with reason
+    =known_limited=. At least one session was refused by both accounts.
+  - agy itself showed "Quota limit reached (Google AI Ultra)" with a reset
+    more than a day away, and a different reset for a Claude model
+    (Dec 26, 9:36 AM) than for Gemini models (Dec 26, 11:57 PM).
+
+  Read in the code:
+
+  - =body_reset= reads =resets_at=, =resets_in_seconds= and =retry_after= at
+    the top level or under =error=. Google's error details are not read, so
+    =classify_upstream_fault= answers =LimitWithoutReset=.
+  - =decide_replay= then holds the account for =BACKOFF_WITHOUT_RESET=, five
+    minutes, in =HoldKey::Windowless=. The hold covers every model.
+  - =observe_response= clears that hold on any later inference success on the
+    account, so a success on one model group lifts a hold the other group
+    caused.
+  - =skip_known_limited= is not told which model a request names, and runs for
+    requests that name none.
+
+* Expected
+
+  Google meters an agy plan in two separate model groups, Gemini models and
+  Claude/GPT models, each with a 5-hour and a weekly limit
+  (=specs/3rd-Party-Agents/AntiGravity-Cloud.md= § Limits & Quota Mechanics).
+  =specs/Remote-LLM-Proxy-Account-Selection.md= § Model groups (decision Q128)
+  states the rule: a refusal holds its model group on that account until the
+  reset it states, and the account keeps serving the other group.
+
+* Evidence
+
+  The counts come from the production proxy's status, metrics and session
+  events, and the resets from the agy client's screen. No refusal body was
+  captured.
+
+  Google's format, from public sources:
+
+  - =google/rpc/error_details.proto= defines =RetryInfo.retry_delay=,
+    =ErrorInfo= (=reason=, =domain=, =metadata=) and =QuotaFailure=.
+  - The Gemini CLI (=packages/core/src/utils/googleQuotaErrors.test.ts= at
+    53a625646) has Cloud Code refusals with =ErrorInfo= reason
+    =QUOTA_EXHAUSTED= or =RATE_LIMIT_EXCEEDED=, domain
+    =cloudcode-pa.googleapis.com=, and metadata =model=, =quotaResetDelay=
+    ("539.477544ms") and =quotaResetTimeStamp= (RFC 3339), next to a
+    =RetryInfo= with =retryDelay= ("0.539477544s").
+  - The agy 1.5.18 binary contains the string =quotaResetDelay= and the
+    =google.rpc.ErrorInfo= and =RetryInfo= types. It does not contain
+    =quotaResetTimeStamp=.
+
+  Inferred, not measured: that a refusal to agy has this format in production,
+  and that the switches come from the five-minute hold expiring.
+
+* Suggested direction
+
+  ABG-M2: read the reset from Google's error details for agy accounts, hold by
+  model group, and log the field names of a refusal that states no reset the
+  proxy recognises, so the format can be confirmed after deployment.
+
+* Related
+
+  - [[file:2026-12-01-the-limit-book-lives-in-the-proxys-memory-so-a-second-proxy-or-a-restart-loses-it.org]]: a restart forgets these holds too; each then costs one refusal to learn again.
+  - [[file:2026-12-06-admission-tests-no-window-scoped-to-a-model-so-per-model-rpm-tpm-and-rpd-limits-go-ungated.org]]: the same distinction at admission.
+  - [[file:2026-12-10-fault-injection-spec-names-a-reset-at-body-field-the-classifier-and-credentials-management-do-not-use.org]]: the body fields read for other providers.

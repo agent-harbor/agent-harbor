@@ -146,6 +146,44 @@ Production-ready nginx reverse proxy with load balancing across multiple access 
 - Strong cipher suites with forward secrecy
 - Backend connection pooling and keepalive
 
+### `ah-fleet-hub` - Hub behind its own nginx
+
+With `services.agent-harbor.fleet-hub.tls.enable`, nginx connects to the hub from
+a loopback address of its own (`tls.proxyAddress`, `127.65.72.1` by default).
+The hub believes `X-Forwarded-For` and `X-Forwarded-Proto` from that address
+alone, and `ah-hub-proxy-address.service` lets only nginx's user send from it.
+The description of `tls.proxyAddress` says what this protects. The hub runs only
+while that unit does. If the unit's process dies, the hub stops, and both start
+again once the rule is loaded; a restart of the unit restarts the hub. If the
+process dies, or the rule fails to load, several times within two minutes, the
+unit stays failed and the hub down. After fixing the cause
+(`journalctl -u ah-hub-proxy-address`), run
+`systemctl reset-failed ah-hub-proxy-address.service` and start the hub.
+
+A hub stopped with `systemctl stop ah-fleet-hub.service` starts again when that
+unit is started or restarted, also after its process died. To keep the hub down
+until the next boot or `nixos-rebuild switch`, run
+`systemctl stop ah-hub-proxy-address.service`, which stops both;
+`systemctl start ah-fleet-hub.service` starts both.
+
+**Upgrading a hub that has `tls.enable`:**
+
+- The module writes `/etc/agent-harbor/users/<user>.toml` for the hub's account
+  and pins `webui.trusted-proxies` in it. If your configuration declares that
+  file too, evaluation fails with a conflicting definition: move your settings
+  to `<stateDir>/config.toml`. A `trusted-proxies` there no longer has an effect.
+- If you added a `proxy_bind` of your own to the hub's nginx location, remove
+  it: nginx refuses a second one. Set `tls.proxyAddress` to choose the address.
+- The kernel must be Linux 5.12 or newer; an older `boot.kernelPackages` is
+  refused at evaluation. In a container the host's kernel counts, which the
+  evaluation cannot see (nor can it with `boot.kernel.enable = false`): on an
+  older one the hub does not start.
+- A `rest.host` of `::1` or `localhost` is refused at evaluation. Use
+  `127.0.0.1`.
+
+Evaluation test: `ah-fleet-hub-proxy-address-eval-test`; VM test:
+`just test-nixos-fleet-hub-proxy-address`.
+
 ### OSS Hub appliance image
 
 `nix/ah-oss-hub-appliance.nix` composes `ah-fleet-hub` (with the load balancer

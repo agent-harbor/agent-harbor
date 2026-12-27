@@ -26,6 +26,27 @@ pub fn log_started(mode: &str, listen: &SocketAddr, admin_enabled: bool) {
     );
 }
 
+/// `llm_proxy_slots_lowered`: WARN when the process may open fewer
+/// descriptors than its connection slots need, so it serves with fewer slots.
+/// `error` is why the limit could not be raised, when raising it failed.
+pub fn log_slots_lowered(
+    descriptors: u64,
+    needed: u64,
+    max_connections: usize,
+    max_unadmitted_connections: usize,
+    error: Option<&std::io::Error>,
+) {
+    tracing::warn!(
+        event = "llm_proxy_slots_lowered",
+        descriptors,
+        needed,
+        max_connections,
+        max_unadmitted_connections,
+        error = error.map(tracing::field::display),
+        "the descriptor limit is too low for every connection slot; serving with fewer"
+    );
+}
+
 /// `llm_proxy_exposed`: WARN when the proxy listens beyond loopback with a
 /// provider key and no client authentication, so anyone who can reach the
 /// address spends that key. Returns whether it warned.

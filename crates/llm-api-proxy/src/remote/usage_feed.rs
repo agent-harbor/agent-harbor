@@ -72,7 +72,9 @@
 //! [`super::state::write_atomic`]) and removed once the backlog is empty. A
 //! feed that starts with the file posts its items first. A file that cannot
 //! be used is logged and removed; it never stops the proxy ("Kept across a
-//! restart" in the same section).
+//! restart" in the same section). A record of the file that is over the hub's
+//! bounds is brought under them, as every new record is where it is built
+//! ([`ah_llm_usage::bound_usage_event`]).
 //!
 //! Every failed post is logged with its whole error chain (`{error:#}`), so
 //! the log says whether it timed out, was refused or was reset ("Diagnostics").
@@ -976,10 +978,14 @@ struct SpillDocumentIn {
 enum SpillRead {
     /// No file.
     Missing,
-    /// The file's items, oldest first, and how many of them were malformed.
+    /// The file's items, oldest first, and how many of the listed ones were
+    /// malformed (left out).
     Loaded {
         items: Vec<LlmProxyUsageItem>,
         malformed: usize,
+        /// How many of the items held a record over the hub's bounds and
+        /// were brought under them.
+        reduced: usize,
     },
     /// A file that cannot be used, and why.
     Unusable(String),
@@ -1016,6 +1022,7 @@ fn read_spill(path: &Path, max_bytes: u64) -> SpillRead {
         Err(error) => return SpillRead::Unusable(format!("not valid: {error}")),
     };
     let mut malformed = 0;
+    let mut reduced = 0;
     let items = document
         .items
         .into_iter()
@@ -1024,8 +1031,19 @@ fn read_spill(path: &Path, max_bytes: u64) -> SpillRead {
                 .inspect_err(|_| malformed += 1)
                 .ok()
         })
+        .map(|mut item| {
+            // A proxy that did not bound its records may have written the
+            // file: the hub would refuse such a record, and it would be lost.
+            let over = item.record.as_mut().is_some_and(ah_llm_usage::bound_usage_event);
+            reduced += usize::from(over);
+            item
+        })
         .collect();
-    SpillRead::Loaded { items, malformed }
+    SpillRead::Loaded {
+        items,
+        malformed,
+        reduced,
+    }
 }
 
 /// The backlog file of one state directory and when it is written (see the
@@ -1455,7 +1473,11 @@ impl Feed {
                 self.count_backlog_file_drops(1);
                 remove_spill_file(&path).await;
             }
-            SpillRead::Loaded { items, malformed } => {
+            SpillRead::Loaded {
+                items,
+                malformed,
+                reduced,
+            } => {
                 let listed = items.len() + malformed;
                 for item in items {
                     self.hold(item);
@@ -1473,6 +1495,7 @@ impl Feed {
                     path = %path.display(),
                     loaded = self.backlog.len(),
                     listed,
+                    reduced,
                     "loaded the usage record backlog a previous start kept; posting it first"
                 );
                 if let Some(spill) = &mut self.spill {

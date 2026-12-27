@@ -57,9 +57,15 @@ fi
 # daemon, and a recipe that is not a test must reach the production daemon. The
 # test entry points select it themselves (see the note in nix/devshell.nix).
 # Flags you want to keep in one place
-flags=(
-  --accept-flake-config
-)
+flags=()
+# A git hook entering the shell (AH_GIT_HOOK_IN_DEV_SHELL, set by Agent Harbor's
+# facet, scripts/install-git-hooks.sh) passes no --accept-flake-config, so a
+# commit or push does not opt in to the flake's own nixConfig settings
+# (specs/Repository-Git-Hooks.md, "Agent Harbor's facet"). nix then skips the
+# settings the user does not trust, with a warning.
+if [[ "${AH_GIT_HOOK_IN_DEV_SHELL:-}" != 1 ]]; then
+  flags+=(--accept-flake-config)
+fi
 
 [[ "${NIX_IMPURE:-}" == 1 ]] && flags+=(--impure)
 
@@ -79,11 +85,11 @@ if [[ -n "${IN_NIX_SHELL:-}" ]] || [[ -n "${CI:-}" ]]; then
     [[ "$(uname -s)" == "Linux" ]] &&
     ! pkg-config --exists fontconfig freetype2 2>/dev/null; then
     exec env AH_NIX_ENV_REENTERED=1 IN_NIX_SHELL= \
-      nix --extra-experimental-features 'nix-command flakes' develop . "${flags[@]}" \
+      nix --extra-experimental-features 'nix-command flakes' develop . ${flags[@]+"${flags[@]}"} \
       --command bash -euo pipefail "$@"
   fi
   exec bash -euo pipefail "$@"
 fi
 
 # Jump into the flake’s dev-shell, then run the script handed over by `just`
-exec nix --extra-experimental-features 'nix-command flakes' develop . "${flags[@]}" --command bash -euo pipefail "$@"
+exec nix --extra-experimental-features 'nix-command flakes' develop . ${flags[@]+"${flags[@]}"} --command bash -euo pipefail "$@"

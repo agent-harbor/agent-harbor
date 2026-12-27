@@ -721,7 +721,7 @@ whether or not one is.
 
 A session is a candidate only in the `waiting_on_operator` state of
 [Session-Activity-States.md](Session-Activity-States.md) (NI-REQ1 in
-[WebUI-PRD.md](WebUI-PRD.md#needs-input-authoritative-requirements)): a
+[WebUI-PRD.md](WebUI-PRD.md#needs-input-requirements)): a
 turn end while sub-agents or background work run is not a wait. The
 recorder emits the park only in that state, and a `session.activity.state`
 other than `waiting_on_operator` releases a wait (☐ NI-M3), except that an
@@ -906,8 +906,8 @@ on its `GET /api/v1/inbox`: its own items and every connected server's.
   of a fleet session) is the server's own, as is an answer to a held
   question (`POST /api/v1/sessions/{id}/feedback/{request}/respond`, relayed
   with the server's answer body), as is a change of its question's tags
-  (`PATCH /api/v1/sessions/{id}/feedback/{request}/tags`, ☐ Proposed
-  2026-12-23, `ah inbox tag`; its answer's tags cleaned as every connected
+  (`PATCH /api/v1/sessions/{id}/feedback/{request}/tags`, ☐ approved
+  2026-12-26, `ah inbox tag`; its answer's tags cleaned as every connected
   server's tags are, [Agent-Feedback.md § Tags](Agent-Feedback.md#tags)),
   sent with the catalog entry's
   credential and answered with the server's session plus its origin labels;
@@ -1049,7 +1049,7 @@ while the operator arrived through Next, with the position ("2 of 5").
 
 ## Searching the inbox
 
-☐ Proposed (2026-12-23). Serves
+☐ _Approved 2026-12-26 by ZK (AFB-REQ8, WINBOX-REQ4)._ Serves
 [Agent-Feedback.md → AFB-REQ8](Agent-Feedback.md#afb-req8-a-question-carries-free-form-tags-agents-change-at-any-time)
 and [WebUI-PRD.md → WINBOX-REQ4](WebUI-PRD.md#winbox-req4-the-inbox-is-searched-by-tag-or-session-and-next-and-back-walk-the-matches).
 One grammar, one matcher, every surface: the server's `GET /api/v1/inbox?q=`

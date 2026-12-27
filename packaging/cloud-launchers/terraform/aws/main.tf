@@ -8,7 +8,64 @@ data "aws_ssm_parameter" "image" {
   name = var.image_ssm_parameter
 }
 
+# Recovery onto a retained volume (specs/One-Click-Cloud-Launchers.md,
+# "Recovering a hub onto a retained data volume"): with existing_data_volume_id
+# set the module creates neither the volume nor its key, attaches the named
+# volume, and reads it when it plans, so that the instance's preconditions can
+# refuse, before anything is created, a volume outside subnet_id's
+# availability zone and a volume that is not detached. A volume in another
+# region is not found by the lookup, which fails the plan.
+# local.create_data_volume is defined in the locals block before the instance.
+
+data "aws_ebs_volume" "existing" {
+  count = local.create_data_volume ? 0 : 1
+  filter {
+    name   = "volume-id"
+    values = [var.existing_data_volume_id]
+  }
+}
+
+# The named volume again, matched only while it is detached: EC2's `status`
+# filter of DescribeVolumes is `available` for a volume attached to no
+# instance and `in-use` while it is attached
+# (https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeVolumes.html).
+# The plural data source answers an empty list instead of failing, so the
+# precondition below can name the reason.
+data "aws_ebs_volumes" "existing_detached" {
+  count = local.create_data_volume ? 0 : 1
+  filter {
+    name   = "volume-id"
+    values = [var.existing_data_volume_id]
+  }
+  filter {
+    name   = "status"
+    values = ["available"]
+  }
+}
+
+# The subnet's zone is the instance's. It is read when the module plans, so the
+# data volume's availability_zone is known before the instance exists: an
+# unknown value there would make a plan that adopts an imported volume replace
+# it (availability_zone forces a new volume), which prevent_destroy refuses.
+data "aws_subnet" "hub" {
+  id = var.subnet_id
+}
+
+# Adding count moved the key and the volume to index 0. These blocks record the
+# move, so a state written before the input existed keeps both (prevent_destroy
+# would otherwise refuse the plan that replaces them).
+moved {
+  from = aws_kms_key.data
+  to   = aws_kms_key.data[0]
+}
+
+moved {
+  from = aws_ebs_volume.data
+  to   = aws_ebs_volume.data[0]
+}
+
 resource "aws_kms_key" "data" {
+  count               = local.create_data_volume ? 1 : 0
   description         = "Agent Harbor hub data volume"
   enable_key_rotation = true
   lifecycle {
@@ -62,7 +119,11 @@ resource "aws_eip" "hub" {
 }
 
 locals {
-  tls_sans = join(",", concat([aws_eip.hub.public_ip], var.tls_extra_sans))
+  # Whether this module creates the data volume (no existing_data_volume_id).
+  create_data_volume = var.existing_data_volume_id == ""
+  tls_sans           = join(",", concat([aws_eip.hub.public_ip], var.tls_extra_sans))
+  # The volume the instance gets: the one created here, or the named one.
+  data_volume_id = local.create_data_volume ? aws_ebs_volume.data[0].id : var.existing_data_volume_id
 }
 
 resource "aws_instance" "hub" {
@@ -109,6 +170,14 @@ resource "aws_instance" "hub" {
       condition     = (var.custom_certificate_file == "") == (var.custom_key_file == "")
       error_message = "custom_certificate_file and custom_key_file are given together or not at all."
     }
+    precondition {
+      condition     = local.create_data_volume ? true : data.aws_ebs_volume.existing[0].availability_zone == data.aws_subnet.hub.availability_zone
+      error_message = "existing_data_volume_id is not in subnet_id's availability zone: choose a subnet in the volume's zone."
+    }
+    precondition {
+      condition     = local.create_data_volume ? true : length(data.aws_ebs_volumes.existing_detached[0].ids) == 1
+      error_message = "existing_data_volume_id is attached to an instance (its state is not available): stop or terminate the former instance and detach the volume first; the module never force-detaches."
+    }
   }
 
   tags = { Name = var.name }
@@ -123,11 +192,12 @@ resource "aws_eip_association" "hub" {
 # prevent_destroy makes `terraform destroy` refuse, and detaching is the
 # operator's decision.
 resource "aws_ebs_volume" "data" {
-  availability_zone = aws_instance.hub.availability_zone
+  count             = local.create_data_volume ? 1 : 0
+  availability_zone = data.aws_subnet.hub.availability_zone
   size              = var.data_volume_size_gib
   type              = "gp3"
   encrypted         = true
-  kms_key_id        = aws_kms_key.data.arn
+  kms_key_id        = aws_kms_key.data[0].arn
   tags              = { Name = "${var.name}-ah-data" }
 
   lifecycle {
@@ -135,8 +205,10 @@ resource "aws_ebs_volume" "data" {
   }
 }
 
+# force_detach stays false: a volume still attached to the former instance
+# fails this attachment with EC2's error instead of being taken from it.
 resource "aws_volume_attachment" "data" {
   device_name = "/dev/sdf"
-  volume_id   = aws_ebs_volume.data.id
+  volume_id   = local.data_volume_id
   instance_id = aws_instance.hub.id
 }

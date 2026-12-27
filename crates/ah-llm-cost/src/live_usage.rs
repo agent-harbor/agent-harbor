@@ -445,6 +445,28 @@ pub fn window_headers(response_headers: &[(String, String)]) -> Option<Map<Strin
     (!map.is_empty()).then_some(map)
 }
 
+/// The entry of a record's window headers that holds how many were left out
+/// to keep the record within the hub's bounds, a number in a string (LRC-AREQ1,
+/// "Records within the hub's bounds"). Every header left out was one of
+/// [`window_headers`], so the entry says as much as a plan's own header that
+/// the response was served on a subscription plan.
+pub const OMITTED_HEADERS_ENTRY: &str = "ah-omitted-headers";
+
+/// The request id a record carries in place of `request_id` when that is
+/// over the hub's bound for it: `ah-sha256:` and its SHA-256, so the record
+/// still names its request, and every producer gives the same request the
+/// same id (LRC-AREQ1, "Records within the hub's bounds").
+pub fn digest_request_id(request_id: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    use std::fmt::Write as _;
+    let mut id = String::from("ah-sha256:");
+    for byte in Sha256::digest(request_id) {
+        // Writing to a `String` cannot fail.
+        let _ = write!(id, "{byte:02x}");
+    }
+    id
+}
+
 fn sse_events(body: &[u8]) -> Vec<Value> {
     String::from_utf8_lossy(body)
         .lines()

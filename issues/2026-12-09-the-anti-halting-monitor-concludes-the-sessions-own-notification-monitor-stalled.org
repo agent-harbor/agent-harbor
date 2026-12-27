@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed (2026-12-24)
   :recorded: 2026-12-09
   :observed_in: agent-harbor @ ah 0.6.22 (/nix/store/5zxmi6ad4f9hzdq9hm23pfhzcjs4d9w5-agent-harbor-cli-0.6.22), nixos-ci-bare-002
   :area: anti-halting stall detection (Agent-Anti-Halting.md), the notification monitor (Agent-Notification-Channel.md)
@@ -64,3 +64,9 @@
   Found by the sup-core driver during M4 supervision work; nothing else in
   that session was stalled. The four other evidence bundles of the same day
   under =.ah/diagnostics/2026-12-09/= were not examined.
+
+* Resolution
+  64ea64f8f8 (in release 0.6.28) exempts a shell that runs only the channel,
+  the wrapper form reported here. Claude Code later put a prelude in that
+  wrapper which hid the channel again; that is fixed in
+  [[file:2026-12-24-claude-codes-new-shell-prelude-hides-ah-agent-notifications-from-the-anti-halting-exemption.org]].

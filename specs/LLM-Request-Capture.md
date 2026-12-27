@@ -1452,6 +1452,22 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   terminates TLS on a leaf for the `--public-name` values (DNS names or IP
   addresses) before it reads any request, so device-to-proxy traffic and the
   device token are encrypted in transit. It speaks HTTP/1.1.
+- <a id="remote-proxy-listener-bounds"></a>**Listener bounds.** A
+  connection that has not authenticated yet holds one of 256 slots from its
+  accept until its request is authenticated (or it closes); with every slot
+  held, a new connection is closed at accept, before its TLS handshake. It
+  must complete the handshake within 10 seconds and send its request head
+  within 10 seconds of it; the head and body together have 120 seconds. An
+  unfinished head is answered `408`. An authenticated request (an open
+  `CONNECT` tunnel or credential-shim link: until it closes) holds one of
+  its device's 512 slots and one of 4096 over every device; past either it
+  is refused `503` with `Retry-After: 1` and the JSON `error`
+  `remote_proxy_too_many_open_requests`. A request body is buffered only as
+  its bytes arrive, never by its announced `Content-Length` up front. Inside
+  an intercepted tunnel the client has 120 seconds to complete the inner TLS
+  handshake and to send each HTTP/1.1 request (`408` otherwise), and a
+  request whose `Host` names another host than the tunnel's is answered
+  `421` on its head, before its body is read.
 - `--state-dir` holds the proxy's persistent CA: `ca.pem` (mode `0644`) and
   `ca.json` (`{sha256, not_after, rotated_at, name_constraints}`). They are
   generated on the first start and reused afterwards. The CA private key is
@@ -1523,7 +1539,12 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   anything else stops the start; the token is never accepted on the command
   line). A positive answer is cached for `--token-cache-ttl` seconds (default
   30, 0 disables the cache, never past the token's expiry); a negative answer
-  is never cached. When the server is unreachable or answers anything but an
+  is never cached. A token the proxy does not recognize (no answer that
+  accepted it is held and no open connection holds it) is asked about at
+  most 16 at a time and at most 32 in a burst refilled at 16 per second;
+  past either bound the ask is not sent and the request is refused `503`
+  `remote_proxy_token_verifier_unavailable`, to be asked about again on its
+  next use. A recognized token is never held back by these bounds. When the server is unreachable or answers anything but an
   introspection result, a token the server has accepted before is accepted
   on its last good answer, and a token it never accepted is refused `503`
   (decision Q117, below): there is no fallback to an unauthenticated path.
@@ -1531,9 +1552,12 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   proxy holds in memory, so a tunnel opened earlier carries nothing more (a
   session only on disk, not used since the proxy started, is not closed; it
   is usable again only once the token is accepted again, which binding it
-  needs), and the tokens of open connections are
+  needs), and every connection open under it is closed, its tunnels
+  included. The tokens of open connections are
   verified again every `--token-revalidate-interval` seconds (default 30; 0
-  disables), so a revoked token stops even without a new connection.
+  disables), so a revoked token stops even without a new connection. This
+  revalidation asks the server past the positive cache, and its answer
+  replaces the cached one.
   Revalidation the server does not answer changes nothing: the token's
   capture sessions stay open and keep serving (decision Q117). With the
   server verifier the proxy also pushes its CA fingerprint report
@@ -1551,8 +1575,8 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   - **The last good answer.** The server verifier keeps, for each token
     digest, the server's latest answer that accepted the token: the device
     id and the `expires_at` it carried. The positive cache is unchanged: past
-    `--token-cache-ttl` the token is asked about again, at admission and at
-    revalidation. Only an ask that gets no introspection result (the server
+    `--token-cache-ttl` the token is asked about again at admission, and
+    revalidation always asks. Only an ask that gets no introspection result (the server
     unreachable, the request timed out, a non-success status, a malformed
     answer) falls back to the last good answer, and it does so for as long
     as the server does not answer: there is no grace limit and no
@@ -1562,8 +1586,9 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   - **What ends a token.** An introspection result that says the token is
     not active (revoked, expired or unknown), at admission or at
     revalidation, ends it at once: the request is refused `401`, every
-    capture session issued under the token is closed, and its last good
-    answer is dropped. A result whose `active` is `false` is such an answer
+    capture session issued under the token and every connection open under
+    it are closed, and its last good answer and cached acceptance are
+    dropped. A result whose `active` is `false` is such an answer
     whatever else it holds (a `reason` the proxy does not know counts as
     `unknown`), never a malformed one. Of two asks about one token in
     flight together, the answer to the later one decides: an `active`
@@ -1659,7 +1684,9 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
     proxy restart too: a token revoked on the server while the proxy could
     not reach it is served from the file after a restart until the server
     answers. With the server
-    answering, a revocation is seen within `--token-cache-ttl`, as before.
+    answering, a revocation is seen by a new connection within
+    `--token-cache-ttl` and by an open one within
+    `--token-revalidate-interval`.
   - _Rationale:_ revoking a device credential is extremely rare, while hub
     downtime is common, especially during development. Before Q117 one
     unanswered revalidation closed every capture session of the token, and
@@ -2924,6 +2951,53 @@ compaction delivers each record once, live.
       record, counts it once by its request id, and marks the figures partial
       from there, because it cannot tell what else was lost. It never drops a
       record for its `seq`.
+- **Records within the hub's bounds**: a producer never emits a record the hub
+  refuses for its size. `ah_llm_usage::usage_event`, which builds the remote
+  proxy's, the local capture's and the transcript's records, brings each one
+  under the bounds of `POST /api/v1/llm-proxy/usage`
+  ([REST API § Remote LLM Proxy](REST-Service/API.md#remote-llm-proxy)). The
+  proxy does the same to each item it reads from a backlog file. A record under
+  every bound is not changed.
+  - **The counts are always sent.** Every typed count is read from the
+    provider's whole object before anything is left out, and no scalar count is
+    ever dropped.
+  - **The provider's object** (`rawProviderUsageJson`, 16 KiB). An object over
+    the bound is reduced. It keeps the members pricing reads (`inference_geo`,
+    `speed`, `cost`), so the request's price is the same, then as many of its
+    other top-level members as fit, smallest first. A member is kept whole or
+    left out. One of the three over 1 KiB is no price input and is treated as
+    any other member, unless it is a text that fits 1 KiB without the whitespace
+    around it: that is kept without the whitespace, which pricing ignores. An
+    object that fits once the whitespace between its members is gone is whole,
+    not reduced. Of a document around the usage object, only the usage object is
+    kept.
+  - **A reduced object says so.** It has the member `ah_reduced`, which an
+    object as the provider sent it does not have (an object that kept every
+    member has it when the record gave up `modalityDetails`): `original_bytes`
+    (the size of the provider's object), `omitted_count`, and `omitted` (the
+    names of the largest omitted members, at most 8, each cut to 64 bytes). A
+    reader tells the two apart with `ah_llm_cost::raw_usage_reduction`.
+  - **The record** (32 KiB). A record still over the bound gives up, in this
+    order and only as far as needed: separate `modalityDetails` entries of one
+    phase and modality (added together), the rest of the provider's object
+    except the priced members, and `modalityDetails` as a whole
+    (`ah_reduced.omitted_modality_details` counts them), which makes room for
+    more of the object again. What is then left, each part at its own bound, is
+    under 32 KiB.
+  - **Window headers** (64 headers, 8 KiB). The plan windows
+    (`anthropic-ratelimit-unified-*`, `x-codex-primary-*`,
+    `x-codex-secondary-*`) are kept first, then the others, shortest first. The
+    entry `ah-omitted-headers` holds the number left out. It marks the request
+    as served on a subscription plan, as a plan header does, so a record that
+    lost every plan header is not priced as an API key's
+    ([Real cost](#lrc-req2)).
+  - **Text fields** (256 bytes). An over-long `model`, `account`,
+    `providerHost`, `role` or `source` is cut and ends in `…`, so it matches no
+    price row and no account. An over-long `requestId` is replaced by
+    `ah-sha256:` and its SHA-256 in hexadecimal, so it still identifies the
+    request.
+  - The recording's `LlmRequest` event is not posted to the hub and keeps the
+    provider's object whole.
 - **Reconnecting to the hub's stream**: the hub decides that it does not
   serve a session with at most one database read, so the refusals a
   recorder's retries draw cost the hub little (M2f of the Status Row plan:
@@ -3224,8 +3298,23 @@ The requirement:
 - **Retention.** A closed session's directory is removed 30 days after its
   last write (`llm-proxy.capture-retention-days`), by the next launch that
   opens a capture directory. A live session's directory is never removed:
-  its launch holds it with a BSD lock, and the sweep leaves a directory
-  whose lock it cannot take.
+  its launch holds it, and the sweep leaves a directory whose hold it cannot
+  take over. On Unix the hold is a shared BSD lock on the directory. On
+  Windows it is an open handle on the directory that does not share deletion,
+  since the session's open files do not prevent their own deletion there. The
+  sweep also leaves a directory written since it measured it: a launch writes
+  into an old directory it takes up again before its proxy holds it. A launch
+  whose hold a sweep refuses tries again for 5 seconds, and makes the directory
+  again when the sweep removed it.
+- **Only what a launch wrote.** A sweep looks at a directory only when it
+  holds, directly in it, a file that only a launch writes: `captures.ndjson` in
+  local mode; `remote-proxy-ca.pem`, `verified-proxy-ca.pem`,
+  `relay-tunnels.jsonl` or `capture-session-request.json` in remote mode.
+  Anything else under the root is neither counted nor removed. The root is
+  still meant for captures alone.
+- **One sweep at a time.** A sweep removes directories only while it holds a
+  lock on `<root>/.sweep.lock`. A launch that finds the lock taken removes
+  nothing and goes on.
 
 The four `llm-proxy` keys apply only from the layers the operator controls
 (the system and user configuration files, the environment and the command
@@ -3246,6 +3335,54 @@ asked for keeps its `plaintext/` bodies and every request body in
 keeps its newest bodies within the cap and logs the evicted ones; a closed
 session's directory older than the retention period is gone after the next
 launch.
+
+<a id="lrc-req9"></a>
+
+#### LRC-REQ9: The capture directories of a host are bounded in total `[status:proposed]`
+
+The operator's decision of 2026-12-11: a configurable host-wide total cap on
+request captures; when the total across all sessions exceeds it, the oldest
+closed sessions' captures are evicted first, logged. ☐ Planned: milestone M2i
+of the status-row plan. The value marked _decision needed_ is the operator's.
+
+LRC-REQ8 bounds one session (its recovery bodies at 2 GiB) and removes a
+closed session's directory after 30 days. Many sessions can still add up: a
+host that runs a hundred sessions with fixtures asked for could hold a hundred
+times the per-session cap within the retention period.
+
+- **A total cap.** The disk space of the capture directories under the root
+  (`<root>/<agent>/<session>/`, LRC-REQ8) is capped in total,
+  `llm-proxy.capture-total-max-bytes` (_decision needed_: the default; proposed
+  10 GiB), taken from the operator's layers like the other capture keys.
+- **Who enforces it, and when.** Each launch that opens a capture directory,
+  in local and in remote mode,
+  after the retention sweep and before it creates its own directory, measures
+  every session directory under the root. While the total is over the cap it
+  removes whole closed sessions' directories, oldest last write first. Launches
+  that start together remove no more than one of them would (LRC-REQ8's lock).
+  A directory whose removal fails counts for what is left of it.
+- **Live sessions are never evicted.** A session whose launch holds its
+  directory (the hold of LRC-REQ8's retention) is skipped. When live
+  sessions alone exceed the cap, nothing more is removed and the launch logs
+  it. A live session's `plaintext/` stays bounded by its own cap; its request
+  log, which holds whole bodies when fixtures are asked for, is not.
+- **Nor is one that is starting.** The launcher creates the directory and
+  writes into it before the proxy it starts takes the hold, so a directory
+  written in the last 15 minutes is skipped too, held or not. A session closed
+  that recently is evicted by a later launch; until then the total can stay
+  over the cap by its size.
+- **Logged.** Each eviction is logged with the directory, its size, its last
+  write and the totals before and after.
+
+**Rationale.** The per-session cap and the retention period bound each
+session, not the host; the disk a host gives captures should be one number the
+operator sets.
+
+**Observation.** With a small total cap and several closed sessions, the next
+launch removes the oldest closed sessions until the total is within the cap,
+logs each removal, and leaves a live session in place even when it alone
+exceeds the cap. A directory another launch has just created, which no proxy
+holds yet, is left in place too.
 
 <a id="lrc-req2"></a>
 
@@ -3292,7 +3429,8 @@ rate history is kept in 1-minute buckets over the session's life, for the
   cost ([Plan cost](Credentials-Management.md#mas-plan-cost)). The record says
   which it was by its window headers: a response served on a subscription
   plan carries the plan's windows (`anthropic-ratelimit-unified-*`,
-  `x-codex-*`), one served on an API key does not, so a proxy's record
+  `x-codex-*`, or `ah-omitted-headers` in place of those a record gave up,
+  LRC-REQ1), one served on an API key does not, so a proxy's record
   without them is an API key's. A transcript record carries no headers and
   cannot tell. A request served on a subscription plan costs its plan cost,
   from its account's estimate for its model class and speed mode (operator
@@ -3740,7 +3878,8 @@ request leaves it unpriced (absent, never 0), as above.
 2.1.312's pricer was read from its bundle (the cost function, its model
 catalog's pricing tiers and its fast-mode table). `PriceTable::cost_with`
 applies the same rules, the inputs read from the response's usage as the
-record keeps it verbatim (`raw_provider_usage_json`):
+record keeps it (`raw_provider_usage_json`: whole, or reduced to at least the
+members read here, LRC-REQ1 "Records within the hub's bounds"):
 
 - **Cache writes**: 1-hour writes (`cache_creation.ephemeral_1h_input_tokens`)
   at the 1-hour rate, the rest of `cache_creation_input_tokens` at the

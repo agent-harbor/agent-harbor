@@ -308,7 +308,7 @@ OPTIONS (REST listener — SC2)
                               NOT written. Intended for test/dev
                               configurations only.
 
-OPTIONS (REST TLS and first-start init; M7, approved 2026-11-29 by operator (relayed by fm-mgr))
+OPTIONS (REST TLS and first-start init; M7, approved 2026-11-29 by operator)
   --rest-tls-dir <DIR>        Serve the REST/SSE listener over HTTPS from
                               `<DIR>/server-chain.crt` and `<DIR>/server.key`,
                               the files `ah server tls-internal` writes (a
@@ -1107,7 +1107,7 @@ OPTIONS
   command before anything is written, rather than issuing a token the operator
   believes is pinned.
 
-### ah server healthcheck (hidden; M7, approved 2026-11-29 by operator (relayed by fm-mgr))
+### ah server healthcheck (hidden; M7, approved 2026-11-29 by operator)
 
 ```text
 ah server healthcheck [--url <URL>] [--tls-dir <DIR>] [--server-name <NAME>]
@@ -1927,7 +1927,7 @@ enters the recipient's approval queue instead (see
 [Cross-Agent-Messaging.md](../Cross-Agent-Messaging.md#policy-and-governance) and
 [Session-Sharing.md](../Session-Sharing.md#moderated-driving-suggest-and-approve)).
 
-Server and credential (FM23 step 4a, approved 2026-11-28 by operator, relayed by fm-mgr): unless the
+Server and credential (FM23 step 4a, approved 2026-11-28 by operator): unless the
 launch carries a parent endpoint for a message to its parent, the request is a
 `POST /api/v1/sessions/<AH_SESSION_ID>/messages` (the sender's own session; the recipient is in the
 body and the server resolves it, so no lookup precedes it) to `AH_API_BASE_URL`, else to

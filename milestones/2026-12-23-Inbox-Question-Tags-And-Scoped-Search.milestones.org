@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :last_updated: 2026-12-23
+  :last_updated: 2026-12-26
   :current_milestone: IQT-M0
-  :next_steps: IQT-M0..IQT-M3 land together on origin/agents (spec approval pending); then the post-implementation review of the spec prose, which gates closing each milestone with `ah milestone complete`.
+  :next_steps: IQT-M0..IQT-M3 land together on origin/agents; then the post-implementation review of the spec prose, which gates closing each milestone with `ah milestone complete`.
   :executive_summary: Feedback requests carry free-form tags that agents set at creation and change at any time (REST, REST client, CLI). The inbox is searched by tag or originating session on every surface, Next and Back walk only the matches, and every displayed question shows its tags and originating session as clickable pills that open the search for them.
   :END:
 
@@ -34,8 +34,8 @@
 
    IQT-M0..IQT-M3 land together on origin/agents, in one change, grounded in
    the operator's verbatim directive of 2026-12-23 (quoted in AFB-REQ8 and
-   WINBOX-REQ4). Every milestone stays `in_progress` and every Spec Changes
-   entry `approval: pending` when it lands; a milestone is closed with
+   WINBOX-REQ4). The operator approved both on
+   2026-12-26. Every milestone stays `in_progress` when it lands; it is closed with
    `ah milestone complete` only after the spec prose it implements passes its
    post-implementation review.
 
@@ -51,44 +51,44 @@
 
 *** Deliverables
     - [X] Spec text for AFB-REQ8, § Tags, § Searching the inbox, WINBOX-REQ4, INBP-14..INBP-19, API.md § Inbox / § Feedback, CLI/inbox.md, CLI/snapshot.md.
-    - [ ] Post-implementation review of the spec prose (AFB-REQ8 and WINBOX-REQ4 carry `[status:proposed]`, pending operator review).
+    - [ ] Post-implementation review of the spec prose (AFB-REQ8 and WINBOX-REQ4 are approved).
 
 *** Spec Changes
     - spec: specs/Agent-Feedback.md
       sections: Requirements (AFB-REQ8); Tags; Wire contract (create body); Persistence and audit
       summary: Free-form tags on feedback requests (the operator's verbatim words), their normalization and bounds, the PATCH tags routes, the stream wake-up, where tags show, tags from other servers, the Manager-token exclusion.
       commits: (this change)
-      approval: pending
+      approval: approved 2026-12-26 by ZK (q-20261225T160304-4e9da7: AFB-REQ8 as written)
     - spec: specs/Inbox-Prioritization.md
       sections: Searching the inbox
       summary: The search grammar (quotes with `\"` and `\\` escapes, the whitespace set) and matcher (whole-token `session:`) shared by server, CLI and WebUI; search-scoped Next/Back; where the WebUI keeps the search; tag changes forwarded for fleet items.
       commits: (this change)
-      approval: pending
+      approval: approved 2026-12-26 by ZK (q-20261225T160304-4e9da7: AFB-REQ8 and WINBOX-REQ4 as written)
     - spec: specs/WebUI-PRD.md
       sections: WINBOX-REQ4; Input Required Modal
       summary: The operator's verbatim requirement for search, scoped Next/Back, and clickable tag and originating-session indicators; the design is in inbox-page.md.
       commits: (this change)
-      approval: pending
+      approval: approved 2026-12-26 by ZK (q-20261225T160304-4e9da7: WINBOX-REQ4 as written)
     - spec: specs/Design-System/WebUI/inbox-page.md
       sections: 3. Search, tags and the originating session
       summary: INBP-14..INBP-19 (the search field, Back/Next, the empty match, the pills and their first-match focus, live tags, the bell's list).
       commits: (this change)
-      approval: pending
+      approval: approved 2026-12-26 by ZK (q-20261225T160304-4e9da7: AFB-REQ8 and WINBOX-REQ4 as written)
     - spec: specs/REST-Service/API.md
       sections: Inbox; Feedback (create, list, tags routes); CLI/REST parity table
       summary: Tags on requests and inbox items, `q`/`tag`/`session` filters, PATCH tags routes (no-op, Manager-token 403, fleet forwarding, tags from other servers).
       commits: (this change)
-      approval: pending
+      approval: approved 2026-12-26 by ZK (q-20261225T160304-4e9da7: AFB-REQ8 and WINBOX-REQ4 as written)
     - spec: specs/CLI/inbox.md
       sections: ah inbox list; ah inbox tag; ah inbox next / prev; parity table
       summary: The inbox CLI surface for tags and search; `--server` documented and `--hub` marked NOT IMPLEMENTED.
       commits: (this change)
-      approval: pending
+      approval: approved 2026-12-26 by ZK (q-20261225T160304-4e9da7: AFB-REQ8 and WINBOX-REQ4 as written)
     - spec: specs/CLI/snapshot.md
       sections: ah feedback
       summary: `ah feedback tag` and `ah feedback list --tag`.
       commits: (this change)
-      approval: pending
+      approval: approved 2026-12-26 by ZK (q-20261225T160304-4e9da7: AFB-REQ8 as written)
 
 *** Verification
     #+begin_src yaml

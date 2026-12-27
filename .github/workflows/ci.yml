@@ -329,6 +329,10 @@ jobs:
       - name: Verify the install script is published only after its keys
         run: python3 tests/install_script_publish_order_contract.py
 
+      # A dry run can start from release/<version>.
+      - name: Verify the release tarballs are named from any release ref
+        run: python3 tests/release_tarball_names_contract.py
+
       # Release and distro-test steps on every runner their labels reach: `just`
       # with no C++ compiler, and python3 with or without nix (dry run 49976735281).
       - name: Verify release steps run on runners without c++ or nix
@@ -362,6 +366,9 @@ jobs:
 
       - name: Verify the Windows updater's publication and package guard
         run: just test-windows-updates
+
+      - name: Verify the published install steps use the keys the repositories serve
+        run: just test-published-key-routes
 
       - name: Verify the public pages name only install routes that exist
         run: just test-public-pages-stale-routes
@@ -405,6 +412,9 @@ jobs:
       - name: Verify notify keeps its FSEvents backend on macOS
         run: just test-notify-macos-backend-contract
 
+      - name: Verify the macOS CLI launcher finds the bundled ah through links
+        run: just test-macos-launcher-links
+
       - name: Verify the macOS release bundles the prebuilt codex and sets a time limit
         run: just test-macos-release-codex-contract
 
@@ -414,8 +424,19 @@ jobs:
       - name: Verify the fleet-pin signing workflow (PKG-AREQ9)
         run: just test-macos-fleet-signing-contract
 
+      # A Developer ID program claiming a restricted entitlement that no
+      # embedded profile authorizes is refused at launch; notarization and
+      # spctl accept it, so only this catches it before users do.
+      - name: Verify the released macOS app claims no unauthorized restricted entitlement
+        run: python3 tests/macos_release_entitlements_contract_test.py
+
       - name: Verify the emergency lane's device gate (PKG-AREQ8 item 3)
         run: just test-macos-dev-profile-device-gate
+
+      # The release signs every Electron helper with V8's JIT entitlements;
+      # without them each renderer dies at start under the hardened runtime.
+      - name: Verify the release signs the Electron helpers with their entitlements
+        run: python3 tests/macos_release_helper_entitlements_contract_test.py
 
       - name: Verify the release gate and daily check workflow structure
         run: just test-public-channels-workflow-contract

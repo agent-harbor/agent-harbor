@@ -3403,13 +3403,13 @@ _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)
   `budget_approval_required`, `security_approval`, `areq_approval`,
   `interactive_command`, `call_verdict` or `unreviewed_note`. A blocked question carries its text as
   `question`; an approval request its step's summary.
-- ☐ `tags` (AFB-REQ8, proposed 2026-12-23): the tags of the feedback request
+- ☐ `tags` (AFB-REQ8, approved 2026-12-26): the tags of the feedback request
   behind the item, on an `async_feedback` item and on a `blocked_question` whose
   `requestId` names a feedback request; omitted when empty. The item's
   originating session is its `session` (`id`, `title`, `handle`, `label`), or
   `taskId` and `taskTitle` on an item no session raised. A tag change wakes the
   inbox stream (`rank`).
-- ☐ Search (WINBOX-REQ4, proposed 2026-12-23): `?q=<query>` keeps only the
+- ☐ Search (WINBOX-REQ4, approved 2026-12-26): `?q=<query>` keeps only the
   items matching the inbox search grammar
   ([Inbox-Prioritization.md § Searching the inbox](../Inbox-Prioritization.md#searching-the-inbox));
   `?tag=<tag>` adds the term `tag:<tag>` and `?session=<name>` the term
@@ -3610,6 +3610,23 @@ _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)
   the consent boundary or the held rule did not carry out, records none.
   The record goes with the item: a session's next wait is a new item, with
   none.
+- `enhancement` (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._ When it is present:
+  _Approved 2026-12-20 by ZK (q-20261220T221920-51d647)_;
+  [Manager-Agent.md → Enhancing a question before it is presented](../Manager-Agent.md#enhancing-a-question-before-it-is-presented)):
+  the Manager's enhancement of the question, present once a Manager fork started to
+  enhance it before presenting it, with the fields `state` (`studying`, `refining` or
+  `ready`), `bundle` (a `DecisionBundle` or `null`), `forkSessionId`, `rounds`,
+  `holdUntil`, `since` and `updatedAt`. `studying` is set when the fork starts the
+  enhancement, `refining` and `ready` by the bundle's verdict, and `rounds` counts the
+  `refine` verdicts. An item the Manager answers without presenting it has no record. An
+  item whose notification is held while the Manager prepares it is listed all the same;
+  `holdUntil` is when the hold ends at the latest (by the item's `effectivePriority` and
+  `manager.notification-hold`), recomputed when that priority changes, and `null` once
+  the notification is sent or for an item that is not held. While `state` is `studying`
+  or `refining`, a client shows the "Manager preparing" indicator and labels `bundle`
+  partial (_Approved 2026-12-17 by ZK (manager ask and the Secretary)._ for the
+  indicator, the partial bundle and the urgency-scaled hold; the indicator's label:
+  _Approved 2026-12-18 by ZK (manager ask and the Secretary)._). The record goes with the item, as `managerDisposition` does.
 - `lastMessage` (2026-12-04, the inbox page's ended-turn card in
   WebUI-PRD.md; filled since 2026-12-05): on an `ended_turn` item, the
   agent's last message of the turn (its thinking left out), kept to 2000
@@ -3929,6 +3946,30 @@ _Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, sto
   session, over the daemon's fleet connection, and that server's answer or
   refusal is relayed. In both cases the relaying server cancels its own
   scheduler's evaluation of the item after the owner answered.
+
+#### Attach the Manager's bundle to an item
+
+_Approved 2026-12-18 by ZK (manager ask and the Secretary)._
+([Manager-Agent.md → Enhancing a question before it is presented](../Manager-Agent.md#enhancing-a-question-before-it-is-presented);
+`ah agent bundle`).
+
+- `PUT /api/v1/inbox/items/{itemId}/enhancement`, body
+  `{"bundle": DecisionBundle}` (§ Manager Conversations, `Turn`).
+- `200 OK` with the item's `enhancement` record. The bundle replaces any earlier
+  one; `verdict: ready` sets `ready`, and the held notification is released when the
+  Manager presents the item (its draft, reframe or pass-on); `refine` sets
+  `refining`. `400` for a malformed bundle, and for `refine` on an item with no
+  revisable feedback request (a held question). `404` when the item is not waiting.
+  `409` when the operator holds the item (the user's send or `stop-manager`): the
+  operator's answer ends the Manager's work on it.
+- Who may call: a Manager's token, while the item's claim is held for that
+  Manager's evaluation (§ Claim an inbox item); the route is on the Manager
+  token's allowlist and needs no consent from the item's session. Every other
+  credential is `403`.
+- The `refine` comment to the asker is a separate call,
+  `POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/comments`
+  ([Agent-Feedback.md → Comments and in-place revisions](../Agent-Feedback.md#comments-and-in-place-revisions)),
+  which the server records with author `manager` for a Manager's token.
 
 <a id="deliver-a-manager-decision"></a>
 
@@ -5534,6 +5575,7 @@ them identically:
 
   Optional request headers:
   - `X-AH-Frame-Count`: integer count of frames in this batch. Used as a sanity check; the server may reject mismatched batches with `400 Bad Request`.
+  - `X-AH-Recording-Segment`: the segment of a live, direct or continuation session's recording the batch belongs to (decimal `u32`, from 1; [Auto-Daemonization.md § AHR streaming upstream](../Auto-Daemonization.md#ahr-streaming-upstream) item 3 has the segment model). Absent means segment 1. An append to segment `n + 1` when segment `n` is finalized opens it; an append to a finalized segment, or to a segment more than one past the last finalized one, is `409 Conflict` with `{"error": "recording segment finalized" | "recording segment out of order", "segment": <sent>, "open_segment": <the one the server takes>}`, and nothing is written. Sequence numbers run on across segments. A session under recording generations has one segment and ignores the header.
   - `X-AH-Recording-Generation`: required for a session whose recording only its origin uploads, under recording generations (`sessions.recording_generation` set, [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow) "Session properties"; today an _imported_ session, `POST /api/v1/sessions/import` below), ignored for any other (live, direct and continuation sessions): the `recording_generation` of the registration the upload belongs to. Without it the append is `400`; naming another generation than the stored one (an upload a re-import superseded) it is `409 Conflict` with `{"error": "stale recording generation", "recording_generation": <stored>, "received_recording_generation": <sent>}`, and nothing is written. The client registers again. [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow), "Recording generation", has the serialization with the re-import's truncation.
 
   Earlier drafts of this endpoint accepted a JSON body with `frames` (base64-encoded) and `lastEventSeq` fields. That encoding has been retired in favor of the raw binary upload because (a) AHR frames are already a binary format on disk, so base64 inflates the upload by ~33% with no benefit, and (b) the JSON envelope forces both leader and server to allocate the entire batch in memory before parsing. Servers MAY accept the legacy JSON body indefinitely for backward compatibility — when received, it MUST behave identically to a binary upload of the decoded `frames` bytes with `lastEventSeq` moved into the `X-AH-Last-Event-Seq` header.
@@ -5550,13 +5592,17 @@ them identically:
 
 - `POST /api/v1/sessions/{id}/recording/finalize`
 
-  Marks the end of the recording stream and writes an `events.finalized` sidecar so consumers know the file is complete. Idempotent.
+  Marks the end of a recording segment, or of the whole recording, and writes an `events.finalized` sidecar for the latter so consumers know the file is complete. Idempotent.
 
   Request:
 
   ```json
-  { "finalEventSeq": 4287 }
+  { "finalEventSeq": 4287, "end": "segment" }
   ```
+
+  `end` is `"segment"` (a run of the session ended and the session continues under the same id: the segment named by `X-AH-Recording-Segment`, as on `recording/append`, is finalized and the server takes the next one) or `"session"` (the session ended: its last segment and the recording are finalized). Absent means `"session"`. After a `"session"` finalize every append is `409` with `"recording segment finalized"`.
+
+  A resuming run whose predecessor left segment `n` open (a crash) first sends `{"finalEventSeq": <acknowledged_seq>, "end": "segment"}` with `X-AH-Recording-Segment: n`, which finalizes it at the server's acknowledged sequence, then appends to `n + 1`.
 
   Response `200 OK`:
 
@@ -8367,6 +8413,9 @@ router is refused until it is listed. The allowlist
   the Manager session's id and only on an item whose session consented to its act
   (_Approved 2026-12-06 by ZK (Manager session's own claim)._;
   [Claim an inbox item → A Manager session's own claim](#a-manager-sessions-own-claim)).
+- _Approved 2026-12-18 by ZK (manager ask and the Secretary)._ The Manager's bundle,
+  `PUT /inbox/items/{itemId}/enhancement`, with no consent check (§ Attach the Manager's
+  bundle to an item).
 
 A JSON answer to a Manager token has every `apiKey` and `api_key` field replaced with
 `[redacted]` (an LLM provider key a launch carried is otherwise returned by the session
@@ -8424,8 +8473,11 @@ Body (optional): `{ "reason"?: string }`. `200 AreqEntry` with
 {
   "id": "conv_01JD2X...",
   "title": "requirement ledger in the TUI",
-  "origin": "operator" | "event" | "schedule" | "split",
+  "origin": "operator" | "event" | "schedule" | "split" | "agent",
   "originReason": null,                 // free text from the Manager for event/schedule
+  "agent": "manager",                   // the journal-mode agent whose conversation this is: "manager" or a voice app's id
+  "askedBy": null,                      // origin = agent: { "sessionId"?, "label"? }, the asking session or a relayed label
+  "mandate": "answer",                  // "answer" | "enhance", fixed at creation
   "originEvent": null,                  // { kind, title, url?, at? } of an event origin (HOME-22)
   "splitFrom": null,                    // conversation id when origin = split
   "state": "active" | "settled" | "hidden",
@@ -8445,22 +8497,60 @@ Body (optional): `{ "reason"?: string }`. `200 AreqEntry` with
 }
 ```
 
+_Approved 2026-12-17 by ZK (manager ask and the Secretary)._ `origin: "agent"` and
+`askedBy`; _approved 2026-12-18 by ZK (manager ask and the Secretary)_: `agent` and `mandate`
+([Manager-Agent.md → Questions from the command line](../Manager-Agent.md#questions-from-the-command-line-ah-manager-ask)).
+`agent` names the agent operated in journal mode that the conversation belongs to: the
+routes below serve the conversations of every such agent, and the Manager's are those
+with `"agent": "manager"`. An `agent` conversation is the asking agent's
+(_Approved 2026-12-17 by ZK (mgr-ask ruling 1: an agent's thread is the asking agent's conversation)._):
+it is never announced in the main conversation and makes no inbox item for being started.
+Its Manager turns wait on the asker, so their ending makes none either.
+
 ###### `Turn`
 
 ```text
 {
   "seq": 3,                              // 1-based, dense per conversation
-  "author": "operator" | "manager" | "system",
+  "author": "operator" | "manager" | "system" | "agent",
   "text": "Markdown",
   "at": "...",
-  "forkSessionId": null                  // the event fork that served a manager turn
+  "forkSessionId": null,                 // the event fork that served a manager turn
+  "bundle": null                         // a manager turn of an enhance conversation: its DecisionBundle
 }
 ```
+
+_Approved 2026-12-17 by ZK (manager ask and the Secretary)._ `author: "agent"` is the
+asker's turn in an `agent` conversation. It starts no distillation session (FM-REQ28
+reads the operator's turns only). _Approved 2026-12-18 by ZK (manager ask and the Secretary)._ `bundle`, a `DecisionBundle`
+([Manager-Agent.md → The decision bundle](../Manager-Agent.md#the-decision-bundle)):
+
+```text
+{
+  "verdict": "ready" | "refine",
+  "links": [ { "target": "specs/Inbox-Prioritization.md#next-item-selector", "label": "Next-item selector", "why": "owns the order" } ],
+  "situation": "a few lines, soft limit manager.situation-limit (default 1200 characters): who and what the decision affects, what each option does",
+  "gaps": [ "string" ],
+  "requests": [ "string" ]               // verdict = refine: what the asker must add or change
+}
+```
+
+A bundle with any other field is `400`. The `situation` limit is soft
+(_Approved 2026-12-17 by ZK (manager ask and the Secretary)._): a `situation` longer than
+`manager.situation-limit` (default 1200 characters; a workspace configuration value,
+[Configuration.md → `[manager]` Section](../Configuration.md#manager-section)) is
+stored whole, and the answer that accepted it (`201 Turn`, or the `200` of
+`PUT /inbox/items/{itemId}/enhancement`) carries
+`"warnings": [{"code": "situation_over_limit", "limit": 1200, "length": 1534}]`. An
+answer with no warning has no `warnings` field.
 
 ###### `GET /api/v1/manager/conversations`
 
 Query: `state=active|settled|hidden|all` (default: what the tree shows =
-active + settled that are not yet hidden). `200`:
+active + settled that are not yet hidden). _Approved 2026-12-18 by ZK (manager ask and the Secretary)._
+`agent=<name>` lists that journal-mode agent's conversations (default `manager`),
+`origin=agent` lists `agent` conversations, which are left out otherwise, and `askedBy=<sessionId>` lists the conversations that
+session asked. `200`:
 
 ```text
 {
@@ -8478,6 +8568,47 @@ chars). The Manager (`ah agent conversation start`) sends `origin` and its
 first message becomes a `manager` turn. `201` `Conversation` (=
 `ConversationSummary` + `"turns": [Turn]`). `400` when `origin = split` without
 `splitFrom`, or `splitFrom` unknown.
+
+_Approved 2026-12-17 by ZK (manager ask and the Secretary)_ (`ah manager ask`,
+FM-REQ57), except the points marked ☐ pending. The body also takes
+`"agent"?: string`, `"mandate"?: "answer"|"enhance"` (default `answer`; the value `enhance`: _Approved 2026-12-18 by ZK (manager ask and the Secretary)._) and
+`"asker"?: string` (_approved 2026-12-18 by ZK (manager ask and the Secretary)_).
+
+- **Which agent** (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._). `agent` (default `manager`) names the journal-mode agent
+  the conversation belongs to: `manager`, or a journal-mode voice app's `[[voice_apps]]`
+  `id`. The ACP facade offers each of these agents as its own agent
+  ([ACP.md → The Manager's conversations as ACP sessions](../ACP.md#the-managers-conversations-as-acp-sessions)).
+  `404 {"code": "unknown_agent"}` when the server operates no agent by that name,
+  `400 {"code": "not_journal_mode"}` for an agent operated in `session` mode, and `400`
+  for `mandate: "enhance"` with an agent other than the Manager. Every later route
+  takes the conversation id alone.
+- **A session asks.** A session capability token (`AhSessionToken`) may create a
+  conversation. The server sets `origin: "agent"` and `askedBy.sessionId` to the
+  token's session, whatever the body says, and the message is an `agent` turn. With
+  that token the session may read the conversations it asked (`GET` the conversation,
+  `turns` and `events`) and add `agent` turns to them; every other conversation is
+  `404` to it, and the other conversation routes are `403`.
+- **A user relays an agent's question** (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._). With a user credential, `asker` sets
+  `origin: "agent"` and `askedBy.label`, and the message is an `agent` turn.
+  `asker` with a session token is `400`.
+- _Approved 2026-12-18 by ZK (manager ask and the Secretary)._ A Manager's token may not create an `agent` conversation (`403`,
+  `asker` or not).
+- **Forwarded to the hub.** _Approved 2026-12-18 by ZK (manager ask and the Secretary)._
+  The hub's Manager answers the questions of the sessions on every executor of the hub,
+  a hub it cannot reach is `502` (`hub_unreachable`, CLI exit 5), and a session the hub
+  does not know, or a server connected to no hub, is answered by that server's own
+  Manager
+  ([Manager-Agent.md → Questions from the command line](../Manager-Agent.md#questions-from-the-command-line-ah-manager-ask),
+  "Which Manager"). ☐ Pending (how the call crosses): a daemon forwards the conversation
+  calls a session token makes on its session listener (this route, `GET` the
+  conversation, `turns` and `events`), for a session the hub placed or that is
+  registered with the hub, to the same route on the hub over its fleet connection, as a
+  server-to-server call with the fleet-connection credential, the way the scheduler's
+  decisions and a relayed prompt travel (§ Claim an inbox item), and streams the hub's
+  answer back. The forwarded call names the asking session; the hub sets
+  `askedBy.sessionId` from that name only for a session on the forwarding executor and
+  refuses any other with `403`. The conversation lives on the hub under the hub's id. A
+  user's create is not forwarded: the user names a hub with `ah manager ask --hub`.
 
 ###### `GET /api/v1/manager/conversations/{id}` → `200 Conversation` (all turns), `404`
 
@@ -8551,13 +8682,19 @@ delivered, and none twice. The same stream is served at
 ###### `POST /api/v1/manager/conversations/{id}/turns`
 
 Body: `{ "text": string, "author"?: "operator"|"manager", "forkSessionId"?: string }`.
-The WebUI sends only `text` (an operator turn). The Manager's
+The WebUI sends only `text` (an operator turn). _Approved 2026-12-17 by ZK (manager ask
+and the Secretary)._ In an `agent` conversation a turn without `author: "manager"` is an
+`agent` turn, and a session token adds only `agent` turns to the conversations it asked
+(`403` for `author: "manager"`). _Approved 2026-12-18 by ZK (manager ask and the Secretary)._
+`"bundle"?: DecisionBundle` comes with a `manager` turn of an `enhance` conversation,
+which requires it (`400` without it, and `400` for a bundle elsewhere). The Manager's
 `ah agent conversation` sends `author: "manager"` and its fork's session id. `201 Turn`. A turn in a settled or hidden conversation
 makes it `active` again (FM-REQ46). The turn router decides where an
 operator turn goes
 ([Manager-Agent.md → The turn router](../Manager-Agent.md#the-turn-router);
 FM-REQ27, FM-REQ47). Within `conversation-stickiness-secs` it goes to the
-conversation's own session. Once the conversation has gone quiet, it goes to a
+conversation's own session, while the journal items recorded since that session's seed stay
+under `conversation-stickiness-journal-tokens`. _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._ Once the conversation has gone quiet, it goes to a
 fresh fork from the latest journal, whose kick-off prompt names the conversation
 and its history (the template is
 `ah-lib/agents/manager/Conversation-Kickoff.md`). When the server runs no
@@ -11264,18 +11401,18 @@ approval: pending (operator decision 2026-12-04, relayed by fm-mgr: sandboxed ca
   `address-template`) answers every route `404 inbound-mailboxes-not-configured`. Store failures
   are `503 login-mailbox-unavailable` with `Retry-After`.
 
-  | Method and path                                               | Body                     | Success                                                                            | Refusals                                                                                                                     |
-  | ------------------------------------------------------------- | ------------------------ | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-  | `POST /login-mailboxes`                                       | `{account, slug?}`       | `201 {account, slug, address, registeredAt}`                                       | `400 invalid-account`, `invalid-slug`, `slug-too-long`, `invalid-request`; `409 login-mailbox-exists`, `login-mailbox-limit` |
-  | `GET /login-mailboxes`                                        | —                        | `200 [{account, slug, registeredAt, rotatedAt, pendingLogin}]`                     |                                                                                                                              |
-  | `GET /login-mailboxes/{account}`                              | —                        | `200` (one item)                                                                   | `404 login-mailbox-not-found`                                                                                                |
-  | `POST /login-mailboxes/{account}/rotate`                      | —                        | `200 {account, slug, address, registeredAt}`                                       | `404`                                                                                                                        |
-  | `DELETE /login-mailboxes/{account}`                           | —                        | `204`                                                                              | `404`                                                                                                                        |
-  | `POST /login-mailboxes/{account}/pending-logins`              | `{profile, ttlSeconds?}` | `201 {nonce, profile, senderDomains, expiresAt}`                                   | `400 unknown-sender-profile`, `invalid-ttl` (60-900, default 300), `invalid-request`; `404`                                  |
-  | `POST /login-mailboxes/{account}/pending-logins/{nonce}/take` | —                        | `200 {nonce, senderDomain, link?, code?, consumedAt}`; `204` while nothing is held | `410 pending-login-gone`; `503 login-mail-key-mismatch`; `404`                                                               |
-  | `DELETE /login-mailboxes/{account}/pending-logins/{nonce}`    | —                        | `204`                                                                              | `410 pending-login-gone`; `404`                                                                                              |
-  | `GET /login-mailboxes/{account}/arrivals?since=`              | —                        | `200 [{arrivedAt, senderDomain, authenticated, outcome}]` (metadata only)          | `400 invalid-request` (`since` not RFC 3339); `404`                                                                          |
-  | `POST /login-mailboxes/{account}/activate`                    | the verification record  | `200` (the mailbox, `channelState: active`)                                        | `400 verification-incomplete`, `confirmation-domain-refused`; `409 verification-failed`, `login-mailbox-active`; `404`       |
+  | Method and path                                               | Body                     | Success                                                                                                                                                                                                                                                           | Refusals                                                                                                                     |
+  | ------------------------------------------------------------- | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+  | `POST /login-mailboxes`                                       | `{account, slug?}`       | `201 {account, slug, address, registeredAt}`                                                                                                                                                                                                                      | `400 invalid-account`, `invalid-slug`, `slug-too-long`, `invalid-request`; `409 login-mailbox-exists`, `login-mailbox-limit` |
+  | `GET /login-mailboxes`                                        | —                        | `200 [{account, slug, registeredAt, rotatedAt, pendingLogin}]`                                                                                                                                                                                                    |                                                                                                                              |
+  | `GET /login-mailboxes/{account}`                              | —                        | `200` (one item)                                                                                                                                                                                                                                                  | `404 login-mailbox-not-found`                                                                                                |
+  | `POST /login-mailboxes/{account}/rotate`                      | —                        | `200 {account, slug, address, registeredAt}`                                                                                                                                                                                                                      | `404`                                                                                                                        |
+  | `DELETE /login-mailboxes/{account}`                           | —                        | `204`                                                                                                                                                                                                                                                             | `404`                                                                                                                        |
+  | `POST /login-mailboxes/{account}/pending-logins`              | `{profile, ttlSeconds?}` | `201 {nonce, profile, senderDomains, expiresAt}`                                                                                                                                                                                                                  | `400 unknown-sender-profile`, `invalid-ttl` (60-900, default 300), `invalid-request`; `404`                                  |
+  | `POST /login-mailboxes/{account}/pending-logins/{nonce}/take` | —                        | `200 {nonce, senderDomain, link?, code?, consumedAt}`; on the hosted platform `200 {nonce, senderDomain, sealedMail, consumedAt}`, where `sealedMail` is the held mail sealed to the owner's public key and `link`/`code` are absent; `204` while nothing is held | `410 pending-login-gone`; `503 login-mail-key-mismatch`; `404`                                                               |
+  | `DELETE /login-mailboxes/{account}/pending-logins/{nonce}`    | —                        | `204`                                                                                                                                                                                                                                                             | `410 pending-login-gone`; `404`                                                                                              |
+  | `GET /login-mailboxes/{account}/arrivals?since=`              | —                        | `200 [{arrivedAt, senderDomain, authenticated, outcome}]` (metadata only)                                                                                                                                                                                         | `400 invalid-request` (`since` not RFC 3339); `404`                                                                          |
+  | `POST /login-mailboxes/{account}/activate`                    | the verification record  | `200` (the mailbox, `channelState: active`)                                                                                                                                                                                                                       | `400 verification-incomplete`, `confirmation-domain-refused`; `409 verification-failed`, `login-mailbox-active`; `404`       |
 
   The address appears only in the setup and rotate answers (the server keeps only its token's
   SHA-256); the link or code only in the take answer, which consumes the login. Setup is capped
@@ -11468,7 +11605,10 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   field over its bound (`requestId`,
   `role`, `source`, `model`, `account` and `providerHost` at most 256 bytes;
   `windowHeaders` a JSON object of at most 64 string values in 8 KiB;
-  `usage.raw_provider_usage_json` at most 16 KiB; the record at most 32 KiB). The
+  `usage.raw_provider_usage_json` at most 16 KiB; the record at most 32 KiB). A
+  producer reduces a record to these bounds instead of losing it, and marks what it
+  reduced ([LLM-Request-Capture.md LRC-REQ1](../LLM-Request-Capture.md#lrc-req1),
+  "Records within the hub's bounds"). The
   proxy posts them when it verifies tokens with this server
   (`--token-verifier server:URL`)
   ([LLM-Request-Capture.md LRC-REQ1](../LLM-Request-Capture.md#lrc-req1)).

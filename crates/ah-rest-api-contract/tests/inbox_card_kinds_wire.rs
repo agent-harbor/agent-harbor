@@ -41,7 +41,8 @@ fn item(kind: &str, extra: Value) -> Value {
         "effectivePriority": "normal",
         "position": 1,
         "explanation": "waiting since 12:00",
-        "enteredAt": "2026-12-04T12:00:00Z"
+        "enteredAt": "2026-12-04T12:00:00Z",
+        "blockingLive": false
     });
     for (key, value) in extra.as_object().expect("an object") {
         item[key] = value.clone();

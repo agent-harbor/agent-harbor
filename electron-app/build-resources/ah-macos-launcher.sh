@@ -24,7 +24,36 @@ if [ -f "${store}/current.json" ]; then
   fi
 fi
 
-resources_dir="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+# The bundle is found from this file's own place, so follow $0 through every
+# symbolic link first: the Homebrew cask links `ah` to this file, and a link
+# may be relative or point to another link. `readlink` without -f, which older
+# macOS lacks; at most 32 links, as a cycle has no end. A bare name is a file
+# in the current folder when there is one, as the shell opened it, and
+# otherwise the one found on PATH.
+self="$0"
+case "${self}" in
+*/*) ;;
+*)
+  if [ ! -e "${self}" ]; then
+    self="$(command -v -- "${self}")" || self="$0"
+  fi
+  ;;
+esac
+links=0
+while [ -L "${self}" ]; do
+  links=$((links + 1))
+  if [ "${links}" -gt 32 ]; then
+    printf 'agent-harbor launcher: too many symbolic links from %s\n' "$0" >&2
+    exit 127
+  fi
+  target="$(readlink -- "${self}")"
+  case "${target}" in
+  /*) self="${target}" ;;
+  *) self="$(dirname -- "${self}")/${target}" ;;
+  esac
+done
+
+resources_dir="$(CDPATH= cd -P -- "$(dirname -- "${self}")/.." && pwd)"
 if [ -x "${resources_dir}/cli/ah" ]; then
   exec "${resources_dir}/cli/ah" "$@"
 fi

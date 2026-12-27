@@ -89,26 +89,21 @@ fn test_ull_backtest_reproduces_the_recorded_baseline() {
         "every visited window was observed for the minimum"
     );
 
-    // The detector's split of the baseline's 40 limited windows: 39 limited
-    // and 1 unknown. acct-011 has a limit recorded but its last reading is 54
-    // hours before its end; the detector applies the six-hour freshness rule
-    // (LOSS-AREQ1, LOSS-INV1) before the limit check, so it reports `unknown`
-    // where the baseline says limited. Neither is a loss, so ULL is unchanged.
-    // Decided by the manager 2026-11-16: the spec settles it (LOSS-T-3,
-    // LOSS-INV1: no reading in the last six hours is unknown regardless of a
-    // recorded limit), so the detector stays as is and the two counts are
-    // pinned separately: the recording's 40 above, the detector's 39 + 1 here.
+    // The detector's limited windows are the baseline's 40. One of them,
+    // acct-011, was last read 54 hours before its end: a recorded limit holds to
+    // the end without a fresh reading (LOSS-AREQ1, LD-12), so no window of the
+    // recording is unknown.
     let count = |outcome| report.windows.iter().filter(|w| w.ended.outcome == outcome).count();
-    assert_eq!(count(Outcome::Limited), 39, "detector: limited");
-    assert_eq!(count(Outcome::Unknown), 1, "detector: unknown (acct-011)");
+    assert_eq!(count(Outcome::Limited), 40, "detector: limited");
+    assert_eq!(count(Outcome::Unknown), 0, "detector: unknown");
     assert_eq!(
-        count(Outcome::Limited) + count(Outcome::Unknown),
+        count(Outcome::Limited),
         recorded.full_and_limited,
-        "the 39 + 1 are the baseline's 40 limited windows"
+        "the detector's limited windows are the baseline's"
     );
-    let unknown: Vec<_> =
-        report.windows.iter().filter(|w| w.ended.outcome == Outcome::Unknown).collect();
-    assert_eq!(unknown[0].ended.account, "acct-011");
+    let early: Vec<_> = report.windows.iter().filter(|w| w.ended.account == "acct-011").collect();
+    assert_eq!(early.len(), 1);
+    assert_eq!(early[0].ended.outcome, Outcome::Limited, "acct-011");
 
     // 4 loss windows at the 5% threshold, shares 0.31, 0.22, 0.15, 0.08.
     assert_eq!(counts.loss, 4, "loss windows at the 5% threshold");

@@ -6,7 +6,7 @@
 * Document
   :PROPERTIES:
   :spec: Durable-Execution-State-and-HA.md
-  :next_steps: Land the round-3 durability/HA hardening set — composite (cell_id, shard_id) fencing schema + ha_schema_fencing_invariant (M12), safe_for_crash_recovery admission (M13), deployment-mode matrix + CAS-on-shards.epoch (M14), durable shard_retirements (M15), SafetyDescriptorStore (M16), and the hosted event-spool numeric profile + inventory_leases ownership axis (M17).
+  :next_steps: Land the round-3 durability/HA hardening set — composite (cell_id, shard_id) fencing schema + ha_schema_fencing_invariant (M12), safe_for_crash_recovery admission (M13), deployment-mode matrix + row-version CAS (M14), durable shard_retirements (M15), SafetyDescriptorStore (M16), and the hosted event-spool numeric profile + inventory_leases ownership axis (M17).
   :last_updated: 2026-09-30
   :current_milestone: M12
   :END:
@@ -354,9 +354,13 @@
       `current_epoch` fence + the executor's per-key accepted-epoch store);
       `org_id` is scoping only.
     - [X] **First-release model = DB-claimed workflows + optimistic
-      concurrency**: a compare-and-swap on the row `version`/`shard_epoch`
-      (`ShardStore::cas_bump_epoch`, `crates/ah-local-db/src/shards.rs`) lets
-      exactly one concurrent transition win — no long-lived owner lease. The
+      concurrency**: a compare-and-swap lets exactly one concurrent
+      transition win — no long-lived owner lease
+      (`ShardStore::cas_bump_epoch`, `crates/ah-local-db/src/shards.rs`, the
+      CAS on `shards.epoch`). Per the spec's "Versions and epochs", an API
+      mutation compares the row's own `version` and `shards.epoch` moves only
+      with ownership; the row-version CAS and the per-session command
+      sequence are open in the record named under Verification. The
       operations worker claims `operations` rows via `FOR UPDATE SKIP LOCKED`
       on PostgreSQL / an atomic conditional `UPDATE` on SQLite
       (`OperationsStore::claim_next`).
@@ -457,7 +461,7 @@
       file: crates/ah-cli/tests/durable_execution_m4.rs
       impl: epoch_is_compared_per_shard_not_globally in crates/ah-cli/tests/durable_execution_m4.rs
     - test_name: db_claimed_workflow_optimistic_cas_rejects_conflict
-      description: two replicas concurrently transition the same session workflow; the compare-and-swap on row version/epoch lets exactly one win, with no long-lived owner lease involved.
+      description: two replicas concurrently transition the same session workflow; the compare-and-swap lets exactly one win, with no long-lived owner lease involved. It exercises the CAS on shards.epoch; the row-version CAS of "Versions and epochs" and its tests are planned in issues/2026-11-29-the-first-hosted-release-makes-one-shards-epoch-both-the-cas-version-of-every-mutation-and-the-executors-fencing-epoch.org.
       status: passing
       file: crates/ah-cli/tests/durable_execution_m4.rs
       impl: db_claimed_workflow_optimistic_cas_rejects_conflict in crates/ah-cli/tests/durable_execution_m4.rs
@@ -1331,7 +1335,7 @@
       description: a non-billable/best-effort lease kind is admitted onto a safe_for_crash_recovery=false adapter because an undiscoverable orphan cannot cost money.
       status: pending
 
-** M14: Deployment-mode ownership matrix + CAS-on-shards.epoch correctness
+** M14: Deployment-mode ownership matrix + row-version CAS correctness
    :PROPERTIES:
    :status: planned
    :executor: hub-ha-replica (via FHA-M8, 2026-12-01)
@@ -1341,9 +1345,10 @@
 
    Make the three write models — single-node, db-claimed active-active, and
    actor-owned shard — an explicit, testable matrix over the SAME schema and
-   fencing tuple, and prove the first hosted release's correctness comes from an
-   optimistic **compare-and-swap on `shards.epoch`** (the CAS version IS the
-   epoch), not from a single-writer owner lease. The single-writer owner-lease
+   fencing tuple, and prove the first hosted release's correctness comes from
+   an optimistic **compare-and-swap on the row's own `version`**
+   (`shards.epoch` advances only when ownership moves; spec § 4 "Versions and
+   epochs (first release)"), not from a single-writer owner lease. The single-writer owner-lease
    path is removed from the first-release launch surface (it returns only with
    the load-triggered actor model).
 
@@ -1359,9 +1364,10 @@
       actor-owned (load-triggered); exactly one write model is active per
       deployment and the columns/fencing tuple never change between them.
     - [ ] db-claimed active-active writes are serialized by optimistic CAS on
-      `shards.epoch`: any API replica may transactionally mutate a session
-      workflow, conflicting transitions are prevented by the CAS (no long-lived
-      owner lease), and the epoch bump IS the CAS version.
+      the row's own `version`: any API replica may transactionally mutate a
+      session workflow, conflicting transitions are prevented by the CAS (no
+      long-lived owner lease), and a workflow mutation never bumps
+      `shards.epoch`.
     - [ ] Remove the single-writer owner-lease path from the first-release launch
       surface: no shard-lease churn, owner lookups, or internal request proxying
       for ownership at launch; `OwnerRouter` stays implemented + tested but off
@@ -1370,8 +1376,8 @@
       clients across replicas; correctness is CAS, not sticky LB sessions.
 
 *** Verification
-    - test_name: db_claimed_cas_on_shard_epoch_serializes_concurrent_writers
-      description: two replicas concurrently transition the same session workflow; the CAS on shards.epoch lets exactly one win and bumps the epoch once, with no long-lived owner lease involved.
+    - test_name: db_claimed_cas_on_row_version_serializes_concurrent_writers
+      description: two replicas concurrently transition the same session workflow; the CAS on the row's version lets exactly one win, shards.epoch is unchanged, and no long-lived owner lease is involved.
       status: pending
     - test_name: deployment_mode_matrix_uses_one_schema_and_tuple
       description: single-node, db-claimed active-active, and actor-owned modes all operate over the identical shards schema and (cell_id, shard_id, shard_epoch) tuple with only the write model differing.

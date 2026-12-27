@@ -11,15 +11,15 @@
 	<key>com.apple.security.cs.allow-unsigned-executable-memory</key>
 	<true/>
 
-	<!-- FSKit filesystem module capability -->
-	<!-- Required to host the AgentHarborFSKitExtension -->
-	<key>com.apple.developer.fskit.fsmodule</key>
-	<true/>
-
-	<!-- System Extension installation permission -->
-	<!-- Allows the app to install/enable the FSKit extension -->
-	<key>com.apple.developer.system-extension.install</key>
-	<true/>
+	<!-- No com.apple.developer.* entitlement here. Those are restricted: a
+	     Developer ID program that claims one without an embedded provisioning
+	     profile authorizing it is refused at launch by AMFI, and the release
+	     embeds no host-app profile. The host app needs neither FSKit's nor
+	     the system-extension entitlement: fskit.fsmodule belongs to the
+	     extension alone (AgentHarborFSKitExtension.entitlements), and the
+	     extension is an ExtensionKit app extension in Contents/Extensions,
+	     never installed through OSSystemExtensionRequest.
+	     tests/macos_release_entitlements_contract_test.py pins this. -->
 
 	<!-- App Group for IPC with extension -->
 	<key>com.apple.security.application-groups</key>

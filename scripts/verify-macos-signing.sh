@@ -480,20 +480,31 @@ test_entitlements() {
   blue "Checking entitlements..."
 
   # Check host app entitlements
-  local host_entitlements
-  host_entitlements=$(codesign -d --entitlements - "$app_path" 2>&1 || true)
+  local host_entitlements host_codesign_ok=true
+  # --xml: without it codesign prints "[Key] ..." lines (macOS 12 and later).
+  host_entitlements=$(codesign -d --entitlements - --xml "$app_path" 2>&1) || host_codesign_ok=false
 
   if [[ $VERBOSE == true ]]; then
     echo "  Host app entitlements:"
     echo "$host_entitlements" | sed 's/^/        /'
   fi
 
-  # Check for system-extension.install entitlement (required for FSKit host)
-  if echo "$host_entitlements" | grep -q "com.apple.developer.system-extension.install"; then
-    pass "Host app has system-extension.install entitlement"
+  # The host app claims no restricted entitlement (com.apple.developer.*,
+  # keychain-access-groups, com.apple.application-identifier): it
+  # needs none, and macOS refuses to launch a Developer ID program claiming one
+  # that no embedded profile authorizes (tests/macos_release_entitlements_contract_test.py).
+  if [[ $host_codesign_ok != true ]]; then
+    fail "Host app entitlements readable" "codesign -d --entitlements failed: $host_entitlements"
+  elif grep -q -E '<key>(com\.apple\.developer\.[^<]*|keychain-access-groups|com\.apple\.application-identifier)</key>' <<<"$host_entitlements"; then
+    if [[ -f "$app_path/Contents/embedded.provisionprofile" ]]; then
+      warn "Host app claims a restricted entitlement"
+      info "(it launches only if Contents/embedded.provisionprofile authorizes it; not checked here)"
+    else
+      fail "Host app claims no restricted entitlement without a profile" \
+        "it claims a restricted entitlement and has no Contents/embedded.provisionprofile: macOS refuses to launch it"
+    fi
   else
-    warn "Host app missing system-extension.install entitlement"
-    info "(Required for production distribution with FSKit extension)"
+    pass "Host app claims no restricted entitlement"
   fi
 
   # Check extension entitlements
@@ -613,7 +624,9 @@ test_hardened_runtime() {
 
 # Test: verify_provisioning_profiles
 # Verifies that provisioning profiles are embedded (for production builds)
-# This check passes even without profiles (for development builds) but warns.
+# This check passes even without profiles (for development builds). It warns
+# about a missing extension profile; the host app needs none (test_entitlements
+# fails when the host claims a restricted entitlement without one).
 test_provisioning_profiles() {
   local app_path="$1"
   blue "Checking provisioning profiles..."
@@ -636,19 +649,9 @@ test_provisioning_profiles() {
       if [[ -n "$profile_name" ]]; then
         info "Profile name: $profile_name"
       fi
-
-      # Check if profile contains required entitlements
-      local profile_ents
-      profile_ents=$(security cms -D -i "$app_profile" 2>/dev/null || true)
-      if echo "$profile_ents" | grep -q "com.apple.developer.system-extension.install"; then
-        pass "Profile includes system-extension.install entitlement"
-      else
-        warn "Profile may be missing system-extension.install entitlement"
-      fi
     fi
   else
-    warn "No host app provisioning profile (Contents/embedded.provisionprofile)"
-    info "(Required for production distribution with restricted entitlements)"
+    info "No host app provisioning profile (not needed while the host app claims no restricted entitlement)"
   fi
 
   # Check extension provisioning profile

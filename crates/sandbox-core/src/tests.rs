@@ -882,6 +882,292 @@ fn test_sandbox_hides_agent_harbor_state() {
     }
 }
 
+/// The managed state root is hidden whole. With `AH_HOME` unset
+/// (the scratch environment unsets it), the default root `~/.agent-harbor`
+/// and a root the launcher names (`ProcessManager::with_agent_harbor_state_root`)
+/// each read as an empty directory, their sentinels gone. Negative controls:
+/// a file beside the named root and a file elsewhere in `HOME` stay readable,
+/// so an empty answer is the hiding, not an unreadable fixture. Vacuity guard:
+/// the probe ran (`cd=ok`), and the host still reads every sentinel.
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_hides_the_managed_state_root() {
+    let base =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sandbox-core-tests");
+    std::fs::create_dir_all(&base).expect("fixture base");
+    let base = base.canonicalize().expect("canonical fixture base");
+    let user_env = ScratchUserEnv::new();
+    let home = user_env.home().to_path_buf();
+    let default_root = home.join(".agent-harbor");
+    let fixture = tempfile::Builder::new().prefix("m").tempdir_in(&base).expect("fixture");
+    let named_root = fixture.path().join("named-root");
+    let beside = fixture.path().join("beside");
+    let control_dir = home.join("control");
+    let sentinel = |root: &std::path::Path| root.join("agents").join(".hidden-root-sentinel");
+    for (path, content) in [
+        (sentinel(&default_root), "DEFAULT-ROOT"),
+        (sentinel(&named_root), "NAMED-ROOT"),
+        (beside.join("visible.txt"), "BESIDE"),
+        (control_dir.join("visible.txt"), "CONTROL"),
+    ] {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("fixture dir");
+        std::fs::write(&path, content).expect("fixture file");
+    }
+    let out_dir = tempfile::Builder::new().prefix("o").tempdir_in(&base).expect("report dir");
+    let out = out_dir.path().join("report");
+    let script = format!(
+        r#"
+        {{
+        if cd '{base}'; then echo cd=ok; else echo cd=failed; fi
+        echo "default=$(cat '{default_sentinel}' 2>/dev/null)"
+        echo "default_ls=$(ls -A '{default_root}' 2>/dev/null | tr '\n' ,)"
+        echo "named=$(cat '{named_sentinel}' 2>/dev/null)"
+        echo "named_ls=$(ls -A '{named_root}' 2>/dev/null | tr '\n' ,)"
+        echo "beside=$(cat '{beside}' 2>/dev/null)"
+        echo "control=$(cat '{control}' 2>/dev/null)"
+        }} > '{out}' 2>&1
+        "#,
+        base = base.display(),
+        default_sentinel = sentinel(&default_root).display(),
+        default_root = default_root.display(),
+        named_sentinel = sentinel(&named_root).display(),
+        named_root = named_root.display(),
+        beside = beside.join("visible.txt").display(),
+        control = control_dir.join("visible.txt").display(),
+        out = out.display(),
+    );
+    let out_dir_str = out_dir.path().to_string_lossy().to_string();
+    let config = ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), script],
+        working_dir: None,
+        env: vec![],
+        tmpfs_size: None,
+        net_isolation: true,
+        allow_internet: false,
+        agentharborfs_overlay: None,
+        agentharborfs_interpose_runtime_dir: None,
+        allow_containers: false,
+        init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
+    };
+    let filesystem = sandbox_fs::FilesystemConfig {
+        readonly_paths: Vec::new(),
+        bind_mounts: vec![(out_dir_str.clone(), out_dir_str)],
+        working_dir: None,
+        overlay_paths: Vec::new(),
+        blacklist_paths: Vec::new(),
+        session_state_dir: None,
+        static_mode: false,
+        ipc_endpoint_dirs: Vec::new(),
+        readonly_bind_mounts: Vec::new(),
+        hidden_paths: Vec::new(),
+    };
+    let uid = nix::unistd::getuid().as_raw();
+    let gid = nix::unistd::getgid().as_raw();
+    let namespace_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: true,
+        ipc_ns: true,
+        net_ns: true,
+        time_ns: false,
+        uid_map: Some(format!("{uid} {uid} 1")),
+        gid_map: Some(format!("{gid} {gid} 1")),
+    };
+    ProcessManager::with_config(config)
+        .with_namespace_config(namespace_config)
+        .with_filesystem_config(filesystem)
+        .with_agent_harbor_state_root(Some(named_root.clone()))
+        .exec_as_pid1()
+        .unwrap_or_else(|e| panic!("the sandboxed probe failed to run: {e}"));
+
+    let report = std::fs::read_to_string(&out).unwrap_or_default();
+    let value = |key: &str| {
+        report
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{key}=")))
+            .map(str::to_string)
+    };
+    assert_eq!(
+        value("cd").as_deref(),
+        Some("ok"),
+        "vacuity: the probe ran:\n{report}"
+    );
+    let expected = [
+        ("default", ""),
+        ("default_ls", ""),
+        ("named", ""),
+        ("named_ls", ""),
+        ("beside", "BESIDE"),
+        ("control", "CONTROL"),
+    ];
+    let wrong: Vec<String> = expected
+        .iter()
+        .filter(|(key, want)| value(key).as_deref() != Some(*want))
+        .map(|(key, want)| format!("{key}: want {want:?}, got {:?}", value(key)))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "the managed state root is not hidden whole:\n- {}\nreport:\n{report}",
+        wrong.join("\n- ")
+    );
+    for (root, content) in [(&default_root, "DEFAULT-ROOT"), (&named_root, "NAMED-ROOT")] {
+        assert_eq!(
+            std::fs::read_to_string(sentinel(root)).expect("host read"),
+            content,
+            "the fixture is real on the host"
+        );
+    }
+}
+
+/// A managed state root the launch grants itself is not hidden whole; the
+/// directories of other agents and sessions in it (`MANAGED_AGENT_DIR_NAMES`)
+/// still are, and the agent's own home, granted on its own, stays readable.
+/// Vacuity guards: the probe ran, and files elsewhere in the root are
+/// readable, so the root was not hidden whole.
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_hides_agent_directories_of_a_granted_state_root() {
+    let base =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sandbox-core-tests");
+    std::fs::create_dir_all(&base).expect("fixture base");
+    let base = base.canonicalize().expect("canonical fixture base");
+    let user_env = ScratchUserEnv::new();
+    let home = user_env.home().to_path_buf();
+    let fixture = tempfile::Builder::new().prefix("g").tempdir_in(&base).expect("fixture");
+    let root = fixture.path().join("granted-root");
+    let own = root.join("agents").join("own");
+    let files = [
+        ("own", own.join("file"), "OWN"),
+        (
+            "other",
+            root.join("agents").join("other").join("file"),
+            "OTHER",
+        ),
+        (
+            "session",
+            root.join("agent-config").join("sessions").join("s").join("file"),
+            "SESSION",
+        ),
+        (
+            "projection",
+            root.join("host-home-credentials").join("p").join("file"),
+            "PROJECTION",
+        ),
+        ("beside", root.join("agent-config").join("file"), "BESIDE"),
+        ("plain", root.join("file"), "PLAIN"),
+        ("control", home.join("control").join("file"), "CONTROL"),
+    ];
+    for (_, path, content) in &files {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("fixture dir");
+        std::fs::write(path, content).expect("fixture file");
+    }
+    let out_dir = tempfile::Builder::new().prefix("o").tempdir_in(&base).expect("report dir");
+    let out = out_dir.path().join("report");
+    let reads: String = files
+        .iter()
+        .map(|(key, path, _)| format!("echo \"{key}=$(cat '{}' 2>/dev/null)\"\n", path.display()))
+        .collect();
+    let script = format!(
+        "{{\nif cd '{}'; then echo cd=ok; else echo cd=failed; fi\n{reads}}} > '{}' 2>&1\n",
+        base.display(),
+        out.display(),
+    );
+    let out_dir_str = out_dir.path().to_string_lossy().to_string();
+    let config = ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), script],
+        working_dir: None,
+        env: vec![],
+        tmpfs_size: None,
+        net_isolation: true,
+        allow_internet: false,
+        agentharborfs_overlay: None,
+        agentharborfs_interpose_runtime_dir: None,
+        allow_containers: false,
+        init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
+    };
+    let filesystem = sandbox_fs::FilesystemConfig {
+        readonly_paths: Vec::new(),
+        bind_mounts: [
+            out_dir_str,
+            root.display().to_string(),
+            own.display().to_string(),
+        ]
+        .into_iter()
+        .map(|path| (path.clone(), path))
+        .collect(),
+        working_dir: None,
+        overlay_paths: Vec::new(),
+        blacklist_paths: Vec::new(),
+        session_state_dir: None,
+        static_mode: false,
+        ipc_endpoint_dirs: Vec::new(),
+        readonly_bind_mounts: Vec::new(),
+        hidden_paths: Vec::new(),
+    };
+    let uid = nix::unistd::getuid().as_raw();
+    let gid = nix::unistd::getgid().as_raw();
+    let namespace_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: true,
+        ipc_ns: true,
+        net_ns: true,
+        time_ns: false,
+        uid_map: Some(format!("{uid} {uid} 1")),
+        gid_map: Some(format!("{gid} {gid} 1")),
+    };
+    ProcessManager::with_config(config)
+        .with_namespace_config(namespace_config)
+        .with_filesystem_config(filesystem)
+        .with_agent_harbor_state_root(Some(root.clone()))
+        .exec_as_pid1()
+        .unwrap_or_else(|e| panic!("the sandboxed probe failed to run: {e}"));
+
+    let report = std::fs::read_to_string(&out).unwrap_or_default();
+    let value = |key: &str| {
+        report
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{key}=")))
+            .map(str::to_string)
+    };
+    assert_eq!(
+        value("cd").as_deref(),
+        Some("ok"),
+        "vacuity: the probe ran:\n{report}"
+    );
+    let hidden = ["other", "session", "projection"];
+    let wrong: Vec<String> = files
+        .iter()
+        .map(|(key, _, content)| (*key, if hidden.contains(key) { "" } else { *content }))
+        .filter(|(key, want)| value(key).as_deref() != Some(*want))
+        .map(|(key, want)| format!("{key}: want {want:?}, got {:?}", value(key)))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "a granted state root shows the wrong directories:\n- {}\nreport:\n{report}",
+        wrong.join("\n- ")
+    );
+    for (key, path, content) in &files {
+        assert_eq!(
+            std::fs::read_to_string(path).expect("host read"),
+            *content,
+            "the host still has {key}"
+        );
+    }
+}
+
 /// SDS1, note of 2026-11-25 (`Sensitive-Data-Sources.md`;
 /// `Local-Sandboxing-on-Linux.md` §5.4.1): a **visible** state root's
 /// daemon endpoints are hidden. With `AH_HOME` at a fixture root that no

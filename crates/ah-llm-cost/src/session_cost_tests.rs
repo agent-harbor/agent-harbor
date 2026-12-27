@@ -466,6 +466,14 @@ fn subscription_requests_make_the_real_figure_approximate() {
     assert_eq!(RealCostBasis::of(&api), RealCostBasis::ApiKey);
     assert_eq!(RealCostBasis::of(&plan), RealCostBasis::PlanWithoutEstimate);
     assert_eq!(RealCostBasis::of(&transcript), RealCostBasis::Unknown);
+    // A record that gave up every plan header for the hub's bounds.
+    let mut reduced = plan.clone();
+    reduced.window_headers =
+        Some([(OMITTED_HEADERS_ENTRY.to_string(), json!("3"))].into_iter().collect());
+    assert_eq!(
+        RealCostBasis::of(&reduced),
+        RealCostBasis::PlanWithoutEstimate
+    );
 
     let mut ledger = UsageLedger::new();
     ledger.ingest(api);

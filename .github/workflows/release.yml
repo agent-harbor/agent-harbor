@@ -436,6 +436,12 @@ jobs:
       - name: Refuse internal fleet host names in the shipped ah
         run: just check-release-fleet-names result-ah-portable/bin/ah result-ah-musl/bin/ah
 
+      # A branch name may hold a slash (release/<version>); a file name may not.
+      - name: Name the tarballs after the release ref
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          echo "TARBALL_VERSION=${version//\//-}" >>"${GITHUB_ENV}"
+
       # Package all portable binaries into a single tarball for easy distribution.
       # The binaries are fully static musl builds — no lib/ directory needed.
       #   agent-harbor-portable-x86_64-linux/
@@ -452,11 +458,11 @@ jobs:
       # Package the portable + musl-static CLI tarballs (logic in scripts/, run via
       # `just` so it executes in the reproducible Nix dev shell — `file`/`tar` etc.).
       - name: Package portable Linux tarballs
-        run: just package-portable-linux-tarballs "${GITHUB_REF_NAME#v}"
+        run: just package-portable-linux-tarballs "${TARBALL_VERSION}"
 
       # M25: portable tarball has no /nix/store refs; static tarball is fully static.
       - name: Verify portable tarball dependencies (M25)
-        run: just verify-portable-linux-tarballs "${GITHUB_REF_NAME#v}"
+        run: just verify-portable-linux-tarballs "${TARBALL_VERSION}"
 
       # The tarballs' `ah` must be the release build that `ah --version`
       # reports as `channel release`, like the nFPM packages' (checked above).
@@ -465,8 +471,8 @@ jobs:
       - name: Check the tarballs' ah is a release-channel build
         run: >-
           just check-tarball-ah-channel release
-          "agent-harbor-portable-${GITHUB_REF_NAME#v}-x86_64-linux.tar.gz"
-          "agent-harbor-static-${GITHUB_REF_NAME#v}-x86_64-linux.tar.gz"
+          "agent-harbor-portable-${TARBALL_VERSION}-x86_64-linux.tar.gz"
+          "agent-harbor-static-${TARBALL_VERSION}-x86_64-linux.tar.gz"
 
       # Build + git-add the WebUI CSR bundle. Every `ah` this job ships is
       # built above it: the nFPM packages' and the portable and musl
@@ -687,17 +693,23 @@ jobs:
           just verify-portable-ah-fs-snapshots-daemon
           just verify-portable-ah-mcp-connector
 
+      # A branch name may hold a slash (release/<version>); a file name may not.
+      - name: Name the tarballs after the release ref
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          echo "TARBALL_VERSION=${version//\//-}" >>"${GITHUB_ENV}"
+
       - name: Create portable binaries tarball
-        run: just package-portable-linux-tarballs "${GITHUB_REF_NAME#v}" aarch64
+        run: just package-portable-linux-tarballs "${TARBALL_VERSION}" aarch64
 
       # IS-M2: the agent-harbor/nixpkgs package repackages this tarball too.
       - name: Verify portable tarball contents (IS-M2)
-        run: just verify-portable-linux-tarball-contents "${GITHUB_REF_NAME#v}" aarch64
+        run: just verify-portable-linux-tarball-contents "${TARBALL_VERSION}" aarch64
 
       # As in build-linux: the tarball's `ah` must report `channel release`.
       # This runner is aarch64, so it runs the aarch64 binary.
       - name: Check the tarball's ah is a release-channel build
-        run: just check-tarball-ah-channel release "agent-harbor-portable-${GITHUB_REF_NAME#v}-aarch64-linux.tar.gz"
+        run: just check-tarball-ah-channel release "agent-harbor-portable-${TARBALL_VERSION}-aarch64-linux.tar.gz"
 
       # As in build-linux: prove the `ah` this tarball ships serves the WebUI
       # from its embedded CSR bundle, not the "WebUI not available" fallback.
@@ -1305,6 +1317,13 @@ jobs:
           # does not carry entitlements into nested bundles, so it gets its own
           # (audio input for hold-to-talk) the same way; without them the
           # hardened runtime denies it the microphone.
+          # The Electron helpers (Contents/Frameworks/Agent Harbor Helper*.app)
+          # are nested bundles too: electron-builder signs nothing here
+          # (signing is off), so without their scoped file they would run V8
+          # under the hardened runtime with no JIT entitlements, and the
+          # renderer would die in v8_initializer. They get
+          # entitlements.mac.inherit.plist, as the fleet lane gives them
+          # (scripts/fleet_sign_macos.py app_entitlement_args).
           # The bundled Claude Code (claude-code-acp-runtime/claude) loses
           # Anthropic's signature here, so it is given the entitlements that
           # signature carried (entitlements.mac.claude-code.plist); without the
@@ -1343,6 +1362,10 @@ jobs:
               --pem-source "$CERT_DIR/cert-and-key.pem" \
               --for-notarization \
               --entitlements-xml-file "electron-app/build-resources/entitlements.mac.plist" \
+              --entitlements-xml-file "Contents/Frameworks/Agent Harbor Helper.app:electron-app/build-resources/entitlements.mac.inherit.plist" \
+              --entitlements-xml-file "Contents/Frameworks/Agent Harbor Helper (GPU).app:electron-app/build-resources/entitlements.mac.inherit.plist" \
+              --entitlements-xml-file "Contents/Frameworks/Agent Harbor Helper (Plugin).app:electron-app/build-resources/entitlements.mac.inherit.plist" \
+              --entitlements-xml-file "Contents/Frameworks/Agent Harbor Helper (Renderer).app:electron-app/build-resources/entitlements.mac.inherit.plist" \
               --entitlements-xml-file "${EXTENSION_REL}:adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFSKitExtension.entitlements" \
               --entitlements-xml-file "Contents/Library/LoginItems/Agent Harbor Background Process.app:crates/ah-background/macos/entitlements.plist" \
               --entitlements-xml-file "Contents/Resources/cli/claude-code-acp-runtime/claude:electron-app/build-resources/entitlements.mac.claude-code.plist" \
