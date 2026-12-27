@@ -1,0 +1,30 @@
+#+TITLE: The Codex capture test's scenario-key case fails: the launch's own OPENAI_BASE_URL is taken for an endpoint of its own
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: agent-harbor agents 1840d24225 plus unrelated changes; the code the test runs through is identical in both
+  :area: crates/ah-cli/src/agent_launchers.rs (=launch_own_endpoint=, the =scenario_key= of the request-capture wrapper); crates/ah-cli/src/agent/start.rs (=prepare_agent_command_with_optional_request_capture=)
+  :END:
+
+* Observed
+
+  =ah-cli agent::start::tests::codex_capture_preserves_native_auth_and_codex_home= fails in its last case:
+
+  #+begin_example
+  panicked at crates/ah-cli/src/agent/start_tests.rs:3909:13:
+  negative control: a test chose a scenario key: the scenario-key route pins the scenario key: []
+  #+end_example
+
+* Likely cause (from reading the code, not yet confirmed by a run)
+
+  With =AH_REQUEST_CAPTURE_CODEX_API_KEY= set, =start.rs= exports =OPENAI_BASE_URL=https://api.openai.com/v1= into its own
+  process before it builds the command. b43bd4411c (own endpoints are captured) made the wrapper pin the scenario key only when
+  =own_network_endpoint= is =None=. =launch_own_endpoint= reads the exported variable from the process, so the launch seems to
+  have an endpoint of its own, and nothing is pinned.
+
+* Expected
+
+  The scenario-key route pins the key and the provider origin, as the test says. The provider's production origin is not an
+  endpoint of the launch's own.
