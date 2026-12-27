@@ -282,5 +282,93 @@ class CargoSubcommandResolutionTests(unittest.TestCase):
         self.assertIn("is not the active rustc's clippy", result.stderr, self.context())
 
 
+#: reprobuild's cargo shim lives in `<reprobuild>/libexec/repro-cargo-shim/`.
+SHIM_DIR_NAME = "repro-cargo-shim"
+
+#: Stands in for reprobuild's shim: it execs the first other `cargo` on PATH,
+#: as the real one does. It counts its hops so a loop fails the test in
+#: milliseconds instead of spinning (the real pair ran 35 min at 100% CPU).
+FAKE_SHIM = """#!/usr/bin/env bash
+hops=$(( ${FAKE_SHIM_HOPS:-0} + 1 ))
+if (( hops > 20 )); then echo "shim-loop" >&2; exit 99; fi
+export FAKE_SHIM_HOPS=$hops
+self="$(cd "$(dirname "$0")" && pwd)"
+IFS=:
+for dir in $PATH; do
+  if ! [[ "$dir" -ef "$self" ]] && [[ -x "$dir/cargo" ]]; then exec "$dir/cargo" "$@"; fi
+done
+exit 127
+"""
+
+FAKE_REAL_CARGO = '#!/bin/sh\necho "real-cargo $*"\n'
+
+
+@unittest.skipIf(IS_WINDOWS, "reprobuild's cargo shim is installed on POSIX hosts")
+class CargoShimLoopTests(unittest.TestCase):
+    """`dev-bin/cargo` never picks reprobuild's cargo shim as the real cargo.
+
+    The shim forwards to the next `cargo` on PATH. With the shim directory
+    both before and after `dev-bin` on PATH (a dev shell entered from a shell
+    that already had it), the shim found `dev-bin/cargo`, which found the
+    shim, and the two exec'd each other forever."""
+
+    def setUp(self) -> None:
+        self.bash = find_bash()
+        if self.bash is None:
+            self.skipTest("needs bash")
+        temp = tempfile.TemporaryDirectory(prefix="ah-cargo-shim-loop-")
+        self.addCleanup(temp.cleanup)
+        work = Path(temp.name)
+        self.fake_shim_dir = work / "libexec" / SHIM_DIR_NAME
+        self.toolchain_bin = work / "toolchain" / "bin"
+        for directory, text in ((self.fake_shim_dir, FAKE_SHIM), (self.toolchain_bin, FAKE_REAL_CARGO)):
+            directory.mkdir(parents=True)
+            (directory / "cargo").write_text(text, encoding="utf-8")
+            (directory / "cargo").chmod(0o755)
+        # The rest of PATH (bash, coreutils) without any other cargo.
+        self.rest = [
+            e for e in os.environ.get("PATH", "").split(os.pathsep) if e and not (Path(e) / "cargo").exists()
+        ]
+
+    def run_wrapper(self, shim_dir: Path) -> subprocess.CompletedProcess[str]:
+        path = [str(shim_dir), str(DEV_BIN), str(shim_dir), str(self.toolchain_bin), *self.rest]
+        env = {**os.environ, "PATH": os.pathsep.join(path), "CARGO_HOME": str(self.toolchain_bin.parent)}
+        env.pop("FAKE_SHIM_HOPS", None)
+        return subprocess.run(
+            [str(DEV_BIN / "cargo"), "--version"], env=env, capture_output=True, text=True, timeout=60
+        )
+
+    def test_the_shim_before_and_after_dev_bin_reaches_the_real_cargo(self) -> None:
+        result = self.run_wrapper(self.fake_shim_dir)
+        self.assertNotIn("shim-loop", result.stderr)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "real-cargo --version"), result.stderr)
+
+    def test_the_fake_shim_alone_would_forward_to_dev_bin(self) -> None:
+        # Vacuity guard: the fake shim does forward to the next cargo, so the
+        # test above exercises the PATH shape that looped.
+        env = {**os.environ, "PATH": os.pathsep.join([str(self.fake_shim_dir), str(self.toolchain_bin), *self.rest])}
+        result = subprocess.run(
+            [str(self.fake_shim_dir / "cargo"), "-V"], env=env, capture_output=True, text=True, timeout=60
+        )
+        self.assertEqual(result.stdout.strip(), "real-cargo -V", result.stderr)
+
+    def test_the_installed_shim_before_and_after_dev_bin_reaches_the_real_cargo(self) -> None:
+        installed = next(
+            (
+                Path(e)
+                for e in os.environ.get("PATH", "").split(os.pathsep)
+                if Path(e).name == SHIM_DIR_NAME and (Path(e) / "cargo").is_file()
+            ),
+            None,
+        )
+        if installed is None:
+            self.skipTest(f"no {SHIM_DIR_NAME} on PATH")
+        try:
+            result = self.run_wrapper(installed)
+        except subprocess.TimeoutExpired:
+            self.fail(f"dev-bin/cargo and {installed}/cargo exec'd each other for 60 s")
+        self.assertIn("real-cargo --version", result.stdout, result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
