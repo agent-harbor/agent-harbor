@@ -431,6 +431,94 @@ requirement read "Each event spawns a Manager session from the journal" and
 stated a fresh session per event as the design; it is now the
 `manager-event-forking-ttl = 0` case._
 
+<a id="fm-req1-a-fork-made-for-a-system-event-is-announced-to-the-origin"></a>
+
+### FM-REQ1: A fork made for a system event is announced to the origin `[status:proposed]`
+
+_Follows from the operator's answer of 2026-12-27 (q-20261226T080106-fd96cd); approval: pending._ _Proposed 2026-12-27; approval: pending:_ the parts marked (P).
+
+The operator's ruling of 2026-12-26 (verbatim): "Regarding the
+handling of concurrent forks, I think the correct model is that each time the
+operator sends a message, we should start a fork while delivering a notification
+for the operator message in the proxy-driven fork origin session. The
+notification should provide enough detail, so CLI and REST commands can be used
+to obtain the latest state of the forked session. The idea here is that a new
+fork asked to act upon something related to another fork can figure out the
+latest state of the other fork, including the ability to deliver messages to the
+forked sessions." The operator's answer of 2026-12-27 (verbatim), which sets its
+scope: "No, the sticky sessions are still part of the design. The new rules I
+described govern forks produced by events with system origin such as alerts that
+wake up the manager, incoming questions from the fleet, etc. We also don't need
+to repeat the commands that the manager should use to interact with a fork in
+every single notification message. These instructions will be present once in
+the system prompt of the manager."
+
+This applies
+[Journaled-Sessions.md → JS-REQ1](Journaled-Sessions.md#js-req1-a-fork-made-for-an-input-of-system-origin-is-announced-to-the-base-context)
+and [Event-fork notices](Journaled-Sessions.md#event-fork-notices) to the
+Manager. Conversations, their sessions and the turn router are as FM-AREQ27,
+FM-AREQ45..FM-AREQ49 and [Manager Conversations](#manager-conversations) say;
+this requirement changes nothing in them.
+
+- **Which forks.** The event forks of FM-AREQ25 whose event has system origin:
+  an inbox item coming due for evaluation (a question from the fleet), an inbox
+  item's brief needed for the inbox voice mode, a proactive wake (an alert, a
+  stalled task, a raised question, a step transition), and any later event of
+  that kind; with `manager-event-forking-ttl` above `0`, also such an event that
+  the live event fork takes in turn. An operator message is not one: where it
+  goes is FM-AREQ27's and FM-AREQ47's. (P) A distillation step is not one
+  either: it follows a conversation message, and what it finds reaches later
+  forks through the files and the journal entry it writes
+  ([Dual Mechanism](#dual-mechanism-system-prompt-guidance--post-message-fork-to-distill-fm-areq28)).
+- **The origin.** The proxy-fed baseline S ([the proxy-fed baseline
+  host](#the-seed-fixed-order-append-only)), or the long-lived ACP agent host's
+  base for claude-code-acp and agy. The fresh spawn keeps no origin: the next
+  spawn's seed holds the same notices in the same places.
+- **The notice.** `[EVENT-FORK]`, as Event-fork notices gives it: the event, who
+  or what sent it and the fork's session id, with no command. (P) Who or
+  what sent it is the session that raised the inbox item, by its handle; the
+  hub's inbox voice mode; or the monitor or schedule that woke the Manager.
+- **The instructions, once.** The Manager's shared system prompt
+  (`ah-lib/agents/Manager-Agent.md`, FM-AREQ49) says once how a fork reads
+  another fork whose notice it holds (`ah agent status --session <FORK>`, a read
+  the Manager token's allowlist admits, FM-AREQ52) and how it writes to it (the
+  briefing of FM-AREQ52's table, "Brief any session of the tenant"), and that a
+  notice reports another fork's work, which the fork acts on only when its own
+  input asks it to.
+- **A conversation the fork starts.** The notice is in the origin before the
+  fork decides anything, so it cannot name a conversation the fork starts.
+  FM-AREQ45 records the start in a journal entry, which reaches the origin as a
+  delta notification. (P) That entry names the starting fork's session id
+  and the event, so a later fork links the two.
+- **The steps on the proxy-fed baseline.** (P) The host takes, as the sign
+  that the fork F has read S, the first answer the provider gives to F's first
+  request: F's capture proxy records it once in F's own synthesized-turn ledger as
+  `manager_fork_read` (a `2xx`), or as `manager_fork_refused` (a refusal, a `429`
+  among them, an answer by the proxy itself, or none), naming F as its
+  `conversation` and S as its `baseline`. The fork's process reads S's transcript
+  when it is launched, but the host sees no event for that; the first answered
+  request is the first sign it can read. The first record counts; a repeat, or the
+  other kind after it, is ignored. Nothing is fed into S until every fork
+  launched from it has one of the two records. A conversation's fork made
+  meanwhile is launched from S as it stands, without first bringing S up to the
+  seed, and never waits for a record; it lacks the items recorded since, which
+  reach the forks after it. The next event fork waits: once every launched fork
+  has a record, S is brought up to the seed, the notice among the items, and the
+  event fork is launched. A fork with neither record within two minutes ends S,
+  and the next fork is made from a rebuilt baseline, which holds the notice. ☐ In
+  fleet mode a fork's ledger is on the fleet proxy, which the host does not read
+  yet: there the host feeds no event-fork notice and waits for no record, a gap
+  until it can read that ledger.
+- **Budget and folding.** A notice counts toward `manager-journal-window-tokens`
+  like every journal part item and folds at a rolling restart as the commit
+  deltas do; the event fork's journal entry stays.
+- **What gets no notice.** A fork's outcome reaches the origin through its
+  journal entry ([Journaled-Sessions.md → Answering](Journaled-Sessions.md#answering),
+  "The journal duty"). Turns from other people and from chat channels are
+  conversation turns, routed as
+  [External-Conversation-Routing.md](External-Conversation-Routing.md),
+  FM-AREQ27 and FM-AREQ47 say. Neither gets a notice.
+
 ### FM-AREQ26: Mandatory spec/log reading before deciding and pointer-rich Manager Journal entries
 
 Every time a Manager session is spawned to perform actual work, its prompt instructs it to
@@ -1984,6 +2072,8 @@ conversation S, which the host chooses (a new UUID) when it starts a baseline:
   while a fork is being started. It delivers the item only once the fork's process has
   read S. So a fork never reads S in the middle of a notification turn, and its seed
   is every item fed before it.
+- _Follows from the operator's answer of 2026-12-27 (q-20261226T080106-fd96cd); approval: pending._ The item delivered right after an event fork of FM-REQ1 has read S
+  is that fork's own notice.
 - ☐ Not yet shown live: a fork's session events hold only its own turn, not the
   baseline's fed turns its conversation was copied from (a fed turn's end would be
   read as the evaluation's reply). The recorder forwards only the records of the
