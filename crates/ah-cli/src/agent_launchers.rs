@@ -5645,6 +5645,15 @@ macro_rules! define_agent_launcher {
             /// Task prompt (optional in interactive mode, required with --non-interactive)
             pub prompt: Option<String>,
 
+            /// Prompt text (alternative to positional PROMPT).
+            ///
+            /// Written as one `--prompt=<TEXT>` argument, the text is always
+            /// the prompt, whatever it starts with; commands that build a
+            /// launch for someone else pass the prompt this way.
+            #[arg(long = "prompt", id = "prompt_text", value_name = "TEXT")]
+            #[arg(conflicts_with_all = ["prompt", "prompt_file"])]
+            pub prompt_text: Option<String>,
+
             /// Read the task prompt from a UTF-8 file.
             ///
             /// This is primarily used by orchestration commands that generate
@@ -5681,7 +5690,7 @@ macro_rules! define_agent_launcher {
                 // same code rather than a parallel copy of it.
                 crate::agent_launchers::AgentLaunch {
                     agent: $agent,
-                    prompt: self.prompt,
+                    prompt: self.prompt.or(self.prompt_text),
                     prompt_file: self.prompt_file,
                     common: self.common,
                     detach: self.detach,

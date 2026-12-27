@@ -1686,7 +1686,7 @@ pub fn passthrough_args_refusal(passthrough: &[String], route: PassthroughRoute)
 /// Enumerated rather than asserted — four families, every one of which carries
 /// a prompt: the daemon's executor, which launches every session it runs (a
 /// review's reviewers and conflict resolver, a workflow task's sub-sessions)
-/// with the session's task prompt as the positional prompt or, when it is too
+/// with the session's task prompt as `--prompt=<text>` or, when it is too
 /// large for one argument, as `--prompt-file`
 /// (`ah_rest_server::executor`, `large_prompt_file`) — and a session's prompt
 /// cannot be empty, because the REST contract rejects one; `ah implement` and
@@ -1714,7 +1714,7 @@ pub fn passthrough_args_refusal(passthrough: &[String], route: PassthroughRoute)
 /// branch.
 pub const EMPTY_START_RATIONALE: &str = "an empty start (`--non-interactive` with no prompt) is never how Agent Harbor launches an \
      agent: every launch it makes carries work. The daemon's executor launches every session \
-     with the session's task prompt (positional, or `--prompt-file` when it is too large), and \
+     with the session's task prompt (`--prompt=<text>`, or `--prompt-file` when it is too large), and \
      the REST contract rejects an empty one; `ah implement` and `ah spec` launch through \
      build_agentic_launch_args's unconditional `--prompt-file`; and the detached and \
      `--no-record` re-execs replay the argv they were given. IN_AGENT_SHELL alone cannot tell \

@@ -629,11 +629,12 @@ impl TaskExecutor for NativeExecutor {
         let agent_cli = config.agent.cli_arg();
         let has_launcher = config.agent.has_direct_launcher();
 
+        // The prompt is passed on as text: one `--prompt=<text>` argument.
+        let prompt = format!("--prompt={}", config.task_prompt);
         let mut args = if has_launcher {
-            // Launcher commands take prompt as a positional argument
             vec![
                 agent_cli.to_string(),
-                config.task_prompt.clone(),
+                prompt,
                 "--cwd".to_string(),
                 config.working_dir.to_string_lossy().to_string(),
             ]
@@ -643,8 +644,7 @@ impl TaskExecutor for NativeExecutor {
                 "start".to_string(),
                 "--agent".to_string(),
                 agent_cli.to_string(),
-                "--prompt".to_string(),
-                config.task_prompt.clone(),
+                prompt,
                 "--cwd".to_string(),
                 config.working_dir.to_string_lossy().to_string(),
             ]
