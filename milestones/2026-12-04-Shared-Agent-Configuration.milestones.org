@@ -1468,48 +1468,63 @@ capture or the agent's recorded session, never only on the written file).
 - spec: specs/Shared-Agent-Configuration/README.md
   sections: Delivery: where translated artifacts go (GUI applications); Open design points (item 2)
   summary: A GUI launcher delivers to the application's launch arguments or user-level locations (rules 1 and 2) only when the application instance runs with a home of the session's own, otherwise by rule 3; the launcher decides the home (=delivery::launch_home=); production launches reach the user's own application, so rule 3, and the report says why; what is never delivered is reported with the facet's reason; locations and releases are referenced in the code and the records; the session lasts as long as the application or window. The operator's decision "Keep the user's app; rule 3 (recommended for SAC-M9)". Open design point 2: an opt-in setting that launches the GUI application on a managed home the user signs in to once, then delivers by rule 2 (open, not built in SAC-M9), quoting the operator's comment.
-  commits: uncommitted (working copy; the operator approved the SAC-M9 spec with changes on 2026-12-18, and this text applies the changes and awaits review)
-  approval: pending
+  commits: docs(sac): GUI launcher delivery and the Cursor/Antigravity GUI specs (the operator approved the SAC-M9 spec with changes on 2026-12-18; this text applies the changes)
+  approval: approved 2026-12-18 by operator (with changes, applied here)
 - spec: specs/Shared-Agent-Configuration/Commands.md
   sections: Native forms (the GUI launchers' row)
   summary: The GUI launchers' commands are supported from the release SAC-M9 measured (listed, not invoked), at the application's user-level location under rule 2 on a home of the session's own, otherwise in the workspace (every production launch); forms and locations referenced in =command_sites= and the facet.
-  commits: uncommitted (working copy)
-  approval: pending
+  commits: docs(sac): GUI launcher delivery and the Cursor/Antigravity GUI specs
+  approval: approved 2026-12-18 by operator (with changes, applied here)
 - spec: specs/Shared-Agent-Configuration/Instructions-and-Rules.md
   sections: Rules (the locations paragraph); Native forms (a GUI launchers row)
-  summary: The GUI launchers' rule locations are the launcher's (=rule_sites=): the user-level rule location only on a home of the session's own where the application reads one, otherwise the workspace; their instructions are not delivered; their rules are supported from the release SAC-M9 measured.
-  commits: uncommitted (working copy)
-  approval: pending
+  summary: The GUI launchers' rule locations are the launcher's (=rule_sites=): the user-level rule location only on a home of the session's own where the application reads one, otherwise the workspace; their instructions are not delivered; their rules are supported from the first release on which SAC-M9 observed all four apply values.
+  commits: docs(sac): GUI launcher delivery and the Cursor/Antigravity GUI specs
+  approval: approved 2026-12-27 by the principles council
 - spec: specs/Shared-Agent-Configuration/Hooks.md, Subagents.md
   sections: Native registration; Native forms
   summary: The GUI launchers' hooks and subagents are =unverified= (SAC-M9 measured only their commands and rules), reported with the facet's reason.
-  commits: uncommitted (working copy)
-  approval: pending
+  commits: docs(sac): GUI launcher delivery and the Cursor/Antigravity GUI specs
+  approval: approved 2026-12-18 by operator (with changes, applied here)
 - spec: specs/Shared-Agent-Configuration/Agent-Specific.md
   sections: The agent table (the GUI applications paragraph); Agent names
   summary: The GUI applications take no setting of the session's (their production launches reach the user's own application); their keys are reported with the facet's reason. Naming principle: a GUI application distributed under another name keeps its configuration name, and the distribution's name is a distinct alias only when no other agent answers to it: =grok-build-app= is an alias of =cursor= (the operator's decision "Add a distinct alias"), =grok-build= is not (it is xAI's =grok=); the launcher finds the application by bundle identifier.
-  commits: uncommitted (working copy)
-  approval: pending
+  commits: docs(sac): GUI launcher delivery and the Cursor/Antigravity GUI specs
+  approval: approved 2026-12-18 by operator (with changes, applied here)
 - spec: specs/Agent-Capability-Model.md
   sections: Configuration Facet (Version scopes; Records: commands, every other key)
   summary: The GUI launchers' =commands= and =rules= hold from the release SAC-M9 measured them on (=CURSOR_GUI_MEASURED_VERSION=; for the Antigravity GUI =ANTIGRAVITY_GUI_MEASURED_VERSION= for =commands= and =ANTIGRAVITY_GUI_RULES_VERSION= for =rules=, the first release all four rule triggers were observed on), =unverified= before it; their other records are =Any=; the Antigravity GUI's session settings =unsupported(no-session-private-location)=.
-  commits: uncommitted (working copy)
-  approval: pending
+  commits: docs(sac): GUI launcher delivery and the Cursor/Antigravity GUI specs
+  approval: approved 2026-12-27 by the principles council
 - spec: specs/Antigravity-Launcher.md
   sections: The Antigravity GUI under SAC-M9 (new)
   summary: Principles: discovery reads the token wherever the release puts it; delivery by rule 3 for the user's own application, rule 2 only on a home of the session's own; the session lasts while the application's language server does; the isolated test instance (private home and profile, updater off, version unchanged, no network beyond loopback for Chromium, the language server's connections failing the run); the measured facts referenced in =antigravity_gui.rs=, =command_sites=, =rule_sites= and the facet.
-  commits: uncommitted (working copy)
-  approval: pending
+  commits: docs(sac): GUI launcher delivery and the Cursor/Antigravity GUI specs
+  approval: approved 2026-12-27 by the principles council
 - spec: specs/Cursor-Launcher.md
   sections: The Cursor GUI under SAC-M9 (new: Finding the application, Session lifetime, Delivery, Isolated test instance)
   summary: Principles: the application is found by bundle identifier; the session lasts until the window closes; delivery by rule 3 for the user's own application, commands by rule 2 only on a home of the session's own, rules in the workspace; the isolated test instance (private home and profile, updater off, version unchanged, no network beyond loopback checked per process, no debugger switch, the window read through accessibility with keystrokes posted to the instance only, nothing submitted) and its refusals (a staged update, another instance); the operator's decisions "Operator quits Grok Build first" (the preferences domain shared and not compared) and "Keep the user's app; rule 3 (recommended for SAC-M9)"; the measured facts referenced in =cursor_gui_app.rs=, =command_sites=, =rule_sites= and =CURSOR_GUI_MEASURED_VERSION=.
-  commits: uncommitted (working copy)
-  approval: pending
+  commits: docs(sac): GUI launcher delivery and the Cursor/Antigravity GUI specs
+  approval: approved 2026-12-27 by the principles council
+- spec: specs/Shared-Agent-Configuration/README.md
+  sections: Delivery: where translated artifacts go (the checks when a file is written or removed)
+  summary: The delivery rules hold when a file is written or removed, not only when delivery is planned: every file is reached from the delivery root without following a link, and the root must still be the directory delivery planned for; a file with more than one hard link is neither rewritten nor removed (except inside the session directory, which teardown removes as a whole); a rewritten file is replaced whole, and a link, anything but a regular file, or a file the user does not own is left and reported; teardown removes a created file only while it is still that file; the delivery root is trusted only as far as Agent Harbor's own configuration and launch code supply it.
+  commits: docs(sac): GUI launcher delivery and the Cursor/Antigravity GUI specs
+  approval: approved 2026-12-27 by the principles council
+- spec: specs/3rd-Party-Agents/AntiGravity.md, Cursor-CLI.md, Cursor.md
+  sections: AntiGravity.md: isolation and MCP; Cursor-CLI.md: MCP and skills; Cursor.md: MCP and skills
+  summary: The third-party pages match the launchers: the Antigravity GUI launcher writes nothing in the user's own =~/.gemini= (it uses only a project the application already has for the workspace folder, and its MCP facet is unsupported, =no-session-private-location=); the Cursor launchers' MCP servers and skills go through Shared Agent Configuration delivery, never over an existing file, and a production launch delivers no skill.
+  commits: docs(sac): GUI launcher delivery and the Cursor/Antigravity GUI specs
+  approval: approved 2026-12-27 by the principles council
+- spec: specs/Extensions.md
+  sections: Per-Agent Translation (the Cursor column; the Cursor launchers' paragraph; the Antigravity GUI's MCP facet)
+  summary: In a local launch the translator hands the Cursor launchers' skills and MCP servers to Shared Agent Configuration delivery instead of writing them; the Antigravity GUI's MCP facet is unsupported (=no-session-private-location=), so an Extension's server is reported and nothing is written.
+  commits: docs(sac): GUI launcher delivery and the Cursor/Antigravity GUI specs
+  approval: approved 2026-12-27 by the principles council
 - spec: specs/config.schema.expected.json
   sections: =agent-config.agents=
   summary: Regenerated: the =grok-build-app= table (alias of =cursor=).
-  commits: uncommitted (working copy)
-  approval: pending
+  commits: 7cba4e5bb7 (feat(agents): grok-build-app alias for the Cursor GUI)
+  approval: approved 2026-12-18 by operator (the distinct alias the operator asked for)
 
 ** SAC-M10: The configuration facet in the Agent Capability Model
 :PROPERTIES:
