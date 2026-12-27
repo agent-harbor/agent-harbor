@@ -34,13 +34,13 @@ involved in production signing:
 
 ## Prerequisites
 
-| Requirement                          | Notes                                                                    |
-| ------------------------------------ | ------------------------------------------------------------------------ |
-| Apple Developer Program              | Paid membership ($99/year); Account Holder or Admin role                 |
-| Developer ID Application certificate | For signing `.app` bundles                                               |
-| App Store Connect API key            | For authenticating `notarytool` in CI                                    |
-| Apple entitlement approvals          | `system-extension.install` (restricted); `fskit.fsmodule` (check portal) |
-| GitHub repository admin access       | For managing repository secrets                                          |
+| Requirement                          | Notes                                                    |
+| ------------------------------------ | -------------------------------------------------------- |
+| Apple Developer Program              | Paid membership ($99/year); Account Holder or Admin role |
+| Developer ID Application certificate | For signing `.app` bundles                               |
+| App Store Connect API key            | For authenticating `notarytool` in CI                    |
+| Apple entitlement approvals          | `fskit.fsmodule` for the FSKit extension (check portal)  |
+| GitHub repository admin access       | For managing repository secrets                          |
 
 ## Step 1 — Obtain a Developer ID Certificate
 
@@ -105,16 +105,20 @@ password or interactive login.
 
 ## Step 3 — Request Apple Entitlements
 
-The FSKit extension and host app require entitlements that may need Apple
-approval before they can be used with Developer ID distribution.
+The FSKit extension requires an entitlement that may need Apple approval
+before it can be used with Developer ID distribution. The host app claims no
+restricted entitlement (any `com.apple.developer.*` key,
+`keychain-access-groups` or `com.apple.application-identifier`): macOS
+refuses to launch a Developer ID program that claims one without an embedded
+profile authorizing it. `tests/macos_release_entitlements_contract_test.py`
+fails if the release signs the host app with one while embedding no profile.
 
 ### Required Entitlements
 
-| Entitlement                                    | Component       | Status                                    |
-| ---------------------------------------------- | --------------- | ----------------------------------------- |
-| `com.apple.developer.fskit.fsmodule`           | FSKit extension | Check portal — may be standard or managed |
-| `com.apple.developer.system-extension.install` | Host app        | **Restricted** — requires Apple approval  |
-| `com.apple.security.app-sandbox`               | FSKit extension | Standard                                  |
+| Entitlement                          | Component       | Status                                    |
+| ------------------------------------ | --------------- | ----------------------------------------- |
+| `com.apple.developer.fskit.fsmodule` | FSKit extension | Check portal — may be standard or managed |
+| `com.apple.security.app-sandbox`     | FSKit extension | Standard                                  |
 
 ### How to Request
 
@@ -123,15 +127,11 @@ approval before they can be used with Developer ID distribution.
    Select the App ID (`com.agentharbor.AgentHarbor`). Check which capabilities
    are listed and whether any show "Configurable" or a request link.
 
-2. **Request `system-extension.install`:** Submit the
-   [System Extension Request Form](https://developer.apple.com/contact/request/system-extension/).
-   Provide:
-   - App ID: `com.agentharbor.AgentHarbor`
-   - Team ID: `22N368X833`
-   - Description: "AgentHarbor hosts an FSKit filesystem extension
-     (AgentHarborFSKitExtension) that provides copy-on-write filesystem snapshots for
-     AI coding agent sandboxing."
-   - Apple typically responds within 1–2 weeks.
+2. **No `system-extension.install` request.** The FSKit extension is an
+   ExtensionKit app extension in `Contents/Extensions/`, enabled per user by
+   `ah system enable-extensions` (or by hand in System Settings → General →
+   Login Items & Extensions); the app never installs it with
+   `OSSystemExtensionRequest`, so the host app does not claim that entitlement.
 
 3. **Request `fskit.fsmodule` (if needed):** FSKit is new (macOS 15.4+). If the
    entitlement does not appear as available for Developer ID in the portal:
@@ -161,7 +161,7 @@ Once entitlements are approved, create Developer ID provisioning profiles.
 
 1. Create another Developer ID profile.
 2. Select App ID: `com.agentharbor.AgentHarbor`
-3. Verify the `system-extension.install` entitlement is included.
+3. Verify the App Group `group.com.agentharbor.AgentHarbor` is included.
 4. Download the `.provisionprofile` file.
 
 ### Store Profiles for CI
@@ -248,7 +248,7 @@ macOS code signing must proceed **inside-out** per
 [Apple TN2206](https://developer.apple.com/library/archive/technotes/tn2206/_index.html):
 
 1. Sign `AgentHarborFSKitExtension.appex` (FSKit extension, with FSKit entitlements)
-2. Sign `AgentHarbor.app` (host app, with system-extension entitlements)
+2. Sign `AgentHarbor.app` (host app, with its own entitlements: no restricted ones)
 3. Create DMG, sign the DMG
 
 > **Do not use `--deep`.** Always sign each component explicitly. The
@@ -705,7 +705,6 @@ some files are skipped, check the console output for errors. Common causes:
 - [Apple — TN2206: macOS Code Signing In Depth](https://developer.apple.com/library/archive/technotes/tn2206/_index.html)
 - [Apple — TN3125: Inside Code Signing: Provisioning Profiles](https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles)
 - [Apple — Supported capabilities (macOS)](https://developer.apple.com/help/account/reference/supported-capabilities-macos/)
-- [Apple — System Extension Request Form](https://developer.apple.com/contact/request/system-extension/)
 - [Apple — FSKit Documentation](https://developer.apple.com/documentation/fskit)
 - [GitHub Docs — Installing Apple certificates on macOS runners](https://docs.github.com/en/actions/deployment/deploying-xcode-applications/installing-an-apple-certificate-on-macos-runners-for-xcode-development)
 - [Automatic Code-Signing and Notarization with GitHub Actions](https://federicoterzi.com/blog/automatic-code-signing-and-notarization-for-macos-apps-using-github-actions/)

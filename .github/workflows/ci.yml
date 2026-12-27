@@ -417,6 +417,12 @@ jobs:
       - name: Verify the fleet-pin signing workflow (PKG-AREQ9)
         run: just test-macos-fleet-signing-contract
 
+      # A Developer ID program claiming a restricted entitlement that no
+      # embedded profile authorizes is refused at launch; notarization and
+      # spctl accept it, so only this catches it before users do.
+      - name: Verify the released macOS app claims no unauthorized restricted entitlement
+        run: python3 tests/macos_release_entitlements_contract_test.py
+
       - name: Verify the emergency lane's device gate (PKG-AREQ8 item 3)
         run: just test-macos-dev-profile-device-gate
 

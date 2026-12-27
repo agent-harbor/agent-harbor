@@ -358,10 +358,10 @@ let
       '';
 
   # Entitlements for ad-hoc signing: only the unrestricted Hardened Runtime
-  # exceptions Electron's V8 needs. The restricted FSKit/system-extension and
-  # app-group entitlements of entitlements.mac.plist need a Developer ID
-  # signature with provisioning profiles; on an ad-hoc signature AMFI refuses
-  # to launch a binary that claims them.
+  # exceptions Electron's V8 needs. The app-group entitlement of
+  # entitlements.mac.plist is left out too: it belongs to a Developer ID
+  # signature. (entitlements.mac.plist claims no restricted entitlement; AMFI
+  # refuses to launch a binary claiming one that no profile authorizes.)
   adHocEntitlements = ../electron-app/build-resources/entitlements.mac.inherit.plist;
   helperSuffixes = [
     ""
@@ -378,7 +378,7 @@ let
       # `just build-agentharborfs-extension-release` and afterPack.cjs). It is
       # placed at Contents/Extensions/ and excluded from the ad-hoc signing
       # pass so its signature survives. Activating it additionally needs the
-      # host re-signed with Developer ID and the FSKit entitlements.
+      # host re-signed with Developer ID (§ Nix-Built macOS App, "Signing").
       fskitExtension ? null,
     }:
     assert builderConfigChecked;
