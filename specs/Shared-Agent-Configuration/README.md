@@ -573,17 +573,18 @@ Permission rules are additionally monotonic ([Permissions.md](Permissions.md)).
 
 The unit of consent is one value, and the record is the one
 `branch.post-create` uses (`HookConsentStore`: the value's dotted key, the
-SHA-256 of its text, the introducing scope):
+SHA-256 of its text, the introducing scope and the real path of the folder that
+gives the value):
 
-| Value                                       | Consent key                              | Text hashed                       |
-| ------------------------------------------- | ---------------------------------------- | --------------------------------- |
-| a hook entry                                | `agent-config.hooks.<id>`                | the entry, as canonical JSON      |
-| an `allow` rule                             | `agent-config.permissions.allow`         | the rule                          |
-| a looser `approval-mode`                    | `agent-config.permissions.approval-mode` | the mode                          |
-| one `env` variable                          | `agent-config.env.<NAME>`                | `NAME=value`                      |
-| an MCP server with `command` or `url`       | `agent-config.mcp-servers.<name>`        | the definition, as canonical JSON |
-| a command whose inline `prompt` uses `!{…}` | `agent-config.commands.<name>.prompt`    | the template                      |
-| an agent-specific SC key or native leaf     | its dotted key                           | the value, as canonical JSON      |
+| Value                                       | Consent key                              | Text hashed                                                                    |
+| ------------------------------------------- | ---------------------------------------- | ------------------------------------------------------------------------------ |
+| a hook entry                                | `agent-config.hooks.<id>`                | the entry, as canonical JSON; a `command` string with its interpreter in front |
+| an `allow` rule                             | `agent-config.permissions.allow`         | the rule                                                                       |
+| a looser `approval-mode`                    | `agent-config.permissions.approval-mode` | the mode                                                                       |
+| one `env` variable                          | `agent-config.env.<NAME>`                | `NAME=value`                                                                   |
+| an MCP server with `command` or `url`       | `agent-config.mcp-servers.<name>`        | the definition, as canonical JSON                                              |
+| a command whose inline `prompt` uses `!{…}` | `agent-config.commands.<name>.prompt`    | the template                                                                   |
+| an agent-specific SC key or native leaf     | its dotted key                           | the value, as canonical JSON                                                   |
 
 A command whose `prompt-file` template uses `!{…}` is classified when the file
 is read at launch, with the same key and the file's text. A value withheld for
@@ -591,11 +592,14 @@ consent is treated as absent, so a lower layer's definition of the same item
 stays in effect. A toggle `enabled = true` from a repository or workspace layer
 that restores a hook, an MCP server or a `!{…}` command a lower layer disabled
 turns on what that layer turned off, so it needs consent too, with the key and
-text of the definition it restores; until then the item stays removed. `deny` and `ask` rules, a stricter `approval-mode` and
+text of the definition it restores; until then the item stays removed. A toggle
+counts as the value that it restores, also under a third-party grant. `deny` and
+`ask` rules, a stricter `approval-mode` and
 `strict = true` narrow, and apply from any layer without consent.
 
 Consent is asked at launch: a launch that is interactive and has a terminal on
-standard input shows each withheld value (its key, introducing scope and text)
+standard input and standard error shows each withheld value (its key,
+introducing scope and text on one line, and the folder the consent holds for)
 and records a yes in `HookConsentStore`, then translates again; a
 non-interactive launch proceeds without the withheld values and its launch
 report lists them `withheld`. `ah agent-config preview` asks nothing and

@@ -34,8 +34,9 @@
 //! The resolver does not prompt or open a database. It asks a
 //! [`ConsentLookup`] whether a [`ConsentQuery`] was consented; `ah-cli`
 //! answers from `ah_local_db::HookConsentStore`, keyed by the query's `key`,
-//! the SHA-256 of its `text` and its `scope` — the record shape
-//! `branch.post-create` hooks use, so a changed value is a new question. A
+//! the SHA-256 of its `text` with a hook's interpreter, and its `scope` with the
+//! folder that gives the value — the record shape `branch.post-create` hooks
+//! use, so a changed value is a new question. A
 //! caller runs the resolution once with [`NoConsent`], looks up every
 //! [`AgentConfigResolution::consent_candidates`] entry, and resolves again
 //! with the answers.
@@ -115,8 +116,9 @@ pub struct Sourced<T> {
 /// One consent question: may the value `text` of `key`, introduced by the
 /// layer of scope `scope`, be used?
 ///
-/// The fields are the `(hook_key, command_text, introducing_scope)` triple of
-/// `ah_local_db::HookConsentStore`, which stores the SHA-256 of `text`.
+/// `ah-cli` makes the `(hook_key, command_text, introducing_scope)` triple of
+/// `ah_local_db::HookConsentStore` from it: the text of a hook has its
+/// interpreter in front, and the scope has the folder that gives the value.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ConsentQuery {
     /// The dotted key of the value (`agent-config.hooks.<id>`,
@@ -126,6 +128,10 @@ pub struct ConsentQuery {
     pub text: String,
     /// The introducing scope's tag (`repo`, `repo-user`, `workspace-file`).
     pub scope: String,
+    /// The tier of the layer that defines the value. It is another than the
+    /// introducing scope's when a toggle restores another layer's definition.
+    /// A hook's command string runs under the interpreter of this tier.
+    pub defined_by: ConfigScopeTier,
 }
 
 /// Answers consent questions (see [`ConsentQuery`]).
@@ -704,10 +710,10 @@ impl<T> Default for Slot<T> {
 impl<T: NamedEntry> Slot<T> {
     /// The definition so far, when the layers read so far leave it disabled
     /// (by a toggle `enabled = false`, or by its own `enabled = false`).
-    fn disabled_definition(&self) -> Option<&T> {
-        let (entry, _) = self.definition.as_ref()?;
+    fn disabled_definition(&self) -> Option<(&T, &LayerRef)> {
+        let (entry, defined_by) = self.definition.as_ref()?;
         let enabled = self.toggle.as_ref().map_or(entry.is_enabled(), |(enabled, _)| *enabled);
-        (!enabled).then_some(entry)
+        (!enabled).then_some((entry, defined_by))
     }
 }
 
@@ -870,10 +876,24 @@ impl<'a> Resolver<'a> {
         text: String,
         layer: &LayerRef,
     ) -> bool {
+        self.gate_defined_by(key, item, text, layer, layer.scope.tier)
+    }
+
+    /// [`Self::gate`] for a value of `layer` that a layer of tier `defined_by`
+    /// defines.
+    fn gate_defined_by(
+        &mut self,
+        key: SecurityCriticalKey,
+        item: String,
+        text: String,
+        layer: &LayerRef,
+        defined_by: ConfigScopeTier,
+    ) -> bool {
         let consent = ConsentQuery {
             key: item.clone(),
             text,
             scope: layer.scope.tag.clone(),
+            defined_by,
         };
         let state = self.state_of(key, layer, &consent);
         self.record(key, item, layer, consent, state, true)
@@ -955,7 +975,7 @@ impl<'a> Resolver<'a> {
             let critical = self.hooks[index]
                 .1
                 .disabled_definition()
-                .map(|definition| hook_critical(&id, definition));
+                .map(|(entry, defined_by)| (hook_critical(&id, entry), defined_by.scope.tier));
             if enabled && !self.toggle_admitted(critical, layer) {
                 return;
             }
@@ -976,14 +996,26 @@ impl<'a> Resolver<'a> {
 
     /// Whether a toggle `enabled = true` from `layer` may restore an item a
     /// lower layer disabled. `critical` is the disabled definition's
-    /// security-critical value, if the item is disabled and its definition is
-    /// security-critical. Restoring such an item from a repository or
-    /// workspace layer turns on what a lower layer turned off, so it is gated
-    /// exactly as that layer's definition of the same value would be
-    /// (README § Security); everything else applies at once.
-    fn toggle_admitted(&mut self, critical: Option<Critical>, layer: &LayerRef) -> bool {
+    /// security-critical value and the tier of the layer that defines it, if the
+    /// item is disabled and its definition is security-critical. Restoring such
+    /// an item from a repository or workspace layer, or under a third-party
+    /// grant from the invoking user's own input, is gated exactly as that
+    /// layer's definition of the same value would be (README § Security);
+    /// everything else applies at once.
+    fn toggle_admitted(
+        &mut self,
+        critical: Option<(Critical, ConfigScopeTier)>,
+        layer: &LayerRef,
+    ) -> bool {
+        let gated = match layer.scope.tier {
+            ConfigScopeTier::Untrusted => true,
+            ConfigScopeTier::InvokingUser => self.session.grant == ThirdPartyGrantPresence::Present,
+            ConfigScopeTier::Configured => false,
+        };
         match critical {
-            Some((key, item, text)) if layer.is_untrusted() => self.gate(key, item, text, layer),
+            Some(((key, item, text), defined_by)) if gated => {
+                self.gate_defined_by(key, item, text, layer, defined_by)
+            }
             _ => true,
         }
     }
@@ -1015,6 +1047,7 @@ impl<'a> Resolver<'a> {
                 key: item.to_string(),
                 text: text.to_string(),
                 scope: layer.scope.tag.clone(),
+                defined_by: layer.scope.tier,
             };
             let state = if layer.is_untrusted() {
                 SecurityState::Narrowing
@@ -1272,6 +1305,7 @@ impl<'a> Resolver<'a> {
                 key: item.clone(),
                 text,
                 scope: layer.scope.tag.clone(),
+                defined_by: layer.scope.tier,
             };
             let state = if layer.is_untrusted() {
                 SecurityState::Narrowing
@@ -2128,11 +2162,10 @@ fn apply_named<'a, T: NamedEntry>(
 {
     if entry.is_toggle() {
         let enabled = entry.is_enabled();
-        let critical = resolver
-            .slots(kind)
-            .get(&name)
-            .and_then(Slot::disabled_definition)
-            .and_then(|definition| critical_of(&name, definition));
+        let critical =
+            resolver.slots(kind).get(&name).and_then(Slot::disabled_definition).and_then(
+                |(entry, defined_by)| Some((critical_of(&name, entry)?, defined_by.scope.tier)),
+            );
         if enabled && !resolver.toggle_admitted(critical, layer) {
             return;
         }
@@ -2941,6 +2974,73 @@ mod tests {
         // Without a grant the invoking user's hook is trusted.
         let config = resolve(&layers);
         assert_eq!(config.hooks.len(), 2);
+    }
+
+    /// A toggle counts as the value that it restores: under a grant the
+    /// invoking user's restores neither a hook nor a server, and a configured
+    /// layer's does.
+    #[test]
+    fn under_a_grant_a_toggle_counts_as_the_value_that_it_restores() {
+        let definitions = layer(
+            "system",
+            ConfigScopeTier::Configured,
+            "[[agent-config.hooks]]\nid = \"h\"\nevent = \"stop\"\ncommand = \"a\"\n\
+             enabled = false\n\
+             [agent-config.mcp-servers.s]\ntype = \"stdio\"\ncommand = \"a\"\n\
+             enabled = false\n",
+        );
+        let toggles = "[[agent-config.hooks]]\nid = \"h\"\nenabled = true\n\
+                       [agent-config.mcp-servers.s]\nenabled = true\n";
+        let effective = |toggled_by: ConfigLayerView, session| {
+            let config =
+                resolve_agent_config(&[definitions.clone(), toggled_by], session, &NoConsent);
+            let states: Vec<_> = config
+                .security
+                .iter()
+                .filter(|value| value.layer.scope.tag == "command-line")
+                .map(|value| (value.item.clone(), value.state.clone()))
+                .collect();
+            (config.hooks.len(), config.mcp_servers.len(), states)
+        };
+        let flags = layer("command-line", ConfigScopeTier::InvokingUser, toggles);
+
+        assert_eq!(
+            effective(flags.clone(), SessionPolicy::UNRESTRICTED),
+            (1, 1, Vec::new())
+        );
+        let (hooks, servers, states) = effective(flags, SessionPolicy::THIRD_PARTY);
+        assert_eq!((hooks, servers), (0, 0), "{states:?}");
+        assert_eq!(states.len(), 2, "{states:?}");
+        assert!(
+            states
+                .iter()
+                .all(|(_, state)| matches!(state, SecurityState::RefusedByGrant { .. })),
+            "{states:?}"
+        );
+        assert_eq!(
+            effective(user(toggles), SessionPolicy::THIRD_PARTY),
+            (1, 1, Vec::new())
+        );
+    }
+
+    /// The question of a toggle names the tier of the restored definition, and
+    /// the question of a definition the tier of its own layer.
+    #[test]
+    fn a_question_names_the_tier_that_defines_the_value() {
+        let hook = "[[agent-config.hooks]]\nid = \"h\"\nevent = \"stop\"\ncommand = \"a\"\n";
+        let own = user(&format!("{hook}enabled = false\n"));
+        let toggle = repo("[[agent-config.hooks]]\nid = \"h\"\nenabled = true\n");
+        for (layers, defined_by) in [
+            (vec![own, toggle], ConfigScopeTier::Configured),
+            (vec![repo(hook)], ConfigScopeTier::Untrusted),
+        ] {
+            let config = resolve(&layers);
+            let asked: Vec<_> = config
+                .pending_consent()
+                .map(|query| (query.scope.as_str(), query.defined_by))
+                .collect();
+            assert_eq!(asked, [("repo", defined_by)]);
+        }
     }
 
     #[test]

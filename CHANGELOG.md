@@ -136,3 +136,8 @@ new`; `ah plan refine` drives an existing plan to its coherence gate,
 - A repository's or an unenrolled workspace's configuration file with an
   unusable `command-execution-shell` key contributes nothing, and a warning names
   the file and the key. The person's own settings apply.
+- A consent for a value of `[agent-config]` holds for the folder that gives the
+  value, so `ah` asks once per repository. The question shows the value on one
+  line with every hidden character escaped, the interpreter that runs a hook's
+  command string, and the folder. A hook of the user, an administrator or an
+  Extension runs under the interpreter that the user or an administrator set.

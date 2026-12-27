@@ -81,7 +81,10 @@ decision it can (`deny`) and the launch report says so.
 and `prompt` on `user-prompt-submit` only. `tool` is `null` for a native tool
 the agent's mapping does not name; such a call runs only the hooks without a
 `matcher`. A command string runs with the command execution shell the launch
-resolved; an argv array runs as given.
+resolved; an argv array runs as given. A hook of the user, an administrator or an
+Extension runs with the one that the user or an administrator set, else with the
+platform's default; a repository's or a workspace's interpreter runs only its own
+hooks.
 
 The **blocking events** are `pre-tool-use`, `permission-request` and
 `user-prompt-submit`: a `deny` blocks the call, the permission or the prompt,

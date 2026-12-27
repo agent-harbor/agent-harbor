@@ -31,12 +31,13 @@ use ah_agents::agent_config::hooks::HookRuntime;
 use ah_agents::agent_config::report::{LaunchReport, ReportResult};
 use ah_agents::agent_config::{AgentConfigInputs, AgentConfigPlan, ExtensionInput, TargetAgent};
 use ah_config_types::agent_config::{ConsentLookup, ConsentQuery};
-use ah_config_types::policy_floor::SessionPolicy;
+use ah_config_types::policy_floor::{ConfigScopeTier, SessionPolicy};
 use ah_domain_types::AgentSoftware;
 use anyhow::Context as _;
 
 use crate::agent::extensions_launch::ResolvedExtension;
 use crate::agent::start;
+use crate::agent_config_consent::ConsentTerms;
 
 /// The name of the launch report file in the session's recording directory.
 pub const LAUNCH_REPORT_FILE_NAME: &str = "agent-config-report.json";
@@ -76,7 +77,7 @@ pub fn session_dir(state_root: &Path) -> PathBuf {
 /// planning raised.
 // Each argument is one independent input of the plan (what is configured,
 // for which agent, where, under which policy and consent store, what the
-// launch knows, and how hooks run); bundling them into a struct used nowhere
+// launch knows, and the terms of a consent, with how hooks run); bundling them into a struct used nowhere
 // else would only rename the list.
 #[allow(clippy::too_many_arguments)]
 pub async fn plan_launch(
@@ -87,9 +88,11 @@ pub async fn plan_launch(
     session: SessionPolicy,
     db: Option<&ah_local_db::Database>,
     launch: &ah_agents::agent_config::LaunchFacts,
-    hook_runtime: &HookRuntime,
+    terms: &ConsentTerms<'_>,
 ) -> PlannedLaunch {
-    let resolution = crate::agent_config_consent::resolve_with_store(layers, session, db).await;
+    let resolution =
+        crate::agent_config_consent::resolve_with_store(layers, session, db, terms).await;
+    let hook_runtime = terms.hook_runtime();
     let extension_inputs: Vec<ExtensionInput<'_>> = extensions
         .iter()
         .map(|item| ExtensionInput {
@@ -118,7 +121,7 @@ pub async fn plan_launch(
             pending_consent: pending,
         };
     }
-    let answers = crate::agent_config_consent::consented(db, &asked).await;
+    let answers = crate::agent_config_consent::consented(db, &asked, terms).await;
     pending.extend(asked.into_iter().filter(|query| !answers.contains(query)));
     pending.sort();
     pending.dedup();
@@ -146,40 +149,6 @@ pub struct PlannedLaunch {
     pub plan: AgentConfigPlan,
     /// The withheld values' consent questions.
     pub pending_consent: Vec<ConsentQuery>,
-}
-
-/// Ask the user, on the terminal, about each withheld value; record every
-/// grant. Returns how many were granted.
-async fn prompt_for_consent(
-    pending: &[ConsentQuery],
-    db: &ah_local_db::Database,
-) -> anyhow::Result<usize> {
-    use std::io::{BufRead as _, Write as _};
-
-    let mut granted = 0;
-    for query in pending {
-        let mut stderr = std::io::stderr();
-        writeln!(
-            stderr,
-            "agent-config: the {} layer sets the security-critical value {}:",
-            query.scope, query.key
-        )?;
-        for line in query.text.lines() {
-            writeln!(stderr, "    {line}")?;
-        }
-        write!(
-            stderr,
-            "Allow it for this and later sessions while it is unchanged? [y/N] "
-        )?;
-        stderr.flush()?;
-        let mut answer = String::new();
-        std::io::stdin().lock().read_line(&mut answer)?;
-        if matches!(answer.trim(), "y" | "Y" | "yes" | "YES" | "Yes") {
-            crate::agent_config_consent::record_consent(db, query).await?;
-            granted += 1;
-        }
-    }
-    Ok(granted)
 }
 
 /// The launch's view of the report: a remote executor delivers nothing yet,
@@ -342,14 +311,15 @@ pub struct LaunchFacts<'a> {
     /// Whether the agent runs on a remote executor.
     pub remote: bool,
     /// Whether the launch may ask the user for consent on the terminal
-    /// (interactive, with a terminal on standard input).
+    /// (interactive, with a terminal on standard input and standard error).
     pub may_prompt: bool,
     /// The configuration layers of the task.
     pub layers: &'a [ah_config_types::sandbox_profiles::ConfigLayerView],
     /// The task's enabled Extensions.
     pub extensions: &'a [ResolvedExtension],
-    /// The `ah` hook registrations run and the command execution shell.
-    pub hook_runtime: HookRuntime,
+    /// What a consent covers, with the `ah` hook registrations run and the
+    /// command execution shells.
+    pub consent_terms: ConsentTerms<'a>,
     /// The prompt the user gave a headless (one-shot) launch that composes
     /// its first turn from it, as given: its one turn is whatever the launch
     /// puts in front of it followed by this line
@@ -431,14 +401,20 @@ pub async fn apply_to_launch(
         session,
         db.as_ref(),
         &launch,
-        &facts.hook_runtime,
+        &facts.consent_terms,
     )
     .await;
     // Consent at launch (README § Security): an interactive launch asks about
     // each withheld value, records the answers, and plans again; a
     // non-interactive one proceeds without them, reporting them withheld.
     if let (true, Some(db)) = (facts.may_prompt && !planned.pending_consent.is_empty(), &db) {
-        if prompt_for_consent(&planned.pending_consent, db).await? > 0 {
+        let granted = crate::agent_config_consent::prompt_for_consent(
+            &planned.pending_consent,
+            db,
+            &facts.consent_terms,
+        )
+        .await?;
+        if granted > 0 {
             planned = plan_launch(
                 facts.layers,
                 facts.extensions,
@@ -447,7 +423,7 @@ pub async fn apply_to_launch(
                 session,
                 Some(db),
                 &launch,
-                &facts.hook_runtime,
+                &facts.consent_terms,
             )
             .await;
         }
@@ -720,10 +696,11 @@ impl start::AgentStartArgs {
                 show: self.show_agent_config,
                 remote: self.is_remote_executor_launch(),
                 may_prompt: !self.non_interactive
-                    && std::io::IsTerminal::is_terminal(&std::io::stdin()),
+                    && std::io::IsTerminal::is_terminal(&std::io::stdin())
+                    && std::io::IsTerminal::is_terminal(&std::io::stderr()),
                 layers: config_result.effective.layers(),
                 extensions,
-                hook_runtime: hook_runtime(&config_result),
+                consent_terms: ConsentTerms::of(&config_result)?,
                 headless_launch_prompt: self.prompt.as_deref().filter(|_| {
                     self.launch_is_one_shot(agent_software) && self.composes_first_turn()
                 }),
@@ -749,18 +726,29 @@ impl start::AgentStartArgs {
 }
 
 /// What hook registrations run: this `ah` (by absolute path, so the agent's
-/// `PATH` does not decide it) and the command execution shell the loaded
-/// configuration resolves (`specs/Configuration.md` § Command execution
-/// shell), both fixed into the session's snapshot at launch.
-fn hook_runtime(config: &crate::config::ConfigResult) -> HookRuntime {
-    let shell = crate::config::command_shell(&config.command_execution);
-    let mut command_shell = vec![shell.program().to_string_lossy().into_owned()];
-    command_shell.extend(shell.args().iter().map(|arg| arg.to_string_lossy().into_owned()));
-    HookRuntime {
+/// `PATH` does not decide it) and the command execution shells the loaded
+/// configuration resolves for the hooks of each tier
+/// ([`crate::config::command_shell_for`]), fixed into the session's snapshot at
+/// launch.
+///
+/// # Errors
+///
+/// When a layer of the user or an administrator names no usable interpreter.
+pub(crate) fn hook_runtime(config: &crate::config::ConfigResult) -> anyhow::Result<HookRuntime> {
+    let shell_for = |tier| -> anyhow::Result<Vec<String>> {
+        let shell =
+            crate::config::command_shell_for(config, tier, SessionPolicy::from_env())?.shell;
+        Ok(std::iter::once(shell.program())
+            .chain(shell.args().iter().map(std::ffi::OsString::as_os_str))
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect())
+    };
+    Ok(HookRuntime {
         ah_program: ah_core::agent_executor::ah_full_path()
             .unwrap_or_else(|_| HookRuntime::default().ah_program),
-        command_shell,
-    }
+        command_shell: shell_for(ConfigScopeTier::Untrusted)?,
+        own_command_shell: shell_for(ConfigScopeTier::Configured)?,
+    })
 }
 
 /// The enabled Extensions a launch of `agent` from `repo_root` would take,
@@ -922,7 +910,7 @@ impl PreviewArgs {
                 )),
                 ..Default::default()
             },
-            &hook_runtime(&config),
+            &ConsentTerms::of(&config)?,
         )
         .await
         .plan;
@@ -1145,12 +1133,47 @@ mod tests {
         emit_report_event(&report, &dir.path().join("absent.sock"), "s").await;
     }
 
+    /// The launch takes the interpreter of the user's hooks from the user's file
+    /// and the one of the repository's from the repository's, and a consent
+    /// names the repository's folder.
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_hooks_of_each_layer_get_its_interpreter() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let root = tempfile::tempdir().expect("temp dir");
+        let (ah_home, repo) = (root.path().join("ah-home"), root.path().join("repo"));
+        std::fs::create_dir_all(&ah_home).expect("mkdir ah-home");
+        std::fs::create_dir_all(repo.join(".agents")).expect("mkdir .agents");
+        for (path, shell) in [
+            (ah_home.join("config.toml"), "own-sh"),
+            (repo.join(".agents").join("config.toml"), "repo-sh"),
+        ] {
+            let line = format!("command-execution-shell = \"{shell} -c\"\n");
+            std::fs::write(path, line).expect("write a configuration");
+        }
+        // `EnvSnapshot` restores the variables.
+        unsafe {
+            std::env::set_var("HOME", root.path());
+            std::env::set_var("AH_HOME", &ah_home);
+            std::env::remove_var("AH_USER_CONFIG_LOCATION");
+            std::env::remove_var("AH_COMMAND_EXECUTION_SHELL");
+            std::env::remove_var(ah_config_types::session_trust::THIRD_PARTY_GRANT_ENV);
+        }
+
+        let config = crate::config::load_config(repo.to_str(), None, None).expect("loads");
+        let terms = ConsentTerms::of(&config).expect("the terms");
+        let runtime = terms.hook_runtime();
+        assert_eq!(runtime.command_shell, ["repo-sh", "-c"]);
+        assert_eq!(runtime.own_command_shell, ["own-sh", "-c"]);
+    }
+
     #[test]
     fn the_recording_consent_records_and_answers() {
         let query = ConsentQuery {
             key: "k".into(),
             text: "t".into(),
             scope: "repo".into(),
+            defined_by: ConfigScopeTier::Untrusted,
         };
         let consent = RecordingConsent {
             answers: HashSet::from([query.clone()]),

@@ -688,6 +688,7 @@ pub async fn explain(
                 resolved.effective.layers(),
                 SessionPolicy::from_env(),
                 db.as_ref(),
+                &crate::agent_config_consent::ConsentTerms::of(&resolved)?,
             )
             .await
             .explain(key)
@@ -1287,15 +1288,17 @@ pub async fn explain_security(repo: Option<String>, config_file: Option<&str>) -
     // `[agent-config]` (SAC-M1): its security-critical values merge and are
     // consent-gated by the section's own resolver, from the store the
     // `[branch]` hooks above use, so its block reports that resolution.
+    let terms = crate::agent_config_consent::ConsentTerms::of(&resolved)?;
     let agent_config = crate::agent_config_consent::resolve_with_store(
         resolved.effective.layers(),
         session,
         db.as_ref(),
+        &terms,
     )
     .await;
     print!(
         "{}",
-        crate::agent_config_consent::render_explain_security(&agent_config, db.is_some())
+        crate::agent_config_consent::render_explain_security(&agent_config, db.is_some(), &terms)
     );
     Ok(())
 }

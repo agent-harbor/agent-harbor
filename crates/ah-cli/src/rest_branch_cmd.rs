@@ -1921,6 +1921,14 @@ pub(crate) struct ConsentFolders<'a> {
 }
 
 impl<'a> ConsentFolders<'a> {
+    /// The folder of the repository and the root folder of the workspace.
+    pub(crate) fn new(repository: Option<&'a Path>, workspace: Option<&'a Path>) -> Self {
+        Self {
+            repository,
+            workspace,
+        }
+    }
+
     /// The folders `config` was resolved from.
     pub(crate) fn of(config: &'a ConfigResult) -> Self {
         Self {
@@ -1944,7 +1952,7 @@ impl<'a> ConsentFolders<'a> {
     }
 
     /// The real path of the folder that gives a value of `scope`.
-    fn folder(&self, scope: Scope) -> Option<String> {
+    pub(crate) fn folder(&self, scope: Scope) -> Option<String> {
         let folder = match scope {
             Scope::WorkspaceFile => self.workspace,
             _ => self.repository,

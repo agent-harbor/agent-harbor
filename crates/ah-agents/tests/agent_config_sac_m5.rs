@@ -122,6 +122,7 @@ fn runtime() -> HookRuntime {
     HookRuntime {
         ah_program: AH_PROGRAM.to_string(),
         command_shell: vec!["sh".to_string(), "-c".to_string()],
+        own_command_shell: vec!["sh".to_string(), "-c".to_string()],
     }
 }
 
