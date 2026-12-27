@@ -1050,10 +1050,10 @@ different replicas are serialized by the CAS rather than by routing to a
 single owner, and a second replica never needs to proxy a concurrent writer.
 The router activates when **axis-1 in-process actor ownership**
 (`PostgresShardCoordinator`) lands (multiple replicas holding live actors for
-distinct shards); until then the library + its tests guarantee the mechanism is correct and ready, not that it is
-on the hot path. This is the intended staging, not a
-gap. Either way, the **no-client-`307`** invariant holds: the first-release path
-never redirects clients across replicas.
+distinct shards); until then the library + its tests guarantee the mechanism is
+correct and ready, not that it is on the hot path. This is the intended staging,
+not a gap. Either way, the **no-client-`307`** invariant holds: the
+first-release path never redirects clients across replicas.
 
 **Requests for a connection another hub replica holds (§10, FHA-AREQ7;
 plan milestone FHA-M9).** Writes need no owner routing, but a daemon's reverse

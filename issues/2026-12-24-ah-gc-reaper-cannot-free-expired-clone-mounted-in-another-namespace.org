@@ -1,0 +1,136 @@
+#+TITLE: ah gc / hourly reaper cannot free an expired ephemeral-workspace branch clone that is still mounted in another mount namespace
+
+* Issue
+  :PROPERTIES:
+  :status: open (cause inferred; host build and dry-run flags not recorded)
+  :recorded: 2026-12-24
+  :observed_in: agent-harbor @ unknown (the build the host ran was not recorded); a fleet host, one branch clone with =ah:lifecycle=ephemeral-workspace= and its origin snapshot
+  :area: ZFS branch teardown and the reaper (crates/ah-fs-snapshots reconciler, crates/ah-cli/src/gc.rs, crates/ah-fs-snapshots-daemon), session sandboxes that mount the branch view
+  :spec: specs/Task-Resource-Management.md (§1 "Processes a session leaves behind", §4 "The reconciler / reaper", "Leases alone never destroy a branch"); specs/CLI/gc.md (ah gc zfs-snapshots); specs/Durable-Execution-State-and-HA.md (ZFS resource-lifecycle handoff)
+  :related: issues/2026-10-12-ah-branch-rm-fails-busy-without-naming-the-process-holding-the-clone.org; issues/2026-10-24-leaked-safety-harness-sandboxes-spin-for-hours-and-pin-zfs-branch-snapshots.org; issues/2026-12-24-ah-branch-keeps-base-snapshots-alive-pinning-stale-files.org
+  :END:
+
+* Observed
+
+  On a fleet host, a read-only census of the Agent Harbor ZFS resources
+  found one branch clone tagged =ah:lifecycle=ephemeral-workspace= whose lease
+  had expired about 13.5 hours earlier, together with its origin snapshot. The
+  snapshot pins about 134 GiB; the clone itself holds about 0.5 GiB.
+
+  - The clone is not mounted in the host's mount namespace.
+  - Destroying it through the snapshots daemon fails with =EBUSY=
+    ("dataset is busy"). That some other mount namespace still has it mounted
+    is inferred (§ "Evidence").
+  - The failure does not say which process or namespace holds the clone.
+  - Inferred, not observed: no later pass frees the clone. Under the texts
+    in § "Expected" the hourly pass (=ah gc zfs-snapshots=) does not select
+    it while it is held; a pass that did select it would meet the same
+    =EBUSY=, since nothing ends the namespace.
+  - Because the clone cannot go, its origin snapshot cannot go either, and
+    the ~134 GiB stays pinned.
+  - A dry run of the garbage collector listed both as eligible. Its command
+    and flags were not recorded (§ "Evidence").
+
+  The origin snapshot cannot be destroyed while the clone exists, unless the
+  clone is promoted (=zfs promote=), which only moves the dependency to the
+  other dataset. See
+  =issues/2026-12-24-ah-branch-keeps-base-snapshots-alive-pinning-stale-files.org=.
+  Freeing the ~134 GiB therefore needs the clone gone first.
+
+* Expected
+
+  The specifications say what happens to such a clone in these places:
+
+  - =specs/Task-Resource-Management.md= § "Processes a session leaves
+    behind": while any process runs inside a branch view, the view's mount
+    namespace, and the clone bound in it, stays alive, and ZFS refuses to
+    destroy the clone. An agent launch stops what it left in its view before
+    releasing the session's resources. What a scan of the launcher's
+    descendants cannot find (a process that joined the view's namespaces, or
+    one holding the namespace through a passed file descriptor) "still pins
+    the clone; for it the reaper (§4) is the backstop".
+  - The same section: the post-session destroy is retried while ZFS reports
+    the target busy (6.3 s in all); "Nothing else waits out a busy target",
+    "not reaper sweeps". A failed post-session destroy leaves the clone's
+    intent =terminating=, "which is the reaper's authority to retry it (§4)".
+  - § 4, "Owner death and the leak GC", Holders: the GC finds from =/proc=
+    the processes that hold each object, among them one whose mount
+    namespace has the dataset mounted privately. "A held object is never
+    selected, whatever its tier." "Every busy failure names the holders
+    visible to the GC (pid, =comm=, uid), or says that none is visible."
+  - § "Leases alone never destroy a branch" and =specs/CLI/gc.md=
+    (=ah gc zfs-snapshots=): an expired lease never selects a branch
+    workspace on its own; =--include-branch-clones= selects only those whose
+    branch the invoking user deleted. A run that cannot destroy a selected
+    resource exits non-zero.
+
+  Inferred from those texts, not stated by them: a clone held in another
+  mount namespace is never selected while it is held, and a retry cannot
+  succeed while that namespace lives, so the backstop the first item names
+  never frees it. Whether the observed host departed from these texts is not
+  known, because its build and the dry run's flags were not recorded.
+
+  Not specified. Proposed: a session leaves no mount namespace that holds the
+  clone, and a resource that stays unreclaimed raises an alert
+  (§ "Suggested direction").
+
+* Evidence
+
+  - The lease age, the sizes, the lifecycle tag and the dry run's list come
+    from a read-only census of the host's Agent Harbor ZFS resources on
+    2026-12-24. The =EBUSY= comes from destroying the clone through the
+    snapshots daemon. The raw output is not attached, because it describes one
+    private host.
+  - Not known: which =ah= build the host ran, which command made the destroy
+    that failed, which command and flags produced
+    the dry run's list, whether =--include-branch-clones= was given, and
+    whether the branch had been deleted. The list is therefore not evidence of
+    a second defect.
+  - No reaper journal or pass result was read. That no later pass
+    frees the clone is inferred.
+  - That another mount namespace holds the clone is inferred: the destroy
+    fails as busy, and the clone is not mounted in the host's mount
+    namespace. This record does not name the holding process.
+  - To check a host: list the clones tagged
+    =ah:lifecycle=ephemeral-workspace= whose lease has expired, look for each
+    one's mount in =/proc/<pid>/mountinfo= of the running processes, and
+    compare with what =ah gc zfs-snapshots= lists as eligible.
+
+* Suggested direction
+
+  1. *Release the mount at session end.* Whatever mounts the clone in a
+     private mount namespace (a session sandbox, a path-preserving branch
+     view) unmounts it when the session ends, or mounts it in the host
+     namespace instead, so that a finished session leaves no namespace
+     holding the clone. The process stop in § "Processes a session leaves
+     behind" covers the launcher's descendants; this covers the namespace
+     itself, including ones held open by processes outside that tree.
+  2. *Name the holder on =EBUSY=, as § 4 Holders already requires.* When a
+     destroy or unmount of a clone fails with =EBUSY=, the reaper and
+     =ah gc zfs-snapshots= report the pid and comm of each process whose
+     mount namespace holds the clone (the =/proc= scan § 4 Holders specifies
+     for the GC), instead of only "failed". This is the reaper-side twin of
+     =issues/2026-10-12-ah-branch-rm-fails-busy-without-naming-the-process-holding-the-clone.org=,
+     which asks the same for =ah branch rm=.
+  3. *Alert on unreclaimed expired resources.* A metric, or an =ah health=
+     finding, for an expired resource the reaper has not reclaimed on
+     more than N consecutive passes, with its size and the holder from (2),
+     so that a pinned clone is seen in hours rather than found by a disk
+     census.
+
+  - This does not ask the reaper to force the destroy, or to kill processes
+    in another namespace on its own. Which processes may be stopped is the
+    session's and the operator's decision, as the existing specs require.
+  - Until (1)–(3) exist, an operator who finds such a clone can stop the
+    holding processes and then rerun the destroy.
+
+* Related
+
+  - =issues/2026-12-10-the-hourly-zfs-reaper-destroyed-live-branches-whose-leases-had-expired.org=:
+    why an expired lease alone no longer selects a branch workspace.
+  - =issues/2026-10-12-ah-branch-rm-fails-busy-without-naming-the-process-holding-the-clone.org=:
+    the same missing holder name, for =ah branch rm=.
+  - =issues/2026-10-24-leaked-safety-harness-sandboxes-spin-for-hours-and-pin-zfs-branch-snapshots.org=:
+    leaked sandboxes that pin branch snapshots.
+  - =issues/2026-12-24-ah-branch-keeps-base-snapshots-alive-pinning-stale-files.org=:
+    why the origin snapshot stays while a clone exists.

@@ -92,10 +92,20 @@
   Channel handoff). What remains is code: the =inbound_email= sink reports
   when every recipient has an outcome, the handler answers =202= and
   completes the claim only then, a pending claim older than ten minutes is
-  taken over (each claim with its own token), a failed handler is not
-  acknowledged, and the adapters' request timeouts cover dispatch time.
-  Not yet decided: whether a retry after a failed handler skips the
-  recipients already settled. The plan is
+  taken over (each claim with its own token) and pruned with the expired
+  claims, a failed handler is not acknowledged ("Failed handlers",
+  proposed), the adapters' request timeouts cover dispatch time, and the
+  adapters retry for longer than ten minutes. A retry dispatches every
+  recipient again; the per-install dedup and the single-use login mail keep
+  the handled ones from being handled twice. The IMAP source continues its
+  cycle after a failed handler. It waits with a growing backoff before trying
+  that message again, leaves waiting messages out of its 100-message fetch,
+  and marks a message =\Seen=, with a warning naming its UID, after a day of
+  failed handlers counted from the first one. § 2.4 of
+  =docs/operations/inbound-email-self-hosted.md= changes with that code: it
+  tells operators that a message marked seen that way was never delivered,
+  how to find it (the warning, the =handler_failed= audit records) before a
+  retention rule removes it, and to mark it unseen to replay it. The plan is
   =milestones/2026-10-15-Inbound-Email.milestones.org= (dormant); the test
   under "Confirmation" judges against step 6 as now written.
 
@@ -125,5 +135,14 @@
      dispatched.
   5. Control: the same post without a restart reaches the handler and
      passes today.
+  6. Variant (a failed handler): a message to two test mailboxes, where one
+     handler succeeds and the other panics once. The first post is answered
+     =5xx=; the retry is answered =202=, the panicking handler has then
+     succeeded, and the other mailbox's Email Channel dispatch ran once.
+  7. Variant (the IMAP source): of two unseen messages the first one's
+     handler always fails. The second is dispatched in the same cycle. On
+     later polls the first message is fetched again only once its backoff has
+     passed, and a server started after the message's day has passed still
+     tries it.
 
   Exact comparison of handler invocations. Linux is enough.
