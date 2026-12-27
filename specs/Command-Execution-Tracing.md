@@ -1001,25 +1001,43 @@ The macOS half of the matrix — the SIP shells reached through the rewrite — 
 
 ### 10. Images that run under a seccomp filter (Linux)
 
-The shim makes syscalls the traced program never asked for: at `exit` it may connect to the
-recorder, and describing the process takes `getppid`, `socket` and `connect`. A process that has
-installed a seccomp filter which kills on an unlisted syscall turns any of them into SIGSYS. OpenSSH
-10's pre-authentication child, `sshd-auth`, is one: it closes every descriptor above 2 (which
-detaches the shim's recorder connection), installs the filter, and calls `exit`. The shim reconnected
-there, the child was killed, and the client saw `Connection reset by peer`
-(`kex_exchange_identification`); on a host whose commands run under the shim, every loopback `sshd`
-test failed that way.
+The shim makes syscalls the traced program never asked for: `getpid` and `fstat` to check its
+recorder connection, `getppid`, `socket` and `connect` to report the program's `exit`. In a process
+that has installed a seccomp filter which kills on an unlisted syscall, any of them is SIGSYS.
+OpenSSH's pre-authentication child (`sshd-auth`) and `pasta` run under such filters.
 
-- The shim cannot ask whether a filter is installed: `prctl(PR_GET_SECCOMP)` and `seccomp(2)` are
-  syscalls the same filter kills. So it recognises the image, by the basename of `/proc/self/exe`.
-  The only image so named is `sshd-auth`, an exact match: `sshd` and `sshd-session` run unsandboxed
-  and stay traced.
-- In such an image the shim's state is `Disabled`, exactly as in a Node.js process (where the
-  shim is likewise inert): no connection at load, none at `exit` or in any other hook, no self-report.
-  Propagation stays on, so the authenticated session and the commands it starts are traced.
-- Adding an image to the list needs the same evidence: a measured kill naming the syscall
-  (`journalctl -k`, `type=1326`), and a test that runs the image's behaviour under the shim
-  (`tests/seccomp_sandboxed_image.rs`).
+- **Silence.** One in-memory flag says that the shim must make no syscall of its own. Every recording
+  hook reads it first: a silent process reports no command, output, child or end. Its parent's wait
+  hook still reports its end, as for any child.
+- **When it is set.** In the hook on the C library's `prctl`, just before `PR_SET_SECCOMP` is passed
+  on: the shim reports `ReportsEnd` (below), sends what is queued and closes the calling thread's recorder connection, whose
+  destructor would otherwise make syscalls inside `exit`. If the kernel refuses the filter, the
+  process is recorded again.
+- **The last report.** `ReportsEnd { command_id, pid, ppid, executable, cause, timestamp_ns }`, appended last
+  to the `Request` union, says that the process goes on and its reports stop. A reader takes what
+  follows as unknown, never as idle or ended, until the process reports again (after an exec, or
+  because the kernel refused the filter). "Again" goes by the messages' timestamps, not by their
+  arrival: the shim stops reporting, reads the clock, and then sends. The session's bridge logs it and relays it upstream; it is no
+  output of the program and does not appear as such. It goes over a connection of its own, which waits
+  at most 2 s for the recorder; if it cannot be sent, the filter is installed all the same. An image
+  silent from load sends none. A reader older than the message cannot decode it: it logs an error and
+  closes that connection, and no other report is on it. A relay to an older upstream bridge may lose
+  the one message after it.
+- **Images known by name.** A filter installed by a raw syscall is not seen, and the shim cannot ask:
+  `prctl(PR_GET_SECCOMP)` and `seccomp(2)` are syscalls the same filter kills. Such an image is
+  silent from load, recognised by the exact basename of `/proc/self/exe`. The list holds `sshd-auth`
+  only; `sshd` and `sshd-session` stay traced. Adding a name needs a measured kill that names the
+  syscall (`journalctl -k`, `type=1326`), evidence that the image does not install its filter through
+  `prctl`, and a test.
+- **Scope.** The flag is the process's, although a filter may apply to one thread: recording less is
+  preferred to killing the program. Forked children inherit it, as they inherit the filter. After
+  `vfork` parent and child share memory, so a filter installed there silences the parent too. An
+  exec ends it: the new image loads its own shim, which does not know of a filter it inherited. A
+  filter that allows `exec` but kills on the shim's syscalls therefore still ends the new image.
+- **What silence leaves as it is.** The exec veto (§ 8) never reads the flag: an armed process under a
+  filter is asked about and refused as any other, and where the filter keeps it from reaching the
+  policy server, the exec does not happen (it is refused, or the kernel ends the process). Propagation
+  into children, connect redirection and the exec rewrites are not recording and go on as well.
 
 ## Verification Strategy
 

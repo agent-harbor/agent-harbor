@@ -626,7 +626,8 @@ pub mod test_utils {
                         | Request::FileWrite(_)
                         | Request::AllowlistInsert(_)
                         | Request::AllowlistMatchConsume(_)
-                        | Request::ExecCheck(_) => None,
+                        | Request::ExecCheck(_)
+                        | Request::ReportsEnd(_) => None,
                     }
                 }
             };

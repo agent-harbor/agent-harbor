@@ -43,7 +43,7 @@ pub use messages::{
     AllowlistInsert, AllowlistInsertResponse, AllowlistMatchConsume, AllowlistMatchConsumeResponse,
     COMMAND_END_FRAME_LEN, CommandChunk, CommandEnd, CommandEvent, CommandStart,
     CommandTraceMessage, ExecCheckRequest, ExecCheckResponse, FileWrite, HandshakeMessage,
-    HandshakeResponse, Request, Response,
+    HandshakeResponse, REPORTS_END_SECCOMP_FILTER, ReportsEnd, Request, Response,
 };
 
 /// The `command_id` the shim puts on every message about the process `pid`:

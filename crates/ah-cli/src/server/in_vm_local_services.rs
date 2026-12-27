@@ -7660,7 +7660,8 @@ fn spawn_cmdtrace_server_with_trigger(
                     // The exec-time veto is answered by the CommandTraceServer
                     // itself (from the session's removal policy), never by a
                     // recorder-side sink. @spec specs/Agent-Safety-Prompts.md
-                    | ah_command_trace_proto::Request::ExecCheck(_) => {
+                    | ah_command_trace_proto::Request::ExecCheck(_)
+                    | ah_command_trace_proto::Request::ReportsEnd(_) => {
                         return None;
                     }
                 };

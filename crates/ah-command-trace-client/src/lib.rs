@@ -11,7 +11,7 @@ pub mod io_trait;
 
 use ah_command_trace_proto::{
     CommandChunk, CommandEnd, CommandStart, ExecCheckRequest, ExecCheckResponse, FileWrite,
-    HandshakeMessage, Request, Response, decode_ssz, encode_ssz,
+    HandshakeMessage, ReportsEnd, Request, Response, decode_ssz, encode_ssz,
 };
 use anyhow::{Context, Result, anyhow};
 use io_trait::{SocketHandle, SocketIO};
@@ -534,6 +534,11 @@ impl<IO: SocketIO> CommandTraceClient<IO> {
     /// either with an exit code or due to a signal.
     pub fn send_command_end(&mut self, command_end: CommandEnd) -> Result<()> {
         self.send_request(Request::CommandEnd(command_end))
+    }
+
+    /// Send the last notification of a process whose shim goes silent.
+    pub fn send_reports_end(&mut self, reports_end: ReportsEnd) -> Result<()> {
+        self.send_request(Request::ReportsEnd(reports_end))
     }
 
     /// Send a FileWrite notification.

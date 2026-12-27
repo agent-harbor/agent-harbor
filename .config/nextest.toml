@@ -215,7 +215,8 @@ setup = 'build-abort-points-probe'
 #
 # H1's `shim_propagation_cannot_be_escaped` launches every exec entry point
 # through that same proven sandbox, so it needs the helper (and the shim, below).
-filter = 'package(=ah-safety-harness) | binary(exec_check) | binary(enforcement_self_test) | binary(filesystem_sandbox) | binary(claude_safety_prompt_catalogue) | binary(claude_safety_prompts_layered) | binary(shim_propagation_cannot_be_escaped)'
+# So do the veto cases of `seccomp_sandboxed_image` (Linux).
+filter = 'package(=ah-safety-harness) | binary(exec_check) | binary(enforcement_self_test) | binary(filesystem_sandbox) | binary(claude_safety_prompt_catalogue) | binary(claude_safety_prompts_layered) | binary(shim_propagation_cannot_be_escaped) | binary(seccomp_sandboxed_image)'
 setup = 'build-sbx-helper'
 
 # Layer 2's launcher on macOS, for the same set of tests the Linux helper
@@ -255,13 +256,14 @@ slow-timeout = { period = "120s", terminate-after = 10 }
 # So does its send-buffer test, which reads `SO_SNDBUF` off the connection the
 # real artifact opened and times a start against a stalled recorder.
 # So does its dlopen-constructor test, which runs a program under it.
+# So does its seccomp test, whose programs run under it and a filter.
 # H1's propagation matrix preloads the real artifact too, and the macOS test
 # of two shim copies in one process inserts it (and a copy of it).
 # ah-cli's live Anti-Halting recording tests run their stand-in agents under
 # it: a recorder that finds no shim in the target directory (none was built,
 # since `-p ah-cli` does not build a cdylib) or a stale one would observe an
 # older shim's behaviour, or none.
-filter = 'binary(=live_anti_halting_record) | binary(exec_check) | binary(stacked_shim_copies_macos) | binary(recorder_fd_ownership) | binary(fork_exec_window) | binary(fork_exec_environment) | binary(signal_context_wait) | binary(dlopen_constructor_thread) | binary(child_preload_preservation) | binary(trace_connection_send_buffer) | binary(ssh_under_the_shim) | binary(recorder_terminal_input_e2e) | binary(enforcement_self_test) | package(=ah-safety-harness) | binary(claude_safety_prompts_layered) | binary(shim_propagation_cannot_be_escaped)'
+filter = 'binary(=live_anti_halting_record) | binary(exec_check) | binary(stacked_shim_copies_macos) | binary(recorder_fd_ownership) | binary(fork_exec_window) | binary(fork_exec_environment) | binary(signal_context_wait) | binary(dlopen_constructor_thread) | binary(child_preload_preservation) | binary(trace_connection_send_buffer) | binary(ssh_under_the_shim) | binary(recorder_terminal_input_e2e) | binary(enforcement_self_test) | package(=ah-safety-harness) | binary(claude_safety_prompts_layered) | binary(shim_propagation_cannot_be_escaped) | binary(seccomp_sandboxed_image)'
 setup = 'build-cmdtrace-shim'
 
 # ── standalone CLI binaries (ah-cli parity tests) ────────────────────────

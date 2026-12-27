@@ -79,6 +79,10 @@ pub mod posix;
 /// signal handler (the wait family, `_exit`).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod signal_safe;
+/// Whether the recording hooks must make no syscall of their own.
+/// @spec specs/Command-Execution-Tracing.md § "10. Images that run under a seccomp filter (Linux)"
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) mod silence;
 /// The directory a posix_spawn child runs in (Linux).
 #[cfg(target_os = "linux")]
 pub mod spawn_chdir;

@@ -188,7 +188,7 @@ impl CommandTraceBridgeConfig {
     }
 
     /// Also relay every trace notification (`CommandStart`, `CommandChunk`,
-    /// `CommandEnd`, `FileWrite`) to the bridge listening at `upstream`.
+    /// `CommandEnd`, `FileWrite`, `ReportsEnd`) to the bridge listening at `upstream`.
     ///
     /// A recorder that injects the shim with its own socket replaces the
     /// `AH_CMDTRACE_SOCKET` its launcher may have set for the session (the
@@ -497,6 +497,14 @@ impl CommandTraceBridge {
                 if let Some(monitor_input) = &monitor_input {
                     monitor_input.observe(&request);
                 }
+                if let Request::ReportsEnd(end) = &request {
+                    tracing::info!(
+                        pid = end.pid,
+                        executable = %String::from_utf8_lossy(&end.executable),
+                        cause = end.cause,
+                        "a traced process installs a seccomp filter; its later reports are off"
+                    );
+                }
                 // Only starts and ends place commands; the task is gone only
                 // after shutdown.
                 if let Some(agent_commands) = &agent_commands {
@@ -537,6 +545,7 @@ impl CommandTraceBridge {
                     | Request::FileWrite(_)
                     | Request::AllowlistInsert(_)
                     | Request::AllowlistMatchConsume(_)
+                    | Request::ReportsEnd(_)
                     // The exec-time veto is answered by the server ahead of
                     // this handler, from the session's removal policy.
                     | Request::ExecCheck(_) => None,
@@ -643,7 +652,8 @@ impl UpstreamRelay {
             Request::CommandStart(_)
             | Request::CommandChunk(_)
             | Request::CommandEnd(_)
-            | Request::FileWrite(_) => {}
+            | Request::FileWrite(_)
+            | Request::ReportsEnd(_) => {}
             Request::Handshake(_)
             | Request::AllowlistInsert(_)
             | Request::AllowlistMatchConsume(_)
@@ -701,6 +711,9 @@ pub fn convert_request_to_session_event(request: &Request) -> Option<SessionEven
         // The exec-time veto is a synchronous control message, not an
         // activity event. @spec specs/Agent-Safety-Prompts.md
         Request::ExecCheck(_) => None,
+        // No activity of the program's: the bridge's handler logs it.
+        // @spec specs/Command-Execution-Tracing.md § 10
+        Request::ReportsEnd(_) => None,
     }
 }
 
@@ -2016,11 +2029,26 @@ mod tests {
             .await
             .expect("start the bridge");
             let command = ShellCommand::spawn("true");
-            send(&socket, &[command.start(), command.end(0)]).await;
+            // The last report of a process that goes silent, too: a reader
+            // upstream must not take the silence for an idle command.
+            let reports_end = Request::ReportsEnd(ah_command_trace_proto::ReportsEnd {
+                command_id: 4242,
+                pid: 4242,
+                ppid: 4241,
+                executable: b"/usr/bin/pasta".to_vec(),
+                cause: ah_command_trace_proto::REPORTS_END_SECCOMP_FILTER,
+                timestamp_ns: 1,
+            });
+            assert!(convert_request_to_session_event(&reports_end).is_none());
+            send(
+                &socket,
+                &[command.start(), reports_end.clone(), command.end(0)],
+            )
+            .await;
             let deadline = Instant::now() + Duration::from_secs(10);
             let relayed = loop {
                 let requests = received.get_requests().await;
-                if requests.len() >= 2 || Instant::now() >= deadline {
+                if requests.len() >= 3 || Instant::now() >= deadline {
                     break requests;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2029,8 +2057,9 @@ mod tests {
             upstream_task.abort();
             assert!(
                 relayed.iter().any(|request| matches!(request, Request::CommandStart(start) if start.pid == command.pid()))
-                    && relayed.iter().any(|request| matches!(request, Request::CommandEnd(_))),
-                "the upstream bridge receives the start and the end: {relayed:#?} {log}"
+                    && relayed.iter().any(|request| matches!(request, Request::CommandEnd(_)))
+                    && relayed.contains(&reports_end),
+                "the upstream bridge receives the start, the end and the last report: {relayed:#?} {log}"
             );
         }
 

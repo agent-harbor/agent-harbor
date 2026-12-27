@@ -43,6 +43,9 @@ pub enum Request {
     /// exec when no answer arrives. @spec specs/Agent-Safety-Prompts.md
     /// § "Exec-time veto"
     ExecCheck(ExecCheckRequest),
+    /// The last report of a process that goes on running: from here on its
+    /// shim is silent. @spec specs/Command-Execution-Tracing.md § 10
+    ReportsEnd(ReportsEnd),
 }
 
 /// Response union - each variant contains operation-specific response data
@@ -241,6 +244,38 @@ pub struct CommandEnd {
     /// Timestamp when command ended (nanoseconds since Unix epoch)
     pub end_time_ns: u64,
 }
+
+/// A process's shim stops reporting while the process goes on.
+///
+/// The process, and children it forks without an exec, send no output, child
+/// or end after this; a reader must take their silence as "unknown", never as
+/// "idle" or "ended". A program it execs reports again. A message from the
+/// process with a later timestamp means that it did not go silent after all.
+/// @spec specs/Command-Execution-Tracing.md § "10. Images that run under a seccomp filter (Linux)"
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct ReportsEnd {
+    /// The process ([`crate::command_id_for_pid`]), as in its [`CommandStart`].
+    pub command_id: u64,
+    /// Its pid.
+    pub pid: u32,
+    /// Its parent, as in [`CommandStart`]: a child forked without an exec has
+    /// no start of its own to place it by.
+    pub ppid: u32,
+    /// The program it runs.
+    pub executable: Vec<u8>,
+    /// Why ([`REPORTS_END_SECCOMP_FILTER`]); other values are reserved.
+    pub cause: u8,
+    /// When: nanoseconds since the Unix epoch, the clock of
+    /// [`CommandStart::start_time_ns`] and [`CommandChunk::timestamp_ns`],
+    /// read after the process's reports stopped and before the filter is
+    /// installed. The message travels on a connection of its own, so its order
+    /// against the process's other messages is this, not their arrival.
+    pub timestamp_ns: u64,
+}
+
+/// [`ReportsEnd::cause`]: the process is about to install a seccomp filter,
+/// under which a syscall of the shim's own could kill it.
+pub const REPORTS_END_SECCOMP_FILTER: u8 = 1;
 
 /// [`Request::CommandEnd`]'s index in the `Request` union, its first byte on
 /// the wire.
@@ -462,6 +497,23 @@ mod union_compatibility_tests {
             }))[0],
             7,
             "ExecCheck must be APPENDED to the Request union"
+        );
+        let reports_end = Request::ReportsEnd(ReportsEnd {
+            command_id: 7,
+            pid: 4242,
+            ppid: 4241,
+            executable: b"/usr/bin/pasta".to_vec(),
+            cause: REPORTS_END_SECCOMP_FILTER,
+            timestamp_ns: 1,
+        });
+        let encoded = encode_ssz(&reports_end);
+        assert_eq!(
+            encoded[0], 8,
+            "ReportsEnd must be APPENDED to the Request union"
+        );
+        assert_eq!(
+            Request::from_ssz_bytes(&encoded).expect("decodes"),
+            reports_end
         );
         assert_eq!(
             encode_ssz(&Response::ExecCheck(ExecCheckResponse {
