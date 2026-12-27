@@ -1552,8 +1552,8 @@ jobs:
         with:
           name: macos-cli-tarball
           path: ah-macos-*.tar.gz
-          # Signed ad hoc only, so a dry run may keep it, for a day.
-          retention-days: ${{ inputs.dry_run && 1 || 7 }}
+          # Signed ad hoc only, so a dry run may keep it, for three days.
+          retention-days: ${{ inputs.dry_run && 3 || 7 }}
 
       # The same check on what users download: the app inside the signed DMG.
       - name: Check Background Process bundle (DMG)
@@ -2110,7 +2110,7 @@ jobs:
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-windows-installer-signatures.ps1 -Directory dist -Contents
 
       # A dry run that signed keeps the checksums and the result, not the
-      # signed installers. One that did not sign keeps its installers a day.
+      # signed installers. One that did not sign keeps its installers three days.
       - name: Keep only a record of the signed files (dry run)
         if: ${{ always() && inputs.dry_run && steps.signing-gate.outputs.sign == 'true' }}
         env:
@@ -2133,7 +2133,7 @@ jobs:
         with:
           name: electron-windows-x64
           path: dist/*
-          retention-days: ${{ inputs.dry_run && 1 || 7 }}
+          retention-days: ${{ inputs.dry_run && 3 || 7 }}
 
   build-windows-arm64:
     name: Build Windows installers (arm64)
@@ -2450,7 +2450,7 @@ jobs:
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-windows-installer-signatures.ps1 -Directory dist -Contents
 
       # A dry run that signed keeps the checksums and the result, not the
-      # signed installers. One that did not sign keeps its installers a day.
+      # signed installers. One that did not sign keeps its installers three days.
       - name: Keep only a record of the signed files (dry run)
         if: ${{ always() && inputs.dry_run && steps.signing-gate.outputs.sign == 'true' }}
         env:
@@ -2473,7 +2473,7 @@ jobs:
         with:
           name: electron-windows-arm64
           path: dist/*
-          retention-days: ${{ inputs.dry_run && 1 || 7 }}
+          retention-days: ${{ inputs.dry_run && 3 || 7 }}
 
   # --------------------------------------------------------------------------
   # Verify Linux Packages in Containers
@@ -2573,6 +2573,79 @@ jobs:
 
       - name: Install and start the agent-harbor app (.rpm, Fedora 40)
         run: ./scripts/verify-electron-linux.sh --rpm dist/
+
+  # --------------------------------------------------------------------------
+  # Sign the Linux repositories in a dry run
+  #
+  # The release job must hold the key that packaging/keys/ names. This job
+  # proves it before a tag: it signs this run's packages with the secrets and
+  # the script of build-and-upload-repos, installs them from the signed
+  # repositories, and uploads nothing.
+  # --------------------------------------------------------------------------
+  verify-linux-repo-signing:
+    name: Sign and verify the Linux repositories (dry run)
+    needs: build-linux
+    if: ${{ inputs.dry_run && needs.build-linux.result == 'success' }}
+    # A fresh runner; the job installs Nix itself.
+    runs-on: [self-hosted, linux, x64, ephemeral]
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Setup Nix
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        with:
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          devshell: release
+
+      - name: Reclaim runner disk space
+        run: |
+          echo "=== Disk space before reclamation ==="
+          df -h / /nix 2>/dev/null || df -h . || true
+          scripts/ci-reclaim-nix-store.sh --min-free-gib 15 --generations-older-than 1d
+          just sweep-cargo-target --max-age-hours=0 --orphans 2>/dev/null || true
+          echo "=== Disk space after reclamation ==="
+          df -h / /nix 2>/dev/null || df -h . || true
+
+      - name: Download Linux CLI packages
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-repo-packages
+          path: dist/packages/
+
+      - name: Check that every package name is declared and unique
+        run: just check-repo-package-names dist/packages
+
+      # The same step as in build-and-upload-repos.
+      - name: Sign the APT and YUM repositories
+        env:
+          GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
+          GPG_KEY_ID: ${{ secrets.GPG_KEY_ID }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: ./scripts/build-signed-linux-repos.sh dist/packages dist/apt-repo dist/yum-repo
+
+      # The step above removes the key itself, unless it was killed.
+      - name: Remove the repository signing key
+        if: always()
+        run: ./scripts/build-signed-linux-repos.sh --remove-key
+
+      # Containers trust only the public keyring the repositories serve.
+      - name: Verify APT repository installation
+        run: ./scripts/verify-apt-repo.sh --skip-gui dist/apt-repo
+
+      - name: Verify YUM repository installation
+        run: ./scripts/verify-yum-repo.sh --skip-gui dist/yum-repo
+
+      - name: Delete the signed repositories
+        if: always()
+        run: rm -rf dist/apt-repo dist/yum-repo
 
   # --------------------------------------------------------------------------
   # Build and Upload APT/YUM Repositories
@@ -2833,61 +2906,22 @@ jobs:
       - name: Check that every package name is declared and unique
         run: just check-repo-package-names dist/packages
 
-      # build-apt-repo.sh and build-yum-repo.sh refuse to sign unless
-      # GPG_KEY_ID names a key in packaging/keys/, serve the keyring built from
-      # that directory (agent-harbor-archive-keyring.pgp and .asc) at each
-      # root, and verify InRelease, Release.gpg, repomd.xml.asc and every .rpm
-      # against that keyring, not against the signing key's own export
-      # (specs/Packaging.md § "The release key and its keyring package").
-      - name: Import GPG signing key
+      # The key is on the runner only inside this step; a dry run runs the same
+      # step in verify-linux-repo-signing. The script refuses a key that
+      # packaging/keys/ does not hold, and the repositories serve the keyring
+      # built from that directory and are verified against it (specs/Packaging.md
+      # § "The release key and its keyring package").
+      - name: Sign the APT and YUM repositories
         env:
           GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
-        run: |
-          # Import the GPG private key for repository signing
-          echo "$GPG_SIGNING_KEY" | base64 -d | gpg --batch --import
-
-          # Verify the key was imported
-          gpg --list-secret-keys --keyid-format long
-
-      - name: Configure GPG for non-interactive signing
-        env:
           GPG_KEY_ID: ${{ secrets.GPG_KEY_ID }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
-        run: |
-          # Configure gpg-agent to allow passphrase presetting.
-          # reprepro uses gpgme which talks to gpg-agent; loopback pinentry
-          # doesn't work with gpgme, so we preset the passphrase in the
-          # agent's cache instead.
-          mkdir -p ~/.gnupg
-          chmod 700 ~/.gnupg
-          echo "allow-preset-passphrase" >> ~/.gnupg/gpg-agent.conf
-          gpgconf --kill gpg-agent
-          gpg-connect-agent /bye  # restart agent with new config
+        run: ./scripts/build-signed-linux-repos.sh dist/packages dist/apt-repo dist/yum-repo
 
-          # Preset passphrase for all keygrips (primary + subkeys).
-          # Note: awk is not available on NixOS runners outside nix develop,
-          # so we use grep + sed to extract keygrips instead.
-          PRESET_CMD=$(gpgconf --list-dirs libexecdir)/gpg-preset-passphrase
-          for KEYGRIP in $(gpg --with-keygrip --list-secret-keys "${GPG_KEY_ID}" | grep "Keygrip" | sed 's/.*Keygrip = //'); do
-            echo "Presetting passphrase for keygrip: ${KEYGRIP}"
-            echo "${GPG_PASSPHRASE}" | "${PRESET_CMD}" --preset "${KEYGRIP}"
-          done
-
-      - name: Build APT repository
-        env:
-          GPG_KEY_ID: ${{ secrets.GPG_KEY_ID }}
-          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
-        run: |
-          # Build the APT repository
-          just build-apt-repo dist/packages dist/apt-repo
-
-      - name: Build YUM repository
-        env:
-          GPG_KEY_ID: ${{ secrets.GPG_KEY_ID }}
-          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
-        run: |
-          # Build the YUM repository
-          just build-yum-repo dist/packages dist/yum-repo
+      # The step above removes the key itself, unless it was killed.
+      - name: Remove the repository signing key
+        if: always()
+        run: ./scripts/build-signed-linux-repos.sh --remove-key
 
       # Alpine and Arch repos are built without signing for now (GPG signing
       # for these formats uses different mechanisms than APT/YUM).
@@ -2966,14 +3000,6 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: just upload-repos
-
-      - name: Clean up GPG keys
-        if: always()
-        run: |
-          # Remove imported GPG keys to avoid key accumulation on self-hosted runners
-          gpg --batch --yes --delete-secret-keys "${{ secrets.GPG_KEY_ID }}" 2>/dev/null || true
-          gpg --batch --yes --delete-keys "${{ secrets.GPG_KEY_ID }}" 2>/dev/null || true
-          rm -rf ~/.gnupg/gpg-agent.conf ~/.gnupg/gpg.conf 2>/dev/null || true
 
   # --------------------------------------------------------------------------
   # Stage Public macOS CLI Tarballs in the Homebrew Tap

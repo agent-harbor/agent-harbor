@@ -2549,10 +2549,10 @@ package under `gpgcheck=1`
   set to `GPG_KEY_ID` and SHA-256 as the digest (`%_gpg_digest_algo sha256`), because
   RHEL 9 rejects SHA-1 signatures. It signs after `scripts/check-repo-package-names.py`
   and before the repository metadata is built, so the checksums in `primary.xml` are
-  those of the signed files. A republish signs the release's packages the same way. The
-  repository job does not run in a dry run, so CI exercises the step instead:
-  `just test-yum-repo-rpm-signing` signs a real nFPM package with a throwaway key through
-  the same scripts.
+  those of the signed files. A republish signs the release's packages the same way. CI
+  signs a real nFPM package with a throwaway key through the same scripts
+  (`just test-yum-repo-rpm-signing`), and a dry run signs with the release key itself
+  ([The release key and its keyring package](#the-release-key-and-its-keyring-package)).
 - Before anything is uploaded, the job checks every `.rpm` against an RPM database that
   holds only the keyring built from `packaging/keys/` (`scripts/check-rpm-signatures.sh`
   with the served `agent-harbor-archive-keyring.asc`), and stops the release on a package
@@ -2593,6 +2593,16 @@ repositories serve: `InRelease`, `Release.gpg`, `repodata/repomd.xml.asc` and ea
 stops being used, and no host is moved off it. The infra change that points the
 `GPG_*` placements at the sealed key also corrects the `release-gpg-signing` note that
 said the previous key had no apt users.
+
+**The Linux signing window.** The release key is on the runner only while
+`scripts/build-signed-linux-repos.sh` signs the APT and YUM repositories, in a GnuPG home
+of its own, and is removed when the script ends, also when signing fails; the next step
+removes it if the script was killed. The script signs nothing unless the key in the release secrets is one `packaging/keys/` names;
+it then reports the expected and the found fingerprint. A dry run runs the same step with
+the same secrets on its own packages (`verify-linux-repo-signing`), installs them from the
+signed repositories, uploads nothing and deletes them, so a dry run fails when the release
+could not sign. Verified by `tests/linux_repo_signing_contract.py` and
+`tests/build-signed-linux-repos-test`.
 
 ##### `agent-harbor-archive-keyring`
 
@@ -4004,7 +4014,8 @@ repositories do not serve yet breaks every repository install. So:
   them before every recipe.
 - Every release job that needs nix (it runs `nix`, `just` or
   `scripts/ci-reclaim-nix-store.sh`, or uses a setup-nix action) asks for a
-  runner that has nix: `nixos` on Linux, `nix-darwin` on macOS
+  runner that has nix: `nixos` on Linux, `nix-darwin` on macOS. A job on a fresh
+  runner (`ephemeral`, `eph-linux-*`) installs nix itself with the setup-nix action
   (`tests/release_runs_on_nixos_contract.py`).
 
 _design choice, agent-upgrades 2026-12-16; the operator may overrule_
@@ -5071,8 +5082,9 @@ by `tests/release_publishing_scope_contract.py`.
 
 A dry run signs like a release and checks the signatures in the same job, then
 deletes the signed files. Its artifacts hold their checksums and the results
-(`macos-signing-record`, `windows-<arch>-signing-record`), and unsigned or ad
-hoc signed macOS and Windows files, each for one day. The fleet name gate fails
+(`macos-signing-record`, `windows-<arch>-signing-record`) for one day, and
+unsigned or ad hoc signed macOS and Windows files for three days; these hold
+only built files, checksums and results. The fleet name gate fails
 when a job succeeded and its artifact is gone, except for those signed files.
 
 **The macOS signing window.** The Developer ID key is on the runner only while

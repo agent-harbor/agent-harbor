@@ -69,7 +69,9 @@ OLD_ACTION_PREFIX = "metacraft-labs/nixos-modules/.github/"
 # (the PULL-only ATTIC_PULL_TOKEN), `trusted-public-keys`, `substituters` and
 # `devshell` -- no `attic-cache`, no `attic-endpoint`, and no retired Cachix
 # marker.
-EXPECTED_SETUP_CALLS = 60
+# 61 since release.yml's `verify-linux-repo-signing` sets up Nix once. Reviewed in
+# the same way: its call passes the same four read-only inputs and nothing else.
+EXPECTED_SETUP_CALLS = 61
 
 # The runner housekeeping steps reclaim the store through
 # scripts/ci-reclaim-nix-store.sh, which calls `nix-collect-garbage` only when

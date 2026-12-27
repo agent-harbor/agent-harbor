@@ -20,7 +20,8 @@ each such job in the release workflows (release.yml, publish-release.yml and
 the reusable workflows release.yml calls), the runner label set its
 self-hosted branch names must:
 
-- for Linux (`linux` in it): include `nixos`;
+- for Linux (`linux` in it): include `nixos`, or `ephemeral` (a fresh guest per
+  job) with nix installed in the job itself by the setup-nix action;
 - for macOS: include `nix-darwin`;
 - for an ephemeral single-label pool with no nix baked in (eph-linux-arm64):
   install nix in the job itself with the setup-nix action;
@@ -114,6 +115,9 @@ def every_job_that_needs_nix_asks_for_it() -> None:
         where = f"{workflow}:{job_name} ({job['runs-on']})"
         if labels is None:
             wrong.append(f"{where}: not a self-hosted runner this contract can read")
+        elif "linux" in labels and "ephemeral" in labels:
+            if not any(SETUP_NIX.search(s.get("uses", "")) for s in job.get("steps", [])):
+                wrong.append(f"{where}: a fresh guest, and the job does not install nix")
         elif "linux" in labels:
             if "nixos" not in labels:
                 wrong.append(f"{where}: needs nix but does not ask for `nixos`")

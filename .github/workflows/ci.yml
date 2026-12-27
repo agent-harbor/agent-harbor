@@ -276,6 +276,13 @@ jobs:
       - name: Verify the APT and YUM repositories sign only with a trusted key and serve its keyring
         run: just test-yum-repo-rpm-signing
 
+      - name: Verify the release signing key is checked, and removed after signing
+        run: just test-build-signed-linux-repos
+
+      # A dry run signs the Linux repositories with the release's step and key.
+      - name: Verify a dry run signs the Linux repositories and keeps nothing
+        run: python3 tests/linux_repo_signing_contract.py
+
       - name: Verify the archive keyring built from packaging/keys
         run: just test-archive-keyring
 

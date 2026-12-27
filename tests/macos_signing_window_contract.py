@@ -12,7 +12,8 @@ Checked against release.yml, and by running its two shell scripts:
    step after check that no credential is on the runner.
 2. Only "Notarize" gets the notarization key, and it never runs in a dry run.
 3. In a dry run that signs, no job uploads a signed file: the macOS and
-   Windows jobs upload the record instead. A release tag uploads as before.
+   Windows jobs upload the record instead, kept for a day. Unsigned and ad
+   hoc signed files are kept for three days. A release tag uploads as before.
 4. scripts/check-no-macos-signing-key.sh fails on each credential, and
    scripts/record-and-remove-signed-macos-files.sh deletes the signed files
    also when the record cannot be written, and refuses names that would reach
@@ -108,8 +109,10 @@ def uploads(job: str, context: dict[str, str]) -> set[str]:
 
 
 def upload_paths(job: str) -> dict[str, str]:
-    return {s["with"]["name"]: s["with"]["path"] for s in jobs()[job]["steps"]
-            if s.get("uses", "").startswith("actions/upload-artifact@")}
+    steps = [s["with"] for s in jobs()[job]["steps"] if s.get("uses", "").startswith("actions/upload-artifact@")]
+    paths = {s["name"]: s["path"] for s in steps}
+    assert len(paths) == len(steps), f"{job} uploads two artifacts under one name"
+    return paths
 
 
 def a_dry_run_keeps_no_signed_file() -> None:
@@ -147,7 +150,11 @@ def a_dry_run_keeps_no_signed_file() -> None:
         for step in jobs()[job]["steps"]:
             name = (step.get("with") or {}).get("name", "")
             if step.get("uses", "").startswith("actions/upload-artifact@") and name not in (log, "macos-dmg"):
-                assert step["with"]["retention-days"] in ("1", "${{ inputs.dry_run && 1 || 7 }}"), name
+                days = "1" if name.endswith("-signing-record") else "${{ inputs.dry_run && 3 || 7 }}"
+                assert step["with"]["retention-days"] == days, name
+                # always() and failure() would upload what an earlier check refused.
+                assert name.endswith("-signing-record") or not re.search(
+                    r"always|failure|cancelled", step.get("if", "")), f"{name} is uploaded after a failed step"
     staging = jobs()["stage-windows-dry-run"]["if"]
     asked = release_context("", {}) | DRY_RUN | {"inputs.stage_windows_feed": "true"}
     assert holds(staging, asked | {"needs.build-windows-x64.outputs.signed": ""})

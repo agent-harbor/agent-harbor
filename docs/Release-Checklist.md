@@ -111,6 +111,11 @@ Verify all required GitHub Secrets are configured (Settings > Secrets and variab
 
 ### 1. Create and Push the Tag
 
+Enable the Release workflow first (Actions > Release workflow): a tag pushed
+while it is disabled starts no run, and enabling it later does not start the
+missed one. A run with `republish_tag` needs it enabled too. Disable it again
+when the run has ended.
+
 ```bash
 # Ensure you're on the main branch
 git checkout main
@@ -182,6 +187,7 @@ package.
 **build-and-upload-repos failures:**
 
 - "GPG signing failed": Verify `GPG_SIGNING_KEY` and `GPG_KEY_ID`
+- "GPG_SIGNING_KEY does not hold the key packaging/keys/ names": the release secrets hold another key than the repositories trust; the message names both fingerprints
 - "Upload failed": Check Cloudflare R2 credentials and bucket permissions
 
 **verify-linux-packages failures:**
@@ -332,18 +338,23 @@ roll back, and its `:latest` tag is not moved again.
 
 For testing the release workflow without publishing:
 
-1. Go to Actions > Release workflow
-2. Click "Run workflow"
-3. Check "Dry run (build artifacts but do not publish)"
-4. Run the workflow
+1. Record the full SHA of the commit to test: signed, landed, and the tip of
+   the branch you dispatch from.
+2. Enable the Release workflow (Actions > Release workflow).
+3. Click "Run workflow", choose the branch from step 1, check "Dry run (build
+   artifacts but do not publish)" and run it once.
+4. Compare the run's `head_sha` with the recorded SHA
+   (`gh run view <run id> --json headSha`). If they differ, cancel the run: it
+   is void and proves nothing.
+5. When the run has ended, disable the workflow again.
 
 In dry-run mode:
 
 - All packages are built normally
 - Notarization is skipped (saves Apple quota)
 - GitHub Release is not created
-- Repository upload is skipped
-- Signed macOS and Windows files are verified in their job and then deleted; the run keeps their checksums and the results for a day (`macos-signing-record`, `windows-<arch>-signing-record`)
+- The APT and YUM repositories are signed with the release key, installed from and deleted; nothing is uploaded (`verify-linux-repo-signing`)
+- Signed macOS and Windows files are verified in their job and then deleted; the run keeps their checksums and the results for a day (`macos-signing-record`, `windows-<arch>-signing-record`). Unsigned macOS and Windows dry-run files are kept for three days
 - The Windows MSI goes to the staging feed only when `stage_windows_feed` is checked and the MSI is unsigned
 
 ## References

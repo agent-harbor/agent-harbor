@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# scripts/build-signed-linux-repos.sh signs only with a key packaging/keys/
+# names, says which key it expected and which it found, and leaves no key on
+# the runner, whether it succeeds, refuses, fails or is stopped
+# (specs/Packaging.md § "The release key and its keyring package").
+#
+# Real nFPM packages, gpg, gpgv, reprepro, rpmsign and createrepo_c, with
+# throwaway keys. The one wrapper records which variables reprepro inherits
+# and then runs the real program.
+
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+script="${root}/scripts/build-signed-linux-repos.sh"
+for tool in nfpm rpm rpmsign createrepo_c reprepro python3 dpkg-deb; do
+  command -v "${tool}" >/dev/null 2>&1 || {
+    echo "build-signed-linux-repos-test: ${tool} not found (enter the Nix dev shell)" >&2
+    exit 2
+  }
+done
+# The gpg rpmsign runs, as in yum-repo-rpm-signing-test.
+gpg_dir="$(dirname "$(rpm --eval '%__gpg')")"
+work="$(mktemp -d)"
+export RUNNER_TEMP="${work}/t" HOME="${work}/home" GNUPGHOME="${work}/g"
+unset GPG_KEY_ID GPG_PASSPHRASE GPG_SIGNING_KEY
+mkdir -p "${work}/bin" "${RUNNER_TEMP}" "${HOME}"
+mkdir -m 700 "${GNUPGHOME}"
+cleanup() {
+  "${gpg_dir}/gpgconf" --homedir "${work}/g" --kill gpg-agent >/dev/null 2>&1 || true
+  "${script}" --remove-key || true
+  rm -rf "${work:?}"
+}
+trap cleanup EXIT
+for tool in gpg gpgv gpgconf; do ln -s "${gpg_dir}/${tool}" "${work}/bin/${tool}"; done
+reprepro_bin="$(command -v reprepro)"
+cat >"${work}/bin/reprepro" <<WRAP
+#!/usr/bin/env bash
+echo "key=\${GPG_SIGNING_KEY+set} passphrase=\${GPG_PASSPHRASE+set} home=\${GNUPGHOME}" >>"${work}/inherited"
+[[ ! -e "${work}/hold" ]] || { touch "${work}/holding"; sleep 5; }
+exec "${reprepro_bin}" "\$@"
+WRAP
+chmod +x "${work}/bin/reprepro"
+export PATH="${work}/bin:${PATH}"
+
+failures=0
+check() {
+  local what="$1"
+  shift
+  if "$@"; then echo "ok: ${what}"; else
+    echo "FAIL: ${what}" >&2
+    failures=$((failures + 1))
+  fi
+}
+new_key() {
+  gpg --batch --quiet --pinentry-mode loopback --passphrase "$2" \
+    --quick-gen-key "$1 <$1@test.invalid>" rsa3072 sign 1d >/dev/null 2>&1
+  gpg --list-keys --with-colons "$1@test.invalid" | awk -F: '/^fpr/ { print $10; exit }'
+}
+secret() { gpg --batch --pinentry-mode loopback --passphrase "$2" --armor --export-secret-keys "$1" | base64 -w0; }
+groups() { sed 's/..../& /g; s/ $//' <<<"$1"; }
+
+release="$(new_key release 'a pass phrase')"
+other="$(new_key other '')"
+release_secret="$(secret "${release}" 'a pass phrase')"
+other_secret="$(secret "${other}" '')"
+mkdir "${work}/keys" "${work}/src" "${work}/packages" "${work}/empty"
+gpg --armor --export "${release}" >"${work}/keys/${release}.asc"
+echo fixture >"${work}/src/fixture"
+cat >"${work}/nfpm.yaml" <<YAML
+name: agent-harbor-signing-fixture
+arch: amd64
+version: 1.0.0
+release: 1
+maintainer: 'Test <test@test.invalid>'
+description: signing fixture
+contents:
+  - src: ${work}/src/fixture
+    dst: /usr/share/agent-harbor-signing-fixture/fixture
+YAML
+for format in rpm deb; do nfpm pkg -f "${work}/nfpm.yaml" -p "${format}" -t "${work}/packages/" >/dev/null; done
+
+# run NAME SECRET KEY_ID PASSPHRASE [PACKAGES [KEYS_DIR]]: sets `status`, writes NAME.log.
+run() {
+  status=0
+  GPG_SIGNING_KEY="$2" GPG_KEY_ID="$3" GPG_PASSPHRASE="$4" "${script}" --keys-dir "${6:-${work}/keys}" \
+    "${5:-${work}/packages}" "${work}/$1-apt" "${work}/$1-yum" >"${work}/$1.log" 2>&1 || status=$?
+}
+no_key_left() { [[ ! -e "${RUNNER_TEMP}/repo-signing" && ! -e "${HOME}/.gnupg" ]]; }
+nothing_signed() { [[ ! -e "${work}/$1-apt" && ! -e "${work}/$1-yum" ]]; }
+says() { grep -qF -- "$2" "${work}/$1.log"; }
+is_silent_about() { ! says "$1" "$2"; }
+failed() { [[ "${status}" -ne 0 ]] && no_key_left; }
+refused() { [[ "${status}" -ne 0 ]] && nothing_signed "$1" && no_key_left; }
+verifies() { gpgv --keyring "${work}/good-apt/agent-harbor-archive-keyring.pgp" "$@" >/dev/null 2>&1; }
+
+run good "${release_secret}" "${release}" 'a pass phrase'
+check "the release key signs both repositories" [ "${status}" -eq 0 ]
+[[ "${status}" -eq 0 ]] || tail -n 20 "${work}/good.log" >&2
+check "InRelease verifies against the public keyring" verifies "${work}/good-apt/dists/stable/InRelease"
+check "repomd.xml verifies against the public keyring" \
+  verifies "${work}/good-yum/repodata/repomd.xml.asc" "${work}/good-yum/repodata/repomd.xml"
+check "no key is left after a success" no_key_left
+check "the build scripts inherit neither the key nor the passphrase" \
+  grep -qxF "key= passphrase= home=${RUNNER_TEMP}/repo-signing" "${work}/inherited"
+
+# The release secrets hold another key than packaging/keys/.
+run other "${other_secret}" "${other}" ''
+check "a key outside the trusted keys is refused before anything is signed" refused other
+check "the refusal names the expected and the found key" says other \
+  "::error::GPG_SIGNING_KEY does not hold the key packaging/keys/ names: expected $(groups "${release}"), found $(groups "${other}")"
+check "the refusal survives GitHub's masking of GPG_KEY_ID" is_silent_about other "${other}"
+committed="$(python3 -I "${root}/scripts/archive_keyring.py" fingerprints "${root}/packaging/keys")"
+run default "${release_secret}" "${release}" 'a pass phrase' "${work}/packages" "${root}/packaging/keys"
+check "the committed packaging/keys refuses a throwaway key" refused default
+check "that refusal expects the committed key" says default "expected $(groups "${committed}"), found $(groups "${release}")"
+
+run id "${release_secret}" "${other}" 'a pass phrase'
+check "a GPG_KEY_ID that names another key is refused" refused id
+check "that refusal says so" says id "GPG_KEY_ID does not name the key in GPG_SIGNING_KEY: expected $(groups "${release}"), found none"
+both="$({ gpg --batch --pinentry-mode loopback --passphrase 'a pass phrase' --export-secret-keys "${release}"
+  gpg --batch --export-secret-keys "${other}"; } | base64 -w0)"
+run two "${both}" "${release}" 'a pass phrase'
+check "a secret with two keys is refused" refused two
+check "that refusal says so" says two "GPG_SIGNING_KEY must hold exactly one key"
+run garbage 'not base64!' "${release}" ''
+check "a secret that is no key is refused" refused garbage
+
+run passphrase "${release_secret}" "${release}" 'wrong'
+check "a wrong passphrase fails and leaves no key" failed
+run empty "${release_secret}" "${release}" 'a pass phrase' "${work}/empty"
+check "a failed build leaves no key" failed
+
+# Stopped while it signs: by a cancelled job (TERM), then killed outright.
+for signal in TERM KILL; do
+  rm -f "${work}/holding"
+  touch "${work}/hold"
+  GPG_SIGNING_KEY="${release_secret}" GPG_KEY_ID="${release}" GPG_PASSPHRASE='a pass phrase' "${script}" --keys-dir "${work}/keys" \
+    "${work}/packages" "${work}/${signal}-apt" "${work}/${signal}-yum" >/dev/null 2>&1 &
+  child=$!
+  for _ in $(seq 300); do
+    [[ ! -e "${work}/holding" ]] || break
+    sleep 0.1
+  done
+  check "the key is there while it signs (${signal})" [ -d "${RUNNER_TEMP}/repo-signing" ]
+  kill -s "${signal}" "${child:?}"
+  wait "${child}" 2>/dev/null || true
+  rm -f "${work}/hold"
+  [[ "${signal}" == TERM ]] || "${script}" --remove-key
+  check "no key is left after ${signal}" no_key_left
+done
+
+if [[ "${failures}" -ne 0 ]]; then
+  echo "build-signed-linux-repos-test: ${failures} failure(s)" >&2
+  exit 1
+fi
+echo "build-signed-linux-repos-test: all checks passed"
