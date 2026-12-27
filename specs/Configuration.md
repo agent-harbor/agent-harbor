@@ -2618,14 +2618,25 @@ mode = "spawn"                                 # "spawn" | "inline" | "both" | "
   ([Manager-Agent.md → Dual Mechanism](Manager-Agent.md#dual-mechanism-system-prompt-guidance--post-message-fork-to-distill-fm-areq28)).
 
 ☐ Proposed: the answering timeline adds three keys beside `auto-answer`, specified in
-[Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline):
+[Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline).
+_Approved 2026-12-20 by ZK (q-20261220T221920-51d647)_: the two keys below the timeline's, `notification-hold` (the urgency-scaled
+hold) and `situation-limit` (the soft `situation` limit of 1200, an ordinary workspace
+configuration value), and how `situation-limit` is resolved.
 
 ```toml
 [manager]
 auto-draft = ["all"]               # categories a manager drafts answers for (engine-derived default)
 time-to-prepare-draft = "1m"       # when the draft is prepared, from the item entering the inbox
 time-to-answer = "10m"             # when an auto-answer category is answered for the operator
+notification-hold = "15m"          # how long the notification waits while the Manager prepares what it presents, at normal priority; other levels scale from it
+situation-limit = 1200             # soft limit on a decision bundle's situation, in characters: longer is accepted with a warning
 ```
+
+`situation-limit` is resolved through the standard workspace configuration layers
+(system, user, repo, repo-user) of the Manager's own workspace (each Manager serves one), with
+its default applied after the layers merge; it has no CLI flag or environment variable
+and is not carried per task. A value that is not a positive integer is an error naming
+its layer ([Manager-Agent.md → The decision bundle](Manager-Agent.md#the-decision-bundle)).
 
 ### `[voice.desktop]` Section: the Manager's name
 
