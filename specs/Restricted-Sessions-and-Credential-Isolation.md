@@ -134,10 +134,24 @@ vision) yet carries no script-execution or cookie-reading power.
 
 The restricted browser is additionally **kiosk-locked** so that _no sequence of
 clicks/keystrokes_ can reach a secret: DevTools disabled
-(`DeveloperToolsAvailability=DisallowedForForceInstalledExtensions`/off), URL
+(the browser's [`DeveloperToolsAvailability`](https://chromeenterprise.google/policies/#DeveloperToolsAvailability)
+policy set to `2`, `DeveloperToolsDisallowed`, which also removes the shortcuts,
+the menu entries, "View page source" and direct DevTools Protocol access; value `0`
+leaves DevTools usable outside policy-installed extensions and is not a kiosk
+setting), URL
 blocklist for `javascript:`/`view-source:`/`chrome://`/`file:`, no extensions, no
 address-bar scripting, downloads routed to the broker path. This closes the
 "vision agent opens DevTools and reads `document.cookie`" hole.
+
+With the DevTools Protocol disabled, a kiosk instance serves the restricted RPC
+(screenshot, accessibility tree, synthetic input) through the operating system's
+accessibility and input interfaces, which need no protocol access. The broker
+provisions the profile's session at login, at profile level, and not by script.
+The operations that need the protocol (`evaluate()`, `cookies()`, page-context
+`fetch()`, raw CDP) are unavailable on a kiosk instance. A component admitted to the
+[privileged tier](#admission-to-the-privileged-tier) uses them only on a separate
+non-kiosk instance of the browser domain that the broker starts for that component
+and that the agent domain cannot reach (☐ Proposed 2026-12-21, pending the operator).
 
 ## Security domains
 
@@ -261,7 +275,10 @@ The login surface MUST state, in the user's terms, before login:
   drive this session but cannot read your password or session cookie, and can only
   reach {allowlisted origins}"_; for a **full-access** profile, the honest
   converse: _"the agent has full scriptable control and could read this session's
-  cookies — grant only if you trust it with this account."_
+  cookies — grant only if you trust it with this account."_ The restricted
+  statement describes the agent and any code it authored. When a component
+  admitted to the [privileged tier](#admission-to-the-privileged-tier) can read the
+  session, the login surface names that component and says so in the same terms.
 - **Actions permitted** — what the agent can do inside the allowed origins,
   stated as the session enforces it. A restricted session does not limit
   actions (§ "Residual risks and non-goals"), so the screen says that the agent
@@ -293,6 +310,32 @@ tier** (all an agent gets on a restricted instance):
 | page-context `fetch()`             | ✓           | ✗                        |
 | raw CDP / DevTools                 | ✓           | ✗                        |
 | shell / filesystem (desktop)       | ✓           | ✗                        |
+
+### Admission to the privileged tier
+
+The privileged tier is reachable only by code the broker has **admitted** to it
+(☐ Proposed 2026-12-21, pending the operator).
+
+- **Who admits.** An operator (or the organization's policy) registers a component
+  with the broker by its content hash. The login and broker components that Agent
+  Harbor ships are admitted by their signed identity. An agent never admits code.
+  Code an agent authored or proposed, such as export tooling, is not admitted until
+  an operator has reviewed it and registered its hash. A change to the code ends its
+  admission.
+- **Where it runs.** An admitted component runs inside the browser domain, on the
+  non-kiosk instance described under the
+  [kiosk session](#restricted-kiosk-session), and is invoked by name. The agent
+  receives what the component is declared to return, never the component's access.
+- **What it accepts.** Each admitted component declares its inputs: the names, types
+  and bounds of its arguments. The broker validates every argument against that
+  declaration before the component runs, and rejects one that does not match. An
+  argument never widens the origins the component may reach beyond the profile's
+  origin allowlist.
+- **What it returns.** Each admitted component declares its outputs: files for the
+  dropbox and structured results of named fields. The broker returns only what the
+  declaration lists. Cookie values, storage contents, tokens and raw page-context
+  output are never returned to the agent. Output that does not match the declaration
+  is dropped and recorded.
 
 ## Consumers
 
