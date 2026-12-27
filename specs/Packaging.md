@@ -4733,6 +4733,8 @@ This prevents redundant daemon installation and FSKit activation prompts for ins
   It installs the full `agent-harbor` with its desktop dependencies, so it runs nightly (on `dev`)
   and in every release dry run (release.yml calls it), and not on every pull request (operator
   decision H2 (a), Zahary Karadjov, 2026-11-25).
+  When production serves no keyring yet, the dry run reports the seven APT and DNF/YUM installs as
+  NOT TESTED, never as passed, and the check after publishing demands them.
 - Unit tests of the bundle, with fake package managers (`just test-install-script-posix-entry`,
   `-one-dispatcher`, `-distro-detection`, `-repo-lines`, `-prerequisites`, `-rerun`, `-dry-run`,
   `-verify`, `-nix-route`): the POSIX entry under dash, busybox `sh` and bash, the route and the exact

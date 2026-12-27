@@ -1,0 +1,80 @@
+#+TITLE: The install script's distribution test never installs a release with its own repositories
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-26
+  :observed_in: release.yml dry run 50031836611 at 348fbd6407; code read at agent-harbor @ c3910f5c06
+  :area: .github/workflows/install-script-distro-test.yml, tests/install-script-distro-test/distro-test.sh, .github/workflows/release.yml (test-distro-install)
+  :kind: defect
+  :severity: medium
+  :source: the run's job results, the production repositories' answers, and reading
+  :END:
+
+* Observed
+
+  In the release dry run 50031836611 the distribution test failed on the seven
+  distributions that install through APT or DNF/YUM (Ubuntu 24.04 and 22.04,
+  Debian 12, Fedora 41, Rocky Linux 9, AlmaLinux 9, CentOS Stream 9), each
+  within about a minute. Arch, Alpine (a listed known failure), openSUSE Leap
+  and Gentoo (both refused) had their expected outcomes.
+
+* Expected
+
+  =specs/Packaging.md= § Testing: the distribution test checks a branch's
+  install script on each listed distribution, nightly on =dev= and in every
+  release dry run. A release should not be published unless the install script
+  it ships installs from the repositories it ships, on every distribution that
+  is expected to install.
+
+* Evidence
+
+  The cause below is found by reading the code and by the production
+  repositories' answers, not from the run: the failed jobs' public annotations
+  say only "Process completed with exit code 1", and their logs were not read.
+
+  - Since 7dc6469ebe ("sign APT and YUM with the sealed key via a keyring
+    package"), the APT and DNF/YUM routes first download the keyring that the
+    repositories serve (=install/install-native.sh= lines 91 and 106) and stop
+    with "Could not download the repository keyring" when it is missing
+    (=install/lib/common.sh=, =bootstrap_keyring=).
+  - The production repositories come from the last published release, v0.6.19,
+    which is older than that commit. On 2026-12-26 they answered 404 for
+    =https://apt.agent-harbor.com/agent-harbor-archive-keyring.pgp= and
+    =https://yum.agent-harbor.com/agent-harbor-archive-keyring.asc=, and 200 for
+    the older =gpg-key.asc= files.
+  - The dry run runs the release's install script against those production
+    repositories (=release.yml= job =test-distro-install=; "it needs nothing this
+    run builds"). Any change to what the script expects from the repositories
+    therefore fails the dry run until a release is published, and the release's
+    script is never installed against the release's repositories before it is
+    published.
+  - The nightly run does not happen. GitHub reads a workflow's =schedule= from
+    the default branch, =stable=, and =stable= (78bd7df79b, 2026-09-29) does not
+    contain =install-script-distro-test.yml=. The workflow reaches =stable= with
+    the next release's promotion; until then nothing runs it on a schedule.
+  - The public channels gate that runs after a release (=public-channels-gate.yml=,
+    =scripts/check-public-channels.sh=) checks that the APT and YUM indexes list
+    the release, but not that their keyrings are served, and it installs nothing.
+
+* Suggested direction
+
+  1. In a release dry run, run the distribution test against the repositories
+     that run builds, served to the containers from the run's own artifacts,
+     with the repository URLs handed to the install script. This changes the
+     dry run's "needs nothing this run builds" (operator decision H2 (a),
+     2026-11-25), so it needs a decision.
+  2. After a release is published, run the distribution test against
+     production with =DISTRO_TEST_KEYRING=required=, so a release whose
+     keyrings are not served fails: the job =distro-install-after-release= in
+     =public-channels-gate.yml=, landed with or before this record.
+  3. After the next release's promotion brings the workflow to =stable=, check
+     that the nightly run starts.
+
+* Related
+
+  - 7dc6469ebe, "feat(packaging): sign APT and YUM with the sealed key via a
+    keyring package".
+  - =tests/install-script-distro-test/distro-test.sh=: while production serves
+    no keyring, the dry run reports the APT and DNF/YUM installs as NOT TESTED,
+    never as passed.

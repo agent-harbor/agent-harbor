@@ -14,6 +14,11 @@
 # the distributions, not the harness, and need the network; that unmocked
 # counterpart is the harness itself, run by nix-ci test-distro and by
 # `just test-install-script-distro` / `-distro-dry-run`.
+# The production keyring check is pointed at a stand-in HTTP server on
+# loopback that answers each path with the status its first segment names
+# (/200/..., /404/..., /500/...) and logs each request. Production answers 404
+# today and will answer 200 after the next release, so only a stand-in can show
+# both answers and the errors (5xx, refused) on demand.
 
 set -uo pipefail
 
@@ -23,7 +28,12 @@ log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
 mkdir -p "$log_dir"
 log="$(mktemp "${log_dir}/install-script-distro-harness.XXXXXX.log")"
 work="$(mktemp -d)"
-trap 'rm -rf "${work:?}"' EXIT
+server_pid=""
+stop_server() {
+  # Our own child only, by its recorded pid.
+  case "$server_pid" in "" | *[!0-9]*) ;; *) kill "$server_pid" 2>/dev/null || true ;; esac
+}
+trap 'stop_server; rm -rf "${work:?}"' EXIT
 
 failures=0
 checks=0
@@ -51,6 +61,35 @@ exit 0
 EOF
 chmod +x "${bin}/docker"
 
+# The stand-in keyring server: status from the first path segment.
+python3 - "${work}/port" "${work}/requests.log" <<'PY_EOF' &
+import http.server, sys
+port_file, log_file = sys.argv[1], sys.argv[2]
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        with open(log_file, "a") as log:
+            log.write(self.path + "\n")
+        status = int(self.path.split("/")[1])
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+    def log_message(self, *args):
+        pass
+server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+with open(port_file + ".tmp", "w") as f:
+    f.write(str(server.server_address[1]))
+import os
+os.rename(port_file + ".tmp", port_file)
+server.serve_forever()
+PY_EOF
+server_pid=$!
+for _ in $(seq 100); do [ -s "${work}/port" ] && break; sleep 0.1; done
+[ -s "${work}/port" ] || { echo "harness-test: the stand-in keyring server did not start" >&2; exit 1; }
+stand_in="http://127.0.0.1:$(cat "${work}/port")"
+: >"${work}/requests.log"
+# Unless a case says otherwise, production serves both keyrings.
+served=(DISTRO_TEST_APT_KEYRING_URL="${stand_in}/200/apt.pgp" DISTRO_TEST_YUM_KEYRING_URL="${stand_in}/200/yum.asc")
+
 out="" rc=0 calls=""
 # run_harness ENV... -- ARGS...: run the harness with the fake docker first on PATH.
 run_harness() {
@@ -61,8 +100,10 @@ run_harness() {
   done
   shift
   : >"${work}/docker.log"
+  : >"${work}/requests.log"
   out="$(env PATH="${bin}:${PATH}" AH_TEST_LOG_DIR="${work}/logs" FAKE_DOCKER_LOG="${work}/docker.log" \
-    "${envs[@]}" "$harness" "$@" 2>&1)"
+    NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 \
+    "${served[@]}" "${envs[@]}" "$harness" "$@" 2>&1)"
   rc=$?
   calls="$(cat "${work}/docker.log")"
   printf '$ %s %s -> %s\n%s\n--- docker:\n%s\n' "${envs[*]}" "$*" "$rc" "$out" "$calls" >>"$log"
@@ -126,6 +167,82 @@ if [ "$rc" -eq 0 ]; then pass; else fail "[arch installed] exit $rc: $out"; fi
 run_harness FAKE_DOCKER_OUTPUT="nothing" -- run ubuntu:24.04 debian:12
 expect_contains "two failures" "$out" "2 distribution(s) did not have the expected outcome"
 if [ "$(printf '%s\n' "$calls" | grep -c '^run ')" -eq 2 ]; then pass; else fail "[two images] docker run count: $calls"; fi
+
+# --- the production keyring ------------------------------------------------------------
+missing_apt="DISTRO_TEST_APT_KEYRING_URL=${stand_in}/404/apt.pgp"
+missing_yum="DISTRO_TEST_YUM_KEYRING_URL=${stand_in}/404/yum.asc"
+stopped="[ERROR] Could not download the repository keyring https://apt.agent-harbor.com/agent-harbor-archive-keyring.pgp"
+# Served: the row is judged as listed, and the answer is printed.
+run_harness FAKE_DOCKER_OUTPUT="Verified: agentharborfs-fuse --help" -- run ubuntu:24.04
+if [ "$rc" -eq 0 ]; then pass; else fail "[keyring served] exit $rc: $out"; fi
+expect_contains "keyring served" "$out" "keyring apt: served (${stand_in}/200/apt.pgp)"
+case "$out" in *"NOT TESTED"*) fail "[keyring served] reported as not tested" ;; *) pass ;; esac
+# Not served (404): the install must stop at the keyring; a pass, reported as untested.
+run_harness "$missing_apt" FAKE_DOCKER_STATUS=1 FAKE_DOCKER_OUTPUT="$stopped" -- run ubuntu:24.04
+if [ "$rc" -eq 0 ]; then pass; else fail "[keyring missing, refused] exit $rc: $out"; fi
+expect_contains "keyring missing, refused" "$out" "NOT TESTED ubuntu:24.04 (install): production has no apt keyring yet"
+expect_contains "keyring missing, refused" "$out" "but 1 install(s) NOT TESTED"
+expect_contains "keyring missing, refused" "$out" "::warning title=NOT TESTED::ubuntu:24.04"
+case "$out" in *"ok   ubuntu:24.04"*) fail "[keyring missing, refused] reported as passed" ;; *) pass ;; esac
+expect_contains "keyring missing, refused" "$out" "keyring apt: missing"
+# Not served, but the install went on and installed: a failure.
+run_harness "$missing_apt" FAKE_DOCKER_OUTPUT="Verified: agentharborfs-fuse --help" -- run ubuntu:24.04
+if [ "$rc" -eq 1 ]; then pass; else fail "[keyring missing, installed] exit $rc, want 1"; fi
+run_harness "$missing_apt" FAKE_DOCKER_STATUS=1 FAKE_DOCKER_OUTPUT="${stopped}
+Verified: agentharborfs-fuse --help" -- run ubuntu:24.04
+if [ "$rc" -eq 1 ]; then pass; else fail "[keyring missing, message and install] exit $rc, want 1"; fi
+# Not served, and the install failed for another reason: a failure.
+run_harness "$missing_yum" FAKE_DOCKER_STATUS=1 FAKE_DOCKER_OUTPUT="Error: Failed to download metadata for repo" -- run fedora:41
+if [ "$rc" -eq 1 ]; then pass; else fail "[keyring missing, other failure] exit $rc, want 1"; fi
+# After a release the keyrings must be there: required makes a 404 a failure, before any container.
+run_harness "$missing_yum" DISTRO_TEST_KEYRING=required FAKE_DOCKER_STATUS=1 FAKE_DOCKER_OUTPUT="${stopped}" -- run rockylinux:9
+if [ "$rc" -eq 1 ]; then pass; else fail "[keyring required] exit $rc, want 1"; fi
+expect_contains "keyring required" "$out" "production serves no yum keyring"
+case "$calls" in *"run "*) fail "[keyring required] a container ran" ;; *) pass ;; esac
+run_harness DISTRO_TEST_KEYRING=required FAKE_DOCKER_OUTPUT="Verified: agentharborfs-fuse --help" -- run rockylinux:9
+if [ "$rc" -eq 0 ]; then pass; else fail "[keyring required, served] exit $rc: $out"; fi
+run_harness DISTRO_TEST_KEYRING=sometimes -- run rockylinux:9
+if [ "$rc" -eq 2 ]; then pass; else fail "[keyring mode unknown] exit $rc, want 2"; fi
+expect_contains "keyring mode unknown" "$out" "DISTRO_TEST_KEYRING must be auto or required"
+# Any other answer is a failure, not a pass, and no container runs.
+run_harness "DISTRO_TEST_APT_KEYRING_URL=${stand_in}/500/apt.pgp" FAKE_DOCKER_STATUS=1 FAKE_DOCKER_OUTPUT="$stopped" -- run debian:12
+if [ "$rc" -eq 1 ]; then pass; else fail "[keyring 500] exit $rc, want 1"; fi
+expect_contains "keyring 500" "$out" "cannot tell whether production serves the apt keyring (error HTTP 500)"
+case "$calls" in *"run "*) fail "[keyring 500] a container ran" ;; *) pass ;; esac
+run_harness "DISTRO_TEST_APT_KEYRING_URL=${stand_in}/403/apt.pgp" FAKE_DOCKER_STATUS=1 FAKE_DOCKER_OUTPUT="$stopped" -- run debian:12
+if [ "$rc" -eq 1 ]; then pass; else fail "[keyring 403] exit $rc, want 1"; fi
+# Nothing listening: an error too.
+run_harness "DISTRO_TEST_APT_KEYRING_URL=http://127.0.0.1:9/apt.pgp" FAKE_DOCKER_STATUS=1 FAKE_DOCKER_OUTPUT="$stopped" -- run debian:12
+if [ "$rc" -eq 1 ]; then pass; else fail "[keyring unreachable] exit $rc, want 1"; fi
+expect_contains "keyring unreachable" "$out" "(error HTTP 000)"
+# Asked once per route for the whole run, and not for rows without a keyring route.
+run_harness FAKE_DOCKER_OUTPUT="Verified: agentharborfs-fuse --help" -- run ubuntu:24.04 debian:12 fedora:41 almalinux:9 archlinux:latest
+if [ "$rc" -eq 0 ]; then pass; else fail "[keyring once] exit $rc: $out"; fi
+if [ "$(grep -c . "${work}/requests.log")" -eq 2 ] && grep -qx /200/apt.pgp "${work}/requests.log" && grep -qx /200/yum.asc "${work}/requests.log"; then pass; else fail "[keyring once] requests: $(tr '\n' ' ' <"${work}/requests.log")"; fi
+run_harness FAKE_DOCKER_OUTPUT="Verified: agentharborfs-fuse --help" -- run archlinux:latest
+if [ ! -s "${work}/requests.log" ]; then pass; else fail "[keyring arch] asked: $(cat "${work}/requests.log")"; fi
+# A dry run downloads nothing and asks nothing.
+run_harness FAKE_DOCKER_OUTPUT="sudo apt-get install -y agent-harbor-archive-keyring agent-harbor tmux" -- run --dry-run ubuntu:24.04
+if [ ! -s "${work}/requests.log" ]; then pass; else fail "[keyring dry-run] asked: $(cat "${work}/requests.log")"; fi
+# Every row whose install downloads a keyring names ITS route: a 404 of that
+# route changes its judgement, a 404 of the other route does not.
+for pair in ubuntu:24.04:apt ubuntu:22.04:apt debian:12:apt fedora:41:yum rockylinux:9:yum almalinux:9:yum quay.io/centos/centos:stream9:yum; do
+  image="${pair%:*}" route="${pair##*:}"
+  if [ "$route" = apt ]; then own="$missing_apt" other="$missing_yum"; else own="$missing_yum" other="$missing_apt"; fi
+  run_harness "$own" FAKE_DOCKER_OUTPUT="Verified: agentharborfs-fuse --help" -- run "$image"
+  if [ "$rc" -eq 1 ]; then pass; else fail "[keyring route ${image}] a 404 of ${route} did not change its judgement: exit $rc"; fi
+  run_harness "$other" FAKE_DOCKER_OUTPUT="Verified: agentharborfs-fuse --help" -- run "$image"
+  if [ "$rc" -eq 0 ]; then pass; else fail "[keyring route ${image}] the other route's 404 changed its judgement: exit $rc"; fi
+done
+# The harness asks for the keyrings the installer downloads: the same file
+# names, under the installer's default repository URLs.
+native="${root}/install/install-native.sh"
+apt_base="$(sed -n 's/^APT_REPO_URL="\${APT_REPO_URL:-\(.*\)}"$/\1/p' "$native")"
+yum_base="$(sed -n 's/^YUM_REPO_URL="\${YUM_REPO_URL:-\(.*\)}"$/\1/p' "$native")"
+apt_file="$(sed -n 's/.*bootstrap_keyring apt "\${APT_REPO_URL}\/\([^"]*\)".*/\1/p' "$native")"
+yum_file="$(sed -n 's/.*bootstrap_keyring "\$pm" "\${YUM_REPO_URL}\/\([^"]*\)".*/\1/p' "$native")"
+if [ -n "$apt_base" ] && [ -n "$apt_file" ] && grep -qF "${apt_base}/${apt_file}" "$harness"; then pass; else fail "[keyring url apt] the harness does not probe ${apt_base}/${apt_file}"; fi
+if [ -n "$yum_base" ] && [ -n "$yum_file" ] && grep -qF "${yum_base}/${yum_file}" "$harness"; then pass; else fail "[keyring url yum] the harness does not probe ${yum_base}/${yum_file}"; fi
 
 if [ "$failures" -ne 0 ]; then
   printf 'install-script-distro-harness: %s of %s checks failed; log: %s\n' "$failures" "$((checks + failures))" "$log" >&2
