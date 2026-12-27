@@ -12,7 +12,10 @@ branch, § The range check). This contract pins that:
   path, and on `merge_group`, and on nothing else (no push, so nothing runs on
   `agents`);
 * it has one job, `migration-promotion-gate` (the required status check's
-  name), which nothing can mark as allowed to fail, on the self-hosted
+  name), which carries exactly the same-repository condition (it runs for a
+  pull request only when the pull request's branch is in this repository;
+  a missing or any other condition is refused) and which nothing can mark as
+  allowed to fail, on the self-hosted
   runners unless `CI_RUNNER_MODE` selects GitHub-hosted, with a full-history
   checkout before the check;
 * the check step calls `scripts/hooks/check-migrations-append-only.py`
@@ -45,6 +48,10 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "migration-promotion-gate.yml"
 SCRIPT_PATH = "scripts/hooks/check-migrations-append-only.py"
 JOB = "migration-promotion-gate"
+# The one condition the job carries, compared character for character with its `if:` as BaseLoader reads it.
+SAME_REPOSITORY = (
+    "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
+)
 TARGETS = ["dev", "stable"]
 FORBIDDEN_IN_STEP = ("prek", "pre-commit", "SKIP", "|| true", "|| :")
 
@@ -128,7 +135,11 @@ def gate_step_script(workflow: dict[str, Any]) -> str:
     require(list(jobs) == [JOB], f"the workflow must have exactly the job `{JOB}`, found {list(jobs)}")
     job = jobs[JOB]
     require(job.get("name") == JOB, f"job `{JOB}` must be named `{JOB}` (the required check's name)")
-    for key in ("if", "continue-on-error", "needs", "strategy"):
+    require(
+        job.get("if") == SAME_REPOSITORY,
+        f"job `{JOB}` must carry exactly the same-repository condition, found {job.get('if')!r}",
+    )
+    for key in ("continue-on-error", "needs", "strategy"):
         require(key not in job, f"job `{JOB}` must not set `{key}`")
     # Self-hosted by default (metacraft-dev-guidelines ci-workflow-standards.md,
     # "When to use self-hosted vs. GitHub-hosted"): GitHub-hosted only through
@@ -324,6 +335,7 @@ def mutation_suite(workflow_text: str, script_text: str) -> int:
         return text.replace(old, new, 1)
 
     call = "          python3 scripts/hooks/check-migrations-append-only.py \\\n"
+    job_if = f"  {JOB}:\n    if: {SAME_REPOSITORY}\n"
     workflow_mutations = {
         "shallow-checkout": mutate(workflow_text, "          fetch-depth: 0\n", ""),
         "swallowed": mutate(workflow_text, '            "${require_in[@]}"\n', '            "${require_in[@]}" || true\n'),
@@ -341,6 +353,16 @@ def mutation_suite(workflow_text: str, script_text: str) -> int:
             '              echo "::notice::not covered"\n              exit 0\n',
         ),
         "renamed-job": mutate(workflow_text, "    name: migration-promotion-gate\n", "    name: Migration gate\n"),
+        "condition-changed": mutate(
+            workflow_text,
+            job_if,
+            f"  {JOB}:\n    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.owner.login"
+            " == github.repository_owner\n",
+        ),
+        "condition-removed": mutate(workflow_text, job_if, f"  {JOB}:\n"),
+        "condition-extra-clause": mutate(
+            workflow_text, job_if, f"  {JOB}:\n    if: ({SAME_REPOSITORY}) && (github.run_attempt == '1')\n"
+        ),
         "github-hosted-only": mutate(
             workflow_text,
             "    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-latest' || fromJSON('[\"self-hosted\",\"linux\",\"x64\"]') }}\n",
@@ -373,11 +395,20 @@ def mutation_suite(workflow_text: str, script_text: str) -> int:
         for name, mutated in script_mutations.items()
     ]
 
+    # Mutations that must be refused for one specific reason: the contract's message must contain this text.
+    expected_refusals = {
+        name: f"job `{JOB}` must carry exactly the same-repository condition"
+        for name in ("condition-changed", "condition-removed", "condition-extra-clause")
+    }
+
     def survived(case: tuple[str, Callable[[], None]]) -> str | None:
         name, check = case
         try:
             check()
-        except ContractError:
+        except ContractError as error:
+            expected = expected_refusals.get(name)
+            if expected is not None and expected not in str(error):
+                return f"{name} (refused for another reason: {str(error).splitlines()[0]})"
             return None
         return name
 

@@ -83,6 +83,7 @@ concurrency:
 
 jobs:
   detect:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # Runner-mode switch, inline form (metacraft-dev-guidelines
     # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"):
     # only CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; unset or
@@ -111,7 +112,7 @@ jobs:
   soft:
     name: Tier 2a — cached soft credentials (no hard refs mounted)
     needs: detect
-    if: needs.detect.outputs.should_run == 'true'
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (needs.detect.outputs.should_run == 'true')
     # A trusted self-hosted runner whose agenix identity can decrypt the
     # cred-live roster. This job asks it for the soft names only.
     runs-on: [self-hosted, linux, cred-live]
@@ -233,7 +234,7 @@ jobs:
   hard:
     name: Tier 2b — hard-credential unattended recovery
     needs: detect
-    if: needs.detect.outputs.should_run == 'true'
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (needs.detect.outputs.should_run == 'true')
     # Trusted, single-tenant, locked-down self-hosted runner pre-baked with the
     # agenix identity that can decrypt the cred-live secrets. On GitHub-hosted
     # runners the decrypt step is a no-op and the test self-skips.

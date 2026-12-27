@@ -61,6 +61,7 @@ permissions:
 jobs:
   # ── MERGE GATE: fast, offline, runs on every PR + merge_group ──────────────
   archive-coverage:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Agent archive coverage gate
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
@@ -97,10 +98,12 @@ jobs:
     # Skip on ordinary PR pushes; only run when explicitly requested (label),
     # on demand (workflow_dispatch), or on the nightly schedule.
     if: >-
-      github.event_name == 'schedule' ||
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request' &&
-       contains(github.event.pull_request.labels.*.name, 'run-agent-matrix'))
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name == 'schedule' ||
+       github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'pull_request' &&
+        contains(github.event.pull_request.labels.*.name, 'run-agent-matrix')))
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 90
     env:

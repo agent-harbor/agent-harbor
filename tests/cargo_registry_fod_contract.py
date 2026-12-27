@@ -266,9 +266,14 @@ def validate_protected_wiring(
         isinstance(lint, dict)
         and isinstance(lint_labels, list)
         and {"self-hosted", "linux", "x64"}.issubset(set(lint_labels))
-        and "if" not in lint
         and "continue-on-error" not in lint,
         "Cargo FOD protected lint job is skipped, masked, or moved",
+    )
+    # The lint job carries exactly the same-repository condition (it runs for a pull request only when the pull
+    # request's branch is in this repository); a missing or any other condition is refused.
+    require(
+        lint.get("if") == SAME_REPOSITORY,
+        f"Cargo FOD protected lint job must carry exactly the same-repository condition, found {lint.get('if')!r}",
     )
     steps = lint.get("steps")
     require(isinstance(steps, list), "Cargo FOD protected lint steps disappeared")
@@ -528,6 +533,13 @@ def replace_once(source: str, old: str, new: str, mutation: str) -> str:
     return source.replace(old, new, 1)
 
 
+# The one condition the protected lint job carries, compared character for character with its `if:`.
+SAME_REPOSITORY = (
+    "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
+)
+LINT_CONDITION_REFUSAL = "Cargo FOD protected lint job must carry exactly the same-repository condition"
+
+
 def verify_protected_wiring_mutations(
     workflow: str, justfile: str, wrapper: str, mandatory_main: str
 ) -> int:
@@ -541,6 +553,7 @@ def verify_protected_wiring_mutations(
         return replace_once(workflow, raw_cold, raw_cold.replace(old, new, 1), name)
 
     removed_step = replace_once(workflow, raw_cold, "", "deleted protected step")
+    lint_if = f"  lint:\n    if: {SAME_REPOSITORY}\n"
     reordered_step = replace_once(
         removed_step,
         raw_artifact,
@@ -548,6 +561,38 @@ def verify_protected_wiring_mutations(
         "reordered protected step",
     )
     mutations: list[tuple[str, str, str, str, str]] = [
+        (
+            "lint condition changed",
+            replace_once(
+                workflow,
+                lint_if,
+                "  lint:\n    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.owner.login"
+                " == github.repository_owner\n",
+                "lint condition changed",
+            ),
+            justfile,
+            wrapper,
+            mandatory_main,
+        ),
+        (
+            "lint condition removed",
+            replace_once(workflow, lint_if, "  lint:\n", "lint condition removed"),
+            justfile,
+            wrapper,
+            mandatory_main,
+        ),
+        (
+            "lint condition extra clause",
+            replace_once(
+                workflow,
+                lint_if,
+                f"  lint:\n    if: ({SAME_REPOSITORY}) && (github.run_attempt == '1')\n",
+                "lint condition extra clause",
+            ),
+            justfile,
+            wrapper,
+            mandatory_main,
+        ),
         ("step deleted", removed_step, justfile, wrapper, mandatory_main),
         (
             "step and policy oracle deleted",
@@ -694,7 +739,11 @@ def verify_protected_wiring_mutations(
             validate_protected_wiring(
                 mutated_workflow, mutated_just, mutated_wrapper, mutated_main
             )
-        except policy.ContractError:
+        except policy.ContractError as error:
+            if name.startswith("lint condition ") and LINT_CONDITION_REFUSAL not in str(error):
+                raise policy.ContractError(
+                    f"Cargo FOD protected oracle refused {name} for another reason: {error}"
+                ) from error
             continue
         raise policy.ContractError(f"Cargo FOD protected oracle accepted {name}")
     return len(mutations)

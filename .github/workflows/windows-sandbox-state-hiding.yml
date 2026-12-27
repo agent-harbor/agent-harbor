@@ -61,6 +61,7 @@ concurrency:
 
 jobs:
   state-hiding:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Windows sandbox | state hiding
     runs-on: [self-hosted, windows, x64]
     concurrency:
@@ -192,6 +193,7 @@ jobs:
   # (which builds with no-asm when nasm is absent) and libclang for the
   # winfsp-sys bindings.
   ah-cli-check:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Windows sandbox | ah agent start compiles (ah-cli type check)
     runs-on: [self-hosted, windows, x64]
     concurrency:

@@ -130,6 +130,13 @@ def validate_justfile(justfile: str) -> None:
         )
 
 
+# The one condition the required lint job carries, compared character for character with its `if:`.
+SAME_REPOSITORY = (
+    "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
+)
+LINT_CONDITION_REFUSAL = f"{SOURCE}: required lint job must carry exactly the same-repository condition"
+
+
 def validate_workflow(workflow: str) -> None:
     """Check both raw keys and effective YAML, so duplicate keys cannot win."""
 
@@ -150,11 +157,16 @@ def validate_workflow(workflow: str) -> None:
     parsed_labels = parsed_job.get("runs-on") if isinstance(parsed_job, dict) else None
     require(
         isinstance(parsed_job, dict)
-        and "if" not in parsed_job
         and "continue-on-error" not in parsed_job
         and isinstance(parsed_labels, list)
         and {"self-hosted", "linux", "x64"}.issubset(set(parsed_labels)),
         f"{SOURCE}: required lint job cannot be disabled or failure-masked",
+    )
+    # The lint job carries exactly the same-repository condition (it runs for a pull request only when the pull
+    # request's branch is in this repository); a missing or any other condition is refused.
+    require(
+        parsed_job.get("if") == SAME_REPOSITORY,
+        f"{LINT_CONDITION_REFUSAL}, found {parsed_job.get('if')!r}",
     )
     steps = parsed_job.get("steps")
     require(isinstance(steps, list), f"{SOURCE}: required lint steps must remain a list")
@@ -345,6 +357,24 @@ def assert_mutations_rejected(
         job.replace(fast, placeholder, 1).replace(gate, fast, 1).replace(placeholder, gate, 1),
     )
     mutate_job("disabled-lint-job", replace_once(job, "    steps:\n", "    if: false\n    steps:\n", "disabled-lint-job"))
+    lint_if = f"  lint:\n    if: {SAME_REPOSITORY}\n"
+    mutate_job(
+        "lint-condition-changed",
+        replace_once(
+            job,
+            lint_if,
+            "  lint:\n    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.owner.login"
+            " == github.repository_owner\n",
+            "lint-condition-changed",
+        ),
+    )
+    mutate_job("lint-condition-removed", replace_once(job, lint_if, "  lint:\n", "lint-condition-removed"))
+    mutate_job(
+        "lint-condition-extra-clause",
+        replace_once(
+            job, lint_if, f"  lint:\n    if: ({SAME_REPOSITORY}) && (github.run_attempt == '1')\n", "lint-condition-extra-clause"
+        ),
+    )
     mutate_job(
         "wrong-lint-runner",
         replace_once(job, runs_on_line(job, "wrong-lint-runner"), "    runs-on: ubuntu-latest\n", "wrong-lint-runner"),
@@ -448,6 +478,10 @@ def assert_mutations_rejected(
         try:
             validate_sources(mutated_workflow, mutated_just, mutated_gate, mutated_source)
         except ContractError as error:
+            require(
+                not label.startswith("lint-condition-") or LINT_CONDITION_REFUSAL in str(error),
+                f"{label}: mutant refused for another reason: {error}",
+            )
             require(
                 SOURCE in str(error)
                 or "Justfile must expose" in str(error)

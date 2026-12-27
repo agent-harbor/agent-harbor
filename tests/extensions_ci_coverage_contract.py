@@ -7,6 +7,11 @@
 Parse Actions YAML and Just's own recipe AST, then execute the real matrix
 generator and aggregate decision for successful, failed, cancelled and skipped
 shards. No Cargo build, network service or mutable baseline is needed here.
+
+The test, lint and test-matrix jobs carry exactly the same-repository
+condition (they run for a pull request only when the pull request's branch is
+in this repository), and the Rust tests aggregate exactly that condition
+joined to `always()`; a missing or any other condition is refused.
 """
 
 from __future__ import annotations
@@ -26,6 +31,12 @@ PACKAGE_STEP = "Run complete Extras package tests"
 CONTRACT_STEP = "Verify complete Extras CI coverage"
 PACKAGE_RUN = "just test-rust-package-focused ah-extensions --locked --retries 0"
 CONTRACT_RUN = "just test-extras-ci-coverage-contract"
+# The one condition the coverage jobs carry, compared character for character with their `if:` as BaseLoader reads
+# it; the aggregate joins it to `always()` in this exact form.
+SAME_REPOSITORY = (
+    "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
+)
+GATE_IF = f"({SAME_REPOSITORY}) && (always())"
 
 
 def require(condition: bool, message: str) -> None:
@@ -54,8 +65,15 @@ def attribute_names(recipe: dict) -> set[str]:
     return names
 
 
-def mandatory(node: dict, name: str) -> None:
-    require("if" not in node, f"{name}: cannot conditionally skip coverage")
+def mandatory(node: dict, name: str, condition: str | None = None) -> None:
+    """No `if:` on `node`; with `condition`, an `if:` equal to it, character for character, is required."""
+    if condition is None:
+        require("if" not in node, f"{name}: cannot conditionally skip coverage")
+    else:
+        require(
+            node.get("if") == condition,
+            f"{name}: cannot conditionally skip coverage; the only condition allowed is exactly {condition!r}",
+        )
     require("continue-on-error" not in node, f"{name}: cannot mask failure")
 
 
@@ -111,7 +129,10 @@ def main(just: str) -> None:
     require("paths" not in workflow["on"]["pull_request"], "cannot path-filter this gate")
     require("paths-ignore" not in workflow["on"]["pull_request"], "cannot path-exclude this gate")
     test = jobs["test"]
-    require("if" not in test, "required Unix test job cannot conditionally skip")
+    require(
+        test.get("if") == SAME_REPOSITORY,
+        f"required Unix test job cannot conditionally skip; the only condition allowed is exactly {SAME_REPOSITORY!r}",
+    )
     require(test["needs"] == ["test-matrix"], "Unix job must consume test matrix")
     require(test["strategy"]["matrix"] == "${{ fromJson(needs.test-matrix.outputs.matrix) }}", "Unix matrix wiring changed")
     require(test["runs-on"] == "${{ matrix.runner }}", "Unix runner must come from matrix")
@@ -122,12 +143,12 @@ def main(just: str) -> None:
     require(len(broad) == 1 and test["steps"].index(extras) < broad[0], "complete package must run before broad --lib shard")
 
     lint = jobs["lint"]
-    mandatory(lint, "lint")
+    mandatory(lint, "lint", SAME_REPOSITORY)
     require(step(lint, CONTRACT_STEP) == {"name": CONTRACT_STEP, "run": CONTRACT_RUN}, "lint must execute the unmasked coverage contract")
     require(lint["steps"].index(step(lint, CONTRACT_STEP)) < lint["steps"].index(step(lint, "Run Lint")), "contract must precede broader lint")
 
     matrix_job = jobs["test-matrix"]
-    mandatory(matrix_job, "test-matrix")
+    mandatory(matrix_job, "test-matrix", SAME_REPOSITORY)
     generators = [item for item in matrix_job["steps"] if item.get("id") == "generate"]
     require(len(generators) == 1, "exactly one matrix generator required")
     mandatory(generators[0], "matrix generator")
@@ -180,7 +201,10 @@ def main(just: str) -> None:
 
     aggregate = jobs["rust-tests"]
     require(aggregate.get("name") == "Rust tests", "preserve required branch-protection check name")
-    require(aggregate.get("if") == "always()", "aggregate must inspect failed and skipped dependencies")
+    require(
+        aggregate.get("if") == GATE_IF,
+        f"aggregate must inspect failed and skipped dependencies: its condition is exactly {GATE_IF!r}",
+    )
     require("continue-on-error" not in aggregate, "aggregate cannot mask failures")
     # `sandbox-isolation` (AH4) runs the Linux sandbox isolation suites on an
     # ephemeral guest; it is folded into this required aggregate so a sandbox

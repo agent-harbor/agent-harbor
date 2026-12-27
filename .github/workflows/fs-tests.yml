@@ -47,6 +47,7 @@ concurrency:
 # See issues/2026-10-12-fuse-mounts-are-impossible-inside-the-systemd-runners-sandbox.md
 jobs:
   fuse-harness:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: FUSE harness
     # `ephemeral`: the only runner class where FUSE can mount (see header).
     runs-on: [self-hosted, linux, x64, ephemeral]
@@ -174,7 +175,7 @@ jobs:
   # See issues/2026-10-12-pjdfstest-has-no-runner-class-it-can-pass-on.md.
   pjdfstest:
     name: pjdfstest suite
-    if: github.event_name == 'workflow_dispatch'
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name == 'workflow_dispatch')
     # `ephemeral`: the only class where FUSE mounts; see the note above for why
     # that is necessary but not sufficient here.
     runs-on: [self-hosted, linux, x64, ephemeral]

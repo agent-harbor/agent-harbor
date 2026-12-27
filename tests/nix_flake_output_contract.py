@@ -111,6 +111,18 @@ EXPECTED_TOKEN_CONFINEMENT_RUN = (
 )
 
 
+# The same-repository condition: a job carrying it runs for a pull request only when the pull request's branch is in
+# this repository. The job-level `if:` lines below are compared with it character for character.
+SAME_REPOSITORY = (
+    "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
+)
+# The one job-level condition each Darwin job of nix-ci.yml carries.
+DARWIN_JOB_CONDITIONS = {
+    "build-devshell": f"if: ({SAME_REPOSITORY}) && (github.event_name != 'push')",
+    "build-package": f"if: {SAME_REPOSITORY}",
+}
+
+
 class ContractError(RuntimeError):
     """A contract assertion failed."""
 
@@ -505,10 +517,13 @@ def validate_lint_private_source(ci: str) -> None:
         < job.index(confinement) < job.index(gate),
         f"{source}: token, checkout, devshell setup, confinement, and real derivation gate must run in order",
     )
+    # The lint job carries exactly the same-repository condition and no other; a missing or any other condition is
+    # refused.
     require(
-        [line.strip() for line in job.splitlines() if indentation(line) == 4 and line.strip().startswith("if:")] == []
+        [line.strip() for line in job.splitlines() if indentation(line) == 4 and line.strip().startswith("if:")]
+        == [f"if: {SAME_REPOSITORY}"]
         and "continue-on-error:" not in job,
-        f"{source}: required lint job cannot be conditional or allowed to fail",
+        f"{source}: required lint job must carry exactly the same-repository condition and cannot be allowed to fail",
     )
 
     expected = (
@@ -735,9 +750,7 @@ def validate_darwin_runner(workflow: str, *, job_name: str) -> None:
         for line in lines
         if indentation(line) == 4 and line.strip().startswith("if:")
     ]
-    expected_conditions = (
-        ["if: github.event_name != 'push'"] if job_name == "build-devshell" else []
-    )
+    expected_conditions = [DARWIN_JOB_CONDITIONS[job_name]]
     require(
         job_conditions == expected_conditions and "continue-on-error:" not in job,
         f"{source}: Darwin CI must not be disabled or allowed to fail",
@@ -1298,16 +1311,9 @@ def assert_source_mutations_rejected() -> int:
         checkout = step_block(
             job, "Checkout code with internal submodules", darwin_source
         )
-        disabled_job_needle = (
-            "if: github.event_name != 'push'"
-            if job_name == "build-devshell"
-            else "build-package:"
-        )
-        disabled_job_replacement = (
-            "if: false"
-            if job_name == "build-devshell"
-            else "build-package:\n    if: false"
-        )
+        job_condition = DARWIN_JOB_CONDITIONS[job_name]
+        disabled_job_needle = job_condition
+        disabled_job_replacement = "if: false"
         hostiles = (
             (
                 "unavailable-cirrus-runner",
@@ -1345,6 +1351,21 @@ def assert_source_mutations_rejected() -> int:
                 "runs-on: ${{ matrix.runner }}",
                 "runs-on: ${{ matrix.runner }}\n    continue-on-error: true",
             ),
+            (
+                "changed-darwin-repository-condition",
+                job_condition,
+                job_condition.replace(
+                    "github.event.pull_request.head.repo.full_name == github.repository",
+                    "github.event.pull_request.head.repo.owner.login == github.repository_owner",
+                    1,
+                ),
+            ),
+            ("removed-darwin-job-condition", f"    {job_condition}\n", ""),
+            (
+                "extra-darwin-condition-clause",
+                job_condition,
+                f"if: ({job_condition.removeprefix('if: ')}) && (github.run_attempt == '1')",
+            ),
         )
         for name, needle, replacement in hostiles:
             require(needle in job, f"missing {job_name}/{name} mutation fixture")
@@ -1352,7 +1373,12 @@ def assert_source_mutations_rejected() -> int:
             mutant = original.replace(job, mutated_job, 1)
             try:
                 validate_sources({NIX_CI_WORKFLOW: mutant})
-            except (ContractError, ValueError):
+            except (ContractError, ValueError) as error:
+                # A changed, removed or widened job condition must be refused by the job-condition check itself.
+                require(
+                    "condition" not in name or "Darwin CI must not be disabled or allowed to fail" in str(error),
+                    f"{job_name}/{name} rejected for the wrong reason: {error}",
+                )
                 rejected += 1
             else:
                 raise ContractError(f"source contract accepted {job_name}/{name}")
@@ -1946,6 +1972,28 @@ def assert_lint_private_source_mutations_rejected() -> int:
         "derivation-noncommand-action",
     )
     cases.append(("conditional-lint-job", original.replace("  lint:\n", "  lint:\n    if: false\n", 1)))
+    lint_condition = f"  lint:\n    if: {SAME_REPOSITORY}\n"
+    require(original.count(lint_condition) == 1, "ci.yml/lint must carry the same-repository condition fixture once")
+    cases.append(
+        (
+            "changed-lint-repository-condition",
+            original.replace(
+                lint_condition,
+                "  lint:\n    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.owner.login"
+                " == github.repository_owner\n",
+                1,
+            ),
+        )
+    )
+    cases.append(("removed-lint-job-condition", original.replace(lint_condition, "  lint:\n", 1)))
+    cases.append(
+        (
+            "extra-lint-condition-clause",
+            original.replace(
+                lint_condition, f"  lint:\n    if: ({SAME_REPOSITORY}) && (github.run_attempt == '1')\n", 1
+            ),
+        )
+    )
     cases.append(
         ("masked-lint-job", original.replace("  lint:\n", "  lint:\n    continue-on-error: true\n", 1))
     )

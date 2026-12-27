@@ -348,13 +348,22 @@ def unique_mapping(loader: UniqueKeyLoader, node: yaml.MappingNode) -> dict:
 UniqueKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, unique_mapping)
 
 
+# The one condition the required lint job carries (it runs for a pull request only when the pull request's branch is
+# in this repository), compared character for character with its `if:`; a missing or any other condition is refused.
+SAME_REPOSITORY = (
+    "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
+)
+LINT_CONDITION_REFUSAL = "required lint job must carry exactly the same-repository condition"
+
+
 def check_wiring(ci: str, just: str, runner: str) -> None:
     workflow = yaml.load(ci, Loader=UniqueKeyLoader)
     lint = workflow["jobs"]["lint"]
     require(
-        "if" not in lint and "continue-on-error" not in lint,
-        "required lint job must be unconditional and fail closed",
+        lint.get("if") == SAME_REPOSITORY,
+        f"{LINT_CONDITION_REFUSAL}, found {lint.get('if')!r}",
     )
+    require("continue-on-error" not in lint, "required lint job must be unconditional and fail closed")
     steps = lint["steps"]
     names = [step.get("name") for step in steps]
     require(names.count(STEP) == 1, "required lint has exactly one plist source gate")
@@ -386,7 +395,10 @@ def reject(label: str, packages: str, install: str, ci: str, just: str, runner: 
     try:
         check_source(packages, install)
         check_wiring(ci, just, runner)
-    except (ContractError, FileNotFoundError):
+    except (ContractError, FileNotFoundError) as error:
+        # The lint-condition mutations must be refused by the condition check itself.
+        if label.startswith("lint condition ") and LINT_CONDITION_REFUSAL not in str(error):
+            raise ContractError(f"hostile mutation refused for another reason: {label}: {error}") from error
         return
     raise ContractError(f"hostile mutation accepted: {label}")
 
@@ -635,6 +647,18 @@ def main() -> None:
         ("conditional lint job", ci.replace("  lint:\n", "  lint:\n    if: ${{ github.event_name == 'workflow_dispatch' }}\n", 1)),
         ("masked lint job", ci.replace("  lint:\n", "  lint:\n    continue-on-error: true\n", 1)),
         ("duplicate effective lint if", ci.replace("  lint:\n", "  lint:\n    if: false\n    if: true\n", 1)),
+        ("lint condition changed", ci.replace(
+            f"  lint:\n    if: {SAME_REPOSITORY}\n",
+            "  lint:\n    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.owner.login"
+            " == github.repository_owner\n",
+            1,
+        )),
+        ("lint condition removed", ci.replace(f"  lint:\n    if: {SAME_REPOSITORY}\n", "  lint:\n", 1)),
+        ("lint condition extra clause", ci.replace(
+            f"  lint:\n    if: {SAME_REPOSITORY}\n",
+            f"  lint:\n    if: ({SAME_REPOSITORY}) && (github.run_attempt == '1')\n",
+            1,
+        )),
     ):
         mutations.append((label, packages, install, changed, just, runner))
     mutations.append(("missing Just target", packages, install, ci, just.replace(TARGET + ":", TARGET + "-old:", 1), runner))

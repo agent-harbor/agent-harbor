@@ -30,6 +30,7 @@ env:
 
 jobs:
   gui-tests-x11:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: X11 GUI Tests (Xvfb)
     # Push to `dev` runs on the agent-harbor ah-sandbox pool (AH8 W3 trusted
     # tenant; `[ah-sandbox]` alone is the sandbox runner's label). PRs, merge
@@ -80,6 +81,7 @@ jobs:
           retention-days: 7
 
   gui-tests-wayland:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Wayland GUI Tests (Sway)
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 45
@@ -126,6 +128,7 @@ jobs:
           retention-days: 7
 
   pty-tests:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: PTY Tests (terminal-only multiplexers)
     # Push to `dev` runs on the agent-harbor ah-sandbox pool (AH8 W3 trusted
     # tenant; `[ah-sandbox]` alone is the sandbox runner's label). PRs, merge

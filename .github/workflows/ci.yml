@@ -64,6 +64,7 @@ env:
 
 jobs:
   lint:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # Pinned to bare-metal, for the reason the cargo-heavy jobs below are:
     # this job substitutes the devshell and builds the workspace (the `ah`
     # CLI that `ah lint` runs, plus the rustfmt/clippy hooks), and only the
@@ -605,6 +606,7 @@ jobs:
 
   # Generate test matrix dynamically based on available runners per platform
   test-matrix:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # GitHub-hosted minutes are unavailable to this org; this job only emits JSON.
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 5
@@ -660,6 +662,7 @@ jobs:
           echo "matrix=$matrix" >> $GITHUB_OUTPUT
 
   test:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     needs: [test-matrix]
     strategy:
       fail-fast: false
@@ -1115,6 +1118,7 @@ jobs:
   # Postgres path FAILS here instead of skipping green.
   # --------------------------------------------------------------------------
   commercial-platform-pg:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Commercial platform Postgres tests
     # Ephemeral Postgres from the dev shell; no microvm/KVM class needed.
     # Pinned to bare-metal: this job compiles the Rust workspace with cargo, not
@@ -1261,6 +1265,7 @@ jobs:
   # capability shows up red, never as a vacuous green.
   # --------------------------------------------------------------------------
   sandbox-isolation:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Sandbox isolation | x86_64-linux
     runs-on: [self-hosted, linux, x64, ephemeral] # fresh guest: lingering for cgroup delegation (see above)
     # Cold build of `ah` plus the sandbox test closure, like the `test` job.
@@ -1447,7 +1452,7 @@ jobs:
     needs: [test, commercial-platform-pg, sandbox-isolation]
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 5
-    if: always()
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (always())
     steps:
       # tests/agents_branch_ci_contract.py runs this script over every
       # combination of results; keep it free of other expressions.
@@ -1493,6 +1498,7 @@ jobs:
   # suite, and no two steps in a job overlap.
   # --------------------------------------------------------------------------
   typescript:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: TypeScript tests | ${{ matrix.name }}
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
@@ -1600,7 +1606,7 @@ jobs:
     needs: [typescript]
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 5
-    if: always()
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (always())
     steps:
       - name: Check suite results
         run: |
@@ -1616,7 +1622,7 @@ jobs:
     needs: [test, sandbox-isolation]
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 10
-    if: always() && github.event.pull_request.number
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (always() && github.event.pull_request.number)
     permissions:
       contents: read
       pull-requests: write
@@ -1680,6 +1686,7 @@ jobs:
         run: just test-cloud-automation-playwright-mock
 
   webui:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # Pinned to bare-metal: this job compiles the Rust workspace with cargo, not
     # `nix build`, so Attic cannot cache its output — only a persistent
     # CARGO_TARGET_DIR can. Bare-metal hosts keep that cache warm across runs;
@@ -1799,6 +1806,7 @@ jobs:
       #     BASE_URL: http://localhost:3000
 
   editor-support-benchmarks:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Editor support benchmarks (warning-only)
     # `bare-metal`: timing-sensitive; measured without container overhead.
     # `x86-64-v3`: with bare-metal, pins the GPU hosts so numbers stay comparable over time.
@@ -1892,6 +1900,7 @@ jobs:
   # any other value resolves to the self-hosted labels (fail-safe). No
   # preflight job, so a saturated fleet does not queue a job twice.
   build-electron-windows:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Build Electron Windows packages
     runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'windows-latest' || fromJSON('["self-hosted","windows","x64"]') }}
     # Windows capacity is scarce; bound a hung build instead of holding a runner.
@@ -2222,6 +2231,7 @@ jobs:
   # The Justfile already excludes ah-cli and ah-tui from Windows tests (OOM with MSVC)
   # and uses -j 1 to prevent LLVM memory exhaustion.
   test-rust-windows:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Rust tests | windows-x64 (${{ matrix.shard }}/${{ matrix.total }})
     runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'windows-latest' || fromJSON('["self-hosted","windows","x64"]') }}
     # Windows capacity is scarce; bound a hung shard instead of holding a runner.
@@ -2841,6 +2851,7 @@ jobs:
   # so its failures do not heal by re-running.
   # --------------------------------------------------------------------------
   cache-substitution-windows:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Cache substitution | windows-x64
     # Self-hosted, and deliberately NOT through the CI_RUNNER_MODE switch: the
     # shared cache is reachable only from the fleet (repro-cache resolves to a
@@ -3122,6 +3133,7 @@ jobs:
   # Build Linux packages once, then test across multiple distros
   # This provides continuous validation of the packaging infrastructure
   build-linux-packages:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Build Linux packages
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 150
@@ -3186,6 +3198,7 @@ jobs:
 
   # Test .deb packages across multiple Debian-based distros
   verify-deb-packages:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Verify .deb | ${{ matrix.distro }}
     needs: build-linux-packages
     # Docker jobs run on the generic ephemeral pools: their golden image carries a
@@ -3234,6 +3247,7 @@ jobs:
 
   # Test .rpm packages across multiple RPM-based distros
   verify-rpm-packages:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Verify .rpm | ${{ matrix.distro }}
     needs: build-linux-packages
     # Docker jobs run on the generic ephemeral pools: their golden image carries a
@@ -3281,6 +3295,7 @@ jobs:
 
   # Test Arch Linux packages
   verify-archlinux-packages:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Verify .pkg.tar.zst | archlinux:latest
     needs: build-linux-packages
     # Docker jobs run on the generic ephemeral pools: their golden image carries a
@@ -3319,6 +3334,7 @@ jobs:
 
   # Test Alpine Linux packages
   verify-alpine-packages:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Verify .apk | alpine:latest
     needs: build-linux-packages
     # Docker jobs run on the generic ephemeral pools: their golden image carries a
@@ -3361,6 +3377,7 @@ jobs:
   # Alpine's is busybox and has no bash.
   # M19: Install Script CI Verification; IS-M1 (one installer).
   verify-install-script:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Verify the install script | ${{ matrix.distro }}
     needs: build-linux-packages
     # Docker jobs run on the generic ephemeral pools: their golden image carries a

@@ -30,6 +30,7 @@ concurrency:
 
 jobs:
   unit-tests:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Unit Tests
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 10
@@ -69,6 +70,7 @@ jobs:
           retention-days: 7
 
   integration-tests:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Integration Tests (Playwright + Electron)
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 15
@@ -197,7 +199,7 @@ jobs:
     needs:
       - unit-tests
       - integration-tests
-    if: always()
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (always())
 
     steps:
       - name: Check test results

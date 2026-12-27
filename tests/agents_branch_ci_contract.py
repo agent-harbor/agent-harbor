@@ -30,7 +30,12 @@ This contract pins:
   the sandbox-isolation guest (user namespaces, cgroup delegation, user bus)
   for the sandboxed ones, failing rather than skipping -- and the ZFS-only
   tests are listed by name instead of failing or vanishing;
-* a hand-dispatched CI run on `agents` starts no site deploy.
+* a hand-dispatched CI run on `agents` starts no site deploy;
+* the jobs that carry coverage run unconditionally, except for one
+  condition: lint, test-matrix and sandbox-isolation carry exactly the
+  same-repository condition (they run for a pull request only when its branch
+  is in this repository), and the `Rust tests` gate exactly that condition
+  joined to `always()`. A missing or any other condition is refused.
 
 The checks bind semantics, not text: the `Rust tests` gate script, the
 test-matrix generator, scripts/in-delegated-cgroup.sh and
@@ -66,6 +71,16 @@ DEFAULT_ROOT = Path(__file__).resolve().parents[1]
 NO_PUSH_CI_BRANCHES = ("agents", "agents-to-dev-2026-10-21")
 NO_PULL_REQUEST_CI_BASES = ("agents",)
 PULL_REQUEST_EVENTS = ("pull_request", "pull_request_target")
+
+# The condition lint, test-matrix and sandbox-isolation carry: each runs for a pull request only
+# when the pull request's branch is in this repository. Compared character for
+# character with the job's `if:` as BaseLoader reads it.
+SAME_REPOSITORY = (
+    "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
+)
+# The `Rust tests` gate inspects failed legs, so `always()` stays in its
+# condition, joined to the same-repository condition in this exact form.
+GATE_IF = f"({SAME_REPOSITORY}) && (always())"
 
 CONTRACT_STEP = "Verify agents-branch CI policy"
 CONTRACT_RUN = "just test-agents-branch-ci-contract"
@@ -188,8 +203,15 @@ def require(condition: bool, message: str) -> None:
         raise ContractError(message)
 
 
-def mandatory(node: dict, name: str) -> None:
-    require("if" not in node, f"{name}: cannot conditionally skip coverage")
+def mandatory(node: dict, name: str, condition: str | None = None) -> None:
+    """No `if:` on `node`; with `condition`, an `if:` equal to it, character for character, is required."""
+    if condition is None:
+        require("if" not in node, f"{name}: cannot conditionally skip coverage")
+    else:
+        require(
+            node.get("if") == condition,
+            f"{name}: cannot conditionally skip coverage; the only condition allowed is exactly {condition!r}",
+        )
     require("continue-on-error" not in node, f"{name}: cannot mask failure")
 
 
@@ -282,7 +304,10 @@ class Contract:
         require(set(as_list(gate["needs"])) == set(GATE_JOBS), "the integration legs and the platform leg feed the Rust tests gate")
         scripts = [item["run"] for item in gate["steps"] if "run" in item]
         require(len(scripts) == 1 and len(gate["steps"]) == 1, "rust-tests: one run step inspects the results")
-        require(gate.get("if") == "always()", "rust-tests: the gate inspects failed legs, so it runs under `if: always()`")
+        require(
+            gate.get("if") == GATE_IF,
+            f"rust-tests: the gate inspects failed legs, so its condition is exactly {GATE_IF!r}",
+        )
         script = scripts[0]
         green = {job: "success" for job in GATE_JOBS}
         for event in ("pull_request", "merge_group", "workflow_dispatch"):
@@ -301,7 +326,7 @@ class Contract:
 
     def generate_matrix(self, jobs: dict) -> list[dict]:
         job = jobs["test-matrix"]
-        mandatory(job, "test-matrix")
+        mandatory(job, "test-matrix", SAME_REPOSITORY)
         generators = [item for item in job["steps"] if item.get("id") == "generate"]
         require(len(generators) == 1 and "run" in generators[0], "test-matrix: one `generate` run step emits the matrix")
         output = self.scratch / "github-output"
@@ -363,7 +388,7 @@ class Contract:
 
     def check_isolation(self, jobs: dict) -> None:
         isolation = jobs["sandbox-isolation"]
-        mandatory(isolation, "sandbox-isolation")
+        mandatory(isolation, "sandbox-isolation", SAME_REPOSITORY)
         require(isolation["env"].get("AH_RUN_CI_SKIPPED_TESTS") == "1", "sandbox-isolation must fail, never skip")
         require(isolation["runs-on"] == ["self-hosted", "linux", "x64", "ephemeral"], "sandbox-isolation needs the ephemeral guest")
         prereq = [i for i, item in enumerate(isolation["steps"]) if item.get("run") == PREREQ_RUN]
@@ -629,7 +654,7 @@ class Contract:
 
     def check_lint(self, jobs: dict) -> None:
         lint = jobs["lint"]
-        mandatory(lint, "lint")
+        mandatory(lint, "lint", SAME_REPOSITORY)
         require(step(lint, CONTRACT_STEP) == {"name": CONTRACT_STEP, "run": CONTRACT_RUN}, "lint must execute the unmasked contract")
         require(index(lint, CONTRACT_STEP) < index(lint, "Run Lint"), "contract must precede broader lint")
         wrapper = (self.root / "tests/agents-branch-ci-contract-test").read_text(encoding="utf-8")
