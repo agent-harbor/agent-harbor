@@ -5480,6 +5480,7 @@
     - [ ] The `http-replay` executor dispatch with the route's idempotency header, the receipt body limit and the existing outcome table.
     - [ ] Bearer, named-header and Basic placeholder substitution and `placeholder_shape`.
     - [ ] The proof: a real vendor SDK call and `curl` against a fixture API, held, approved and collected.
+    - [ ] _Agent-proposed 2026-12-26, not approved:_ the launcher, not the agent, starts each credentialed connector's server: it starts the Connector Tool Gateway outside the agent's sandbox and process tree, and the gateway starts the server as § The interceptor says, with the session's connector environment. The server runs outside the agent's sandbox too, in a sandbox of its own (the session's profile, with a network that reaches only the broker), non-dumpable, and it, or for a server that reads only a proxy address the forwarder beside it in that sandbox, receives the connector servers' listener secret on an inherited descriptor, never in an environment, argument or file. The agent's MCP entry for the connector is a stdio bridge to a socket the launcher holds, which reaches the gateway, never the server. Both launch paths do this (the local `ah` launch and the launcher a REST server spawns); the spec amendment this needs is recorded below as a pending Spec Changes entry. Why: whoever starts a process chooses what it runs and holds everything it hands over, so a server the agent's own process tree starts cannot keep a secret from the agent. Adds the launcher-side gateway, the bridge and the forwarder to the estimate.
 
 *** Verification
     - test_name: test_gate_holds_a_write_and_replays_the_approved_response
@@ -5501,6 +5502,10 @@
     - test_name: test_gate_connector_listener_secret_is_not_readable_by_the_agent
       file: crates/ah-cli/tests/http_gate_launch.rs
       description: The connector servers start non-dumpable with no secret in a readable `environ`; the agent cannot obtain the connector listener's secret and so cannot reach a bound host around the gate stage.
+      status: pending, not written yet
+    - test_name: test_gate_connector_servers_run_outside_the_agents_process_tree
+      file: crates/ah-cli/tests/http_gate_launch.rs
+      description: _Agent-proposed 2026-12-26, not approved._ Extends the test above to the launch: the connector's gateway, server and forwarder are descendants of the launcher, not of the agent, and the server runs in its own sandbox; a process in the agent's role finds the connector servers' listener secret in no environment, descriptor or file in its view, cannot reach the forwarder, and gets `407` from the connector servers' listener, while the server's own request through the forwarder is answered; a write-gated call over the stdio bridge is held by the gateway; a mutant that starts the server from the agent's MCP configuration goes red.
       status: pending, not written yet
     - test_name: test_gate_relay_survives_split_hellos_and_fails_closed
       file: crates/ah-cli/tests/http_gate_launch.rs
@@ -5549,6 +5554,11 @@
       summary: The broker serves the agent's traffic through a gate stage; held writes answer 428 and are collected by retry.
       commits: none yet (proposed 2026-12-01 on branch gated-dropin)
       approval: _Approved 2026-12-01 by ZK (drop-in package)._
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Drop-In Gated Executors (Surface 1); The interceptor; Delivered by M2 items 1 and 2
+      summary: _Agent-proposed 2026-12-26._ The launcher starts a credentialed connector's gateway outside the agent's sandbox and process tree; the gateway starts the server, which runs in its own sandbox, non-dumpable, and gets the connector servers' listener secret on an inherited descriptor (through a forwarder in that sandbox for a server that reads only a proxy address); the agent reaches the gateway through a stdio bridge.
+      commits: none yet
+      approval: pending
 
 ** M11: GraphQL and Batch Classification
    :PROPERTIES:
