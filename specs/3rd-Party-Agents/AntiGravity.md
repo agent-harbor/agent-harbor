@@ -140,7 +140,13 @@ shares the Gemini home. Sources, all checked 2026-12-04:
 
 - **Instruction files:** `AGENTS.md` and `GEMINI.md` in the workspace and
   each parent up to the repository root; `~/.gemini/AGENTS.md`,
-  `~/.gemini/GEMINI.md`.
+  `~/.gemini/GEMINI.md`. agy reads none of them, nor its rules, unless its
+  `listExperiments` answer turns on the experiment flag that gates rule
+  loading (`ANTIGRAVITY_RULE_FLAG`,
+  `crates/ah-domain-types/src/agent_config_delivery.rs`; what agy then loads
+  is its `instructions.agents-md` record in
+  `crates/ah-scenario-format/src/agent_question/config_facet_records.rs`;
+  [Scenario-Format.md § Antigravity CLI's experiment flags](../Scenario-Format.md#antigravity-clis-experiment-flags)).
 - **Rules:** `.agents/rules/*.md` and `~/.gemini/config/rules/*.md`. A rule
   file **must** have frontmatter `trigger: always_on | model_decision | glob
 | manual` (with `description` and `globs` as the trigger needs); a rule

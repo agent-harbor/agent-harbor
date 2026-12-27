@@ -251,7 +251,10 @@ Sources: <https://agent.minimax.io/docs/cli/configuration.md> and
   directory is likely but its format is unmeasured.
 - **Instructions:** `AGENTS.md` (`mcode init`); `CLAUDE.md` is also
   recognised. `--system-prompt[-file]` and `--append-system-prompt[-file]`
-  replace or extend the system prompt.
+  replace or extend the system prompt. Which `AGENTS.md` files MiniMax Code
+  loads, and when (the working directory's, a parent's, a nested one, a
+  user-level one), is its `instructions.agents-md` record in
+  `crates/ah-scenario-format/src/agent_question/config_facet_records.rs`.
 - **Subagents:** Agent Team, Advisor and custom agents in the desktop app;
   the bundle names `agents/.builtin/`, `.mcode/agents` and `.claude/agents`.
   `--mode standard|lightweight` sets the context mode; `/plan` plans.

@@ -205,8 +205,12 @@ checked 2026-12-04.
 - **Instruction files:** `AGENTS.md`/`Agents.md` and
   `CLAUDE.md`/`Claude.md`/`CLAUDE.local.md` from the git root down to the
   working directory; `.grok/rules/*.md`, and through compatibility
-  `.claude/rules` and `.cursor/rules`; `$GROK_HOME/rules/` and
-  `~/.claude/rules/` for the user. Loading them at startup requires folder
+  `.claude/rules` and `.cursor/rules`; `$GROK_HOME/rules/`,
+  `$GROK_HOME/AGENTS.md` and `~/.claude/rules/` for the user. Which
+  `AGENTS.md` files Grok Build loads, and when (the root, a nested one, a
+  user-level one), is its `instructions.agents-md` record in
+  `crates/ah-scenario-format/src/agent_question/config_facet_records.rs`.
+  Loading them at startup requires folder
   trust, and every matching file loads (see
   [Path-triggered instruction rules](#path-triggered-instruction-rules)).
 - **Custom agents:** Markdown files in `.grok/agents/` and `~/.grok/agents/`

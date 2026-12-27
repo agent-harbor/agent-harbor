@@ -1,7 +1,7 @@
 ---
 title: Shared Agent Configuration
 status: proposed
-last_updated: 2026-12-06
+last_updated: 2026-12-28
 ---
 
 <!-- cspell:words crushrc xhigh websearch webfetch goosehints geminiignore cursorignore crushignore qwenignore gooseignore cursorindexingignore aiignore agentignore MOIM qwenlm opusplan keybinds geminicli elicitations customisation autoinvoke aaif -->
@@ -119,6 +119,69 @@ agent the operator runs, whether or not the agent loads them by itself.
 Observed: every launcher agent loads `AGENTS.md` in a session Agent Harbor
 starts, whether or not it does natively. How Agent Harbor brings an agent
 there through its proxy or shims is an [open design point](#open-design-points).
+
+### SAC-AREQ7: Agent Harbor supplies through its proxy only what the agent does not read and cannot be configured to read
+
+Stated by the operator on 2026-12-16: "We can implement a lot of our rules through the
+proxy. Similar to how we start `ah agent notifications`. of course, if the
+third-party agent is reading it anyway or we can configure it to read it, we
+shouldn't do it." Why: the agent's own mechanisms are the cheapest and least
+surprising route, and the proxy is there for what they cannot do. Observed:
+each value's launch-report line names the step that delivered it, in the
+order native, configured, proxy, last resort; no value an agent reads
+natively or through its configuration is delivered by the proxy, and the
+system-prompt and first-turn steps are used only where no proxy step is
+available ([Proxy-Delivery.md](Proxy-Delivery.md)).
+
+### SAC-AREQ8: The proxy turns on Antigravity CLI's rule flag
+
+Stated by the operator on 2026-12-16, asked whether the
+proxy should turn on, in the `listExperiments` answer it relays, the
+Antigravity CLI experiment flag that gates its rule loading
+(`ANTIGRAVITY_RULE_FLAG`, `crates/ah-domain-types/src/agent_config_delivery.rs`),
+with Google's terms part of the question, the operator chose "Approve the
+proxy flag". Why: Antigravity CLI loads no `AGENTS.md` and no rule unless
+Google's `listExperiments` answer turns that flag on. Observed: an
+Antigravity CLI session whose `listExperiments` answer has the flag off sends
+the workspace's `AGENTS.md` in its first model request, and the session's
+events name the edit ([Proxy-Delivery.md § Antigravity CLI's experiment flag](Proxy-Delivery.md#antigravity-clis-experiment-flag)).
+
+### SAC-AREQ9: The proxy delivers AGENTS.md, nested AGENTS.md and path-scoped rules; deny rules were not selected
+
+Stated by the operator on 2026-12-16, asked which proxy or
+shim ideas SAC-M16 should build now: the operator selected "Proxy system-prompt injection, Path-scoped rules, Nested
+AGENTS.md on touch"; proxy or shim deny rules were offered and not selected.
+The question said that each idea still gets a design for the operator's
+approval before code. Under SAC-AREQ10 (the
+proxy only modifies responses), "proxy system-prompt injection" is realized
+as the response-side read injection that serves as the general fallback
+([Proxy-Delivery.md](Proxy-Delivery.md)). Why: these
+are the concepts SAC-AREQ6 names that agents lack and the proxy can supply
+without rewriting what the agent sent. Observed: in an agent with no native
+or configured route, the workspace's `AGENTS.md`, a nested `AGENTS.md` after
+the agent touched its directory, and a path-scoped rule after a touch of a
+matching path each reach the model; no `deny` rule is enforced by the proxy
+or a shim, since deny rules were offered and not selected (open design
+point 3).
+
+### SAC-AREQ10: The proxy intervenes only in LLM responses and delivers files as read tool calls
+
+Stated by the operator on 2026-12-16: "Please note that the correct type of intervention at
+the proxy level is only modifying the LLM responses before reaching the 3-rd
+party agent. You should assume that the memory of the 3-party agent harness
+is determined by the LLM responses that went to it and once it sees a
+response, the proxy cannot modify the seen prefix. The proxy should prefer to
+inject file read tool calls with correct paths instead of injecting the
+contents of paths directly in the response. This is better because the path
+becomes part of the agent context and if the LLM brain later decides to
+modify the file, it knows which file to edit." Why: the agent's history is
+the responses it received, so a request rewrite or a change to a seen
+response puts the agent and the model out of step. Observed: for every Shared
+Agent Configuration proxy delivery, the request bodies the provider receives
+are byte-identical to the ones the agent sent, no response byte the agent
+already received changes, and a delivered file reaches the model only as the
+agent's own result of an injected read tool call naming the file's absolute
+path.
 
 ## Concept index
 
@@ -410,9 +473,19 @@ channel (a task manager socket and a session id, as every task-manager-run
 session does) sends it as one `info` `log` event whose tool execution id is
 `ah-agent-config-report` and whose message is the report's text. That event
 is sent before the agent starts, also when a `required` item fails the
-launch. A direct launch with no such channel has the file and the log only. A
-launch with no `[agent-config]` section and no Extension piece produces no
-report.
+launch. A direct launch with no such channel has the file and the log only.
+
+Every local launch's report has at least one line,
+`agent-config.instructions.agents-md`, naming how the workspace's
+`AGENTS.md` reaches the agent: natively, through which delivery, or not at
+all and why ([Instructions-and-Rules.md § `agents-md`](Instructions-and-Rules.md#agents-md)).
+The default `agents-md = true` is planned for every launch, whether or not
+any layer has an `agent-config` section or an Extension contributes a piece,
+so a launch with neither still produces a report. A remote-executor launch
+with neither is not planned, since delivery inside a remote executor is not
+implemented. Serves SAC-AREQ6 and SAC-AREQ7; settled in
+design review on 2026-12-27, with "measure first"; the principles are the operator's
+statements of 2026-12-16 (SAC-AREQ7 to 10); implemented by SAC-M16.
 
 A line is `withheld` when it is a security-critical value waiting for consent
 or refused under a third-party grant ([below](#security)), and `ignored` when
@@ -561,18 +634,98 @@ matcher = "edit"
 command = ["just", "fmt-changed"]
 ```
 
+## Proxy delivery
+
+Serves: SAC-AREQ6 to SAC-AREQ10.
+
+What an agent neither reads by itself nor can be configured to read, Agent
+Harbor's LLM API proxy supplies by editing the model's responses before the
+agent receives them, never its requests:
+[Proxy-Delivery.md](Proxy-Delivery.md). It covers the workspace's
+`AGENTS.md` as the general fallback, a nested `AGENTS.md` once the agent
+touches its directory, and a path-scoped rule once the agent touches a
+matching path, each through a read tool call the proxy injects in the
+agent's own read-tool form, and it turns on the Antigravity CLI experiment
+flag that gates rule loading (`ANTIGRAVITY_RULE_FLAG`). The proxy enforces no
+`deny` rule. Implemented: the flag edit (SAC-M16 phase 2b). Not implemented
+yet: the injection of the workspace's `AGENTS.md` at session start (phase
+2c), and the nested `AGENTS.md` and path-scoped rule triggers (phase 2d).
+
 ## Open design points
 
-1. Antigravity CLI's rules on a Google sign-in (SAC-AREQ6) [status:open].
-   Antigravity CLI loads its rules and instruction files (`AGENTS.md`, its
-   rule directories) only when its `listExperiments` answer turns
-   `enable-customization-kind-rule` on (measured on agy 1.5.18, 2026-12-12;
-   [Scenario-Format.md § Antigravity CLI's experiment flags](../Scenario-Format.md#antigravity-clis-experiment-flags)).
-   Google's answer turned it on that day, but nothing guarantees it will for
-   every account or release. Proposed: for a real Google session, Agent
-   Harbor turns `enable-customization-kind-rule` on itself through its proxy
-   (in the `listExperiments` answer it relays) if agy would otherwise not
-   load rules. Not in SAC-M8; it needs its own design and approval.
+Each point below is a design no milestone implements; it needs the
+operator's approval first. They answer SAC-AREQ6's "implementing some of the
+other more advanced rules through clever use of our proxy/shims"; a proxy
+form of any of them is bound by SAC-AREQ10 (responses only, never a request
+or a seen response). Which agents each point concerns is read from their
+configuration facet records (`RECORDS` in
+`crates/ah-scenario-format/src/agent_question/config_facet_records.rs`;
+`COMMAND_RECORDS` and `PERMISSION_RECORDS` in
+`crates/ah-scenario-format/src/agent_question/config_facet.rs`), not listed
+here.
+
+1. `model-decision` and `manual` rules [status:open]. Few agents have them
+   natively (the `model-decision` and `manual` features of their `rules`
+   records); every other launcher agent reports them `unsupported`. A
+   `model-decision` rule is what a skill is: text the model loads when its
+   description matches. Delivering it as a skill whose description is the
+   rule's `description` reaches every agent whose `skills` facet record is
+   `supported`; a `manual` rule as a user-defined command that inserts its
+   text reaches every agent with commands
+   ([Commands.md § Native forms](Commands.md#native-forms)). It would take a
+   measurement per agent that such a skill is loaded by its description
+   alone, and the report naming the translated form. No proxy is needed. Not
+   implemented; needs the operator's approval.
+2. Hook events an agent lacks [status:open]. The events each agent lacks
+   natively are those its `hooks` record lists `unsupported` or
+   `unverified` ([Hooks.md § Native registration](Hooks.md#native-registration)).
+   Sources outside the agent: `session-start` and `session-end` from the
+   launcher, which starts and reaps the agent; `user-prompt-submit`, `stop`,
+   `post-tool-use` and `post-tool-use-failure` observed by the proxy (a new
+   user turn or tool result in a request, an end-of-turn stop in a
+   response), without changing the request, so such a hook observes and
+   cannot add context: context a hook would add could reach the model only
+   as a file the proxy injects a read of, as in
+   [Proxy-Delivery.md](Proxy-Delivery.md); `pre-tool-use` from the proxy
+   holding a streamed tool call of a response the agent has not received
+   until `ah agent-hook run` answers. A deny would withhold the call, which
+   is the unbuilt deny enforcement of point 3. It would take the tool map of
+   Proxy-Delivery.md, a hold that adds the hook's latency to the stream, and
+   ordering after the agent's own hooks. Events the proxy emits are reported
+   `partial` ("emulated by the proxy"). Not implemented; needs the operator's
+   approval.
+3. Deny rules where the agent has no native deny [status:open]. Offered to the
+   operator on 2026-12-16 and not selected (SAC-AREQ9). The agents concerned are those
+   whose `permissions.deny` record is `unsupported`, `unverified`, or
+   narrower than the neutral syntax
+   ([Permissions.md § Native forms](Permissions.md#native-forms)). The two
+   enforcers considered: the proxy withholding, from a response the agent
+   has not received, a tool call whose arguments match a `deny` rule (a
+   response edit, within SAC-AREQ10), and the command-trace shim refusing
+   the `open`, `exec` or `connect` the rule names (not a proxy intervention;
+   a statically linked agent is outside its reach).
+4. User-defined commands where the agent has none [status:open]. The agents
+   concerned are those whose `commands` record is `unsupported` or
+   `unverified` ([Commands.md § Native forms](Commands.md#native-forms)).
+   Such an agent may send a typed `/<name> <args>` line to the model
+   unexpanded. Expanding that line inside the request is a request rewrite,
+   which SAC-AREQ10 rules out. A response-side form: the command's template
+   is written to a session-private file, and the response to a user turn
+   that begins with a configured command's name gets an injected read of
+   that file
+   ([Proxy-Delivery.md § The read injection](Proxy-Delivery.md#the-read-injection)),
+   so the model reads the template and the arguments it was typed with. The
+   template's `$ARGUMENTS` stay unsubstituted in the file; the model applies
+   the typed arguments itself, so the line is reported `partial`. Not
+   implemented; needs the operator's approval.
+
+Taken up or withdrawn on 2026-12-16 (SAC-AREQ7 to SAC-AREQ10): Antigravity
+CLI's rule flag, path-scoped rules and nested `AGENTS.md` on touch have a
+design, settled in design review on 2026-12-27, in [Proxy-Delivery.md](Proxy-Delivery.md); putting `AGENTS.md` into
+each request's system prompt is withdrawn, as a request rewrite. The proxy's
+existing request-side edits for other suites (the monitor bootstrap's fold,
+[Agent-Notification-Channel.md § Proxy first-response monitor bootstrap](../Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap))
+predate SAC-AREQ10 and are not changed by this suite.
 
 ## Implementation
 
@@ -861,6 +1014,21 @@ does not wait for it. The tests are
 `sac_m8_command_expands_in_real_agent`,
 `sac_m8_launch_prompt_command_expands_in_real_agent` and
 `sac_m8_launch_report_matches_effect`.
+
+SAC-M16 (`crates/ah-cli/tests/agent_config_sac_m16.rs`, run by
+`just test-agents-md-e2e` on SAC-M8's harness, `common/agent_config_matrix.rs`):
+each installed launcher agent runs in a workspace with a root `AGENTS.md`, a
+nested `pkg/AGENTS.md` and a user-level `AGENTS.md` in its private home, each
+carrying a marker; the stand-in's turn reads `pkg/notes.txt`, so a marker is
+classified as sent with the first turn, sent once the agent touched `pkg/`,
+or never. `sac_m16_agents_md_reaches_every_launcher_agent` holds the root
+marker to the first turn of every agent launched with no `agent-config`
+section; `sac_m16_measures_native_agents_md_loading` holds every variant
+(delivery off, started in `pkg/`, the plain user, `agents-md = true`, Claude
+Code beside a `CLAUDE.md`, Antigravity CLI with its rule flag answered off)
+to the measurement it records (`EXPECTED`), which the `instructions.agents-md`
+facet records match
+([Instructions-and-Rules.md § `agents-md`](Instructions-and-Rules.md#agents-md)).
 
 SAC-M12: `sac_m12_agent_specific_key_validated` and
 `sac_m12_repo_native_needs_consent`

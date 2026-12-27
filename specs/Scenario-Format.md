@@ -1228,11 +1228,18 @@ the answer turns that flag on: answered `{"experimentIds": []}`, agy 1.5.18
 sent neither, and with the flag alone it sent both in its system instruction's
 `<user_rules>` section, as it does on a Google sign-in (measured 2026-12-12 on
 arch; Google's answer that day held 101 experiment ids and 784 flags, the
-other `enable-customization-kind-*` flags among them). No other flag is sent,
-so the server changes nothing else in what the agent does. Whether Agent
-Harbor sets the flag itself in a real Google session is an open design point
-of [Shared Agent Configuration](Shared-Agent-Configuration/README.md#open-design-points)
-(SAC-AREQ6).
+other `enable-customization-kind-*` flags among them). No other flag is sent
+by default, so the server changes nothing else in what the agent does.
+
+`--antigravity-experiment-flag NAME=BOOL` (repeatable) sets one flag of the
+answer: a name in the default set takes the given value, any other name is
+added. Answering the rule flag (`ANTIGRAVITY_RULE_FLAG`,
+`crates/ah-domain-types/src/agent_config_delivery.rs`) `false` stands in for
+a Google account without it, so a test can observe agy without its rules and
+instruction files, and observe Agent Harbor's proxy turning the flag on in
+the answer it relays
+([Proxy-Delivery.md § Antigravity CLI's experiment flag](Shared-Agent-Configuration/Proxy-Delivery.md#antigravity-clis-experiment-flag),
+SAC-AREQ8).
 
 #### Tool Execution Details (`toolExecution`)
 

@@ -314,7 +314,15 @@ provider (OpenCode) records that instead of a list. The records live in
 
 - **Shape.** One entry per concept key of that suite, shared (`commands`,
   `agent-sandbox`, `compaction.threshold`, …) or agent-specific
-  (`agents.codex.model-verbosity`), plus `native` and each `native-files.<id>`:
+  (`agents.codex.model-verbosity`), plus `native`, each `native-files.<id>`
+  and `proxy-read`, the agent's read tool as the LLM API proxy injects it
+  (its name, path argument, other required arguments, the tools whose path
+  arguments count as touching a path, the agent's own load marker, how it
+  names a conversation, and how it takes a session-only allow rule for the
+  injected paths; `PROXY_READ`; the record types `NativeForm::ProxyRead` and
+  `ProxyReadAllow` are planned, phase 2c;
+  [Proxy-Delivery.md § The tool map](Shared-Agent-Configuration/Proxy-Delivery.md#the-tool-map);
+  settled in design review on 2026-12-27, with "measure first"; the principles are the operator's statements of 2026-12-16 (SAC-AREQ7 to 10)):
   - `support`: `supported`, `partial` with what is lost, `unsupported` with
     the reason, or `unverified`;
   - `native_form`: how the value is delivered (a settings path, a flag, a
@@ -346,7 +354,10 @@ provider (OpenCode) records that instead of a list. The records live in
     headless launch expands a command, a record listing it `unsupported`
     delivering commands to interactive launches only; a subagent's `tools`, `model`, `effort`,
     `max-turns`, `skills` and `mcp-servers`, a rule's `apply` values, the
-    instructions' fallbacks `system-prompt` and `first-turn`, a hook's events,
+    instructions' fallbacks `system-prompt` and `first-turn`, `agents-md`'s
+    `native`, `nested` and `user-level` loading
+    ([Instructions-and-Rules.md § `agents-md`](Shared-Agent-Configuration/Instructions-and-Rules.md#agents-md);
+    settled in design review on 2026-12-27, with "measure first"; the principles are the operator's statements of 2026-12-16 (SAC-AREQ7 to 10)), a hook's events,
     a permission rule list's rule kinds (`bare-tool`, `shell-pattern`,
     `path-pattern`, `web-fetch-domain`, `mcp`) and whether its rules hold
     under the launcher's unattended flag (`unattended`), an approval mode's
