@@ -83,3 +83,28 @@
   - issues/2026-11-17-the-device-relay-single-flight-test-reads-requests-jsonl-before-the-proxy-has-appended-its-line.org
     is a separate test-isolation flake found in the same verification.
   - milestones/2026-11-15-Loss-Metrics.milestones.org LSM4, "Review 2026-11-16".
+
+* Update (2026-12-25)
+
+  The failure has now been seen in the other direction too. In one parallel
+  run of the crate's tests the test failed with the same message, and the two
+  listings differed in three =.tmp*= entries: two had appeared during the bind
+  and one had disappeared. In the same report the test passed alone in 6 of 6
+  runs. Both are observed, not reproduced here; the report quotes no listing
+  and names no commit. An entry appearing is the direction the Observed
+  section above records as not seen; that other tests created the two new
+  entries is inferred, not shown.
+
+  Source-confirmed at =715daf468d= (read, not run): the test still snapshots
+  =std::env::temp_dir()= before the bind (=t_m20_data_handling.rs:716-718=)
+  and compares it after (=:763-768=). The positive control (=:770= on) checks
+  that its resolved directory is created under =out=, a =tempfile::tempdir()=
+  that by default is itself created in the process temporary directory.
+
+  A third option beside the two above: make the directory the check snapshots a
+  parameter of the check, so that the test passes one only it uses.
+
+  Done when: the test passes while another process creates and removes entries
+  in the shared temporary directory for the whole run, and still fails when
+  =bind= is changed to create a directory although none is resolved. The
+  positive control uses the same private directory as the check.
