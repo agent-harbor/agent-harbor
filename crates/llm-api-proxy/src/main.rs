@@ -13013,6 +13013,10 @@ fn extract_and_broadcast_anthropic_sse_events(
 }
 
 #[cfg(test)]
+#[path = "../tests/support/session_key.rs"]
+mod session_key;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use ah_process_output::ReliableOutput;
@@ -14085,8 +14089,10 @@ timeline:
     const WS_PROXY_PROVIDER_KEY: &str = "invented-ws-proxy-provider-key";
     /// The session's own upstream credential.
     const WS_SESSION_CREDENTIAL: &str = "invented-ws-session-credential";
-    /// The key the client opens the WebSocket with: a prepared session's.
-    const WS_SESSION_KEY: &str = "sk-session-0b7d41c29e6a4f83a5c1e9d27b4f6038";
+    /// The key the client opens the WebSocket with: a prepared session's,
+    /// generated for each test process.
+    static WS_SESSION_KEY: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(crate::session_key::fresh_session_key);
 
     /// A stand-in for the OpenAI Responses upstream: it records the
     /// credential headers of every request it receives and answers each with
@@ -14232,7 +14238,7 @@ timeline:
             .expect("websocket request");
         upgrade.headers_mut().insert(
             "authorization",
-            format!("Bearer {WS_SESSION_KEY}").parse().expect("authorization header"),
+            format!("Bearer {}", *WS_SESSION_KEY).parse().expect("authorization header"),
         );
         let (mut socket, _) =
             tokio_tungstenite::connect_async(upgrade).await.expect("connect websocket");
@@ -14249,7 +14255,7 @@ timeline:
             log.display()
         );
 
-        proxy.read().await.end_session(WS_SESSION_KEY).await.expect("end the session");
+        proxy.read().await.end_session(&WS_SESSION_KEY).await.expect("end the session");
         let second = ws_turn_frames(&mut socket, "ws-session-2").await;
         let upstream_requests = received.lock().expect("recorder").clone();
         let log = write_unit_test_log(
@@ -14349,7 +14355,7 @@ timeline:
         let state = CursorMockState::new(proxy.clone(), None);
         let headers = HashMap::from([(
             "authorization".to_string(),
-            format!("Bearer {WS_SESSION_KEY}"),
+            format!("Bearer {}", *WS_SESSION_KEY),
         )]);
         let payload = serde_json::json!({
             "model": "gpt-5.5",
@@ -14361,7 +14367,7 @@ timeline:
             first.len() == 1 && first[0].contains(WS_SESSION_CREDENTIAL),
             "the first round reaches the upstream with the session's credential: {first:?}"
         );
-        proxy.read().await.end_session(WS_SESSION_KEY).await.expect("end the session");
+        proxy.read().await.end_session(&WS_SESSION_KEY).await.expect("end the session");
         let second = cursor_proxy_openai_request(&state, headers, payload).await;
         let log = write_unit_test_log(
             "cursor_rounds_stop_when_their_session_ends",
@@ -14430,7 +14436,8 @@ timeline:
         let mut tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
         tcp.write_all(
             format!(
-                "POST /v1/responses HTTP/1.1\r\nhost: proxy\r\nauthorization: Bearer {WS_SESSION_KEY}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{head}",
+                "POST /v1/responses HTTP/1.1\r\nhost: proxy\r\nauthorization: Bearer {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{head}",
+                *WS_SESSION_KEY,
                 body.len()
             )
             .as_bytes(),
@@ -14438,7 +14445,7 @@ timeline:
         .await
         .expect("send the head and half the body");
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        proxy.read().await.end_session(WS_SESSION_KEY).await.expect("end the session");
+        proxy.read().await.end_session(&WS_SESSION_KEY).await.expect("end the session");
         tcp.write_all(tail.as_bytes()).await.expect("send the rest of the body");
         let mut response = Vec::new();
         let _ = tokio::time::timeout(
@@ -14481,7 +14488,7 @@ timeline:
     async fn a_responses_ws_upgrade_for_an_ended_session_is_refused_401() {
         let (upstream, received) = start_recording_responses_upstream().await;
         let proxy = live_proxy_with_session(&upstream).await;
-        proxy.read().await.end_session(WS_SESSION_KEY).await.expect("end the session");
+        proxy.read().await.end_session(&WS_SESSION_KEY).await.expect("end the session");
         let app = Router::new().route(
             "/v1/responses",
             openai_responses_method_router(proxy.clone(), None, false),
@@ -14497,7 +14504,7 @@ timeline:
             .expect("websocket request");
         upgrade.headers_mut().insert(
             "authorization",
-            format!("Bearer {WS_SESSION_KEY}").parse().expect("authorization header"),
+            format!("Bearer {}", *WS_SESSION_KEY).parse().expect("authorization header"),
         );
         let outcome = tokio_tungstenite::connect_async(upgrade).await;
         let status = match &outcome {
@@ -14572,7 +14579,7 @@ timeline:
             .expect("websocket request");
         upgrade.headers_mut().insert(
             "authorization",
-            format!("Bearer {WS_SESSION_KEY}").parse().expect("authorization header"),
+            format!("Bearer {}", *WS_SESSION_KEY).parse().expect("authorization header"),
         );
         let (mut socket, _) =
             tokio_tungstenite::connect_async(upgrade).await.expect("connect websocket");
@@ -14592,7 +14599,7 @@ timeline:
                     .method(method)
                     .uri(uri)
                     .header("sec-websocket-version", "13")
-                    .header("authorization", format!("Bearer {WS_SESSION_KEY}"))
+                    .header("authorization", format!("Bearer {}", *WS_SESSION_KEY))
                     .body(())
                     .expect("request");
                 let mut requests = requests.ready().await.expect("ready");
@@ -14641,12 +14648,12 @@ timeline:
     async fn a_cursor_run_sse_for_an_ended_session_is_refused_401() {
         let (upstream, received) = start_recording_responses_upstream().await;
         let proxy = live_proxy_with_session(&upstream).await;
-        proxy.read().await.end_session(WS_SESSION_KEY).await.expect("end the session");
+        proxy.read().await.end_session(&WS_SESSION_KEY).await.expect("end the session");
         let state = CursorMockState::new(proxy.clone(), None);
         let mut headers = HeaderMap::new();
         headers.insert(
             "authorization",
-            format!("Bearer {WS_SESSION_KEY}").parse().expect("authorization header"),
+            format!("Bearer {}", *WS_SESSION_KEY).parse().expect("authorization header"),
         );
         let response = handle_cursor_run_sse(state, headers, Bytes::new()).await;
         let status = response.status().as_u16();
@@ -14713,7 +14720,8 @@ timeline:
         let mut tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
         tcp.write_all(
             format!(
-                "POST /v1/responses HTTP/1.1\r\nhost: proxy\r\nauthorization: Bearer {WS_SESSION_KEY}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{head}",
+                "POST /v1/responses HTTP/1.1\r\nhost: proxy\r\nauthorization: Bearer {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{head}",
+                *WS_SESSION_KEY,
                 body.len()
             )
             .as_bytes(),
@@ -14721,7 +14729,7 @@ timeline:
         .await
         .expect("send the head and half the body");
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        proxy.read().await.end_session(WS_SESSION_KEY).await.expect("end the session");
+        proxy.read().await.end_session(&WS_SESSION_KEY).await.expect("end the session");
         // Past the one-second record, a sweep forgets the ended key.
         tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
         let _ = proxy.read().await.cleanup_expired_sessions().await;
