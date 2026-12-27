@@ -721,21 +721,12 @@ async fn e2e_proxy_request_unaffected_when_limit_sink_fails() {
         }]))
         .for_account("work-b"),
     );
-    // One fixture provider per account: the proxy shares one routing
-    // configuration, credentials included, between non-switching sessions of
-    // the same provider name and base URL (`SessionManager::calculate_config_hash`),
-    // so two accounts on one base URL would present one credential.
-    let providers = [
-        Provider::start(script.clone()).await,
-        Provider::start(script).await,
-    ];
+    // One provider for both accounts: each session sends its own credential.
+    let provider = Provider::start(script).await;
     let proxy = ProxyProcess::start(dir.path()).await;
 
     let mut answers = Vec::new();
-    for (provider, (credential, account)) in providers
-        .iter()
-        .zip([(CREDENTIAL_WORK_A, "work-a"), (CREDENTIAL_WORK_B, "work-b")])
-    {
+    for (credential, account) in [(CREDENTIAL_WORK_A, "work-a"), (CREDENTIAL_WORK_B, "work-b")] {
         for (label, database) in [
             ("no-sink", None),
             ("failing-sink", Some(unwritable.as_path())),
@@ -761,12 +752,9 @@ async fn e2e_proxy_request_unaffected_when_limit_sink_fails() {
         (_, _, limited_with),
     ] = <[_; 4]>::try_from(answers).expect("four answers");
     assert_eq!(
-        providers[0].calls(),
-        BTreeMap::from([("work-a".to_string(), 2)])
-    );
-    assert_eq!(
-        providers[1].calls(),
-        BTreeMap::from([("work-b".to_string(), 2)])
+        provider.calls(),
+        BTreeMap::from([("work-a".to_string(), 2), ("work-b".to_string(), 2)]),
+        "each session's requests carry its own credential"
     );
     assert_eq!(
         ok_without.0, 200,

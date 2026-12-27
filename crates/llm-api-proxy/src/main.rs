@@ -10286,33 +10286,20 @@ async fn handle_prepare_session(
 
     // Prepare the session
     match proxy_guard
-        .prepare_session_extended(
+        .prepare_configured_session(
             api_key.clone(),
             providers,
             model_mappings,
             default_provider,
             auto_switch_enabled,
+            llm_api_proxy::proxy::SessionLimits {
+                settings: rate_limit_wait_out,
+                binding: session_account_binding,
+            },
         )
         .await
     {
         Ok(session_id) => {
-            if let Err(error) = proxy_guard
-                .configure_session_rate_limits(
-                    &api_key,
-                    &rate_limit_wait_out,
-                    session_account_binding,
-                )
-                .await
-            {
-                tracing::error!("Session rate-limit configuration error: {error:#}");
-                let _ = proxy_guard.end_session(&api_key).await;
-                return axum::response::Json(serde_json::json!({
-                    "error": {
-                        "message": format!("Session preparation failed: {error:#}"),
-                        "type": "internal_error"
-                    }
-                }));
-            }
             // The real upper bound: no session outlives its maximum lifetime.
             let expires_at =
                 session_expires_at(chrono::Utc::now(), proxy_guard.session_max_lifetime());
@@ -10388,10 +10375,10 @@ async fn handle_prepare_session(
             }))
         }
         Err(e) => {
-            tracing::error!("Session preparation error: {}", e);
+            tracing::error!("Session preparation error: {e:#}");
             axum::response::Json(serde_json::json!({
                 "error": {
-                    "message": format!("Session preparation failed: {}", e),
+                    "message": format!("Session preparation failed: {e:#}"),
                     "type": "internal_error"
                 }
             }))

@@ -646,9 +646,9 @@ async fn test_session_cleanup() {
     assert!(session_manager.get_session_config(api_key).await.is_none());
 }
 
-/// Tests multiple sessions with same config are deduplicated.
+/// Two sessions prepared alike are independent: one's end leaves the other.
 #[tokio::test]
-async fn test_session_config_deduplication() {
+async fn sessions_prepared_alike_end_independently() {
     let session_manager = SessionManager::new();
 
     // Create two sessions with identical config

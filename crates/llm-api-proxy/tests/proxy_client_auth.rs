@@ -1053,8 +1053,8 @@ async fn prepare_session_refuses_a_weak_session_key_under_client_auth() {
 
 /// A prepared session that stays idle past `--session-idle-timeout` expires:
 /// the proxy removes it without being asked (its `/status` stops counting
-/// it) and its key opens nothing any more, while a session in use stays,
-/// even one sharing the idle session's routing configuration.
+/// it) and its key opens nothing any more, while a session in use that was
+/// prepared alike stays.
 #[tokio::test]
 async fn an_idle_prepared_session_expires_and_is_removed() {
     let mut log = TestLog::new("idle_session_expires");

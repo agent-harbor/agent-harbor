@@ -28,7 +28,7 @@ use ah_domain_types::AgentSoftware;
 use anthropic_ai_sdk::types::message as anthropic;
 use async_openai::types as openai;
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
@@ -1542,14 +1542,26 @@ pub enum SameAccount {
     Only,
 }
 
+/// A provider's credential and rotation state in one session, from before a
+/// switch ([`SessionManager::switch_credential_reversibly`]).
+#[derive(Debug, Clone)]
+pub struct CredentialBeforeSwitch {
+    /// The session the switch was made in.
+    session_id: String,
+    provider: ProviderConfig,
+    state: ProviderCredentialState,
+}
+
 /// Session information stored per API key
 #[derive(Debug, Clone)]
 pub struct SessionInfo {
     pub session_id: String,
     pub api_key: String,
-    pub config_hash: u64, // Hash of the routing config for deduplication
-    /// When this session was last looked up: its own idle clock, apart from
-    /// any other session sharing its routing configuration.
+    /// The session's own configuration: its providers with their
+    /// credentials, its account binding and its limit policy. Held once per
+    /// preparation, shared with no other session.
+    pub config: SessionConfig,
+    /// When this session was last looked up: its own idle clock.
     pub last_used: Instant,
     /// When this session was prepared: its lifetime is counted from here.
     pub prepared_at: Instant,
@@ -1594,7 +1606,7 @@ fn session_ended_error() -> Error {
 pub enum SessionLookup {
     /// A live session, with its routing configuration.
     Live(Box<SessionConfig>),
-    /// The key named a session that has ended or expired: a request it
+    /// The key named a session that has ended or expired, or its preparation failed: a request it
     /// routes is refused, never served with the proxy's own configuration.
     Ended,
     /// The key never named a session (or its record has aged out).
@@ -1613,16 +1625,15 @@ pub const MAX_ENDED_SESSION_KEYS: usize = 65_536;
 ///
 /// Every method that holds more than one of the locks below takes them in
 /// this order, and releases one before taking an earlier one again:
-/// `sessions`, then `config_cache`, then `ended`. A method may skip any of
-/// them; none takes them in another order, so concurrent prepares, lookups,
-/// ends and sweeps cannot deadlock.
+/// `sessions`, then `ended`. A method may skip either; none takes them in
+/// another order, so concurrent prepares, lookups, ends and sweeps cannot
+/// deadlock.
 #[derive(Debug)]
 pub struct SessionManager {
     /// Map from API key to session info
     sessions: RwLock<HashMap<String, SessionInfo>>,
-    /// Map from config hash to (config, reference count)
-    config_cache: RwLock<HashMap<u64, (SessionConfig, AtomicU32)>>,
-    /// The SHA-256 digests of keys whose session ended or expired, with when:
+    /// The SHA-256 digests of keys whose session ended or expired, or whose
+    /// preparation failed ([`Self::refuse_key`]), with when:
     /// a request such a key routes is refused. Kept for the maximum
     /// lifetime, longer than any request a live session admitted, and never
     /// more than [`MAX_ENDED_SESSION_KEYS`] of them.
@@ -1657,7 +1668,6 @@ impl SessionManager {
     pub fn with_limits(idle_timeout: Duration, max_lifetime: Duration) -> Self {
         Self {
             sessions: RwLock::new(HashMap::new()),
-            config_cache: RwLock::new(HashMap::new()),
             ended: RwLock::new(HashMap::new()),
             session_timeout: idle_timeout,
             max_lifetime,
@@ -1727,20 +1737,6 @@ impl SessionManager {
         })
     }
 
-    /// Drop one session's reference to its routing configuration, and the
-    /// configuration with its last reference.
-    fn release_config(
-        config_cache: &mut HashMap<u64, (SessionConfig, AtomicU32)>,
-        config_hash: u64,
-    ) {
-        if let Some((_, ref_count)) = config_cache.get_mut(&config_hash) {
-            // `fetch_sub` returns the count before this release.
-            if ref_count.fetch_sub(1, Ordering::SeqCst) <= 1 {
-                config_cache.remove(&config_hash);
-            }
-        }
-    }
-
     /// Prepare a session with custom routing configuration
     pub async fn prepare_session(
         &self,
@@ -1786,6 +1782,30 @@ impl SessionManager {
         model_mappings: Vec<ModelMapping>,
         default_provider: String,
         auto_switch_enabled: bool,
+    ) -> Result<String> {
+        self.prepare_session_with_limits(
+            api_key,
+            providers,
+            model_mappings,
+            default_provider,
+            auto_switch_enabled,
+            (RateLimitWaitPolicy::default(), None),
+        )
+        .await
+    }
+
+    /// [`Self::prepare_session_extended`] with the session's wait-out policy
+    /// and Agent Harbor session binding. The session exists with all of its
+    /// configuration or, when the call is dropped before it returns, not at
+    /// all.
+    async fn prepare_session_with_limits(
+        &self,
+        api_key: String,
+        providers: Vec<ExtendedProviderDefinition>,
+        model_mappings: Vec<ModelMapping>,
+        default_provider: String,
+        auto_switch_enabled: bool,
+        (rate_limit_wait, account_binding): (RateLimitWaitPolicy, Option<SessionAccountBinding>),
     ) -> Result<String> {
         let session_id = format!("session-{}", uuid::Uuid::new_v4());
 
@@ -1850,41 +1870,27 @@ impl SessionManager {
             dynamic_credential_sources,
             credential_state,
             auto_switch_enabled,
-            rate_limit_wait: RateLimitWaitPolicy::default(),
-            account_binding: None,
+            rate_limit_wait,
+            account_binding,
         };
 
-        // Calculate hash for deduplication. Credential switching mutates
-        // session state, so those sessions must not share a cached config.
-        let config_hash = if auto_switch_enabled {
-            self.calculate_stateful_session_config_hash(&session_config, &session_id)
-        } else {
-            self.calculate_config_hash(&session_config)
-        };
-
-        // The manager's lock order: sessions, config_cache, ended.
+        // The manager's lock order: sessions, ended. Both are held before the
+        // first change: nothing is awaited from there on.
         let mut sessions = self.sessions.write().await;
-        let mut config_cache = self.config_cache.write().await;
-        config_cache
-            .entry(config_hash)
-            .or_insert_with(|| (session_config, AtomicU32::new(0)))
-            .1
-            .fetch_add(1, Ordering::SeqCst);
-
+        let mut ended = self.ended.write().await;
         let now = Instant::now();
-        let session_info = SessionInfo {
-            session_id: session_id.clone(),
-            api_key: api_key.clone(),
-            config_hash,
-            last_used: now,
-            prepared_at: now,
-        };
-        // A key prepared again replaces its session, whose configuration it
-        // no longer holds.
-        if let Some(replaced) = sessions.insert(api_key.clone(), session_info) {
-            Self::release_config(&mut config_cache, replaced.config_hash);
-        }
-        self.ended.write().await.remove(&crate::admin::sha256_hex(&api_key));
+        // A key prepared again gets exactly the configuration given now.
+        sessions.insert(
+            api_key.clone(),
+            SessionInfo {
+                session_id: session_id.clone(),
+                api_key: api_key.clone(),
+                config: session_config,
+                last_used: now,
+                prepared_at: now,
+            },
+        );
+        ended.remove(&crate::admin::sha256_hex(&api_key));
 
         Ok(session_id)
     }
@@ -1902,7 +1908,7 @@ impl SessionManager {
     /// session idle past the idle timeout or older than the maximum lifetime
     /// has expired: it is removed here, and its key is [`SessionLookup::Ended`].
     pub async fn lookup(&self, api_key: &str) -> SessionLookup {
-        // The manager's lock order: sessions, config_cache, ended.
+        // The manager's lock order: sessions, ended.
         let mut sessions = self.sessions.write().await;
         let Some(session_info) = sessions.get_mut(api_key) else {
             drop(sessions);
@@ -1913,11 +1919,8 @@ impl SessionManager {
                 SessionLookup::Unknown
             };
         };
-        let mut config_cache = self.config_cache.write().await;
         if self.is_expired(session_info) {
-            let config_hash = session_info.config_hash;
             sessions.remove(api_key);
-            Self::release_config(&mut config_cache, config_hash);
             self.record_ended(&mut *self.ended.write().await, api_key);
             tracing::info!(
                 event = "llm_proxy_sessions_expired",
@@ -1929,13 +1932,8 @@ impl SessionManager {
         }
         let now = Instant::now();
         session_info.last_used = now;
-        match config_cache.get_mut(&session_info.config_hash) {
-            Some((config, _)) => {
-                config.last_used = now;
-                SessionLookup::Live(Box::new(config.clone()))
-            }
-            None => SessionLookup::Unknown,
-        }
+        session_info.config.last_used = now;
+        SessionLookup::Live(Box::new(session_info.config.clone()))
     }
 
     pub async fn active_credential_account(
@@ -1943,13 +1941,8 @@ impl SessionManager {
         api_key: &str,
         provider_name: &str,
     ) -> Option<String> {
-        let config_hash = {
-            let sessions = self.sessions.read().await;
-            sessions.get(api_key)?.config_hash
-        };
-
-        let config_cache = self.config_cache.read().await;
-        let (config, _) = config_cache.get(&config_hash)?;
+        let sessions = self.sessions.read().await;
+        let config = &sessions.get(api_key)?.config;
         Some(
             config
                 .credential_state
@@ -1990,14 +1983,38 @@ impl SessionManager {
         provider_name: &str,
         same_account: SameAccount,
     ) -> Option<(CredentialSet, u32)> {
-        let config_hash = {
-            let sessions = self.sessions.read().await;
-            sessions.get(api_key)?.config_hash
+        let mut sessions = self.sessions.write().await;
+        let config = &mut sessions.get_mut(api_key)?.config;
+        Self::switch_credential_in(config, provider_name, same_account)
+    }
+
+    /// SDS7: [`Self::switch_to_next_permitted_credential`], with what
+    /// [`Self::undo_credential_switch`] needs should the session row refuse
+    /// the switch. Both are taken under one lock, so they are of one session.
+    pub async fn switch_credential_reversibly(
+        &self,
+        api_key: &str,
+        provider_name: &str,
+        same_account: SameAccount,
+    ) -> Option<(CredentialSet, u32, CredentialBeforeSwitch)> {
+        let mut sessions = self.sessions.write().await;
+        let session = sessions.get_mut(api_key)?;
+        let before = CredentialBeforeSwitch {
+            session_id: session.session_id.clone(),
+            provider: session.config.providers.get(provider_name)?.clone(),
+            state: session.config.credential_state.get(provider_name)?.clone(),
         };
+        let (credential, switch_count) =
+            Self::switch_credential_in(&mut session.config, provider_name, same_account)?;
+        Some((credential, switch_count, before))
+    }
 
-        let mut config_cache = self.config_cache.write().await;
-        let (config, _) = config_cache.get_mut(&config_hash)?;
-
+    /// Switch `provider_name` to the best permitted credential of `config`.
+    fn switch_credential_in(
+        config: &mut SessionConfig,
+        provider_name: &str,
+        same_account: SameAccount,
+    ) -> Option<(CredentialSet, u32)> {
         let active_headers = config.providers.get(provider_name)?.headers.clone();
         let active_label = config.active_account_label(provider_name);
         let failed_credential_ids = {
@@ -2131,9 +2148,8 @@ impl SessionManager {
         provider_name: &str,
         same_account: SameAccount,
     ) -> Option<CredentialSet> {
-        let config_hash = self.sessions.read().await.get(api_key)?.config_hash;
-        let config_cache = self.config_cache.read().await;
-        let (config, _) = config_cache.get(&config_hash)?;
+        let sessions = self.sessions.read().await;
+        let config = &sessions.get(api_key)?.config;
         let state = config.credential_state.get(provider_name)?;
         let active_label = config.active_account_label(provider_name);
         // The serving credential itself is no candidate.
@@ -2157,15 +2173,10 @@ impl SessionManager {
         api_key: &str,
         governing: Vec<ah_domain_types::DataSourceGovernance>,
     ) {
-        let Some(config_hash) =
-            self.sessions.read().await.get(api_key).map(|session| session.config_hash)
-        else {
-            return;
-        };
-        let mut config_cache = self.config_cache.write().await;
-        let Some(binding) = config_cache
-            .get_mut(&config_hash)
-            .and_then(|(config, _)| config.account_binding.as_mut())
+        let mut sessions = self.sessions.write().await;
+        let Some(binding) = sessions
+            .get_mut(api_key)
+            .and_then(|session| session.config.account_binding.as_mut())
         else {
             return;
         };
@@ -2176,44 +2187,29 @@ impl SessionManager {
         }
     }
 
-    /// SDS7: the provider's installed credential and rotation state, so a
-    /// switch the session row then refuses can be undone
-    /// ([`Self::restore_provider_credential`]).
-    pub async fn provider_credential_snapshot(
+    /// SDS7: undo a switch the session row refused, keeping the failure
+    /// record of the refused credential so it is not chosen again, and mark
+    /// the provider exhausted: the refusal means the session row admits no
+    /// account this proxy session was about to use, so no further switch is
+    /// tried. Only the session the switch was made in is changed: a key
+    /// prepared again names another one, with a credential of its own.
+    pub async fn undo_credential_switch(
         &self,
         api_key: &str,
         provider_name: &str,
-    ) -> Option<(ProviderConfig, ProviderCredentialState)> {
-        let config_hash = self.sessions.read().await.get(api_key)?.config_hash;
-        let config_cache = self.config_cache.read().await;
-        let (config, _) = config_cache.get(&config_hash)?;
-        Some((
-            config.providers.get(provider_name)?.clone(),
-            config.credential_state.get(provider_name)?.clone(),
-        ))
-    }
-
-    /// SDS7: put back a snapshot taken by
-    /// [`Self::provider_credential_snapshot`], keeping the failure record of
-    /// the refused credential so it is not chosen again, and mark the
-    /// provider exhausted: the refusal means the session row admits no account
-    /// this proxy session was about to use, so no further switch is tried.
-    pub async fn restore_provider_credential(
-        &self,
-        api_key: &str,
-        provider_name: &str,
-        snapshot: (ProviderConfig, ProviderCredentialState),
+        before: CredentialBeforeSwitch,
     ) {
-        let Some(config_hash) =
-            self.sessions.read().await.get(api_key).map(|session| session.config_hash)
+        let CredentialBeforeSwitch {
+            session_id,
+            provider,
+            mut state,
+        } = before;
+        let mut sessions = self.sessions.write().await;
+        let Some(SessionInfo { config, .. }) =
+            sessions.get_mut(api_key).filter(|session| session.session_id == session_id)
         else {
             return;
         };
-        let mut config_cache = self.config_cache.write().await;
-        let Some((config, _)) = config_cache.get_mut(&config_hash) else {
-            return;
-        };
-        let (provider, mut state) = snapshot;
         if let Some(current) = config.credential_state.get(provider_name) {
             state
                 .failed_credential_ids
@@ -2233,13 +2229,8 @@ impl SessionManager {
         policy: RateLimitWaitPolicy,
         binding: Option<SessionAccountBinding>,
     ) -> bool {
-        let Some(config_hash) =
-            self.sessions.read().await.get(api_key).map(|session| session.config_hash)
-        else {
-            return false;
-        };
-        let mut config_cache = self.config_cache.write().await;
-        let Some((config, _)) = config_cache.get_mut(&config_hash) else {
+        let mut sessions = self.sessions.write().await;
+        let Some(SessionInfo { config, .. }) = sessions.get_mut(api_key) else {
             return false;
         };
         config.rate_limit_wait = policy;
@@ -2252,17 +2243,15 @@ impl SessionManager {
         &self,
         api_key: &str,
     ) -> Option<(RateLimitWaitPolicy, Option<SessionAccountBinding>)> {
-        let config_hash = self.sessions.read().await.get(api_key)?.config_hash;
-        let config_cache = self.config_cache.read().await;
-        let (config, _) = config_cache.get(&config_hash)?;
+        let sessions = self.sessions.read().await;
+        let config = &sessions.get(api_key)?.config;
         Some((config.rate_limit_wait, config.account_binding.clone()))
     }
 
     /// The label of the account serving `provider_name` for the session.
     pub async fn active_account_label(&self, api_key: &str, provider_name: &str) -> Option<String> {
-        let config_hash = self.sessions.read().await.get(api_key)?.config_hash;
-        let config_cache = self.config_cache.read().await;
-        let (config, _) = config_cache.get(&config_hash)?;
+        let sessions = self.sessions.read().await;
+        let config = &sessions.get(api_key)?.config;
         Some(config.active_account_label(provider_name))
     }
 
@@ -2274,9 +2263,8 @@ impl SessionManager {
     /// placeholder, so a limit observation is never attributed to an account
     /// nobody named (Account Limits Dashboard AL2).
     pub async fn serving_account(&self, api_key: &str, provider_name: &str) -> Option<String> {
-        let config_hash = self.sessions.read().await.get(api_key)?.config_hash;
-        let config_cache = self.config_cache.read().await;
-        let (config, _) = config_cache.get(&config_hash)?;
+        let sessions = self.sessions.read().await;
+        let config = &sessions.get(api_key)?.config;
         config
             .credential_state
             .get(provider_name)
@@ -2291,20 +2279,13 @@ impl SessionManager {
         api_key: &str,
         provider_name: &str,
     ) -> Result<Option<usize>> {
-        let config_hash = {
+        let (session_id, source) = {
             let sessions = self.sessions.read().await;
-            match sessions.get(api_key) {
-                Some(session_info) => session_info.config_hash,
-                None => return Ok(None),
-            }
-        };
-
-        let source = {
-            let config_cache = self.config_cache.read().await;
-            config_cache
-                .get(&config_hash)
-                .and_then(|(config, _)| config.dynamic_credential_sources.get(provider_name))
-                .cloned()
+            let Some(session) = sessions.get(api_key) else {
+                return Ok(None);
+            };
+            let source = session.config.dynamic_credential_sources.get(provider_name);
+            (session.session_id.clone(), source.cloned())
         };
 
         let Some(source) = source else {
@@ -2313,20 +2294,36 @@ impl SessionManager {
 
         let mut refreshed_credentials = source.load_alternate_credentials().await?;
         refreshed_credentials.sort_by_key(|credential| credential.priority);
-        let refreshed_count = refreshed_credentials.len();
+        Ok(self
+            .install_reloaded_credentials(
+                api_key,
+                &session_id,
+                provider_name,
+                refreshed_credentials,
+            )
+            .await)
+    }
 
-        let mut config_cache = self.config_cache.write().await;
-        let Some((config, _)) = config_cache.get_mut(&config_hash) else {
-            return Ok(None);
-        };
-
+    /// Give the session `session_id` its reloaded alternates; how many, or
+    /// `None` when `api_key` names it no longer or `provider_name` has no
+    /// dynamic source in it. Loading takes a while: a key prepared again
+    /// meanwhile names another session, which these credentials are not for.
+    async fn install_reloaded_credentials(
+        &self,
+        api_key: &str,
+        session_id: &str,
+        provider_name: &str,
+        reloaded: Vec<CredentialSet>,
+    ) -> Option<usize> {
+        let count = reloaded.len();
+        let mut sessions = self.sessions.write().await;
+        let SessionInfo { config, .. } =
+            sessions.get_mut(api_key).filter(|session| session.session_id == session_id)?;
         if !config.dynamic_credential_sources.contains_key(provider_name) {
-            return Ok(None);
+            return None;
         }
 
-        config
-            .alternate_credentials
-            .insert(provider_name.to_string(), refreshed_credentials);
+        config.alternate_credentials.insert(provider_name.to_string(), reloaded);
 
         let has_unfailed_credential = match (
             config.credential_state.get(provider_name),
@@ -2348,19 +2345,27 @@ impl SessionManager {
             }
         }
 
-        Ok(Some(refreshed_count))
+        Some(count)
     }
 
     /// End a session explicitly
     pub async fn end_session(&self, api_key: &str) -> Result<()> {
-        // The manager's lock order: sessions, config_cache, ended.
+        // The manager's lock order: sessions, ended.
         let mut sessions = self.sessions.write().await;
-        if let Some(session_info) = sessions.remove(api_key) {
-            let mut config_cache = self.config_cache.write().await;
-            Self::release_config(&mut config_cache, session_info.config_hash);
+        if sessions.remove(api_key).is_some() {
             self.record_ended(&mut *self.ended.write().await, api_key);
         }
         Ok(())
+    }
+
+    /// Refuse `api_key` like the key of an ended session: end its session, if
+    /// it has one, and record the key as [`SessionLookup::Ended`] either way.
+    async fn refuse_key(&self, api_key: &str) {
+        // The manager's lock order: sessions, ended.
+        let mut sessions = self.sessions.write().await;
+        let mut ended = self.ended.write().await;
+        sessions.remove(api_key);
+        self.record_ended(&mut ended, api_key);
     }
 
     /// How many sessions are prepared now (expired ones count until the
@@ -2372,11 +2377,9 @@ impl SessionManager {
     /// Clean up expired sessions
     pub async fn cleanup_expired_sessions(&self) -> usize {
         let mut sessions = self.sessions.write().await;
-        let mut config_cache = self.config_cache.write().await;
         let mut expired_sessions = Vec::new();
 
-        // Find expired sessions, each by its own clocks: a session sharing
-        // its configuration with one in use still expires.
+        // Find expired sessions, each by its own clocks.
         for (api_key, session_info) in sessions.iter() {
             if self.is_expired(session_info) {
                 expired_sessions.push(api_key.clone());
@@ -2388,8 +2391,7 @@ impl SessionManager {
         let expired_count = expired_sessions.len();
         let mut ended = self.ended.write().await;
         for api_key in expired_sessions {
-            if let Some(session_info) = sessions.remove(&api_key) {
-                Self::release_config(&mut config_cache, session_info.config_hash);
+            if sessions.remove(&api_key).is_some() {
                 self.record_ended(&mut ended, &api_key);
             }
         }
@@ -2397,41 +2399,6 @@ impl SessionManager {
         ended.retain(|_, at| at.elapsed() <= max_lifetime);
 
         expired_count
-    }
-
-    /// Calculate hash for config deduplication
-    fn calculate_config_hash(&self, config: &SessionConfig) -> u64 {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-
-        let mut hasher = DefaultHasher::new();
-        config.default_provider.hash(&mut hasher);
-        for mapping in &config.model_mappings {
-            mapping.source_pattern.hash(&mut hasher);
-            mapping.provider.hash(&mut hasher);
-            mapping.model.hash(&mut hasher);
-        }
-        for (key, provider) in &config.providers {
-            key.hash(&mut hasher);
-            provider.name.hash(&mut hasher);
-            provider.base_url.hash(&mut hasher);
-            // Don't hash headers as they may contain sensitive data
-        }
-        hasher.finish()
-    }
-
-    fn calculate_stateful_session_config_hash(
-        &self,
-        config: &SessionConfig,
-        session_id: &str,
-    ) -> u64 {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-
-        let mut hasher = DefaultHasher::new();
-        self.calculate_config_hash(config).hash(&mut hasher);
-        session_id.hash(&mut hasher);
-        hasher.finish()
     }
 }
 
@@ -2831,6 +2798,73 @@ impl LocalAccountHealth {
     }
 }
 
+/// What [`LlmApiProxy::prepare_configured_session`] configures besides the
+/// providers: the `/prepare-session` `rate_limit_wait_out` and
+/// `session_account_binding` objects.
+#[derive(Debug, Clone, Default)]
+pub struct SessionLimits {
+    pub settings: RateLimitWaitSettings,
+    pub binding: Option<SessionAccountBinding>,
+}
+
+/// A session's limits, ready to install: installing them can't fail.
+struct OpenedSessionLimits {
+    policy: RateLimitWaitPolicy,
+    binding: Option<SessionAccountBinding>,
+    ledger: Option<SessionAccountLedger>,
+    recorder: Option<AccountLimitRecorder>,
+    windows: Option<AccountLimitWindows>,
+}
+
+impl OpenedSessionLimits {
+    async fn open(
+        settings: &RateLimitWaitSettings,
+        binding: Option<SessionAccountBinding>,
+    ) -> anyhow::Result<Self> {
+        let ledger = match &binding {
+            Some(binding) => SessionAccountLedger::open(binding).await?,
+            None => None,
+        };
+        let recorder = AccountLimitRecorder::for_session(binding.as_ref(), settings.agent);
+        // AL26: the recorder of a prepared session reports breakage over the
+        // daemon's outbox route when the launcher handed the coordinates,
+        // which it does only while the consent gate is on (AL22's capture
+        // wrapper rule; this process runs outside every sandbox). The
+        // reporter stops when the launch's token is revoked, and its poster
+        // ends with the recorder.
+        let recorder = recorder.map(|recorder| {
+            match binding
+                .as_ref()
+                .and_then(|binding| binding.breakage_outbox.as_ref())
+                .and_then(crate::breakage_outbox::BreakageOutboxCoordinates::reporter)
+            {
+                Some(reporter) => recorder.with_breakage(reporter),
+                None => recorder,
+            }
+        });
+        let windows = AccountLimitWindows::for_session(binding.as_ref(), settings.agent);
+        Ok(Self {
+            policy: settings.policy(),
+            binding,
+            ledger,
+            recorder,
+            windows,
+        })
+    }
+}
+
+/// Set (or, with `None`, remove) what `map` holds for the session `api_key`.
+fn set_for_session<T>(map: &mut HashMap<String, Arc<T>>, api_key: &str, value: Option<T>) {
+    match value {
+        Some(value) => {
+            map.insert(api_key.to_string(), Arc::new(value));
+        }
+        None => {
+            map.remove(api_key);
+        }
+    }
+}
+
 /// Main LLM API proxy struct
 pub struct LlmApiProxy {
     config: Arc<RwLock<ProxyConfig>>,
@@ -2844,14 +2878,12 @@ pub struct LlmApiProxy {
     backend_router: Option<Arc<crate::backends::BackendRouter>>,
     /// Agent Notification Channel M9: each prepared session's first-response
     /// `ah agent notifications` bootstrap, keyed by the session's API key. Kept
-    /// apart from [`SessionConfig`], which identical routing configurations
-    /// share: the bootstrap's at-most-once latch belongs to one session.
+    /// apart from [`SessionConfig`], which lookups clone: the bootstrap's
+    /// at-most-once latch is one per session.
     monitor_bootstraps:
         Arc<RwLock<HashMap<String, Arc<crate::monitor_bootstrap::MonitorBootstrap>>>>,
     /// `RAR5`: each prepared session's durable account ledger (its row in the
     /// daemon database and its event log), keyed by the session's API key.
-    /// Like the monitor bootstraps it belongs to one session, not to the
-    /// routing configuration identical sessions may share.
     session_ledgers: Arc<RwLock<HashMap<String, Arc<SessionAccountLedger>>>>,
     /// Account Limits Dashboard AL2: each prepared session's passive recorder of
     /// provider limit headers, keyed by the session's API key. Present only when
@@ -3079,6 +3111,55 @@ impl LlmApiProxy {
             .await
     }
 
+    /// Prepare a session together with its limits
+    /// ([`Self::prepare_session_extended`] and
+    /// [`Self::configure_session_rate_limits`]) as one step: its credentials,
+    /// account binding, limit policy and account ledger take effect at once,
+    /// or, when the call is dropped before it returns, not at all. When the
+    /// limits can't be opened, requests with `api_key` are refused like those
+    /// of an ended session.
+    pub async fn prepare_configured_session(
+        &self,
+        api_key: String,
+        providers: Vec<ExtendedProviderDefinition>,
+        model_mappings: Vec<ModelMapping>,
+        default_provider: String,
+        auto_switch_enabled: bool,
+        limits: SessionLimits,
+    ) -> anyhow::Result<String> {
+        let opened = match OpenedSessionLimits::open(&limits.settings, limits.binding).await {
+            Ok(opened) => opened,
+            Err(error) => {
+                self.session_manager.refuse_key(&api_key).await;
+                if let Err(end_error) = self.end_session(&api_key).await {
+                    warn!("Ending a session without configured limits: {end_error:#}");
+                }
+                return Err(error);
+            }
+        };
+        // Every lock is held before the first change, these before the
+        // session manager's, and nothing is awaited after it. No other method
+        // holds one of these while it waits for another lock.
+        let mut ledgers = self.session_ledgers.write().await;
+        let mut recorders = self.limit_recorders.write().await;
+        let mut windows = self.limit_windows.write().await;
+        let session_id = self
+            .session_manager
+            .prepare_session_with_limits(
+                api_key.clone(),
+                providers,
+                model_mappings,
+                default_provider,
+                auto_switch_enabled,
+                (opened.policy, opened.binding),
+            )
+            .await?;
+        set_for_session(&mut ledgers, &api_key, opened.ledger);
+        set_for_session(&mut recorders, &api_key, opened.recorder);
+        set_for_session(&mut windows, &api_key, opened.windows);
+        Ok(session_id)
+    }
+
     /// End a session explicitly
     pub async fn end_session(&self, api_key: &str) -> Result<()> {
         self.monitor_bootstraps.write().await.remove(api_key);
@@ -3109,40 +3190,15 @@ impl LlmApiProxy {
         settings: &RateLimitWaitSettings,
         binding: Option<SessionAccountBinding>,
     ) -> anyhow::Result<()> {
-        let ledger = match &binding {
-            Some(binding) => SessionAccountLedger::open(binding).await?,
-            None => None,
-        };
-        let recorder = AccountLimitRecorder::for_session(binding.as_ref(), settings.agent);
-        // AL26: the recorder of a prepared session reports breakage over the
-        // daemon's outbox route when the launcher handed the coordinates,
-        // which it does only while the consent gate is on (AL22's capture
-        // wrapper rule; this process runs outside every sandbox). The
-        // reporter stops when the launch's token is revoked, and its poster
-        // ends with the recorder.
-        let recorder = recorder.map(|recorder| {
-            match binding
-                .as_ref()
-                .and_then(|binding| binding.breakage_outbox.as_ref())
-                .and_then(crate::breakage_outbox::BreakageOutboxCoordinates::reporter)
-            {
-                Some(reporter) => recorder.with_breakage(reporter),
-                None => recorder,
-            }
-        });
-        let windows = AccountLimitWindows::for_session(binding.as_ref(), settings.agent);
-        self.install_session_rate_limits(api_key, settings.policy(), binding, ledger)
+        let opened = OpenedSessionLimits::open(settings, binding).await?;
+        self.install_session_rate_limits(api_key, opened.policy, opened.binding, opened.ledger)
             .await?;
-        self.install_account_limit_recorder(api_key, recorder).await;
-        let mut readers = self.limit_windows.write().await;
-        match windows {
-            Some(windows) => {
-                readers.insert(api_key.to_string(), Arc::new(windows));
-            }
-            None => {
-                readers.remove(api_key);
-            }
-        }
+        self.install_account_limit_recorder(api_key, opened.recorder).await;
+        set_for_session(
+            &mut *self.limit_windows.write().await,
+            api_key,
+            opened.windows,
+        );
         Ok(())
     }
 
@@ -3180,15 +3236,7 @@ impl LlmApiProxy {
         api_key: &str,
         recorder: Option<AccountLimitRecorder>,
     ) {
-        let mut recorders = self.limit_recorders.write().await;
-        match recorder {
-            Some(recorder) => {
-                recorders.insert(api_key.to_string(), Arc::new(recorder));
-            }
-            None => {
-                recorders.remove(api_key);
-            }
-        }
+        set_for_session(&mut *self.limit_recorders.write().await, api_key, recorder);
     }
 
     /// [`Self::configure_session_rate_limits`] with an explicit policy and an
@@ -3207,15 +3255,7 @@ impl LlmApiProxy {
         {
             anyhow::bail!("no prepared proxy session for this API key");
         }
-        let mut ledgers = self.session_ledgers.write().await;
-        match ledger {
-            Some(ledger) => {
-                ledgers.insert(api_key.to_string(), Arc::new(ledger));
-            }
-            None => {
-                ledgers.remove(api_key);
-            }
-        }
+        set_for_session(&mut *self.session_ledgers.write().await, api_key, ledger);
         Ok(())
     }
 
@@ -5193,17 +5233,13 @@ impl LlmApiProxy {
             } else {
                 SameAccount::TryFirst
             };
-            let before_switch = self
-                .session_manager
-                .provider_credential_snapshot(api_key, &active_provider.name)
-                .await;
             let switch_result = self
                 .session_manager
-                .switch_to_next_permitted_credential(api_key, &active_provider.name, same_account)
+                .switch_credential_reversibly(api_key, &active_provider.name, same_account)
                 .await;
             timing.add_credential_wait(credential_switch_started.elapsed());
 
-            let Some((credential, switch_count)) = switch_result else {
+            let Some((credential, switch_count, before_switch)) = switch_result else {
                 return Err(Error::CredentialsExhausted {
                     provider: active_provider.name,
                     message: format!(
@@ -5265,15 +5301,9 @@ impl LlmApiProxy {
                         }
                     };
                     if let Some(why) = refusal {
-                        if let Some(snapshot) = before_switch {
-                            self.session_manager
-                                .restore_provider_credential(
-                                    api_key,
-                                    &active_provider.name,
-                                    snapshot,
-                                )
-                                .await;
-                        }
+                        self.session_manager
+                            .undo_credential_switch(api_key, &active_provider.name, before_switch)
+                            .await;
                         warn!(
                             to_account = %credential.account_name,
                             reason = %why,
@@ -6561,6 +6591,7 @@ pub fn has_more_credentials(session_config: &SessionConfig, provider_name: &str)
 mod tests {
     use super::*;
     use crate::config::ProxyConfig;
+    use std::sync::atomic::AtomicU32;
 
     /// A WebSocket handshake's headers on an HTTP request made from them
     /// (HD-AREQ6, the MITM's probe of a Responses WebSocket turn): the
@@ -7344,8 +7375,7 @@ mod tests {
     }
 
     /// A session unused past the idle timeout expires on its next lookup,
-    /// by its own idle clock: one in use beside it, sharing its routing
-    /// configuration, stays.
+    /// by its own idle clock: one in use beside it, prepared alike, stays.
     #[tokio::test]
     async fn an_idle_session_expires_on_lookup_and_one_in_use_does_not() {
         let manager = SessionManager::with_idle_timeout(Duration::from_millis(200));
@@ -7371,10 +7401,337 @@ mod tests {
         assert_eq!(manager.session_count().await, 1, "and was removed");
         assert!(manager.get_session_config("busy-session-key").await.is_some());
         manager.end_session("busy-session-key").await.expect("end");
-        assert!(
-            manager.config_cache.read().await.is_empty(),
-            "the last session's end releases the shared configuration"
+        assert_eq!(manager.session_count().await, 0, "and an end removes one");
+    }
+
+    /// An `anthropic` provider at one fixed address with `credential`.
+    fn provider_with(
+        credential: &str,
+        dynamic_credential_source: Option<DynamicCredentialSource>,
+    ) -> ExtendedProviderDefinition {
+        ExtendedProviderDefinition {
+            provider: ProviderDefinition {
+                headers: HashMap::from([(
+                    "authorization".to_string(),
+                    format!("Bearer {credential}"),
+                )]),
+                ..idle_test_provider()
+            },
+            alternate_credentials: vec![],
+            dynamic_credential_source,
+        }
+    }
+
+    async fn prepare_with(
+        manager: &SessionManager,
+        key: &str,
+        provider: ExtendedProviderDefinition,
+        auto_switch: bool,
+    ) -> String {
+        manager
+            .prepare_session_extended(
+                key.to_string(),
+                vec![provider],
+                vec![],
+                "anthropic".to_string(),
+                auto_switch,
+            )
+            .await
+            .expect("prepare")
+    }
+
+    /// The `authorization` header the session's next request carries.
+    async fn credential_of(manager: &SessionManager, key: &str) -> String {
+        let config = manager.get_session_config(key).await.expect("a live session");
+        config.providers["anthropic"].headers["authorization"].clone()
+    }
+
+    /// Two sessions at one provider address each send their own credential,
+    /// also once the other has ended.
+    #[tokio::test]
+    async fn sessions_at_one_provider_send_their_own_credential() {
+        let manager = SessionManager::new();
+        for name in ["first", "second"] {
+            prepare_with(&manager, name, provider_with(name, None), false).await;
+        }
+        for name in ["first", "second"] {
+            assert_eq!(
+                credential_of(&manager, name).await,
+                format!("Bearer {name}"),
+                "the {name} session sends its own credential"
+            );
+        }
+        manager.end_session("first").await.expect("end");
+        assert_eq!(credential_of(&manager, "second").await, "Bearer second");
+    }
+
+    /// Two sessions at one provider address each keep their own account
+    /// binding and limit policy, whichever was configured last.
+    #[tokio::test]
+    async fn sessions_at_one_provider_keep_their_own_binding_and_policy() {
+        let manager = SessionManager::new();
+        let sessions = [("first", 60), ("second", 120)];
+        for (name, wait) in sessions {
+            prepare_with(&manager, name, provider_with(name, None), false).await;
+            let policy = RateLimitWaitPolicy {
+                wait_out_up_to: Duration::from_secs(wait),
+                ..RateLimitWaitPolicy::default()
+            };
+            let binding = SessionAccountBinding {
+                associated_account: Some(format!("account-of-{name}")),
+                ..SessionAccountBinding::default()
+            };
+            assert!(manager.configure_rate_limit_handling(name, policy, Some(binding)).await);
+        }
+        for (name, wait) in sessions {
+            let (policy, binding) = manager.rate_limit_handling(name).await.expect("configured");
+            assert_eq!(
+                policy.wait_out_up_to,
+                Duration::from_secs(wait),
+                "the {name} session keeps its limit policy"
+            );
+            assert_eq!(
+                binding.and_then(|binding| binding.associated_account),
+                Some(format!("account-of-{name}")),
+                "the {name} session keeps its account binding"
+            );
+        }
+    }
+
+    /// A key prepared again uses the credential and the credential source given
+    /// last, whether or not its session may switch or reload credentials.
+    #[tokio::test]
+    async fn a_key_prepared_again_uses_its_new_credential() {
+        let source = |account: &str| DynamicCredentialSource {
+            agent: AgentSoftware::Claude,
+            primary_account_name: account.to_string(),
+            provider_name: "anthropic".to_string(),
+            auth_mode: AuthMode::default(),
+            credentials_storage_path: PathBuf::from("/nonexistent"),
+            primary_credential_path: None,
+            permitted_accounts: None,
+            preferred_accounts: Vec::new(),
+        };
+        for (case, auto_switch, dynamic) in [
+            ("switching", true, false),
+            ("reloading", false, true),
+            ("plain", false, false),
+        ] {
+            let manager = SessionManager::new();
+            let mut ids = Vec::new();
+            for credential in ["old", "new"] {
+                let source = dynamic.then(|| source(credential));
+                let provider = provider_with(credential, source);
+                ids.push(prepare_with(&manager, "one-key", provider, auto_switch).await);
+            }
+            assert_ne!(ids[0], ids[1], "each preparation is a session of its own");
+            assert_eq!(
+                credential_of(&manager, "one-key").await,
+                "Bearer new",
+                "the {case} session sends the credential prepared last"
+            );
+            let config = manager.get_session_config("one-key").await.expect("a live session");
+            assert_eq!(
+                config
+                    .dynamic_credential_sources
+                    .get("anthropic")
+                    .map(|source| source.primary_account_name.as_str()),
+                dynamic.then_some("new"),
+                "the {case} session reloads from the source prepared last"
+            );
+        }
+    }
+
+    /// Credentials loaded for a session go to that session only, not to one
+    /// its key was prepared for while they loaded.
+    #[tokio::test]
+    async fn reloaded_credentials_reach_only_the_session_they_were_loaded_for() {
+        let manager = SessionManager::new();
+        let reloaded = || {
+            vec![CredentialSet {
+                account_name: "reloaded".to_string(),
+                headers: HashMap::new(),
+                priority: 1,
+            }]
+        };
+        let mut ids = Vec::new();
+        for credential in ["old", "new"] {
+            let mut source = codex_dynamic_source(PathBuf::from("/nonexistent"));
+            source.provider_name = "anthropic".to_string();
+            let provider = provider_with(credential, Some(source));
+            ids.push(prepare_with(&manager, "one-key", provider, false).await);
+        }
+        for (id, installed) in [(&ids[0], None), (&ids[1], Some(1))] {
+            let count = manager
+                .install_reloaded_credentials("one-key", id, "anthropic", reloaded())
+                .await;
+            assert_eq!(count, installed, "only the live session takes them");
+            let config = manager.get_session_config("one-key").await.expect("a live session");
+            assert_eq!(
+                config.alternate_credentials.get("anthropic").map(Vec::len),
+                installed,
+                "a session has only the alternates loaded for it"
+            );
+        }
+    }
+
+    /// Undoing a switch gives back the credential from before it, in the
+    /// session the switch was made in and in no session its key was prepared
+    /// for since.
+    #[tokio::test]
+    async fn an_undone_switch_changes_only_its_own_session() {
+        let manager = SessionManager::new();
+        let provider = |credential: &str| {
+            let mut provider = provider_with(credential, None);
+            provider.alternate_credentials = vec![CredentialSet {
+                account_name: format!("{credential}-alternate"),
+                headers: HashMap::from([(
+                    "authorization".to_string(),
+                    format!("Bearer {credential}-alternate"),
+                )]),
+                priority: 1,
+            }];
+            provider
+        };
+        for again in [false, true] {
+            prepare_with(&manager, "one-key", provider("old"), true).await;
+            let (_, _, before) = manager
+                .switch_credential_reversibly("one-key", "anthropic", SameAccount::Exclude)
+                .await
+                .expect("an alternate");
+            assert_eq!(
+                credential_of(&manager, "one-key").await,
+                "Bearer old-alternate"
+            );
+            if again {
+                prepare_with(&manager, "one-key", provider("new"), true).await;
+            }
+            manager.undo_credential_switch("one-key", "anthropic", before).await;
+            let expected = if again { "Bearer new" } else { "Bearer old" };
+            assert_eq!(
+                credential_of(&manager, "one-key").await,
+                expected,
+                "the session keeps the credential of its own preparation"
+            );
+            let config = manager.get_session_config("one-key").await.expect("a live session");
+            assert_eq!(
+                config.credential_state["anthropic"].exhausted, !again,
+                "only the session of the refused switch stops switching"
+            );
+        }
+    }
+
+    /// Prepare `one-key` with the credential, the bound account and the ledger
+    /// session `name`, and a wait-out of `wait` seconds.
+    async fn prepare_configured(
+        proxy: &LlmApiProxy,
+        (name, wait): (&str, u64),
+        org_id: Option<&str>,
+    ) -> anyhow::Result<String> {
+        let binding = SessionAccountBinding {
+            session_id: Some(name.to_string()),
+            database: Some(PathBuf::from("/nonexistent/sessions.db")),
+            org_id: org_id.map(str::to_string),
+            associated_account: Some(name.to_string()),
+            ..SessionAccountBinding::default()
+        };
+        proxy
+            .prepare_configured_session(
+                "one-key".to_string(),
+                vec![provider_with(name, None)],
+                vec![],
+                "anthropic".to_string(),
+                false,
+                SessionLimits {
+                    settings: RateLimitWaitSettings {
+                        wait_out_session_limit_up_to_secs: Some(wait),
+                        agent: None,
+                    },
+                    binding: Some(binding),
+                },
+            )
+            .await
+    }
+
+    /// Check that `one-key` has the credential, bound account, ledger and
+    /// limit policy of the preparation `(name, wait)`.
+    async fn assert_configured_as(proxy: &LlmApiProxy, (name, wait): (&str, u64), when: &str) {
+        let manager = &proxy.session_manager;
+        let (policy, binding) =
+            manager.rate_limit_handling("one-key").await.expect("a live session");
+        let ledger = proxy.session_ledgers.read().await.get("one-key").cloned();
+        assert_eq!(
+            (
+                credential_of(manager, "one-key").await,
+                binding.and_then(|binding| binding.associated_account).as_deref(),
+                ledger.as_ref().map(|ledger| ledger.session_id()),
+                policy.wait_out_up_to,
+            ),
+            (
+                format!("Bearer {name}"),
+                Some(name),
+                Some(name),
+                Duration::from_secs(wait)
+            ),
+            "{when}, the key is configured by one preparation"
         );
+    }
+
+    /// A preparation takes effect as a whole: dropped while it waits for any
+    /// of its locks, it leaves the key the credential, account binding, ledger
+    /// and limit policy of the preparation before it.
+    #[tokio::test]
+    async fn a_preparation_takes_effect_as_a_whole() {
+        let (first, second) = (("first", 60), ("second", 120));
+        let proxy = LlmApiProxy::new(ProxyConfig::default()).await.expect("proxy");
+        prepare_configured(&proxy, first, None).await.expect("first");
+        assert_configured_as(&proxy, first, "prepared").await;
+
+        for lock in ["ledgers", "recorders", "windows", "sessions", "ended"] {
+            let mut preparation = Box::pin(prepare_configured(&proxy, second, None));
+            let manager = &proxy.session_manager;
+            // A read guard on that lock alone keeps the preparation waiting.
+            let mut held = (None, None, None, None, None);
+            match lock {
+                "ledgers" => held.0 = Some(proxy.session_ledgers.read().await),
+                "recorders" => held.1 = Some(proxy.limit_recorders.read().await),
+                "windows" => held.2 = Some(proxy.limit_windows.read().await),
+                "sessions" => held.3 = Some(manager.sessions.read().await),
+                _ => held.4 = Some(manager.ended.read().await),
+            }
+            let waited = tokio::time::timeout(Duration::from_millis(50), &mut preparation).await;
+            assert!(waited.is_err(), "a preparation waits for the {lock}");
+            drop(held);
+            // Dropped halfway, as when its client disconnects.
+            drop(preparation);
+            assert_configured_as(&proxy, first, &format!("after a drop at the {lock}")).await;
+        }
+
+        prepare_configured(&proxy, second, None).await.expect("second");
+        assert_configured_as(&proxy, second, "prepared again").await;
+    }
+
+    /// Requests with a key whose limits can't be opened are refused, whether
+    /// or not the key had a session; preparing it again serves it.
+    #[tokio::test]
+    async fn a_key_prepared_without_its_limits_is_refused() {
+        for had_session in [false, true] {
+            let proxy = LlmApiProxy::new(ProxyConfig::default()).await.expect("proxy");
+            if had_session {
+                prepare_configured(&proxy, ("first", 60), None).await.expect("first");
+            }
+            prepare_configured(&proxy, ("second", 120), Some("not an organization"))
+                .await
+                .expect_err("an invalid organization");
+            assert!(
+                proxy.refuse_ended_session(Some("one-key")).await.is_err(),
+                "a request with the key is refused (had a session: {had_session})"
+            );
+            assert!(proxy.session_ledgers.read().await.get("one-key").is_none());
+
+            prepare_configured(&proxy, ("third", 180), None).await.expect("third");
+            assert_configured_as(&proxy, ("third", 180), "prepared again").await;
+        }
     }
 
     /// Preparing, looking up, ending and reaping sessions concurrently
@@ -7506,7 +7863,6 @@ mod tests {
             0,
             "the idle session was reaped"
         );
-        assert!(manager.config_cache.read().await.is_empty());
         reaper.abort();
     }
 
