@@ -788,6 +788,14 @@ Manifest Schema"). The setup hints of `ah workspace init --with`, the
 WebUI's credential status and the broker's binding use the declared service
 too.
 
+A credential is used only when the `name` and `service` sealed inside it are the
+ones its vault object id stands for, and the ones that were asked for. Otherwise the
+launch, the egress broker and every other reader refuse it: it is not bound, a launch
+injects no credential at all, and no other identity is used instead, such as the
+host's own cloud credentials. The error names the vault object id, never its content, and says to
+save the credential again. A credential that is looked up by name alone and that no
+object holds under that name is reported as not in the vault.
+
 **SaaS connector credentials are always brokered** (operator decision G,
 2026-11-15; [Department-SaaS-Connectors](Department-SaaS-Connectors.md)
 § "Credential Vault Acquisition and Egress Brokering"). For an Extension in the

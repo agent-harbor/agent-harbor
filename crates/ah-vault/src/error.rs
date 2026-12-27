@@ -66,6 +66,15 @@ pub enum VaultError {
     #[error("malformed vault data: {0}")]
     Malformed(&'static str),
 
+    /// The object stored under a service credential's id does not hold that credential: the name and service
+    /// sealed in it are others, or are missing. Holds that id, and nothing from the object.
+    #[error(
+        "the vault object {0} does not hold the service credential of that id, so it is not used; save that \
+         credential again with `ah credentials add --service <service> --credential <name> --kind <kind>`, \
+         or `ah credentials aws add` for an AWS provisioner credential"
+    )]
+    ServiceCredentialMismatch(String),
+
     /// A requested vault object id does not exist on disk.
     #[error("vault object not found: {0}")]
     ObjectNotFound(String),

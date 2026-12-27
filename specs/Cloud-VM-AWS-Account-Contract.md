@@ -235,7 +235,9 @@ open question of 2026-11-26):
    launcher first reads the vault's object ids, which are not secret and answer for a locked vault too: a
    vault holding any credential of service `aws` may hold one of the kind, and must then unlock without a
    prompt; a launch that cannot unlock it is refused rather than sent through another source. Once
-   unlocked, the kind decides.
+   unlocked, the kind decides. Such a launch is also refused when any object under an id of service `aws` is not the
+   credential its id stands for ([Extensions](Extensions.md)): rule 3 never applies to such a vault, and
+   the error names the object to save again.
 3. With no table and no such credential (or no vault on the device), the adapter keeps the credential chain it
    had before this contract (environment, shared files, instance role; `Cloud-VM-Adapters.md`,
    "Credentials"), so the mock-cloud lanes and a developer's existing setup keep working. That chain mints no

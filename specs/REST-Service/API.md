@@ -10964,7 +10964,7 @@ allowed_egress_hosts` name, in the sealed list's order; a static
   - **`vault`** is `readable`; `absent` when no vault is enrolled on the
     daemon's device (every credential is then `missing`); `locked` when the
     daemon cannot unlock it; `unreadable` when a sealed service credential
-    does not open or parse (a launch fails on the same vault). For `locked`
+    does not open or parse, or is another one than its object id says. For `locked`
     and `unreadable`, `vaultProblem` says why, never with a secret. The
     vault is not read for an Extension that declares no credentials of
     either role (`credentials` is empty and `vault` is `readable`).
