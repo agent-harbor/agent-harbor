@@ -416,10 +416,30 @@ created. This is the rule the Extensions translator already follows for
 Claude Code's MCP servers
 ([Extensions.md § Per-Agent Translation](../Extensions.md#per-agent-translation)),
 generalised to every piece. Every file is created exclusively (it must not
-exist), a path that passes through a symbolic link is refused
-(`location-unsafe`: a link could carry the write into the user's own
+exist), a path that passes through a symbolic link below the delivery root is
+refused (`location-unsafe`: a link could carry the write into the user's own
 configuration or out of the workspace), and teardown removes only the files
-delivery created and the directories it created that are empty again.
+delivery created and the directories it created that are empty again. These
+rules hold when a file is written or removed, not only when delivery is
+planned: delivery and teardown reach every file from the delivery
+root without following a link, and the root must still be the directory
+delivery planned for (for a root that delivery creates, the one it created).
+A file with more than one hard link is neither rewritten nor removed, except
+inside the session directory, which teardown removes as a whole without
+following a link: there only that name goes, and the file's other names keep
+it. A file that delivery rewrites is replaced as a whole, never written in
+place, keeping only its read, write and execute permission bits; it is read
+without following a link, and a symbolic link, anything but a regular file,
+or a file the current user does not own is left untouched and reported.
+Teardown removes a file delivery created only while it is still that file: a
+different file under a delivered command or rule's name is left and reported,
+while a created settings file or git exclude file that was since replaced by
+a file of the user's keeps its contents with the session's part taken out,
+because replacing these files is how they are normally saved.
+The delivery root itself (the workspace, the session's home, the directory
+that holds the session directory, or the one that holds the git directory) is
+trusted only as far as the caller that supplies it: Agent Harbor's own
+configuration and launch code provide it, never the workspace's content.
 
 A remote executor (devcontainer, VM, cloud) delivers nothing yet: its launch
 report lists every item that would have been delivered as `unsupported`
@@ -435,6 +455,30 @@ sessions that Agent Harbor did not launch.
 The per-agent choice of delivery is a property of the launcher
 (`ah-agents`); whether a value is delivered at all is the capability facet's
 (below).
+
+**GUI applications** (SAC-M9). A GUI launcher (`cursor`, `antigravity`)
+delivers to the application's own launch arguments or user-level locations
+(rules 1 and 2) only when the application instance runs with a home of the
+session's own; otherwise it uses workspace files under rule 3. For a GUI
+application the home that counts is the one its process runs with, not the
+one the launch names, so the launcher decides it
+(`ah_agents::agent_config::delivery::launch_home`). Production launches reach
+the user's own application, which runs with the user's own home and profile,
+so they deliver by rule 3, and the launch report says why rule 2 is not used.
+What an application cannot host, and what no run has measured, is not
+delivered and is reported with the facet's reason. The locations each GUI
+launcher uses are the launcher's (`command_sites` in
+`crates/ah-agents/src/agent_config/commands.rs`, `rule_sites` in
+`crates/ah-agents/src/agent_config/rules.rs`), and the releases they were
+measured on are the facet's records
+(`crates/ah-scenario-format/src/agent_question/config_facet.rs`,
+`config_facet_records.rs`). A GUI launch's session lasts as long as the
+application or the window it opened, and delivery's teardown follows it then.
+
+The operator decided (2026-12-18, "Keep the user's app; rule 3 (recommended
+for SAC-M9)") that production GUI launches keep the user's own application
+and deliver by rule 3: a private home or profile starts the app signed out.
+An opt-in for a managed home is [Open design point](#open-design-points) 5.
 
 ## Capability facets and the launch report
 
@@ -718,6 +762,14 @@ here.
    template's `$ARGUMENTS` stay unsubstituted in the file; the model applies
    the typed arguments itself, so the line is reported `partial`. Not
    implemented; needs the operator's approval.
+5. An opt-in managed home for the GUI applications (SAC-M9) [status:open].
+   An Agent Harbor setting, off by default, that launches the GUI application
+   on a home Agent Harbor manages, which the user signs in to once, so that
+   its launches deliver by rule 2 to that home instead of rule 3
+   ([Delivery](#delivery-where-translated-artifacts-go)). Not built in SAC-M9.
+   The operator (2026-12-18), on keeping the user's application: "I guess we
+   can support the managed home approach through an opt-in configuration
+   flag in agent harbor".
 
 Taken up or withdrawn on 2026-12-16 (SAC-AREQ7 to SAC-AREQ10): Antigravity
 CLI's rule flag, path-scoped rules and nested `AGENTS.md` on touch have a

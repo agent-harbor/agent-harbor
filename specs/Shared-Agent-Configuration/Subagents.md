@@ -143,8 +143,8 @@ Implementation Details; `max-turns`, `skills` and `mcp-servers` on
 | Muse                            | `--agents '<json>'`                                                                                                                                                                      | unverified: the format is undocumented                                                                                                                                                                                                                                                                                                                              |
 | Amp, Goose, ZCode, MiniMax Code | none                                                                                                                                                                                     | unsupported (Amp: plugin code only; Goose: recipes; ZCode: none documented; MiniMax: undocumented)                                                                                                                                                                                                                                                                  |
 
-The Cursor and Antigravity GUI launchers are unverified until SAC-M9 measures
-them on macOS. A command's `subagent` field
+The GUI launchers are `unverified` (SAC-M9 measured only their commands and
+rules) and report a subagent with the facet's reason. A command's `subagent` field
 ([Commands.md](Commands.md#template-language)) runs the command in the named
 subagent in Claude Code (`context: fork` with `agent`) and OpenCode (`agent`
 with `subtask: true`), and is a `partial` loss elsewhere.

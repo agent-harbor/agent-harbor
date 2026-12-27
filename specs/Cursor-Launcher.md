@@ -115,6 +115,87 @@ config locations per Cursor's docs: `~/.cursor/mcp.json` (global) and
 (absent on this machine), and `cursor --add-mcp` writes the
 user-profile equivalent.
 
+## The Cursor GUI under SAC-M9
+
+The principles the Cursor GUI launcher follows since SAC-M9 (2026-12-18).
+What was measured, and on which release, is in the code that depends on it:
+`crates/ah-agents/src/cursor_gui_app.rs` (module documentation and its
+constants), `command_sites` and `rule_sites` in
+`crates/ah-agents/src/agent_config/`, and the facet's
+`CURSOR_GUI_MEASURED_VERSION` record
+(`crates/ah-scenario-format/src/agent_question/config_facet.rs`).
+
+### Finding the application
+
+Cursor is also distributed under other names ("Grok Build"), so the launcher
+finds the application by its bundle identifier, never by one name
+(`cursor_gui_app::locate`). Only an installed application counts: a bundle
+whose real path, every symbolic link resolved, lies directly in the system's
+`/Applications` or the user's `~/Applications`, owned by root or the user and
+writable by neither group nor others. A bundle with Cursor's identifier
+anywhere else, such as a folder named `Applications` inside a workspace, is
+ignored. The version it reports is that bundle's, and it opens the window
+with that bundle's own command-line shim, which must lie inside the bundle
+under the same rules, falling back to a `cursor` on `PATH`. `PATH` comes from
+the caller's environment and can name project directories, so only its
+absolute directories are searched (an empty or relative entry would be
+resolved against the launcher's own working directory, which need not be
+the launch's), and a `cursor` found there is used only when, every symbolic link resolved, it is a regular
+file owned by root or the user, writable by neither group nor others, and
+lies neither inside the launch's working directory nor inside a
+session-managed home. Each entry that fails is passed over for the next one,
+and when none qualifies the error names why each was not used.
+
+### Session lifetime
+
+`ah cursor-gui` keeps the session until the window it opened is closed,
+interactive or not, and delivery's teardown follows then, not when the
+window opens (`CursorGuiAgent::prepare_launch` in
+`crates/ah-agents/src/cursor.rs`).
+
+### Delivery
+
+Production launches hand the window to the user's running Cursor, on the
+user's own home and profile, so Shared Agent Configuration delivers their
+commands and rules to the workspace (rule 3). An application instance on a
+home of the session's own gets its commands at its user-level location
+(rule 2); its rules stay in the workspace, since Cursor reads no user-level
+rule file
+([README § Delivery](Shared-Agent-Configuration/README.md#delivery-where-translated-artifacts-go)).
+A private home or profile starts the app signed out, so the launcher keeps
+the user's application (the operator's decision of 2026-12-18, "Keep the
+user's app; rule 3 (recommended for SAC-M9)").
+
+### Isolated test instance
+
+A test or a measurement runs the application on an instance of its own
+(`cursor_gui_app::IsolatedInstance`):
+
+- a private home, profile and extensions directory, and no stored login;
+- the updater off by every switch the release has, and the installed
+  application's version and files unchanged afterwards;
+- no network beyond loopback, checked per process for the whole run, not
+  assumed from a proxy setting;
+- no debugger switch (the release build refuses one); its window is read
+  through the operating system's accessibility interface, with keystrokes
+  posted to the instance's own process only, and nothing is submitted;
+- stopped by the process ids it started, and the user's own Cursor profile
+  left as it was.
+
+A run refuses to start when an update is staged (quitting the instance could
+let the updater install it over the installed application) or another
+instance of the application runs.
+
+macOS's preferences daemon writes the application's preferences into the
+user's own domain whatever the instance's home. The operator decided
+(2026-12-18, "Operator quits Grok Build first") that an isolated run may
+write into the user's existing domain once the user's own application has
+been quit (a run refuses to start while another instance runs, above): the
+run records only the domain's existence and size before and after, never
+its values, and neither compares nor removes it. The Antigravity isolated
+run refuses to start when its domain exists instead; for the Cursor GUI the
+operator chose to allow it.
+
 ## Proposed launch sequences
 
 ### GUI path (`ah cursor`)
@@ -210,7 +291,7 @@ keep fixtures + a drift-detection spike script.
 10. **cursor-agent sandbox interplay.**
     - **Verdict**: Cursor's internal sandbox is disabled via `sandbox.mode = disabled` in `cli-config.json` to prevent nested wrapper issues, relying on AH's native sandboxing/AgentHarborFS layer instead.
 11. **Skills feasibility.**
-    - **Verdict**: Cursor's skills root (`~/.cursor/skills-cursor/`) holds compiled extension pieces and SQLite/vscdb stores that are proprietary and closed-format. Direct modification is infeasible. Instead, skills translation writes prompts and system instructions to the workspace's `.cursorrules` and `.cursor/rules/` directory, which Cursor automatically and natively loads.
+    - **Verdict**: Cursor's skills root (`~/.cursor/skills-cursor/`) holds compiled extension pieces and SQLite/vscdb stores that are proprietary and closed-format. Direct modification is infeasible. Skills are not written as rules: Cursor reads only `.cursor/rules/**/*.mdc` there. The Cursor application reads skills from `~/.cursor/skills/` and `~/.agents/skills/` (the release measured is recorded in `crates/ah-agents/src/cursor_gui_app.rs`); Agent Harbor delivers a launch's skills there only under a home of the session's own, and otherwise reports them `unsupported` (`no-session-private-location`).
 
 ## Pinned Versions
 

@@ -324,7 +324,12 @@ Rule files go to these locations under the delivery rules: Claude Code
 (workspace only: `~/.cursor/rules` is read by self-hosted workers alone),
 Grok Build `$GROK_HOME/rules/` (home), Antigravity `.gemini/config/rules/`
 (home), then `.agents/rules/` (workspace), Amp
-`.config/amp/agent-config-rules/` (home).
+`.config/amp/agent-config-rules/` (home). The GUI launchers' rule locations
+are the launcher's (`rule_sites` in `crates/ah-agents/src/agent_config/rules.rs`):
+the application's user-level rule location only when the application runs
+with a home of the session's own and reads one, otherwise the workspace.
+Production launches reach the user's own application, so their rules go to
+the workspace ([README.md § Delivery](README.md#delivery-where-translated-artifacts-go)).
 
 ## Native forms
 
@@ -340,6 +345,8 @@ the Agent Capability Model, which holds the per-version record.
 | Qwen Code       | `QWEN.md` in the session's `.qwen/`                                                              | none: `always` folded                                                                                                                                                                              |
 | Copilot CLI     | `$COPILOT_HOME/copilot-instructions.md`                                                          | `$COPILOT_HOME/instructions/<name>.instructions.md` with `applyTo:` (`always`, `paths`)                                                                                                            |
 | Cursor CLI      | none user-level on disk (settings UI), and no system-prompt channel: first user turn (`partial`) | `.cursor/rules/<name>.mdc`, delivery rule 3 (all four)                                                                                                                                             |
+| Cursor GUI      | `unverified`: not delivered                                                                      | the application's own rule form (the facet's records, `config_facet_records.rs`): from the first release on which each delivered rule loaded under all four `apply` values; unverified before it   |
+| Antigravity GUI | `unverified`: not delivered                                                                      | the application's own rule form (the facet's records, `config_facet_records.rs`): from the first release on which each delivered rule loaded under all four `apply` values; unverified before it   |
 | OpenCode        | `AGENTS.md` in the session's config dir, or `instructions: [...]`                                | none: `always` folded                                                                                                                                                                              |
 | Amp             | `AGENTS.md` in the session's `~/.config/amp/`                                                    | `always` folded; `paths` as a file `@`-mentioned from that `AGENTS.md`, with `globs:` (only globs starting with `**/`)                                                                             |
 | Goose           | `.goosehints` in the session's config dir                                                        | none: `always` folded                                                                                                                                                                              |

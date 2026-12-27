@@ -314,9 +314,10 @@ cursor-agent mcp disable <identifier>
 **Configuration file format** (`.cursor/mcp.json` or `~/.cursor/mcp.json`):
 the standard `{"mcpServers": {"<name>": {…}}}` shape — `command`, `args` and
 `env` for a stdio server, `url` (and `headers`) for a remote one. A plugin's
-`mcp.json` may use `${CURSOR_PLUGIN_ROOT}`. Agent Harbor's Extensions
-translator writes this shape to `.cursor/mcp.json`
-(`crates/ah-agents/src/extensions_translate.rs`). Source:
+`mcp.json` may use `${CURSOR_PLUGIN_ROOT}`. Agent Harbor writes this
+shape through Shared Agent Configuration delivery: `~/.cursor/mcp.json` of a
+session-owned home, or a new, session-excluded `.cursor/mcp.json` in the
+workspace, never over an existing one. Source:
 <https://docs.grok.com/build/agents-window/plugins> and the local
 `cursor-agent mcp` subcommands, checked 2026-12-04.
 
@@ -542,7 +543,7 @@ with `/name`. Skills are loaded on demand to keep context lean. Source:
 Sources: <https://docs.grok.com/build/agents-window/rules>,
 <https://docs.grok.com/build/agents-window/subagents>, checked 2026-12-04.
 
-Agent Harbor's `supports_skills()` returns `true` for Cursor CLI. When `--use-desktop-skill` is set, the desktop automation skill is written to `.cursor/skills/desktop-automation/SKILL.md`.
+Agent Harbor's `supports_skills()` returns `true` for Cursor CLI. When `--use-desktop-skill` is set, the desktop automation skill is delivered to `~/.cursor/skills/desktop-automation/SKILL.md` of a session-owned home, and reported `unsupported` in a launch on the user's own home.
 
 ### Known issues and quirks
 
