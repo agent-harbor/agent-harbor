@@ -1634,6 +1634,19 @@ test-ah-cli-integration-linux *args: clean-ci-skipped-tests
 test-sandboxed-session-suites-linux *args:
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/in-delegated-cgroup.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --no-tests=fail --test sub_session_reporting --test connector_broker_launch --test connector_approved_call --test sandbox_repository_boundary -E "(binary(sub_session_reporting) & test(/sandbox/)) | binary(connector_broker_launch) | binary(connector_approved_call) | (binary(sandbox_repository_boundary) & not test(/^({{SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS}})$/))"'"$({{quote-args}})"
 
+# The sandboxed request capture, end to end: `ah claude` in its default sandbox
+# posture, with a stand-in agent and provider, whose capture proxy runs inside the
+# sandbox, delivers to the recorder outside and writes into the capture root of
+# the host. The launch asks the systemd user manager for its scope and fails,
+# never skips, without one, so it runs in the `sandbox-isolation` job (Linux),
+# whose prerequisites verify it; the generic shard's runner has none.
+# `--no-tests=fail`: a renamed test cannot turn this into a run of nothing.
+# No `clean-ci-skipped-tests` here either: it would drop the earlier steps'
+# skip records before the job uploads them.
+[positional-arguments]
+test-sandboxed-capture-linux *args:
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-command-trace-e2e-tests --profile single --no-tests=fail --test transparent_capture_ahr -E "test(=sandboxed_capture_reaches_the_recorder_through_the_notification_sink)"'"$({{quote-args}})"
+
 # The `branch_tree` cells that need a host filesystem (a ZFS pool and this
 # checkout's ah-fs-snapshots daemon, the Btrfs loop device, FUSE): the WA3b
 # branch-tree shape on each provider. They fail, never skip, without their
