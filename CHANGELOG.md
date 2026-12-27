@@ -20,6 +20,15 @@ view of the same history going forward.
   `mmap-exec-allowlist` or a `profile` other than `disabled`. Remove the
   key, or run the task on a server that runs sessions itself. See
   [the REST API](specs/REST-Service/API.md).
+- **A launch that names no account starts on the configured default.**
+  `ah agent start` and the other local launch paths now read
+  `[credentials] default-accounts`. A launch that names no account starts
+  on that account while it is usable: active, in good standing, permitted,
+  not known to be at a limit, and below its concurrency bound. Otherwise
+  the launch chooses among its accounts as before. The default comes
+  before `--accounts-strategy`. If you set a default, launches may now
+  start on a different account than before. See
+  [Configuration](specs/Configuration.md).
 - **`llm-api-proxy proxy` closes unused client connections.** The proxy
   closes a connection that has had no request it serves open for 120
   seconds, and one that sends no request within 10 seconds; streamed answers

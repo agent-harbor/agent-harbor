@@ -409,7 +409,15 @@ async fn resolve_account_noting(
         );
 
         if let Some(account) = registry.find_account_by_name_and_agent(task_account, agent).await {
-            if !resolution_config.permits(&account) {
+            if let Some(reason) = launch_unusable_reason(credentials_config, &account).await {
+                // A hint never names an account the selection below would
+                // not choose: one not active, out of good standing, or
+                // without a credential this host can launch.
+                warn!(
+                    "Task metadata referenced account '{}' for {:?}, which this launch cannot use: {reason}; continuing resolution",
+                    account.name, agent
+                );
+            } else if !resolution_config.permits(&account) {
                 warn!(
                     "Task metadata referenced account '{}' for {:?}, which the session's governed repositories do not permit; continuing resolution",
                     account.name, agent
@@ -453,6 +461,13 @@ async fn resolve_account_noting(
                     "Using account '{}' from task metadata for {:?}",
                     account.name, agent
                 );
+                *notice = notice_for_preference(
+                    credentials_config,
+                    resolution_config,
+                    &account,
+                    "task's",
+                )
+                .await;
                 return Ok(ResolvedCredentials::Account(Box::new(account)));
             }
         } else {
@@ -477,7 +492,14 @@ async fn resolve_account_noting(
         if let Some(account) = registry.find_account_by_name_and_agent(default_account, agent).await
         {
             default_account_found = true;
-            if !resolution_config.permits(&account) {
+            if let Some(reason) = launch_unusable_reason(credentials_config, &account).await {
+                // As a hint: the default is skipped where the selection
+                // below would not choose it.
+                warn!(
+                    "Config default account '{}' for {:?} cannot be used by this launch: {reason}, continuing resolution",
+                    account.name, agent
+                );
+            } else if !resolution_config.permits(&account) {
                 warn!(
                     "Config default account '{}' for {:?} is not permitted by the session's governed repositories, continuing resolution",
                     account.name, agent
@@ -515,6 +537,13 @@ async fn resolve_account_noting(
                     "Using default account '{}' for {:?} from config",
                     account.name, agent
                 );
+                *notice = notice_for_preference(
+                    credentials_config,
+                    resolution_config,
+                    &account,
+                    "configured default",
+                )
+                .await;
                 return Ok(ResolvedCredentials::Account(Box::new(account)));
             } else {
                 warn!(
@@ -534,7 +563,12 @@ async fn resolve_account_noting(
                 );
             } else if &account.agent == agent {
                 default_account_found = true;
-                if let Some(reason) = organization_refusal_reason(&refusals, &account) {
+                if let Some(reason) = launch_unusable_reason(credentials_config, &account).await {
+                    warn!(
+                        "Config default account '{}' for {:?} (via alias) cannot be used by this launch: {reason}, continuing resolution",
+                        account.name, agent
+                    );
+                } else if let Some(reason) = organization_refusal_reason(&refusals, &account) {
                     warn!(
                         "Config default account '{}' for {:?} (via alias) is not usable here: {reason}, continuing resolution",
                         account.name, agent
@@ -560,6 +594,13 @@ async fn resolve_account_noting(
                         "Using default account '{}' for {:?} from config (via alias)",
                         account.name, agent
                     );
+                    *notice = notice_for_preference(
+                        credentials_config,
+                        resolution_config,
+                        &account,
+                        "configured default",
+                    )
+                    .await;
                     return Ok(ResolvedCredentials::Account(Box::new(account)));
                 } else {
                     warn!(
@@ -697,6 +738,20 @@ async fn resolve_account_noting(
             Ok(ResolvedCredentials::Account(Box::new(selected.account)))
         }
     }
+}
+
+/// Why this launch cannot use `account` on this host, as the selection judges
+/// every candidate ([`launch_usable_accounts`]: its status and standing, an
+/// organization refusal, a credential the launch cannot read); `None` when it
+/// can. A task's hint and the configured default are held to the same test,
+/// so neither chooses an account the selection would pass over
+/// (`specs/Credentials-Management.md` § Account Resolution Algorithm; MAS-AREQ8).
+async fn launch_unusable_reason(
+    credentials_config: &CredentialsConfig,
+    account: &Account,
+) -> Option<String> {
+    let (_, unusable) = launch_usable_accounts(credentials_config, vec![account.clone()]).await;
+    unusable.into_iter().next().map(|(_, reason)| reason)
 }
 
 /// Whether a task's account hint or the configured default account may bind
@@ -879,6 +934,48 @@ pub async fn notice_for_rebound(
     resolution_config: &AccountResolutionConfig,
     chosen: &Account,
 ) -> Option<AccountNotice> {
+    let made = notice_naming(credentials_config, resolution_config, chosen, |state| {
+        format!(
+            "resuming the session on its account '{}' ({state}).",
+            chosen.name
+        )
+    })
+    .await?;
+    made.announce();
+    Some(made)
+}
+
+/// The account notice of a launch that starts on `chosen` because a
+/// preference named it (`source`: the "configured default" or the "task's"
+/// account): the same notice an implicit choice gives (FC10, rule 5), its
+/// first line naming the preference. Printed unless routine.
+async fn notice_for_preference(
+    credentials_config: &CredentialsConfig,
+    resolution_config: &AccountResolutionConfig,
+    chosen: &Account,
+    source: &str,
+) -> Option<AccountNotice> {
+    let made = notice_naming(credentials_config, resolution_config, chosen, |state| {
+        format!(
+            "starting on the {source} account '{}' ({state}).",
+            chosen.name
+        )
+    })
+    .await?;
+    made.announce();
+    Some(made)
+}
+
+/// The notice of an implicit choice of `chosen` (rule 5): every account of
+/// the agent the launch could use, with its state, and every one it could
+/// not, with why; its first line is `first` given `chosen`'s state. `None`
+/// when the registry cannot be loaded. Not printed.
+async fn notice_naming(
+    credentials_config: &CredentialsConfig,
+    resolution_config: &AccountResolutionConfig,
+    chosen: &Account,
+    first: impl FnOnce(&str) -> String,
+) -> Option<AccountNotice> {
     let registry = AccountRegistry::new(credentials_config.clone());
     registry.load().await.ok()?;
     let accounts = registry.accounts_for_agent(&resolution_config.agent).await;
@@ -903,13 +1000,8 @@ pub async fn notice_for_rebound(
     );
     made.lines[0] = note_line(
         &resolution_config.agent,
-        &format!(
-            "resuming the session on its account '{}' ({}).",
-            chosen.name,
-            account_state(&limits.account_limits(chosen), now)
-        ),
+        &first(&account_state(&limits.account_limits(chosen), now)),
     );
-    made.announce();
     Some(made)
 }
 
@@ -3112,7 +3204,9 @@ mod tests {
     /// or an automatic source: MAS-AREQ8) is never chosen implicitly, as an
     /// account whose status is not active is not: step-0 smoke 7
     /// (2026-12-08) chose an account its organization refuses after the
-    /// operator had disabled it.
+    /// operator had disabled it. Neither the configured default (by name or
+    /// by alias) nor a task's hint chooses it either; a usable default is
+    /// chosen with the account notice.
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn an_account_not_in_good_standing_is_never_chosen_implicitly() {
@@ -3121,6 +3215,7 @@ mod tests {
         let registry = AccountRegistry::new(config.clone());
         registry.load().await.ok();
         let mut disabled = make_account("disabled", AgentSoftware::Codex, AccountStatus::Active);
+        disabled.aliases = vec!["disabled-alias".to_string()];
         disabled.standing = Some(ah_credentials::standing::AccountStanding {
             state: ah_credentials::standing::StandingState::Disabled,
             detail: "organization refuses subscription access".into(),
@@ -3158,5 +3253,55 @@ mod tests {
             ResolvedCredentials::Account(chosen) => assert_eq!(chosen.name, "good"),
             other => panic!("expected the account in good standing, got {other:?}"),
         }
+
+        let with_hint = |hint: Option<&str>| AccountResolutionConfig {
+            explicit_account: None,
+            agent: AgentSoftware::Codex,
+            allow_interactive: false,
+            task_account_hint: hint.map(str::to_string),
+            repo_policy: None,
+            live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
+            persisted_affinity: None,
+        };
+        let with_default = |name: &str| {
+            let mut config = config.clone();
+            config.default_accounts.insert("codex".to_string(), name.to_string());
+            config
+        };
+        for (what, config, hint) in [
+            ("the default, by name", with_default("disabled"), None),
+            (
+                "the default, by alias",
+                with_default("disabled-alias"),
+                None,
+            ),
+            ("the task's hint", config.clone(), Some("disabled")),
+        ] {
+            match resolve_account(&config, &with_hint(hint)).await.unwrap() {
+                ResolvedCredentials::Account(chosen) => {
+                    assert_eq!(
+                        chosen.name, "good",
+                        "the disabled account as {what} was chosen"
+                    )
+                }
+                other => panic!("the disabled account as {what}: got {other:?}"),
+            }
+        }
+
+        // Control: a usable default is chosen, and the launch says so.
+        let (chosen, notice) = resolve_account_with_notice(&with_default("good"), &with_hint(None))
+            .await
+            .unwrap();
+        assert!(
+            matches!(&chosen, ResolvedCredentials::Account(account) if account.name == "good"),
+            "{chosen:?}"
+        );
+        let notice = notice.expect("the account notice of the configured default");
+        assert!(
+            notice.lines[0].contains("starting on the configured default account 'good'"),
+            "{:?}",
+            notice.lines
+        );
     }
 }
