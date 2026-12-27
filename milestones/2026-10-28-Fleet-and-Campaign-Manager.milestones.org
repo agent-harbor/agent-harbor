@@ -4570,6 +4570,11 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       summary: Manager decisions of 2026-12-19, open to the operator's veto. The tracked branches are mainline and unstable, and -wip branches, cache refs and tags are excluded. A promotion adds only its merge commit, and a force-push retracts nothing. Commit deltas never move the baseline. A fresh spawn gets the items in its next seed. The stickiness list also governs the live event fork. One launch per item is the fallback for agents without a stream tool. Per-kind composition records are kept at each restart.
       commits: (this change)
       approval: pending
+    - spec: specs/Manager-Agent.md
+      sections: Commit deltas (Full or short messages); Configuration (manager-commit-delta-messages)
+      summary: A setting for both message policies, as the operator asked on 2026-12-18 ("We should have options for both policies."). The full message stays the default; "subject" delivers the first line only. The key's name, its values and the moment a change takes effect are proposals.
+      commits: (this change)
+      approval: pending
     - spec: specs/Workspace-Feed.md
       sections: Delivery to a long-lived manager (The Manager's baseline)
       summary: A proxy-fed Manager baseline gets each event as soon as it is recorded. The feed's log order is the journal part's order. The Manager's tracked branches are mainline and unstable (a Manager decision, open to the operator's veto).
@@ -4585,6 +4590,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - [ ] The Manager subscribes to its workspace's feed with a durable checkpoint. It renders the feed's =commit= and =merge= events of tracked branches as [REPO-COMMIT] items, and places a workspace root repository commit's entries and index and behaviour deltas at that commit's position in the log. It runs no fetch or poll of its own. A Manager on another server reads the hub's feed through the substrate.
     - [ ] Each repository's =mainline= and =unstable= branches are tracked for the Manager. The Reprobuild adapter's =track= is Workspace-and-Execution-Profiles WA2b; until it lands, the plain membership's =track= declares them.
     - [ ] The [REPO-COMMIT] rendering with external-data markers, and the role prompt's line about reading external data as data.
+    - [ ] =manager-commit-delta-messages= (="full"=, the default, or ="subject"=): how much of a commit message an item carries. A change applies from the next rolling restart.
     - [ ] The rolling restart folds commit deltas while the baseline still moves by entries. A focused scope admits its governed repositories' commits.
     - [ ] The single baseline instance: a scripted feed-stage turn starts the =Monitor= on =ah agent notifications=, with one notification per item and the proxy answering each. A fork starts between two notifications. One launch per item stays the fallback for agents without a stream tool. This replaces the Claude Code host's one launch per entry.
     - [ ] Stickiness and the live event fork end on the item kinds in =conversation-stickiness-ended-by= (default: all four).
@@ -4603,6 +4609,12 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: pending
       allowed_mocks: the scenario mock for the end-to-end run; none for the live measurement
       negative_control: an agent without a stream tool is fed by one launch per item
+    - test_name: commit_messages_are_full_or_subject_only
+      file: crates/ah-manager-agent/src/seed_tests.rs
+      description: With manager-commit-delta-messages = "subject" an item carries the message's first line, the commit id and the external-data markers, and none of the body. With "full", and with the key unset, it carries the message verbatim. Changing the key does not change the bytes of the items the current baseline holds; the next restart renders with the new value.
+      status: pending
+      allowed_mocks: none (pure functions)
+      negative_control: the same commit under "full" does carry its body
     - test_name: commit_deltas_share_the_window_and_fold_at_restart
       file: crates/ah-manager-agent/src/seed_tests.rs
       description: Commit deltas count toward manager-journal-window-tokens. A restart triggered by them keeps the entries the retain budget fits, with the commit deltas between them. Older commit deltas leave the seed, and the baseline moves only by entries.

@@ -2843,7 +2843,8 @@ news (commits, journal entries, other deltas, etc)."
   - the full commit id;
   - the author;
   - the author date;
-  - the **full** commit message, verbatim.
+  - the commit message: by default the **full** message, verbatim
+    (`manager-commit-delta-messages`, below).
 
   The diff is not included; a session reads it with git.
 
@@ -2893,9 +2894,19 @@ news (commits, journal entries, other deltas, etc)."
   the retained entries leaves the seed and stays reachable through git. _Manager decision 2026-12-19, open to the operator's veto._
   Commit deltas never decide where the baseline moves. The baseline is still the
   oldest _entry_ that fits the retain budget, and the commit deltas between
-  kept entries stay with them. The messages are delivered in full. The
+  kept entries stay with them. The messages are delivered in full by default. The
   composition is measured (§ Zero-Compaction Rolling Session Restart, item 6)
   before any cap or filter is considered.
+- **Full or short messages.** The operator (2026-12-18): "I think seeing the
+  full commit message may create deeper understanding of the projects in the
+  pre-fork state. We should have options for both policies."
+  ☐ Proposed, for the operator: the key's name, its values and when a change
+  takes effect. `manager-commit-delta-messages` is `"full"` (the default: the
+  message verbatim) or `"subject"` (its first line only; the commit id leads to
+  the rest through git). The rest of the item, its external-data markers
+  included, is the same in both. A change applies from the next rolling restart:
+  the items a baseline already holds are never rendered again, so its cached
+  prefix stays valid.
 - **Scoped seeds.** _Approved 2026-12-19 by ZK (FM32 commit deltas)._ A focused scope admits a commit delta of one of its
   governed repositories. The fleet scope admits every one.
 - **Delivered as they happen.** Delivery waits for no spawn and no heartbeat.
@@ -5342,6 +5353,7 @@ manager-journal-window-tokens = 40000   # the seed's journal part past which a s
 manager-journal-retain-tokens = 20000   # the journal a rolling restart keeps in the new seed
 conversation-stickiness-secs = 1800     # idle window before a chat message spawns from the latest journal
 conversation-stickiness-ended-by = ["entry", "index-delta", "behavior-delta", "repo-commit"]  # item kinds whose arrival ends stickiness (FM32); for a conversation, the kinds counted toward the volume below
+manager-commit-delta-messages = "full"  # "full" | "subject": how much of a commit message a [REPO-COMMIT] item carries (FM32)
 # Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d).
 # Manager decision 2026-12-21, open to the operator's veto: the default 8000 is a starting
 # value, to be measured; 0 ends stickiness on any counted item. It is measured against the
