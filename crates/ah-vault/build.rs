@@ -22,6 +22,11 @@
 //! on Linux and FreeBSD only with the `os-keychain-native` feature (the Secret
 //! Service store, which needs libdbus; the feature links nothing elsewhere).
 fn main() {
+    // Every input is a `CARGO_CFG_*`/`CARGO_FEATURE_*` variable, which Cargo
+    // tracks itself. Without a `rerun-if-*` directive Cargo would rerun this
+    // script, and rebuild the crate, whenever any file in the package changes
+    // (<https://doc.rust-lang.org/cargo/reference/build-scripts.html#rerun-if-changed>).
+    println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rustc-check-cfg=cfg(tpm_backend)");
     println!("cargo:rustc-check-cfg=cfg(native_keystore)");
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();

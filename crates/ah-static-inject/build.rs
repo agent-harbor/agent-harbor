@@ -45,6 +45,10 @@ fn main() {
     ] {
         println!("cargo:rerun-if-changed={f}");
     }
+    // The hybrid shim is compiled with `$CC` read directly below, not through
+    // the `cc` crate, so the variable is declared here rather than left to the
+    // `cc::Build` calls happening to read it too.
+    println!("cargo:rerun-if-env-changed=CC");
 
     // SBI-A (aarch64-linux): compile the vendored A64 body-patch + fixed-width
     // decoder + branch-relocator primitives into the rlib so the host-side
