@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: provisional
+  :status: resolved
   :recorded: 2026-12-10
+  :resolved: 2026-12-24
   :observed_in: agent-harbor @ 6f500b6726
   :area: crates/ah-tui-multiplexer/src/workspace_tool_placement.rs (=workspace_tool_window_title=, =tool_pane_script=), crates/ah-mux/src/tmux.rs (=tmux_remain_on_exit_command=)
   :spec: =specs/Terminal-Multiplexers/tmux.md= § Opening a Workspace Tool
@@ -53,8 +54,31 @@
   - =specs/TUI-PRD.md= TWT-AREQ2 and "When the tool exits"
   - =issues/2026-12-10-tmux-md-says-tmux-2-x-suffices-but-the-tmux-adapter-needs-3-0-pane-options-and-checks-no-version.org=
 
-* Confirmation
-  Not yet confirmed.
+* Resolution
+  =specs/Terminal-Multiplexers/tmux.md= § Opening a Workspace Tool describes the adapter:
+  - the window is named =ah-<tool>-<session id>=;
+  - the pane's command is the =remain-on-exit on= prefix followed by =/bin/sh -c <script>=, with the
+    script =tool_pane_script= builds: it turns the option off, runs
+    =ah session run <id> --tty -- <tool>=, and on a non-zero status prints the hold message and waits
+    for one key;
+  - the lookup skips dead panes, as the adapter's does, and focuses the pane it finds;
+  - =remain-on-exit failed= and the tmux 3.4 version split are gone;
+  - =ah session run= is said to run local sessions only, with the other runtimes planned (M5);
+  - the page names a defect this change does not fix: the =set-option -p= commands inside the pane
+    carry no =-t=, so for a window opened behind the current one they change the pane in front.
 
-  Under tmux, open the changes tool for session S with a =changes= command that exits 3: the window
-  is named =ah-changes-S= (not =ah-S-changes=) and shows the hold message, then closes on a key.
+* Confirmation
+  Confirmed on 2026-12-24 by running the page's script, not Agent Harbor itself, on a private
+  tmux server, once with tmux 3.6a and once with 3.8, with a stand-in for =ah= that logs its
+  arguments and runs the tool's command line. For session S and the changes tool:
+  - a command that exits 3 opens one window named =ah-changes-S=, marked =S:changes=, which stays
+    after the exit and shows
+    =[Changes viewer exited with status 3] press any key to close=;
+  - running the script again with another window selected opens no second pane and selects the first;
+  - one key closes the pane;
+  - a command that exits 0 closes its pane with no key;
+  - the stand-in is called as =ah session run S --tty -- <command>=.
+
+  The adapter's side (the names, the prefix, the script, and that no tmux version is read when a
+  tool opens) was read in =crates/ah-tui-multiplexer/src/workspace_tool_placement.rs= and
+  =crates/ah-mux/src/tmux.rs= at 884200ca67; its tests were not run for this change.
