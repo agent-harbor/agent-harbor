@@ -4298,6 +4298,7 @@ Behavior:
 - **Repository Selection**: Uses standard [Repository Selection](../CLI-Repository-Selection.md) logic
 - **Provider Selection**: Applies [FS Snapshot Provider Selection](../CLI-FS-Snapshot-Provider-Selection.md) algorithm
 - **Snapshot Creation**: Creates filesystem snapshot using the selected provider
+- **Failure Reporting**: When a snapshot was asked for and taking it fails, reports the reason to the session's recorder, which records it as a warning in the session's log ([ah-agent-record.md § Snapshot IPC](../ah-agent-record.md#8-snapshot-ipc)). It uses `--recorder-socket`, or `AH_RECORDER_IPC_SOCKET` without it. Hooks discard the command's stderr, so this is where the user learns of the failure. The report never changes the exit code
 - **Recorder Coordination**: When --recorder-socket is provided, notifies the recorder process via Unix domain socket (TCP on Windows) using length-prefixed SSZ protocol before creating the snapshot
 
 Implementation notes:

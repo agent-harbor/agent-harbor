@@ -616,6 +616,13 @@ otherwise an explicit provider context — a sandbox context, a branch's
 nothing, says why on stderr, and exits 0 (a hook must not fail the agent's
 tool call).
 
+A hook that was asked for a snapshot and fails to take one, whatever its exit
+status, reports the reason to the session's recorder, which records it as a warning in
+the session's log
+([ah-agent-record.md § Snapshot IPC](../ah-agent-record.md#8-snapshot-ipc)).
+An unrecorded launch (`--no-record`) has no such log. A hook whose working
+directory is gone, or that the agent stops at its timeout, reports nothing.
+
 Rationale: per-tool-call snapshots multiply with the agent's activity, and on
 a CoW filesystem each one pins the data it captures. Taken by default, they
 filled a fleet host: an `ah claude --fs-snapshots disable` launch still
