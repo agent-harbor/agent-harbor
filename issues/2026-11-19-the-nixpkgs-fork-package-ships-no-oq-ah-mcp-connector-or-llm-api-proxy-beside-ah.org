@@ -72,8 +72,7 @@
     implementer's run). It cannot build against v0.6.17, whose tarball has
     none of them, so it lands with the bump to the first release that
     contains this repository's change, and that bump must follow the fork's
-    linear-commit rule
-    (=2026-11-19-the-nixpkgs-package-bump-merges-its-pull-request-as-a-merge-commit-which-the-fork-forbids.org=).
+    linear-commit rule (=specs/Packaging.md=, "The nixpkgs bump").
 
 * Related
 

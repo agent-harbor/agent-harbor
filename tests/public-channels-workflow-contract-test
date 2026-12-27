@@ -218,7 +218,10 @@ check(sorted(re.findall(r"^          (permission-[a-z-]+): (\w+)$", nbw, re.M)) 
 check("GH_TOKEN: ${{ steps.app-token.outputs.token }}" in nbw, "the script runs with the App token, not the job token")
 check("CI_TOKEN_PROVIDER_APP_ID" in nbw and "CI_TOKEN_PROVIDER_PRIVATE_KEY" in nbw, "the App's credentials are the repository secrets")
 m = re.search(r"^    timeout-minutes: (\d+)$", nbh, re.M)
-check(m and 30 <= int(m.group(1)) <= 60, "the job has a timeout above the script's check budget and below an hour")
+budget = {n: int(v) for n, v in re.findall(r"^          (BUMP_[A-Z]+_TIMEOUT): '(\d+)'$", nbw, re.M)}
+check(sorted(budget) == ["BUMP_CHECKS_TIMEOUT", "BUMP_SYNC_TIMEOUT"], "the job bounds both waits of the script")
+check(m and sum(budget.values()) // 60 + 5 <= int(m.group(1)) <= 60,
+      "the job has a timeout above the script's two waits and of at most an hour")
 check(re.search(r"^      group: nixpkgs-package-bump\n      cancel-in-progress: false$", nbh, re.M),
       "bumps are serialised under their own job-level group and never cancelled midway")
 run = re.search(r"        run: \|\n((?:          [^\n]*\n|\n)+)", nbw).group(1)

@@ -1279,22 +1279,35 @@ Alpine ones included ([Signed Arch and Alpine repositories](#signed-arch-and-alp
   expression does not have the expected shape and refuses to move the package to an
   older version. It then commits the file to a branch `bump/agent-harbor-<version>`
   through the GitHub API (no clone of the fork), opens a pull request into `agent-harbor`,
-  waits for the pull request's checks, and merges it as a merge commit. The fork's
+  waits for the pull request's checks, and merges it with a rebase merge: the
+  pull request is one commit, titled `agent-harbor: <old> -> <new>`, and the fork's
+  `agent-harbor` branch must stay a linear series, because its channel sync stops at a
+  merge commit. The fork's
   `agent-harbor` branch requires no check, but the fork's own workflows run a few jobs on
   a pull request (a skipped job counts as done), so the job waits for the checks that
   appear, merges when they are all done and green, and stops without merging, leaving
   the pull request open, when one fails or they do not finish in 25 minutes. It waits
-  up to two minutes for a first check to appear and merges if none does. A version the package
-  already serves is a no-op (`already <version>`), which makes the job safe to re-run.
+  up to two minutes for a first check to appear and merges if none does. It also stops
+  without merging when `agent-harbor` moved in the meantime. NixOS and Nix
+  users follow the fork's channel branches (`<channel>-agent-harbor`, one for each active
+  channel in the `channels.json` of the fork's default branch), which only the fork's
+  workflow `sync-channels.yml` moves. So after the merge the job starts that workflow with a
+  `repository_dispatch` event of the type `agent-harbor-bump` and waits until every channel
+  branch serves the bumped version and hashes. It fails when the sync fails, naming the
+  failed run, or when a channel branch does not serve them within 25 minutes. For a version
+  that `agent-harbor` already serves the job opens no pull request, but it still checks the
+  channel branches, starts a sync only when one of them is behind, and reports
+  `already <version>` when all serve it. That makes the job safe to re-run, and a re-run is
+  the repair for a failed sync.
   The job runs for `republish_tag` as well: the bump needs only published files and is the
   way to repair a failed bump, and it creates no tag and no release in this repository.
   A dispatch of `nixpkgs-package-bump.yml` with an already-served version exercises the
-  whole route without a release.
+  downloads, the token and the channel check without a release.
 - **Token for the nixpkgs bump.** The job's own token stays read-only. It writes to the
   fork with an installation token of the CI Token Provider GitHub App that the release
   workflow already uses for the public release repository, limited to the repository
-  `agent-harbor/nixpkgs` and to `contents: write` (create the branch, commit, merge) and
-  `pull_requests: write` (open the pull request). The App's installation already
+  `agent-harbor/nixpkgs` and to `contents: write` (create the branch, commit, merge, send
+  the event that starts the channel sync) and `pull_requests: write` (open the pull request). The App's installation already
   covers the fork with both permissions, so nothing about it changes. A bump branch name
   must not end in `-agent-harbor`: the fork's branch rules forbid creating, updating and
   deleting branches that match `*-agent-harbor`.

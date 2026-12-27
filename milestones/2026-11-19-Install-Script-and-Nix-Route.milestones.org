@@ -247,7 +247,7 @@
       - 2026-11-19-the-nixpkgs-fork-package-ships-no-oq-ah-mcp-connector-or-llm-api-proxy-beside-ah.org (open: the fork changes)
       - 2026-11-19-the-nixos-route-installs-no-approval-polkit-action-and-the-portable-tarball-carries-none.org (open: the fork changes; the portable-tarball polkit file landed in c1998d979c2)
     - [X] Record the defects the IS-M2 tarball review found. Recorded 2026-11-19 in issues/:
-      - 2026-11-19-the-nixpkgs-package-bump-merges-its-pull-request-as-a-merge-commit-which-the-fork-forbids.org (open)
+      - 2026-11-19-the-nixpkgs-package-bump-merges-its-pull-request-as-a-merge-commit-which-the-fork-forbids.org (resolved 2026-12-26: rebase merge; the channel sync is started and awaited)
       - 2026-11-19-packaging-md-lists-lib-libseccomp-so-2-in-the-portable-tarball-which-does-not-ship-it.org (open)
       - 2026-11-19-the-portable-linux-tarball-carries-owner-only-modes-from-the-release-runners-umask.org (open)
       - 2026-11-19-the-forks-nixos-module-does-not-enable-polkit-which-the-approval-action-needs.org (open: operator decision)

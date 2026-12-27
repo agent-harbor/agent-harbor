@@ -9,7 +9,9 @@
 #   scripts/bump-nixpkgs-package.sh          edits version and the two hashes
 #   scripts/publish-nixpkgs-package-bump.sh  hashes the published tarballs, opens
 #                                            the pull request, waits for its
-#                                            checks and merges it
+#                                            checks, merges it, starts the fork's
+#                                            channel sync and waits for the
+#                                            channel branches
 #
 # The edit script is tested with NO mock, on a real copy of the fork's
 # package.nix at 0.6.16 (tests/fixtures/nixpkgs-package/package-0.6.16.nix,
@@ -22,15 +24,15 @@
 # GitHub API through the `gh` CLI (its GH variable) and a test must not open
 # pull requests in, or merge into, the real agent-harbor/nixpkgs, nor depend on
 # credentials and the network. The fake is a small stateful stand-in: it keeps
-# the fork's branches (one package.nix each), the pull requests and the check
-# state in a directory, records every call, and can be made to fail on a chosen
-# call. It implements only the calls the script makes, with GitHub's JSON
+# the fork's branches (one package.nix each, the channel branches included), the
+# pull requests, the check state and the sync runs in a directory, records every
+# call, and can be made to fail on a chosen call. It implements only the calls the script makes, with GitHub's JSON
 # shapes (base64 content wrapped at 76 columns, `total_count: 0` and state
 # `pending` for a commit without statuses), and runs the script's `--jq`
 # programs through the real `jq`. What it cannot show is that GitHub accepts
-# these calls with the App's token and merges the pull request; that is shown
-# by the real run against the fork (milestone PRC4 and the first release after
-# it). The tarballs are small real gzip files at the URL layout of
+# these calls with the App's token, merges the pull request and starts the sync;
+# that is shown by the real run against the fork (milestone PRC4 and the first
+# release after it). The tarballs are small real gzip files at the URL layout of
 # downloads.agent-harbor.com, served through file:// (curl is real); their
 # expected hashes are computed here independently with Python's hashlib.
 #
@@ -68,7 +70,10 @@ fail() {
 }
 pass() { checks=$((checks + 1)); }
 expect() { # expect DESCRIPTION CONDITION
-  if eval "$2"; then pass; else fail "[$CASE] $1"; fi
+  # Without pipefail: in `calls | grep -q ...` the verdict is grep's. When grep
+  # stops at its match and cat is still writing, pipefail would report cat's
+  # broken pipe, which turns a match into a failure and a `!` check into a pass.
+  if (set +o pipefail && eval "$2"); then pass; else fail "[$CASE] $1"; fi
 }
 
 H_LINUX='sha256-LLF1tQSG9so6G1DCYBqqGHPVLUVudlZ6Zrgw7EJrEeY='
@@ -227,9 +232,14 @@ E_DARWIN="$(sri_expected "${pub}/macos/v0.6.17/ah-macos-arm64.tar.gz")"
 # (the package.nix of each branch; `/` in a name is `__`), prs/<n> (head, base,
 # state), polls (how many check-run looks so far). FAKE_GH_FAIL is a space
 # separated list of calls that fail with exit 1: `PUT`, `POST`, `PATCH`, `DELETE`
-# (api methods), `checks` (the check-run read) or `pr-merge`, `pr-create`. FAKE_GH_CHECKS is a `;` separated list,
+# (api methods), `checks` (the check-run read), `dispatch`, `runs` (the sync runs) or
+# `pr-merge`, `pr-create`. FAKE_GH_CHECKS is a `;` separated list,
 # one entry per look at the check runs (the last repeats): `-` for none,
-# otherwise space separated `status:conclusion` runs.
+# otherwise space separated `status:conclusion` runs. FAKE_GH_SYNC is the same
+# for the sync a dispatch started, one entry per look at the runs after it: `-`
+# for no run yet, `status:conclusion`, and `+` in front when the channel branches
+# in FAKE_GH_SYNCED (default all) get the base branch's package just before that
+# look answers. Default `+completed:success`.
 cat >"${work}/gh" <<'FAKE'
 #!/usr/bin/env bash
 set -uo pipefail
@@ -256,6 +266,33 @@ if [ "$cmd" = api ]; then
   done
   failing "$method" && exit 1
   case "$method $ep" in
+  "GET repos/"*"/contents/channels.json?ref=agent-harbor-ci" | "GET repos/"*"/contents/.github/workflows/sync-channels.yml?ref=agent-harbor-ci")
+    file="${ep%%\?ref=*}"; file="${d}/ci/${file##*/}"
+    jq_out "$(jq -n --rawfile c <(base64 <"$file") '{content:$c}')" "$jqx" ;;
+  "POST repos/"*"/dispatches")
+    failing dispatch && exit 1
+    echo "${f[event_type]}" >>"${d}/dispatched" ;;
+  "GET repos/"*"/actions/workflows/sync-channels.yml/runs?event=repository_dispatch&per_page=1")
+    failing runs && exit 1
+    # FAKE_GH_BAD_LOOK: this look at the runs is refused.
+    [ "$(($(cat "${d}/looks" 2>/dev/null || echo 0) + 1))" != "${FAKE_GH_BAD_LOOK:-}" ] || { echo "${FAKE_GH_BAD_LOOK}" >"${d}/looks"; exit 1; }
+    # An older sync, which failed: it must never be taken for ours.
+    runs='[{"id":700,"status":"completed","conclusion":"failure","html_url":"https://example.invalid/runs/700"}]'
+    if [ -f "${d}/dispatched" ]; then
+      n=$(($(cat "${d}/looks" 2>/dev/null || echo 0) + 1)); echo "$n" >"${d}/looks"
+      IFS=';' read -ra seq <<<"${FAKE_GH_SYNC:-+completed:success}"
+      i=$((n - 1)); [ "$i" -lt "${#seq[@]}" ] || i=$((${#seq[@]} - 1))
+      now="${seq[$i]}"
+      if [ "$now" != "${now#+}" ]; then
+        now="${now#+}"
+        for br in ${FAKE_GH_SYNCED:-$(cat "${d}/ci/branches")}; do
+          cp "${d}/branches/$(enc "${FAKE_BASE:?}")" "${d}/branches/${br}"
+        done
+      fi
+      [ "$now" = - ] || runs="$(jq -n --arg s "${now%%:*}" --arg c "${now#*:}" '[{id:701, status:$s, conclusion:(if $c == "" then null else $c end), html_url:"https://example.invalid/runs/701"}]')"
+    fi
+    [ -z "${FAKE_GH_NO_RUNS:-}" ] || [ -f "${d}/looks" ] || runs='[]'
+    jq_out "$(jq -n --argjson r "$runs" '{total_count:($r|length), workflow_runs:$r}')" "$jqx" ;;
   "GET repos/"*"/contents/"*"?ref="*)
     br="${ep##*\?ref=}"; file="${d}/branches/$(enc "$br")"
     [ -f "$file" ] || { echo '{"message":"Not Found"}' >&2; exit 1; }
@@ -283,6 +320,8 @@ if [ "$cmd" = api ]; then
   "GET repos/"*"/commits/"*"/check-runs")
     failing checks && exit 1
     n=$(($(cat "${d}/polls" 2>/dev/null || echo 0) + 1)); echo "$n" >"${d}/polls"
+    # FAKE_GH_BASE_MOVES: the base branch moves while the checks run.
+    [ -z "${FAKE_GH_BASE_MOVES:-}" ] || echo "# moved" >>"${d}/branches/$(enc "${FAKE_BASE:?}")"
     IFS=';' read -ra seq <<<"${FAKE_GH_CHECKS:--}"
     i=$((n - 1)); [ "$i" -lt "${#seq[@]}" ] || i=$((${#seq[@]} - 1))
     runs='[]'
@@ -307,7 +346,7 @@ if [ "$cmd" = pr ]; then
     --head) head="$2"; shift 2 ;;
     --base) base="$2"; shift 2 ;;
     --state | --json | --jq | --title | --body) shift 2 ;;
-    --merge | --delete-branch) merge="$merge $1"; shift ;;
+    --rebase | --delete-branch) merge="$merge $1"; shift ;;
     *) pr="$1"; shift ;;
     esac
   done
@@ -350,15 +389,27 @@ echo "$1" >>"${FAKE_GH_DIR:?}/sleeps"
 FAKE
 chmod +x "${work}/sleep"
 
-# new_world [BASE-FILE]: a fresh fake fork whose agent-harbor branch holds the
-# real package.nix (or BASE-FILE).
+# new_world [BASE-FILE [CHANNEL-FILE]]: a fresh fake fork whose agent-harbor
+# branch holds the real package.nix (or BASE-FILE), and whose channel branches
+# hold CHANNEL-FILE (default the same). channels.json has the fork's shape, with a
+# retired channel, whose branch stays as it was for good.
+CHANNELS='nixos-25.05-agent-harbor nixos-26.05-agent-harbor nixos-unstable-agent-harbor nixpkgs-26.05-darwin-agent-harbor nixpkgs-unstable-agent-harbor'
 new_world() {
   export FAKE_GH_DIR="${work}/world"
   rm -rf "${FAKE_GH_DIR:?}"
   mkdir -p "${FAKE_GH_DIR}/branches" "${FAKE_GH_DIR}/prs"
   cp "${1:-$fixture}" "${FAKE_GH_DIR}/branches/agent-harbor"
+  mkdir -p "${FAKE_GH_DIR}/ci"
+  local br
+  for br in $CHANNELS; do cp "${2:-${1:-$fixture}}" "${FAKE_GH_DIR}/branches/${br}"; done
+  cp "$fixture" "${FAKE_GH_DIR}/branches/nixos-24.11-agent-harbor"
+  echo "$CHANNELS" >"${FAKE_GH_DIR}/ci/branches"
+  jq -n --arg c "$CHANNELS" '{series:"agent-harbor", branchSuffix:"-agent-harbor",
+    channels: ([$c | split(" ")[] | {name: rtrimstr("-agent-harbor"), status:"active"}]
+      + [{name:"nixos-24.11", status:"deprecated"}])}' >"${FAKE_GH_DIR}/ci/channels.json"
+  printf 'on:\n  workflow_dispatch:\n  repository_dispatch:\n    types: [agent-harbor-bump]\n' >"${FAKE_GH_DIR}/ci/sync-channels.yml"
   export FAKE_BASE=agent-harbor
-  unset FAKE_GH_FAIL FAKE_GH_CHECKS
+  unset FAKE_GH_FAIL FAKE_GH_CHECKS FAKE_GH_SYNC FAKE_GH_SYNCED FAKE_GH_NO_RUNS FAKE_GH_BAD_LOOK FAKE_GH_BASE_MOVES
 }
 # run_driver ARGS...: sets rc, out, err; BUMP_* keep it fast. `timeout` turns a
 # wait loop that never ends (the checks timeout broken) into a failed check, not
@@ -366,7 +417,8 @@ new_world() {
 run_driver() {
   out="$(GH="${work}/gh" DOWNLOADS_BASE="file://${DL_BASE:-$pub}" BUMP_SLEEP="${work}/sleep" \
     BUMP_CHECKS_INTERVAL="${BUMP_CHECKS_INTERVAL:-30}" BUMP_CHECKS_GRACE="${BUMP_CHECKS_GRACE:-90}" \
-    BUMP_CHECKS_TIMEOUT="${BUMP_CHECKS_TIMEOUT:-300}" timeout 120 "$driver" "$@" 2>"${work}/err")"
+    BUMP_CHECKS_TIMEOUT="${BUMP_CHECKS_TIMEOUT:-300}" BUMP_SYNC_TIMEOUT="${BUMP_SYNC_TIMEOUT:-300}" \
+    BUMP_SYNC_INTERVAL=30 timeout 120 "$driver" "$@" 2>"${work}/err")"
   rc=$?
   err="$(cat "${work}/err")"
   {
@@ -377,19 +429,29 @@ run_driver() {
 calls() { cat "${FAKE_GH_DIR}/calls" 2>/dev/null; }
 sleep_total() { sleeps | awk '{ n += $1 } END { print n + 0 }'; }
 sleeps() { cat "${FAKE_GH_DIR}/sleeps" 2>/dev/null; }
+dispatches() { calls | grep -cE '^api -X POST repos/agent-harbor/nixpkgs/dispatches ' || true; }
+channels_with() { # channels_with FILE: how many channel branches hold exactly FILE
+  local br n=0
+  for br in $CHANNELS; do ! cmp -s "$1" "${FAKE_GH_DIR}/branches/${br}" || n=$((n + 1)); done
+  echo "$n"
+}
 base_file() { echo "${FAKE_GH_DIR}/branches/agent-harbor"; }
 writes() { calls | grep -cE '^api -X (POST|PUT|PATCH)|^pr (create|merge)' || true; }
 
 CASE="driver-happy"
 new_world
 run_driver v0.6.17
-expect 'exit 0 and says it merged' '[ "$rc" = 0 ] && [[ "$out" == "merged #1: agent-harbor now serves 0.6.17" ]]'
+expect 'exit 0 and says it merged' '[ "$rc" = 0 ] && [[ "$out" == "merged #1: agent-harbor and its 5 channel branches now serve 0.6.17" ]]'
 expect 'the base branch carries the new version' 'grep -qx "  version = \"0.6.17\";" "$(base_file)"'
 expect 'x86_64-linux hash is that of the published file (independent hashlib)' 'grep -qF "hash = \"${E_LINUX}\"; # x86_64" "$(base_file)"'
 expect 'aarch64-darwin hash is that of the published file' 'grep -qF "hash = \"${E_DARWIN}\"; # aarch64-darwin" "$(base_file)"'
 expect 'only the three values changed' '[ "$(diff "$fixture" "$(base_file)" | grep -c "^>")" = 3 ]'
-expect 'merged as a merge commit' 'calls | grep -qE "^pr merge 1 .*--merge"'
-expect 'never squash, rebase or admin' '! calls | grep -qE -- "--squash|--rebase|--admin"'
+expect 'merged with a rebase merge, so the fork branch stays linear' 'calls | grep -qE "^pr merge 1 .*--rebase"'
+expect 'never a merge commit, squash or admin' '! calls | grep -qE -- "--squash|--merge|--admin"'
+expect 'the commit and the pull request are titled as the fork asks' 'calls | grep -q "^api -X PUT .*message=agent-harbor: 0.6.16 -> 0.6.17$" && calls | grep -q "^pr create .*--title agent-harbor: 0.6.16 -> 0.6.17 --body"'
+expect 'it starts one sync, with the event type and nothing else, after the merge' '[ "$(dispatches)" = 1 ] && calls | sed -n "/^pr merge/,\$p" | grep -qx "api -X POST repos/agent-harbor/nixpkgs/dispatches -f event_type=agent-harbor-bump"'
+expect 'every channel branch serves the bumped package' '[ "$(channels_with "$(base_file)")" = 5 ]'
+expect 'a retired channel is left alone' 'cmp -s "$fixture" "${FAKE_GH_DIR}/branches/nixos-24.11-agent-harbor"'
 expect 'the pull request targets the base branch from a bump branch' 'calls | grep -q "pr create .*--base agent-harbor --head bump/agent-harbor-0.6.17"'
 expect 'the bump branch is deleted with the merge' '[ ! -e "${FAKE_GH_DIR}/branches/bump__agent-harbor-0.6.17" ]'
 expect 'the bump branch name does not match the fork ruleset pattern *-agent-harbor' '[[ "bump/agent-harbor-0.6.17" != *-agent-harbor ]]'
@@ -400,7 +462,7 @@ expect 'the temporary directory of the run is removed' '[ -z "$(ls -A "$TMPDIR")
 CASE="driver-idempotent"
 writes_before="$(writes)"
 run_driver 0.6.17
-expect 'a second run right after the merge reports already 0.6.17' '[ "$rc" = 0 ] && [ "$out" = "already 0.6.17" ]'
+expect 'a second run right after the merge reports already 0.6.17' '[ "$rc" = 0 ] && [ "$out" = "already 0.6.17: agent-harbor and its 5 channel branches serve it" ]'
 expect 'and makes no further write call' '[ "$(writes)" = "$writes_before" ]'
 
 CASE="driver-idempotent-no-writes"
@@ -409,9 +471,141 @@ cp "$fixture" "${work}/at-0.6.17.nix"
 "$bump" "${work}/at-0.6.17.nix" 0.6.17 "$E_LINUX" "$E_DARWIN" >/dev/null
 new_world "${work}/at-0.6.17.nix"
 run_driver 0.6.17
-expect 'exit 0, already 0.6.17' '[ "$rc" = 0 ] && [ "$out" = "already 0.6.17" ]'
-expect 'no branch, commit, pull request or merge' '[ "$(writes)" = 0 ]'
+expect 'exit 0, already 0.6.17' '[ "$rc" = 0 ] && [[ "$out" == "already 0.6.17:"* ]]'
+expect 'no branch, commit, pull request, merge or sync' '[ "$(writes)" = 0 ]'
 expect 'only reads' '! calls | grep -qE "^api -X|^pr "'
+
+# --- the channel branches ----------------------------------------------------
+CASE="driver-sync-takes-a-while"
+new_world
+FAKE_GH_SYNC='-;queued:;in_progress:;+in_progress:'
+export FAKE_GH_SYNC
+run_driver 0.6.17
+expect 'waits until the branches serve it, not for the run to end' '[ "$rc" = 0 ] && [[ "$out" == merged* ]] && [ "$(cat "${FAKE_GH_DIR}/looks")" = 4 ]'
+expect 'one sync is enough' '[ "$(dispatches)" = 1 ]'
+
+CASE="driver-sync-first-ever"
+new_world
+FAKE_GH_NO_RUNS=1
+export FAKE_GH_NO_RUNS
+run_driver 0.6.17
+expect 'a fork whose sync was never started by an event works too' '[ "$rc" = 0 ] && [[ "$out" == merged* ]]'
+
+CASE="driver-already-but-channels-behind"
+new_world "${work}/at-0.6.17.nix" "$fixture"
+run_driver 0.6.17
+expect 'a re-run starts the sync the branches lack' '[ "$rc" = 0 ] && [[ "$out" == "already 0.6.17:"* ]] && [ "$(dispatches)" = 1 ] && [ "$(channels_with "$(base_file)")" = 5 ]'
+expect 'and opens no pull request' '! calls | grep -qE "^pr |^api -X PUT"'
+
+CASE="driver-already-one-channel-behind"
+new_world "${work}/at-0.6.17.nix"
+cp "$fixture" "${FAKE_GH_DIR}/branches/nixos-25.05-agent-harbor"
+FAKE_GH_SYNC='completed:failure'
+export FAKE_GH_SYNC
+run_driver 0.6.17
+expect 'one branch behind is not "already"' '[ "$rc" = 1 ] && [ -z "$out" ] && grep -q "still behind: nixos-25.05-agent-harbor\." <<<"$err"'
+
+CASE="driver-hashes-corrected"
+# The same version with another hash: the branches serve the version, but not
+# the package.
+"$bump" "${work}/at-0.6.17.nix" 0.6.17 "$old_linux" "$E_DARWIN" >/dev/null
+new_world "${work}/at-0.6.17.nix"
+run_driver 0.6.17
+expect 'the corrected hashes reach the branches' '[ "$rc" = 0 ] && [ "$(dispatches)" = 1 ] && grep -qF "$E_LINUX" "${FAKE_GH_DIR}/branches/nixos-25.05-agent-harbor"'
+expect 'and the title says so' 'calls | grep -q "message=agent-harbor: correct the hashes of 0.6.17$"'
+
+CASE="driver-sync-failed"
+new_world
+FAKE_GH_SYNC='in_progress:;+completed:failure'
+FAKE_GH_SYNCED='nixos-25.05-agent-harbor nixos-26.05-agent-harbor nixpkgs-26.05-darwin-agent-harbor nixpkgs-unstable-agent-harbor'
+export FAKE_GH_SYNC FAKE_GH_SYNCED
+run_driver 0.6.17
+expect 'exit 1, no success line' '[ "$rc" = 1 ] && [ -z "$out" ]'
+expect 'names the failed run' 'grep -q "^::error::.*the channel sync failed (failure): https://example.invalid/runs/701 " <<<"$err"'
+expect 'names the branch behind, and only that one' 'grep -q "still behind: nixos-unstable-agent-harbor\." <<<"$err"'
+expect 'says that a re-run is safe' 'grep -q "^::error::.*running this job again is safe" <<<"$err"'
+expect 'the bump stays merged' 'grep -qx "  version = \"0.6.17\";" "$(base_file)"'
+unset FAKE_GH_SYNC FAKE_GH_SYNCED
+rm -f "${FAKE_GH_DIR}/dispatched" "${FAKE_GH_DIR}/looks"
+run_driver 0.6.17
+expect 'and the re-run repairs it' '[ "$rc" = 0 ] && [[ "$out" == "already 0.6.17:"* ]] && [ "$(channels_with "$(base_file)")" = 5 ]'
+
+for how in timed_out startup_failure action_required; do
+  CASE="driver-sync-ended-${how}"
+  new_world
+  FAKE_GH_SYNC="completed:${how}"
+  export FAKE_GH_SYNC
+  run_driver 0.6.17
+  expect 'is a failed sync too, and does not wait for the time limit' '[ "$rc" = 1 ] && grep -q "the channel sync failed (${how})" <<<"$err" && [ "$(cat "${FAKE_GH_DIR}/looks")" = 2 ]'
+done
+
+CASE="driver-channel-missing"
+# channels.json lists a channel whose branch does not exist (yet).
+new_world
+rm "${FAKE_GH_DIR}/branches/nixos-26.05-agent-harbor"
+FAKE_GH_SYNCED='nixos-25.05-agent-harbor nixos-unstable-agent-harbor nixpkgs-26.05-darwin-agent-harbor nixpkgs-unstable-agent-harbor'
+export FAKE_GH_SYNCED
+BUMP_SYNC_TIMEOUT=100 run_driver 0.6.17
+expect 'a branch that cannot be read never counts as serving it' '[ "$rc" = 1 ] && [ -z "$out" ] && grep -q "within 100s: nixos-26.05-agent-harbor\." <<<"$err"'
+
+CASE="driver-one-refused-look"
+new_world
+FAKE_GH_SYNC='in_progress:;in_progress:;+completed:success'
+FAKE_GH_BAD_LOOK=2
+export FAKE_GH_SYNC FAKE_GH_BAD_LOOK
+run_driver 0.6.17
+expect 'one refused look at the runs is survived' '[ "$rc" = 0 ] && [ "$(cat "${FAKE_GH_DIR}/looks")" = 3 ]'
+
+CASE="driver-base-moved"
+new_world
+FAKE_GH_BASE_MOVES=1
+export FAKE_GH_BASE_MOVES
+run_driver 0.6.17
+expect 'a base branch that moved during the checks is not merged into' '[ "$rc" = 1 ] && ! calls | grep -q "^pr merge" && grep -q "agent-harbor moved .*running this job again is safe" <<<"$err"'
+
+CASE="driver-sync-failed-after-publishing"
+new_world
+FAKE_GH_SYNC='+completed:failure'
+export FAKE_GH_SYNC
+run_driver 0.6.17
+expect 'the branches decide: all serve it, so the bump is done' '[ "$rc" = 0 ]'
+
+CASE="driver-sync-cancelled"
+new_world
+FAKE_GH_SYNC='completed:cancelled;completed:cancelled;+completed:cancelled'
+export FAKE_GH_SYNC
+run_driver 0.6.17
+expect 'a cancelled run may have been replaced by a newer one, so it waits' '[ "$rc" = 0 ] && [ "$(cat "${FAKE_GH_DIR}/looks")" = 3 ]'
+
+CASE="driver-sync-never-ends"
+new_world
+FAKE_GH_SYNC='in_progress:'
+export FAKE_GH_SYNC
+BUMP_CHECKS_GRACE=0 BUMP_SYNC_TIMEOUT=100 run_driver 0.6.17
+expect 'the wait keeps to its limit' '[ "$(sleep_total)" = 120 ]'
+expect 'exit 1 at the time limit, naming the run and the branches' '[ "$rc" = 1 ] && grep -q "^::error::.*within 100s: nixos-25.05-agent-harbor .*nixpkgs-unstable-agent-harbor\. The sync: https://example.invalid/runs/701 " <<<"$err"'
+expect 'a re-run is safe' 'grep -q "running this job again is safe" <<<"$err"'
+
+CASE="driver-sync-never-starts"
+new_world
+FAKE_GH_SYNC='-'
+export FAKE_GH_SYNC
+BUMP_SYNC_TIMEOUT=100 run_driver 0.6.17
+expect 'the older failed run is not taken for ours' '[ "$rc" = 1 ] && ! grep -q "runs/700" <<<"$err"'
+expect 'and the message points at the event type' 'grep -q "no run appeared; does sync-channels.yml on agent-harbor-ci listen to agent-harbor-bump" <<<"$err"'
+
+CASE="driver-dispatch-refused"
+new_world
+FAKE_GH_FAIL=dispatch
+export FAKE_GH_FAIL
+run_driver 0.6.17
+expect 'exit 1 when the event is refused, and a re-run is safe' '[ "$rc" = 1 ] && grep -q "cannot start the channel sync .*running this job again is safe" <<<"$err"'
+
+CASE="driver-no-active-channel"
+new_world
+echo '{"branchSuffix":"-agent-harbor","channels":[]}' >"${FAKE_GH_DIR}/ci/channels.json"
+run_driver 0.6.17
+expect 'an empty channel list is an error, not "all serve it"' '[ "$rc" = 1 ] && grep -q "lists no active channel" <<<"$err"'
 
 CASE="driver-checks-pending-then-green"
 new_world
@@ -520,8 +714,9 @@ CASE="verify-access"
 new_world
 run_driver --verify-access
 expect 'exit 0 and says access ok' '[ "$rc" = 0 ] && [[ "$out" == "access ok:"* ]]'
+expect 'it starts no sync' '[ "$(dispatches)" = 0 ]'
 expect 'it created and deleted a throwaway branch' 'calls | grep -q "^api -X POST .*ref=refs/heads/bump/access-check-" && calls | grep -q "^api -X DELETE .*refs/heads/bump/access-check-"'
-expect 'no throwaway branch is left' '[ "$(ls "${FAKE_GH_DIR}/branches")" = agent-harbor ]'
+expect 'no throwaway branch is left' '! ls "${FAKE_GH_DIR}/branches" | grep -q access-check'
 expect 'it read the checks of the base head' 'calls | grep -q "/check-runs" && calls | grep -q "/status"'
 expect 'it never commits, opens or merges a pull request' '! calls | grep -qE "^api -X PUT|^pr (create|merge)"'
 expect 'and the base branch is untouched' 'cmp -s "$fixture" "$(base_file)"'
@@ -540,6 +735,15 @@ FAKE_GH_FAIL=DELETE
 export FAKE_GH_FAIL
 run_driver --verify-access
 expect 'a branch that cannot be deleted fails it loudly' '[ "$rc" = 1 ] && grep -q "delete it by hand" <<<"$err"'
+new_world
+FAKE_GH_FAIL=runs
+export FAKE_GH_FAIL
+run_driver --verify-access
+expect 'unreadable sync runs fail it' '[ "$rc" = 1 ] && grep -q "cannot read the runs of sync-channels.yml" <<<"$err"'
+new_world
+printf 'on:\n  workflow_dispatch:\n' >"${FAKE_GH_DIR}/ci/sync-channels.yml"
+run_driver --verify-access
+expect 'a fork that does not listen to the event fails it' '[ "$rc" = 1 ] && grep -q "does not listen to the event agent-harbor-bump" <<<"$err"'
 new_world
 run_driver --verify-access extra
 expect 'extra arguments are a usage error' '[ "$rc" = 2 ]'

@@ -6,9 +6,18 @@
 # Make the nixpkgs fork's `agent-harbor` package serve a release: hash the
 # tarballs the release published to downloads.agent-harbor.com, open a pull
 # request in agent-harbor/nixpkgs that bumps `version` and the two hashes, wait
-# for its checks and merge it (channel 10 of specs/Packaging.md, "Public
-# Release Channels"; PKG-AREQ1, and the "Nixpkgs fork package" part of "Release
-# gate and daily check"). The edit itself is scripts/bump-nixpkgs-package.sh.
+# for its checks, merge it, start the fork's channel sync and wait until every
+# channel branch serves the bumped package (channel 10 of specs/Packaging.md,
+# "Public Release Channels"; PKG-AREQ1, and the "Nixpkgs fork package" part of
+# "Release gate and daily check"). The edit itself is
+# scripts/bump-nixpkgs-package.sh.
+#
+# The fork's `agent-harbor` branch must stay a linear series: a merge commit on
+# it stops every channel sync. So the pull request, which is one commit, lands
+# with a rebase merge. NixOS and nix users follow the channel branches
+# (`<channel>-agent-harbor`), which only the fork's own workflow "Sync channels"
+# moves. It is started with a repository_dispatch event, because `contents:
+# write` is enough for that; a workflow_dispatch would need `actions: write`.
 #
 # Hashes come from the PUBLISHED files: the script downloads both tarballs and
 # hashes them. A hash read from a failed build, or from the build job's own
@@ -19,7 +28,9 @@
 # request's head is a branch of the fork itself).
 #
 # Idempotent: when the package is already at the version (and the hashes), it
-# reports `already <version>` and opens nothing. A rerun after a failure resets
+# opens nothing, and reports `already <version>` once the channel branches serve
+# it too: it starts a sync only when one of them does not. So a rerun after a
+# failed sync is safe, and is the repair. A rerun after an earlier failure resets
 # its own branch `bump/agent-harbor-<version>` and reuses an open pull request
 # for it. It refuses to move the package to an older version.
 #
@@ -31,8 +42,11 @@
 # can do what a bump needs without a release: read the package file, read the
 # check runs and the commit status of the base branch's head (a token without
 # the `checks` permission can read them only because the fork is public; this
-# is what shows it), list pull requests, and create then delete a throwaway
-# branch `bump/access-check-<id>` (the `contents: write` part). It does not
+# is what shows it), read the channel list and the sync's runs (public in the
+# same way), check that the sync listens to this script's event, list pull
+# requests, and create then delete a throwaway branch
+# `bump/access-check-<id>` (the `contents: write` part). It does not start a
+# sync, and does not
 # open or merge a pull request: that needs a diff, and `pull_requests: write`
 # is shown by the App installation's permissions. The first real exercise of
 # the pull request is the first release after this was added.
@@ -46,6 +60,8 @@
 #                        request's base (default agent-harbor)
 #   NIXPKGS_PACKAGE_PATH path of the expression in the fork
 #                        (default pkgs/by-name/ag/agent-harbor/package.nix)
+#   NIXPKGS_SYNC_BRANCH  the fork's default branch, which holds channels.json and
+#                        the sync workflow (default agent-harbor-ci)
 #   DOWNLOADS_BASE       where the tarballs are published (default
 #                        https://downloads.agent-harbor.com; tests point it at
 #                        a directory with a file:// URL)
@@ -61,14 +77,20 @@
 #                        skipped job counts as done, and a failing one stops
 #                        the merge; the grace period only covers the seconds
 #                        before the first one is registered.
+#   BUMP_SYNC_TIMEOUT    seconds to wait, after the sync was started, until every
+#                        channel branch serves the package (default 1500; a
+#                        sync takes about 10 minutes)
+#   BUMP_SYNC_INTERVAL   seconds between looks (default 30)
 #   BUMP_SLEEP           the command used to wait, run as `$BUMP_SLEEP <s>`
 #   GH                   the gh executable (default `gh`)
 #
 # Exit status:
-#   0  the package is at the version: already, or after merging the pull request
+#   0  the package is at the version, already or after merging the pull request,
+#      and every channel branch serves it
 #   1  a published tarball is missing or damaged, the expression has an
 #      unexpected shape, the version would go backwards, a check failed or did
-#      not finish in time, or GitHub refused a call
+#      not finish in time, the channel sync failed or a channel branch did not
+#      serve the package in time, or GitHub refused a call
 #   2  usage error
 
 set -euo pipefail
@@ -80,10 +102,15 @@ GH="${GH:-gh}"
 repo="${NIXPKGS_REPO:-agent-harbor/nixpkgs}"
 base_branch="${NIXPKGS_BRANCH:-agent-harbor}"
 pkg_path="${NIXPKGS_PACKAGE_PATH:-pkgs/by-name/ag/agent-harbor/package.nix}"
+sync_branch="${NIXPKGS_SYNC_BRANCH:-agent-harbor-ci}"
+sync_workflow="sync-channels.yml"
+sync_event="agent-harbor-bump"
 downloads="${DOWNLOADS_BASE:-https://downloads.agent-harbor.com}"
 checks_timeout="${BUMP_CHECKS_TIMEOUT:-1800}"
 checks_interval="${BUMP_CHECKS_INTERVAL:-30}"
 checks_grace="${BUMP_CHECKS_GRACE:-120}"
+sync_timeout="${BUMP_SYNC_TIMEOUT:-1500}"
+sync_interval="${BUMP_SYNC_INTERVAL:-30}"
 sleeper="${BUMP_SLEEP:-sleep}"
 
 work=""
@@ -195,9 +222,105 @@ wait_for_checks() {
   done
 }
 
+# nix_values: the version line and the hash lines of the expression on stdin. The
+# hashes count too: a corrected hash keeps the version.
+nix_values() { sed -n -e '/^  version = "/p' -e '/^ *hash = "/p'; }
+
+# package_values BRANCH: nix_values of the package on a branch.
+package_values() {
+  "$GH" api "repos/${repo}/contents/${pkg_path}?ref=$1" --jq .content | base64 -d | nix_values
+}
+
+# channel_branches: the channel branches the sync publishes, one per line: every
+# active channel of the fork's channels.json plus its branch suffix.
+channel_branches() {
+  # shellcheck disable=SC2016 # $s is a variable of the jq program
+  "$GH" api "repos/${repo}/contents/channels.json?ref=${sync_branch}" \
+    --jq '.content | gsub("\n"; "") | @base64d | fromjson | .branchSuffix as $s
+          | .channels[] | select(.status == "active") | .name + $s'
+}
+
+# channels_behind WANTED BRANCH...: the branches whose package differs from
+# WANTED (nix_values), or cannot be read.
+channels_behind() {
+  local wanted="$1" branch got behind=""
+  shift
+  for branch in "$@"; do
+    got="$(package_values "$branch")" || got=""
+    [ "$got" = "$wanted" ] || behind="${behind:+${behind} }${branch}"
+  done
+  printf '%s\n' "$behind"
+}
+
+# latest_sync_run: `<id> <status> <conclusion> <url>` of the newest sync that a
+# repository_dispatch started, or `0 none none none`.
+latest_sync_run() {
+  "$GH" api "repos/${repo}/actions/workflows/${sync_workflow}/runs?event=repository_dispatch&per_page=1" \
+    --jq '.workflow_runs[0] // {} | [.id // 0, .status // "none", .conclusion // "none", .html_url // "none"]
+          | map(tostring) | join(" ")'
+}
+
+# sync_channels WANTED: return 0 when every channel branch serves WANTED (the
+# nix_values of the package), after starting the fork's sync if one does not. Sets
+# `channel_count`. The branches decide, not the run: they are what users follow,
+# and a cancelled run can have been replaced by a newer one that syncs the same.
+channel_count=0
+sync_channels() {
+  local wanted="$1" list behind before run id=0 status="" conclusion="" url="" waited=0 failed_before=0
+  local again="${base_branch} already has the version, so running this job again is safe: it opens no pull request, starts the sync again and waits for it"
+  list="$(channel_branches)" || fail "cannot read channels.json on ${repo}@${sync_branch}; ${again}"
+  [ -n "$list" ] || fail "channels.json on ${repo}@${sync_branch} lists no active channel; ${again}"
+  # Branch names hold no blanks, so the list is split on purpose.
+  # shellcheck disable=SC2086
+  set -- $list
+  channel_count=$#
+
+  behind="$(channels_behind "$wanted" "$@")"
+  if [ -z "$behind" ]; then
+    log "all $# channel branches serve it"
+    return 0
+  fi
+
+  # The event returns no run, so ours is the first one newer than this.
+  before="$(latest_sync_run)" || fail "cannot read the runs of ${sync_workflow} in ${repo}; ${again}"
+  before="${before%% *}"
+  "$GH" api -X POST "repos/${repo}/dispatches" -f "event_type=${sync_event}" >/dev/null ||
+    fail "cannot start the channel sync of ${repo}; ${again}"
+  log "started the channel sync; behind: ${behind}"
+
+  while :; do
+    # The run first and the branches after it: when the run had already ended,
+    # the branches show everything it did. One unreadable answer is not a
+    # verdict, so a failed run counts at the second look that finds a branch
+    # behind; otherwise the time limit decides.
+    if run="$(latest_sync_run)" && [ "${run%% *}" -gt "$before" ]; then
+      read -r id status conclusion url <<<"$run"
+    fi
+    behind="$(channels_behind "$wanted" "$@")"
+    if [ -z "$behind" ]; then
+      log "all $# channel branches serve it"
+      return 0
+    fi
+    case "${status}:${conclusion}" in
+    completed:failure | completed:timed_out | completed:startup_failure | completed:action_required)
+      [ "$failed_before" = 0 ] ||
+        fail "the channel sync failed (${conclusion}): ${url} ; still behind: ${behind}. ${again}"
+      failed_before=1
+      ;;
+    esac
+    if [ "$waited" -ge "$sync_timeout" ]; then
+      [ "$id" != 0 ] || url="no run appeared; does ${sync_workflow} on ${sync_branch} listen to ${sync_event}?"
+      fail "these channel branches did not serve the package within ${sync_timeout}s: ${behind}. The sync: ${url} ${again}"
+    fi
+    log "channels behind: ${behind}; sync: ${status:-not seen yet}; waiting ${sync_interval}s (${waited}s so far)"
+    $sleeper "$sync_interval"
+    waited=$((waited + sync_interval))
+  done
+}
+
 # verify_access: see "Usage" above.
 verify_access() {
-  local base_sha state branch="bump/access-check-${GITHUB_RUN_ID:-$$}"
+  local base_sha state list run branch="bump/access-check-${GITHUB_RUN_ID:-$$}"
   "$GH" api "repos/${repo}/contents/${pkg_path}?ref=${base_branch}" --jq .sha >/dev/null ||
     fail "access check: cannot read ${pkg_path} on ${repo}@${base_branch}"
   base_sha="$("$GH" api "repos/${repo}/git/ref/heads/${base_branch}" --jq .object.sha)" ||
@@ -206,13 +329,20 @@ verify_access() {
   # substitution there would not stop the script.
   state="$(checks_state "$base_sha")" || fail "access check: cannot read the checks of ${base_sha}"
   log "access check: ${base_branch} is at ${base_sha}; its checks read as: ${state}"
+  list="$(channel_branches)" || fail "access check: cannot read channels.json on ${repo}@${sync_branch}"
+  [ -n "$list" ] || fail "access check: channels.json on ${repo}@${sync_branch} lists no active channel"
+  run="$(latest_sync_run)" || fail "access check: cannot read the runs of ${sync_workflow} in ${repo}"
+  log "access check: channel branches: ${list//$'\n'/ }; last sync by event: ${run}"
+  "$GH" api "repos/${repo}/contents/.github/workflows/${sync_workflow}?ref=${sync_branch}" --jq .content |
+    base64 -d | grep -E "^ +types: \[${sync_event}\]\$" >/dev/null ||
+    fail "access check: ${sync_workflow} on ${repo}@${sync_branch} does not listen to the event ${sync_event}"
   "$GH" pr list -R "$repo" --base "$base_branch" --state open --json number --jq 'length' >/dev/null ||
     fail "access check: cannot list pull requests of ${repo}"
   "$GH" api -X POST "repos/${repo}/git/refs" -f "ref=refs/heads/${branch}" -f "sha=${base_sha}" >/dev/null ||
     fail "access check: cannot create the branch ${branch} (contents: write missing?)"
   "$GH" api -X DELETE "repos/${repo}/git/refs/heads/${branch}" >/dev/null ||
     fail "access check: created ${branch} but cannot delete it; delete it by hand"
-  echo "access ok: ${repo}@${base_branch} readable, checks readable, branch ${branch} created and deleted"
+  echo "access ok: ${repo}@${base_branch} readable, checks and sync runs readable, branch ${branch} created and deleted"
 }
 
 main() {
@@ -259,20 +389,23 @@ main() {
     base64 -d >"${work}/package.nix" || fail "cannot read ${pkg_path} on ${repo}@${base_branch}"
   [ -s "${work}/package.nix" ] || fail "${pkg_path} on ${repo}@${base_branch} is empty"
 
-  # 3. Edit it. "already" is a successful no-op; a shape or downgrade refusal
-  #    (exit 1 of the bump script) fails the job loudly.
+  # 3. Edit it. "already" changes nothing on the base branch, but an earlier
+  #    sync may have failed, so the channel branches are still checked. A shape
+  #    or downgrade refusal (exit 1 of the bump script) fails the job loudly.
   local result
   result="$("$bump" "${work}/package.nix" "$version" "$hash_linux" "$hash_darwin")" ||
     fail "the package expression was not bumped (see the message above)"
   log "$result"
   case "$result" in
   already*)
-    echo "already ${version}"
+    sync_channels "$(nix_values <"${work}/package.nix")"
+    echo "already ${version}: ${base_branch} and its ${channel_count} channel branches serve it"
     return 0
     ;;
   esac
 
-  # 4. Branch, commit, pull request.
+  # 4. Branch, commit, pull request. The commit lands as it is, so its title
+  #    follows the fork's rule for a bump: `agent-harbor: <old> -> <new>`.
   local branch="bump/agent-harbor-${version}" base_sha
   base_sha="$("$GH" api "repos/${repo}/git/ref/heads/${base_branch}" --jq .object.sha)" ||
     fail "cannot read ${base_branch} of ${repo}"
@@ -284,8 +417,10 @@ main() {
   blob_sha="$("$GH" api "repos/${repo}/contents/${pkg_path}?ref=${branch}" --jq .sha)" ||
     fail "cannot read ${pkg_path} on ${branch}"
 
-  local message head_sha
-  message="$(printf 'chore(agent-harbor): bump the package to %s\n\nThe release published the tarballs to downloads.agent-harbor.com; the hashes\nare those of the published files.\n' "${version}")"
+  local title message head_sha
+  title="agent-harbor: ${result#bumped }"
+  [ "$result" != "bumped ${version} -> ${version}" ] || title="agent-harbor: correct the hashes of ${version}"
+  message="$(printf '%s\n\nThe release published the tarballs to downloads.agent-harbor.com; the hashes\nare those of the published files.\n' "$title")"
   head_sha="$("$GH" api -X PUT "repos/${repo}/contents/${pkg_path}" \
     -f "message=${message}" \
     -f "content=$(base64 <"${work}/package.nix" | tr -d '\n')" \
@@ -297,23 +432,33 @@ main() {
     fail "cannot list pull requests"
   if [ -z "$pr" ]; then
     pr="$("$GH" pr create -R "$repo" --base "$base_branch" --head "$branch" \
-      --title "chore(agent-harbor): bump the package to ${version}" \
+      --title "$title" \
       --body "Agent Harbor ${version} is published. This updates \`version\` and the two source hashes (x86_64-linux, aarch64-darwin), computed from the tarballs published to downloads.agent-harbor.com. Opened and merged by the release workflow." |
       grep -Eo '[0-9]+$')" || fail "cannot open the pull request"
   fi
   log "pull request #${pr}"
 
-  # 5. Checks, then merge. A merge commit, as the landing rules say; the head
-  #    branch goes away with it.
+  # 5. Checks, then a rebase merge: the pull request is one commit, and the
+  #    base branch must stay linear (see the top). The head branch goes away
+  #    with it.
   wait_for_checks "$head_sha"
-  "$GH" pr merge "$pr" -R "$repo" --merge --delete-branch >/dev/null || fail "cannot merge pull request #${pr}"
+  # The fork's daily sync moves the base branch onto a newer upstream. The pull
+  # request would then carry the whole old series, not one commit.
+  [ "$("$GH" api "repos/${repo}/git/ref/heads/${base_branch}" --jq .object.sha)" = "$base_sha" ] ||
+    fail "${base_branch} moved (or cannot be read) while the checks of pull request #${pr} ran, so it was not merged; running this job again is safe: it starts the branch again from the new base"
+  "$GH" pr merge "$pr" -R "$repo" --rebase --delete-branch >/dev/null || fail "cannot merge pull request #${pr}"
 
-  # 6. Prove the base branch now serves the version.
-  local served
-  served="$("$GH" api "repos/${repo}/contents/${pkg_path}?ref=${base_branch}" --jq .content | base64 -d |
-    sed -n 's/^  version = "\([^"]*\)";.*/\1/p')"
-  [ "$served" = "$version" ] || fail "after the merge ${base_branch} serves '${served}', not ${version}"
-  echo "merged #${pr}: ${base_branch} now serves ${version}"
+  # 6. Prove the base branch now serves the version and the hashes.
+  local wanted served
+  wanted="$(nix_values <"${work}/package.nix")"
+  served="$(package_values "$base_branch")" || served=""
+  [ "$served" = "$wanted" ] ||
+    fail "after the merge of #${pr} ${base_branch} does not serve ${version} with its hashes, but: ${served//$'\n'/ }; running this job again is safe"
+  log "merged #${pr}: ${base_branch} now serves ${version}"
+
+  # 7. The branches users follow.
+  sync_channels "$wanted"
+  echo "merged #${pr}: ${base_branch} and its ${channel_count} channel branches now serve ${version}"
 }
 
 main "$@"
