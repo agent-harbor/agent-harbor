@@ -1912,6 +1912,9 @@ jobs:
     runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'windows-latest' || fromJSON('["self-hosted","windows","x64"]') }}
     # Windows capacity is scarce; bound a hung build instead of holding a runner.
     timeout-minutes: 120
+    # Read by `windows-tests-reached`: empty when the job never got that far.
+    outputs:
+      updater-check: ${{ steps.updater-check.outcome }}
 
     steps:
       # `dev-exec yarn install --immutable` below needs the private `platform`
@@ -2208,6 +2211,7 @@ jobs:
         run: dev-exec just build-electron-windows-x64
 
       - name: Check the updater's helper reports the update feed
+        id: updater-check
         shell: bash
         run: |
           VERSION="$(dev-exec python3 -c "import json; print(json.load(open('electron-app/package.json'))['version'])")"
@@ -2232,6 +2236,22 @@ jobs:
           path: dist/*
           retention-days: 1
 
+      # A timed-out setup step skips every later step, so the installer
+      # check never runs. Say so in the summary instead of leaving a skip.
+      - name: Report whether the installer check ran
+        if: always()
+        shell: bash
+        env:
+          CHECK_OUTCOME: ${{ steps.updater-check.outcome }}
+        run: |
+          if [[ "${CHECK_OUTCOME}" != "success" && "${CHECK_OUTCOME}" != "failure" ]]; then
+            msg="Build Electron Windows packages: the installer check never ran (outcome: ${CHECK_OUTCOME:-none}). An earlier step failed or timed out, so this run has no Windows installer result."
+            echo "::error title=Windows installer check did not run::${msg}"
+            echo "FAILED: ${msg}" >> "${GITHUB_STEP_SUMMARY}"
+            exit 1
+          fi
+          echo "Build Electron Windows packages: installer check ${CHECK_OUTCOME}" >> "${GITHUB_STEP_SUMMARY}"
+
   # Windows Rust tests, in the Reprobuild dev environment.
   # Every tool the suite needs is declared in repro.nim's `uses:` and resolves
   # out of the Reprobuild store; this job installs none of them.
@@ -2244,6 +2264,11 @@ jobs:
     # Windows capacity is scarce; bound a hung shard instead of holding a runner.
     timeout-minutes: 240
     continue-on-error: true
+    # continue-on-error keeps this shard out of the run's verdict.
+    # `windows-tests-reached` reads this output, so a shard that never
+    # reached its test step still turns the run red.
+    outputs:
+      tests: ${{ steps.tests.outcome }}
 
     strategy:
       fail-fast: false
@@ -2797,6 +2822,7 @@ jobs:
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-agentharborfs-winfsp-host-ci.ps1 -DriveLetter Z:
 
       - name: Run Rust tests (shard ${{ matrix.shard }}/${{ matrix.total }})
+        id: tests
         shell: bash
         run: dev-exec just test-rust-shard ${{ matrix.shard }} ${{ matrix.total }}
 
@@ -2817,6 +2843,64 @@ jobs:
             target/agentharborfs-winfsp-host.ci.log.err
           if-no-files-found: ignore
           include-hidden-files: true
+
+      # A timed-out or failed setup step skips the test step. Report that as
+      # its own error, so the summary never shows only a skip.
+      - name: Report whether the Rust tests ran
+        if: always()
+        shell: bash
+        env:
+          TESTS_OUTCOME: ${{ steps.tests.outcome }}
+          DEV_ENV_OUTCOME: ${{ steps.dev-env.outcome }}
+          SHARD: ${{ matrix.shard }}/${{ matrix.total }}
+        run: |
+          if [[ "${TESTS_OUTCOME}" != "success" && "${TESTS_OUTCOME}" != "failure" ]]; then
+            msg="Rust tests | windows-x64 (${SHARD}): the test step never ran (outcome: ${TESTS_OUTCOME:-none}; dev-env setup: ${DEV_ENV_OUTCOME:-not reached}). This run has no Windows test result."
+            echo "::error title=Windows Rust tests did not run::${msg}"
+            echo "FAILED: ${msg}" >> "${GITHUB_STEP_SUMMARY}"
+            exit 1
+          fi
+          echo "Rust tests | windows-x64 (${SHARD}): test step ${TESTS_OUTCOME}" >> "${GITHUB_STEP_SUMMARY}"
+
+  # The Windows test shard runs with continue-on-error, so a shard whose test
+  # step never ran left the run green. This job has no continue-on-error. It
+  # fails the run when a Windows test step did not run to a verdict: skipped
+  # after a setup timeout, or never reached because the job timed out, was
+  # cancelled or lost its runner. It is not a required check, so it blocks no
+  # merge. A test step that ran and failed stays the shard's own (non-blocking)
+  # red; this job only says so in the summary.
+  windows-tests-reached:
+    name: Windows tests | reached their test step
+    needs: [test-rust-windows, build-electron-windows]
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 5
+    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    steps:
+      - name: Check that every Windows test step ran
+        env:
+          RUST_TESTS: ${{ needs.test-rust-windows.outputs.tests }}
+          RUST_RESULT: ${{ needs.test-rust-windows.result }}
+          INSTALLER_CHECK: ${{ needs.build-electron-windows.outputs.updater-check }}
+          INSTALLER_RESULT: ${{ needs.build-electron-windows.result }}
+        run: |
+          status=0
+          report() {
+            local what="$1" outcome="$2" result="$3"
+            case "${outcome}" in
+              success)
+                echo "${what}: ran, passed" >> "${GITHUB_STEP_SUMMARY}" ;;
+              failure)
+                echo "::warning title=${what} failed::${what}: the test step ran and failed (job result: ${result})"
+                echo "${what}: ran, FAILED (job result: ${result})" >> "${GITHUB_STEP_SUMMARY}" ;;
+              *)
+                echo "::error title=${what} did not run::${what}: the test step never ran (step outcome: ${outcome:-none}, job result: ${result}). The run has no result for it."
+                echo "FAILED: ${what}: the test step never ran (step outcome: ${outcome:-none}, job result: ${result})" >> "${GITHUB_STEP_SUMMARY}"
+                status=1 ;;
+            esac
+          }
+          report "Rust tests | windows-x64" "${RUST_TESTS}" "${RUST_RESULT}"
+          report "Windows installer check" "${INSTALLER_CHECK}" "${INSTALLER_RESULT}"
+          exit "${status}"
 
   # --------------------------------------------------------------------------
   # Cache substitution: a build of what the shared cache already holds
