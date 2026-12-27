@@ -929,7 +929,8 @@ fn config_result_from_resolved(
 
     // Read the flat `command-execution-shell*` family off the merged document.
     // A misspelled OS suffix is fatal here rather than silently inert -- see
-    // `ConfigResult::command_execution`.
+    // `ConfigResult::command_execution`. An untrusted layer with one is not in
+    // the merged document (`config_core`, `protected_tables`).
     let command_execution = command_execution_from_resolved(&resolved.json)?;
 
     // Extract typed configuration from the merged JSON
@@ -3041,8 +3042,8 @@ editor = "vim"
         );
     }
 
-    /// A misspelled OS suffix must fail configuration loading rather than being
-    /// a key that silently never applies.
+    /// A misspelled OS suffix in the user's own file must fail configuration
+    /// loading rather than being a key that silently never applies.
     ///
     /// `command-execution-shell-win` reads as if it configures Windows. Without
     /// this check it is merged, ignored, and leaves the user debugging a build
@@ -3056,8 +3057,8 @@ editor = "vim"
         let paths = layered_paths(
             dir.path(),
             "",
-            "",
             "command-execution-shell-win = \"sh -c\"",
+            "",
             "",
         );
 

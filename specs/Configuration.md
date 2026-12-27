@@ -5549,7 +5549,7 @@ The suffix is an operating-system identifier compared verbatim against `std::env
 
 `android`, `dragonfly`, `freebsd`, `haiku`, `illumos`, `ios`, `linux`, `macos`, `netbsd`, `openbsd`, `redox`, `solaris`, `tvos`, `visionos`, `watchos`, `windows`
 
-A suffix outside this set is a **hard configuration-loading error**, not a silently ignored key: `command-execution-shell-win` reads as if it configures Windows, and ignoring it would leave the user debugging a command that still ran under `cmd.exe`. The error names the offending key and lists the accepted identifiers. An empty value (`""`, `[]`) is likewise rejected rather than treated as unset — remove the key to get the platform default back.
+A suffix outside this set is a **hard configuration-loading error**, not a silently ignored key; in an untrusted layer of a repository or a workspace it makes that layer invalid ([A layer that does not load](#a-layer-that-does-not-load)): `command-execution-shell-win` reads as if it configures Windows, and ignoring it would leave the user debugging a command that still ran under `cmd.exe`. The error names the offending key and lists the accepted identifiers. An empty value (`""`, `[]`) is likewise rejected rather than treated as unset — remove the key to get the platform default back.
 
 Operating-system **families** (`-unix`, `-posix`) are deliberately not accepted. They would introduce a second precedence tier between the per-OS key and the bare key, and every case they would serve is already expressible by setting the bare key and overriding it on the platforms that differ.
 

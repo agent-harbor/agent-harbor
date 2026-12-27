@@ -9,11 +9,19 @@
 //! key by its dotted path, and only a table gives its entries a path. Each key
 //! has one shape ([`Shape`]), and each layer, a file as well as a database layer,
 //! is checked for it before it is merged.
+//!
+//! An untrusted layer is checked for an unusable `command-execution-shell*` key
+//! as well.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use ah_config_types::branch::visible;
+use ah_config_types::command_execution::{
+    COMMAND_EXECUTION_SHELL_KEY, COMMAND_EXECUTION_SHELL_OS_PREFIX, CommandExecutionConfig,
+    CommandExecutionConfigError, KNOWN_OS_SUFFIXES,
+};
 use ah_config_types::policy_floor::{ConfigScopeTier, SecurityCriticalKey};
 use anyhow::Result;
 use serde_json::Value as J;
@@ -29,6 +37,9 @@ use crate::{FileLayerPolicy, LayerFault, LayerLoadError, LayerLoadErrorKind, Sco
 /// - of an untrusted layer, nothing;
 /// - of any other layer, everything but those values.
 ///
+/// An untrusted layer with an unusable `command-execution-shell*` key gives
+/// nothing, either, and the entry names the key.
+///
 /// # Errors
 ///
 /// For a layer named with `--config`, and under
@@ -43,7 +54,11 @@ pub(crate) fn usable_layer<'a>(
     errors: &mut Vec<LayerLoadError>,
 ) -> Result<Option<Cow<'a, J>>> {
     let misplaced = values_of_another_kind(layer);
-    if misplaced.is_empty() {
+    let interpreters = match tier {
+        ConfigScopeTier::Untrusted => unusable_interpreters(layer),
+        ConfigScopeTier::Configured | ConfigScopeTier::InvokingUser => Vec::new(),
+    };
+    if misplaced.is_empty() && interpreters.is_empty() {
         return Ok(Some(Cow::Borrowed(layer)));
     }
     let faults: Vec<LayerFault> = misplaced
@@ -56,6 +71,7 @@ pub(crate) fn usable_layer<'a>(
             },
             problem: (*problem).to_string(),
         })
+        .chain(interpreters)
         .collect();
     if let Some(origin) = origin {
         anyhow::ensure!(
@@ -92,6 +108,40 @@ fn described(scope: Scope, fragment: Option<&str>) -> PathBuf {
         Some(fragment) => format!("({} layer, fragment {fragment})", scope.policy_tag()),
         None => format!("({} layer)", scope.policy_tag()),
     })
+}
+
+/// The `command-execution-shell*` keys of `layer` that name no interpreter: each
+/// by its name, and never with its value.
+fn unusable_interpreters(layer: &J) -> Vec<LayerFault> {
+    layer
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| {
+            key.as_str() == COMMAND_EXECUTION_SHELL_KEY
+                || key.starts_with(COMMAND_EXECUTION_SHELL_OS_PREFIX)
+        })
+        .filter_map(|(key, value)| {
+            let entry = std::iter::once((key, value.clone()));
+            let problem = match CommandExecutionConfig::from_root_entries(entry) {
+                Ok(_) => return None,
+                Err(CommandExecutionConfigError::UnknownOsSuffix { .. }) => format!(
+                    "its ending must be an operating system, one of: {}",
+                    KNOWN_OS_SUFFIXES.join(", ")
+                ),
+                Err(CommandExecutionConfigError::InvalidValue { .. }) => {
+                    "it must be a string or an array of strings".to_string()
+                }
+                Err(CommandExecutionConfigError::EmptyInvocation { .. }) => {
+                    "it names no interpreter program".to_string()
+                }
+            };
+            Some(LayerFault::Key {
+                key: visible(key),
+                problem,
+            })
+        })
+        .collect()
 }
 
 /// What a protected key's value looks like.

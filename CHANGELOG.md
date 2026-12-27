@@ -133,3 +133,6 @@ new`; `ah plan refine` drives an existing plan to its coherence gate,
   the folder. A repository's interpreter (`command-execution-shell`) runs only
   the repository's own hooks, and is part of the text shown for them; a typed
   `--build-command` of `ah starting-point create` runs under the person's own.
+- A repository's or an unenrolled workspace's configuration file with an
+  unusable `command-execution-shell` key contributes nothing, and a warning names
+  the file and the key. The person's own settings apply.

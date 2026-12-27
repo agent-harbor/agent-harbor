@@ -291,3 +291,55 @@ fn a_documented_default_agents_entry_does_not_void_the_rest_of_the_file() {
         );
     }
 }
+
+/// A repository's file with an interpreter key that is none contributes nothing
+/// and is named; the user's `strict` stays. In the user's own file the same key
+/// fails the command.
+///
+/// @tag ah-cli
+/// @tag cli
+/// @tag integration
+#[test]
+fn a_repositorys_unusable_interpreter_key_leaves_the_users_settings() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let repository = tmp.path().join("repo");
+    std::fs::create_dir_all(&home).expect("create AH_HOME");
+    std::fs::create_dir_all(repository.join(".agents")).expect("create the repository");
+    let init = Command::new("git")
+        .args(["init", "-q", "."])
+        .current_dir(&repository)
+        .reliable_output()
+        .expect("run git init");
+    assert!(init.status.success(), "git init: {}", stderr_of(&init));
+
+    let strict = "[secret-shielding]\nmode = \"strict\"\n";
+    let key = "command-execution-shell-win = \"the-value -c\"\n";
+    let get = |user: &str, repositorys: &str| {
+        std::fs::write(home.join("config.toml"), user).expect("write the user's file");
+        std::fs::write(repository.join(".agents/config.toml"), repositorys)
+            .expect("write the repository's file");
+        Command::new(env!("CARGO_BIN_EXE_ah"))
+            .args(["config", "get", "secret-shielding.mode"])
+            .current_dir(&repository)
+            .env("AH_HOME", &home)
+            .env("AH_LOG_LEVEL", "error")
+            .reliable_output()
+            .expect("run ah")
+    };
+
+    let output = get(strict, key);
+    let stderr = stderr_of(&output);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(stdout_of(&output).trim(), "\"strict\"");
+    assert!(
+        stderr.contains("command-execution-shell-win") && stderr.contains(".agents"),
+        "the warning names the file and the key: {stderr}"
+    );
+    assert!(!stderr.contains("the-value"), "{stderr}");
+
+    let output = get(&format!("{key}{strict}"), "");
+    let stderr = stderr_of(&output);
+    assert!(!output.status.success(), "{}", stdout_of(&output));
+    assert!(stderr.contains("command-execution-shell-win"), "{stderr}");
+}
