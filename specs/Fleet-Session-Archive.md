@@ -336,7 +336,10 @@ for each session file:
     recording, for imported sessions only, so that a native file that grew
     can append its new events (Goal 4). The standard append route refuses
     any append to a finalized recording with `409`, and finalizing again
-    re-indexes the session. Live sessions keep today's finalize semantics.
+    re-indexes the session. A live session's recording is finalized by
+    segment, one per run of the session
+    ([Auto-Daemonization.md § AHR streaming upstream](Auto-Daemonization.md#ahr-streaming-upstream)
+    item 3).
   - `origin_node` is the executor id of the importing machine: the one the
     server derives from the machine's device id (`ah_device_id::DeviceId`),
     as self-enrollment does (`device_scoped_executor_id`), or the executor
