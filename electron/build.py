@@ -330,7 +330,8 @@ def apply_patches(cfg: dict, root: Path, patch_dir: Path) -> str:
     patch_set = patch_set_hash(series)
     check_build_number(cfg, patch_set)
     if (repo / ".git" / "rebase-apply").exists():
-        run(["git", "-C", str(repo), "am", "--abort"])
+        # Like `git am`, its --abort writes a reflog entry and so needs an identity.
+        run(["git", *GIT_IDENTITY, "-C", str(repo), "am", "--abort"])
     # Start from the upstream commit every time, so a re-run applies the
     # series once and a removed patch is really gone.
     run(["git", "-C", str(repo), "checkout", "-q", "--force", "--detach", commit])
@@ -343,7 +344,7 @@ def apply_patches(cfg: dict, root: Path, patch_dir: Path) -> str:
         result = subprocess.run(["git", *GIT_IDENTITY, "-C", str(repo), "am", "--keep-cr", str(patch)],
                                 capture_output=True, text=True)
         if result.returncode != 0:
-            subprocess.run(["git", "-C", str(repo), "am", "--abort"], capture_output=True)
+            subprocess.run(["git", *GIT_IDENTITY, "-C", str(repo), "am", "--abort"], capture_output=True)
             sys.stderr.write(result.stdout + result.stderr)
             raise BuildError(f"{patch.name} does not apply on {cfg['electron']['tag']}; rebase it by hand "
                              "(build.toml's rebase policy), the build does not skip a patch")
