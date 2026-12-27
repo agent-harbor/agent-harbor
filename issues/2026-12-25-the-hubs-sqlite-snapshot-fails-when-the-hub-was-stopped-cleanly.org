@@ -1,0 +1,103 @@
+#+TITLE: The hub's SQLite snapshot fails when the hub was stopped cleanly
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 715daf468d
+  :area: crates/ah-cli/src/server/backup_database.rs, nix/nixos-modules/ah-fleet-hub.nix
+  :kind: bug
+  :severity: medium
+  :source: ah server backup-database run against a state directory it cannot write, 2026-12-25
+  :END:
+
+* Observed
+
+  =ah server backup-database= cannot copy a database in WAL mode when its
+  =-wal= and =-shm= files are gone and the command may not write the database's
+  directory. It exits 1 with "attempt to write a readonly database" (1544) and
+  leaves no output file.
+
+  SQLite removes both files when the last connection closes cleanly. The
+  database stays in WAL mode, so the next reader has to create them again, also
+  a read-only one ([[https://www.sqlite.org/wal.html#read_only_databases][Read-Only Databases]]).
+
+  =ah-hub-sqlite-backup.service= is such a reader: =ProtectSystem=strict=, write
+  access to the backups directory only, and =ReadOnlyPaths= on the database's
+  directory (=nix/nixos-modules/ah-fleet-hub.nix:1753-1756=). So its snapshot
+  fails while the hub is down after a clean stop. The unit fails visibly, and
+  the database and the older snapshots are not touched.
+
+  The timer has =Persistent = true= so that "a hub that was down at the top of
+  the hour snapshots on boot" (=ah-fleet-hub.nix:1768=). That run can meet the
+  same state:
+
+  - systemd starts the service as soon as the timer is active, when a run was
+    missed.
+  - Neither the timer nor the snapshot service is ordered after
+    =ah-fleet-hub.service=, which itself waits for =network-online.target=.
+
+  This order at boot is read from the units and from systemd.timer(5), not seen
+  on a machine.
+
+* Expected
+
+  A snapshot of a hub that is down either succeeds or is skipped with a message
+  that says why. The run after boot does not depend on which unit is faster.
+
+* Evidence
+
+  The command was run on a plaintext database in a directory of mode 0500, with
+  its log file elsewhere:
+
+  | How the writer ended              | Files beside the database | Result                                         |
+  |-----------------------------------+---------------------------+------------------------------------------------|
+  | closed                            | none                      | exit 1, "attempt to write a readonly database" |
+  | killed                            | =-wal= and =-shm=         | exit 0, the copy holds the row                 |
+  | killed, then =-shm= removed       | =-wal=                    | exit 1, "unable to open database file"         |
+  | closed, but the directory is 0700 | none                      | exit 0, the copy holds the row                 |
+
+  To see it, as a user other than root, in an empty directory:
+
+  #+begin_src sh
+  mkdir state out
+  sqlite3 state/daemon.sqlite 'PRAGMA journal_mode=wal; CREATE TABLE notes(body);'
+  chmod 0500 state
+  ah --log-file "$PWD/out/ah.log" server backup-database \
+    --db-path "$PWD/state/daemon.sqlite" --output "$PWD/out/copy.sqlite"
+  #+end_src
+
+  The writer here was a SQLite client, not the hub. Whether each regular stop of
+  the hub closes its last connection, and so removes the files, was not
+  checked.
+
+* Suggested direction
+
+  Two short fixes are not enough:
+
+  - Write access to the database's directory lets the reader create the files.
+    It also lets the snapshot unit change the live database and the daemon key's
+    file beside it, which the sandbox prevents today.
+  - =immutable=1= makes SQLite read without the files and without any lock. If
+    the hub starts during the copy, the copy can be wrong without an error
+    ([[https://www.sqlite.org/uri.html#uriimmutable][immutable]]). With a =-wal= file
+    present it leaves out what is only in that file.
+
+  Two directions that could work:
+
+  1. Take the snapshot while the hub holds the database open: order the snapshot
+     service after =ah-fleet-hub.service=, let it wait until the hub answers,
+     and skip with a message when the hub is not running. Changes since the
+     last snapshot before a stop are then copied only after the next start.
+  2. If a stopped hub must be copied too: use =immutable=1= only when there is
+     no =-wal= file and while holding a lock that keeps the hub from opening the
+     database until the copy is done.
+
+  Either way, a test runs the command after the last writer has closed, and
+  =ah-fleet-hub-volume-test= starts the snapshot unit with the hub stopped.
+
+* Related
+
+  - =crates/ah-cli/tests/server_backup_database_read_only_state.rs= keeps a
+    writer open during the copy, so it does not cover this case.
+  - [[file:2026-12-25-no-ci-job-runs-the-fleet-hub-vm-tests.org][No CI job runs the fleet hub's VM tests]]
