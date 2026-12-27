@@ -30,6 +30,9 @@
    :complexity: small
    :END:
 
+   [[file:Sandboxing/Key-Broker.milestones.org][Key-Broker]] KBR-M4 needs the types of the scope entry and the access request first. The
+   published schemas and their test stay open here.
+
 *** Deliverables
     - [X] The operator's rulings on decisions NS1 to NS7 are written into specs/Negotiated-Access-Standard.md (2026-12-01, relayed by fm-mgr).
     - [ ] JSON Schemas for the scope entry, the access request and its three answers, the held-request body and the tool declarations are published beside the spec.
@@ -53,6 +56,9 @@
    :depends_on: NM1
    :complexity: medium
    :END:
+
+   [[file:Sandboxing/Key-Broker.milestones.org][Key-Broker]] KBR-M4 starts the crate =negotiated-access= with the scope entry, the subset check
+   and the access request. The fixtures, the held-request client and the bindings stay open here.
 
 *** Deliverables
     - [ ] A Rust library `negotiated-access` with the wire types, the scope subset check, the access-request client and the held-request client, and a fixture broker.
