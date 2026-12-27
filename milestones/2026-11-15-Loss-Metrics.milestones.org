@@ -1530,7 +1530,7 @@
 
 ** LSM9: The loss counters and gauges tell the truth about weekly windows
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: LSM8
    :complexity: medium
    :requires: os.linux
