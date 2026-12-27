@@ -18,7 +18,8 @@ of nix-ci.yml into .github/workflows/install-script-distro-test.yml, which:
   (https://docs.github.com/en/actions/writing-workflows/choosing-when-your-workflow-runs/events-that-trigger-workflows#schedule);
 * can be dispatched by hand, with the distributions to test;
 * is a reusable workflow (`workflow_call`) that release.yml calls on a dry
-  run only;
+  run only, and public-channels-gate.yml after a release with the keyrings
+  required and the release's tag checked out;
 * has no push, pull_request or merge_group trigger.
 
 nix-ci.yml keeps no distro job and does not run distro-test.sh. The YAML is
@@ -86,10 +87,29 @@ def release_dry_run_calls_the_distro_test():
     )
 
 
+def the_check_after_a_release_requires_the_keyrings():
+    workflow = load(DISTRO)
+    keyring = workflow["on"]["workflow_call"]["inputs"].get("keyring")
+    assert keyring and keyring.get("default") == "auto", f"workflow_call needs a keyring input defaulting to auto: {keyring}"
+    runner = [job for job in workflow["jobs"].values() if f"{HARNESS} run" in steps_text(job)]
+    for job in runner:
+        step = next(step for step in job["steps"] if f"{HARNESS} run" in str(step.get("run", "")))
+        assert "inputs.keyring" in str(step.get("env", {}).get("DISTRO_TEST_KEYRING", "")), "the keyring input does not reach the harness"
+    gate = load("public-channels-gate.yml")["jobs"]
+    callers = [job for job in gate.values() if job.get("uses") == f"./.github/workflows/{DISTRO}"]
+    assert len(callers) == 1, f"public-channels-gate.yml calls {DISTRO} {len(callers)} times"
+    assert callers[0].get("with", {}).get("keyring") == "required", "after a release the keyrings must be required"
+    assert callers[0].get("with", {}).get("ref") == "refs/tags/${{ inputs.tag }}", "after a release the tag's script is tested"
+    assert "ref" in workflow["on"]["workflow_call"]["inputs"], "workflow_call has no ref input"
+    for job in runner:
+        checkout = next(step for step in job["steps"] if str(step.get("uses", "")).startswith("actions/checkout"))
+        assert "inputs.ref" in checkout.get("with", {}).get("ref", ""), "the ref input does not reach the checkout"
+
+
 def main() -> int:
     failed = 0
     for case in (distro_workflow_runs_nightly_dispatched_and_called_only, nix_ci_has_no_distro_job,
-                 release_dry_run_calls_the_distro_test):
+                 release_dry_run_calls_the_distro_test, the_check_after_a_release_requires_the_keyrings):
         try:
             case()
         except Exception:

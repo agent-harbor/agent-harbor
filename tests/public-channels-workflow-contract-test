@@ -142,7 +142,17 @@ check("inputs.republish_tag == ''" in key(header(rjobs["publish"]), "if"), "publ
 
 # ---- the reusable gate -----------------------------------------------------------
 gjobs = jobs_of(gate_wf)
-check(list(gjobs) == ["public-channels-gate"], f"the gate workflow has one job, got {list(gjobs)}")
+check(list(gjobs) == ["public-channels-gate", "distro-install-after-release"],
+      f"the gate workflow has the probe and the install test after it, got {list(gjobs)}")
+di = header(gjobs["distro-install-after-release"])
+dic = code(di)
+check("uses: ./.github/workflows/install-script-distro-test.yml" in dic, "the install test calls the distro workflow")
+check(re.findall(r"[a-z0-9-]+", key(code(di), "needs")) == ["public-channels-gate"], "the install test runs once the channels serve the release")
+check("keyring: required" in dic and "distros: all" in dic, "after a release every distribution is installed and the keyrings are required")
+check("secrets" not in dic, "the install test takes no secret")
+check(re.search(r"^    permissions:\n      contents: read\n", di, re.M), "the install test is read-only")
+check("!inputs.fixtures_dir" in key(di, "if"), "a fixtures dry run installs nothing")
+check("ref: refs/tags/${{ inputs.tag }}" in dic, "after a release the tag's install script is the one tested")
 gh_ = header(gjobs["public-channels-gate"])
 check(not re.search(r"^concurrency:", gate_wf, re.M) and not re.search(r"^    concurrency:", gh_, re.M),
       "the gate must hold no concurrency group (it would be shared with the caller's)")

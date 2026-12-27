@@ -16,6 +16,15 @@
 # would be shared with the caller's), and the job only reads public URLs and
 # the repository's scripts.
 #
+# Once every channel serves the release, `distro-install-after-release` runs
+# the install script on each distribution against the production repositories
+# (install-script-distro-test.yml) with keyring: required, so an APT or
+# DNF/YUM install whose repository keyring is not served fails the run instead
+# of being reported as not tested (specs/Packaging.md, Testing). It takes no
+# secret and only reads; it is skipped for a fixtures dry run. Its eleven
+# matrix jobs (up to 45 minutes each, on self-hosted runners) can keep the
+# release run open well past the probe's own bound, mostly waiting in line.
+#
 # `fixtures_dir` is an input of workflow_dispatch ONLY. It is deliberately not
 # a workflow_call input, so release.yml cannot be made to probe fixtures.
 
@@ -94,3 +103,21 @@ jobs:
             exec ./scripts/wait-for-public-channels.sh "${GATE_TAG}"
           fi
           exec nix develop --accept-flake-config -c ./scripts/wait-for-public-channels.sh "${GATE_TAG}"
+
+  # Skipped for a fixtures dry run: it probes recorded files, not the release.
+  distro-install-after-release:
+    name: Install script on each distribution (after the release)
+    needs: public-channels-gate
+    if: ${{ !inputs.fixtures_dir }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/install-script-distro-test.yml
+    with:
+      distros: all
+      keyring: required
+      # The tag's own install script, tested against the repositories that
+      # serve the tag. After a release that is the script deploy-install-script
+      # put live; a republish deploys none, so the live script stays the newest
+      # release's. Tags before v0.6.18 have no distribution test, so this job
+      # fails for a republish of one of them.
+      ref: refs/tags/${{ inputs.tag }}

@@ -20,7 +20,11 @@
 #   GitHub reads the schedule from the default branch's copy of this file, so
 #   the nightly run starts once this file is promoted to `stable`.
 # - workflow_dispatch: by hand, on the ref it is dispatched on.
-# - workflow_call: release.yml's dry run calls it on the release's commit.
+# - workflow_call: release.yml's dry run calls it on the release's commit, and
+#   public-channels-gate.yml after a release, with keyring: required (the
+#   production keyrings must then be served; distro-test.sh, DISTRO_TEST_KEYRING)
+#   and ref: the release's tag, whose install script users download (on a
+#   republish the caller's ref is the branch it was dispatched on).
 
 name: Install script distro test
 
@@ -41,6 +45,16 @@ on:
         type: string
         required: false
         default: 'all'
+      keyring:
+        description: 'auto: a production keyring not served yet reports its installs as NOT TESTED; required: it fails them'
+        type: string
+        required: false
+        default: 'auto'
+      ref:
+        description: "The ref whose install script is tested (default: the caller's commit)"
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -58,7 +72,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'schedule' && 'dev' || '' }}
+          ref: ${{ github.event_name == 'schedule' && 'dev' || inputs.ref || '' }}
 
       - name: Generate test matrix
         id: generate
@@ -83,11 +97,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'schedule' && 'dev' || '' }}
+          ref: ${{ github.event_name == 'schedule' && 'dev' || inputs.ref || '' }}
 
       - name: Test the install script on ${{ matrix.distro }}
         env:
           AH_TEST_LOG_DIR: ${{ runner.temp }}/install-script-distro-logs
+          # The harness refuses any value but auto and required.
+          DISTRO_TEST_KEYRING: ${{ inputs.keyring || 'auto' }}
         # The harness bundles the install script, which needs python3
         # (scripts/archive_keyring.py). These labels reach both NixOS runners
         # (nix, no python3) and the generic pool (no nix), so with-python3.sh
