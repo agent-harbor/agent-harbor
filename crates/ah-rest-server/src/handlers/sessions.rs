@@ -4930,6 +4930,15 @@ pub async fn create_session(
     // session placement"); one with no executor gateway refuses outright.
     let hosted = crate::hosted_placement::refuse_unavailable_execution(&state.config)?
         == crate::hosted_placement::SessionExecution::OrgExecutor;
+    // A placed session is not given a sandbox restriction its executor's
+    // launch does not carry (`hosted_placement`).
+    if hosted {
+        crate::hosted_placement::refuse_restrictions_a_placed_launch_drops(
+            request.sandbox.as_ref(),
+            crate::hosted_placement::PLACED_REQUEST_INSTEAD,
+        )
+        .map_err(ServerError::BadRequest)?;
+    }
     // Completion criteria are evaluated by this server's executor only
     // (Task-Completion-Criteria.md TCC-AREQ1, TCC-AREQ9).
     crate::completion_criteria::admit_completion_criteria(
@@ -7664,6 +7673,13 @@ async fn create_session_branch_from_request(
         // no tool allow-list (task creation refuses one for a hosted session):
         // refused here, before anything is forked on the executor.
         refuse_branching_an_allow_listed_session(&parent.session, &parent.session.agent, true)?;
+        // Nor any sandbox restriction the child is given a copy of: that
+        // launch carries none of it (`hosted_placement`).
+        crate::hosted_placement::refuse_restrictions_a_placed_launch_drops(
+            parent.session.sandbox.as_ref(),
+            crate::hosted_placement::PLACED_COPY_INSTEAD,
+        )
+        .map_err(ServerError::BadRequest)?;
         // A hosted branch runs on its parent's executor, forked there from the
         // parent's snapshot, which that executor holds.
         return create_hosted_session_branch(

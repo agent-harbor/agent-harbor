@@ -1843,6 +1843,16 @@ pub(crate) async fn create_task_from_body(
         request.sandbox = Some(sandbox);
     }
 
+    // A session placed on an enrolled executor is not given a sandbox
+    // restriction its launch does not carry (`hosted_placement`), judged as
+    // the request names it.
+    if hosted_byo_request {
+        crate::hosted_placement::refuse_restrictions_a_placed_launch_drops(
+            request.sandbox.as_ref(),
+            crate::hosted_placement::PLACED_REQUEST_INSTEAD,
+        )
+        .map_err(ServerError::BadRequest)?;
+    }
     if let Some(sandbox) = request.sandbox.take() {
         let capacity = state.sandbox_host_capacity.host_capacity();
         let sandbox = resolve_sandbox_defaults_for_host(sandbox, capacity);
@@ -6100,6 +6110,84 @@ mod tests {
     use super::*;
     use ah_domain_types::AgentSoftwareBuild;
     use std::io::Write;
+
+    /// A hosted deployment places every native task on an organization's own
+    /// executor: task creation refuses a restriction that launch drops,
+    /// naming the key, before the task is placed; the same task with the
+    /// server's own defaults is accepted.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_hosted_task_is_refused_a_restriction_its_launch_drops() {
+        let mut state =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies")
+                .into_state();
+        state.config.deployment_mode = DeploymentMode::MultiTenant;
+        state.config.platform.enabled = true;
+        state.config.platform.byo_executor_enabled = true;
+        sqlx::query(
+            "INSERT INTO orgs (id, name, slug, status) VALUES (?, 'Hosted', 'hosted-task', \
+             'active') ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(TenantContext::default().org_id().as_str())
+        .execute(state.db.pool())
+        .await
+        .expect("the organization");
+        let create = |sandbox: serde_json::Value| {
+            let body = serde_json::json!({
+                "prompt": "a hosted task",
+                "repo": { "mode": "none" },
+                "runtime": { "type": "local" },
+                "agents": [{
+                    "type": "claude",
+                    "version": "latest",
+                    "count": 1,
+                    "settings": { "model": "sonnet" },
+                }],
+                "output": { "format": "text", "flavor": "native" },
+                "sandbox": sandbox,
+            })
+            .to_string();
+            let state = state.clone();
+            async move {
+                create_task_from_body(
+                    state,
+                    TenantContext::default(),
+                    TeamContext::new(TenantContext::default(), None),
+                    crate::middleware::tenant::AuthenticatedTenantPrincipal::default(),
+                    body.as_bytes(),
+                    crate::admission::TaskLaunchOrigin::manual(None),
+                )
+                .await
+            }
+        };
+        for (sandbox, key) in [
+            (
+                serde_json::json!({"blacklist-paths": ["/srv/hidden"]}),
+                "sandbox.blacklist-paths",
+            ),
+            (
+                serde_json::json!({"read-only-workspace": true}),
+                "sandbox.read-only-workspace",
+            ),
+        ] {
+            match create(sandbox).await {
+                Err(ServerError::BadRequest(text)) => assert!(
+                    text.starts_with(key) && text.contains("enrolled executor"),
+                    "{key}: {text}"
+                ),
+                Err(other) => panic!("{key}: {other:?}"),
+                Ok(_) => panic!("{key}: a hosted task was created with it"),
+            }
+        }
+        if let Err(error) = create(serde_json::json!({"allow-network": false})).await {
+            assert!(
+                !error.to_string().contains("enrolled executor: the executor's launch"),
+                "{error:?}"
+            );
+        }
+    }
 
     struct TestLog {
         path: std::path::PathBuf,

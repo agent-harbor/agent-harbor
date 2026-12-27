@@ -11,6 +11,15 @@ view of the same history going forward.
 
 ### Changed
 
+- **A session placed on an enrolled executor is refused when its sandbox
+  asks for a restriction that launch does not carry.** A task, session,
+  sub-session, branch or continuation placed on an enrolled executor is
+  refused with `400`, naming the key, when its sandbox sets
+  `blacklist-paths`, `ro-paths`, `read-only-workspace`, `mode: "static"`,
+  `overlay-paths`, an `mmap-exec-policy` other than `allow`,
+  `mmap-exec-allowlist` or a `profile` other than `disabled`. Remove the
+  key, or run the task on a server that runs sessions itself. See
+  [the REST API](specs/REST-Service/API.md).
 - **`llm-api-proxy proxy` closes unused client connections.** The proxy
   closes a connection that has had no request it serves open for 120
   seconds, and one that sends no request within 10 seconds; streamed answers
