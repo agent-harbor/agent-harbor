@@ -1,0 +1,226 @@
+#+TITLE: Version 0.6.29 Release Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Land the release workflow change (REL-M1) and clear the release jobs that failed in dry run 50031836611 (REL-M2). Then name the commit to release, move the pin to it and start the dry run of REL-M5.
+  :last_updated: 2026-12-26
+  :current_milestone: REL-M1
+  :executive_summary: Plans 0.6.29, the first release on every channel after v0.6.17; v0.6.18 was never published and v0.6.19 reached the Linux package repositories only. It is cut from the tip of agents. The version bump has landed. Open are the release workflow change, the release jobs that failed in the last dry run, the tests that run only on macOS and Windows, and a green dry run of the commit to be tagged.
+  :status: active
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Publish 0.6.29 on every channel from one commit of agents that a green dry run has passed on.
+  :related_specs: [[file:../docs/contributors/how-to-prepare-a-release-milestones-file.md][How to Prepare a Release Milestones File]], [[file:../docs/Release-Checklist.md][Release Checklist]], [[file:../specs/Packaging.md][Packaging.md]]
+  :END:
+
+  =Cargo.toml= on =agents= is at 0.6.29 since 2026-12-15 (=a59037e8c0=). The
+  highest existing tag is =v0.6.19=, and the newest GitHub release is v0.6.17
+  (2026-11-08). v0.6.18 is a tag with no release: its run 47553558733
+  published nothing. v0.6.19 is on the Linux package repositories only: its
+  run 48330124163 uploaded them and ended in failure.
+
+  0.6.29 carries features and fixes; it is the first release cut from
+  the =agents= branch since 0.6.19. The version is a patch release by
+  the operator's decisions of 2026-12-14 to 2026-12-17, although the
+  guide's § 1 names 0.7.0 as the release after v0.6.17. 0.7.0 stays the
+  release that ships =ah= on Windows as a feature.
+
+  The release is cut from the tip of =agents=. The exact commit is named when
+  REL-M1 to REL-M3 are done. 0.7.0 has its own plan,
+  [[file:2026-11-23-Version-0.7.0-Release.milestones.org][Version 0.7.0]].
+  0.6.29 waits for no milestone of another plan, so this file has no
+  "Dependencies have landed" milestone.
+
+  Steps that every release repeats are in the guide, not in this file.
+
+* Milestones
+
+** REL-M1: The release workflow is the one for 0.6.29
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+   The dry run of REL-M5 waits for this change to =release.yml=.
+
+*** Deliverables
+    - [ ] The change to =release.yml= and its contract tests have landed on =agents=.
+
+*** Verification
+    - test_name: the contract tests of release.yml
+      description: They pass on the landed workflow.
+      status: pending
+
+** REL-M2: The release blockers are cleared
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+   The last dry run that built anything is 50031836611 (2026-12-17, commit
+   =348fbd6407=, cancelled after 10.9 hours). In it =build-macos= passed in
+   0.96 hours and =build-electron-linux-x64= in 5.4 hours.
+   The two later runs, 50248929983 and 50460505937 (commit =54a4867cc3=),
+   built nothing: no runner took their jobs. This milestone asks for known and
+   removed causes; REL-M5 proves that the jobs pass.
+
+*** Deliverables
+    - [ ] The cause of the =build-linux= failure is known and removed. In run 50031836611 the job failed after 2.3 hours with no failed step recorded; GitHub reports that the runner lost communication with the server.
+    - [ ] The install script test reports a distribution as "install not tested", and passes, when the install refuses for exactly one reason: the production repository serves no keyring file. In that run 7 of 11 distributions failed that way: AlmaLinux 9, Rocky Linux 9, Fedora 41, Ubuntu 24.04 and 22.04, CentOS Stream 9 and Debian 12. The script needs the file since 2026-12-11; production still serves v0.6.19, which has none, so only publishing 0.6.29 can make these installs work.
+    - [ ] Every job of =release.yml= that REL-M4 does not skip gets a runner, those of the workflows it calls included, from the branch of the dry run and from the tag =v0.6.29=. The workflows that REL-M6 starts on their own get runners too: =deploy-sites.yml= with =reusable-deploy-site.yml= from =live-docs=, and =install-script-distro-test.yml= from the branch it is dispatched on. Until then a run waits and builds nothing.
+    - [ ] =packaging/keys/=, [[file:../specs/Packaging.md][Packaging.md]] and =tests/archive_keyring_test.py= name the release key that the operator has approved; the date is recorded here. The key check reads the expected fingerprint from =packaging/keys/=.
+    - [ ] The installation page for 0.6.29 and the checklist's step for =live-docs= have landed (=tests/published_key_routes_test.py=).
+    - [ ] The tarballs of a dry run from =release/0.6.29= are named without the slash (=tests/release_tarball_names_contract.py=).
+    - [ ] The macOS app embeds its provisioning profiles and signs the FSKit extension with its distribution entitlements: [[file:../issues/2026-11-30-the-macos-release-build-skips-provisioning-profile-embedding-and-signs-the-fskit-extension-with-its-development-entitlements.org][the profile issue]]. This item is done when the fix and its check have landed; REL-M5 proves the built app.
+    - [ ] The package repositories and the other channels move together: [[file:../issues/2026-12-05-the-package-repositories-move-to-a-release-whose-macos-or-windows-leg-failed-so-publish-cannot-run.org][the repository issue]].
+    - [ ] The Linux signing key is the one that =packaging/keys/= names: [[file:../issues/2026-12-10-the-release-signing-key-must-move-to-the-agenix-sealed-key-with-a-transition-because-installed-hosts-trust-only-the-previous-key.org][the signing key issue]]. REL-M5 proves it.
+    - [ ] The fix for the macOS app's start has landed, with a step in =build-macos= that starts the signed app. macOS ends the app of v0.6.17 at launch, although its signature and notarization are accepted: it has two restricted entitlements and no provisioning profile. The release page tells users of that app to install 0.6.29 by hand, because an app that does not start can not update itself. REL-M5 proves the start.
+
+*** Verification
+    - test_name: the tests of the install script distro test
+      description: A refusal for the missing keyring file passes as "install not tested". A refusal for any other reason fails, and once the repository serves the file the install must succeed.
+      status: pending
+    - test_name: python3 tests/linux_repo_signing_contract.py, just test-build-signed-linux-repos
+      description: Before it signs, the step prints the expected and the found fingerprint, never the key. A key that =packaging/keys/= does not name is refused with the expected and the found fingerprint.
+      status: pending
+    - test_name: the app start step of build-macos, against the app of v0.6.17
+      description: Negative control. The step fails on the published v0.6.17 app, on a Mac with System Integrity Protection on. Run by hand, without the workflow.
+      status: pending
+    - test_name: the job log and the runner's records of run 50031836611
+      description: The cause of the =build-linux= failure and the change that removes it are recorded here.
+      status: pending
+    - test_name: the runs-on of release.yml and the workflows it calls, against the runners
+      description: Each job that is not skipped gets a runner, from the branch and from the tag.
+      status: pending
+    - test_name: the test of the profile and entitlements check in build-macos
+      description: The check has landed in =build-macos=, after the app is signed. It fails on a bundle without its profile and on an extension without its distribution entitlements.
+      status: pending
+    - test_name: a contract test on build-and-upload-repos
+      description: The job does not run when build-macos or build-windows-x64 failed. The linked issue asks for this test; its fix names it.
+      status: pending
+
+** REL-M3: The tests that run only on macOS and only on Windows pass
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :requires: os.macos os.windows
+   :END:
+
+   No Linux run compiles these tests. At =6fa8380aa2= they are 487 tests for
+   macOS and 1027 for Windows.
+
+*** Deliverables
+    - [ ] The macOS-only tests pass on an Apple silicon Mac.
+    - [ ] The Windows-only tests pass on Windows x64.
+
+*** Verification
+    - test_name: just test-rust -E <the macOS-only tests> (macOS)
+      description: Every selected test passes and none is skipped. Record the commit and the number of tests.
+      status: pending
+    - test_name: just test-rust -E <the Windows-only tests> (Windows x64)
+      description: The same for Windows.
+      status: pending
+
+** REL-M4: The version and the pins name the release
+   :PROPERTIES:
+   :status: planned
+   :depends_on: REL-M1 REL-M2 REL-M3
+   :END:
+
+*** Deliverables
+    - [ ] The commit to release is named, and =pin/0.6.29= moves to it. The pin is at =54a4867cc3=, 662 commits behind =6fa8380aa2=.
+    - [ ] The platform pin at that commit is the one to release; the guide's step 5.3 gives the order if it still moves.
+    - [ ] The repository variable =RELEASE_SKIP_LINUX_ARM64= is =true= (set on 2026-12-26).
+
+*** Verification
+    - test_name: just show-version
+      description: Prints 0.6.29 on the commit to release.
+      status: pending
+    - test_name: scripts/check-release-ref-ancestry.sh
+      description: The commit to release is an ancestor of a branch in release-refs.toml. Run it on the commit; the dry run repeats it.
+      status: pending
+    - test_name: git rev-parse origin/pin/0.6.29 and git ls-tree <commit> platform
+      description: The first prints the commit to release, the second the platform commit recorded here. Record both.
+      status: pending
+    - test_name: gh variable get RELEASE_SKIP_LINUX_ARM64 --repo agent-harbor/agent-harbor
+      description: Prints true.
+      status: pending
+
+*** Deviations
+    - *No bump.* The bump to 0.6.29 landed on 2026-12-15 (=a59037e8c0=), so the guide's step 5.3 applies only if the platform pin moves. The bump changed neither =Info.plist=, as every bump since 0.6.1 ([[file:../issues/2026-11-12-bump-version-sh-rewrites-the-macos-info-plists-that-release-bumps-leave-out.org][the Info.plist issue]] stays open). If the pin moves, record here which order passed the hooks ([[file:../issues/2026-11-12-a-release-bump-that-moves-the-platform-pin-has-no-documented-order-that-passes-the-hooks-and-just-repin-webui-deps.org][the platform pin issue]]).
+    - *No Linux arm64.* 0.6.29 ships without the Linux arm64 packages, by the variable that =release.yml= reads since =7c3c6d5d6=. In run 50031836611 both arm64 jobs waited 10.9 hours for a runner.
+
+** REL-M5: Green release dry run (acceptance gate)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: REL-M4
+   :END:
+
+   Known risk: "Set up the Reprobuild dev environment" on Windows x64 has a
+   limit of 180 minutes. In run 50031836611 it had taken 1 hour 50 minutes
+   when the run was cancelled. This dry run shows whether it finishes.
+
+*** Deliverables
+    - [ ] Follow the checklist's "Dry-Run Mode" on the REL-M4 commit. Record its full SHA first: the landed, signed commit at the tip of the branch the run starts from; record the branch too. Nothing lands on that branch until the run has started.
+    - [ ] There are up to three starts, void runs included, each by the checklist; each repeat records the reason of the failure before it, and more need a new decision. The run starts from =agents= or from =release/0.6.29=, a branch created at the REL-M4 commit, which is on =agents=. A repeat with a new commit completes REL-M4 again. Each run's =head_sha= is compared with the recorded SHA; if they differ, the run is void.
+    - [ ] In the Verification entry, record the run ID and the result of each job (the guide's step 5.4).
+    - [ ] Close [[file:../issues/2026-12-14-ah-cli-does-not-compile-for-macos-or-windows-since-the-sandbox-run-resolves-tmpfs-size-everywhere.org][the macOS and Windows compile issue]] once both builds pass; its fix is =dff4438d3=.
+
+*** Verification
+    - test_name: gh run view <run id> --json headSha,event,headBranch
+      description: For each start: the SHA is the recorded one, the event is =workflow_dispatch= and the branch is the recorded one.
+      status: pending
+    - test_name: release.yml (dry_run) — all jobs
+      description: Every job of the dry run that is not skipped passes, except those the Deviations name. Both Linux arm64 jobs show as skipped.
+      status: pending
+    - test_name: release.yml (dry_run) :: Install script on each distribution
+      description: Every distribution passes or reports "install not tested". The seven the Deviations name are the only ones that may report it.
+      status: pending
+    - test_name: release.yml (dry_run) :: verify-linux-repo-signing
+      description: Blocker for the tag. The release job holds the key that =packaging/keys/= names: the key signs the APT and YUM repositories, and =agent-harbor= installs from both. Record the run ID.
+      status: pending
+    - test_name: release.yml (dry_run) :: the profile and entitlements check of build-macos
+      description: The app and the FSKit extension of the built DMG contain their profiles, and the extension carries its distribution entitlements.
+      status: pending
+    - test_name: release.yml (dry_run) :: the app start step of build-macos
+      description: Blocker for the tag. The signed app starts on a Mac with System Integrity Protection on and stays up, and so does its renderer. A dry run's app is not notarized, so this does not cover Gatekeeper's check of a downloaded app.
+      status: pending
+
+*** Deviations
+    - *Windows arm64 may fail.* =release.yml= calls =build-windows-arm64= best effort, and =publish= does not need it to succeed. The job [[file:../issues/2026-11-22-the-windows-arm64-release-job-has-no-aarch64-rust-standard-library.org][has no aarch64 Rust standard library]]; in run 50031836611 it was cancelled after 10 hours in its setup step.
+    - *Seven distributions are not install-tested before publication.* AlmaLinux 9, Rocky Linux 9, Fedora 41, Ubuntu 24.04 and 22.04, CentOS Stream 9 and Debian 12 report "install not tested", for the reason REL-M2 gives. They must pass right after publishing (REL-M6).
+    - *The dry run is the musl check.* [[file:../issues/2026-12-07-no-gate-compiles-the-workspace-for-musl-so-a-glibc-only-libc-api-reaches-agents-and-breaks-every-linux-release.org][No gate compiles the workspace for musl]]; for this release the static build in =build-linux= is enough.
+
+** REL-M6: Tag v0.6.29 and publish
+   :PROPERTIES:
+   :status: planned
+   :depends_on: REL-M5
+   :END:
+
+*** Deliverables
+    - [ ] Run the guide's step 5.5. =public-channels-gate= passes, and so do the post-release checks of every channel.
+    - [ ] When the package repositories are published, the docs site is published from the release commit by the checklist's step for =live-docs=: its installation page names the key and the files that 0.6.29 serves. Before that, the page would name files that do not exist yet.
+    - [ ] The GitHub release page names the breaking changes with what a user does instead, from [[file:../CHANGELOG.md][CHANGELOG.md]]. The text GitHub generates does not have them, so it is added by hand.
+    - [ ] Close [[file:../issues/2026-12-05-v0-6-18-is-published-on-the-linux-repositories-only-a-deliberate-pkg-areq3-exception.org][the exception for v0.6.19]]: every channel serves the same release.
+    - [ ] Right after publishing, the install script test installs 0.6.29 on the seven distributions that REL-M5's Deviations name. A failure there is a failed release: follow the checklist's "Rollback Procedure", which for the package repositories can mean a new version, 0.6.30.
+    - [ ] Close [[file:../issues/2026-12-10-the-release-signing-key-must-move-to-the-agenix-sealed-key-with-a-transition-because-installed-hosts-trust-only-the-previous-key.org][the signing key issue]].
+    - [ ] Set =RELEASE_SKIP_LINUX_ARM64= back, so that the next release builds Linux arm64 again.
+
+*** Verification
+    - test_name: release.yml (tag v0.6.29) :: public-channels-gate
+      description: The gate job of the release run passes. Record the run ID and the results of the post-release checks.
+      status: pending
+    - test_name: Install script distro test, dispatched after publication
+      description: The seven distributions that REL-M5's Deviations name install the published 0.6.29 packages. None reports "install not tested".
+      status: pending
+    - test_name: gh variable get RELEASE_SKIP_LINUX_ARM64 --repo agent-harbor/agent-harbor, after the release
+      description: The variable is unset or not true.
+      status: pending
+    - test_name: the APT and DNF steps of the published installation page, on a clean Debian and a clean Fedora
+      description: Agent Harbor 0.6.29 installs with the page's own commands, and the page's fingerprint is that of the served keyring.
+      status: pending
+    - test_name: gh release view v0.6.29 --json body
+      description: The text has every entry of the changelog's "Breaking changes since 0.6.17", and tells users of the v0.6.17 macOS app to install 0.6.29 by hand.
+      status: pending
