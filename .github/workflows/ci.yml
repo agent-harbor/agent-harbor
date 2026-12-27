@@ -405,6 +405,9 @@ jobs:
       - name: Verify notify keeps its FSEvents backend on macOS
         run: just test-notify-macos-backend-contract
 
+      - name: Verify the macOS CLI launcher finds the bundled ah through links
+        run: just test-macos-launcher-links
+
       - name: Verify the macOS release bundles the prebuilt codex and sets a time limit
         run: just test-macos-release-codex-contract
 

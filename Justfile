@@ -5825,6 +5825,11 @@ test-webui-sw-notes-bundle:
 test-notify-macos-backend-contract:
     @bash "{{root-dir}}/tests/notify-macos-backend-contract"
 
+# The macOS CLI launcher (cli/ah-launcher) finds the bundled `ah` when started
+# through symbolic links, as the Homebrew cask links it; runs on Linux and macOS.
+test-macos-launcher-links:
+    @python3 "{{root-dir}}/tests/macos_launcher_links_test.py"
+
 # Pin the memory budget of the three Linux arm64 release jobs (one compiler at a time).
 test-arm64-release-parallelism-contract:
     @python3 "{{root-dir}}/tests/arm64_release_parallelism_contract.py"
