@@ -91,7 +91,10 @@ Skills provide specialized procedural workflows and capability instructions that
 | `skills/Logo-Design.md`                           | Graphic Design          | Vector logo creation, typography selection, palette harmonization, and SVG asset generation.                                                                                 |
 | `skills/Marketing-Operations.md`                  | Marketing Campaigns     | Content calendar management, launch announcement drafting, and marketing funnel optimization.                                                                                |
 | `skills/Onboard-Project-VM.md`                    | Infrastructure          | Automated VM bootstrapping, dependency toolchain installation, and isolated build configuration.                                                                             |
+| [Patent Prior Art Research]                       | Patent Research         | Prior-art searches, evidence-backed claim charts, and independent review of search coverage.                                                                                 |
 | `skills/Website-Prototyping.md`                   | Web Frontend            | Rapid static and interactive web page prototyping with HTML, Tailwind CSS, and lightweight scripts.                                                                          |
+
+[Patent Prior Art Research]: ../../ah-lib/skills/Patent-Prior-Art-Research.md
 
 ### Topic pages of `Agentic-Development-With-Agent-Harbor.md` (`skills/agentic-development/`)
 
