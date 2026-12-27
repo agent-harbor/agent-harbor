@@ -170,6 +170,11 @@ launch waits for the relaunched `ah`'s exit before it kills the scope, so that
 this removal can finish
 ([Task-Resource-Management.md § Processes](../Task-Resource-Management.md)).
 
+An agent launch removes its worktree only if the worktree holds no change; one
+that does stays, and the launch names it
+([FS-Snapshots-Overview.md § Operational Notes](FS-Snapshots-Overview.md#a-launchs-working-copy-with-changes-stays)).
+☐ _Decided 2026-12-27 by the principles council; not implemented yet._
+
 Both launchers arm the same guard as soon as the worktree is prepared: it
 removes the worktree when the launch returns before the path that runs the
 command removed it, and registers it for the stop path. `ah sandbox` on Linux
