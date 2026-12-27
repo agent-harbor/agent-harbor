@@ -209,6 +209,11 @@ fn local_config_path() -> PathBuf {
 /// `None` when the file or the key is absent. A value that is not a list of
 /// strings is an error naming the key and the file.
 fn read_default_set_from(path: &Path) -> Result<Option<Vec<String>>, ServerError> {
+    // With no home directory there is no user file (and reading its path fails
+    // with "not a directory"), so the key is absent.
+    if config_core::paths::is_no_home_user_config(path) {
+        return Ok(None);
+    }
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -902,5 +907,35 @@ mod tests {
         );
         assert_eq!(voice_preferences.always_on_enabled, Some(false));
         assert!(voice_preferences.tts_engine_id.is_none());
+    }
+
+    /// With no home directory a local server has no user configuration file,
+    /// so its default auto-answer set is absent, not an error.
+    #[test]
+    #[serial_test::serial(env)]
+    fn without_a_home_a_local_server_has_no_default_set() {
+        // Nextest runs each test in its own process, and this one is
+        // `serial(env)`, so the removals reach no other test.
+        for name in [
+            "HOME",
+            "USERPROFILE",
+            "XDG_CONFIG_HOME",
+            "APPDATA",
+            "AH_HOME",
+            "AH_USER_CONFIG_LOCATION",
+        ] {
+            std::env::remove_var(name);
+        }
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = config_core::paths::resolve_user_config_path(&dir.path().join("system.toml"));
+        assert!(
+            config_core::paths::is_no_home_user_config(&path),
+            "{}",
+            path.display()
+        );
+        assert!(
+            matches!(read_default_set_from(&path), Ok(None)),
+            "without a home the default set is absent"
+        );
     }
 }

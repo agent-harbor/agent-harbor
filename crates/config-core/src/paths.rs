@@ -221,13 +221,11 @@ pub fn resolve_user_config_path(system_path: &Path) -> PathBuf {
 pub fn resolve_user_config_path_with_reason(
     system_path: &Path,
 ) -> (PathBuf, UserConfigLocationReason) {
-    if let Ok(ah_home) = std::env::var("AH_HOME") {
-        if !ah_home.is_empty() {
-            return (
-                PathBuf::from(ah_home).join("config.toml"),
-                UserConfigLocationReason::AhHome,
-            );
-        }
+    if let Some(ah_home) = non_empty_var("AH_HOME") {
+        return (
+            PathBuf::from(ah_home).join("config.toml"),
+            UserConfigLocationReason::AhHome,
+        );
     }
     let non_empty = |value: String| {
         let trimmed = value.trim().to_string();
@@ -269,10 +267,14 @@ pub fn resolve_user_config_path_with_reason(
 /// discovery runs before logging is configured (the reason
 /// [`crate::warn_about_unloaded_layers`] gives too).
 fn warn_rejected_location_once(reason: &UserConfigLocationReason) {
+    warn_once(format!("warning: user configuration file: {reason}"));
+}
+
+/// Write `message` on standard error once per process.
+fn warn_once(message: String) {
     use std::io::Write as _;
     static REPORTED: std::sync::Mutex<Option<std::collections::BTreeSet<String>>> =
         std::sync::Mutex::new(None);
-    let message = format!("warning: user configuration file: {reason}");
     let fresh = {
         // A poisoned lock must not silence the diagnostic.
         let mut guard = match REPORTED.lock() {
@@ -328,7 +330,7 @@ fn resolve_location_value(value: &str) -> Option<PathBuf> {
         "xdg" => Some(xdg_user_config_path()),
         other => {
             if let Some(rest) = other.strip_prefix("~/").filter(|rest| !rest.is_empty()) {
-                home_dir().map(|home| PathBuf::from(home).join(rest))
+                home_dir().map(|home| home.join(rest))
             } else {
                 let path = PathBuf::from(other);
                 // Relative paths are rejected per the spec; only an absolute
@@ -498,24 +500,81 @@ fn read_system_user_config_location(system_path: &Path) -> Option<String> {
     value.get("user-config-location")?.as_str().map(str::to_string)
 }
 
-/// The home directory, from `HOME` (Unix) or `USERPROFILE` (Windows).
-fn home_dir() -> Option<String> {
-    std::env::var("HOME").ok().or_else(|| std::env::var("USERPROFILE").ok())
+/// The environment variable `name` as its bytes, a value that is not UTF-8
+/// included (a path is bytes on Unix); an empty value counts as unset. The
+/// user configuration's location is computed from these, so a value that is
+/// not UTF-8 never sends it elsewhere (`specs/Configuration.md` § Locations).
+fn non_empty_var(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name).filter(|value| !value.is_empty())
 }
 
-/// `$XDG_CONFIG_HOME/agent-harbor/config.toml` when `XDG_CONFIG_HOME` is set,
-/// otherwise `$HOME/.config/agent-harbor/config.toml` — on **every** OS. This
-/// is the `"xdg"` value of `user-config-location`.
-pub fn xdg_user_config_path() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("agent-harbor").join("config.toml");
-        }
+/// The home directory, from `HOME` (Unix), else `USERPROFILE` (Windows).
+fn home_dir() -> Option<PathBuf> {
+    non_empty_var("HOME")
+        .or_else(|| non_empty_var("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+/// `XDG_CONFIG_HOME`, only when it is an absolute path: the XDG Base Directory
+/// Specification has a relative one ignored
+/// (<https://specifications.freedesktop.org/basedir-spec/latest/#variables>),
+/// and a relative path would name a file under the working directory.
+fn xdg_config_home() -> Option<PathBuf> {
+    non_empty_var("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+/// The user configuration file when no home directory is known: a path no
+/// account can create (below a device, not a folder), so the user layer is
+/// empty and a writer to the user scope fails, never a file in a shared folder
+/// such as `/tmp` or the root of a drive. [`is_no_home_user_config`] names it.
+#[cfg(windows)]
+const NO_HOME_USER_CONFIG: &str = r"\\.\NUL\agent-harbor-no-home-directory\config.toml";
+#[cfg(not(windows))]
+const NO_HOME_USER_CONFIG: &str = "/dev/null/agent-harbor-no-home-directory/config.toml";
+
+/// Whether `path` is the user configuration file of a process with no home
+/// directory ([`NO_HOME_USER_CONFIG`]). There is no such file: a reader treats
+/// it as absent and a writer refuses it with [`NO_HOME_WRITE_REFUSAL`]. Opening
+/// it fails with "not a directory", which must not count as absent in general,
+/// because there it means a broken path; this is the one path where it does.
+pub fn is_no_home_user_config(path: &Path) -> bool {
+    path == Path::new(NO_HOME_USER_CONFIG)
+}
+
+/// Why a write to the user configuration file of a process with no home
+/// directory fails.
+pub const NO_HOME_WRITE_REFUSAL: &str =
+    "cannot write the user configuration file: no home directory is known (HOME is not set)";
+
+/// [`NO_HOME_USER_CONFIG`], said once on standard error (path discovery runs
+/// before logging is configured).
+fn no_home_user_config() -> PathBuf {
+    warn_once(
+        "warning: user configuration file: there is none, because no home directory is known \
+         (HOME is not set); set HOME to use one"
+            .to_string(),
+    );
+    PathBuf::from(NO_HOME_USER_CONFIG)
+}
+
+/// `<home>/<parts…>`, or [`no_home_user_config`] when no home directory is known.
+fn under_home(parts: &[&str]) -> PathBuf {
+    match home_dir() {
+        Some(home) => parts.iter().fold(home, |path, part| path.join(part)),
+        None => no_home_user_config(),
     }
-    PathBuf::from(home_dir().unwrap_or_else(|| "/tmp".into()))
-        .join(".config")
-        .join("agent-harbor")
-        .join("config.toml")
+}
+
+/// `$XDG_CONFIG_HOME/agent-harbor/config.toml` when `XDG_CONFIG_HOME` is set
+/// to an absolute path, otherwise `$HOME/.config/agent-harbor/config.toml` — on
+/// **every** OS. This is the `"xdg"` value of `user-config-location`.
+pub fn xdg_user_config_path() -> PathBuf {
+    match xdg_config_home() {
+        Some(xdg) => xdg.join("agent-harbor").join("config.toml"),
+        None => under_home(&[".config", "agent-harbor", "config.toml"]),
+    }
 }
 
 /// Get system configuration path based on platform
@@ -542,40 +601,28 @@ fn get_system_config_path() -> PathBuf {
 /// entirely), so it is intentionally not consulted here.
 pub fn platform_user_config_path() -> PathBuf {
     if cfg!(target_os = "linux") {
-        std::env::var("XDG_CONFIG_HOME")
-            .map(|p| PathBuf::from(p).join("agent-harbor").join("config.toml"))
-            .unwrap_or_else(|_| {
-                PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
-                    .join(".config")
-                    .join("agent-harbor")
-                    .join("config.toml")
-            })
+        xdg_user_config_path()
     } else if cfg!(target_os = "macos") {
-        PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
-            .join("Library")
-            .join("Application Support")
-            .join("agent-harbor")
-            .join("config.toml")
+        under_home(&[
+            "Library",
+            "Application Support",
+            "agent-harbor",
+            "config.toml",
+        ])
     } else if cfg!(target_os = "windows") {
         // On Windows, ~/.config takes precedence over %APPDATA% when both exist
-        let home_config = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "C:\\".into()))
-            .join(".config")
-            .join("agent-harbor")
-            .join("config.toml");
-
+        let home_config = under_home(&[".config", "agent-harbor", "config.toml"]);
         if home_config.exists() {
             home_config
         } else {
-            PathBuf::from(std::env::var("APPDATA").unwrap_or_else(|_| "C:\\".into()))
-                .join("agent-harbor")
-                .join("config.toml")
+            match non_empty_var("APPDATA") {
+                Some(appdata) => PathBuf::from(appdata).join("agent-harbor").join("config.toml"),
+                None => no_home_user_config(),
+            }
         }
     } else {
         // Fallback for other platforms
-        PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
-            .join(".config")
-            .join("agent-harbor")
-            .join("config.toml")
+        under_home(&[".config", "agent-harbor", "config.toml"])
     }
 }
 
@@ -959,6 +1006,102 @@ mod user_config_location_tests {
             std::fs::write(&explicit, "ui = \"tui\"\n").unwrap();
             std::os::unix::fs::symlink(&explicit, &platform).unwrap();
             assert_eq!(stranded_platform_user_config(&resolved, &reason), None);
+        }
+    }
+
+    /// The location's variables are used as their bytes: a `HOME`, an
+    /// `XDG_CONFIG_HOME` or an `AH_HOME` that is not UTF-8 names the file
+    /// under it (`specs/Configuration.md` § Locations).
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_location_variable_that_is_not_utf8_is_used_as_its_bytes() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let _env = crate::test_env::EnvSnapshot::take();
+        let (dir, system, _env) = location_fixture(None);
+        let not_utf8 = |name: &str| {
+            let mut bytes = dir.path().join(name).into_os_string().into_vec();
+            bytes.push(0xFF);
+            PathBuf::from(std::ffi::OsString::from_vec(bytes))
+        };
+        let home = not_utf8("home");
+        std::env::set_var("HOME", &home);
+        std::env::remove_var("XDG_CONFIG_HOME");
+        assert_eq!(
+            xdg_user_config_path(),
+            home.join(".config").join("agent-harbor").join("config.toml"),
+            "a HOME that is not UTF-8 is used as its bytes"
+        );
+        assert!(
+            platform_user_config_path().starts_with(&home),
+            "the platform file is under HOME"
+        );
+        let xdg = not_utf8("xdg");
+        std::env::set_var("XDG_CONFIG_HOME", &xdg);
+        assert_eq!(
+            xdg_user_config_path(),
+            xdg.join("agent-harbor").join("config.toml"),
+            "an XDG_CONFIG_HOME that is not UTF-8 is used as its bytes"
+        );
+        let ah_home = not_utf8("ah-home");
+        std::env::set_var("AH_HOME", &ah_home);
+        assert_eq!(
+            resolve_user_config_path_with_reason(&system),
+            (
+                ah_home.join("config.toml"),
+                UserConfigLocationReason::AhHome
+            ),
+            "an AH_HOME that is not UTF-8 is used as its bytes"
+        );
+    }
+
+    /// With no home directory known, the user file is in no shared folder:
+    /// it is a path no account can create, never one under `/tmp` or the
+    /// temporary directory.
+    #[test]
+    #[serial_test::serial(env)]
+    fn without_a_home_the_user_file_is_in_no_shared_folder() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let (_dir, _system, _env) = location_fixture(None);
+        for name in ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "APPDATA"] {
+            std::env::remove_var(name);
+        }
+        for path in [platform_user_config_path(), xdg_user_config_path()] {
+            assert_eq!(
+                path,
+                PathBuf::from(NO_HOME_USER_CONFIG),
+                "with no home the user file is in no shared folder"
+            );
+            assert!(!path.starts_with("/tmp"), "{}", path.display());
+            assert!(
+                !path.starts_with(std::env::temp_dir()),
+                "{}",
+                path.display()
+            );
+            assert!(!path.exists(), "{}", path.display());
+        }
+    }
+
+    /// `XDG_CONFIG_HOME` counts only when it is an absolute path: an empty or
+    /// a relative one is ignored and the file is under `HOME`, never under the
+    /// working directory.
+    #[test]
+    #[serial_test::serial(env)]
+    fn xdg_config_home_counts_only_when_it_is_absolute() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let (dir, _system, _env) = location_fixture(None);
+        let expected =
+            dir.path().join("home").join(".config").join("agent-harbor").join("config.toml");
+        for xdg in ["agent-harbor-relative", ""] {
+            std::env::set_var("XDG_CONFIG_HOME", xdg);
+            assert_eq!(
+                xdg_user_config_path(),
+                expected,
+                "an XDG_CONFIG_HOME of {xdg:?} is ignored"
+            );
+            if cfg!(target_os = "linux") {
+                assert_eq!(platform_user_config_path(), expected, "{xdg:?}");
+            }
         }
     }
 }
