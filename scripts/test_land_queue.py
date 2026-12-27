@@ -22,9 +22,10 @@ choose its verdict, its delay and its diagnostics to drive ordering, races,
 attribution and timeouts. The recording gate fails a tree with a file
 containing ``LINT`` (printing a rustc-style ``--> path:1:1``), fails the
 combination of ``a.flag`` and ``b.flag`` at ``core.rs`` (an interaction
-neither candidate's files show), can sleep, and logs every tree it saw with
-its verdict. That log is how every test asserts the policy's guarantee:
-each tip ``agents`` ever pointed to is a tree the gate passed.
+neither candidate's files show), can sleep or wait for the test, and logs
+every tree it saw with its verdict. That log is how every test asserts the
+policy's guarantee: each tip ``agents`` ever pointed to is a tree the gate
+passed.
 
 ``RealGateTests`` drop the stand-in. They run the repository's real
 ``clippy-workspace`` hook (``scripts/hooks/clippy-push-gate.py`` and cargo
@@ -40,6 +41,12 @@ reverse dependencies, not by touched files:
 * a registered branch pushed through the real hook under rule 0, from a
   worktree sharing the queue's pass cache, records no pass, so the queue's
   rule 2 takes the landed tip, never the candidate, as the passed side.
+
+**The queue's clock, in two tests of the hold.** A hold's cap is half an hour,
+which no test can wait for, and scaled down to seconds the result depended on
+the host's load. ``ScriptedTime`` replaces the ``time`` module inside
+``land_queue`` for them, so that the default times run in full, however slow
+the host is.
 
 **A second stand-in: GitHub's API.** ``GitHubAppTests`` serve the
 installation-token endpoint from a local HTTP server, because a test cannot
@@ -94,6 +101,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from typing import Callable
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -239,6 +247,12 @@ if delay.exists():
         time.sleep(0.25)
         with open(CONTROL / "holds.log", "a") as log:
             log.write(f"during {{time.time():.1f}} - {{holds()}}\n")
+# A gate that lasts until the test ends it (ScriptedTime), however slow the host is.
+gate_wait = CONTROL / "wait"
+if gate_wait.exists():
+    (CONTROL / "waiting").write_text("")
+    while gate_wait.exists():
+        time.sleep(0.05)
 # A refusal by the reproducibility check of the queue's own workspace, after
 # every gate hook passed: what ``repro check --mode=pre-push`` prints.
 own = CONTROL / "refuse-own"
@@ -489,6 +503,62 @@ class Harness:
         import tomllib
 
         return tomllib.loads(path.read_text())
+
+
+class ScriptedTime:
+    """Stands in for the ``time`` module inside ``land_queue`` while a gate runs.
+
+    The hold's lifetime, renewals, cap and gap are minutes. Run in real time
+    they had to be scaled down to seconds, where a loaded host's slow pushes
+    count as much as the times under test. Here the queue keeps its default
+    times. The gate waits on ``control/wait`` instead of sleeping, and while it
+    waits each pass of the gate loop moves the clock by ``TICK``, however long
+    the pass really took. The gate ends once ``gate_seconds`` have passed on
+    this clock. While it starts and while its push ends the clock stands still.
+    Everything else (git, the hook, the refs on the remote) is real.
+
+    ``samples`` holds, for each pass, the seconds since the gate began and the
+    hold refs then on the remote.
+    """
+
+    TICK = 20.0
+
+    def __init__(self, control: Path, holds: Callable[[], list[str]]) -> None:
+        self.now = float(int(time.time()))
+        self.control, self.holds = control, holds
+        self.queue: lq.Queue | None = None
+        self.gate_seconds = 0.0
+        self.samples: list[tuple[float, list[str]]] = []
+
+    def __getattr__(self, name: str):
+        return getattr(time, name)  # strftime and the like
+
+    def time(self) -> float:
+        return self.now
+
+    monotonic = time
+
+    def start_gate(self, queue: lq.Queue, seconds: float) -> None:
+        """Makes ``queue``'s next gate last ``seconds`` on this clock."""
+
+        self.queue, self.gate_seconds, self.began, self.samples = queue, seconds, self.now, []
+        (self.control / "waiting").unlink(missing_ok=True)
+        (self.control / "wait").write_text("")
+
+    def sleep(self, seconds: float) -> None:
+        if self.queue is None or self.queue.gate_process is None:
+            # A wait outside the gate loop has a deadline on this clock.
+            self.now += seconds
+            time.sleep(min(seconds, 0.05))
+        elif not ((self.control / "wait").exists() and (self.control / "waiting").exists()):
+            time.sleep(0.02)  # the gate is starting or ending; the loop ends with its process
+        else:
+            elapsed = self.now - self.began
+            self.samples.append((elapsed, self.holds()))
+            if elapsed >= self.gate_seconds:
+                (self.control / "wait").unlink()
+            else:
+                self.now += self.TICK
 
 
 class QueueTests(Harness, unittest.TestCase):
@@ -1699,28 +1769,54 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertEqual(self.holds_now(), [])
         self.assertEqual(q.metrics["landing_holds_total"], 2, "one hold per gate run")
 
+    def scripted_time(self) -> ScriptedTime:
+        """Puts the queue on a :class:`ScriptedTime` until the test ends."""
+
+        scripted = ScriptedTime(self.control, self.holds_now)
+        patcher = mock.patch.object(lq, "time", scripted)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return scripted
+
+    def assertHeldUntil(self, cap: float, q: lq.Queue, samples: list[tuple[float, list[str]]], began: float) -> None:
+        """One live hold at every pass before ``cap`` seconds, none that counts after; ``began`` is the gate's start.
+
+        The queue notices the cap at its next renewal. Until then the ref may
+        still be there, but it has lapsed, so the hook lets everyone push.
+        """
+
+        self.assertTrue(samples, "the gate began")
+        self.assertGreater(samples[-1][0], cap + q.c.hold_renew_seconds, "the gate ran past the cap")
+        for elapsed, refs in samples:
+            if elapsed >= cap + q.c.hold_renew_seconds:
+                self.assertEqual(refs, [], f"released at the cap, but there {elapsed:.0f} s into the gate")
+            if elapsed >= cap:
+                continue  # any ref left was checked before the cap: it lapses by then
+            self.assertEqual(len(refs), 1, f"one hold {elapsed:.0f} s into the gate: {refs}")
+            expires = int(refs[0].rsplit("-", 1)[1])
+            self.assertGreaterEqual(expires, int(began + elapsed), f"the hold lapsed {elapsed:.0f} s into the gate: not renewed")
+            self.assertLessEqual(expires, began + min(elapsed + q.c.hold_ttl_seconds, cap), "a hold lapses within its lifetime, and by the cap")
+
+    def hold_starts(self, samples: list[tuple[float, list[str]]]) -> set[int]:
+        return {int(ref.rsplit("/", 1)[1].split("-")[0]) for _, refs in samples for ref in refs}
+
     def test_a_long_gate_renews_its_hold_until_the_cap_then_the_gap_holds_off_the_next(self) -> None:
+        clock = self.scripted_time()
         sha = self.push(self.session("slow"), ("slow.rs", "fn slow\n"))
-        (self.control / "sleep").write_text("6.5")
-        q = self.make_queue(hold_ttl_seconds=1, hold_renew_seconds=0.4, hold_cap_seconds=4, hold_gap_seconds=600)
+        q = self.make_queue(gate_timeout=4 * 3600)
+        clock.start_gate(q, q.c.hold_cap_seconds + 120)
         q.step()
         self.assertEqual(self.landed_snapshots(self.base), [sha])
-        rows = self.hold_samples()
-        start_at = rows[0][1]
-        names = {ref for _, _, _, refs in rows for ref in refs}
-        self.assertGreater(len(names), 2, f"renewed: each renewal is a new name ({names})")
-        started = {int(n.rsplit("/", 1)[1].split("-")[0]) for n in names}
-        self.assertEqual(len(started), 1, "a renewal keeps the start, so the cap counts from it")
-        late = [refs for kind, at, _, refs in rows if kind == "during" and at > start_at + 5]
-        self.assertTrue(late)
-        self.assertTrue(all(refs == [] for refs in late), f"released at the cap: {late}")
+        self.assertHeldUntil(q.c.hold_cap_seconds, q, clock.samples, clock.began)
+        self.assertEqual(self.hold_starts(clock.samples), {int(clock.began)}, "a renewal keeps the start, so the cap counts from it")
         self.assertEqual(q.metrics["landing_hold_capped_total"], 1)
         # The next gate, inside the gap, runs without a hold.
-        (self.control / "sleep").unlink()
         nxt = self.push(self.session("next"), ("next.rs", "fn next\n"))
+        clock.start_gate(q, 60)
         q.step()
         self.assertIn(nxt, self.landed_snapshots(self.base))
-        self.assertEqual(self.hold_samples()[-1][3], [], "no hold within the gap after a capped hold")
+        self.assertTrue(clock.samples)
+        self.assertEqual([refs for _, refs in clock.samples if refs], [], "no hold within the gap after a capped hold")
         self.assertEqual(q.metrics["landing_holds_total"], 1)
 
     def test_a_restarted_queue_deletes_its_own_leftover_holds_only(self) -> None:
@@ -1737,25 +1833,25 @@ class QueueTests(Harness, unittest.TestCase):
     def test_back_to_back_gates_share_one_cap(self) -> None:
         """Holds less than a gap apart are one streak: the cap bounds a busy queue too."""
 
-        # The queue's clock runs with real time plus a jump the test controls,
-        # so a loaded host's overhead between the gates cannot move the result.
-        jump = [0.0]
-        (self.control / "sleep").write_text("1")
-        q = self.make_queue(clock=lambda: time.time() + jump[0], hold_ttl_seconds=1, hold_renew_seconds=0.4,
-                            hold_cap_seconds=30, hold_gap_seconds=600)
-        for name in ("one", "two"):
-            if name == "two":
-                # Released moments ago, within the gap; 20 s into the streak.
-                # Up to 10 s of overhead still takes the hold before the 30 s
-                # cap, and the 12 s gate then runs past it.
-                jump[0] = q.hold_started + 20 - time.time()
-                (self.control / "sleep").write_text("12")
-            self.push(self.session(name), (f"{name}.rs", f"fn {name}\n"))
-            q.step()
-        starts = [row for row in self.hold_samples() if row[0] == "start"]
-        self.assertEqual(len(starts), 2)
-        stamps = [int(refs[0].rsplit("/", 1)[1].split("-")[0]) for _, _, _, refs in starts]
-        self.assertEqual(stamps[0], stamps[1], "the second gate's hold continues the first one's streak")
+        clock = self.scripted_time()
+        q = self.make_queue(gate_timeout=4 * 3600)
+        streak_began = clock.now
+        self.push(self.session("one"), ("one.rs", "fn one\n"))
+        clock.start_gate(q, q.c.hold_cap_seconds - 400)
+        q.step()
+        self.assertEqual(self.hold_starts(clock.samples), {int(streak_began)})
+        self.assertEqual(q.metrics["landing_hold_capped_total"], 0)
+        # Less than a gap later the second gate begins, less than a hold's
+        # lifetime before the cap counted from the first one's start, and
+        # runs past it.
+        clock.now += q.c.hold_gap_seconds / 2
+        self.push(self.session("two"), ("two.rs", "fn two\n"))
+        left = streak_began + q.c.hold_cap_seconds - clock.now
+        self.assertTrue(0 < left < q.c.hold_ttl_seconds)
+        clock.start_gate(q, left + 120)
+        q.step()
+        self.assertEqual(self.hold_starts(clock.samples), {int(streak_began)}, "the second gate's hold continues the first one's streak")
+        self.assertHeldUntil(left, q, clock.samples, clock.began)
         self.assertEqual(q.metrics["landing_hold_capped_total"], 1, "the streak reached its cap during the second gate")
         self.assertEqual(self.holds_now(), [])
 
