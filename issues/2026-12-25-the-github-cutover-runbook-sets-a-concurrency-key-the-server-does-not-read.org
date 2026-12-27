@@ -1,0 +1,50 @@
+#+TITLE: The GitHub cutover runbook sets a concurrency limit in the server's configuration file, but the server does not read that key
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 715daf468d
+  :area: =docs/operations/github-cutover.md= (sections 7 and 8), =crates/ah-rest-server/src/config.rs= (=TomlServerConfig=)
+  :kind: defect
+  :severity: low
+  :source: a code read of the server's configuration keys
+  :END:
+
+* Observed
+
+  - Section 7 of the runbook tells the operator to set
+    =github_per_install_concurrency= under =[server]= to change how many
+    GitHub API calls run at once for one installation. Section 8 names the
+    same setting as a remedy for secondary rate limits.
+  - =TomlServerConfig=, the type of the =[server]= section, has no such key.
+    The server ignores a key it does not know, so the setting has no effect
+    and nothing says so. The limit stays at its default, 10.
+  - =ServerConfig::github_per_install_concurrency= exists, and the GitHub
+    limiter uses it, but only code sets it: the default and a test.
+
+* Expected
+
+  - An operator who follows the runbook changes the limit.
+
+* Evidence
+
+  - Read from the sources named above. Not tried on a running server.
+
+* Suggested direction
+
+  - Read the key from the =[server]= section, refuse =0=, and test it through
+    a configuration file.
+  - Or take the setting out of the runbook. The operator then has no way to
+    lower the limit when GitHub throttles an installation.
+
+* Related
+
+  - [[file:2026-11-18-the-github-app-settings-of-the-rest-server-have-no-configuration-surface.org]]:
+    other settings of the same runbook that nothing reads.
+
+* Confirmation
+
+  Not yet confirmed. Test idea: load a server configuration file with
+  =github_per_install_concurrency = 2= under =[server]= and assert that
+  =ServerConfig= holds 2. It holds 10 today.
