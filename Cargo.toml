@@ -213,6 +213,9 @@ members = [
   # (specs/Sensitive-Store-Key-Custody.md, KC-AREQ1). The Linux separate-uid
   # broker and the Secret Service negative control.
   "crates/ah-key-custody",
+  # KBR-M2 and KBR-M9: the authorities' signed revocation lists and the target's
+  # fetcher (specs/Sandboxing/Key-Broker.md, "Blocking a computer").
+  "crates/ah-key-revocation",
   # Localization runtime, message macros and their fixture tests (specs/Localization.md, L10N.T5).
   "crates/ah-l10n",
   "crates/ah-l10n-macros",
@@ -700,6 +703,7 @@ ah-intents = { path = "./crates/ah-intents" }
 ah-ipc = { path = "./crates/ah-ipc" }
 ah-iwa-executor = { path = "./crates/ah-iwa-executor" }
 ah-key-custody = { path = "./crates/ah-key-custody" }
+ah-key-revocation = { path = "./crates/ah-key-revocation" }
 ah-l10n = { path = "./crates/ah-l10n" }
 ah-l10n-macros = { path = "./crates/ah-l10n-macros" }
 ah-lib-loader = { path = "./crates/ah-lib-loader" }
