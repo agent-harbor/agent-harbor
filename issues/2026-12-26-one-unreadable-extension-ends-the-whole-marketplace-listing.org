@@ -1,0 +1,56 @@
+#+TITLE: One unreadable Extension ends the whole Marketplace listing
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-26
+  :observed_in: agent-harbor agents @ 309e39e2b06, found by reading the code; not reproduced
+  :area: crates/ah-extensions/src/market.rs (Registry::list_published), crates/ah-rest-server/src/handlers/extensions.rs (browse_marketplace), crates/ah-rest-server/src/handlers/config_reload.rs (reload_marketplace)
+  :END:
+
+* Observed
+
+  When the latest version of one Extension in a registry can't be loaded, for
+  example because a file that its manifest declares is missing, nothing of
+  that registry is listed:
+
+  - =GET /api/v1/marketplace/extensions= answers =400=. The message names
+    that Extension but not the reason, and the others are not in the answer;
+  - =POST /api/v1/config/reload= for the =marketplace= subsystem answers
+    =400= as well. The new catalog is not determined.
+
+* Expected
+
+  specs/Extensions-Marketplace-WebUI.md § "Marketplace Browse & Search": a
+  person browses and searches the offered catalog. specs/Extensions.md §
+  "Catalog management via the general config reload": the reload re-scans the
+  registry and returns the new catalog plus the difference. One Extension that
+  can't be loaded doesn't take the others away.
+
+  Not specified: how the catalog shows an Extension that can't be loaded. It
+  must not be left out silently, because the reload would take that for a
+  removal.
+
+* Evidence
+
+  At 309e39e2b06:
+
+  - =crates/ah-extensions/src/market.rs:731=: =list_published= loads the
+    latest version of each Extension and returns the first error for the whole
+    registry;
+  - =crates/ah-rest-server/src/handlers/extensions.rs:194=: the listing turns
+    that error into =400=;
+  - =crates/ah-rest-server/src/handlers/config_reload.rs:276=: the reload does
+    the same before it builds the catalog, and line 226 passes the error on
+    for the whole request.
+
+* Suggested direction
+
+  List such an Extension with its name and versions as not installable, with
+  the reason, and keep it in the reload's catalog, so that it doesn't count as
+  removed. This needs a field in the answer and a sentence in the
+  specification.
+
+* Related
+
+  None.
