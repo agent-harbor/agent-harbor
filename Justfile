@@ -5943,6 +5943,13 @@ test-workflow-reprobuild-paths-contract:
 test-workflow-action-pins-contract:
     @python3 "{{root-dir}}/tests/workflow_action_pins_contract.py"
 
+# Run before a dry run of release.yml: branches without CI (such as `agents`)
+# run none of these tests. It builds no release.
+#
+# Run the contract tests of the release workflows at once.
+test-release-contracts:
+    @python3 "{{root-dir}}/tests/release_contracts.py"
+
 # Validate that the manual release publisher keeps least-privilege tokens,
 # env-only inputs and a fail-closed expected artifact set.
 test-publish-release-workflow-contract:

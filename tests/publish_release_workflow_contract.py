@@ -42,12 +42,13 @@ regressing:
   still fails;
 * every mode is internally consistent. `check_job_runs` executes the whole
   job, step by step with each step's real `if:` and `env:`, against fake
-  `gh`, `nix`, `rclone` and Homebrew staging, but with the REAL Cloudflare
-  R2 upload scripts. It proves that `r2_only` is a complete R2 publish (both
+  `gh`, `nix` (with the `just` and `7zz` it provides), `rclone` and Homebrew
+  staging, but with the REAL Cloudflare R2 upload scripts. It proves that `r2_only` is a complete R2 publish (both
   the Linux portable and the macOS uploads succeed, which needs the macOS
   artifacts downloaded) that touches neither GitHub releases nor Homebrew,
   that a full publish reaches every target, and that `dry_run` publishes
-  nothing;
+  nothing. The simulation runs the REAL fleet-name scan on the downloaded
+  artifacts, and proves that a host name in one of them publishes nothing;
 * Homebrew is not best-effort: a staging failure fails the job, and a
   missing tap credential fails it before anything is published.
 
@@ -85,6 +86,15 @@ NORMALISE_SCRIPT = "scripts/deinit-unrequested-submodules.sh"
 # The head commit the fake `gh api` reports for every run.
 FAKE_HEAD_SHA = "0123456789abcdef0123456789abcdef01234567"
 DOWNLOAD_STEP = "Download release artifacts"
+FLEET_NAMES_STEP = "Refuse internal fleet host names in every artifact to publish"
+# The real scan and the two lists it reads.
+FLEET_NAMES_FILES = (
+    "scripts/check-release-fleet-names.py",
+    "scripts/release-fleet-names.txt",
+    "scripts/release-fleet-names-unreadable-allowed.txt",
+)
+# Matches the list's patterns, and is no machine's name.
+FAKE_FLEET_NAME = "gpu-server-000"
 PRIVATE_RELEASE_STEP = "Create GitHub Release in private repo"
 APP_TOKEN_STEP = "Generate token for public repo"
 PUBLIC_RELEASE_STEP = "Upload release to public repository"
@@ -228,7 +238,8 @@ BASH = ["bash", "--noprofile", "--norc", "-eo", "pipefail"]
 # Records every `gh run download` and materialises a file for the artifact,
 # unless it is listed in FAKE_GH_MISSING (then it fails like a missing one).
 # The file is named by the "<artifact> <file>" lines of FAKE_GH_FILES, else
-# `<artifact>.bin`. `gh release create|upload` is recorded as
+# `<artifact>.bin`. The artifact FAKE_GH_LEAKING also contains the text
+# FAKE_GH_LEAK. `gh release create|upload` is recorded as
 # "<verb> <tag> <repo>" in FAKE_GH_RELEASES.
 FAKE_GH = """#!/usr/bin/env bash
 set -euo pipefail
@@ -286,17 +297,56 @@ while read -r artifact artifact_file; do
 done <<<"${FAKE_GH_FILES:-}"
 mkdir -p "$dir"
 printf '%s\\n' "$name" >"$dir/$file"
+if [[ "$name" == "${FAKE_GH_LEAKING:-}" ]]; then
+  printf 'built on %s\\n' "$FAKE_GH_LEAK" >>"$dir/$file"
+fi
 """
 
-# `nix develop [flags] -c <command...>` runs <command...> (the dev shell only
-# puts rclone on PATH, which the fake below already is).
+# `nix develop [flags] -c <command...>` and `nix shell [flags] <package...> -c
+# <command...>` run <command...>. The dev shell only puts rclone on PATH, which
+# the fake below already is. `nix shell` adds the fakes of the packages it is
+# asked for, from $FAKE_NIX_PACKAGES/<package>/, and names all the packages it is
+# asked for in $FAKE_NIX_ASKED.
 FAKE_NIX = """#!/usr/bin/env bash
 set -euo pipefail
-[[ "$1" == "develop" ]] || { echo "fake nix: unexpected command: $*" >&2; exit 97; }
-while (($#)) && [[ "$1" != "-c" ]]; do shift; done
+[[ "$1" == "develop" || "$1" == "shell" ]] || { echo "fake nix: unexpected command: $*" >&2; exit 97; }
+while (($#)) && [[ "$1" != "-c" ]]; do
+  if [[ "$1" == "nixpkgs#"* && -d "$FAKE_NIX_PACKAGES/${1#nixpkgs#}" ]]; then
+    PATH="$FAKE_NIX_PACKAGES/${1#nixpkgs#}:$PATH"
+  fi
+  FAKE_NIX_ASKED="${FAKE_NIX_ASKED:-} $1 "
+  shift
+done
 (($#)) || { echo "fake nix: no -c command" >&2; exit 97; }
 shift
+export FAKE_NIX_ASKED
 exec "$@"
+"""
+
+# Runs the one recipe the job uses, as the Justfile does: the REAL scan. A fake,
+# because the repository's Justfile does not load in the simulated workspace.
+# The test's own PATH has a python3, and the simulated artifacts need neither
+# bsdtar nor zstd, so it refuses a step that does not ask for what a release
+# runner may lack.
+FAKE_JUST = """#!/usr/bin/env bash
+set -euo pipefail
+[[ "$1" == "check-release-fleet-names" ]] || { echo "fake just: unexpected recipe: $*" >&2; exit 97; }
+for package in python3 _7zz libarchive zstd; do
+  if [[ "${FAKE_NIX_ASKED:-}" != *" nixpkgs#$package "* ]]; then
+    echo "fake just: the scan needs nixpkgs#$package" >&2
+    exit 97
+  fi
+done
+shift
+exec python3 -I scripts/check-release-fleet-names.py "$@"
+"""
+
+# "Opens" a simulated DMG, a text file, by copying it to the output directory:
+# `7zz x -y -bd -o<dir> <file>`.
+FAKE_7ZZ = """#!/usr/bin/env bash
+set -euo pipefail
+[[ $# == 5 && "$1 $2 $3" == "x -y -bd" && "$4" == -o* ]] || { echo "fake 7zz: unexpected arguments: $*" >&2; exit 97; }
+cp -- "$5" "${4#-o}/contents"
 """
 
 # Records the destination (last argument) of every `rclone copyto`.
@@ -698,6 +748,8 @@ class Scenario:
     homebrew_status: int = 0
     # Exit status of the (fake) release-ref ancestry checker.
     ancestry_status: int = 0
+    # The artifact that names a fleet machine, if any.
+    leaking: str = ""
 
     def inputs(self) -> dict[str, str]:
         return {
@@ -809,7 +861,9 @@ def simulate_job(text: str, scenario: Scenario) -> JobRun:
         bin_dir = cwd / "bin"
         for name, content in (("gh", FAKE_GH), ("nix", FAKE_NIX), ("rclone", FAKE_RCLONE)):
             install_executable(bin_dir / name, content)
-        for script in R2_SCRIPTS:
+        install_executable(cwd / "nixpkgs" / "just" / "just", FAKE_JUST)
+        install_executable(cwd / "nixpkgs" / "_7zz" / "7zz", FAKE_7ZZ)
+        for script in (*R2_SCRIPTS, *FLEET_NAMES_FILES):
             install_executable(
                 workspace / script, (ROOT / script).read_text(encoding="utf-8")
             )
@@ -844,6 +898,9 @@ def simulate_job(text: str, scenario: Scenario) -> JobRun:
             "FAKE_GH_RELEASES": str(logs["releases"]),
             "FAKE_GH_FILES": "\n".join(f"{k} {v}" for k, v in ARTIFACT_FILES.items()),
             "FAKE_GH_MISSING": scenario.missing,
+            "FAKE_NIX_PACKAGES": str(cwd / "nixpkgs"),
+            "FAKE_GH_LEAKING": scenario.leaking,
+            "FAKE_GH_LEAK": FAKE_FLEET_NAME,
             "FAKE_RCLONE_LOG": str(logs["rclone"]),
             "FAKE_HOMEBREW_LOG": str(logs["homebrew"]),
             "FAKE_HOMEBREW_STATUS": str(scenario.homebrew_status),
@@ -928,6 +985,21 @@ def check_ancestry_failure_publishes_nothing(text: str) -> None:
         )
 
 
+def check_fleet_name_publishes_nothing(text: str) -> None:
+    for scenario in (
+        Scenario(leaking="macos-dmg"),
+        Scenario(leaking="macos-dmg", r2_only=True, unset_secrets=NO_HOMEBREW_KEY),
+    ):
+        refused = simulate_job(text, scenario)
+        require(
+            refused.failed_step == FLEET_NAMES_STEP
+            and not refused.published()
+            and f": {FAKE_FLEET_NAME} " in refused.output,
+            f"an artifact that names a fleet machine must stop the job at "
+            f"{FLEET_NAMES_STEP!r} before anything is published: {refused.describe()}",
+        )
+
+
 def check_r2_only(text: str) -> None:
     r2 = simulate_job(text, Scenario(r2_only=True, unset_secrets=NO_HOMEBREW_KEY))
     require(
@@ -1002,6 +1074,7 @@ def check_homebrew_key_required_up_front(text: str) -> None:
 JOB_CHECKS: tuple[Callable[[str], None], ...] = (
     check_full_publish,
     check_ancestry_failure_publishes_nothing,
+    check_fleet_name_publishes_nothing,
     check_r2_only,
     check_r2_only_without_arm64,
     check_dry_run,
@@ -1121,6 +1194,24 @@ def mutation_suite(text: str) -> int:
             mutate(step_if(linux_r2, "!inputs.dry_run"), f"      - name: {linux_r2}\n"),
             check_dry_run,
         ),
+        "fleet-name-scan-removed": (
+            mutate(f"      - name: {FLEET_NAMES_STEP}\n        run: nix shell", "      - run: true || nix shell"),
+            check_fleet_name_publishes_nothing,
+        ),
+        **{
+            f"fleet-name-scan-without-{package}": (
+                mutate(f" nixpkgs#{package} ", " "),
+                check_full_publish,
+            )
+            for package in ("python3", "just", "_7zz", "libarchive", "zstd")
+        },
+        "fleet-name-scan-only-in-full-publish": (
+            mutate(
+                f"      - name: {FLEET_NAMES_STEP}\n",
+                step_if(FLEET_NAMES_STEP, "!inputs.r2_only"),
+            ),
+            check_fleet_name_publishes_nothing,
+        ),
         "homebrew-failure-swallowed": (homebrew_swallowed, check_homebrew_failure_fails_job),
         # DBISO-M1: the ancestry check must gate the publish.
         "ancestry-check-skipped": (
@@ -1185,9 +1276,8 @@ def mutation_suite(text: str) -> int:
             "      actions: read\n", "      actions: read\n      pull-requests: write\n"
         ),
         "job-level-token-env": mutate(
-            "    timeout-minutes: 120\n",
-            "    timeout-minutes: 120\n"
-            "    env:\n      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n",
+            "    permissions:\n",
+            "    env:\n      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n    permissions:\n",
         ),
         "r2-step-gets-job-token": mutate(
             "          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}\n",

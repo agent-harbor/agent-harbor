@@ -21,6 +21,7 @@ This is a one-time setup that enables all subsequent releases. See the detailed 
 
 After completing the above setup, test the full release pipeline:
 
+- [ ] Run `just test-release-contracts` and fix what fails
 - [ ] Push a test tag (e.g., `v0.1.0-test`) or use workflow_dispatch with dry_run
 - [ ] Verify all workflow jobs complete successfully
 - [ ] Verify APT repository is accessible: `curl https://apt.agent-harbor.com/agent-harbor-archive-keyring.asc`
@@ -341,13 +342,17 @@ For testing the release workflow without publishing:
 
 1. Record the full SHA of the commit to test: signed, landed, and the tip of
    the branch you dispatch from.
-2. Enable the Release workflow (Actions > Release workflow).
-3. Click "Run workflow", choose the branch from step 1, check "Dry run (build
+2. In the dev shell, on that commit, run `just test-release-contracts`. It runs the
+   contract tests of the release workflows and builds no release. Fix what fails
+   first and start again at step 1: a dry run takes hours, and a branch without CI
+   does not run these tests.
+3. Enable the Release workflow (Actions > Release workflow).
+4. Click "Run workflow", choose the branch from step 1, check "Dry run (build
    artifacts but do not publish)" and run it once.
-4. Compare the run's `head_sha` with the recorded SHA
+5. Compare the run's `head_sha` with the recorded SHA
    (`gh run view <run id> --json headSha`). If they differ, cancel the run: it
    is void and proves nothing.
-5. When the run has ended, disable the workflow again.
+6. When the run has ended, disable the workflow again.
 
 In dry-run mode:
 

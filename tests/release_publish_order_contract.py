@@ -26,6 +26,8 @@ release_linux_arm64_skip_contract.py):
 4. A republish skips every build and `release-ref-check`. A skipped need skips
    the job that needs it, unless that job's `if:` calls always() or
    cancelled(), so every republish job with a need calls one of them.
+5. `just test-release-contracts` knows every contract test of the release
+   workflows (tests/release_contracts.py). Checked here because this runs in CI.
 
 Nothing is mocked: the checks read the repository's release.yml.
 """
@@ -40,6 +42,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from release_contracts import list_errors  # noqa: E402
 from release_linux_arm64_skip_contract import ARM64, holds, jobs as parse_jobs  # noqa: E402
 from release_linux_arm64_skip_contract import release_context as parse_context  # noqa: E402
 from release_publishing_scope_contract import REPUBLISH  # noqa: E402
@@ -200,6 +203,11 @@ def the_tap_moves_only_after_the_repositories() -> None:
             assert runs == (result == "success"), f"in {what} the tap job runs={runs} with build-and-upload-repos {result}"
 
 
+def the_local_run_knows_every_release_contract() -> None:
+    errors = list_errors()
+    assert not errors, "tests/release_contracts.py: " + "; ".join(errors)
+
+
 def main() -> int:
     failed = 0
     for case in (a_failed_leg_leaves_the_channels_unchanged,
@@ -209,7 +217,8 @@ def main() -> int:
                  windows_arm64_stays_best_effort,
                  conditions_read_only_needed_jobs,
                  no_republish_job_is_skipped_with_the_builds,
-                 the_tap_moves_only_after_the_repositories):
+                 the_tap_moves_only_after_the_repositories,
+                 the_local_run_knows_every_release_contract):
         try:
             case()
         except Exception:
