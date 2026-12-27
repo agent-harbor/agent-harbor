@@ -183,8 +183,8 @@ a descriptor onto the stream's blob, after the copy-on-write clone above.
 Interpose carries a process's file operations to the core; it is a
 transport like FUSE, and every rule of this document and of
 [AgentHarborFS.md](AgentHarborFS.md) applies to it unchanged (operator
-ruling, 2026-10-14). The path-mirrored upper directory that interpose
-sessions write today is a defect against those rules:
+ruling, 2026-10-14). The path-mirrored upper directory that a scratch
+interpose core writes is a defect against those rules:
 
 - the backstore path is never visible to applications
   ([AgentHarborFS.md § Overlay Mode](AgentHarborFS.md#key-capabilities),
@@ -196,12 +196,12 @@ sessions write today is a defect against those rules:
 - content lives in the store's blobs for every transport
   ([§ Transports](#transports)).
 
-Today an interposed file's only copy is `<backstore root>/<path>`, its node
-has no stream, all branches of a daemon share that directory, and on Linux
-the sandbox bind-mounts it over the workspace, so static binaries, raw
-syscalls, `exec` and the kernel's own lookups read and write it without
-the core. The required behaviour, from the specifications that already
-govern each case:
+In a scratch interpose core (`HostFs`), an interposed file's only copy is
+in that upper directory, its node has no stream, and all branches of the
+daemon share the directory. A core on a persistent store, as
+`ah-fs-snapshots-daemon` starts on Linux and macOS, keeps the content in
+the store's blobs. The required behaviour, from the specifications that
+already govern each case:
 
 1. **Opens.** An interposed open is served as a FUSE passthrough open is:
    the core resolves the node in the session's branch, copies it up
@@ -280,8 +280,8 @@ mocks:
 3. **macOS.** Blob descriptors, `F_GETPATH` mapping, and `exec` through
    the branch view, verified on a macOS host.
 4. **Removal.** The upper directory, its reconciliation, and the
-   per-path branch cleanup are removed. `open_persistent` stops refusing
-   interpose cores once step 1 lands.
+   per-path branch cleanup are removed. `open_persistent` already
+   accepts interpose cores.
 
 ## Transactions and durability
 
@@ -373,8 +373,15 @@ lower, or from a branch whose content was built inside it.
 - The WinFsp host offers `--backstore persistent`; its default stays the
   leased scratch backstore until the Windows half is verified on a Windows
   host (AH9.5).
-- Interpose sessions are refused until their content moves into the
-  store's blobs (see [Transports](#transports)).
+- `ah-fs-snapshots-daemon` starts each interpose session it supervises
+  (Linux and macOS) on a persistent store of its own, in the session's
+  runtime directory. It opens the store again when `agentharborfs-daemon`
+  ends unexpectedly, and deletes it when the session ends, its own shutdown
+  included. If it is killed itself, the store is left behind and no later
+  session opens it. This does not yet meet [Ownership](#ownership): the
+  store does not outlive the session.
+- A devcontainer's `agentharborfs-daemon`, started by the image's
+  entrypoint, serves one persistent store in its state directory.
 
 ## Backstore modes
 
