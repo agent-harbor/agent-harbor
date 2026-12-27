@@ -10,7 +10,9 @@ mod support;
 
 use config_core::paths::Paths;
 use config_core::provenance::{PinRefusal, RefusedPin, path_covers};
-use config_core::{InjectedLayer, Resolved, Scope, load_all_with_injected};
+use config_core::{
+    InjectedLayer, LayerFault, LayerLoadErrorKind, Resolved, Scope, load_all_with_injected,
+};
 use serde_json::{Value, json};
 use support::{TestLog, logged};
 
@@ -166,21 +168,10 @@ fn security_critical_leaves_are_recognised_exactly() {
                 true,
             ),
             (
-                json!({"agent-session-user": {"x": 1}}),
-                "agent-session-user.x",
-                true,
-            ),
-            (
-                json!({"extensions": {"trust": 1}}),
-                "extensions.trust",
-                true,
-            ),
-            (
                 json!({"extensions": {"default": ["x"]}}),
                 "extensions.default",
                 true,
             ),
-            (json!({"sandbox": 1}), "sandbox", true),
             (json!({"sandbox-extra": 1}), "sandbox-extra", false),
             (
                 json!({"sandbox": {"debugger": 1}}),
@@ -212,6 +203,60 @@ fn security_critical_leaves_are_recognised_exactly() {
         }
         Ok(())
     });
+}
+
+/// A repository's layer that gives a protected key, or a table that holds one,
+/// a value of another kind contributes nothing: neither its value nor its pin
+/// is there to refuse, and the layer's error names the key.
+#[test]
+fn a_layer_with_a_protected_key_of_another_kind_pins_nothing() {
+    logged(
+        "a_layer_with_a_protected_key_of_another_kind_pins_nothing",
+        |log| {
+            for (document, pin, key) in [
+                (
+                    json!({"agent-session-user": {"x": 1}}),
+                    "agent-session-user.x",
+                    "agent-session-user",
+                ),
+                (
+                    json!({"extensions": {"trust": 1}}),
+                    "extensions.trust",
+                    "extensions.trust",
+                ),
+                (json!({"sandbox": 1}), "sandbox", "sandbox"),
+            ] {
+                let mut layer = document.clone();
+                layer["enforced"] = json!([pin]);
+                let resolved = resolve(log, None, &[InjectedLayer::new(Scope::Repo, layer)])?;
+                let prov = &resolved.provenance;
+                ensure!(log, prov.refused_pins.is_empty(), "{pin} was recorded");
+                ensure!(log, prov.pinned_by.is_empty(), "{pin} was pinned");
+                ensure_eq!(log, prov.winner.get(key), None, "{key}");
+                let errors: Vec<_> = resolved
+                    .layer_errors
+                    .iter()
+                    .map(|error| (error.scope, error.kind, error.faults.len()))
+                    .collect();
+                ensure_eq!(
+                    log,
+                    errors,
+                    vec![(Scope::Repo, LayerLoadErrorKind::Invalid, 1)],
+                    "{key}"
+                );
+                ensure!(
+                    log,
+                    matches!(
+                        resolved.layer_errors[0].faults.as_slice(),
+                        [LayerFault::Key { key: named, .. }] if named == key
+                    ),
+                    "{key} is not named: {:?}",
+                    resolved.layer_errors
+                );
+            }
+            Ok(())
+        },
+    );
 }
 
 #[test]
