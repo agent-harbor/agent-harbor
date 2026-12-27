@@ -742,6 +742,25 @@ slow-timeout = { period = "120s", terminate-after = 2, grace-period = "10s" }
 filter = 'package(=ah-semantic-index) & test(=sie3_local_default_result_is_recorded)'
 slow-timeout = { period = "600s", terminate-after = 6, grace-period = "10s" }
 
+# The stub evaluations of SI-AREQ5 (`sie3_evaluation_runs_through_the_endpoint_provider`,
+# and SIE4's controls `sie4_target_check_passes_a_perfect_model` and
+# `sie4_target_check_fails_a_useless_model`) each index and embed every chunk
+# of the repository's specs through the loopback stub before they score
+# anything. On a loaded host that passes the default 60 s; 5 minutes bound
+# them without killing a healthy run.
+[[profile.default.overrides]]
+filter = 'package(=ah-semantic-index) & (test(=sie3_evaluation_runs_through_the_endpoint_provider) | test(/^sie4_target_check_/))'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
+
+# SIE4's target test against the real endpoint (Semantic-Index SI-AREQ5,
+# `sie4_endpoint_model_meets_the_natural_language_target`) embeds every chunk
+# of the repository's specs through the network before it scores anything.
+# It is `#[ignore]`d and run explicitly. 30 minutes bound it without killing
+# a healthy run against a GPU endpoint.
+[[profile.default.overrides]]
+filter = 'package(=ah-semantic-index) & test(=sie4_endpoint_model_meets_the_natural_language_target)'
+slow-timeout = { period = "300s", terminate-after = 6, grace-period = "10s" }
+
 # The Manager fork cells (`acp-client-runs-scenario::manager_fork`) start real
 # agent processes (agy, claude-code-acp, goose, codex, ...) against the
 # scenario mock, and each first rebuilds `llm-api-proxy`

@@ -438,6 +438,59 @@ impl Baseline {
     pub fn equals_report(&self, report: &Report) -> bool {
         classes_equal(&self.classes, report)
     }
+
+    /// Where `report`, the result of a vector or hybrid configuration, misses
+    /// the SI-AREQ5 target, one line per cell; empty when it meets it.
+    ///
+    /// The target, as `specs/Semantic-Index.md` words it under the baseline:
+    /// natural-language recall@10 at least the baseline's plus
+    /// [`Baseline::margin`], and every other cell (each class at each of
+    /// [`CUTOFFS`]) at least the baseline's. A class the baseline does not
+    /// record, or one with a different number of queries, is a shortfall too:
+    /// the two results are then not of the same evaluation set.
+    pub fn shortfalls(&self, report: &Report) -> Vec<String> {
+        // The margin is an absolute fraction; compare with a tolerance far
+        // below one query's share, so that `10/21 + 0.25` is not missed by
+        // the rounding of the sum.
+        const EPSILON: f64 = 1e-9;
+        let mut missed = Vec::new();
+        for class in QueryClass::ALL {
+            let got = report.class_recall(class);
+            let Some(base) = self.classes.get(&class) else {
+                missed.push(format!("{}: the baseline records no row", class.as_str()));
+                continue;
+            };
+            if base.queries != got.queries {
+                missed.push(format!(
+                    "{}: {} queries, the baseline was measured on {}",
+                    class.as_str(),
+                    got.queries,
+                    base.queries
+                ));
+                continue;
+            }
+            for cutoff in CUTOFFS {
+                let (have, floor) = (got.recall(cutoff), base.recall(cutoff));
+                let target = cutoff == 10 && class == QueryClass::NaturalLanguage;
+                let need = if target { floor + self.margin } else { floor };
+                if have + EPSILON < need {
+                    let why = if target {
+                        format!(
+                            "below the target {need:.2} (baseline {floor:.2} + margin {:.2})",
+                            self.margin
+                        )
+                    } else {
+                        format!("below the baseline {floor:.2}")
+                    };
+                    missed.push(format!(
+                        "{} recall@{cutoff} {have:.2} is {why}",
+                        class.as_str()
+                    ));
+                }
+            }
+        }
+        missed
+    }
 }
 
 /// A configuration's result as recorded in `specs/Semantic-Index.md`, in the
@@ -591,6 +644,138 @@ mod tests {
         let none = evaluate(&set, &Silent).await.unwrap();
         assert_eq!(none.class_recall(QueryClass::NaturalLanguage).hits_at_10, 0);
         assert_eq!(none.class_recall(QueryClass::NaturalLanguage).queries, 2);
+    }
+
+    /// A report with, per class (`class, queries, at5, at10`), `at5` queries
+    /// at rank 1, then `at10 - at5` at rank 6, and the rest unanswered.
+    fn report_with(rows: &[(QueryClass, usize, usize, usize)]) -> Report {
+        let mut outcomes = Vec::new();
+        for &(class, queries, at5, at10) in rows {
+            for i in 0..queries {
+                let rank = if i < at5 {
+                    Some(1)
+                } else if i < at10 {
+                    Some(6)
+                } else {
+                    None
+                };
+                outcomes.push(QueryOutcome {
+                    id: format!("{}{i}", class.as_str()),
+                    class,
+                    rank,
+                });
+            }
+        }
+        Report { outcomes }
+    }
+
+    /// A baseline shaped like the one `specs/Semantic-Index.md` records (a
+    /// hand copy of its numbers when this test was written; the tests here
+    /// check the comparison, not the recorded values).
+    fn recorded_baseline() -> Baseline {
+        let classes = [
+            (QueryClass::NaturalLanguage, 21, 8, 10),
+            (QueryClass::Identifier, 16, 16, 16),
+            (QueryClass::ExactPhrase, 13, 13, 13),
+        ];
+        Baseline {
+            classes: classes
+                .into_iter()
+                .map(|(class, queries, hits_at_5, hits_at_10)| {
+                    (
+                        class,
+                        ClassRecall {
+                            queries,
+                            hits_at_5,
+                            hits_at_10,
+                        },
+                    )
+                })
+                .collect(),
+            margin: 0.25,
+        }
+    }
+
+    #[test]
+    fn shortfalls_name_every_cell_below_the_target() {
+        use QueryClass::{ExactPhrase as Ph, Identifier as Id, NaturalLanguage as Nl};
+        let baseline = recorded_baseline();
+
+        // The baseline itself meets every floor but not the margin.
+        let same = report_with(&[(Nl, 21, 8, 10), (Id, 16, 16, 16), (Ph, 13, 13, 13)]);
+        assert_eq!(
+            baseline.shortfalls(&same),
+            vec![
+                "natural_language recall@10 0.48 is below the target 0.73 \
+                 (baseline 0.48 + margin 0.25)"
+                    .to_string()
+            ]
+        );
+
+        // 16/21 = 0.76 meets 10/21 + 0.25 = 0.73; 15/21 = 0.71 does not.
+        let meets = report_with(&[(Nl, 21, 8, 16), (Id, 16, 16, 16), (Ph, 13, 13, 13)]);
+        assert!(
+            baseline.shortfalls(&meets).is_empty(),
+            "{:?}",
+            baseline.shortfalls(&meets)
+        );
+        let short = report_with(&[(Nl, 21, 8, 15), (Id, 16, 16, 16), (Ph, 13, 13, 13)]);
+        assert_eq!(baseline.shortfalls(&short).len(), 1);
+
+        // Every other cell is held to the baseline: recall@5 too, and of the
+        // natural-language class as well.
+        let lost = report_with(&[(Nl, 21, 7, 21), (Id, 16, 15, 16), (Ph, 13, 12, 12)]);
+        assert_eq!(
+            baseline.shortfalls(&lost),
+            vec![
+                "natural_language recall@5 0.33 is below the baseline 0.38".to_string(),
+                "identifier recall@5 0.94 is below the baseline 1.00".to_string(),
+                "exact_phrase recall@5 0.92 is below the baseline 1.00".to_string(),
+                "exact_phrase recall@10 0.92 is below the baseline 1.00".to_string(),
+            ]
+        );
+
+        // A result of another evaluation set is not compared.
+        let other = report_with(&[(Nl, 20, 20, 20), (Id, 16, 16, 16), (Ph, 13, 13, 13)]);
+        assert_eq!(
+            baseline.shortfalls(&other),
+            vec!["natural_language: 20 queries, the baseline was measured on 21".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_result_exactly_at_the_target_meets_it() {
+        use QueryClass::{ExactPhrase as Ph, Identifier as Id, NaturalLanguage as Nl};
+        // 0.1 + 0.2 is 0.30000000000000004 in binary floating point, so 3/10
+        // meets the target only through the comparison's tolerance.
+        let mut baseline = recorded_baseline();
+        let nl = ClassRecall {
+            queries: 10,
+            hits_at_5: 1,
+            hits_at_10: 1,
+        };
+        baseline.classes.insert(Nl, nl);
+        baseline.margin = 0.2;
+        let at = report_with(&[(Nl, 10, 1, 3), (Id, 16, 16, 16), (Ph, 13, 13, 13)]);
+        assert!(
+            baseline.shortfalls(&at).is_empty(),
+            "{:?}",
+            baseline.shortfalls(&at)
+        );
+        let below = report_with(&[(Nl, 10, 1, 2), (Id, 16, 16, 16), (Ph, 13, 13, 13)]);
+        assert_eq!(baseline.shortfalls(&below).len(), 1);
+    }
+
+    #[test]
+    fn a_class_the_baseline_does_not_record_is_a_shortfall() {
+        use QueryClass::{ExactPhrase as Ph, Identifier as Id, NaturalLanguage as Nl};
+        let mut baseline = recorded_baseline();
+        baseline.classes.remove(&Ph);
+        let report = report_with(&[(Nl, 21, 21, 21), (Id, 16, 16, 16), (Ph, 13, 13, 13)]);
+        assert_eq!(
+            baseline.shortfalls(&report),
+            vec!["exact_phrase: the baseline records no row".to_string()]
+        );
     }
 
     #[test]

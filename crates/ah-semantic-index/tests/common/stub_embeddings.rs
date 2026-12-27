@@ -12,13 +12,117 @@
 //! to a hashed coordinate, then the vector is normalised), so texts that share
 //! words are near each other and the vectors are meaningful to rank by. It
 //! counts requests, so a test can prove that no text was sent.
+//!
+//! SIE4's tests (`sie4_endpoint.rs`) prove their own checks against it before
+//! they are trusted on the real endpoint, so the stub can also answer the way
+//! a good model and a useless one would ([`Vectors`]), demand a bearer key,
+//! and serve vectors of another dimension than the one configured
+//! ([`StubOptions`]). Those answers are made up, not recorded from a model:
+//! they are the two ends a retrieval check must tell apart.
 
+use ah_semantic_index::evaluation::EvalSet;
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
+
+/// What vectors the stub answers with.
+#[derive(Clone, Default)]
+pub enum Vectors {
+    /// [`bag_of_words`]: texts that share words are near each other.
+    #[default]
+    BagOfWords,
+    /// A perfect model for one evaluation set ([`Oracle`]).
+    Oracle(Arc<Oracle>),
+    /// A useless model: a pseudo-random unit vector seeded by the text, so
+    /// the same text always gets the same vector and nothing else is near it.
+    Noise,
+    /// A broken model that answers every text with the zero vector.
+    Zero,
+    /// A broken model that answers every text with the same unit vector.
+    Constant,
+}
+
+/// The vectors of a model that answers every query of an [`EvalSet`]
+/// perfectly. Each distinct target section has its own coordinate: a query
+/// of the set gets its target's coordinate, and so does a text whose first
+/// line is a Markdown heading with that section's text (the first chunk of
+/// the section, which starts with its heading line). Any other text gets
+/// coordinate 0, which no query of the set points at. Vector search then
+/// ranks the target first for every query, with every other chunk tied
+/// below it at score 0.
+pub struct Oracle {
+    by_query: HashMap<String, usize>,
+    by_section: HashMap<String, usize>,
+    coordinates: usize,
+}
+
+impl Oracle {
+    pub fn new(set: &EvalSet) -> Self {
+        let mut by_section = HashMap::new();
+        let mut by_query = HashMap::new();
+        for q in &set.queries {
+            let next = by_section.len() + 1;
+            let coordinate = *by_section.entry(q.target.section.clone()).or_insert(next);
+            by_query.insert(q.query.clone(), coordinate);
+        }
+        let coordinates = by_section.len() + 1;
+        Self {
+            by_query,
+            by_section,
+            coordinates,
+        }
+    }
+
+    /// The smallest dimension that has a coordinate for every section.
+    pub fn min_dimension(&self) -> usize {
+        self.coordinates
+    }
+
+    fn embed(&self, text: &str, dimension: usize) -> Vec<f32> {
+        let first_line = text.lines().next().unwrap_or("");
+        let heading = first_line
+            .starts_with('#')
+            .then(|| first_line.trim_start_matches('#').trim().trim_end_matches('#').trim());
+        let coordinate = self
+            .by_query
+            .get(text)
+            .or_else(|| heading.and_then(|h| self.by_section.get(h)))
+            .copied()
+            .unwrap_or(0);
+        let mut v = vec![0f32; dimension];
+        v[coordinate] = 1.0;
+        v
+    }
+}
+
+/// How a stub answers.
+pub struct StubOptions {
+    /// The dimension of the vectors served.
+    pub dimension: usize,
+    /// Inputs longer than this are refused with HTTP 413, as a server does
+    /// for an input longer than its model accepts.
+    pub max_input_chars: usize,
+    /// When set, a request without `Authorization: Bearer <key>` is refused
+    /// with HTTP 401 and embeds nothing.
+    pub required_key: Option<String>,
+    /// The vectors served for each input.
+    pub vectors: Vectors,
+}
+
+impl StubOptions {
+    pub fn new(dimension: usize) -> Self {
+        Self {
+            dimension,
+            max_input_chars: usize::MAX,
+            required_key: None,
+            vectors: Vectors::default(),
+        }
+    }
+}
 
 pub struct StubEmbeddings {
     port: u16,
@@ -39,6 +143,22 @@ impl StubEmbeddings {
     /// with an input longer than `max_input_chars`, as a server does for an
     /// input longer than its model accepts.
     pub fn start_with_limit(dimension: usize, max_input_chars: usize) -> Self {
+        Self::start_with(StubOptions {
+            max_input_chars,
+            ..StubOptions::new(dimension)
+        })
+    }
+
+    /// Serve as `options` say.
+    pub fn start_with(options: StubOptions) -> Self {
+        if let Vectors::Oracle(oracle) = &options.vectors {
+            assert!(
+                options.dimension >= oracle.min_dimension(),
+                "the oracle needs {} dimensions",
+                oracle.min_dimension()
+            );
+        }
+        let dimension = options.dimension;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -53,7 +173,7 @@ impl StubEmbeddings {
                     match listener.accept() {
                         Ok((stream, _)) => {
                             requests.fetch_add(1, Ordering::SeqCst);
-                            serve(stream, dimension, max_input_chars, &auth);
+                            serve(stream, &options, &auth);
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(5));
@@ -128,13 +248,32 @@ pub fn bag_of_words(text: &str, dimension: usize) -> Vec<f32> {
     v
 }
 
+/// The stub's [`Vectors::Noise`] embedding of `text`.
+pub fn noise(text: &str, dimension: usize) -> Vec<f32> {
+    let mut state: u64 = 1469598103934665603; // FNV-1a of the text seeds it
+    for b in text.bytes() {
+        state = (state ^ u64::from(b)).wrapping_mul(1099511628211);
+    }
+    let mut v: Vec<f32> = (0..dimension)
+        .map(|_| {
+            // xorshift64*; a zero state would stay zero.
+            state = if state == 0 { 1 } else { state };
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let x = state.wrapping_mul(0x2545F4914F6CDD1D) >> 11;
+            (x as f64 / (1u64 << 53) as f64 * 2.0 - 1.0) as f32
+        })
+        .collect();
+    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm > 0.0 {
+        v.iter_mut().for_each(|x| *x /= norm);
+    }
+    v
+}
+
 /// Answer one `POST /v1/embeddings` request and close the connection.
-fn serve(
-    stream: TcpStream,
-    dimension: usize,
-    max_input_chars: usize,
-    auth: &Mutex<Option<String>>,
-) {
+fn serve(stream: TcpStream, options: &StubOptions, auth: &Mutex<Option<String>>) {
     stream.set_nonblocking(false).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -143,6 +282,7 @@ fn serve(
         return;
     }
     let mut content_length = 0usize;
+    let mut authorization = None;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).is_err() || line == "\r\n" || line.is_empty() {
@@ -152,21 +292,31 @@ fn serve(
         let value = value.trim().to_string();
         match name.to_ascii_lowercase().as_str() {
             "content-length" => content_length = value.parse().unwrap_or(0),
-            "authorization" => *auth.lock().unwrap() = Some(value),
+            "authorization" => authorization = Some(value),
             _ => {}
         }
     }
+    *auth.lock().unwrap() = authorization.clone();
     let mut body = vec![0u8; content_length];
     let _ = reader.read_exact(&mut body);
+    let key_refused = options
+        .required_key
+        .as_ref()
+        .is_some_and(|key| authorization.as_deref() != Some(format!("Bearer {key}").as_str()));
     let (status, response) = if !request_line.starts_with("POST /v1/embeddings ") {
         ("404 Not Found", serde_json::json!({ "error": "not found" }))
+    } else if key_refused {
+        (
+            "401 Unauthorized",
+            serde_json::json!({ "error": "unauthorized" }),
+        )
     } else {
         let request: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
         let inputs: Vec<String> = request["input"]
             .as_array()
             .map(|a| a.iter().filter_map(|t| t.as_str().map(String::from)).collect())
             .unwrap_or_default();
-        if inputs.iter().any(|t| t.chars().count() > max_input_chars) {
+        if inputs.iter().any(|t| t.chars().count() > options.max_input_chars) {
             (
                 "413 Payload Too Large",
                 serde_json::json!({ "error": "input too long" }),
@@ -176,7 +326,19 @@ fn serve(
                 .iter()
                 .enumerate()
                 .map(|(index, text)| {
-                    serde_json::json!({ "index": index, "embedding": bag_of_words(text, dimension) })
+                    let dimension = options.dimension;
+                    let embedding = match &options.vectors {
+                        Vectors::BagOfWords => bag_of_words(text, dimension),
+                        Vectors::Oracle(oracle) => oracle.embed(text, dimension),
+                        Vectors::Noise => noise(text, dimension),
+                        Vectors::Zero => vec![0.0; dimension],
+                        Vectors::Constant => {
+                            let mut v = vec![0.0; dimension];
+                            v[0] = 1.0;
+                            v
+                        }
+                    };
+                    serde_json::json!({ "index": index, "embedding": embedding })
                 })
                 .collect();
             (
