@@ -81,20 +81,20 @@ never yields an accepted run.
 
 **Idle hosts** (`guard.IdleThreshold`):
 
-| Host                    | Condition                                                                  | Sampled                         |
-| ----------------------- | -------------------------------------------------------------------------- | ------------------------------- |
-| conductor (m4)          | 1-min load average ≤ 0.25 × logical CPUs (4.0 on m4's 16)                  | before and after the run        |
-| conductor               | macOS memory pressure normal (`kern.memorystatus_vm_pressure_level` = 1)   | before and after                |
-| conductor               | the conductor's real-time feeding fell behind by ≤ 0.1 s (`feed_lag_max`)  | during (the conductor measures) |
-| talker (gpu-server-002) | 1-min load average ≤ 1.0 × its CPUs (24): not oversubscribed               | before and after                |
-| talker                  | every GPU ≤ 10 % busy (`nvidia-smi`; talker and STT are idle between runs) | before                          |
-| talker                  | no client before the run; exactly one (the conductor) during it            | before; during                  |
+| Host                  | Condition                                                                  | Sampled                         |
+| --------------------- | -------------------------------------------------------------------------- | ------------------------------- |
+| conductor (Mac M4)    | 1-min load average ≤ 0.25 × logical CPUs (4.0 on Mac M4's 16)              | before and after the run        |
+| conductor             | macOS memory pressure normal (`kern.memorystatus_vm_pressure_level` = 1)   | before and after                |
+| conductor             | the conductor's real-time feeding fell behind by ≤ 0.1 s (`feed_lag_max`)  | during (the conductor measures) |
+| talker (GPU server 2) | 1-min load average ≤ 1.0 × its CPUs (24): not oversubscribed               | before and after                |
+| talker                | every GPU ≤ 10 % busy (`nvidia-smi`; talker and STT are idle between runs) | before                          |
+| talker                | no client before the run; exactly one (the conductor) during it            | before; during                  |
 
 Why these numbers. The conductor's own work (20 ms frame loop, Silero VAD,
 Smart Turn's ONNX inference, the WebSocket) needs a core or two at once, and
-Smart Turn's inference is the stage the 2026-11-02 m1-mini runs showed most
+Smart Turn's inference is the stage the 2026-11-02 Mac mini M1 runs showed most
 sensitive to load. A load average of a quarter of the logical CPUs leaves
-three quarters of m4 (all 12 performance cores' worth) free, and the feed-lag
+three quarters of Mac M4 (all 12 performance cores' worth) free, and the feed-lag
 bound is the direct evidence that the conductor kept real time. The talker
 runs at nice -20 and is GPU-bound, so its host only has to be not
 oversubscribed; its GPUs must not be running someone else's job. The
@@ -123,31 +123,31 @@ current threshold too, so a run accepted before a condition existed is
 rejected and run again; attempt numbers continue after the ones already in
 `runs/rejected/`.
 
-**m1-mini: everyday-use figures** (`--host-mode m1-mini`,
+**Mac mini M1: everyday-use figures** (`--host-mode m1-mini`,
 `guard.EverydayThreshold`; decided 2026-11-04 by Zahary Karadjov). The
-operator moved the VMP-M3, M4, M5 and M6 (STT prompt) benches to m1-mini,
+operator moved the VMP-M3, M4, M5 and M6 (STT prompt) benches to Mac mini M1,
 "where I plan to use the feature anyway", under its everyday load, with a
 VMP-M2 baseline taken there for comparisons. In this mode:
 
-- every run (every round, for the STT prompt bench) records m1-mini's load
+- every run (every round, for the STT prompt bench) records Mac mini M1's load
   average, memory pressure, free memory and swap use before and after
   (`guard.host_load()`), and its feed lag, and the run must have been taken on
-  m1-mini; no load limit applies: neither the 4.0 threshold nor a load
+  Mac mini M1; no load limit applies: neither the 4.0 threshold nor a load
   control;
 - only a run that fails outright is discarded (the conductor's exit, a
   timeout); the client-count, clean-talker and GPU-idle conditions above
-  stay as they are, because they are not about m1-mini's load;
-- gpu-server-002's load (the talker and STT host) is recorded per run
-  beside m1-mini's, with no limit either (the operator's answer to Q2,
+  stay as they are, because they are not about Mac mini M1's load;
+- GPU server 2's load (the talker and STT host) is recorded per run
+  beside Mac mini M1's, with no limit either (the operator's answer to Q2,
   decided 2026-11-07 by Zahary Karadjov; before it, the 1.0 × CPUs limit
   was kept in this mode). `bench.py` exports a "Load per run" table with
   both hosts' 1-minute load for every accepted run, and the STT prompt
-  bench's round table has gpu-server-002's beside m1-mini's. The exports
+  bench's round table has GPU server 2's beside Mac mini M1's. The exports
   measured before the decision (VMP-M3, its baseline, the STT prompt rerun)
   record the earlier rule (`guard.SUPERSEDED_THRESHOLDS`): the checkers
   accept it as recorded, re-check the accepted runs against the current
   rule, and print a `NOTE` with the attempts that rule set aside only for
-  gpu-server-002's load (33: 15 in the baseline, 18 in VMP-M3; the other 11
+  GPU server 2's load (33: 15 in the baseline, 18 in VMP-M3; the other 11
   were for a talker still recovering from an out-of-memory, which the
   current rule rejects too). The operator accepted that they were run
   again, and the replacement of the STT prompt bench's first run (Q6,
@@ -157,38 +157,38 @@ VMP-M2 baseline taken there for comparisons. In this mode:
   be shorter than the baseline's by its median over the cases and in a
   strict majority of them (`check_results.judge_shorter`; the operator's
   answer to Q4, decided 2026-11-08 by Zahary Karadjov), not in every case
-  as on m4: on m1-mini the measure includes the loaded desktop's playback
+  as on Mac M4: on Mac mini M1 the measure includes the loaded desktop's playback
   path. Each case that is not shorter is printed as an `OUTLIER` line with
   its baseline and current medians, and recorded with its cause in the
-  section on the run; on m4 every case must still be shorter;
+  section on the run; on Mac M4 every case must still be shorter;
 - in the turn-end bench a disagreement between the two runs of a
   configuration counts only when a measured event-loop stall explains it
   (the operator's answer to Q1, decided 2026-11-07 by Zahary Karadjov;
-  `turn_bench.explain_by_stall`, "Turn end on m1-mini" below); on m4 the
+  `turn_bench.explain_by_stall`, "Turn end on Mac mini M1" below); on Mac M4 the
   decisions must still be identical;
 - configurations alternate within each run: `bench.py` and `turn_bench.py`
   interleave every configuration within each repeat, and the STT prompt
   bench puts the three conditions of each utterance back to back, the first
   one rotating (`stt_prompt_bench.alternating_plan`, checked from each
   request's `seq`);
-- the bench stops rather than waits when m1-mini's memory pressure turns
+- the bench stops rather than waits when Mac mini M1's memory pressure turns
   critical (`stop_reasons`): the desktop visibly suffers (`bench.py` and
   `turn_bench.py` exit 3, `stt_prompt_bench.py` exits 1 with the reason);
 - the brain bench (`brain_bench.py --host-mode m1-mini`) runs each
   question's three variants back to back, the first one rotating by repeat
-  (`brain_bench.plan`), and may start its Claude Code sessions on m1-mini,
+  (`brain_bench.plan`), and may start its Claude Code sessions on Mac mini M1,
   one at a time, each ended after its run (Q3, decided 2026-11-07 by
   Zahary Karadjov);
 - the browser voice bench (`browser_bench.py --host-mode m1-mini`, VMP-M7;
   the operator's answer to Q15, decided 2026-11-16 by Zahary Karadjov:
   "accept the result as an everyday-load figure under the 2026-11-04
-  m1-mini mode, with the load recorded beside each run") makes a provider
-  run a measurement judged by `guard.EverydayThreshold`: m1-mini's 1-minute
-  load and memory pressure before and after every run, on m1-mini, no
+  Mac mini M1 mode, with the load recorded beside each run") makes a provider
+  run a measurement judged by `guard.EverydayThreshold`: Mac mini M1's 1-minute
+  load and memory pressure before and after every run, on Mac mini M1, no
   limit; the sign-in and isolation conditions are unchanged. It has no
   `--any-load` diagnostic in this mode, and its export's run table has each
   run's load and memory pressure before and after ("Browser voice" below);
-- the bench's caches on m1-mini are kept out of Spotlight (since
+- the bench's caches on Mac mini M1 are kept out of Spotlight (since
   2026-11-12): a checkout's caches go under `cache.noindex/` at its root
   (`CONDUCTOR_CACHE=<checkout>/cache.noindex/conductor`,
   `LATENCY_CACHE=<checkout>/cache.noindex/latency`; the conductor venv is
@@ -198,7 +198,7 @@ VMP-M2 baseline taken there for comparisons. In this mode:
   inside a folder on current macOS ([Eclectic Light, "Excluding folders
   and files from Time Machine, Spotlight, and iCloud Drive"](https://eclecticlight.co/2024/07/09/excluding-folders-and-files-from-time-machine-spotlight-and-icloud-drive/)).
   During the 2026-11-12 brain run, with the caches under the checkout
-  elsewhere, m1-mini's load rose from 13.8 to 77–127 with up to 16
+  elsewhere, Mac mini M1's load rose from 13.8 to 77–127 with up to 16
   `mdworker` processes, `mds` still at 70 % CPU afterwards: probably
   Spotlight indexing the new checkout, not confirmed. On macOS `run.sh`
   warns about a cache inside the checkout that no such folder covers, and
@@ -206,24 +206,24 @@ VMP-M2 baseline taken there for comparisons. In this mode:
 - the checkers take the mode explicitly (`check_results.py`,
   `check_turn_results.py`, `check_stt_prompt_results.py`,
   `check_brain_results.py`, `check_browser_results.py --host-mode m1-mini`)
-  and require the export to be m1-mini's and its markdown to say that these
+  and require the export to be Mac mini M1's and its markdown to say that these
   are everyday-use figures, not idle-host figures, and not comparable in
-  absolute terms with the m4 VMP-M2 baseline (`guard.EVERYDAY_LABEL`); an
-  m1-mini comparison needs an m1-mini baseline.
+  absolute terms with the Mac M4 VMP-M2 baseline (`guard.EVERYDAY_LABEL`); a
+  Mac mini M1 comparison needs a Mac mini M1 baseline.
 
-The default stays m4 and `guard.IdleThreshold` is unchanged
-(`tests/test_host_modes.py` pins it, and every checker rejects an m1-mini
+The default stays Mac M4 and `guard.IdleThreshold` is unchanged
+(`tests/test_host_modes.py` pins it, and every checker rejects a Mac mini M1
 export in its default mode).
 
-Status of the m1-mini runs (2026-11-14): all measured. The turn-end bench: "Turn end on m1-mini" below; its check
-passes under Q1. The m1-mini
+Status of the Mac mini M1 runs (2026-11-14): all measured. The turn-end bench: "Turn end on Mac mini M1" below; its check
+passes under Q1. The Mac mini M1
 VMP-M2 baseline and the VMP-M3 rerun, which alternate the two talker
 deploys repeat by repeat (A/B), are complete (5 of 5 repeats each), and
 the comparison's check passes under Q4 with one outlier recorded: "Talker
-reply on m1-mini (VMP-M3)" below. The STT prompt rerun: "STT prompt on
-m1-mini" below. The VMP-M5 brain bench ran there on 2026-11-14, through
+reply on Mac mini M1 (VMP-M3)" below. The STT prompt rerun: "STT prompt on
+Mac mini M1" below. The VMP-M5 brain bench ran there on 2026-11-14, through
 Agent Harbor's account selection, and its check passes ("Brain: first
-useful event", "On m1-mini" below). Before that it could not run: driven
+useful event", "On Mac mini M1" below). Before that it could not run: driven
 over ssh, Claude Code was not signed in there, and the first attempt from
 a desktop-session tmux server, on 2026-11-12, was stopped by the account's
 weekly usage limit (the same section has the history). The plan's VMP-M3,
@@ -231,10 +231,10 @@ M5 and M6 sections have the details.
 
 ## Talker connections during the 2026-11-02 runs
 
-The talker's log on gpu-server-002 (journald keeps the container's output:
+The talker's log on GPU server 2 (journald keeps the container's output:
 `journalctl CONTAINER_NAME=voice-talker`, readable by the `systemd-journal`
 group) shows every connection with its client address. From 10:27 to 11:38
-UTC every connection came from m1-mini (10.100.0.1), 18–47 per 10 minutes:
+UTC every connection came from Mac mini M1 (10.100.0.1), 18–47 per 10 minutes:
 
 - **The bench itself, by design.** Every run starts a fresh conductor
   process, so every run is one WebSocket connection (a fresh conversation),
@@ -289,25 +289,25 @@ connecting with `x_prefill: incremental` and checking the echo in
 `session.updated`; incremental presets are skipped when the talker does not
 echo it.
 
-## Measured on an idle conductor host (m4, 2026-11-02)
+## Measured on an idle conductor host (Mac M4, 2026-11-02)
 
 200 accepted runs (every gpu preset × 5 repeats; `local` skipped: no talker
-on m4), conductor on m4 (16 logical CPUs), talker and STT on gpu-server-002,
+on Mac M4), conductor on Mac M4 (16 logical CPUs), talker and STT on GPU server 2,
 18:27–21:02 local time (15 runs rerun 21:35–21:41, below), `--brain none` (the brain is VMP-M5's subject;
 `baseline` and `brain-early` ran talker-only, so their brain columns are
 empty). Full tables and every run:
 [results/2026-11-02-m4-gpu-server-002.md](results/2026-11-02-m4-gpu-server-002.md)
 and its `.json` (`python3 check_results.py results/2026-11-02-m4-gpu-server-002.json`).
 
-**Load during the accepted runs.** m4: 1-min load average 2.96–3.98 before
+**Load during the accepted runs.** Mac M4: 1-min load average 2.96–3.98 before
 and after each run (median 3.67; threshold 4.0), memory pressure normal,
-78–81 % free; conductor feed lag ≤ 0.031 s. gpu-server-002: load 0.4–22.2
+78–81 % free; conductor feed lag ≤ 0.031 s. GPU server 2: load 0.4–22.2
 on 24 CPUs (median 4.6; its CI runners), both GPUs 0 % busy before every
 run, the talker had exactly one client in every run. 61 attempts were
-rejected and run again: 46 for m4's load after the run (it sat just under
-4.0 all evening), 1 of them also for gpu-server-002's, and 15 because the
+rejected and run again: 46 for Mac M4's load after the run (it sat just under
+4.0 all evening), 1 of them also for GPU server 2's, and 15 because the
 talker was still recovering from an 8000-token run's out-of-memory; the bench paused about 20 minutes
-while gpu-server-002's load was 34–38.
+while GPU server 2's load was 34–38.
 
 ### End of speech → first audible reply, per stage
 
@@ -317,7 +317,7 @@ Smart Turn, unless named):
 | Step                                              | question | smalltalk | long     | barge-in reply | question, incremental | smalltalk, incremental | long, incremental |
 | ------------------------------------------------- | -------- | --------- | -------- | -------------- | --------------------- | ---------------------- | ----------------- |
 | true end → VAD pause                              | 0.22     | 0.18      | 0.20     | 0.30           | 0.22                  | 0.18                   | 0.20              |
-| VAD pause → turn complete (Smart Turn, on m4)     | 0.04     | 0.04      | 0.03     | 0.03           | 0.04                  | 0.04                   | 0.03              |
+| VAD pause → turn complete (Smart Turn, on Mac M4) | 0.04     | 0.04      | 0.03     | 0.03           | 0.04                  | 0.04                   | 0.03              |
 | turn complete → commit sent                       | 0.00     | 0.00      | 0.00     | 0.00           | 0.00                  | 0.00                   | 0.00              |
 | commit sent → `committed`                         | 0.01     | 0.01      | 0.00     | 0.01           | 0.01                  | 0.01                   | 0.00              |
 | `committed` → `response.created`                  | 0.00     | 0.00      | 0.00     | 0.00           | 0.00                  | 0.00                   | 0.00              |
@@ -332,7 +332,7 @@ not add up exactly to the end-to-end median.)
 - **The talker is now almost the whole wait.** From the end of speech, the
   VAD's stop window (0.18–0.30 s) and Smart Turn (0.03–0.04 s) take
   0.2–0.3 s; the talker's first audible audio takes 0.6–1.0 s, plus
-  0.2–0.4 s of leading silence in the reply (VMP-M3). On the loaded m1-mini
+  0.2–0.4 s of leading silence in the reply (VMP-M3). On the loaded Mac mini M1
   Smart Turn alone took 0.4–0.9 s: that was the Mac's load, not Smart Turn.
 - `committed` and `response.created` arrive within 0.01 s: they are
   acknowledgements, sent before any model work.
@@ -391,13 +391,13 @@ not add up exactly to the end-to-end median.)
   21:24 with the `cancel_received` mark, which touches only cancelled replies) and their medians fell by
   0.16–0.96 s (small talk 1.80 → 1.48, incremental small-talk commit
   1.74 → 1.50, `upd500` 1.98 → 1.50, `upd2000` 1.66 → 1.50,
-  `incremental-ctx2000` 2.38 → 1.42). The reruns found gpu-server-002 at load
+  `incremental-ctx2000` 2.38 → 1.42). The reruns found GPU server 2 at load
   1.0–1.8 (the original runs: median 5.4), well inside the threshold either way.
 
-## Measured on the loaded m1-mini (2026-11-02)
+## Measured on the loaded Mac mini M1 (2026-11-02)
 
 200 runs (5 repeats of every preset; `local` skipped: no local talker),
-M1 Pro conductor, gpu-server-002 talker and STT, brain = Claude Code over
+M1 Pro conductor, GPU server 2 talker and STT, brain = Claude Code over
 ACP (`../brain`). Full tables:
 [results/2026-11-02-m1pro-gpu-server-002.md](results/2026-11-02-m1pro-gpu-server-002.md).
 
@@ -474,7 +474,7 @@ does not exercise well.
 ¹ with 1 s spacing the last partial usually starts before the end of speech
 and never covers the whole utterance.
 
-Each partial takes ~0.25 s on gpu-server-002. With partials every 0.5 s a
+Each partial takes ~0.25 s on GPU server 2. With partials every 0.5 s a
 transcript identical to the final one exists **0.06–0.17 s after the end of
 speech**, 0.6–1.9 s before the final transcription returns: the brain could
 start ~1 s earlier. Partials did not slow the talker (it is a different
@@ -527,24 +527,24 @@ it did not show a consistent gain here: the Mac-side turn detection noise
 (0.3–1.4 s, load 100–300) and OOM fallout in the same runs are larger than
 the 0.25 s it saves. Rerun on an idle conductor host.
 
-## Talker reply on m1-mini (VMP-M3): everyday-use figures (2026-11-06)
+## Talker reply on Mac mini M1 (VMP-M3): everyday-use figures (2026-11-06)
 
-Everyday-use figures: measured on m1-mini, the operator's desktop, under its
+Everyday-use figures: measured on Mac mini M1, the operator's desktop, under its
 everyday load (decided 2026-11-04 by Zahary Karadjov). They are not
-idle-host figures and are not comparable in absolute terms with the m4
+idle-host figures and are not comparable in absolute terms with the Mac M4
 VMP-M2 baseline. Both exports were taken there, alternating the two talker
 deploys repeat by repeat (A/B), so the comparison is between them:
 
-- the m1-mini VMP-M2 baseline, on the VMP-M2 talker (`7acb35531`): 200
+- the Mac mini M1 VMP-M2 baseline, on the VMP-M2 talker (`7acb35531`): 200
   runs, 40 cases × 5,
   [results/2026-11-05-m1-mini-gpu-server-002.md](results/2026-11-05-m1-mini-gpu-server-002.md);
 - VMP-M3, on the current talker (trim, TTS chunk 1, chunks 14/12; sources
   server.py 625cb015679c, onset.py 6f1693215755, minicpm.py d22bafb9012a):
-  180 runs, 36 cases × 5 (the four 8000-token cases left out, as on m4),
+  180 runs, 36 cases × 5 (the four 8000-token cases left out, as on Mac M4),
   [results/2026-11-05-m1-mini-gpu-server-002-m3.md](results/2026-11-05-m1-mini-gpu-server-002-m3.md).
 
 Both ran from a checkout of `c580f4809` (the inline gate VMP-M2 measured)
-with the m1-mini mode's `bench.py` and `guard.py`: repeat 1 and the
+with the Mac mini M1 mode's `bench.py` and `guard.py`: repeat 1 and the
 baseline's first 29 repeat-2 runs on 2026-11-06 01:53-03:57 EET, the rest
 10:18-14:16 EET:
 
@@ -576,7 +576,7 @@ tables are in the two exports.
 
 - The change is the talker's: the stages before response.created are equal
   (paired medians 0.000-0.002 s), and the gain is in the two talker stages.
-- The check passes (exit 0) under the m1-mini median-and-majority rule
+- The check passes (exit 0) under the Mac mini M1 median-and-majority rule
   (Q4, decided 2026-11-08 by Zahary Karadjov): the median leading silence
   over the cases fell 0.31 → 0.15 s, shorter in 35 of 36 cases (and end of
   speech → first audible 1.78 → 1.45 s, shorter in 34). Under the
@@ -584,27 +584,27 @@ tables are in the two exports.
   prints beside the result: `incremental/incremental/question`, whose
   leading silence is 0.16 s on the VMP-M2 talker and 0.20 s on the VMP-M3
   one (+0.04 s). Its cause: the talker trimmed 0.205-0.215 s in each of
-  its 5 runs, so what varies is m1-mini's playback side (per run 0.12-0.46 s against 0.06-0.29 s). Its
+  its 5 runs, so what varies is Mac mini M1's playback side (per run 0.12-0.46 s against 0.06-0.29 s). Its
   end of speech → first audible is still 0.25 s shorter (1.52 → 1.27 s).
   The leading silence measured here includes the loaded desktop's playback
-  path: 0.15 s median after the trim, against 0.07-0.08 s on m4.
-- Smart Turn's step and the conductor's feed lag are noisy on m1-mini
-  (feed lag median 0.10 and 0.11 s, up to 1.82 and 0.74 s), as the m1-mini
+  path: 0.15 s median after the trim, against 0.07-0.08 s on Mac M4.
+- Smart Turn's step and the conductor's feed lag are noisy on Mac mini M1
+  (feed lag median 0.10 and 0.11 s, up to 1.82 and 0.74 s), as the Mac mini M1
   mode records without a limit.
 
-**Load beside them** (before each run; medians, ranges): m1-mini 1-min
+**Load beside them** (before each run; medians, ranges): Mac mini M1 1-min
 load 13.2 (4.7-29.2) for the baseline and 13.8 (6.2-25.5) for VMP-M3,
 memory pressure "warning" before and after every run, swap 5.5-20.6 GB used
-(18.2-20.6 GB in the 01:53-03:57 session, 5.5-8.8 GB after it); gpu-server-002 13.9 (6.4-23.9) and
+(18.2-20.6 GB in the 01:53-03:57 session, 5.5-8.8 GB after it); GPU server 2 13.9 (6.4-23.9) and
 13.2 (4.2-24.0) of 24 CPUs, GPUs 0 % busy before every run. Rejected
-attempts, all run again: baseline 26 (15 for gpu-server-002's load, 11 for
+attempts, all run again: baseline 26 (15 for GPU server 2's load, 11 for
 a talker still recovering from an 8000-token run's out-of-memory), VMP-M3
-18 (gpu-server-002's load). No run failed outright, and none was discarded
-for m1-mini's load. The bench waited for gpu-server-002 several times while
+18 (GPU server 2's load). No run failed outright, and none was discarded
+for Mac mini M1's load. The bench waited for GPU server 2 several times while
 CI jobs held it at load 30-140, longest during VMP-M3's repeat 5 (its last
 3 runs took from 12:11 to 14:16 EET, with 5 attempts rejected for
-gpu-server-002's load). These runs kept gpu-server-002's limit; the operator
-has since dropped it in m1-mini mode (Q2, decided 2026-11-07 by Zahary
+GPU server 2's load). These runs kept GPU server 2's limit; the operator
+has since dropped it in Mac mini M1 mode (Q2, decided 2026-11-07 by Zahary
 Karadjov), under which the 33 attempts rejected for its load alone would
 have counted. The operator accepted that they were run again (Q6, decided
 2026-11-08 by Zahary Karadjov).
@@ -651,7 +651,7 @@ subscription access for Claude Code …"; seen 2026-11-17, below): the run is
 rejected, never accepted as unanswered, and the bench stops at once with
 **exit 6**, writing no export, since no retry on that account clears it;
 the checker refuses an export that accepted one. The bench's other exits: 2
-another bench holds the lock, 3 the hosts were not ready (or m1-mini's
+another bench holds the lock, 3 the hosts were not ready (or Mac mini M1's
 memory pressure turned critical), 4 a run was rejected `--attempts` times.
 
 **With the cloud talker (`--cloud gemini`, VMP-M11).** The conversation's
@@ -676,7 +676,7 @@ python3 latency/check_brain_results.py latency/results/<date>-m1-mini-gemini-bra
     --cloud gemini --variants early-facts
 ```
 
-Attempted on 2026-11-17 on m1-mini (early-facts, branch and repos × 3):
+Attempted on 2026-11-17 on Mac mini M1 (early-facts, branch and repos × 3):
 stopped after run 1 of 6, invalid. Agent Harbor's local account selection
 gave the brain a Claude account whose organization refuses Claude Code
 subscription access, so its warm-up and its turn failed with
@@ -687,7 +687,7 @@ gpu STT, the brain through `ah acp server`, the note spoken). The bench now
 stops on such a refusal (exit 6, above), and the key no longer reaches the
 brain (it did in that run: `with-gemini-key` wrapped the whole bench).
 
-**Measured on 2026-11-18 on m1-mini, with the brain's account pinned.** The
+**Measured on 2026-11-18 on Mac mini M1, with the brain's account pinned.** The
 operator chose one stored account for the brain's launch (call it
 account-B; Q5 (b), decided 2026-11-17 by Zahary Karadjov), pinned through
 `ah agent access-point --account` (`AH_ACP_ACCOUNT`, `../brain/README.md`;
@@ -705,9 +705,9 @@ python3 latency/check_brain_results.py latency/results/2026-11-18-m1-mini-gemini
     --cloud gemini --variants early-facts
 ```
 
-Everyday-use figures: measured on m1-mini, the operator's desktop, under
+Everyday-use figures: measured on Mac mini M1, the operator's desktop, under
 its everyday load (decided 2026-11-04 by Zahary Karadjov). They are not
-idle-host figures. m1-mini's 1-minute load was 5.5–12.5 before and after
+idle-host figures. Mac mini M1's 1-minute load was 5.5–12.5 before and after
 the runs, memory pressure warning (30–38 % free). Medians of 3, seconds
 from the true end of speech (range in brackets):
 
@@ -775,7 +775,7 @@ page: functional, not a measurement (`tests/test_brain_browser.py`).
 The runs cover ChatGPT and Grok only (Q11, decided 2026-11-18 by Zahary
 Karadjov): Gemini in the browser is recorded as not measurable (VMP-M7's
 O1 finding), so `--browser` takes `chatgpt`, `grok` or `local-test`. On
-m1-mini, per provider, 2 questions × 3 runs, in a `.noindex` checkout, from
+Mac mini M1, per provider, 2 questions × 3 runs, in a `.noindex` checkout, from
 the desktop session's tmux (Claude Code and the managed profile are the
 operator's; the brain pinned to the stored account `account-B`). The
 conversations are paced like a person's (approved by the operator,
@@ -799,10 +799,10 @@ python3 -B latency/check_brain_results.py latency/results/<date>-m1-mini-grok-br
 # ChatGPT: the same with --browser chatgpt and its own stamp and export
 ```
 
-**Grok: measured on 2026-11-19 on m1-mini, with repos n = 2 by decision.**
+**Grok: measured on 2026-11-19 on Mac mini M1, with repos n = 2 by decision.**
 Grok in the browser (grok.com in the installed Chrome, end-user posture, a
 copy of the managed profile), the brain pinned to account-B, `ah` 0.6.17
-built from agents `f54f288fe2`, under m1-mini's everyday load; early-facts,
+built from agents `f54f288fe2`, under Mac mini M1's everyday load; early-facts,
 stamp `20261119-m1-grok-brain`, `--attempts 1` under the operator's cap of
 6 conversations. 5 runs were accepted. The 6th conversation, repos r3, was
 rejected correctly: Grok's first reply was short, and Grok spoke again
@@ -826,7 +826,7 @@ python3 -B latency/check_brain_results.py latency/results/2026-11-19-m1-mini-gro
     --browser grok --variants early-facts
 ```
 
-Everyday-use figures (m1-mini's 1-minute load 4.24–13.86 before and after
+Everyday-use figures (Mac mini M1's 1-minute load 4.24–13.86 before and after
 the runs). Medians, seconds from the true end of speech (range in
 brackets):
 
@@ -848,10 +848,10 @@ account-B for all 6 sessions, with no account refusal; the export's
 validity line says the ACP server "selected each session's account", as in
 the cloud export above.
 
-**ChatGPT: measured on 2026-11-19 on m1-mini, 6 of 6 accepted.** ChatGPT in
+**ChatGPT: measured on 2026-11-19 on Mac mini M1, 6 of 6 accepted.** ChatGPT in
 the browser (chatgpt.com in the installed Chrome, end-user posture, a copy
 of the managed profile `default`), the brain pinned to account-B, `ah`
-0.6.17 built from agents `f54f288fe2`, under m1-mini's everyday load;
+0.6.17 built from agents `f54f288fe2`, under Mac mini M1's everyday load;
 early-facts, stamp `20261119-m1-chatgpt-brain-b`, `--attempts 1` under the
 operator's cap of 6 conversations. All 6 runs were accepted, with no
 rejected attempt. The stamp supersedes `20261119-m1-chatgpt-brain`, whose
@@ -867,7 +867,7 @@ python3 -B latency/check_brain_results.py latency/results/2026-11-19-m1-mini-cha
     --browser chatgpt --variants early-facts
 ```
 
-Everyday-use figures (m1-mini's 1-minute load 3.93–8.52 before and after
+Everyday-use figures (Mac mini M1's 1-minute load 3.93–8.52 before and after
 the runs). Medians, seconds from the true end of speech (range in
 brackets):
 
@@ -896,18 +896,18 @@ Every run records both hosts' load and is accepted only inside
 into model, tool, hook and other time from timestamps (`../brain/README.md`,
 "Latency breakdown"). `check_brain_results.py` re-checks every run, the
 recomputed measurements and the summary. The conductor host's load limit may
-be raised to 0.5 × its CPUs (8.0 on m4) for one results file only, by a
+be raised to 0.5 × its CPUs (8.0 on Mac M4) for one results file only, by a
 load control recorded in it: a few runs at load 4–8 against reference runs
 under 4, with the criterion fixed before the runs (per metric — first note,
 request sent, the brain's "other" time — the loaded median within the
 reference IQR of the reference median, and an exact two-sided Mann-Whitney
 p ≥ 0.05); the checker recomputes it from the control's raw values.
 
-**On m4: not measured (2026-11-03), m4 was never idle; the bench moved to
-m1-mini (decided 2026-11-04 by Zahary Karadjov; "On m1-mini" below).** Its 1-minute load
+**On Mac M4: not measured (2026-11-03), Mac M4 was never idle; the bench moved to
+Mac mini M1 (decided 2026-11-04 by Zahary Karadjov; "On Mac mini M1" below).** Its 1-minute load
 average stayed at 17–62 (02:25–03:12) from other sessions' builds and Spotlight, so no run
 could be accepted, and no reference runs under 4 could be taken for a load
-control. What the six pilot turns (m4 load 25–35, so diagnostic only,
+control. What the six pilot turns (Mac M4 load 25–35, so diagnostic only,
 not results) showed, from their timestamps:
 
 - Early partials fire: the stable partial (prefix rule) reached the brain
@@ -935,18 +935,18 @@ Ways to cut it, with the estimate and how it was made:
 | Warm read-only fork per question                             | little latency (the session is already warm); isolation and parallel partial work | prompt → first update 0.93–1.12 s, before the first model call 0.07–0.08 s              |
 | No user hooks in the brain's session                         | 0.1–0.4 s per turn                                                                | `hook_execution_complete` totals (Stop 0.06–0.35 s, UserPromptSubmit 0.06–0.07 s)       |
 
-**On m1-mini (`--host-mode m1-mini`): measured on 2026-11-14, through
+**On Mac mini M1 (`--host-mode m1-mini`): measured on 2026-11-14, through
 Agent Harbor's account selection.** The operator
-allowed this bench's Claude Code sessions on m1-mini (Q3, decided
+allowed this bench's Claude Code sessions on Mac mini M1 (Q3, decided
 2026-11-07 by Zahary Karadjov: one at a time, each ended after its run,
 nothing left running, no other agent work there, no audio or microphone).
-In this mode the bench records both hosts' load and m1-mini's memory
+In this mode the bench records both hosts' load and Mac mini M1's memory
 pressure per run with no limit, discards only runs that fail outright, runs
 each question's variants back to back with the first rotating by repeat
 (`brain_bench.plan`), and the export's run table lists both hosts' load in
 the order the runs ran; `check_brain_results.py --host-mode m1-mini` checks
-all of it. The run, from `PoC/voice-mode` in a fresh m1-mini checkout of
-`c580f4809` (the inline gate VMP-M2 measured) with the m1-mini harness and
+all of it. The run, from `PoC/voice-mode` in a fresh Mac mini M1 checkout of
+`c580f4809` (the inline gate VMP-M2 measured) with the Mac mini M1 harness and
 the `--brain-ah-acp-server` route of `28b457f5f` on top, and its check:
 
 ```bash
@@ -961,13 +961,13 @@ differs only by prettier's table padding and a `cspell:ignore` line. Neither
 file names itself, so only the stamp inside (`20261114-m1-brain-ah2`) keeps
 the name it was written under.
 
-Everyday-use figures: measured on m1-mini, the operator's desktop, under
+Everyday-use figures: measured on Mac mini M1, the operator's desktop, under
 its everyday load (decided 2026-11-04 by Zahary Karadjov). They are not
-idle-host figures and are not comparable in absolute terms with the m4
+idle-host figures and are not comparable in absolute terms with the Mac M4
 VMP-M2 baseline. 18 runs accepted and 0 rejected, every run answered, model
-telemetry on every answering turn, no usage limit reached. m1-mini's
+telemetry on every answering turn, no usage limit reached. Mac mini M1's
 1-minute load was 2.5–6.0 before and after the runs, memory pressure
-normal; gpu-server-002's 29.9–113.4 (recorded, no limit in this mode).
+normal; GPU server 2's 29.9–113.4 (recorded, no limit in this mode).
 
 The brain ran through `ah acp server` (`--brain-ah-acp-server`; `ah` 0.6.17
 built from agents `28b457f5f`), which selected each session's account
@@ -1005,15 +1005,15 @@ early with facts. What the runs show, from their breakdowns:
   repositories, counted from the checkouts or from the manifest. Three runs
   per case cannot tell whether the cancelled turn changes the agent's
   search or chance does.
-- **Not the hosts.** gpu-server-002 serves only the talker and STT, which
-  come before the request is sent; the brain's turn runs on m1-mini against
-  the provider. The slowest run began at gpu-server-002's lowest load
-  (29.9), and m1-mini's load stayed at 2.5–6.0.
+- **Not the hosts.** GPU server 2 serves only the talker and STT, which
+  come before the request is sent; the brain's turn runs on Mac mini M1 against
+  the provider. The slowest run began at GPU server 2's lowest load
+  (29.9), and Mac mini M1's load stayed at 2.5–6.0.
 - **Model:** 89 requests, time to first token median 1.02 s (0.86–9.36 s;
   4 above 3 s), 1.3–13.9 s each (median 3.2 s).
 - **Tools:** file searches (`Find`) took 0.5–12.8 s each (median 3.7 s);
   7 of the 68 searched the workspace's parent (`~/ah`); none hit the 20 s
-  timeout the m4 pilot did.
+  timeout the Mac M4 pilot did.
 - **Pre-fetched workspace facts** leave one model request (1.9–3.5 s) and no
   tool call in all six runs, the first useful event at 2.3–3.9 s, and the
   answers agree (the branch; 21 repositories).
@@ -1030,12 +1030,12 @@ answered 2.3–3.9 s after the end of speech, its request sent 0.17–0.89 s
 after it).
 
 History. Until 2026-11-12 it could not run: the bench is driven over ssh, and over ssh Claude Code is
-not signed in on m1-mini (`claude auth status --json`: `loggedIn` false,
+not signed in on Mac mini M1 (`claude auth status --json`: `loggedIn` false,
 `authMethod` none, for the brain's Claude Code 2.1.272 and the desktop's
 2.1.312). Its credentials are in the login keychain (the item exists), which
 an ssh session cannot read (`security show-keychain-info`: "User
 interaction is not allowed"). No login step may be taken for the bench, so
-it waits for the operator (the plan's VMP-M5, "m1-mini").
+it waits for the operator (the plan's VMP-M5, "Mac mini M1").
 
 Attempted on 2026-11-12 (stamp `20261112-m1-brain`), from a desktop-session
 tmux server where Claude Code was signed in (the operator's answer to Q9):
@@ -1045,7 +1045,7 @@ Nov 13 at 8pm (Europe/Sofia)" (the ACP `session/prompt` error "Internal
 error: …", stop reason `error`; the brain's telemetry, `api_error` with
 status 429). The bench of the time accepted them as unanswered runs; it was
 stopped after 4 runs and nothing was exported. The bench now stops on such
-a refusal (exit 5, above). m1-mini's 1-minute load during those runs was
+a refusal (exit 5, above). Mac mini M1's 1-minute load during those runs was
 77–127 (13.8 before). The rerun then waited for Agent Harbor's account selection in every mode
 (the operator's answer to the plan's Q11), and ran on 2026-11-14 (above).
 
@@ -1058,7 +1058,7 @@ Does passing the identifiers on screen as the STT `prompt` (the conductor's
 `stt_prompt_bench.py` (`./run.sh stt-prompt --repeat 3 --export
 results/2026-11-03-m4-stt-prompt`) says 40 identifier-heavy utterances
 (`say -o`, Samantha and Daniel; code names, repo, branch and crate names)
-over 10 screens to voice-stt on gpu-server-002 (faster-whisper large-v3
+over 10 screens to voice-stt on GPU server 2 (faster-whisper large-v3
 turbo) through the conductor's `stt.HttpSTT`, with no prompt, with the
 prompt the conductor builds from that screen (`screen.identifiers`, first
 40, `screen.stt_prompt`), and with another screen's prompt (control). The
@@ -1092,35 +1092,35 @@ checked by `check_stt_prompt_results.py`.
   vocabulary-matching `DomainErrorCorrector`) is still needed after STT.
 - Transcripts are deterministic: 0 of 240 repeats differed, in each of two
   runs (04:33 and 04:41 EET), which gave the same WER.
-- Latency: **BLOCKED**. m4's 1-minute load was 7.8-20.1 in the exported
+- Latency: **BLOCKED**. Mac M4's 1-minute load was 7.8-20.1 in the exported
   run's rounds (20-26 in the first run), against the 4.0 threshold, so no
   round counts. As diagnostics only, the prompt
   added a median +0.001 s per request (0.239 s without, 0.240 s with; paired
-  Wilcoxon p = 0.38). gpu-server-002 was at load 5-20 of 24 CPUs, GPUs 0 %
+  Wilcoxon p = 0.38). GPU server 2 was at load 5-20 of 24 CPUs, GPUs 0 %
   busy before each round (the bench waits 5 s first, so the GPU sample does
-  not show its own previous requests). WER does not depend on m4's load (the
+  not show its own previous requests). WER does not depend on Mac M4's load (the
   transcripts are the server's, greedy at temperature 0), so it counts.
 
-### STT prompt on m1-mini: everyday-use figures (2026-11-06)
+### STT prompt on Mac mini M1: everyday-use figures (2026-11-06)
 
-Everyday-use figures: measured on m1-mini, the operator's desktop, under its
+Everyday-use figures: measured on Mac mini M1, the operator's desktop, under its
 everyday load (decided 2026-11-04 by Zahary Karadjov). They are not
-idle-host figures and are not comparable in absolute terms with the m4
+idle-host figures and are not comparable in absolute terms with the Mac M4
 VMP-M2 baseline. Results:
 [results/2026-11-05-m1-mini-stt-prompt.md](results/2026-11-05-m1-mini-stt-prompt.md)
 (`check_stt_prompt_results.py --host-mode m1-mini`), from a checkout at
-`1a48cc735` (the m1-mini mode as landed), 14:34-14:36 EET:
+`1a48cc735` (the Mac mini M1 mode as landed), 14:34-14:36 EET:
 
 ```bash
 ./run.sh stt-prompt --repeat 3 --host-mode m1-mini --export results/2026-11-05-m1-mini-stt-prompt
 python3 check_stt_prompt_results.py results/2026-11-05-m1-mini-stt-prompt.json --host-mode m1-mini
 ```
 
-- WER: the same transcripts as on m4, so the same table (none 0.743, screen
+- WER: the same transcripts as on Mac M4, so the same table (none 0.743, screen
   0.486, other 0.760 exact WER; screen − none −0.257, p = 6e-5). Transcripts
   are the server's, so the conductor host cannot change them; 0 of 240
   repeats differed.
-- Latency, **measured** (3 of 3 rounds accepted; gpu-server-002 at load
+- Latency, **measured** (3 of 3 rounds accepted; GPU server 2 at load
   10.7-12.8 of 24 CPUs before and after each round, GPUs 0 % busy before):
   request → transcript median 0.261 s without the prompt (IQR 0.244-0.288,
   max 0.464), 0.262 s with the screen's (0.243-0.296, max 0.399), 0.264 s
@@ -1128,11 +1128,11 @@ python3 check_stt_prompt_results.py results/2026-11-05-m1-mini-stt-prompt.json -
   −0.0002 s (Wilcoxon p = 0.40), another screen's +0.007 s (p = 0.22): the
   prompt costs nothing measurable. The conditions alternated within each
   round, utterance by utterance.
-- Load beside them: m1-mini's 1-min load 10.0, 10.7 and 15.4 before the
+- Load beside them: Mac mini M1's 1-min load 10.0, 10.7 and 15.4 before the
   rounds (9.5-12.0 after), memory pressure "warning" before and after every
   round, swap 5.5-5.7 GB used.
 - A first run 6 minutes earlier (14:27-14:30) completed (exit 0) with the
-  same WER, and its latency "blocked": gpu-server-002's load was 31-34
+  same WER, and its latency "blocked": GPU server 2's load was 31-34
   before each round, above its talker-host limit of 24. It did not fail
   outright. It was replaced by the run above, not reported beside it: the
   second run wrote its export over the first one's, so the first run's
@@ -1174,10 +1174,10 @@ on the talker deploy started 2026-11-03T04:44:32Z (the VMP-M6a fix,
   for all 15 trials, so an over-long context no longer reaches the runs
   after it.
 - **Validity.** Each trial waited for the bench's guard: the bench lock,
-  the talker free (0 clients before, 1 during), gpu-server-002 within
+  the talker free (0 clients before, 1 during), GPU server 2 within
   `guard.IdleThreshold` (load 8.7-16.4 of 24, GPUs idle) and GPU 0 holding
-  only the talker's process. m4's load (17.8-63.9) is recorded but not
-  required: what is measured is GPU memory on gpu-server-002, which the
+  only the talker's process. Mac M4's load (17.8-63.9) is recorded but not
+  required: what is measured is GPU memory on GPU server 2, which the
   conductor host's CPU cannot change (the client only sends a 2.3 s
   utterance and reads the reply). The first-audio times in the results file
   (1.5-3.6 s from response.create, which here includes the context's
@@ -1228,18 +1228,18 @@ after `response.create`, VMP-M3).
 
 Validity. Decisions are a function of the audio and the models' outputs:
 every configuration ran twice, and the export records whether the
-decisions were the same in both. Where they were, they count at any m4
-load (the load is recorded per run). Latency depends on m4's CPU (Smart Turn
-runs on it), so it counts only from runs within `guard.IdleThreshold` (m4
+decisions were the same in both. Where they were, they count at any Mac M4
+load (the load is recorded per run). Latency depends on Mac M4's CPU (Smart Turn
+runs on it), so it counts only from runs within `guard.IdleThreshold` (Mac M4
 1-min load ≤ 4.0 before and after, memory pressure normal, feed lag ≤ 0.1 s).
 The bench takes the bench lock; without `--any-load` it waits for an idle
-m4 before each run (`--idle-wait`, then exit 3), reruns a run outside the
+Mac M4 before each run (`--idle-wait`, then exit 3), reruns a run outside the
 threshold up to `--attempts` times (then exit 4; the rejected attempt still
 counts for decisions), and a `--stamp` resume skips accepted runs and
 re-checks them.
 
-Measured on m4, 2026-11-03, 18 runs (one per configuration and repeat;
-m4 1-min load 3.7-9.1, none of the runs within the idle threshold before
+Measured on Mac M4, 2026-11-03, 18 runs (one per configuration and repeat;
+Mac M4 1-min load 3.7-9.1, none of the runs within the idle threshold before
 and after, so **every latency below is diagnostic**; the decisions are
 identical in both runs of every configuration, Smart Turn's probabilities
 to the last digit, so they count):
@@ -1299,24 +1299,24 @@ No configuration meets the pre-registered bounds (false cut-offs ≤ 10 %,
 fallback ends ≤ 10 %). By the criterion's rule for that case (lowest false
 cut-off rate plus fallback rate, then the lower median latency, compared
 exactly) the choice is **vad0.6-veto**,
-provisional on this m4 export until its latency is measured on an idle m4,
-and final since the m1-mini everyday-use run below and the operator's
+provisional on this Mac M4 export until its latency is measured on an idle Mac M4,
+and final since the Mac mini M1 everyday-use run below and the operator's
 ruling on it (`../conductor/README.md` "Turn end: gate or veto"). vad0.6-gate has the
 same rate (0.355): veto wins on its 33 ms lower diagnostic latency alone. `say` speech is not
 real speech, and Smart Turn was trained on real speech: these rates hold
 for this synthetic set; how it does on recorded speech is not measured.
 
-### Turn end on m1-mini: everyday-use figures (2026-11-05)
+### Turn end on Mac mini M1: everyday-use figures (2026-11-05)
 
-Everyday-use figures: measured on m1-mini, the operator's desktop, under its
+Everyday-use figures: measured on Mac mini M1, the operator's desktop, under its
 everyday load (decided 2026-11-04 by Zahary Karadjov). They are not
-idle-host figures and are not comparable in absolute terms with the m4
+idle-host figures and are not comparable in absolute terms with the Mac M4
 VMP-M2 baseline. Results:
 [results/2026-11-05-m1-mini-turn-end.md](results/2026-11-05-m1-mini-turn-end.md)
 (`check_turn_results.py --host-mode m1-mini`). The bench ran from a checkout
 at the VMP-M4 commit `c62a0e56b` (with this mode's harness changes), 18 runs,
 two per configuration, the configurations interleaved within each repeat.
-m1-mini (M1 Pro, 10 CPUs, 16 GB) was at a 1-min load of 6.5-15.6 before
+Mac mini M1 (M1 Pro, 10 CPUs, 16 GB) was at a 1-min load of 6.5-15.6 before
 the runs (below its usual 50-94 that evening), memory pressure "warning"
 before and after every run, swap 19.7-20.6 GB used.
 
@@ -1338,7 +1338,7 @@ python3 check_turn_results.py results/2026-11-05-m1-mini-turn-end.json --host-mo
 | vad0.6-veto   | 13                     | 3                     | 0.62 / 0.68 / 3.61             | 0.088 / 0.121                    | 0.174                  | 6.7, 9.9             |
 
 - Smart Turn's step (pause → verdict applied) takes 81-88 ms (median) on
-  m1-mini, against 33 ms on m4, so the veto saves 0.08-0.09 s over the gate
+  Mac mini M1, against 33 ms on Mac M4, so the veto saves 0.08-0.09 s over the gate
   here (0.21 / 0.40 / 0.62 s against 0.29 / 0.48 / 0.71 s). Every retraction
   still landed well before the talker's first audible audio (lag at most
   0.19 s against 0.61 s).
@@ -1346,14 +1346,14 @@ python3 check_turn_results.py results/2026-11-05-m1-mini-turn-end.json --host-mo
   loop stalled for 0.44 s (feed lag 0.42 s) while Smart Turn judged the
   300 ms pause of h300a; its verdict ("complete", p 0.908, the same as in r2)
   arrived after speech had resumed, so it was stale and the pause was held,
-  where r2 cut it (24 against 25 cut-offs). The m4 runs never stalled that
+  where r2 cut it (24 against 25 cut-offs). The Mac M4 runs never stalled that
   long, so this did not show there. Every other configuration, the veto ones
   included, decided identically in both runs. The vad0.2-gate row above
   gives r1's decisions in the export's tables (24).
 - The stall, recorded beside the result (the operator's answer to Q1,
-  decided 2026-11-07 by Zahary Karadjov: in m1-mini mode a disagreement
+  decided 2026-11-07 by Zahary Karadjov: in Mac mini M1 mode a disagreement
   counts when a measured event-loop stall explains it; the strict rule stays
-  for m4). `check_turn_results.py --host-mode m1-mini` passes (exit 0; exit 1
+  for Mac M4). `check_turn_results.py --host-mode m1-mini` passes (exit 0; exit 1
   before the ruling) and prints it:
 
   ```text
@@ -1364,7 +1364,7 @@ python3 check_turn_results.py results/2026-11-05-m1-mini-turn-end.json --host-mo
   export's own records: Smart Turn gave the same verdicts at the same audio
   positions in both runs (p 0.908 both times), so only the verdict's timing
   differs; the runs differ only at the pause that verdict judged; the run's
-  loop lag during inference (0.44 s) and its feed lag (0.42 s) are over m4's
+  loop lag during inference (0.44 s) and its feed lag (0.42 s) are over Mac M4's
   0.1 s feed-lag limit; between the judgement (frame 114) and the resumed
   speech (frame 132, 0.36 s of audio) 0.515 s of wall time passed, so the
   feeding fell 0.155 s behind inside that verdict's window; the verdict
@@ -1378,12 +1378,12 @@ python3 check_turn_results.py results/2026-11-05-m1-mini-turn-end.json --host-mo
   per-judgement maximum of the loop lag and `time.thread_time()` around the
   inference would record both.
 
-- Decisions otherwise equal m4's (same cut-offs, fallbacks and retractions
+- Decisions otherwise equal Mac M4's (same cut-offs, fallbacks and retractions
   per configuration), and the criterion picks `vad0.6-veto` again: no
   configuration is eligible, vad0.6-gate and vad0.6-veto share the lowest
   false cut-off + fallback rate (0.355), and veto has the lower median
   latency (0.620 against 0.709 s). With the check passing, the choice is
-  final (`../conductor/README.md` "Turn end: gate or veto"; the m4 export's
+  final (`../conductor/README.md` "Turn end: gate or veto"; the Mac M4 export's
   own line stays provisional until its idle latency lands).
 
 ## Browser voice (VMP-M7)
@@ -1426,7 +1426,7 @@ python3 check_browser_results.py --host-mode m1-mini results/<date>-m1-mini-brow
 page (it replies 0.6 s after the user stops plus a 0.3 s delay), not a
 measurement, so it neither waits for an idle host nor takes the bench lock;
 the load is recorded anyway. A provider run is a measurement: bench lock,
-guard.IdleThreshold on m4 before and after each run; with `--any-load` it is
+guard.IdleThreshold on Mac M4 before and after each run; with `--any-load` it is
 **diagnostic** (bench lock, load recorded, never a reason to reject; the
 export says it is not a latency measurement). A provider run uses the managed
 Agent Browser Profile `ah ask --browser-profile NAME` uses
@@ -1434,32 +1434,32 @@ Agent Browser Profile `ah ask --browser-profile NAME` uses
 the driver checks the page's login first and never starts voice mode on a
 signed-out page (a run without `login: authenticated` does not count).
 
-With `--host-mode m1-mini` (Q15, decided 2026-11-16 by Zahary Karadjov; "m1-mini:
+With `--host-mode m1-mini` (Q15, decided 2026-11-16 by Zahary Karadjov; "Mac mini M1:
 everyday-use figures" above) a provider run is a measurement under
-m1-mini's everyday load, judged by `guard.EverydayThreshold` instead of the
-idle threshold: each run must record m1-mini's 1-minute load and memory
-pressure before and after it, on m1-mini itself, and no load limit applies;
+Mac mini M1's everyday load, judged by `guard.EverydayThreshold` instead of the
+idle threshold: each run must record Mac mini M1's 1-minute load and memory
+pressure before and after it, on Mac mini M1 itself, and no load limit applies;
 a run without those records, or recorded on another host, is rejected. The
-bench does not wait for idle, stops (exit 3) when m1-mini's memory
+bench does not wait for idle, stops (exit 3) when Mac mini M1's memory
 pressure is critical, and refuses `--any-load`. The export records
 `host_mode: m1-mini` and `guard.EverydayThreshold`, says these are
 everyday-use figures (`guard.EVERYDAY_LABEL`) and shows each run's load and
 memory pressure before and after in its run table.
 `check_browser_results.py --host-mode m1-mini` requires all of that; in its
-default mode it rejects an m1-mini export, and the m4 idle check is
+default mode it rejects a Mac mini M1 export, and the Mac M4 idle check is
 unchanged. An export is built from the stamp's saved runs judged again under
 its own mode (`browser_bench.judged`), so `--summarize --host-mode m1-mini`
-counts a saved run only when the m1-mini rules accept it.
+counts a saved run only when the Mac mini M1 rules accept it.
 
-`--max-load L` adds one load limit to m1-mini mode. The operator decided it
-on 2026-11-17 (Zahary Karadjov) for the Grok rerun: "rerun on m1-mini under
+`--max-load L` adds one load limit to Mac mini M1 mode. The operator decided it
+on 2026-11-17 (Zahary Karadjov) for the Grok rerun: "rerun on Mac mini M1 under
 the guard (load at most 16)". Before each run the bench waits, polling every
-15 s and up to `--idle-wait`, until m1-mini's 1-minute load is at most L
+15 s and up to `--idle-wait`, until Mac mini M1's 1-minute load is at most L
 (exit 3 if it never is). A run whose recorded load before it is above L is
 rejected and run again. The load after a run is recorded, not limited: the
 run's own browser adds to it. The export records `max_load`, its markdown
 states the limit, and `check_browser_results.py --host-mode m1-mini`
-re-applies it to every accepted run. The option is refused outside m1-mini
+re-applies it to every accepted run. The option is refused outside Mac mini M1
 mode, where `guard.IdleThreshold` already limits the load.
 
 `--chrome` runs the provider page in the installed Google Chrome (the
@@ -1470,7 +1470,7 @@ operator's browser policy requires (decided 2026-11-16 by Zahary Karadjov).
 Each run records the browser binary, posture and window it had
 (`evidence.browser`, `posture`, `window`).
 
-Functional run on m4, 2026-11-03 (load 116–180, other sessions' builds):
+Functional run on Mac M4, 2026-11-03 (load 116–180, other sessions' builds):
 [results/2026-11-03-m4-browser-local.md](results/2026-11-03-m4-browser-local.md)
 and its `.json`. All 9 runs accepted; end of speech → first audible reply
 0.88–0.96 s: the page's own 0.6 s silence and 0.3 s delay, counted from
@@ -1478,30 +1478,30 @@ where its VAD (a higher threshold than the bench's) last heard speech, plus
 its reply's leading silence, as designed; the captured reply matches the page's reply file
 (spectrogram correlation 0.95–0.98).
 
-Grok, diagnostic, on m4, 2026-11-03 (load 8.3–33.5, other sessions' builds;
+Grok, diagnostic, on Mac M4, 2026-11-03 (load 8.3–33.5, other sessions' builds;
 headless; managed profile `default`, a copy of the session store `ah ask`'s
 engine uses):
 [results/2026-11-03-m4-browser-grok.md](results/2026-11-03-m4-browser-grok.md)
 and its `.json`. All 9 runs accepted (signed in, fake microphone, no browser
-CoreAudio IO). End of speech → first audible reply, **diagnostic only** (m4
+CoreAudio IO). End of speech → first audible reply, **diagnostic only** (Mac M4
 was above the 4.0 idle threshold): smalltalk 1.28–1.44 s (median 1.34),
 question 1.38–1.66 s (1.46), long 1.28–1.62 s (1.54). Grok plays a short
 chime when voice mode opens (before the speech; not counted). Grok's latency
-result is the m1-mini export below, not an idle m4 (the operator dropped the
-idle-m4 Grok deliverable on 2026-11-17). On 2026-11-03 ChatGPT and Gemini
+result is the Mac mini M1 export below, not an idle Mac M4 (the operator dropped the
+idle Mac M4 Grok deliverable on 2026-11-17). On 2026-11-03 ChatGPT and Gemini
 were not run: ChatGPT showed the voice browser, which then did not hide
 automation, a bot-challenge page headless and its sign-in page headed, and
 Gemini showed Google's consent gate, which the voice path does not answer
-(VMP-M7). ChatGPT ran on m1-mini on 2026-11-17 (below); Gemini, signed in
+(VMP-M7). ChatGPT ran on Mac mini M1 on 2026-11-17 (below); Gemini, signed in
 since, offers no voice conversation on its web page (below).
 
-Grok on m1-mini, 2026-11-17, everyday-use figures (Q15), load at most 16.
-Everyday-use figures: measured on m1-mini, the operator's desktop, under its
+Grok on Mac mini M1, 2026-11-17, everyday-use figures (Q15), load at most 16.
+Everyday-use figures: measured on Mac mini M1, the operator's desktop, under its
 everyday load (decided 2026-11-04 by Zahary Karadjov). They are not idle-host
-figures and are not comparable in absolute terms with the m4 VMP-M2
+figures and are not comparable in absolute terms with the Mac M4 VMP-M2
 baseline. The operator decided on 2026-11-17 (Zahary Karadjov): "rerun on
-m1-mini under the guard (load at most 16), replacing the overload-time
-figures", and dropped the idle-m4 Grok deliverable in favour of this
+Mac mini M1 under the guard (load at most 16), replacing the overload-time
+figures", and dropped the idle Mac M4 Grok deliverable in favour of this
 result. The installed Google Chrome 157 (`--chrome`), `end-user` posture
 (headed, offscreen window), managed profile `default` (a copy of the
 engine's session store, `root`), `--host-mode m1-mini --max-load 16`, one
@@ -1518,22 +1518,22 @@ rejects a first audible reply that is not after the end of speech, as the
 checker's stage order already did, and the case was run again.
 
 These figures replace the 2026-11-15 ones, which were taken headless at
-m1-mini load 24.6–47.9 (smalltalk median 1.18 s, question 1.24 s, long
+Mac mini M1 load 24.6–47.9 (smalltalk median 1.18 s, question 1.24 s, long
 1.28 s) and whose export was never landed. grok.com's voice control had
 changed on 2026-11-15 (an icon button, `aria-label="Voice mode"`,
 `data-composer-action="voice"`), and so had voice mode's text box; both
 selectors were fixed then (`adapters/grok/selectors.ts`).
 
-ChatGPT on m1-mini, 2026-11-17, everyday-use figures (Q15). Everyday-use
-figures: measured on m1-mini, the operator's desktop, under its everyday
+ChatGPT on Mac mini M1, 2026-11-17, everyday-use figures (Q15). Everyday-use
+figures: measured on Mac mini M1, the operator's desktop, under its everyday
 load (decided 2026-11-04 by Zahary Karadjov). They are not idle-host figures
-and are not comparable in absolute terms with the m4 VMP-M2 baseline. The
+and are not comparable in absolute terms with the Mac M4 VMP-M2 baseline. The
 operator approved this bench on 2026-11-17 (Zahary Karadjov): "the light
-ChatGPT voice bench on m1-mini, in m1-mini everyday-load mode, headless or
+ChatGPT voice bench on Mac mini M1, in Mac mini M1 everyday-load mode, headless or
 minimised, one run at a time, WAV files only, no audio aloud, no
 microphone, under the load guard, nothing left running". The same setup as
 the Grok rerun above (installed Chrome, `end-user` posture, offscreen
-window, a copy of the managed profile `default`, `--host-mode m1-mini
+window, a copy of the managed profile `default`, `--host-mode Mac mini M1
 --max-load 16`, one run per bench invocation):
 [results/2026-11-17-m1-mini-browser-chatgpt.md](results/2026-11-17-m1-mini-browser-chatgpt.md)
 and its `.json`. chatgpt.com was signed in, showed no challenge, and
@@ -1558,7 +1558,7 @@ voice mode kept on. The page shows no transcript, so whether the message
 joined the conversation is unknown (the check now reports it as unknown,
 not false).
 
-Gemini on m1-mini, 2026-11-17: not measured. Under option O1 (decided
+Gemini on Mac mini M1, 2026-11-17: not measured. Under option O1 (decided
 2026-11-17 by Zahary Karadjov) the operator signed a new managed profile,
 `gemini`, in to gemini.google.com in the installed Google Chrome on its own
 directory, keeping the whole profile. A read-only probe then opened a
@@ -1572,11 +1572,11 @@ measured through its API instead ("Cloud talker" below). Details: the plan's
 VMP-M7 Implementation Details, "Gemini O1: a same-browser sign-in
 (2026-11-17)".
 
-## Cloud talker: Gemini Live on m1-mini (VMP-M8): everyday-use figures (2026-11-16)
+## Cloud talker: Gemini Live on Mac mini M1 (VMP-M8): everyday-use figures (2026-11-16)
 
-Everyday-use figures: measured on m1-mini, the operator's desktop, under its
+Everyday-use figures: measured on Mac mini M1, the operator's desktop, under its
 everyday load (decided 2026-11-04 by Zahary Karadjov). They are not idle-host
-figures and are not comparable in absolute terms with the m4 VMP-M2 baseline.
+figures and are not comparable in absolute terms with the Mac M4 VMP-M2 baseline.
 
 The `gemini` preset runs the conductor's Gemini Live adapter
 (`--talker gemini`, `../conductor/talkers.py` `GeminiTalker`, model
@@ -1601,10 +1601,10 @@ it rejects a run that carries a cloud record.
 python3 check_results.py results/2026-11-16-m1-mini-gemini-live.json --cloud gemini --repeat 3 --host-mode m1-mini
 ```
 
-The run: a fresh m1-mini checkout of agents `187b1317f` with the cloud path
+The run: a fresh Mac mini M1 checkout of agents `187b1317f` with the cloud path
 (`.noindex`, its caches in `cache.noindex/`), 19:21-19:25 EET, one
 invocation per utterance and repeat with the desktop's load checked before
-each, STT on gpu-server-002 as in every preset (not in the reply's path):
+each, STT on GPU server 2 as in every preset (not in the reply's path):
 [results/2026-11-16-m1-mini-gemini-live.md](results/2026-11-16-m1-mini-gemini-live.md)
 and its `.json`. 12 of 12 runs accepted, each answered audibly; no quota or
 rate refusal; the check passes.
@@ -1630,13 +1630,13 @@ audible in playback
 0.00-0.03. Gemini stopped talking 0.32-0.34 s after the user started speaking
 over it (bargein).
 
-Load beside them (before each run): m1-mini's 1-minute load 3.4-5.2
+Load beside them (before each run): Mac mini M1's 1-minute load 3.4-5.2
 (median 3.8), memory pressure warning in every run (its everyday level;
 memory free 34-39 %), swap 8.8-8.9 GB and steady, feed lag at most 0.019 s.
 
 - Gemini Live is slower to the first audible reply than the gpu talker on
   the same desktop: 2.06 s median over the nine single-turn runs against
-  1.45 s for the VMP-M3 talker on m1-mini (median over its 36 cases), almost
+  1.45 s for the VMP-M3 talker on Mac mini M1 (median over its 36 cases), almost
   all of it in the model's 1.2-1.4 s before its first content.
 - A turn split at a pause (the long utterance, and the barge-in's "Never
   mind" part) first got no audible reply: Gemini Live answers only the last
@@ -1651,9 +1651,9 @@ memory free 34-39 %), swap 8.8-8.9 GB and steady, feed lag at most 0.019 s.
   (`../conductor/tests/test_gemini.py`,
   `test_a_split_turn_gets_the_reply_to_its_last_part`).
 
-## Local talker on m1-mini (Q-local): not measured (2026-11-17)
+## Local talker on Mac mini M1 (Q-local): not measured (2026-11-17)
 
-**The local path is not measured.** One run was made on m1-mini
+**The local path is not measured.** One run was made on Mac mini M1
 (`smalltalk`, end of speech → first audible reply 1.46 s, n = 1) before the
 run was stopped under the operator's terms, because macOS grew its swap. The
 operator accepted "not measured" as Q-local's result (decided 2026-11-17 by
@@ -1663,8 +1663,8 @@ local live responder is offered; SP9 is still Proposed and is not approved,
 so the spec does not say this yet.
 
 The operator's terms for the run (Q-local, decided 2026-11-17 by Zahary
-Karadjov): "Run the bench's `local` preset on m1-mini in everyday-load mode: conductor
-and the LFM talker on m1-mini, 3 utterances × 3 runs, under the load guard
+Karadjov): "Run the bench's `local` preset on Mac mini M1 in everyday-load mode: conductor
+and the LFM talker on Mac mini M1, 3 utterances × 3 runs, under the load guard
 (load ≤ 16, memory/swap pauses), no audio aloud, no microphone, WAV files
 only, nothing left running, model process ended afterwards, checkout
 removed. … If memory pressure goes critical or swap is exhausted, stop and
@@ -1676,7 +1676,7 @@ a `local` export with every check of the gpu matrix (the cases are the
 `local` preset's). A local export's title and JSON name the local talker on
 the conductor host (`talker_path: local`), and the host its runs record as
 the talker host's is the STT host (`stt_host`, `--stt`): the conductor
-still sends each turn to gpu-server-002's STT.
+still sends each turn to GPU server 2's STT.
 
 What happened. The talker (`../talker/run.sh`, LFM2.5-Audio-1.5B 8-bit MLX,
 2.3 GB on disk in `~/.cache/agent-harbor/voice-poc/talker/hf`, loaded in
@@ -1708,14 +1708,14 @@ first audible reply 1.46 s; turn complete 0.32 s; the talker's own
 `first_audio` 0.91 s and `first_text` 0.40 s, `commit_prefill` 0.38 s for
 1.96 s of audio, `context_prefill` 0.22 s; first audio chunk received
 1.24 s; received → audible in playback 0.22 s, after the talker trimmed
-0.60 s of leading silence. The m1-mini gpu path's `baseline/base/smalltalk`
+0.60 s of leading silence. The Mac mini M1 gpu path's `baseline/base/smalltalk`
 on the VMP-M3 talker was 1.64 s (1.28–2.18, n = 5;
 [results/2026-11-05-m1-mini-gpu-server-002-m3.md](results/2026-11-05-m1-mini-gpu-server-002-m3.md)).
 
-The local path stays unmeasured: m1-mini's swap was already near full
+The local path stays unmeasured: Mac mini M1's swap was already near full
 (about 10 of 11 GB used), and with the model loaded free memory fell from
 56 % to 23 %. The operator accepted "not measured" rather than setting other
-terms (another host, or m1-mini with swap headroom), so VMP-M11's findings
+terms (another host, or Mac mini M1 with swap headroom), so VMP-M11's findings
 table gives the local row as not measured, with this reason.
 
 ## VUC-T1: the surface prompts (2026-11-22)
@@ -1750,8 +1750,8 @@ export (exit 0: valid and F8 reproduced; 2: valid, F8 not reproduced).
 python3 check_vuc_t1_results.py results/<date>-m4-vuc-t1.json
 ```
 
-Run on 2026-11-22 from m1-mini under its everyday load, after the operator
-restored voice-stt on gpu-server-002 (his Q1 answer of 2026-11-22): the
+Run on 2026-11-22 from Mac mini M1 under its everyday load, after the operator
+restored voice-stt on GPU server 2 (his Q1 answer of 2026-11-22): the
 review page's own prompt gives exact WER 0.486 and identifier recall 0.268,
 reproducing F8 (**PASS**); the call brief's own prompt cuts exact WER from
 0.555 to 0.344 and the dictation vocabulary from 0.451 to 0.216. Results:
@@ -1762,7 +1762,7 @@ reproducing F8 (**PASS**); the call brief's own prompt cuts exact WER from
 
 <!-- cspell:ignore endsil prereg -->
 
-Everyday-use figures: measured on m1-mini, the operator's desktop, under its
+Everyday-use figures: measured on Mac mini M1, the operator's desktop, under its
 everyday load (decided 2026-11-04 by Zahary Karadjov). Results:
 [results/2026-11-22-m1-mini-end-silence.md](results/2026-11-22-m1-mini-end-silence.md)
 (`check_end_silence_results.py`).
@@ -1777,7 +1777,7 @@ corpora: the 44-pause turn corpus above (regenerated: all 50 WAVs have the
 2026-11-05 export's sha256) and a 40-utterance dictation corpus of review
 feedback and task specifications with 80 thinking pauses of 1-3 s. Both, the
 metrics and the pick rule were pre-registered in `end_silence_prereg.json`
-before the run. Four runs (each corpus twice, every value at once), m1-mini's
+before the run. Four runs (each corpus twice, every value at once), Mac mini M1's
 1-minute load 4.4-9.7, memory pressure warning, 41-46 % free, no guard pause.
 
 ```bash
@@ -1788,7 +1788,7 @@ python3 check_end_silence_results.py results/2026-11-22-m1-mini-end-silence.json
 ```
 
 (Run with the conductor venv's python; `LATENCY_CACHE` under a `.noindex`
-folder on m1-mini.)
+folder on Mac mini M1.)
 
 | end_silence_ms | turn: early read-backs (of 44) | dictation: early read-backs (of 80) | extra wait median [p10, p90] (s) |
 | -------------- | ------------------------------ | ----------------------------------- | -------------------------------- |
@@ -1815,7 +1815,7 @@ folder on m1-mini.)
 
 ## Next
 
-1. Done on m4 (above): on an idle conductor host the talker is the wait.
+1. Done on Mac M4 (above): on an idle conductor host the talker is the wait.
    Keep contexts ≤ 4000 tokens: the talker answers up to about 4000 and its
    failures above that are now clean, so they no longer reach later runs
    (VMP-M6a, "Context limit" above).
@@ -1823,15 +1823,15 @@ folder on m1-mini.)
    starts speaking sooner (shorter first audio chunks).
 3. Done in VMP-M4 (above, "Turn end"): Smart Turn runs on a worker thread
    off the event loop, as a gate or a veto. Still open: its latency on an
-   idle m4, and a turn-end model that does better than Smart Turn v3 on
+   idle Mac M4, and a turn-end model that does better than Smart Turn v3 on
    mid-sentence pauses.
 4. Done in VMP-M5 (above): the brain gets the stable partial at once, and
    `/v1/brain/events` amends or cancels the request in flight when the final
-   transcript differs. Measured on m1-mini on 2026-11-14 ("On m1-mini"
+   transcript differs. Measured on Mac mini M1 on 2026-11-14 ("On Mac mini M1"
    above): early partials did not shorten the brain's answer there, and
-   pre-fetched workspace facts did (2.6 and 3.8 s median). The idle-m4
+   pre-fetched workspace facts did (2.6 and 3.8 s median). The idle Mac M4
    measurement is not planned: the plan retired it as superseded by the
-   m1-mini run. Still open: a fast first stage (a quick LLM that decides
+   Mac mini M1 run. Still open: a fast first stage (a quick LLM that decides
    "work or nothing" in < 1 s before the agent runs).
 5. Done in VMP-M6 (conductor `--screen`): screen context goes to the talker
    as mid-session items while the user is silent and the talker idle, not in

@@ -98,12 +98,12 @@ VUC-C9 has two parts, pre-registered before either ran:
   the coverage measurement, with briefs that have Expected questions, the
   same 60 questions and run 2's grader. `coverage.py --run 3` writes it.
 - **Part B**, [`preregistration/c9_delegation.md`](preregistration/c9_delegation.md):
-  18 spoken workspace questions to gpu-server-002's talker, with run 3's
+  18 spoken workspace questions to GPU server 2's talker, with run 3's
   summary as the call brief item and the delegation contract in the
   instructions (`../conductor/talker_prompts.py`), judged on what the
   talker states. `delegation.py sessions` runs them (it holds the
-  gpu-server-002 mutex and needs the talker to itself), and
-  `delegation.py judge` lists and grades the claims on gpu-server-001.
+  GPU server 2 mutex and needs the talker to itself), and
+  `delegation.py judge` lists and grades the claims on GPU server 1.
 
 `c9_export.py flags` lists what the hand check must read, and
 `c9_export.py build` writes `results/<date>-c9-run3.{json,md}`.

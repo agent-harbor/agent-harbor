@@ -52,7 +52,7 @@ latency per request with word error rate against the script, and for TTS
 the time to the first audio byte, total time and real-time factor
 (synthesis time / audio length). The first run of each backend is a warm-up.
 
-### What runs on gpu-server-002
+### What runs on GPU server 2
 
 | Container | Image                                                 | Port | GPU                | Data                             |
 | --------- | ----------------------------------------------------- | ---- | ------------------ | -------------------------------- |
@@ -136,8 +136,8 @@ their text.
 - Use the `<host>.home.arpa` names, not `<host>.local`. The mDNS name also
   resolves to the host's link-local IPv6 address, listed first, and nothing
   listens there: Python's `socket.create_connection` (httpx, websockets)
-  waits about 1 s on it before it tries IPv4. Measured from m4 on
-  2026-11-02 (5 connections each to gpu-server-002 :8771): 1.008–1.012 s per
+  waits about 1 s on it before it tries IPv4. Measured from Mac M4 on
+  2026-11-02 (5 connections each to GPU server 2 :8771): 1.008–1.012 s per
   connection to `gpu-server-002.local`, 0.004–0.009 s to
   `gpu-server-002.home.arpa`, which resolves to IPv4 only (curl, with Happy
   Eyeballs, loses 0.2 s per connection instead). Keep one HTTP client

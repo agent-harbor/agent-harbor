@@ -28,10 +28,10 @@ export under `latency/results/` or from the plan
 (`milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org`), with its host
 mode:
 
-- **m1-mini everyday**: measured on m1-mini, the operator's desktop, under
+- **Mac mini M1 everyday**: measured on Mac mini M1, the operator's desktop, under
   its everyday load (decided 2026-11-04 by Zahary Karadjov). These are not
   idle-host figures.
-- **m4 idle**: m4's 1-minute load at most 4.0 before and after every run
+- **Mac M4 idle**: Mac M4's 1-minute load at most 4.0 before and after every run
   (`guard.IdleThreshold`).
 - **diagnostic**: taken outside either rule. Not a result.
 
@@ -45,19 +45,19 @@ the first 20 ms window above RMS 300, for every path. "Brain's answer
 spoken" is when the talker's reply that carries the brain's finding becomes
 audible.
 
-| Path                 | What answers                                                            | Host mode                         | End of speech → first audible reply                                                                    | End of speech → brain's answer spoken                                                                           | Source                                                                                                                                                      |
-| -------------------- | ----------------------------------------------------------------------- | --------------------------------- | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| local                | LFM2.5-Audio-1.5B on the Mac (MLX)                                      | m1-mini everyday (one run)        | not measured: one run, smalltalk 1.46 (n 1), then the run stopped under the operator's terms (below)   | not measured                                                                                                    | [latency/README.md, "Local talker on m1-mini (Q-local)"](latency/README.md#local-talker-on-m1-mini-q-local-not-measured-2026-11-17)                         |
-| gpu                  | MiniCPM-o 4.5 on gpu-server-002, VMP-M3 talker                          | m1-mini everyday                  | **1.45** median over 36 cases (IQR 1.28-1.65)                                                          | pre-fetched facts: **7.58** branch, **13.66** repos; late: 30.18, 34.92; early: 52.40, 89.52 (median of 3 each) | [m3 export](latency/results/2026-11-05-m1-mini-gpu-server-002-m3.md); [brain export](latency/results/2026-11-14-m1-mini-brain.json)                         |
-| cloud                | Gemini Live, `gemini-2.5-flash-native-audio-preview-09-2025`, free tier | m1-mini everyday                  | **2.28** median, p90 3.68, n 12 (2.06 over the 9 single-turn runs)                                     | pre-fetched facts: **6.16** branch, **7.04** repos (median of 3; account-B pinned)                              | [Gemini Live export](latency/results/2026-11-16-m1-mini-gemini-live.md); [brain export](latency/results/2026-11-18-m1-mini-gemini-brain.md)                 |
-| cloud                | OpenAI Realtime                                                         | –                                 | not tested                                                                                             | not tested                                                                                                      | no key was provided (VMP-M8)                                                                                                                                |
-| browser subscription | Grok, grok.com in the installed Chrome 157                              | m1-mini everyday, load at most 16 | smalltalk **1.08**, question **1.32**, long **1.64** (median of 3 each)                                | pre-fetched facts: **14.86** branch (n 3), **31.20** repos (n 2, by decision; account-B pinned)                 | [Grok export](latency/results/2026-11-17-m1-mini-browser-grok.md); [brain export](latency/results/2026-11-19-m1-mini-grok-brain.md)                         |
-| browser subscription | ChatGPT, chatgpt.com in the installed Chrome 157                        | m1-mini everyday, load at most 16 | smalltalk **1.58**, question **2.96**, long **2.58** (median of 3 each)                                | pre-fetched facts: **10.23** branch, **27.90** repos (median of 3; account-B pinned)                            | [ChatGPT export](latency/results/2026-11-17-m1-mini-browser-chatgpt.md); [brain export](latency/results/2026-11-19-m1-mini-chatgpt-brain-b.md)              |
-| browser subscription | Gemini, gemini.google.com in the installed Chrome 157                   | –                                 | signed in (O1, 2026-11-17), but the web page offers no Gemini Live control, only Dictate; not measured | not measurable: no voice conversation to put a brain into (O1; Q11 (a))                                         | [plan, VMP-M7](../../milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org) (Implementation Details, "Gemini O1: a same-browser sign-in (2026-11-17)") |
+| Path                 | What answers                                                            | Host mode                             | End of speech → first audible reply                                                                    | End of speech → brain's answer spoken                                                                           | Source                                                                                                                                                      |
+| -------------------- | ----------------------------------------------------------------------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| local                | LFM2.5-Audio-1.5B on the Mac (MLX)                                      | Mac mini M1 everyday (one run)        | not measured: one run, smalltalk 1.46 (n 1), then the run stopped under the operator's terms (below)   | not measured                                                                                                    | [latency/README.md, "Local talker on Mac mini M1 (Q-local)"](latency/README.md#local-talker-on-mac-mini-m1-q-local-not-measured-2026-11-17)                 |
+| gpu                  | MiniCPM-o 4.5 on GPU server 2, VMP-M3 talker                            | Mac mini M1 everyday                  | **1.45** median over 36 cases (IQR 1.28-1.65)                                                          | pre-fetched facts: **7.58** branch, **13.66** repos; late: 30.18, 34.92; early: 52.40, 89.52 (median of 3 each) | [m3 export](latency/results/2026-11-05-m1-mini-gpu-server-002-m3.md); [brain export](latency/results/2026-11-14-m1-mini-brain.json)                         |
+| cloud                | Gemini Live, `gemini-2.5-flash-native-audio-preview-09-2025`, free tier | Mac mini M1 everyday                  | **2.28** median, p90 3.68, n 12 (2.06 over the 9 single-turn runs)                                     | pre-fetched facts: **6.16** branch, **7.04** repos (median of 3; account-B pinned)                              | [Gemini Live export](latency/results/2026-11-16-m1-mini-gemini-live.md); [brain export](latency/results/2026-11-18-m1-mini-gemini-brain.md)                 |
+| cloud                | OpenAI Realtime                                                         | –                                     | not tested                                                                                             | not tested                                                                                                      | no key was provided (VMP-M8)                                                                                                                                |
+| browser subscription | Grok, grok.com in the installed Chrome 157                              | Mac mini M1 everyday, load at most 16 | smalltalk **1.08**, question **1.32**, long **1.64** (median of 3 each)                                | pre-fetched facts: **14.86** branch (n 3), **31.20** repos (n 2, by decision; account-B pinned)                 | [Grok export](latency/results/2026-11-17-m1-mini-browser-grok.md); [brain export](latency/results/2026-11-19-m1-mini-grok-brain.md)                         |
+| browser subscription | ChatGPT, chatgpt.com in the installed Chrome 157                        | Mac mini M1 everyday, load at most 16 | smalltalk **1.58**, question **2.96**, long **2.58** (median of 3 each)                                | pre-fetched facts: **10.23** branch, **27.90** repos (median of 3; account-B pinned)                            | [ChatGPT export](latency/results/2026-11-17-m1-mini-browser-chatgpt.md); [brain export](latency/results/2026-11-19-m1-mini-chatgpt-brain-b.md)              |
+| browser subscription | Gemini, gemini.google.com in the installed Chrome 157                   | –                                     | signed in (O1, 2026-11-17), but the web page offers no Gemini Live control, only Dictate; not measured | not measurable: no voice conversation to put a brain into (O1; Q11 (a))                                         | [plan, VMP-M7](../../milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org) (Implementation Details, "Gemini O1: a same-browser sign-in (2026-11-17)") |
 
 Notes on the table:
 
-- **local: not measured.** One run was made on m1-mini on 2026-11-17
+- **local: not measured.** One run was made on Mac mini M1 on 2026-11-17
   (Q-local: `local/base/smalltalk` r1, end of speech → first audible reply
   1.46 s, n = 1). The run was then stopped under the operator's terms,
   because with the model loaded macOS grew its swap, and nothing was
@@ -67,15 +67,15 @@ Notes on the table:
   2026-11-17 by Zahary Karadjov, keeps the measurement as a requirement
   before a local live responder is offered, in
   [Voice-Backend-System.md](../../specs/Voice-Backend-System.md), "Local
-  Backend Guarantee". Earlier benches left `local` out: on m4 nothing
-  served it (VMP-M2), and the m1-mini runs pointed `--local-talker` at a
+  Backend Guarantee". Earlier benches left `local` out: on Mac M4 nothing
+  served it (VMP-M2), and the Mac mini M1 runs pointed `--local-talker` at a
   closed port on purpose (`ws://127.0.0.1:9`, VMP-M3).
-- **gpu, the talker's figure** is the VMP-M3 talker on m1-mini
+- **gpu, the talker's figure** is the VMP-M3 talker on Mac mini M1
   (2026-11-06; VAD stop 0.2 s with the inline Smart Turn gate, the
   configuration VMP-M2 measured). Per utterance, with incremental prefill
   (the talker's default): smalltalk 1.28, question 1.27, long 1.65 s.
 - **gpu, the brain's answer spoken** is measured. It comes from the VMP-M5
-  brain bench (2026-11-14, m1-mini everyday; brain = Claude Code through
+  brain bench (2026-11-14, Mac mini M1 everyday; brain = Claude Code through
   `ah acp`, gpu talker and STT). Each run records when the talker's reply
   carrying the brain's note became audible (`from_true_end.note_audible`);
   the export's markdown does not tabulate it, so the medians above are taken
@@ -98,7 +98,7 @@ Notes on the table:
   repos at n = 2 by decision (Q14 (a), decided 2026-11-19 by Zahary
   Karadjov: "accept repos with n=2 (31.20 s), recorded as a deviation").
   The VMP-M5 brain bench ran with Grok's web voice mode as the talker
-  (`brain_bench.py --browser grok`, 2026-11-19, m1-mini everyday,
+  (`brain_bench.py --browser grok`, 2026-11-19, Mac mini M1 everyday,
   pre-fetched facts; the brain pinned to account-B, `ah` built from agents
   `f54f288fe2`): the brain's note is typed into the same voice conversation
   once Grok's reply has been quiet for 0.6 s. Of the 6 conversations
@@ -113,7 +113,7 @@ Notes on the table:
   question (`latency/README.md`, "Brain: first useful event").
 - **ChatGPT in the browser, the brain's answer spoken** is measured. The
   same bench ran with ChatGPT's web voice mode as the talker
-  (`brain_bench.py --browser chatgpt`, 2026-11-19, m1-mini everyday,
+  (`brain_bench.py --browser chatgpt`, 2026-11-19, Mac mini M1 everyday,
   pre-fetched facts; the brain pinned to account-B, `ah` built from agents
   `f54f288fe2`): the brain's note is typed into voice mode's "Type" box once
   ChatGPT's reply has been quiet for 0.6 s. All 6 conversations were
@@ -131,7 +131,7 @@ Notes on the table:
   (Q15 (a), decided 2026-11-19 by Zahary Karadjov).
 - **cloud, the brain's answer spoken** is measured (Q2 (a), decided
   2026-11-17 by Zahary Karadjov). The VMP-M5 brain bench ran with the Gemini
-  Live talker (`brain_bench.py --cloud gemini`, 2026-11-18, m1-mini
+  Live talker (`brain_bench.py --cloud gemini`, 2026-11-18, Mac mini M1
   everyday, pre-fetched facts, branch and repos × 3; gpu STT). The brain ran
   through `ah agent access-point` pinned to one stored account, account-B
   (Q5 (b), decided 2026-11-17 by Zahary Karadjov; `ah` built from agents
@@ -154,13 +154,13 @@ Notes on the table:
 ### What the measurements show
 
 1. **The talker answers in about 1-3 s; the brain takes 16-94 s unless it
-   is given the facts.** On m1-mini the table's medians are 1.08-2.96 s
+   is given the facts.** On Mac mini M1 the table's medians are 1.08-2.96 s
    (Gemini Live's barge-in reply, 3.78 s, is the one case above). The
    brain's first useful event without pre-fetched facts was 16.01-94.16 s
    (brain export, 12 runs).
 
 2. **Early partials did not bring the answer sooner. Pre-fetched facts did**
-   (VMP-M5, m1-mini everyday, 2026-11-14). Early partials sent the brain its
+   (VMP-M5, Mac mini M1 everyday, 2026-11-14). Early partials sent the brain its
    request about 2.2 s sooner (0.67 and 0.93 s after the end of speech,
    against 2.82 and 3.02 s late). The median first useful event, late / early
    / early with pre-fetched workspace facts, was 29.3 / 51.2 / 2.6 s for
@@ -199,7 +199,7 @@ Notes on the table:
 
 5. **Gemini Live is slower than the gpu talker on the same desktop.** Over
    the single-turn utterances, Gemini Live's median is 2.06 s against 1.45 s
-   for the gpu talker (both m1-mini everyday; different case sets, plan
+   for the gpu talker (both Mac mini M1 everyday; different case sets, plan
    VMP-M8). Per utterance against the gpu talker's commit-prefill baseline
    cases: smalltalk 2.48 against 1.64, question 2.06 against 1.61, long 2.06
    against 1.57 s. Almost all of the difference is Gemini's own wait from the
@@ -210,7 +210,7 @@ Notes on the table:
 6. **The turn-end setting chosen for production costs about 0.3 s over the
    measured one.** The choice is VAD stop 0.6 s with Smart Turn as a veto,
    final since the operator's ruling of 2026-11-07 (Zahary Karadjov). On
-   m1-mini it ends a turn 0.62 s (median) after the true end, with 13 false
+   Mac mini M1 it ends a turn 0.62 s (median) after the true end, with 13 false
    cut-offs at 44 mid-sentence pauses and 3 fallback ends in 50 utterances
    ([turn-end export](latency/results/2026-11-05-m1-mini-turn-end.md)).
    The talker figures above used VAD 0.2 s with the inline gate (0.219 s to
@@ -222,15 +222,15 @@ Notes on the table:
    each), and only `say` speech was tested.
 
 7. **What else the talker needs** (plan, VMP-M2, M3, M6a, M6):
-   - Incremental prefill saves the commit prefill, 0.25-0.30 s (m4 idle).
+   - Incremental prefill saves the commit prefill, 0.25-0.30 s (Mac M4 idle).
    - The leading-silence trim cut the silence before the reply from 0.31 to
      0.15 s, and end of speech → first audible from 1.78 to 1.45 s
-     (m1-mini everyday, shorter in 34 of 36 cases).
+     (Mac mini M1 everyday, shorter in 34 of 36 cases).
    - MiniCPM-o on a 24 GB card answers with up to about 4000 tokens of
      context; at 6000 and 8000 tokens some replies run out of GPU memory,
      cleanly ([context-limit export](latency/results/2026-11-03-gpu-server-002-context-limit.md)).
    - Context costs less as a mid-session item than in the instructions
-     (m4 idle, question, median end of speech → first audible): none 1.34 s;
+     (Mac M4 idle, question, median end of speech → first audible): none 1.34 s;
      ~500 tokens 1.50 s as an item, 1.62 s in the instructions; ~2000 tokens
      1.50 s as an item, 2.24 s in the instructions. In the instructions it
      costs about 0.4 s per 1000 tokens.
@@ -239,7 +239,7 @@ Notes on the table:
    As the STT prompt they cut exact-identifier WER from 0.74 to 0.49 on 40
    identifier-heavy utterances (Wilcoxon p 6e-5); another screen's
    identifiers changed nothing. Request → transcript: 0.261 s without the
-   prompt, 0.262 s with it (m1-mini everyday,
+   prompt, 0.262 s with it (Mac mini M1 everyday,
    [STT prompt export](latency/results/2026-11-05-m1-mini-stt-prompt.md)).
    Identifier recall was still only 0.27, so the domain correction step is
    still needed.
@@ -258,21 +258,21 @@ Karadjov and applied to the two voice specs;
 [findings-spec-proposals.md](findings-spec-proposals.md) lists each with the
 text it replaced, the finding behind it and its commit.
 
-| Choice                                                                                                                                                                                                                                                                      | Supported by                                                                                                                                          | Voice-Channel.md sections                                                                                                                   |
-| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| The live responder is a speech-to-speech talker driven by a conductor; the agent (the brain) works in parallel and never speaks directly. The conductor owns turn detection, fans the audio out to the talker and STT, and inserts findings into the talker's conversation. | 1: the talker answers in about 1-3 s, the brain in 16-94 s without facts.                                                                             | "Architecture"; "Real-Time Manager Call Orchestration"; "Persistent Voice Call Contract" (steps 4-5 assume a text reply passed through TTS) |
-| The brain's first prompt carries pre-fetched workspace facts (repositories and their branches), as the live responder's prompt already carries a snapshot.                                                                                                                  | 2: 2.6 / 3.8 s against 29.3 / 33.7 s late.                                                                                                            | "Live Responder Prompt Contract"; "Manager Thinking Assistant Contract"                                                                     |
-| Keep amend and cancel of an in-flight brain request when the final transcript differs.                                                                                                                                                                                      | VMP-M5 deliverable 1, built and tested; it implements the interruption contract's "accept mid-answer corrections".                                    | "Live Responder Prompt Contract" (interruption contract): no change                                                                         |
-| A finding must not wait behind the talker's own holding reply.                                                                                                                                                                                                              | 3: 1.81-13.73 s of waiting with pre-fetched facts.                                                                                                    | "Manager Thinking Assistant Contract" (reporting)                                                                                           |
-| The talker must not state workspace facts; prompt instructions alone did not hold.                                                                                                                                                                                          | 4: 6 of 18 runs.                                                                                                                                      | "Live Responder Prompt Contract" (delegation contract)                                                                                      |
-| Turn end: the VAD proposes the end (stop window 0.6 s) and a semantic turn-end model may retract it before any reply audio is heard.                                                                                                                                        | 6: retractions landed at most 0.19 s after the end (m1-mini everyday; 32-37 ms on m4, diagnostic), before the talker's first audible audio at 0.61 s. | "Persistent Voice Call Contract" (step 3)                                                                                                   |
-| The talker gets incremental prefill, the leading-silence trim, a context of at most about 4000 tokens (MiniCPM-o on 24 GB), and screen context as mid-session items while the user is silent.                                                                               | 7.                                                                                                                                                    | "Live Responder Prompt Contract" (snapshot); "Source-Specific Context Snapshot APIs"                                                        |
-| STT gets the on-screen identifiers as its prompt, ahead of domain correction.                                                                                                                                                                                               | 8.                                                                                                                                                    | "Transcription Pipeline", Stage 1                                                                                                           |
-| The brain runs through Agent Harbor's ACP server, with account selection.                                                                                                                                                                                                   | 9.                                                                                                                                                    | "Manager Thinking Assistant Contract"                                                                                                       |
+| Choice                                                                                                                                                                                                                                                                      | Supported by                                                                                                                                                  | Voice-Channel.md sections                                                                                                                   |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| The live responder is a speech-to-speech talker driven by a conductor; the agent (the brain) works in parallel and never speaks directly. The conductor owns turn detection, fans the audio out to the talker and STT, and inserts findings into the talker's conversation. | 1: the talker answers in about 1-3 s, the brain in 16-94 s without facts.                                                                                     | "Architecture"; "Real-Time Manager Call Orchestration"; "Persistent Voice Call Contract" (steps 4-5 assume a text reply passed through TTS) |
+| The brain's first prompt carries pre-fetched workspace facts (repositories and their branches), as the live responder's prompt already carries a snapshot.                                                                                                                  | 2: 2.6 / 3.8 s against 29.3 / 33.7 s late.                                                                                                                    | "Live Responder Prompt Contract"; "Manager Thinking Assistant Contract"                                                                     |
+| Keep amend and cancel of an in-flight brain request when the final transcript differs.                                                                                                                                                                                      | VMP-M5 deliverable 1, built and tested; it implements the interruption contract's "accept mid-answer corrections".                                            | "Live Responder Prompt Contract" (interruption contract): no change                                                                         |
+| A finding must not wait behind the talker's own holding reply.                                                                                                                                                                                                              | 3: 1.81-13.73 s of waiting with pre-fetched facts.                                                                                                            | "Manager Thinking Assistant Contract" (reporting)                                                                                           |
+| The talker must not state workspace facts; prompt instructions alone did not hold.                                                                                                                                                                                          | 4: 6 of 18 runs.                                                                                                                                              | "Live Responder Prompt Contract" (delegation contract)                                                                                      |
+| Turn end: the VAD proposes the end (stop window 0.6 s) and a semantic turn-end model may retract it before any reply audio is heard.                                                                                                                                        | 6: retractions landed at most 0.19 s after the end (Mac mini M1 everyday; 32-37 ms on Mac M4, diagnostic), before the talker's first audible audio at 0.61 s. | "Persistent Voice Call Contract" (step 3)                                                                                                   |
+| The talker gets incremental prefill, the leading-silence trim, a context of at most about 4000 tokens (MiniCPM-o on 24 GB), and screen context as mid-session items while the user is silent.                                                                               | 7.                                                                                                                                                            | "Live Responder Prompt Contract" (snapshot); "Source-Specific Context Snapshot APIs"                                                        |
+| STT gets the on-screen identifiers as its prompt, ahead of domain correction.                                                                                                                                                                                               | 8.                                                                                                                                                            | "Transcription Pipeline", Stage 1                                                                                                           |
+| The brain runs through Agent Harbor's ACP server, with account selection.                                                                                                                                                                                                   | 9.                                                                                                                                                            | "Manager Thinking Assistant Contract"                                                                                                       |
 
 What the evidence does not decide:
 
-- **Which talker is the default.** On m1-mini the gpu talker (1.45 s), Grok
+- **Which talker is the default.** On Mac mini M1 the gpu talker (1.45 s), Grok
   in the browser (1.08-1.64 s) and ChatGPT in the browser (1.58-2.96 s) are
   close, and their figures are taken at different points (above). The
   conductor paths and both browser paths have spoken the brain's findings;
@@ -299,15 +299,15 @@ What the evidence does not decide:
 
 Kept for the record. Do not compare them with the table above.
 
-- gpu talker before the VMP-M3 changes, **m4 idle** (2026-11-02, VMP-M2
+- gpu talker before the VMP-M3 changes, **Mac M4 idle** (2026-11-02, VMP-M2
   talker): question 1.30, small talk 1.48, long 1.52, barge-in reply 1.42 s
   (commit prefill; [VMP-M2 export](latency/results/2026-11-02-m4-gpu-server-002.md)).
-  The current talker was never measured on an idle m4: VMP-M3's m4 rerun
-  stopped at 47 of 180 runs because m4 never stayed under load 4.0.
-- Grok, **diagnostic** (m4 at load 8.3-33.5, headless, 2026-11-03):
+  The current talker was never measured on an idle Mac M4: VMP-M3's Mac M4 rerun
+  stopped at 47 of 180 runs because Mac M4 never stayed under load 4.0.
+- Grok, **diagnostic** (Mac M4 at load 8.3-33.5, headless, 2026-11-03):
   smalltalk 1.34, question 1.46, long 1.54 s
   ([diagnostic export](latency/results/2026-11-03-m4-browser-grok.md)).
-- The brain on the loaded m1-mini before the bench rules (2026-11-02,
+- The brain on the loaded Mac mini M1 before the bench rules (2026-11-02,
   **diagnostic**, load 14-316): findings audible 14-17 s after the end of
   speech ([export](latency/results/2026-11-02-m1pro-gpu-server-002.md)).
 

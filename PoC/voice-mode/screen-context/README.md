@@ -188,10 +188,10 @@ against the page's lines, and the whole pipeline (capture → OCR → the
 conductor's summary). No other window is captured, and only that page's
 text appears in its results file (`example_summary`).
 
-m4 (Apple M4 Max, macOS 26.5.1), 2026-11-03 14:50:51–14:51:01 UTC, screen
+Mac M4 (Apple M4 Max, macOS 26.5.1), 2026-11-03 14:50:51–14:51:01 UTC, screen
 unlocked, 5 repetitions: [`results/2026-11-03-m4-chrome.json`](results/2026-11-03-m4-chrome.json)
 (console output: [`results/2026-11-03-m4-chrome.txt`](results/2026-11-03-m4-chrome.txt);
-run notes: [`results/README.md`](results/README.md)). **m4 was not idle**: its
+run notes: [`results/README.md`](results/README.md)). **Mac M4 was not idle**: its
 1-minute load average was 5.6 at the start and 5.3 at the end (16 cores),
 above the 4.0 bar the latency benches use; the operator asked for the run
 while the screen was unlocked. Wall times are therefore upper bounds, CPU
@@ -225,19 +225,19 @@ What this run supports:
   identifiers, and 40 % of the identifiers it put in the summary were
   not on the page. This agrees with recommendation 4 below.
 - The whole per-turn pipeline with accurate OCR cost about 0.2 s of CPU and
-  0.8 J here, and about 0.25 s of wall time even on a loaded m4. It finishes
+  0.8 J here, and about 0.25 s of wall time even on a loaded Mac M4. It finishes
   well inside an utterance, so starting it at speech onset adds no latency.
   The M1 Pro numbers above were taken on other images and under far heavier
   load, so no per-machine speed-up is claimed from the two runs.
 
 ## Accessibility text (`--only ax`, VMP-M6)
 
-m4, 2026-11-03 14:53:05–14:53:08 UTC, 5 repetitions:
+Mac M4, 2026-11-03 14:53:05–14:53:08 UTC, 5 repetitions:
 [`results/2026-11-03-m4-ax.json`](results/2026-11-03-m4-ax.json) (console
 output: [`results/2026-11-03-m4-ax.txt`](results/2026-11-03-m4-ax.txt)).
 The operator consented to the bench reading the focused windows of the
 running terminal, editor and browser. `AXIsProcessTrusted()` was true and
-every call returned `success`. **m4 was not idle** here either: `uptime`
+every call returned `success`. **Mac M4 was not idle** here either: `uptime`
 gave a 1-minute load of 4.75 just before the run and 5.09 just after, and
 the bench recorded 5.1 at both ends (it reads the load after entering the
 dev shell). Only timings, counts, the app names and the focused element's
@@ -296,7 +296,7 @@ dropped).
    CGWindowList query costs 12 ms CPU per call with ~100 windows, so polling
    it at 1 Hz would cost ~1% of a core: use notifications, and query only the
    front window when needed.
-2. **With Accessibility (measured on m4, "Accessibility text" above):**
+2. **With Accessibility (measured on Mac M4, "Accessibility text" above):**
    focused element role, `AXSelectedText`, and the focused text area's value
    around the cursor. This gives the selection and the exact identifiers
    without pixels, for 1–4 ms of CPU against about 200 ms for OCR. It worked

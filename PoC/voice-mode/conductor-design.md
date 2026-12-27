@@ -109,12 +109,12 @@ conductor.
 
 ## Backends
 
-| Part   | local (M1 Pro, MLX/MPS)               | gpu (gpu-server-002, 2× RTX 3090, Docker)                  | cloud                                  |
-| ------ | ------------------------------------- | ---------------------------------------------------------- | -------------------------------------- |
-| Talker | small speech-to-speech model (≤ 3 GB) | larger speech-to-speech model                              | OpenAI Realtime; Gemini Live (adapter) |
-| STT    | mlx-whisper                           | faster-whisper large-v3 (OpenAI API)                       | OpenAI / Groq transcription            |
-| TTS    | Kokoro / Pocket TTS                   | Kokoro (OpenAI API)                                        | OpenAI / ElevenLabs                    |
-| Brain  | Claude Code session (`brain/`)        | (same; its fast LLM can be gpu-server-001 `local-default`) | (same)                                 |
+| Part   | local (M1 Pro, MLX/MPS)               | gpu (GPU server 2, 2× RTX 3090, Docker)                  | cloud                                  |
+| ------ | ------------------------------------- | -------------------------------------------------------- | -------------------------------------- |
+| Talker | small speech-to-speech model (≤ 3 GB) | larger speech-to-speech model                            | OpenAI Realtime; Gemini Live (adapter) |
+| STT    | mlx-whisper                           | faster-whisper large-v3 (OpenAI API)                     | OpenAI / Groq transcription            |
+| TTS    | Kokoro / Pocket TTS                   | Kokoro (OpenAI API)                                      | OpenAI / ElevenLabs                    |
+| Brain  | Claude Code session (`brain/`)        | (same; its fast LLM can be GPU server 1 `local-default`) | (same)                                 |
 
 Subscriptions do not grant API access (ChatGPT, Gemini and Claude plans are
 separate from API billing). The cloud talker therefore needs an API key; the
@@ -124,18 +124,18 @@ browser automation), not covered by this prototype yet.
 
 ## Fleet notes
 
-- gpu-server-002: `llm-serve` (DeepResearch test) is paused for this work;
+- GPU server 2: `llm-serve` (DeepResearch test) is paused for this work;
   `sudo systemctl start llm-serve` restores it. Voice services run as Docker
   containers with the NVIDIA CDI devices (`--device nvidia.com/gpu=0`).
-- gpu-server-001 keeps serving `local-default` (llama.cpp :8080), the
+- GPU server 1 keeps serving `local-default` (llama.cpp :8080), the
   brain's `--responder gpu-server-001` preset: 0.088 s median to the first
-  token from m4, the fastest responder measured (brain/README.md).
-- The Agent Harbor hub and LLM proxy run on macbook-2012. The hub
+  token from Mac M4, the fastest responder measured (brain/README.md).
+- The Agent Harbor hub and LLM proxy run on the fleet hub. The hub
   (`agent-harbor-hub.service`) serves REST and the web UI on
   `http://macbook-2012.home.arpa:39030` and QUIC on :4433. The fleet's LLM
   proxy (`llm-api-proxy.service`, OpenAI-compatible, no client key) is
-  `http://macbook-2012.home.arpa:18081/v1`, balancing gpu-server-001
-  :8080/:8000 and m3 :8080; it is the brain's `--responder llm-proxy` preset
+  `http://<fleet hub>:18081/v1`, balancing GPU server 1
+  :8080/:8000 and Mac M3 :8080; it is the brain's `--responder llm-proxy` preset
   and adds about 0.17 s per turn. Agent Harbor's remote LLM proxy for
   subscription sessions (`llm-api-proxy serve-remote`, TLS) is
   `https://macbook-2012.home.arpa:18443`.

@@ -136,7 +136,7 @@ inference (`../latency/README.md` "Turn end").
     silence fallback (not provisional: it cannot be retracted). STT and the
     brain only ever see the whole turn.
   - What the user hears: normally nothing of the cancelled reply. Smart Turn
-    answers 30-40 ms after the pause on m4, while our talker's first audible
+    answers 30-40 ms after the pause on Mac M4, while our talker's first audible
     audio comes at least 0.6 s after `response.create` (VMP-M3). Only a
     verdict later than that would let the start of the reply be heard and cut,
     exactly like a barge-in. What a retraction always costs is one started
@@ -150,9 +150,9 @@ log has `smart_turn_submitted`, `smart_turn_verdict` (p, inference seconds,
 outcome: complete, incomplete, confirmed, vetoed, stale), `turn_confirmed`
 and `turn_retracted`.
 
-Chosen turn-end configuration (m1-mini, everyday use): `vad0.6-veto` (`--vad-stop-secs 0.6 --smart-turn veto`), final (decided 2026-11-07 by Zahary Karadjov). Measured on m1-mini, where the feature will be used, under its everyday load on 2026-11-05 ([../latency/results/2026-11-05-m1-mini-turn-end.md](../latency/results/2026-11-05-m1-mini-turn-end.md); `../latency/README.md` "Turn end on m1-mini"): 0.62 s median and 0.68 s p90 from the true end of speech, 13 of 44 pauses cut, 3 of 50 fallback ends, and the criterion picks it. One decision there differed between runs: in vad0.2-gate's first run the event loop stalled 0.44 s while Smart Turn judged h300a's 300 ms pause, its "complete" verdict arrived 0.07 s after speech resumed and was ignored as stale, so that run cut 24 pauses, not 25. The operator's ruling counts a disagreement a measured stall explains, in m1-mini mode only, and `check_turn_results.py --host-mode m1-mini` prints the stall beside the result.
+Chosen turn-end configuration (Mac mini M1, everyday use): `vad0.6-veto` (`--vad-stop-secs 0.6 --smart-turn veto`), final (decided 2026-11-07 by Zahary Karadjov). Measured on Mac mini M1, where the feature will be used, under its everyday load on 2026-11-05 ([../latency/results/2026-11-05-m1-mini-turn-end.md](../latency/results/2026-11-05-m1-mini-turn-end.md); `../latency/README.md` "Turn end on Mac mini M1"): 0.62 s median and 0.68 s p90 from the true end of speech, 13 of 44 pauses cut, 3 of 50 fallback ends, and the criterion picks it. One decision there differed between runs: in vad0.2-gate's first run the event loop stalled 0.44 s while Smart Turn judged h300a's 300 ms pause, its "complete" verdict arrived 0.07 s after speech resumed and was ignored as stale, so that run cut 24 pauses, not 25. The operator's ruling counts a disagreement a measured stall explains, in Mac mini M1 mode only, and `check_turn_results.py --host-mode m1-mini` prints the stall beside the result.
 
-Chosen turn-end configuration (m4, idle host): `vad0.6-veto`, provisional on m4's own export: its latency is diagnostic until the bench's idle-m4 runs land ([../latency/results/2026-11-03-m4-turn-end.md](../latency/results/2026-11-03-m4-turn-end.md); `../latency/README.md` "Turn end"). The choice above does not wait for it: VMP-M4 is completed on the m1-mini measurement (the operator retired its m4 idle-latency check as superseded by the m1-mini result, decided 2026-11-08 by Zahary Karadjov). No idle-m4 latency is measured, so this line stays provisional.
+Chosen turn-end configuration (Mac M4, idle host): `vad0.6-veto`, provisional on Mac M4's own export: its latency is diagnostic until the bench's idle Mac M4 runs land ([../latency/results/2026-11-03-m4-turn-end.md](../latency/results/2026-11-03-m4-turn-end.md); `../latency/README.md` "Turn end"). The choice above does not wait for it: VMP-M4 is completed on the Mac mini M1 measurement (the operator retired its Mac M4 idle-latency check as superseded by the Mac mini M1 result, decided 2026-11-08 by Zahary Karadjov). No idle Mac M4 latency is measured, so this line stays provisional.
 
 Why. On 50 `say` utterances with 44 mid-sentence pauses no configuration
 met the bounds fixed before the runs (false cut-offs ≤ 10 %, fallback ends
@@ -163,9 +163,9 @@ Smart Turn: 13 of 44 pauses cut (none of the 300 and 500 ms ones), 3 of 50
 turns ending only by the 3 s fallback, against 20/44 and 2/50 at 0.4 s and
 25/44 and 6/50 at 0.2 s. Gate and veto make the same decisions there, so
 both have the same rate, 0.355 (0.295 + 0.06). Picking veto over gate rests
-only on the latency: veto ends the turn 33 ms sooner on m4 (median 0.62 s
-against 0.65 s after the true end of speech, at m4 load 3.7-9.1, so
-diagnostic) and 89 ms sooner on m1-mini under its everyday load (0.62 s
+only on the latency: veto ends the turn 33 ms sooner on Mac M4 (median 0.62 s
+against 0.65 s after the true end of speech, at Mac M4 load 3.7-9.1, so
+diagnostic) and 89 ms sooner on Mac mini M1 under its everyday load (0.62 s
 against 0.71 s, measured), where Smart Turn's step takes 81-88 ms. Its 16 retractions all came 32-37 ms after the provisional end,
 long before the talker's first audible audio. The cost of the 0.6 s window
 is 0.4 s more than 0.2 s on every turn.
@@ -177,7 +177,7 @@ gate itself is not the inline gate VMP-M2 measured (above), their runs came
 from a tree at c580f4809, the inline gate, not from this code (VMP-M4 in
 the milestone file has the policy). Both have run (VMP-M3 on 2026-11-06,
 VMP-M5 on 2026-11-14), so they no longer hold the default back. The other
-condition, this choice's idle latency on m4, was retired with VMP-M4's m4
+condition, this choice's idle latency on Mac M4, was retired with VMP-M4's Mac M4
 entry (Q8), so when to switch is open.
 
 ## The brain protocol
@@ -261,7 +261,7 @@ seconds while the user speaks. The rules are in `transcripts.py`:
   begins with every word of the one before, after normalizing (lower case,
   punctuation, apostrophes and filler words such as "um" dropped), and it
   has at least `--brain-early-words` (3) words. "Which branch is the plant"
-  then "Which branch is the platform" is a revision, not growth. On m4 Smart
+  then "Which branch is the platform" is a revision, not growth. On Mac M4 Smart
   Turn ends a short question 0.26 s after the end of speech, before another
   partial could repeat the last one, so the earlier rule (two partials in a
   row equal) never fired there; prefix stability fires on the partial that
@@ -525,14 +525,14 @@ measures them is `../latency/brain_bench.py`.
 
 File mode, `say` (Samantha) WAVs, real brain (Claude Code, `--responder none`).
 
-| Scenario                                                                  | Fake talker (STT and fake's hearing on gpu-server-002)                                                                                    | gpu-server-002 talker (MiniCPM-o 4.5)                                                                                                                                                                |
+| Scenario                                                                  | Fake talker (STT and fake's hearing on GPU server 2)                                                                                      | GPU server 2 talker (MiniCPM-o 4.5)                                                                                                                                                                  |
 | ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 1. "Hi there, how are you doing today?"                                   | split at the comma (Smart Turn p=0.97), reply to both parts; first audio 1.5 s after end of speech; brain: nothing to add (7.4 s)         | same split; first audio 3.2 s; "I'm doing great, thanks for asking! How about you?"; brain: nothing (6.2 s)                                                                                          |
 | 2. "Which repositories are in this workspace?"                            | "Let me check that for you." at 2.5 s; brain note at 13.5 s (10.5 s of agent work); injected 0.03 s after it arrived; spoken 0.65 s later | "Let me check. I'll look up …" at 2.4 s; note at 7.4 s (4.0 s: the session already knew); injected 0.66 s after it arrived (waited for the talker to finish + grace); spoken 1.44 s later, rephrased |
 | 3. Long story, interrupted 2 s in by "Never mind, tell me a joke please." | talker audio stops 0.20 s after the user starts (VAD start window; the flush itself is immediate); joke at 1.2 s                          | stops 0.21 s after; joke at 3.9 s (waited for the talker to finish cancelling)                                                                                                                       |
 
 - End of speech → turn complete: 0.25–0.95 s (VAD 0.2 s + Smart Turn).
-- STT (whole utterance, from turn end): gpu-server-002 faster-whisper
+- STT (whole utterance, from turn end): GPU server 2 faster-whisper
   large-v3-turbo 0.4–1.1 s; MLX Whisper small in-process 37–86 s and the
   local speech service 37 s, both because the Mac's GPU was saturated by
   other work at the time (normally well under a second).
@@ -561,7 +561,7 @@ File mode, `say` (Samantha) WAVs, real brain (Claude Code, `--responder none`).
   its only source; `../keys/with-gemini-key -- <cmd>` does the same for any
   command (`../keys/README.md`, which says how the file gets there; VMP-M8 in
   `milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org`).
-- gpu-server-002 talker: streams slower than real time (1 s audio chunks
+- GPU server 2 talker: streams slower than real time (1 s audio chunks
   with gaps, up to 7 stalls and 4.9 s of silence in one reply), takes 1–10 s
   to finish a `response.cancel`, and once began the reply after a cancel
   mid-sentence ("You? How's your day going?").

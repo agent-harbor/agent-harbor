@@ -38,7 +38,7 @@ integrated into `../minicpm.py`; that is a later, separately approved step.
 The bar for variant 2:
 
 - the median step is at most 3 ms;
-- the p90 step is at most 5 ms, on the replays that ran while gpu-server-002's
+- the p90 step is at most 5 ms, on the replays that ran while GPU server 2's
   load1 was at least 30. If no replay did, the p90 is judged on all of them
   and the verdict says that load was never reached;
 - the greedy tokens equal variant 0's on 20 of 20 prompts;
@@ -64,10 +64,10 @@ most 6 ms.
   negative controls:
   `python -m pytest -q -c tests/pytest.ini tests` (pytest only; no torch).
 
-## Running it (phase 2, under the driver's gpu2 lock)
+## Running it (phase 2, under the driver's GPU server 2 lock)
 
 The driver stops the voice-talker container and holds the lock. On
-gpu-server-002, with this directory copied to `~/vuc-spike/code`:
+GPU server 2, with this directory copied to `~/vuc-spike/code`:
 
 ```sh
 docker run --rm --name vuc-spike --device nvidia.com/gpu=0 \
@@ -77,7 +77,7 @@ docker run --rm --name vuc-spike --device nvidia.com/gpu=0 \
   /spike/code/tts_decode_spike.py all --work /spike/work
 ```
 
-Then, on m4, with `~/vuc-spike/work/spike-raw.json` copied back:
+Then, on Mac M4, with `~/vuc-spike/work/spike-raw.json` copied back:
 
 ```sh
 python3 spike_analysis.py export spike-raw.json --prereg-commit <sha> \
