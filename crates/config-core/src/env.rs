@@ -34,7 +34,10 @@ pub fn env_overlay() -> Result<J> {
 /// variables, into their sandbox request (`specs/Sandboxing/Sandbox-Spec.md`
 /// § Reduction at the edge, step 1; `Sandbox-Profile-Catalog.md` §
 /// Configuration representation).
-pub const ENV_KEYS_READ_BY_LAUNCHERS: &[&str] = &["sandbox-profile"];
+///
+/// `AH_MONITORING` becomes `monitoring`, the name of a table: the launcher
+/// tells its agent with it whether the session is monitored.
+pub const ENV_KEYS_READ_BY_LAUNCHERS: &[&str] = &["sandbox-profile", "monitoring"];
 
 fn drop_launch_only_keys(flat: &mut serde_json::Map<String, J>) {
     for key in ENV_KEYS_READ_BY_LAUNCHERS {

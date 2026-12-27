@@ -5777,14 +5777,25 @@ floor](#security-critical-keys-and-the-monotonic-policy-floor)):
   prompting.
 - Hooks introduced or changed by **repo / repo-user** scope are **untrusted**:
   on first encounter (and whenever the command text changes) AH requires
-  **explicit user consent** before running them, records the consented value +
-  the introducing scope in a **provenance audit field**, and — when the session
+  **explicit user consent** before running them, records the consent in a
+  **provenance audit field**, and — when the session
   runs under a sandbox — executes `post-create` **inside** the session's
   sandbox/branch policy rather than on the bare host, so a hostile hook is
-  confined to the same isolation the agent gets.
+  confined to the same isolation the agent gets. A consent holds for one hook,
+  one command text, one introducing scope and one repository; it covers the text
+  of the command, not a script the command calls. A hook in string form
+  set by the user or an administrator is run by an interpreter ([Command
+  execution shell](#command-execution-shell)) that the user or an administrator
+  set, else by the platform's default. For a hook of a repository or a workspace
+  the interpreter is part of the command text. The repository is the real path
+  of the folder whose configuration gives the hook; the workspace file belongs to
+  the workspace's root folder. The workspace file is untrusted like repo scope
+  unless it is loaded at its enrolled revision. A hook whose origin is not
+  recorded counts as repo scope.
 - Under a **third-party BYOS grant**, repo-provided hooks are **refused** unless
   the grant's policy floor explicitly permits them; the merged value can never
-  silently relax the floor.
+  silently relax the floor. A hook of the managed file, of a file named with
+  `--config`, of a flag or of a variable is refused, too.
 - `ah config --explain-security` reports the effective `branch.pre-create` /
   `branch.post-create` values, their introducing scope, and whether consent was
   granted.

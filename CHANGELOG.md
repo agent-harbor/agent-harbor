@@ -114,3 +114,22 @@ new`; `ah plan refine` drives an existing plan to its coherence gate,
   provider.
 - TUI and WebUI Plan forms wired to the iterative mode, including
   live phase-transition events on the task detail page.
+
+### Fixed
+
+- A protected key and every table that holds one must have a value of their
+  kind. A repository's or an unenrolled workspace's configuration file that gives
+  another value there contributes nothing; of any other layer only that value is
+  ignored. A warning names the layer and the key.
+- A configuration value belongs to the layer that set it: a `null` in a database
+  layer leaves the value and its origin alone, and a value above a pinned key
+  that is no table is dropped.
+- Under a third-party grant the layer that sets a `[branch]` hook decides
+  whether it runs. A hook of the managed file, of a file named with `--config`,
+  of a flag or of a variable is refused, and the message names what set it.
+- A consent to run a repository's `[branch]` hook holds for that repository, the
+  folder on this machine that gives the hook. `ah` asks once per repository,
+  shows the command on one line with every hidden character escaped, and names
+  the folder. A repository's interpreter (`command-execution-shell`) runs only
+  the repository's own hooks, and is part of the text shown for them; a typed
+  `--build-command` of `ah starting-point create` runs under the person's own.

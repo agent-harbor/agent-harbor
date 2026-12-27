@@ -1046,6 +1046,112 @@ pub fn command_shell(command_execution: &CommandExecutionConfig) -> ah_starting_
     )
 }
 
+/// The interpreter of a command string, and the layer that sets it.
+#[derive(Clone, Debug)]
+pub struct CommandShell {
+    /// The interpreter.
+    pub shell: ah_starting_point::BuildShell,
+    /// The scope of the `command-execution-shell*` key that gives it; `None`
+    /// for the platform's default.
+    pub set_by: Option<ah_config_types::policy_floor::ScopeRef>,
+}
+
+/// The interpreter of a command string that a layer of tier `command` sets, in
+/// `session`.
+///
+/// The string of an untrusted layer runs under the interpreter of the merged
+/// configuration. A string of the user or an administrator runs under the one
+/// they set: an untrusted layer's keys are passed over, and under a third-party
+/// grant the environment's and the command line's, too. Among the layers that
+/// are left, the precedence of the layers and "the running OS's key before the
+/// general one" hold as they do for the merged configuration. When none of them
+/// sets a key, the platform's default counts.
+///
+/// # Errors
+///
+/// When a key of the layers that are left names no interpreter.
+pub fn command_shell_for(
+    config: &ConfigResult,
+    command: ah_config_types::policy_floor::ConfigScopeTier,
+    session: ah_config_types::policy_floor::SessionPolicy,
+) -> Result<CommandShell> {
+    use ah_config_types::command_execution::{
+        COMMAND_EXECUTION_SHELL_KEY, COMMAND_EXECUTION_SHELL_OS_PREFIX,
+    };
+    use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef};
+    use ah_config_types::session_trust::ThirdPartyGrantPresence;
+    use config_core::Scope;
+
+    let provenance = &config.provenance;
+    if command == ConfigScopeTier::Untrusted {
+        // A key with no recorded origin counts as a repository's.
+        let set_by = config.command_execution.key_for_os(std::env::consts::OS).map(|key| {
+            let scope = provenance.winner.get(&key).copied().unwrap_or(Scope::Repo);
+            provenance.policy_scope_ref(scope)
+        });
+        return Ok(CommandShell {
+            shell: command_shell(&config.command_execution),
+            set_by,
+        });
+    }
+
+    let counts = |tier: ConfigScopeTier| match tier {
+        ConfigScopeTier::Configured => true,
+        ConfigScopeTier::InvokingUser => session.grant == ThirdPartyGrantPresence::Absent,
+        ConfigScopeTier::Untrusted => false,
+    };
+    let is_shell_key = |key: &str| {
+        key == COMMAND_EXECUTION_SHELL_KEY || key.starts_with(COMMAND_EXECUTION_SHELL_OS_PREFIX)
+    };
+    // The values that only the pin of a layer that does not count keeps out of
+    // the layers' documents.
+    let kept_out: Vec<(&String, &Scope, &serde_json::Value)> = provenance
+        .dropped
+        .iter()
+        .filter(|(key, _)| {
+            is_shell_key(key.as_str())
+                && provenance
+                    .pinned_by
+                    .get(*key)
+                    .is_some_and(|scope| !counts(provenance.trust_tier(*scope)))
+        })
+        .flat_map(|(key, values)| values.iter().map(move |(scope, value)| (key, scope, value)))
+        .collect();
+
+    let mut keys: std::collections::BTreeMap<String, (serde_json::Value, ScopeRef)> =
+        Default::default();
+    // Lowest precedence first, so a later layer's value replaces an earlier one's.
+    for layer in config.effective.layers() {
+        if !counts(layer.scope.tier) {
+            continue;
+        }
+        let document = layer
+            .document
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(key, value)| is_shell_key(key.as_str()) && !value.is_null());
+        let masked = kept_out
+            .iter()
+            .filter(|(_, scope, _)| scope.policy_tag() == layer.scope.tag)
+            .map(|(key, _, value)| (*key, *value));
+        for (key, value) in document.chain(masked) {
+            keys.insert(key.clone(), (value.clone(), layer.scope.clone()));
+        }
+    }
+    let command_execution = CommandExecutionConfig::from_root_entries(
+        keys.iter().map(|(key, (value, _))| (key.clone(), value.clone())),
+    )?;
+    let set_by = command_execution
+        .key_for_os(std::env::consts::OS)
+        .and_then(|key| keys.get(&key))
+        .map(|(_, scope)| scope.clone());
+    Ok(CommandShell {
+        shell: command_shell(&command_execution),
+        set_by,
+    })
+}
+
 /// Fold a top-level `auto-answer` key (produced by the `AH_AUTO_ANSWER` env
 /// var / the CLI overlay) into `manager.auto-answer`, so the single
 /// `--auto-answer` knob resolves through one nested config path regardless of
@@ -2980,6 +3086,119 @@ editor = "vim"
         let paths = layered_paths(dir.path(), "ui = \"tui\"", "", "", "");
         let resolved = load_all(&paths, None).unwrap();
         assert!(command_execution_from_resolved(&resolved.json).unwrap().is_empty());
+    }
+
+    /// [`command_shell_for`]: whose interpreter runs the string of a trusted
+    /// layer and of a repository, and which layer is named for it.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_command_shell_for_the_layer_of_a_command() {
+        use ah_config_types::policy_floor::{ConfigScopeTier, SessionPolicy};
+        const VARIABLE: &str = "AH_COMMAND_EXECUTION_SHELL";
+        let _env = crate::test_env::EnvSnapshot::take();
+        let load = |system: &str, user: &str, repo: &str, variable: Option<&str>| {
+            unsafe {
+                match variable {
+                    Some(value) => std::env::set_var(VARIABLE, value),
+                    None => std::env::remove_var(VARIABLE),
+                }
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let paths = layered_paths(dir.path(), system, user, repo, "");
+            let resolved = load_all(&paths, None).unwrap();
+            config_result_from_resolved(resolved, paths, None).unwrap()
+        };
+        let of = |config: &ConfigResult, command: ConfigScopeTier, session: SessionPolicy| {
+            let found = command_shell_for(config, command, session).unwrap();
+            (
+                found.shell.program().to_string_lossy().into_owned(),
+                found.set_by.map(|scope| scope.tag),
+            )
+        };
+        let from = |program: &str, scope: &str| (program.to_string(), Some(scope.to_string()));
+        let default = (
+            command_shell(&Default::default()).program().to_string_lossy().into_owned(),
+            None,
+        );
+        let any = "command-execution-shell";
+        let os = format!("command-execution-shell-{}", std::env::consts::OS);
+        let system = format!("{os} = \"system-sh -c\"");
+        let user = format!("{any} = \"user-sh -c\"");
+        let repo = format!("{any} = \"repo-sh -c\"");
+        let repo_os = format!("{os} = \"repo-sh -c\"");
+        let repo_pin = format!("{repo}\nenforced = [\"{any}\"]");
+
+        for (system, user, repo, trusted, repositorys) in [
+            ("", "", "", default.clone(), default.clone()),
+            ("", "", &*repo, default.clone(), from("repo-sh", "repo")),
+            (
+                "",
+                &*user,
+                &*repo,
+                from("user-sh", "user"),
+                from("repo-sh", "repo"),
+            ),
+            (
+                "",
+                &*user,
+                &*repo_os,
+                from("user-sh", "user"),
+                from("repo-sh", "repo"),
+            ),
+            (
+                "",
+                &*user,
+                "",
+                from("user-sh", "user"),
+                from("user-sh", "user"),
+            ),
+            (
+                &*system,
+                &*user,
+                &*repo,
+                from("system-sh", "system"),
+                from("system-sh", "system"),
+            ),
+        ] {
+            let config = load(system, user, repo, None);
+            for session in [SessionPolicy::UNRESTRICTED, SessionPolicy::THIRD_PARTY] {
+                for command in [ConfigScopeTier::Configured, ConfigScopeTier::InvokingUser] {
+                    assert_eq!(of(&config, command, session), trusted, "{user} {repo}");
+                }
+                let untrusted = of(&config, ConfigScopeTier::Untrusted, session);
+                assert_eq!(untrusted, repositorys, "{user} {repo}");
+            }
+        }
+
+        // The variable is the user's own, and no word of a grant's session. A
+        // repository's pin takes neither from the user's strings.
+        for repo in [&*repo, &*repo_pin] {
+            let config = load("", &user, repo, Some("env-sh -c"));
+            let own = of(
+                &config,
+                ConfigScopeTier::Configured,
+                SessionPolicy::UNRESTRICTED,
+            );
+            assert_eq!(own, from("env-sh", "environment"), "{repo}");
+            let granted = of(
+                &config,
+                ConfigScopeTier::Configured,
+                SessionPolicy::THIRD_PARTY,
+            );
+            assert_eq!(granted, from("user-sh", "user"), "{repo}");
+        }
+
+        // A key that no layer is recorded for.
+        let mut config = load("", "", &repo, None);
+        config.provenance = Default::default();
+        config.effective = Default::default();
+        let session = SessionPolicy::UNRESTRICTED;
+        assert_eq!(of(&config, ConfigScopeTier::Configured, session), default);
+        let untrusted = command_shell_for(&config, ConfigScopeTier::Untrusted, session).unwrap();
+        assert_eq!(
+            untrusted.set_by.map(|scope| scope.tier),
+            Some(ConfigScopeTier::Untrusted)
+        );
     }
 
     /// Self-Hosted-Fleet M8 (`specs/Configuration.md`, "Choosing the user

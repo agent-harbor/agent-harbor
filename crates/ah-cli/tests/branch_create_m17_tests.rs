@@ -12,6 +12,7 @@
 //! - `e2e_branch_hooks_run_and_consent_gate`
 //! - `e2e_branch_hook_persisted_consent_and_reprompt_on_change`
 //! - `e2e_branch_hook_third_party_grant_refused`
+//! - `e2e_a_grant_decides_by_the_layer_that_sets_a_hook`
 //! - `e2e_config_explain_security_reports_branch_hooks`
 //! - `e2e_branch_untrusted_post_create_confined_macos` (macOS only)
 //! - `e2e_branch_create_branch_id_is_honoured_only_for_an_open_obligation`
@@ -33,13 +34,18 @@ use failure_log::FailureLog;
 #[path = "common/user_profile.rs"]
 mod user_profile;
 
-/// `ah`, with the per-user locations it resolves (its log, Git worktrees, the
-/// AgentHarborFS mount and the daemon's default database among them) inside
-/// the test's `profile` directory. Every command of one test shares it, so a
-/// cleanup finds what the create made.
+/// `ah`, with the per-user locations it resolves (its home, its log, Git
+/// worktrees, the AgentHarborFS mount and the daemon's database among them)
+/// inside the test's `profile` directory. Every command of one test shares it,
+/// so a cleanup finds what the create made. A test with a home of its own sets
+/// `HOME`, `AH_HOME` and `AH_DAEMON_DB_PATH` to it.
 fn ah(profile: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ah"));
     cmd.envs(user_profile::user_profile_env(profile));
+    cmd.env("HOME", profile)
+        .env("AH_HOME", profile)
+        .env("AH_DAEMON_DB_PATH", profile.join("daemon.sqlite"));
+    without_git_settings(&mut cmd);
     // Isolate config discovery from the developer's real environment so a stray
     // user/system config can't introduce `[branch]` hooks under our feet.
     cmd.env_remove("AH_REMOTE_SERVER");
@@ -50,14 +56,23 @@ fn ah(profile: &Path) -> Command {
     cmd
 }
 
+/// Keep the machine's and the account's Git settings out of `command`.
+fn without_git_settings(command: &mut Command) {
+    command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
+}
+
+/// `git` in `folder`, which is its home, too.
+fn git(folder: &Path) -> Command {
+    let mut command = Command::new("git");
+    without_git_settings(&mut command);
+    command.env("HOME", folder).current_dir(folder);
+    command
+}
+
 fn create_temp_git_repo() -> TempDir {
     let temp_dir = TempDir::new().expect("temp dir");
     let run = |args: &[&str]| {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(temp_dir.path())
-            .reliable_output()
-            .expect("git");
+        let out = git(temp_dir.path()).args(args).reliable_output().expect("git");
         assert!(
             out.status.success(),
             "git {:?} failed: {}",
@@ -75,7 +90,9 @@ fn create_temp_git_repo() -> TempDir {
     temp_dir
 }
 
-fn cleanup_workspace(json: &serde_json::Value, profile: &Path) {
+/// Remove the workspace of `json`, which a create with this `profile` and
+/// `home` reported.
+fn cleanup_workspace(json: &serde_json::Value, profile: &Path, home: &Path) {
     let (Some(token), Some(exec_path)) = (
         json.get("cleanup_token").and_then(|v| v.as_str()),
         json.get("exec_path").and_then(|v| v.as_str()),
@@ -92,13 +109,15 @@ fn cleanup_workspace(json: &serde_json::Value, profile: &Path) {
             "--exec-path",
             exec_path,
         ])
+        .env("HOME", home)
+        .env("AH_HOME", home)
+        .env("AH_DAEMON_DB_PATH", home.join("daemon.sqlite"))
         .reliable_output();
 }
 
 fn git_worktree_count(repo: &Path) -> usize {
-    let out = Command::new("git")
+    let out = git(repo)
         .args(["worktree", "list"])
-        .current_dir(repo)
         .reliable_output()
         .expect("git worktree list");
     String::from_utf8_lossy(&out.stdout)
@@ -192,7 +211,7 @@ fn e2e_branch_create_matches_removed_prepare_contract() {
         "branch_id should be a minted id: {branch_id}"
     );
 
-    cleanup_workspace(&json, profile.path());
+    cleanup_workspace(&json, profile.path(), profile.path());
 
     // --- agentharborfs provider (best-effort: assert contract shape IF it provisions
     // on this host; agentharborfs is frequently unavailable in CI/macOS sandboxes). ---
@@ -218,7 +237,7 @@ fn e2e_branch_create_matches_removed_prepare_contract() {
             ajson.get("cleanup_token").is_some(),
             "agentharborfs must carry a cleanup_token"
         );
-        cleanup_workspace(&ajson, profile.path());
+        cleanup_workspace(&ajson, profile.path(), profile.path());
     } else {
         // agentharborfs unavailable on this host — the git contract above is the
         // authoritative assertion. Surface a note via the test harness writer.
@@ -261,6 +280,7 @@ fn e2e_branch_hooks_run_and_consent_gate() {
         .arg(&repo_path)
         .env("HOME", home.path())
         .env("AH_HOME", home.path())
+        .env("AH_DAEMON_DB_PATH", home.path().join("daemon.sqlite"))
         // pre-create runs in the SOURCE workspace (host, before allocation)
         .env("AH_BRANCH_PRE_CREATE", touch_hook("pre_marker.txt"))
         // post-create runs INSIDE the branch (cwd = exec_path, after allocation)
@@ -291,7 +311,7 @@ fn e2e_branch_hooks_run_and_consent_gate() {
         !repo_path.join("post_marker.txt").exists(),
         "post-create effect must NOT leak into the source workspace"
     );
-    cleanup_workspace(&json, profile.path());
+    cleanup_workspace(&json, profile.path(), home.path());
 
     // (b) a failing pre-create aborts with NO resource/intent allocated.
     let before_worktrees = git_worktree_count(&repo_path);
@@ -309,6 +329,7 @@ fn e2e_branch_hooks_run_and_consent_gate() {
         .arg(&repo_path)
         .env("HOME", home.path())
         .env("AH_HOME", home.path())
+        .env("AH_DAEMON_DB_PATH", home.path().join("daemon.sqlite"))
         .env("AH_BRANCH_PRE_CREATE", "exit 7")
         .current_dir(&repo_path)
         .reliable_output()
@@ -356,6 +377,7 @@ fn e2e_branch_hooks_run_and_consent_gate() {
         .arg(&repo_path)
         .env("HOME", home.path())
         .env("AH_HOME", home.path())
+        .env("AH_DAEMON_DB_PATH", home.path().join("daemon.sqlite"))
         .current_dir(&repo_path)
         .reliable_output()
         .expect("run repo-hook without consent");
@@ -391,6 +413,7 @@ fn e2e_branch_hooks_run_and_consent_gate() {
         .arg(&repo_path)
         .env("HOME", home.path())
         .env("AH_HOME", home.path())
+        .env("AH_DAEMON_DB_PATH", home.path().join("daemon.sqlite"))
         .env("AH_BRANCH_TRUST_REPO_HOOKS", "1")
         .current_dir(&repo_path)
         .reliable_output()
@@ -406,7 +429,7 @@ fn e2e_branch_hooks_run_and_consent_gate() {
         aexec.join("repo_hook_marker.txt").exists(),
         "consented repo hook should run inside the branch"
     );
-    cleanup_workspace(&ajson, profile.path());
+    cleanup_workspace(&ajson, profile.path(), home.path());
 }
 
 // =============================================================================
@@ -495,7 +518,7 @@ fn test_workspace_prepare_removed_and_callers_migrated() {
         );
     }
     assert_eq!(json["provider"], "git");
-    cleanup_workspace(&json, profile.path());
+    cleanup_workspace(&json, profile.path(), profile.path());
 }
 
 // =============================================================================
@@ -572,7 +595,7 @@ fn e2e_branch_hook_persisted_consent_and_reprompt_on_change() {
         PathBuf::from(jf["exec_path"].as_str().unwrap()).join("v1_marker.txt").exists(),
         "consented hook should have run"
     );
-    cleanup_workspace(&jf, profile.path());
+    cleanup_workspace(&jf, profile.path(), home.path());
 
     // (2) Second run WITHOUT the env override: the identical command is already
     // consented (persisted), so it runs without re-prompting even non-TTY.
@@ -588,7 +611,7 @@ fn e2e_branch_hook_persisted_consent_and_reprompt_on_change() {
         PathBuf::from(js["exec_path"].as_str().unwrap()).join("v1_marker.txt").exists(),
         "persisted-consent hook should have run"
     );
-    cleanup_workspace(&js, profile.path());
+    cleanup_workspace(&js, profile.path(), home.path());
 
     // (3) CHANGE the command text: the new text hashes differently, so prior
     // consent no longer matches → fail closed on a non-TTY (re-prompt required).
@@ -638,6 +661,7 @@ fn e2e_branch_hook_third_party_grant_refused() {
         .arg(&repo_path)
         .env("HOME", home.path())
         .env("AH_HOME", home.path())
+        .env("AH_DAEMON_DB_PATH", home.path().join("daemon.sqlite"))
         .env("AH_THIRD_PARTY_GRANT", "1")
         .env("AH_BRANCH_TRUST_REPO_HOOKS", "1")
         .current_dir(&repo_path)
@@ -656,6 +680,521 @@ fn e2e_branch_hook_third_party_grant_refused() {
         !repo_path.join("grant_marker.txt").exists(),
         "grant-refused hook must not run"
     );
+}
+
+/// Under a third-party grant the layer that sets a hook decides: one of the
+/// managed file, of a file named with `--config`, of a flag or of a variable is
+/// refused, one of the user's file runs. Without a grant each of them runs.
+#[cfg(unix)]
+#[test]
+fn e2e_a_grant_decides_by_the_layer_that_sets_a_hook() {
+    let mut log = FailureLog::new("branch-m17", "grant-decides-by-the-layer");
+    for (setter, refused) in [
+        ("managed", Some("the managed layer sets")),
+        ("cli-config", Some("the cli-config layer sets")),
+        ("flag", Some("the `--branch-pre-create` flag sets")),
+        ("variable", Some("the `AH_BRANCH_PRE_CREATE` variable sets")),
+        ("user", None),
+    ] {
+        for grant in [true, false] {
+            let case = format!("{setter} grant={grant}");
+            let marks = TempDir::new().expect("marks");
+            let repo = create_temp_git_repo();
+            let profile = TempDir::new().expect("profile");
+            let home = TempDir::new().expect("home");
+            let hook = format!("touch '{}'", marks.path().join("the-hook").display());
+            let own = home.path().join("config.toml");
+            let named = home.path().join("named.toml");
+            let file = if setter == "user" { &own } else { &named };
+            std::fs::write(file, format!("[branch]\npre-create = \"{hook}\"\n"))
+                .expect("a configuration file");
+
+            let mut command = ah(profile.path());
+            command.env_remove("AH_THIRD_PARTY_GRANT").env_remove("AH_MANAGED_CONFIG");
+            if setter == "cli-config" {
+                command.arg("--config").arg(&named);
+            }
+            command.args([
+                "branch",
+                "create",
+                "--json",
+                "--working-copy",
+                "worktree",
+                "--fs-snapshots",
+                "git",
+            ]);
+            match setter {
+                "managed" => {
+                    command.env("AH_MANAGED_CONFIG", &named);
+                }
+                "flag" => {
+                    command.args(["--branch-pre-create", hook.as_str()]);
+                }
+                "variable" => {
+                    command.env("AH_BRANCH_PRE_CREATE", &hook);
+                }
+                _ => {}
+            }
+            if grant {
+                command.env("AH_THIRD_PARTY_GRANT", "1");
+            }
+            let output = command
+                .env("HOME", home.path())
+                .env("AH_HOME", home.path())
+                .env("AH_DAEMON_DB_PATH", home.path().join("daemon.sqlite"))
+                .current_dir(repo.path())
+                .reliable_output()
+                .expect("run branch create");
+            log.output(&case, &output);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let ran = marks_in(marks.path());
+            match refused.filter(|_| grant) {
+                Some(words) => {
+                    assert!(ran.is_empty(), "{case}: {ran:?}");
+                    assert!(!output.status.success(), "{case}");
+                    assert!(stderr.contains(words), "{case}: {stderr}");
+                }
+                None => {
+                    assert!(output.status.success(), "{case}: {stderr}");
+                    assert_eq!(ran, ["the-hook"], "{case}");
+                    cleanup_workspace(&parse_json(&output), profile.path(), home.path());
+                }
+            }
+        }
+    }
+}
+
+// =============================================================================
+// `branch` as a list
+// =============================================================================
+
+/// A repository whose `.agents/<file>` gives `branch` as a list of two
+/// commands, each of which leaves a file in `marks` when it runs.
+#[cfg(unix)]
+fn repo_with_a_branch_list(file: &str, marks: &Path) -> TempDir {
+    let repo = create_temp_git_repo();
+    // The repository is its own workspace, wherever the test's directory is.
+    std::fs::write(repo.path().join(".ah-workspace"), "").expect("the workspace marker");
+    std::fs::create_dir_all(repo.path().join(".agents")).expect("mk .agents");
+    let command = |name: &str| format!("touch '{}'", marks.join(name).display());
+    std::fs::write(
+        repo.path().join(".agents").join(file),
+        format!(
+            "branch = [\"{}\", \"{}\"]\n",
+            command("pre-create"),
+            command("post-create")
+        ),
+    )
+    .expect("the repository's configuration");
+    repo
+}
+
+/// `ah branch create` in `folder`, with `--repo` when `repo` is given. It is
+/// not told to trust hooks unless `consent` is set.
+#[cfg(unix)]
+fn branch_create_in(
+    folder: &Path,
+    repo: Option<&Path>,
+    home: &Path,
+    profile: &Path,
+    consent: bool,
+    grant: bool,
+) -> Output {
+    let mut command = ah(profile);
+    if let Some(repo) = repo {
+        command.arg("--repo").arg(repo);
+    }
+    command.env_remove("AH_THIRD_PARTY_GRANT");
+    if consent {
+        command.env("AH_BRANCH_TRUST_REPO_HOOKS", "1");
+    }
+    if grant {
+        command.env("AH_THIRD_PARTY_GRANT", "1");
+    }
+    command
+        .args([
+            "branch",
+            "create",
+            "--json",
+            "--working-copy",
+            "worktree",
+            "--fs-snapshots",
+            "git",
+        ])
+        .env("HOME", home)
+        .env("AH_HOME", home)
+        .env("AH_DAEMON_DB_PATH", home.join("daemon.sqlite"))
+        .current_dir(folder)
+        .reliable_output()
+        .expect("run branch create")
+}
+
+/// The names of the files in `marks`.
+#[cfg(unix)]
+fn marks_in(marks: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(marks)
+        .expect("the marks")
+        .map(|entry| entry.expect("a mark").file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// `ah branch create` in a repository whose configuration gives `branch` as a
+/// list runs neither command, names the file and the table, and creates the
+/// branch. The configuration comes from `--repo`, or, without it, from the
+/// workspace file of the current folder.
+#[cfg(unix)]
+#[test]
+fn e2e_a_branch_list_of_a_repository_sets_no_hook() {
+    let mut log = FailureLog::new("branch-m17", "branch-list-sets-no-hook");
+    for (file, with_repo, users_hook, grant) in [
+        ("config.toml", true, false, false),
+        ("config.toml", true, true, false),
+        ("config.toml", true, false, true),
+        ("workspace.toml", false, false, false),
+        ("workspace.toml", false, false, true),
+    ] {
+        let case = format!("{file} --repo={with_repo} user's hook={users_hook} grant={grant}");
+        let marks = TempDir::new().expect("marks");
+        let repo = repo_with_a_branch_list(file, marks.path());
+        let profile = TempDir::new().expect("profile");
+        let home = TempDir::new().expect("home");
+        if users_hook {
+            std::fs::write(
+                home.path().join("config.toml"),
+                format!(
+                    "[branch]\npre-create = \"touch '{}'\"\n",
+                    marks.path().join("the-users").display()
+                ),
+            )
+            .expect("the user's file");
+        }
+        let given = with_repo.then(|| repo.path());
+        let output = branch_create_in(
+            repo.path(),
+            given,
+            home.path(),
+            profile.path(),
+            false,
+            grant,
+        );
+        log.output(&case, &output);
+        let expected: &[&str] = if users_hook { &["the-users"] } else { &[] };
+        assert_eq!(marks_in(marks.path()), expected, "{case}");
+        // The control: the file was loaded, and this is what was ignored.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!(".agents/{file}")) && stderr.contains("branch: it holds"),
+            "{case}: the warning names the file and the table: {stderr}"
+        );
+        assert!(output.status.success(), "{case}: {stderr}");
+        cleanup_workspace(&parse_json(&output), profile.path(), home.path());
+    }
+}
+
+/// A consent to a hook holds for the folder and the scope it was given for: not
+/// for another repository with the same hook, not for the same hook of the same
+/// folder's other configuration file. A folder reached by a link is its target.
+#[cfg(unix)]
+#[test]
+fn e2e_a_hook_consent_holds_for_one_repository_and_scope() {
+    let mut log = FailureLog::new("branch-m17", "consent-for-one-repository");
+    let marks = TempDir::new().expect("marks");
+    let profile = TempDir::new().expect("profile");
+    let mark = marks.path().join("the-hook");
+    let hook = format!("[branch]\npre-create = \"touch '{}'\"\n", mark.display());
+    let repository = |file: &str| {
+        let repo = create_temp_git_repo();
+        std::fs::write(repo.path().join(".ah-workspace"), "").expect("the workspace marker");
+        std::fs::create_dir_all(repo.path().join(".agents")).expect("mk .agents");
+        std::fs::write(repo.path().join(".agents").join(file), &hook).expect("the hook");
+        repo
+    };
+    for (file, other_file, with_repo) in [
+        ("config.toml", "workspace.toml", true),
+        ("workspace.toml", "config.toml", false),
+    ] {
+        let home = TempDir::new().expect("home");
+        let mut create = |label: &str, folder: &Path, with_repo: bool, consent: bool| {
+            let given = with_repo.then_some(folder);
+            let output =
+                branch_create_in(folder, given, home.path(), profile.path(), consent, false);
+            log.output(&format!("{file}: {label}"), &output);
+            let ran = mark.exists();
+            if ran {
+                std::fs::remove_file(&mark).expect("remove the mark");
+            }
+            if output.status.success() {
+                cleanup_workspace(&parse_json(&output), profile.path(), home.path());
+            } else {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    stderr.contains("AH_BRANCH_TRUST_REPO_HOOKS"),
+                    "{file}: {label}: refused for another reason: {stderr}"
+                );
+            }
+            assert_eq!(output.status.success(), ran, "{file}: {label}");
+            ran
+        };
+        let one = repository(file);
+        let other = repository(file);
+
+        assert!(!create("no consent", one.path(), with_repo, false));
+        assert!(create("consent given", one.path(), with_repo, true));
+        assert!(create("consent stored", one.path(), with_repo, false));
+        assert!(!create("other repository", other.path(), with_repo, false));
+
+        let links = TempDir::new().expect("links");
+        let link = links.path().join("one");
+        std::os::unix::fs::symlink(one.path(), &link).expect("a link");
+        assert!(create("through a link", &link, with_repo, false));
+
+        // The same hook, given by the folder's other configuration file.
+        let agents = one.path().join(".agents");
+        std::fs::rename(agents.join(file), agents.join(other_file)).expect("rename");
+        assert!(!create("the other scope", one.path(), true, false));
+    }
+}
+
+/// A consent to a list of arguments does not cover a string of the same
+/// letters.
+#[cfg(unix)]
+#[test]
+fn e2e_a_hook_consent_to_a_list_does_not_cover_a_string() {
+    let mut log = FailureLog::new("branch-m17", "consent-to-a-list");
+    let marks = TempDir::new().expect("marks");
+    let profile = TempDir::new().expect("profile");
+    let home = TempDir::new().expect("home");
+    let repo = create_temp_git_repo();
+    std::fs::create_dir_all(repo.path().join(".agents")).expect("mk .agents");
+    let config = repo.path().join(".agents/config.toml");
+    let second = format!("x; touch '{}'", marks.path().join("the-hook").display());
+    let mut create = |label: &str, hook: String, consent: bool| {
+        std::fs::write(&config, format!("[branch]\npre-create = {hook}\n")).expect("the hook");
+        let output = branch_create_in(
+            repo.path(),
+            Some(repo.path()),
+            home.path(),
+            profile.path(),
+            consent,
+            false,
+        );
+        log.output(label, &output);
+        if output.status.success() {
+            cleanup_workspace(&parse_json(&output), profile.path(), home.path());
+        }
+        output.status.success()
+    };
+    let list = format!("[\"true\", \"{second}\"]");
+    assert!(create("consent given", list.clone(), true));
+    assert!(create("consent stored", list, false));
+    assert!(
+        marks_in(marks.path()).is_empty(),
+        "the list creates no file"
+    );
+    let ran = create("the string", format!("\"true\\u001f{second}\""), false);
+    assert!(marks_in(marks.path()).is_empty(), "the string was run");
+    assert!(!ran);
+}
+
+/// The user's own string hook never runs under a repository's interpreter, and
+/// asks nothing; a repository's runs under it, and asks again when only the
+/// interpreter changes.
+#[cfg(unix)]
+#[test]
+fn e2e_a_repositorys_interpreter_runs_only_its_own_hook() {
+    let mut log = FailureLog::new("branch-m17", "interpreter-of-a-repository");
+    let marks = TempDir::new().expect("marks");
+    let profile = TempDir::new().expect("profile");
+    let home = TempDir::new().expect("home");
+    let tools = TempDir::new().expect("tools");
+    let repo = create_temp_git_repo();
+    std::fs::create_dir_all(repo.path().join(".agents")).expect("mk .agents");
+    // Each interpreter leaves a mark of its own and then runs the script.
+    let interpreter = |name: &str, suffix: &str| {
+        let program = tools.path().join(name);
+        let mark = marks.path().join(name);
+        ah_test_process_tree::write_executable(
+            &program,
+            format!("#!/bin/sh\ntouch '{}'\nexec sh -c \"$2\"\n", mark.display()),
+        )
+        .expect("an interpreter");
+        format!(
+            "command-execution-shell{suffix} = [\"{}\", \"-c\"]\n",
+            program.display()
+        )
+    };
+    let for_this_os = format!("-{}", std::env::consts::OS);
+    let own = interpreter("own", "");
+    let one = interpreter("one", &for_this_os);
+    let other = interpreter("other", &for_this_os);
+    let hook = format!(
+        "[branch]\npre-create = \"touch '{}'\"\n",
+        marks.path().join("the-hook").display()
+    );
+    let mut create = |label: &str, user: &str, repository: &str, consent: bool, grant: bool| {
+        std::fs::write(home.path().join("config.toml"), user).expect("the user's file");
+        std::fs::write(repo.path().join(".agents/config.toml"), repository)
+            .expect("the repository's file");
+        let output = branch_create_in(
+            repo.path(),
+            Some(repo.path()),
+            home.path(),
+            profile.path(),
+            consent,
+            grant,
+        );
+        log.output(label, &output);
+        let left = marks_in(marks.path());
+        for mark in &left {
+            std::fs::remove_file(marks.path().join(mark)).expect("remove a mark");
+        }
+        assert_eq!(output.status.success(), !left.is_empty(), "{label}");
+        if output.status.success() {
+            cleanup_workspace(&parse_json(&output), profile.path(), home.path());
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(r#"Value: [""#), "{label}: {stderr}");
+        }
+        left
+    };
+    // The user's hook.
+    let users = format!("{own}{hook}");
+    assert_eq!(
+        create("the user's", &users, &one, false, false),
+        ["own", "the-hook"]
+    );
+    assert_eq!(
+        create("the default", &hook, &one, false, false),
+        ["the-hook"]
+    );
+    assert_eq!(
+        create("under a grant", &hook, &one, false, true),
+        ["the-hook"]
+    );
+    // The repository's hook.
+    let none: [&str; 0] = [];
+    let (first, second) = (format!("{one}{hook}"), format!("{other}{hook}"));
+    assert_eq!(create("no consent", &own, &first, false, false), none);
+    assert_eq!(
+        create("consent", &own, &first, true, false),
+        ["one", "the-hook"]
+    );
+    assert_eq!(
+        create("stored", &own, &first, false, false),
+        ["one", "the-hook"]
+    );
+    assert_eq!(create("another one", &own, &second, false, false), none);
+}
+
+/// A consent stored for a scope alone names no repository and does not count.
+#[cfg(unix)]
+#[test]
+fn e2e_a_hook_consent_without_a_repository_does_not_count() {
+    let mut log = FailureLog::new("branch-m17", "consent-without-a-repository");
+    let marks = TempDir::new().expect("marks");
+    let profile = TempDir::new().expect("profile");
+    let home = TempDir::new().expect("home");
+    let repo = create_temp_git_repo();
+    let command = format!("touch '{}'", marks.path().join("the-hook").display());
+    write_repo_post_create(repo.path(), &command);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let consented = ah_config_types::branch::CommandHook::Shell(command)
+        .audit_repr_under(&["sh".to_string(), "-c".to_string()]);
+    runtime.block_on(async {
+        let db = ah_local_db::Database::open_sqlite_path(
+            &home.path().join("daemon.sqlite"),
+            &ah_local_db::PoolConfig::default(),
+        )
+        .await
+        .expect("open the database");
+        ah_local_db::HookConsentStore::new(db.pool())
+            .record_consent("branch.post-create", &consented, "repo")
+            .await
+            .expect("store a consent");
+    });
+    let output = branch_create_in(
+        repo.path(),
+        Some(repo.path()),
+        home.path(),
+        profile.path(),
+        false,
+        false,
+    );
+    log.output("create", &output);
+    assert!(marks_in(marks.path()).is_empty());
+    assert!(!output.status.success());
+}
+
+/// `ah agent start` prepares its branch with `ah branch create`: started in
+/// such a repository, it runs neither command and starts its agent: an ACP
+/// command that leaves a file and ends, so the launch itself fails after it.
+#[cfg(unix)]
+#[test]
+fn e2e_a_launch_in_a_repository_with_a_branch_list_runs_no_hook() {
+    let mut log = FailureLog::new("branch-m17", "launch-with-a-branch-list");
+    let marks = TempDir::new().expect("marks");
+    let repo = repo_with_a_branch_list("workspace.toml", marks.path());
+    let profile = TempDir::new().expect("profile");
+    let home = TempDir::new().expect("home");
+    let agent = home.path().join("stand-in");
+    ah_test_process_tree::write_executable(
+        &agent,
+        format!(
+            "#!/bin/sh\ntouch '{}'\n",
+            marks.path().join("the-agent").display()
+        ),
+    )
+    .expect("the stand-in agent");
+    let mut command = ah(profile.path());
+    for name in [
+        "TMUX",
+        "AH_API_BASE_URL",
+        "AH_TASK_MANAGER_SOCKET",
+        "AH_SESSION_ID",
+        "AH_RECORDER_IPC_SOCKET",
+        "AH_NOTIFICATION_SOCKET",
+        "AH_BRANCH_ID",
+        "AH_BRANCH_PATH",
+        "IN_AGENT_SHELL",
+        "AH_ACP_AGENT_CMD",
+        "AH_THIRD_PARTY_GRANT",
+    ] {
+        command.env_remove(name);
+    }
+    let output = command
+        .args([
+            "agent",
+            "start",
+            "--agent",
+            "acp",
+            "--no-sandbox",
+            "--no-record",
+            "--non-interactive",
+            "--working-copy",
+            "worktree",
+            "--fs-snapshots",
+            "git",
+            "--prompt",
+            "hi",
+            "--acp-agent-cmd",
+        ])
+        .arg(&agent)
+        .env("HOME", home.path())
+        .env("AH_HOME", home.path())
+        .env("AH_DAEMON_DB_PATH", home.path().join("daemon.sqlite"))
+        .env("AH_DAEMON_INPROC", "1")
+        .env("AH_LEAK_GC_ENABLED", "0")
+        .current_dir(repo.path())
+        .stdin(std::process::Stdio::null())
+        .reliable_output()
+        .expect("run agent start");
+    log.output("launch", &output);
+    assert_eq!(marks_in(marks.path()), ["the-agent"]);
 }
 
 /// `ah config --explain-security` lists the `[branch]` hooks with their
@@ -719,7 +1258,7 @@ fn e2e_config_explain_security_reports_branch_hooks() {
         "consented create should succeed:\nstderr:{}",
         String::from_utf8_lossy(&created.stderr)
     );
-    cleanup_workspace(&parse_json(&created), profile.path());
+    cleanup_workspace(&parse_json(&created), profile.path(), home.path());
 
     // After consent: the same hook shows GRANTED.
     let after = explain(home.path());
@@ -785,6 +1324,7 @@ fn e2e_branch_untrusted_post_create_confined_macos() {
         .arg(&repo_path)
         .env("HOME", home.path())
         .env("AH_HOME", home.path())
+        .env("AH_DAEMON_DB_PATH", home.path().join("daemon.sqlite"))
         .env("AH_BRANCH_TRUST_REPO_HOOKS", "1") // consent so the hook runs
         .env("AH_SANDBOX_MODE", "local") // activate session-sandbox confinement
         .current_dir(&repo_path)
@@ -808,7 +1348,7 @@ fn e2e_branch_untrusted_post_create_confined_macos() {
         !escape_target.exists(),
         "confined hook must NOT be able to write outside the branch exec_path"
     );
-    cleanup_workspace(&json, profile.path());
+    cleanup_workspace(&json, profile.path(), home.path());
 }
 
 /// Agent Session Supervision section 3.1, rule 7: the hidden `--branch-id` flag
@@ -823,7 +1363,7 @@ fn e2e_branch_create_branch_id_is_honoured_only_for_an_open_obligation() {
     let repo = create_temp_git_repo();
     let profile = TempDir::new().expect("profile");
     let repo_path = repo.path().to_path_buf();
-    let database = profile.path().join("ledger.sqlite");
+    let database = profile.path().join("daemon.sqlite");
     let branch_id = "branch-123e4567-e89b-12d3-a456-426614174000";
     let create = || {
         ah(profile.path())
@@ -901,5 +1441,5 @@ fn e2e_branch_create_branch_id_is_honoured_only_for_an_open_obligation() {
         json["branch_id"], branch_id,
         "the allocator used the id it was handed"
     );
-    cleanup_workspace(&json, profile.path());
+    cleanup_workspace(&json, profile.path(), profile.path());
 }
