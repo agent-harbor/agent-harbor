@@ -3775,3 +3775,34 @@
   dependency order (admission before entitlement and the reserve planner, banked resets last). The tests it needs are in the
   test strategy: the automatic claim policy and banked resets are SEL-T-440 to SEL-T-458, the uniform reading rule is
   SEL-T-712, and the interactive gate is SEL-T-110 (amended for OD-25) with SEL-T-456 for the reset offer.
+
+** EWS16: Admission tests every active window (MAS-AREQ9, operator 2026-12-26)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EWS8, EWS9
+   :complexity: medium
+   :END:
+
+   The operator approved on 2026-12-26 that subscription admission checks all active windows (the
+   5-hour one and the weekly one) at the same time. =gating_window= in
+   =crates/ah-credentials/src/admission.rs= returns one window, and =Present= always returns
+   =FiveHour=, so an account near its weekly limit still takes new sessions while its 5-hour window
+   has room. The rule is specs/Credentials-Management.md § Weekly-window admission and MAS-INV31.
+
+*** Deliverables
+    - [ ] The gating windows of an account are every window of 24 hours or less it reports and its
+      weekly window; it is admitted only when every gate that applies admits it.
+        - [ ] =gate_input_from_limits= (=selection_admission.rs=) passes the weekly row for =present=
+      accounts too; without a =rolling_5h= row the cap stays 2 (MUT-118).
+    - [ ] The reported load is the larger of the two (proposed); a weekly window without a usable
+      reading adds no gate (proposed); an unread short window keeps the shipped cap of 2.
+    - [ ] A decision records each window that gated it and which of them refused; the =window= label
+      of =admission_decisions_total= follows specs/Remote-LLM-Proxy.md; the status surfaces show the
+      recorded decision.
+
+*** Verification
+    - test_name: both_windows_must_admit (SEL-T-140)
+      description: for a =present= account, an =unknown= one with a 5-hour window and an =absent= one with a daily window: the short window admits and the weekly refuses; the reverse; both admit; no usable weekly reading; an unread short window with a usable weekly reading; a =present= account with no =rolling_5h= row and a usable weekly reading.
+      status: planned
+      falsifying_mutation: MUT-124 (the weekly window of an account with a 5-hour window is not tested) and MUT-125 (a usable weekly reading lifts the shipped cap) each turn it red
+      allowed_mocks: none

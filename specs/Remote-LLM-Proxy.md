@@ -1074,14 +1074,19 @@ session id, prompt, model or path.
   is bound as `cap_override` or waits, so the cap never refuses one).
   `window` (`MAS-AREQ9`'s Observation: admissions and refusals by gating window)
   is the window that gated the account the decision is about, `five_hour` or
-  `weekly` (`gating_window` of the admission library, `MAS-INV31`): for a
-  binding the admission stage ranked, the bound account's, whatever the
-  decision (`admitted`, `unavailable`, an override, `cap_override` included);
-  for `deferred` with `five_hour` or `weekly`, that cause's window (the gate
-  that refused the account the wait's eta belongs to). A decision about no one
-  account's gate is `none`: `denied`, the `max_concurrent` wait, and a
-  `load_fallback` binding (the stage did not rank it). Every window is exported
-  at `0` with every `decision` and `cause` pair, 90 series per agent.
+  `weekly` (`gating_window` of the admission library, `MAS-INV31`). _Proposed:_
+  when both windows gate the account, it is the window of the gate that
+  refused, when both admit or both refuse, of the gate with the larger load
+  (`five_hour` on a tie), and `five_hour` when the 5-hour gate is unavailable
+  and the weekly one does not refuse. A `deferred` decision uses its cause's
+  window instead, as below. For a binding the admission stage ranked, the
+  account is the bound one, whatever the decision (`admitted`, `unavailable`, an
+  override, `cap_override` included); for `deferred` with `five_hour` or
+  `weekly`, that cause's window (the gate that refused the account the wait's
+  eta belongs to). A decision about no one account's gate is `none`: `denied`,
+  the `max_concurrent` wait, and a `load_fallback` binding (the stage did not
+  rank it). Every window is exported at `0` with every `decision` and `cause`
+  pair, 90 series per agent.
 - `account_max_concurrent_sessions{agent,account}` is the per-account cap in
   force: the bound the admission stage applied at the account's latest selection,
   else the configured `max-concurrent-per-account`, for every account the proxy
