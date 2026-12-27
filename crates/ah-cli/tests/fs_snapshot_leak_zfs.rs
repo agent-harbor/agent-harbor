@@ -39,6 +39,10 @@
 //!   is the control, one snapshot per file-changing tool call;
 //!   `ah agent fs snapshot` is a clean no-op under `--fs-snapshots disable`
 //!   and under `AH_CONTINUOUS_SNAPSHOTS=off`, whatever is configured.
+//! - V (`specs/ah-agent-record.md` § 8): in a dataset the session owns, the
+//!   hook of a sandboxed session with no route to the daemon takes no snapshot
+//!   and reports why to the recorder; the same hook outside a sandbox takes
+//!   one and reports only that.
 //! - P: an OpenCode launch that did not opt in writes no snapshot plugin
 //!   (`.opencode/plugin/ah-snapshot.ts`) into the checkout it runs in.
 //!
@@ -67,6 +71,9 @@
 
 #![cfg(target_os = "linux")]
 #![allow(clippy::disallowed_methods)] // tests print diagnostics (repo convention)
+
+#[path = "common/raw_recorder.rs"]
+mod raw_recorder;
 
 use ah_process_output::ReliableOutput;
 use std::io::Write as _;
@@ -1153,6 +1160,74 @@ fn a_retained_snapshot_of_a_subdirectory_of_a_dataset_is_refused() {
     log.output("snapshot at the dataset root", &out);
     if !out.status.success() || scenario.snapshots().len() != 1 {
         log.fail("the control snapshot of the dataset's own mount point was not taken");
+    }
+}
+
+/// V: ZFS is usable here, so the hook of a sandboxed session gets as far as the
+/// snapshot's ledger entry, which it has no route to. It takes nothing, and the
+/// recorder hears why, whatever the hook exits with. The control is the same
+/// command outside a sandbox: one snapshot, reported as taken.
+#[test]
+fn a_sandboxed_hook_without_a_route_reports_the_snapshot_it_could_not_take() {
+    const TEST: &str = "a_sandboxed_hook_without_a_route_reports_the_snapshot_it_could_not_take";
+    let mut log = Log::new(TEST);
+    let Some(pool) = require_pool(TEST, &mut log) else {
+        return;
+    };
+    let scenario = Scenario::new(pool, "visible");
+    let owned = scenario.owned_repo("visible", &mut log);
+    // Short, so that the socket fits `SUN_LEN`.
+    let sockets = tempfile::Builder::new()
+        .prefix("ah-snapfail-")
+        .tempdir_in("/tmp")
+        .expect("socket directory");
+    let run = |name: &str, sandboxed: bool, log: &mut Log| {
+        let recorder = raw_recorder::RawRecorder::start(
+            sockets.path().join(name),
+            raw_recorder::Answer::Success,
+        );
+        let mut command = scenario.snapshot_command(&owned.mountpoint, &["--fs-snapshots", "zfs"]);
+        command
+            .arg("--recorder-socket")
+            .arg(recorder.socket())
+            .env_remove("container")
+            .env_remove("AH_SESSION_TOKEN")
+            .env_remove("AH_DAEMON_SESSION_URL")
+            .env_remove(ah_local_db::daemon_db_key::AGENT_SANDBOX_ENV);
+        if sandboxed {
+            command.env(ah_local_db::daemon_db_key::AGENT_SANDBOX_ENV, "1");
+        }
+        let out = command.reliable_output().expect("ah agent fs snapshot");
+        log.output(name, &out);
+        log.note(format!("requests: {:?}", recorder.requests()));
+        (out, recorder)
+    };
+
+    let before = scenario.snapshots();
+    let (out, recorder) = run("sandboxed", true, &mut log);
+    let taken = scenario.snapshots_since(&before);
+    if !taken.is_empty() {
+        log.fail(format!(
+            "without a route the hook must take nothing: {}, {taken:?}",
+            out.status
+        ));
+    }
+    let failures = recorder.failures();
+    if failures.len() != 1 || failures[0].is_empty() {
+        log.fail(format!(
+            "the recorder must hear once that no snapshot was taken: {failures:?}"
+        ));
+    }
+
+    let (out, recorder) = run("unsandboxed", false, &mut log);
+    let taken = scenario.snapshots_since(&before);
+    let selectors: Vec<u8> = recorder.requests().iter().map(|(selector, _)| *selector).collect();
+    if !out.status.success() || taken.len() != 1 || selectors != [raw_recorder::SNAPSHOT_TAKEN] {
+        log.fail(format!(
+            "the control must take one snapshot and report only that: {}, {taken:?}, \
+             {selectors:?}",
+            out.status
+        ));
     }
 }
 
