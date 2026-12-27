@@ -1,0 +1,145 @@
+#+TITLE: The ZFS image workflow has never succeeded, and its test can not log in to the image
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-26
+  :observed_in: agent-harbor @ 309e39e2b0
+  :area: .github/workflows/packer-images.yml, infra/packer/alpine-zfs.pkr.hcl, infra/packer/ubuntu-zfs.pkr.hcl, infra/packer/variables.pkr.hcl, infra/packer/scripts/install-ah.sh
+  :kind: divergence
+  :severity: medium
+  :source: review of the workflows that publish beside a release, 2026-12-26
+  :END:
+
+* Observed
+
+  Measured on the public pages on 2026-12-26: the workflow "Packer ZFS Images"
+  has 53 runs, 48 failed and 5 cancelled. None of the 14 GitHub releases has an
+  image among its assets.
+
+  Run on 2026-12-26 with Packer 1.15.3, without building:
+
+  1. *The templates are built without their variables.* The workflow gives Packer
+     one file, =alpine-zfs.pkr.hcl= or =ubuntu-zfs.pkr.hcl=. The variables are
+     declared in =variables.pkr.hcl=, which Packer then does not load. For both
+     templates, =packer validate= with the =-var= options of the workflow's build
+     prints:
+
+     #+begin_example
+     Error: Undefined -var variable
+
+     A "ah_version" variable was passed in the command line but was not found in
+     known variables.
+     #+end_example
+
+     The workflow's own validation passes no =-var=. With the QEMU source replaced
+     by Packer's =null= source, because the plugin was not installed, it fails
+     too: =This object does not have an attribute named "output_dir"=. With
+     the same =null= source, each template is valid when it is alone in a directory
+     with =variables.pkr.hcl= and the directory is the argument.
+
+  Read in the code, not run:
+
+  2. *The test's key never reaches the image.* The step "Boot and test image"
+     makes a key pair with =ssh-keygen= and logs in as =ah= with it. QEMU gets
+     one disk and one network card: no cloud-init seed and no other channel that
+     carries the key. =scripts/harden-ssh.sh= creates an empty
+     =authorized_keys=.
+  3. *The data disk is made too late.* Both templates pass the ZFS disk to QEMU in
+     =qemuargs=. The file is created by the first provisioner of the =build=
+     block, whose own comment in the Alpine template says "This must exist before
+     the QEMU VM starts". Packer runs provisioners once the VM is up.
+  4. *The data disk reaches neither the test nor the release.* The test attaches
+     only a copy of the main image, and then checks =zpool status tank=. The
+     post-processors convert only the main disk, so no published file holds the
+     pool.
+  5. *Nothing compares the version.* =scripts/install-ah.sh= receives
+     =AH_VERSION= and prints it. The install script it runs installs the current
+     public release: =install.sh= does not read =AH_VERSION=. The test runs
+     =ah --version= and looks only at the exit code.
+
+* Expected
+
+  =specs/VM-Orchestration/VM-Orchestration-Overview.md= § "3. Pre-built
+  ZFS-enabled Images (Optional)":
+
+  #+begin_quote
+  For users who want ZFS-based snapshots without manual setup, we publish
+  pre-built images created with Packer
+  #+end_quote
+
+  and, of the images: "ZFS already configured with a pool for workspace
+  snapshots", "Agent Harbor pre-installed and verified", "Images are rebuilt on
+  each AH release." The section also says "the pool is =ahpool=". The templates and
+  the test use =tank=; the rename is planned (Related).
+
+  Not specified. Proposed: the image of release X holds =ah= X, and the test
+  fails otherwise.
+
+* Evidence
+
+  The counts come from the public list of the workflow's runs and from the asset
+  lists of the releases. The logs of the runs were not read, so this record does
+  not say which cause ended which run. Point 1 was run on copies of the templates
+  from the same commit. Points 2 to 5 were inferred from reading
+  =agents= at 309e39e2b0; nothing was built or booted.
+  An independent reader checked the record and found point 1.
+
+  #+begin_src sh
+  cd infra/packer && packer validate -var ah_version=1.2.3 -var output_dir=output alpine-zfs.pkr.hcl
+  git show 309e39e2b0:.github/workflows/packer-images.yml | grep -n -A45 'name: Boot and test image'
+  git show 309e39e2b0:infra/packer/alpine-zfs.pkr.hcl | grep -n -B2 -A8 'qemuargs\|create the ZFS data disk'
+  #+end_src
+
+* Suggested direction
+
+  Load the variables: give each template a directory of its own that also holds the
+  variables. Passing the present directory does not work, also not with =-only=:
+  Packer reports a duplicate variable =ah_version= and duplicate locals
+  =image_name=. Create the data disk before =packer build=, for example in a
+  workflow step. Give the test's key to the VM through a cloud-init seed or a
+  provisioner that the cleanup reverts. Decide whether the pool ships as a second
+  file or lives on the main disk; one file is simpler for users, and changes the
+  templates more. Pin the version the install script installs, or build with
+  =AH_BINARY=.
+
+* Related
+
+  - =milestones/Session-Starting-Points.plan.org=, M42: the images' milestone,
+    =partially_completed=. Its open tasks are a release CI that builds and
+    publishes the images, and a proof that they boot. It does not name the five
+    points above.
+  - =milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org=: WA3h
+    renames the pool to =ahpool=. WA3j moves it to =/home/agent=, or retires these
+    templates in favour of others. Settle that before the repair.
+
+* Confirmation
+
+  Not yet confirmed, except point 1. The rest needs a Linux host with KVM and
+  Packer, in a checkout of agent-harbor, and the variables loaded first. For each of
+  the two templates:
+
+  - Point 3: with an empty =output/=, and =PACKER_LOG=1= and
+    =PACKER_LOG_PATH=packer-build.log= set, =packer build= ends before the first
+    provisioner, and the log has QEMU's error about the missing =*-zfs-data.qcow2=.
+  - Point 2: build an image with the data disk made by hand, and boot it as the test
+    does. The login as =ah= with the new key is refused.
+  - Point 4: put a key into =authorized_keys= in the overlay of the same image.
+    After the login, =zpool status tank= finds no pool while only the main disk is
+    attached.
+  - Point 5: build with =ah_version= set to an older release, the data disk made by
+    hand. Expected: the build succeeds and =ah --version= names the current
+    release.
+
+  Look first at the QEMU command in the log: Packer's documentation says that a
+  =--drive= in =qemuargs= replaces the builder's defaults; it does not say so for
+  the =-drive= used here. If the main disk is
+  missing there, the installation goes to the data disk, and points 2 and 4 are
+  worded anew.
+
+  The regression tests exist, behind =AH_TEST_PACKER=, in
+  =crates/ah-vm/tests/packer_image_validation.rs=: =test_packer_build_alpine=,
+  =test_packer_build_ubuntu= and =test_image_boots_and_ah_works=. They need the same
+  repairs and an exact comparison of the version, and the workflow should call
+  them. A dry run of the workflow for both templates must pass before the first
+  publication.

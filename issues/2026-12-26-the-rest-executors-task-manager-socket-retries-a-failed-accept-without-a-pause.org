@@ -1,0 +1,47 @@
+#+TITLE: The REST executor's task-manager socket retries a failed accept without a pause
+
+* Issue
+  :PROPERTIES:
+  :status: filed
+  :recorded: 2026-12-26
+  :observed_in: agent-harbor @ b2afeb3367 (=agents=). From reading the code; nothing was run.
+  :area: crates/ah-rest-server/src/executor.rs (the accept loop of the task-manager socket)
+  :kind: bug
+  :severity: low -- a busy loop and a flood of log lines while the shortage lasts; it ends with it
+  :END:
+
+* Observed
+
+  Found by reading, not reproduced.
+
+  The loop that accepts recorder connections logs a failed =accept= at error
+  level ("Task manager socket accept error") and calls =accept= again at
+  once. An error that stays for a while, such as a process at its limit of
+  open files (=EMFILE=), fails again immediately: the pending connection
+  keeps the socket readable. The loop then uses a whole core and writes one
+  error line for each round until a descriptor is free.
+
+* Expected
+
+  Not specified. Proposed: a pause between two attempts, as in the other accept loops of the same
+  protocol: =LocalTaskManager= (crates/ah-core/src/local_task_manager.rs)
+  sleeps 100 ms after an error, "to prevent busy looping on errors".
+
+* Evidence
+
+  - crates/ah-rest-server/src/executor.rs:4228-4230 @ b2afeb3367: the =Err=
+    arm logs and goes on; nothing in the loop waits.
+  - crates/ah-core/src/local_task_manager.rs, the same arm: a sleep of 100 ms.
+  - crates/ah-tui/src/record.rs, =retryable_session_socket_accept_error=: a
+    session's own socket waits 50 ms after an error that passes and ends on
+    any other.
+
+* Related
+
+  None found.
+
+* Repair
+
+  Sleep after an error that passes, and end the loop with the reason on an
+  error of the listener itself. A test needs a process at its descriptor
+  limit; it lowers =RLIMIT_NOFILE= in a process of its own.

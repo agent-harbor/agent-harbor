@@ -1,0 +1,69 @@
+#+TITLE: The deployed marketplace page of the website cannot show its catalog: it asks its own address, where no server runs, and the server asks for a sign-in
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 6fa8380aa2
+  :area: =apps/agent-harbor.com/app/components/marketplace/MarketplaceBrowser.tsx= (=apiBaseUrl=); =.github/workflows/reusable-deploy-site.yml=
+  :kind: bug
+  :severity: medium
+  :END:
+
+* Observed
+
+  The website's =/marketplace= page fetches its catalog in the browser.
+  =apiBaseUrl()= takes =NEXT_PUBLIC_AH_API_BASE_URL= when the build sets it, else
+  the page's own origin plus =/api/v1=. The deploy workflow does not set it, and
+  the website is a static export on its own host. So the page asks
+  =https://get.agent-harbor.com/api/v1/marketplace/...=, gets 404, and every
+  visitor sees the load error instead of a catalog.
+
+  Three more things stand between the page and a catalog:
+
+  - The catalog route on =https://agent-harbor.com= answers 401 without a
+    sign-in, and the website has no sign-in of its own.
+  - No public source for the catalog exists yet: =specs/Extensions.md= says that
+    uploading to the hosted Marketplace is not built.
+  - The page and the server are on different origins, so the page's origin would
+    have to be among the server's allowed origins (CORS) before a browser lets
+    the page read the answer.
+
+  Setting the address alone therefore does not repair the page.
+
+* Expected
+
+  The page shows a catalog to a visitor who is not signed in, or it does not
+  promise one.
+
+* Evidence
+
+  - =MarketplaceBrowser.tsx=, =apiBaseUrl()= and =load()=; no
+    =NEXT_PUBLIC_AH_API_BASE_URL= in =.github/workflows/=.
+  - Plain requests on 2026-12-25: 404 from the website's host for
+    =/api/v1/marketplace/extras= and =/api/v1/marketplace/extensions=; 401 from
+    =https://agent-harbor.com/api/v1/marketplace/extras=.
+  - =apps/agent-harbor.com/test/marketplace-page.test.tsx= renders the catalog
+    from fixture data; no test of the website covers where the data comes from.
+
+* Related
+
+  - [[file:2026-11-28-drop-the-marketplace-extras-alias-once-the-website-calls-the-extensions-route.org]]
+
+* Choices
+
+  None is chosen here.
+
+  1. *A catalog file in the website.* The build writes the published catalog into
+     the export and the page reads that. No server and no sign-in; the catalog is
+     as old as the last deployment, and the build needs a source for it, which
+     does not exist yet.
+  2. *A public, read-only catalog on the server.* Always current. It needs a
+     source as in 1, a route for callers without a sign-in that serves only the
+     published catalog, and either CORS or a path on the website's own host that
+     leads to it.
+  3. *The page explains and links.* It describes the marketplace and leads to
+     the signed-in product, which has a marketplace page. The smallest change;
+     nobody sees the catalog before signing in.
+  4. *No page for now.* Remove =/marketplace= from the website until a public
+     catalog exists. Links to it from elsewhere would break.

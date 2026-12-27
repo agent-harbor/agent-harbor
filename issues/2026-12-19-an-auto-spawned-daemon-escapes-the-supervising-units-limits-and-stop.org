@@ -1,0 +1,91 @@
+#+TITLE: An auto-spawned daemon escapes the supervising unit's limits and its stop
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-19
+  :observed_in: agent-harbor @ 07ce2ad5fc (spec and spawn code read at this revision; observed on a Linux host whose per-user daemon is supervised by a systemd user unit that the system configuration provides)
+  :area: crates/ah-server/src/client.rs, crates/ah-server/src/daemon_placement.rs, nix/nixos-modules/ah-user-daemon.nix, specs/Auto-Daemonization.md
+  :spec: =specs/Auto-Daemonization.md= § On-demand spawn; § Resident modes, The mode matrix; =specs/Process-Memory-Bounds.md= PMB-AREQ4
+  :END:
+
+* Observed
+
+  The host's system configuration provides a systemd user unit that
+  supervises the per-user daemon: its package and pin, its resource limits
+  and its restart and stop policy. The unit was stopped (with its keepalive
+  timer) because the daemon's memory was growing fast.
+
+  Within seconds an =ah= command in an agent session found no daemon
+  answering and started one on demand. At the default placement (=auto=)
+  that daemon runs in a transient user unit of its own, capped as
+  =specs/Process-Memory-Bounds.md= PMB-AREQ4 requires. But it is not the
+  supervising unit's daemon:
+  - stopping the supervising unit does not keep the daemon down: the next
+    =ah= command starts another;
+  - the supervising unit's limits and pin do not apply; the spawned daemon
+    runs the calling client's build, under the transient unit's own cap.
+
+  The supervising unit cannot take back over while clients keep spawning:
+  its start does nothing beside a running daemon (the unit's =ah server
+  start= exits 3, "a daemon is already serving", which the unit counts as
+  success, and a deployment may add a condition with the same effect), and
+  a client spawns a successor as soon as the old daemon stops accepting,
+  before it exits.
+
+  Note: with =AH_DAEMON_PLACEMENT=detached= the spawned daemon stays in the
+  spawner's cgroup and also escapes every cap.
+
+* Expected
+
+  Not specified. Proposed: when a unit supervises the daemon, the client
+  starts or wakes that unit (for example =systemctl --user start <unit>=, or
+  the socket activation the unit declares) instead of spawning a daemon of its own, so the daemon runs
+  under the unit's pin and limits. A stopped unit stays stopped until
+  something starts it on purpose, and the client then reports that the
+  daemon is stopped instead of starting one. Where no unit supervises the
+  daemon, the on-demand spawn stays as it is. The spec makes on-demand
+  spawn the floor ("Any =ah= command spawns the daemon if it is not up",
+  always on, not a toggle; § The mode matrix) and also describes a per-user
+  startup service (=agent-harbor-daemon.service= on Linux), but does not say
+  what the client does when such a unit supervises the daemon.
+
+* Evidence
+
+  - The sequence above: a stop of the supervising unit and its timer, then
+    within seconds a new =ah daemon serve --daemon-child= started by a
+    client, not by that unit.
+  - The spawn path read in =crates/ah-server/src/client.rs=
+    (=ensure_daemon_running=) and =crates/ah-server/src/daemon_placement.rs=
+    (placement =auto=: a transient user unit with the daemon's cap, else a
+    detached child; =unit=; =detached=). Neither consults a unit that
+    supervises the daemon.
+  - The unit's start beside a running daemon: =nix/nixos-modules/ah-user-daemon.nix=
+    and =nix/home-manager-module.nix= (=SuccessExitStatus = "3"= for "a
+    daemon is already serving").
+  - macOS already routes the start through the service manager:
+    =crates/ah-cli/src/daemon/launchd_start.rs= starts the daemon from its
+    LaunchAgent (DMI-AREQ1 decision D6; =specs/Daemon-Hot-Upgrades.md= §
+    In-place hand-over). Linux has no equivalent route through the systemd
+    user unit.
+  - Not measured: whether a unit's socket activation, where one is declared,
+    would already route the client to the unit.
+
+* Suggested direction
+
+  Specify the supervised-host rule in =specs/Auto-Daemonization.md=: how the
+  client learns that a unit supervises the daemon, and what it does when
+  that unit is stopped (wait, report or start it). Then make
+  =ensure_daemon_running= start the unit in that case, as the macOS launchd
+  route does for the LaunchAgent.
+
+* Related
+
+  =specs/Auto-Daemonization.md= § Toggling afterwards (the per-user startup
+  service and =daemon.autostart=); =specs/Process-Memory-Bounds.md= §
+  Placement; =specs/Daemon-Hot-Upgrades.md= (DMI-AREQ1 decision D6, the
+  macOS launchd-started daemon).
+  =issues/2026-12-19-a-home-switch-hands-a-system-supervised-daemon-over-outside-its-unit.org=:
+  the same family, where a home switch's hand-over bypasses the supervising unit.
+  =issues/2026-12-09-a-session-scope-daemon-replaces-the-unit-daemon-at-boot-and-the-declared-vault-join-loses-its-passphrase.org=:
+  a daemon started from a session scope that replaces the unit's daemon.

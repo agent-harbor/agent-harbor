@@ -1,0 +1,106 @@
+#+TITLE: On macOS, ah upgrade apply reports a daemon it handed over in place as "kept by the activation"
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 02e00a4ba2
+  :area: crates/ah-cli/src/upgrade_cmd.rs (=apply_daemon_step=)
+  :kind: divergence
+  :severity: low
+  :source: review of the daemon PID-file fixes of =ah upgrade=, 2026-12-25
+  :END:
+
+* Observed
+
+  Read in the code, not run.
+
+  After the activation returns, step (1) of =ah upgrade apply= reads the
+  daemon's PID file again. When it names the same live pid as before, the step
+  reports =Kept= (=apply_daemon_step=):
+  =Some(pid) if pid == from_pid => DaemonStep::Kept { pid }=. The line is then
+  =daemon\tcurrent (pid N, kept by the activation)=.
+
+  On macOS the activation asks the daemon to exec the installed build under its
+  own pid. When the daemon takes the request, the pid is the same after a real
+  hand-over, and the step reports it as kept. The hand-over itself is not
+  affected.
+
+  This needs a Mac whose daemon runs from outside the installed version's root
+  and was not handed over when that version was activated, for example because no
+  daemon ran then and one of another build was started later. It is not the
+  usual case: where installing a version runs the activation, the activation
+  hands a running daemon over itself, and =apply= then finds it current. A
+  daemon whose executable is under the installed root is also judged current.
+
+  There, a user who runs =ah upgrade apply=:
+  1. reads that the daemon was kept, although it moved to the installed version;
+  2. gets the same step in the JSON report;
+  3. does not get the note that the current pointer records no runtime pin, when
+     it records none, because that note belongs to the hand-over line. (Not on a
+     Nix installation, where the step refuses such a pointer.)
+
+* Expected
+
+  Live-Upgrades.md § CLI, step (1), numbered as above:
+  1. "It prints =daemon\t<what it did>=, then a line per later step", and "The
+     activation keeps a daemon whose executable is the installed daemon
+     executable reached through a link outside the root, and the line says
+     =kept by the activation=." A daemon that was handed over is not such a
+     daemon, also when its pid stays the same.
+  2. Not specified. Proposed: the JSON step says the same as the line.
+  3. "A pointer that predates it is repeated without one, and the successor then
+     has no GC root rather than the one of whichever build ran =apply=; the line
+     says so."
+
+* Evidence
+
+  Inferred from reading; nothing was run, and no Mac has been seen printing
+  this. Read at agent-harbor 02e00a4ba2:
+  - =crates/ah-cli/src/upgrade_cmd.rs=: =plan_daemon_step=,
+    =apply_daemon_step= and the rendering of =DaemonStep=.
+  - =crates/ah-cli/src/daemon/activate.rs=, =activate_in_place=: a successful
+    hand-over logs "activated installed version; the daemon execs it in place
+    under the same pid".
+  - Daemon-Hot-Upgrades.md § "In-place hand-over (macOS)".
+
+  An independent reader checked the claims against the code at that commit. The
+  check narrowed the situation in which the defect appears, and corrected the
+  order of the test's setup.
+
+* Suggested direction
+
+  Decide from what the activation did, not from the pid: let it return whether
+  it kept the daemon or handed it over. The hand-over line prints
+  =(pid A -> B)=; with one pid, print it once and say that the daemon runs the
+  new build in place.
+
+* Related
+
+  - Issue
+    =2026-11-26-after-a-failed-activation-restores-the-previous-pointer-ah-upgrade-apply-reports-the-old-daemon-current=:
+    another wrong daemon line of =apply=, after a hand-over that failed.
+
+* Confirmation
+
+  Not yet confirmed. A macOS test in this repository, not written, that should
+  fail today: =apply_reports_an_in_place_hand_over_as_handed_over=, in
+  =crates/ah-cli/tests/daemon_exec_in_place.rs=, macOS only (elsewhere the
+  activation starts a successor under another pid).
+  - Setup: the directories, the two builds and the non-bundle daemon of
+    =macos_activation_of_an_activation_store_build_hands_over_a_non_bundle_daemon=,
+    in another order. First activate the build to install while no daemon runs,
+    with the test's PID file and no runtime pin: this only publishes the
+    pointer. Then start the daemon of the other build. If the activation ran
+    beside the daemon, it would hand the daemon over itself, and =apply= would
+    find it current. The test does not use =launchctl= or the user's daemon.
+  - Entry point: =ah upgrade apply=, then =ah upgrade apply --json= in a
+    fresh setup.
+  - Precondition: after =apply= the daemon has the same pid and runs the
+    installed build. Otherwise the test shows nothing about this issue.
+  - Checks, one per numbered point above: the =daemon= line starts with
+    =handed over to= (today: =current (pid N, kept by the activation)=); the
+    JSON step's =outcome= is =handed_over= (today: =kept=); the line carries the runtime-pin
+    note.
+  - Negative control: a second =ah upgrade apply= leaves the daemon alone and
+    does not say =handed over=.

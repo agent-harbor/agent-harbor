@@ -1,0 +1,55 @@
+#+TITLE: A captured Codex launch on a scenario key pins no key, because the base URL ah exports for it is taken for the launch's own endpoint
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 68f915d97b (=agents=)
+  :area: =crates/ah-cli/src/agent/start.rs= (the scenario-key block of the launch), =crates/ah-cli/src/agent_launchers.rs= (=launch_own_endpoint=, =wrap_command_with_transparent_request_capture_backend=)
+  :END:
+
+* Observed
+
+  =ah-cli agent::start::tests::codex_capture_preserves_native_auth_and_codex_home=
+  fails in its last case:
+
+  #+begin_example
+  negative control: a test chose a scenario key: the scenario-key route pins the scenario key: []
+  #+end_example
+
+  The cases before it, in which Codex keeps its own login or has none, pass.
+
+* Expected
+
+  =specs/LLM-Request-Capture.md=, "Codex keeps its own authentication": a test's
+  scenario key pins Codex to the OpenAI API origin with that key. What =ah=
+  exports for that route is not an endpoint the launch was given. The test is
+  right and the launch is wrong: the provider's own origin must not count as
+  an endpoint of the launch's own. Reading the endpoint before the exports would
+  cover this test, but not a caller that sets the same base URL itself, as
+  =crates/ah-tui/tests/snapshot_indicator_integration.rs= does.
+
+* Evidence
+
+  Read in the code; the cause was not confirmed by a fix.
+
+  - With =AH_REQUEST_CAPTURE_CODEX_API_KEY= set, =start.rs= sets
+    =OPENAI_BASE_URL=, =OPENAI_API_BASE= and =CODEX_API_BASE= to
+    =https://api.openai.com/v1= in its own process.
+  - =launch_own_endpoint= then reads =OPENAI_BASE_URL= from that process as an
+    endpoint of the launch's own.
+  - The wrapper pins the scenario key only when there is no such endpoint
+    (=own_network_endpoint.is_none()=), so it passes no =OPENAI_API_KEY= template.
+  - That condition came with b43bd4411c (2026-12-11, "an own endpoint of a
+    network-redirected agent is captured"). The exports and the test case are
+    older. The unit test of that change hands the wrapper its endpoint directly,
+    so it does not see what the launch exports.
+  - The failure repeats on Linux, run by name on an unchanged tree of 68f915d97b:
+    =just test-rust-package-focused ah-cli --lib -E 'test(=agent::start::tests::codex_capture_preserves_native_auth_and_codex_home)'=
+
+* Related
+
+  - Only a hermetic test sets the scenario key; an ordinary launch does not take
+    this route.
+  - [[file:2026-12-10-an-ah-cli-test-still-expects-a-codex-launch-with-its-own-endpoint-to-run-uncaptured.org][An ah-cli test still expects a Codex launch with its own endpoint to run uncaptured]]:
+    another test of the same rule; there the test is stale.

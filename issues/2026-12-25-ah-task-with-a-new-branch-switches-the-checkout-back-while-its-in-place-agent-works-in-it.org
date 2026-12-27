@@ -1,0 +1,67 @@
+#+TITLE: =ah task= with a new branch switches the checkout back while its in-place agent works in it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ b2afeb33
+  :area: crates/ah-cli/src/task.rs
+  :spec: specs/CLI/task.md § "The task branch"
+  :kind: defect
+  :severity: high
+  :END:
+
+* Observed
+
+  =ah task create <branch>= checks the new branch out in the caller's
+  checkout (=task.rs:3277=, =git checkout -b=), launches the agent, and at the
+  end checks the original branch out again (=task.rs:2351-2354=). The launch
+  returns as soon as the agent has started. With =--working-copy in-place= or
+  =--fs-snapshots disable= the agent works in that same checkout, so the
+  branch changes under a running agent.
+
+  This does not depend on supervision: every launch of the local task manager
+  comes to the same lines.
+
+  What the switch does was tried with git alone, in a scratch repository:
+
+  - The agent has edited files and committed nothing: the edits stay in the
+    checkout, and the agent's next commit lands on the original branch. The
+    branch that the task was given stays empty.
+  - The agent has committed on the new branch: the checkout goes back to the
+    original branch's files. The commits are kept on the new branch, but the
+    files the agent wrote are gone from the directory it works in, and its
+    next commit lands on the original branch.
+  - The agent has committed and then edited such a file again: git refuses the
+    switch. =ah task= then ends with an error, although the task runs.
+
+  Git itself discards nothing in these cases. The work is in the wrong place,
+  and an agent whose files vanish may write them again over older ones.
+
+* Expected
+
+  =specs/CLI/task.md=, "The task branch": =BRANCH_NAME= "exists and contains
+  the task's work once the task reaches a terminal state". An agent that
+  works in the caller's checkout keeps the branch it was started on.
+
+* Evidence
+
+  Found by reading the code at b2afeb33. The three cases above were run with
+  git; =ah task= itself was not run.
+
+* Suggested direction
+
+  Switch back only when the agent has a working copy of its own. After an
+  in-place launch the checkout stays on the task's branch, and the command
+  says so. The spec needs a sentence on which branch is checked out after
+  =ah task=.
+
+  A test: an in-place launch with a new branch and an agent that commits after
+  the command has returned. The commit must be on the new branch.
+
+* Related
+
+  - =2026-12-10-ah-task-create-leaves-the-new-branch-behind-on-exit-10-and-devshell-errors.org=:
+    exits that skip the same clean-up.
+  - =2026-10-30-an-isolated-working-copy-launch-degrades-to-in-place-in-the-canonical-checkout-when-the-snapshot-provider-cannot-allocate.org=:
+    a launch that asked for a working copy of its own can end up in place.

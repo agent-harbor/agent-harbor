@@ -1,0 +1,100 @@
+#+TITLE: Two concurrent opens of a history.sqlite without the segment format column can both add it, and the later open fails
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-26
+  :observed_in: agent-harbor @ 884200ca67 (=agents=), a code read; nothing was run
+  :area: =crates/ah-local-db/src/history/fts_segments.rs= (=prepare_segment_index=), =crates/ah-local-db/src/history/fts_segment_upgrade.rs= (=ensure_format_column=)
+  :kind: gap
+  :severity: medium
+  :source: a read of the history store's open-time column guards at 884200ca67, made while fixing the same form for another column, 2026-12-26
+  :END:
+
+* Observed
+
+  Read, not seen. The line numbers are at 884200ca67.
+
+  =ensure_format_column= (=fts_segment_upgrade.rs:114= to =134=) reads
+  =pragma_table_info('history_segments')= and, when =format= is missing, runs
+  =ALTER TABLE history_segments ADD COLUMN format ...=: two statements, and
+  SQLite has no =ADD COLUMN IF NOT EXISTS=. Its caller decides what runs
+  between them. =prepare_segment_index= (=fts_segments.rs:894=) calls it in
+  three places:
+
+  - in =begin_upgrade= (=fts_segment_upgrade.rs:139=, the call at =:143=), in
+    the caller's =ImmediateTx= (=fts_segments.rs:921=). A second opener that
+    gets there waits for the write lock and then finds the column;
+  - for an interrupted rebuild, on a bare pool connection (acquired at
+    =fts_segments.rs:941=, the call at =:942=);
+  - for a store whose segments are current, on a bare pool connection
+    (acquired at =fts_segments.rs:964=, the call at =:965=).
+
+  Scenario, for the last two calls: two processes open one =history.sqlite=
+  whose =history_segments= has no =format= column (the hub or the daemon, and
+  the CLI). Both look, both find no column, and both run the =ALTER=. The
+  later one fails with "duplicate column name: format". The error leaves
+  =prepare_segment_index= through =?=, and =Fts5HistoryStore::ensure_schema=
+  (=fts_store.rs:510= to =518=) returns it from =Fts5HistoryStore::open=
+  (=fts_store.rs:488=), so that open fails. A later open does not meet this
+  error again, because the column is there by then; that alone does not mean
+  the later open succeeds.
+
+  Outside this record's claim: the transaction of the first call serializes
+  only the look and the =ALTER=. The decision to call =begin_upgrade= is read
+  before it, outside any transaction (=fts_segments.rs:898= to =920=), so a
+  second opener holding a stale decision can enter =begin_upgrade= after the
+  first one finished, and =begin_upgrade= drops and renames the word tables
+  (=fts_segment_upgrade.rs:144= to =156=). What that does to the store is not
+  examined here.
+
+* Expected
+
+  Not specified. Proposed: an open that adds a column succeeds when the
+  column is there afterwards, whoever added it, and any other failure fails
+  the open and names its cause.
+
+* Evidence
+
+  Inferred from reading; nothing was run. The commit read is 884200ca67, and
+  the lines are named in =* Observed=. No run has shown this failure. The same
+  form, a look and then an =ALTER TABLE= outside a transaction, failed in a
+  test run of an unmerged change that adds another column to
+  =history.sqlite=: of two concurrent opens, one ended with "duplicate column
+  name". A second reader checked this record against the code. It corrected
+  the line numbers of the calls and added the stale decision now noted under
+  =* Observed=.
+
+* Suggested direction
+
+  After a failed =ALTER=, look again: accept the failure only if the column is
+  there now, and otherwise return the =ALTER='s own error. Alternatively, run
+  the look and the =ALTER= in one =ImmediateTx=, as =begin_upgrade= does.
+
+* Related
+
+  - [[file:2026-12-26-the-daemon-sqlite-history-open-ignores-every-error-of-its-column-and-index-guards-so-some-missing-columns-survive-it.org][The daemon.sqlite history open ignores every error of its column and index guards]]:
+    the other open-time column guards found in the same read.
+  - [[file:../specs/Encrypted-Chat-History-Database.md][Encrypted Chat History Database]]:
+    the =history.sqlite= store.
+
+* Confirmation
+
+  Not yet confirmed. The behaviour is agent-harbor's, in =ah-local-db=. A
+  test of it belongs beside =prepare_segment_index=, as a unit test of
+  =history::fts_segments=, because it needs a seam between the look and the
+  =ALTER= of =ensure_format_column=.
+
+  - Input: a =history.sqlite= whose =history_segments= has no =format=
+    column, with its recorded segment format current and no rebuild cursor
+    (the third call). A second case has a rebuild cursor (the second call).
+  - Sequence: two pools on the file, each running =prepare_segment_index(None)=.
+    Both are held after the look until both have looked, and the second is
+    held until the first has added the column. A counter of openers held
+    after the look must read 2, or the test proves nothing.
+  - Assertions, exact: today the second opener's result is an error whose text
+    contains "duplicate column name: format". After a fix both results are
+    =Ok=, =pragma_table_info('history_segments')= lists =format= once, and a
+    later open is =Ok=.
+  - Platforms: Linux and macOS, the SQLite FTS5 store (=Fts5HistoryStore=),
+    whose open this is.

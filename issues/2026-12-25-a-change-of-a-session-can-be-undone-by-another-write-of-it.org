@@ -1,0 +1,70 @@
+#+TITLE: A change of a session can be undone by another write of it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ b2afeb3367
+  :area: crates/ah-rest-server/src/models.rs (=DatabaseSessionStore=), crates/ah-local-db/src/models.rs (=SessionStore::update=)
+  :END:
+
+* Observed
+
+  Found by reading the code. =DatabaseSessionStore::update_session= writes most
+  columns of a session's row at once, from the copy that its caller holds. For
+  what an older copy must not replace, for example the priority and the task
+  binding, it first reads the row and then takes those values over into the
+  update. The read and the update are two steps, and another writer can come
+  between them:
+
+  1. Writer A reads the row.
+  2. Writer B changes one of these values.
+  3. Writer A updates the row with the value that it read.
+
+  The change of writer B is gone from the database, and neither writer reports
+  an error. Writer B can be:
+
+  - in the same server, a change of the priority: =set_session_priority= writes
+    its column without regard to an update that is under way;
+  - another server process that uses the same database.
+
+* Expected
+
+  The doc comment on =DatabaseSessionStore::set_session_priority= says what
+  holds for the priority: =update_session= "keeps the stored priority so that
+  none of them can revert a change made here in the meantime".
+
+  Not specified for the other values, though a comment in =update_session= calls
+  a stored task binding authoritative, and not for a second server process. Proposed:
+  a write of a session keeps what another writer has stored since its copy was
+  read, also when that writer is another process.
+
+* Evidence
+
+  Code reading at b2afeb3367; no test reproduces it.
+
+  - =crates/ah-rest-server/src/models.rs=, =DatabaseSessionStore::update_session=:
+    the call of =session_store.get=, the assignments from =existing= to =record=
+    (the last one is =record.priority=), and then =session_store.update=.
+  - The same file, =DatabaseSessionStore::set_session_priority=: it calls
+    =update_priority= and takes nothing that would hold back an update.
+  - =crates/ah-local-db/src/models.rs=, =SessionStore::update=: its statement
+    sets the priority, the task binding and most other columns from the record
+    it is given. It locks the row first, which is after the read above.
+
+  Inferred: that the change is lost when the writes fall in this order.
+
+* Suggested direction
+
+  - =SessionStore::update= already runs in a transaction that locks the row, and
+    reads the agent configuration inside it. The other values that must be kept
+    could be read there too.
+  - A test with two stores on one database, and one with a change of the
+    priority during an update, for SQLite and for PostgreSQL.
+
+* Related
+
+  - [[file:2026-10-25-a-session-cache-refresh-can-overwrite-a-newer-status-or-revive-a-deleted-session.org]]:
+    a refresh of the cached copy that overwrites a newer value there. This issue
+    is about the stored row.
+  - [[file:../specs/Inbox-Prioritization.md][Inbox-Prioritization.md § Session Priority]]

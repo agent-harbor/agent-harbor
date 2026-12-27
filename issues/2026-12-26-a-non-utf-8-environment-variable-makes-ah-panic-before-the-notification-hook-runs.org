@@ -1,0 +1,104 @@
+#+TITLE: A non-UTF-8 environment variable makes `ah` panic while loading configuration, so the notification hook never runs
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-26
+  :observed_in: agent-harbor @ 516992ecd80f (read from the code; not run)
+  :area: `crates/config-core/src/env.rs` — `env_overlay`
+  :END:
+
+* Observed
+
+  Any variable in `ah`'s environment whose name or value is not valid UTF-8 makes
+  every command that loads configuration panic before it dispatches. The variable
+  does not need the `AH_` prefix. `ah agent notification-hook` loads configuration
+  (it is not one of the argv fast-path commands in `crates/ah-cli/src/hook_fast_path.rs`),
+  so the hook never runs and never answers.
+
+  The path:
+
+  - `main` calls `config::load_config` for every command except shell completion
+    and the desktop probe (`crates/ah-cli/src/main.rs`, before the command is
+    dispatched).
+  - That reaches `config_core::load_all_with_workspace_file`, which builds the
+    environment layer with `env::env_overlay()?` (`crates/config-core/src/lib.rs`).
+  - `env_overlay` uses `config::Environment::with_prefix("AH")` with no source map
+    (`crates/config-core/src/env.rs`). config-core depends on `config = "0.14"`
+    (0.14.1 in `Cargo.lock`), whose `Environment` collects `std::env::vars()` when
+    no source is given.
+  - `std::env::vars()` panics on the first entry that is not valid Unicode
+    (<https://doc.rust-lang.org/std/env/fn.vars.html>: "The returned iterator will
+    panic during iteration if any key or value in the environment is not valid
+    unicode").
+
+  A build that unwinds (the dev profile) exits with status 101; a release build
+  (`panic = "abort"` in `[profile.release]`) dies by SIGABRT. The panic text goes to
+  standard error in both cases. The agent gets no answer from the hook, only a
+  failed command.
+
+  Not established: whether such a value reaches the hook of every agent unchanged.
+  An agent whose runtime decodes its environment as UTF-8 probably replaces the
+  byte before the hook starts. An agent that passes its environment on byte for
+  byte, or a hook wrapper script that sets such a variable, delivers it unchanged.
+
+  The same panic stops every other command that loads configuration
+  (`ah agent start`, `ah task`, …) whenever the variable is present.
+
+* Expected
+
+  - [[file:../specs/Agent-Notification-Channel.md::*Hook-mediated delivery (`native-hook`)][Agent-Notification-Channel § Hook-mediated delivery]]:
+    "Never breaks the tool call. Every failure … is logged to the log file and
+    answered with `{}`, exit status 0." The module doc of
+    `crates/ah-cli/src/agent/notification_hook.rs` states the same rule.
+  - [[file:../specs/Configuration.md::*Mapping Rules (Flags ↔ Config ↔ ENV/JSON)][Configuration § Mapping Rules]]:
+    environment variables keep the `AH_` prefix. A variable outside that prefix is
+    not configuration, and it must not change what any command does.
+  - [[file:../specs/Configuration.md::*A layer that does not load][Configuration § A layer that does not load]]
+    says a discovered layer is "loaded if it can be, skipped with a warning if it
+    cannot". It does not cover the environment layer. **Where the specification
+    is incomplete — proposed:** an `AH_*` variable whose name or value is not
+    UTF-8 is skipped with a warning that names it, and every other variable is
+    ignored. The environment layer never makes a command fail.
+
+* Evidence
+
+  Read, not run: `env_overlay` and its caller in config-core, `main.rs`, the
+  published source of the `config` 0.14.1 crate (`src/env.rs`: without a source it
+  iterates `env::vars()`). No build of `ah` was started for this record.
+
+  To reproduce, on any build of `ah`:
+
+  #+begin_src sh
+  env NOT_UTF8="$(printf '\377')" ah agent notification-hook --format gemini </dev/null
+  echo "exit $?"
+  #+end_src
+
+  Expected from the code: a panic in `std::env::Vars::next` on standard error, and
+  exit status 101 from a dev build, or an abort from a release build. Without the
+  variable, the same command prints `{}` and exits 0. `NOT_UTF8` stands for any
+  name: the overlay reads only `AH_*` variables, but `std::env::vars()` panics on
+  the whole environment.
+
+* Suggested direction
+
+  In `env_overlay`, build the source map from `std::env::vars_os()`: keep the
+  entries whose name and value are both UTF-8, log each skipped `AH_*` entry, and
+  pass the map to `config::Environment::with_prefix("AH").source(Some(map))`, so
+  the crate never calls `std::env::vars()`. `crates/config-core/src/test_env.rs`
+  already reads the environment with `vars_os`.
+
+  Regression test: run the real `ah` binary as `ah agent notification-hook` with
+  one variable whose value is the single byte 0xFF, and assert that it prints `{}`
+  and exits 0. Give a second case a non-UTF-8 `AH_*` value, and assert that the
+  layer skips it and the warning names it.
+
+  Not checked: the `config` 0.15 release that `Cargo.lock` also carries (for another
+  crate), and other callers of `std::env::vars()` in the workspace.
+
+* Related
+
+  - `specs/Agent-Notification-Channel.md` § "TUI injection": the turn-boundary hook
+    "always exits 0 and prints nothing". It is a fast-path command, which does not
+    load configuration; whether the fast path reads the whole environment
+    elsewhere was not checked.

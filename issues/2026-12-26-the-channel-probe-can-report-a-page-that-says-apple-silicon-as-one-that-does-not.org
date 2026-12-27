@@ -1,0 +1,41 @@
+#+TITLE: The public channel probe can report a page that says Apple Silicon as one that does not, because grep -q ends the pipe early under pipefail
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-26
+  :observed_in: agent-harbor @ 02e00a4ba2
+  :area: =scripts/lib/public-channels.sh= (=probe_website=); =scripts/check-public-channels.sh=; =tests/check-public-channels-test=
+  :kind: bug
+  :severity: low
+  :END:
+
+* Observed
+
+  Now and then the probe reports =MACOS=, "the page does not say Apple Silicon",
+  for a page that says it. =tests/check-public-channels-test= then fails in a
+  website scenario such as =site-current=.
+
+* Expected
+
+  The answer depends on the page alone.
+
+* Evidence
+
+  - =probe_website= strips the link targets with =sed= and pipes the result into
+    =grep -qiE=. =grep -q= exits at the first match. If =sed= has not written
+    everything by then, it ends with SIGPIPE, and =set -o pipefail= in
+    =scripts/check-public-channels.sh= turns that into a failure of the whole
+    pipe, which reads as "not found".
+  - On a busy Linux host the same pipe failed in 16 of 1500 runs on the recorded
+    page in prettier's form (193 lines), and in none of 1500 on the same page as
+    one line.
+  - The live page is fetched from the website, so its form is not ours to rely on.
+
+* Related
+
+  - Reading the stripped text into a variable first, or =grep= without =-q= and
+    its output discarded, removes the race.
+  - [[file:2026-12-26-a-website-test-fails-because-prettier-rewrote-the-recorded-page-it-compares.org]]:
+    its fix gives the recorded page the one-line form, which hides this in the
+    test and does not repair the probe.

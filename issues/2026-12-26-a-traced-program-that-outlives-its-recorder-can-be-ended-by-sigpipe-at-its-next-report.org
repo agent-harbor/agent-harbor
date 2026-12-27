@@ -1,0 +1,54 @@
+#+TITLE: A traced program that outlives its recorder can be ended by SIGPIPE at its next report
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-26
+  :observed_in: code read at agent-harbor @ c3910f5c06
+  :area: crates/ah-command-trace-client/src/io_trait.rs (StandardIO::write_all, Linux), crates/ah-command-trace-shim/src/hook_safe_io.rs (HookSafeIO::write_all, macOS), crates/ah-command-trace-shim/src/signal_safe.rs (raw_write, both)
+  :kind: defect
+  :severity: medium
+  :source: reading, during work on the recorder's listeners
+  :END:
+
+* Observed
+
+  The command-trace shim sends its messages with a plain =write= on the
+  connection to the recorder. When the recorder has closed its end, for example
+  because it has ended, that write raises =SIGPIPE=, and by default the signal
+  ends the program, not only the report.
+
+  The shim then runs inside a program that goes on after the recorder: a server
+  or another background process that the agent started. It would be ended when
+  it next writes a line to its traced output or starts a command.
+
+* Expected
+
+  Tracing is fail-open (=specs/Command-Execution-Tracing.md= § "2. Fail-Open
+  Connection Strategy"): a report that cannot be sent is lost, and the program
+  goes on.
+
+* Evidence
+
+  By reading, not by a reproduction with the shim. Neither the shim nor its
+  client library sets =MSG_NOSIGNAL= or =SO_NOSIGPIPE= or handles the signal;
+  only a unit test ignores it. A small client with the default signal
+  disposition that wrote to a connection the server had just closed was ended by
+  the signal, on Linux.
+
+* Suggested direction
+
+  - Send with =MSG_NOSIGNAL= on Linux and set =SO_NOSIGPIPE= on macOS, for the
+    ordinary and for the signal-context write.
+  - On Linux =send= is another system call than =write=. Check it against the
+    programs that run under a seccomp filter (§ "10. Images that run under a
+    seccomp filter (Linux)").
+  - After =EPIPE=, drop the connection, so that the next report opens a new one
+    or finds that there is no recorder.
+  - A regression test with a real program under the shim whose recorder ends
+    before the program's next report.
+
+* Related
+
+  - =specs/Command-Execution-Tracing.md= § "2. Fail-Open Connection Strategy"
+  - =issues/2026-12-26-a-recorder-holds-one-descriptor-per-reporting-thread-with-no-bound.org=

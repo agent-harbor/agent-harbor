@@ -1,0 +1,71 @@
+#+TITLE: Daemon shutdown spends its drain deadline stopping background workers and exits unfinished
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ ca360aa594
+  :area: crates/ah-cli/src/daemon/runtime.rs, crates/ah-cli/src/daemon/shutdown.rs, specs/Auto-Daemonization.md, specs/Daemon-Hot-Upgrades.md
+  :observed_build: agent-harbor-cli 0.6.25, a Linux user daemon in its own user unit (ca360aa594 is the tip of the 0.6.25 release branch; the exact build commit is not recorded)
+  :END:
+
+* Observed
+
+  Two SIGTERM stops of the user daemon on one Linux host on 2026-12-25 both
+  overran the 15 s drain deadline (=deadline_ms=15000=), and most of it went to
+  the =background-workers-stop= phase (=daemon.log=, =ah_cli::daemon::shutdown=):
+
+  - 19:25:05.18Z SIGTERM. =stop-accepting= 622 ms, =fleet-goodbye= 358 ms,
+    =upstream-shutdown= 9 ms, then =background-workers-stop= was still running
+    at 19:25:20.27Z: =daemon shutdown exceeded its drain deadline; releasing the
+    PID file and sockets and exiting without finishing it
+    stalled_phase="background-workers-stop" phase_elapsed_ms=14095
+    shutdown_elapsed_ms=15086=.
+  - 19:43:32.95Z SIGTERM. =background-workers-stop= finished after 13640 ms,
+    the next four phases took about 110 ms, and the deadline hit in
+    =runtime-teardown= at 19:43:48.06Z (=phase_elapsed_ms=1085
+    shutdown_elapsed_ms=15105=).
+  - For comparison, a memory-guard stop of the same build at 15:30:02Z spent
+    10187 ms in =background-workers-stop= and finished within the deadline.
+
+  The host was under heavy load at the time (load average about 340 on 32
+  CPUs). Both stops coincide with a client replacing the daemon: at
+  19:25:05.17Z and 19:43:32.95Z a client logged "live daemon PID file
+  belongs to a different payload version; terminating and respawning
+  daemon" (crates/ah-server/src/client.rs). In each case the next daemon
+  started only after the old one's shutdown had given up (about 6 s and
+  2 s later).
+
+* Expected
+
+  The background workers stop well inside the drain deadline, so a shutdown
+  completes its remaining phases instead of exiting with them unfinished (in
+  the first stop =recording-upload-flush=, =otel-flush=, =rest-stop=,
+  =release-pid-file= and =runtime-teardown= did not run; in the second only
+  =runtime-teardown= was cut short).
+
+* Evidence
+
+  The daemon's own =daemon.log= (target =ah_cli::daemon::shutdown=): the
+  phase lines and the drain-deadline line quoted under Observed, for both
+  stops and for the memory-guard stop. The client's log line and its two
+  times come from the client side's own log. The load average comes from the
+  host's =/proc/loadavg= read in the same hour. That the replacing client
+  caused each SIGTERM is inferred from the timing (its line 10 ms before the
+  first SIGTERM and at the second), not measured.
+
+  Which background worker holds the phase is not logged at the default
+  level: the per-worker stop lines (credential sync driver, account-limits
+  sync worker, refresh scheduler) are debug-level and carry no durations,
+  and the phase line gives only its total.
+
+* Suggested direction
+
+  Log each background worker's stop time at info level within
+  =background-workers-stop=, so the worker that holds the phase is named.
+  The cost is one line per worker per shutdown.
+
+* Related
+
+  - [[file:2026-11-23-daemons-of-two-builds-keep-replacing-each-other-on-one-host.org][Daemons of two different builds keep replacing each other on one host]]
+  - specs/Auto-Daemonization.md, specs/Daemon-Hot-Upgrades.md

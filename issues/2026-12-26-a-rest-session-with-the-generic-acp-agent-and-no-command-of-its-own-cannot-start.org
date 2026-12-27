@@ -1,0 +1,47 @@
+#+TITLE: A REST session with the generic ACP agent and no command of its own cannot start
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-26
+  :observed_in: agent-harbor @ 02e00a4b
+  :area: crates/ah-rest-server/src/executor/managed_launch.rs, crates/ah-recovery-capability/src/registry.rs
+  :spec: specs/REST-Service/API.md, acpStdioLaunchCommand
+  :kind: defect
+  :severity: medium
+  :END:
+
+* Observed
+
+  A task whose agent is =acp= and that gives no =acpStdioLaunchCommand= is
+  accepted, and its launch is then refused with "no recovery capability
+  classification".
+
+  =launch_backend= (=managed_launch.rs:741=) looks only at
+  =acp_stdio_launch_command= and answers =NativeCli= for such a session. The
+  registry classifies the software =Acp= only for the ACP adapter
+  (=registry.rs=, =acp_entry(AgentSoftware::Acp, ...)=), so
+  =admission_capability= refuses the pair, before the agent starts.
+
+* Expected
+
+  =specs/REST-Service/API.md= calls =acpStdioLaunchCommand= optional for the
+  =acp= agent. =specs/CLI/server.md= (ACP client) says which command runs
+  without one: =--acp-agent-cmd=, then =AH_ACP_AGENT_CMD=, then a search of
+  =PATH=. The session starts with that command.
+
+* Evidence
+
+  Found by reading the code at 02e00a4b, confirmed by a second reader. No
+  session was started.
+
+* Suggested direction
+
+  =launch_backend= answers =AcpAdapter= for the software =Acp= too, as
+  =session_launches_through_acp= (=executor.rs:1296=) does. The adapter probe
+  then has no command to ask and records a refused selection, which does not
+  stop a launch. A test starts such a session with =AH_ACP_AGENT_CMD= set.
+
+* Related
+
+  - =specs/Agent-Session-Supervision.md= section 6 (the capability of a launch).

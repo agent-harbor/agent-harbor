@@ -1,0 +1,39 @@
+#+TITLE: =ah task --schedule= with =--dry-run= creates the schedule
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ b2afeb33
+  :area: crates/ah-cli/src/task.rs
+  :spec: specs/CLI/task.md (=--dry-run=)
+  :kind: defect
+  :severity: medium
+  :END:
+
+* Observed
+
+  With =--schedule= the command goes to =run_schedule= (=task.rs:1730-1732=)
+  before it looks at =--dry-run= (=task.rs:1813=). =run_schedule= does not
+  read the option. It posts to =/api/v1/scheduled-tasks= (=task.rs:2494=), so
+  the schedule exists afterwards and will fire. Nothing tells the user that
+  =--dry-run= had no effect.
+
+* Expected
+
+  =specs/CLI/task.md:466=: =--dry-run= shows the execution plan. A dry run
+  creates nothing.
+
+* Evidence
+
+  Found by reading the code at b2afeb33; not run.
+
+* Suggested direction
+
+  With both options, print the request that would be stored and the server it
+  would go to, and send nothing. Until that is built, refuse the two options
+  together.
+
+* Related
+
+  None.

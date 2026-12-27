@@ -1,0 +1,94 @@
+#+TITLE: The published Linux packages carry programs that need a newer glibc than the 2.31 floor, so they do not start on supported distributions
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-26
+  :observed_in: agent-harbor @ 45edf6e70f2
+  :area: nix/packages.nix, scripts/build-lightweight-packages.sh, .github/workflows/release.yml
+  :kind: defect
+  :severity: high
+  :END:
+
+* Observed
+
+  The version tables of the published x86_64 files name these glibc versions
+  as required:
+
+  #+begin_example
+  file                                  package                      needs
+  libagentharborfs_interpose_shim.so    agent-harbor-fs 0.6.17       2.34
+  agentharborfs-daemon                  agent-harbor-fs 0.6.17       2.39
+  libagentharborfs_interpose_shim.so    agent-harbor-fs 0.6.19       2.34
+  agentharborfs-daemon                  agent-harbor-fs 0.6.19       2.39
+  #+end_example
+
+  The portable tarball of 0.6.17 carries the first two with the same needs.
+  Ubuntu 20.04 and Debian 11 have glibc 2.31, Ubuntu 22.04 has 2.35 and
+  Debian 12 has 2.36. The interpose library therefore cannot be loaded on the
+  first two, and =agentharborfs-daemon= cannot start on any of the four.
+
+  =ah= and the other static programs are not affected. =ah-background= and its
+  libraries need up to 2.39 as well, but they ship with their own loader and C
+  library, as Packaging.md describes.
+
+* Expected
+
+  [[file:../specs/Packaging.md][Packaging.md]] § "3. Portable Tarballs": the
+  two glibc-linked objects are built against a C library no newer than the
+  floor, and the release reads the required =GLIBC_*= versions and fails when
+  one is newer. The floor of the Linux binary compatibility policy, which
+  § "Supported Linux systems" cites, is glibc 2.31.
+
+  For the native packages the glibc floor is not written into Packaging.md
+  itself. =scripts/verify-deb-install.sh= lists Ubuntu 22.04 and Debian 12 as
+  supported.
+
+* Evidence
+
+  Measured from the packages of the public release page (0.6.17) and of the
+  public APT repository (0.6.19), with =readelf -V= and =objdump -T= on the
+  unpacked files:
+
+  #+begin_example
+  $ readelf -V agentharborfs-daemon | grep 'Name: GLIBC_2.39'
+    0x00b0:   Name: GLIBC_2.39  Flags: none  Version: 26
+  $ objdump -T agentharborfs-daemon | grep 2.39
+  0000000000000000  w   DF *UND*  0000000000000000 (GLIBC_2.39) pidfd_spawnp
+  0000000000000000  w   DF *UND*  0000000000000000 (GLIBC_2.39) pidfd_getpid
+  #+end_example
+
+  Both symbols are weak, but the version entry is not marked weak
+  (=Flags: none=), so the loader treats 2.39 as required.
+
+  The loader and C library of each distribution (packages =libc6= 2.31 of
+  Debian 11 and Ubuntu 20.04, 2.35 of Ubuntu 22.04, 2.36 of Debian 12), run
+  from an unpacked folder on another host, refuse the 0.6.19 files:
+
+  #+begin_example
+  Debian 12     agentharborfs-daemon: libc.so.6: version `GLIBC_2.39' not found
+  Ubuntu 22.04  agentharborfs-daemon: libc.so.6: version `GLIBC_2.39' not found
+  Debian 11     agentharborfs-daemon: libc.so.6: version `GLIBC_2.32' not found
+  #+end_example
+
+  In the loader's list mode the interpose library is refused on Debian 11 and
+  Ubuntu 20.04. Not measured: an installed package on a full userland of these
+  distributions.
+
+  The cause, by reading =nix/packages.nix= at 45edf6e70f2: the outputs
+  =agentharborfs-daemon-portable= and =agentharborfs-interpose-shim-portable=
+  take a file linked against the glibc of the locked nixpkgs and change only its
+  loader path and RPATH. That does not lower the versions it requires.
+
+  The release installs the =.deb= packages on Ubuntu 24.04 only (glibc 2.39)
+  and starts no =agentharborfs-daemon= there, so it cannot see the fault.
+
+* Suggested direction
+
+  Link the glibc-bound Agent Harbor objects against glibc 2.31. Check the needed glibc version of every program and
+  library in every package, in the release and before anything is published.
+
+* Related
+
+  - [[file:2026-12-26-the-bundled-ai-agents-of-the-linux-packages-do-not-start.org][The bundled AI agents of the Linux packages do not start]]:
+    =codex= and =codex-acp= have the same fault, with a different repair.

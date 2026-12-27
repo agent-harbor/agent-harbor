@@ -1,0 +1,39 @@
+#+TITLE: The website's menu does not work on the marketplace and support pages: Features, Install and Home look for their target on the current page
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 6fa8380aa2
+  :area: =apps/agent-harbor.com/app/components/layout/Navbar.tsx=; =apps/agent-harbor.com/app/lib/utils.ts= (=scrollToElement=)
+  :kind: bug
+  :severity: low
+  :END:
+
+* Observed
+
+  =/=, =/marketplace= and =/support= all show the same =Navbar=. Its targets
+  exist on the home page only (=id="capabilities"= in =Capabilities.tsx=,
+  =id="install"= in =CTASection.tsx=). On =/marketplace= and =/support=:
+
+  - *Features* links to =#capabilities=, a place those pages do not have.
+    Nothing happens but a changed address.
+  - *Install* is a button that calls =scrollToElement('install')=, which does
+    nothing when the page has no such element.
+  - *Home* links to =#=, the top of the page the visitor is already on.
+
+* Expected
+
+  Each menu entry leads to the same place from every page: Home to the start of
+  the home page, Features and Install to their sections there. On the home page
+  Install still scrolls smoothly.
+
+* Evidence
+
+  Found by reading the code at 6fa8380aa2. The published marketplace page also
+  has the =#capabilities= link and no element with that id.
+
+* Related
+
+  - The fix brings a regression test,
+    =apps/agent-harbor.com/test/navbar-links.test.tsx=.
