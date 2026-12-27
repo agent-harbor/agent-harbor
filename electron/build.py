@@ -568,7 +568,8 @@ def cache(cfg: dict, root: Path, platform_name: str) -> str:
     digest = sha256_file(archive)
     if digest != entry["sha256"]:
         raise BuildError(f"{name} has SHA-256 {digest}; its record names {entry['sha256']}")
-    expected = capture([os.environ.get("NIX_STORE", "nix-store"), "--print-fixed-path", "sha256", digest, name])
+    # Not a program from $NIX_STORE: Nix reads that variable as its store's folder.
+    expected = capture(["nix-store", "--print-fixed-path", "sha256", digest, name])
     added = capture([os.environ.get("NIX", "nix"), "store", "add-file", str(archive)])
     if added != expected:
         raise BuildError(f"nix store add-file made {added}, not the fixed-output path {expected}")
