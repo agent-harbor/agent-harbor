@@ -17,7 +17,10 @@ release_linux_arm64_skip_contract.py):
    without the artifact `publish` fails after the channels moved.
 2. A condition reads only jobs its job needs: the result of any other job is
    the empty string, so the condition could never hold.
-3. A republish skips every build and `release-ref-check`. A skipped need skips
+3. The Homebrew tap moves only after build-and-upload-repos succeeded, in a
+   republish too. That job installs from the repositories it built; the tap is
+   public as soon as its job has run.
+4. A republish skips every build and `release-ref-check`. A skipped need skips
    the job that needs it, unless that job's `if:` calls always() or
    cancelled(), so every republish job with a need calls one of them.
 
@@ -165,6 +168,19 @@ def no_republish_job_is_skipped_with_the_builds() -> None:
     assert not silent, f"a republish skips these jobs because a job they need is skipped: {silent}"
 
 
+def the_tap_moves_only_after_the_repositories() -> None:
+    condition = jobs()["stage-homebrew-tap-release-assets"]["if"]
+    republish = {"inputs.republish_tag": "v0.6.29", "github.ref": "refs/heads/release/0.6.30",
+                 "github.event_name": "workflow_dispatch"}
+    cases = [(f"a {event} with the skip variable {skip!r}", release_context(skip, {}) | {"github.event_name": event})
+             for event in EVENTS for skip in SKIPS]
+    cases.append(("a republish", release_context("", dict.fromkeys(jobs(), "skipped")) | republish))
+    for what, context in cases:
+        for result in ("success", *NOT_BUILT):
+            runs = holds(condition, context | {"needs.build-and-upload-repos.result": result})
+            assert runs == (result == "success"), f"in {what} the tap job runs={runs} with build-and-upload-repos {result}"
+
+
 def main() -> int:
     failed = 0
     for case in (a_failed_leg_leaves_the_channels_unchanged,
@@ -172,7 +188,8 @@ def main() -> int:
                  no_leg_hides_its_failure,
                  windows_arm64_stays_best_effort,
                  conditions_read_only_needed_jobs,
-                 no_republish_job_is_skipped_with_the_builds):
+                 no_republish_job_is_skipped_with_the_builds,
+                 the_tap_moves_only_after_the_repositories):
         try:
             case()
         except Exception:

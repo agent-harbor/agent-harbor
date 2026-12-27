@@ -3022,7 +3022,11 @@ jobs:
         verify-electron-linux,
         build-windows-x64,
         generate-install-script,
+        build-and-upload-repos,
       ]
+    # The tap is public as soon as this job has run, so it moves only after
+    # build-and-upload-repos succeeded, in a republish too: that job installs
+    # from the repositories it built.
     # `republish_tag` stages an existing release again, from its own files:
     # the build jobs are skipped then, so this job must not wait on them.
     # Otherwise it waits for the fleet-name gate, which scans every artifact
@@ -3032,6 +3036,7 @@ jobs:
     # requires is required here as well, like in build-and-upload-repos.
     if: >-
       ${{ always() && !inputs.dry_run
+      && needs.build-and-upload-repos.result == 'success'
       && (inputs.republish_tag != ''
       || (startsWith(github.ref, 'refs/tags/v') && needs.build-macos.result == 'success'
       && needs.build-linux.result == 'success'

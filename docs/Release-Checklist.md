@@ -39,7 +39,7 @@ When a `v*` tag is pushed to the repository, the release workflow
 2. **Build macOS DMG** (signed and notarized)
 3. **Verify all packages** in containers
 4. **Build and upload APT/YUM/Arch/Alpine repositories** to Cloudflare R2, once every job the release requires (the Linux, macOS and Windows x64 builds, the AppImage check, the install script and the check for internal host names) has succeeded, so a failed one leaves the repositories unchanged
-5. **Stage the Homebrew tap release** (macOS CLI tarballs and the cask) in `agent-harbor/homebrew-tap`, under the same condition; the tap's own workflow publishes the release and updates the cask (the CLI-only formula is retired, BPP-M2p)
+5. **Stage the Homebrew tap release** (macOS CLI tarballs and the cask) in `agent-harbor/homebrew-tap`, once step 4 has succeeded, with `republish_tag` too, so Homebrew never moves ahead of the Linux repositories; the tap's own workflow publishes the release and updates the cask (the CLI-only formula is retired, BPP-M2p)
 6. **Publish GitHub Release** with all artifacts, after steps 4 and 5
 
 ## Pre-Release Checklist
@@ -145,8 +145,8 @@ git push origin v1.0.0
 build-electron-linux-x64 ─┬── verify-electron-linux ──┐
                           └── build-linux ────────────┤
 other Linux builds ───────────────────────────────────┤
-build-macos ──────────────────────────────────────────┼──┬── build-and-upload-repos ─────────────┬── publish
-build-windows-x64 ────────────────────────────────────┤  └── stage-homebrew-tap-release-assets ──┘
+build-macos ──────────────────────────────────────────┼── build-and-upload-repos ── stage-homebrew-tap-release-assets ── publish
+build-windows-x64 ────────────────────────────────────┤
 generate-install-script ──────────────────────────────┘
 ```
 

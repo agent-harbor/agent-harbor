@@ -63,6 +63,7 @@ def running(**overrides: str) -> set[str]:
     if context["inputs.republish_tag"]:
         # A republish builds nothing: every job it does not run is skipped.
         context |= {key: "skipped" for key in context if key.endswith(".result")}
+        context |= {f"needs.{name}.result": "success" for name in REPUBLISH}
     all_jobs = jobs()
     return {name for name in publishers() if holds(all_jobs[name].get("if", "always()"), context)}
 

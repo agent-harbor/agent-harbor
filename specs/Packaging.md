@@ -1178,7 +1178,8 @@ built, in a container of that distribution: `agent-harbor` from each of them. Th
 check does not start the GUI ([System Dependencies](#system-dependencies)). It then runs `ah --version` and `oq --version`, and
 checks that `/usr/bin/ah` and `/usr/bin/oq` belong to the installed package
 (`scripts/lib/verify-installed-cli.sh`). A failure stops the release before anything is
-published. Approved 2026-12-11, ☐ not implemented: these installs check signatures in every format, the Arch and
+published. The Homebrew tap waits for this job, in a republish too, and does not move
+unless the job succeeded (`tests/release_publish_order_contract.py`). Approved 2026-12-11, ☐ not implemented: these installs check signatures in every format, the Arch and
 Alpine ones included ([Signed Arch and Alpine repositories](#signed-arch-and-alpine-repositories)).
 
 - **The release gate.** The last job of `release.yml`, `public-channels-gate`, calls
