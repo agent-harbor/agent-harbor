@@ -15,7 +15,9 @@
 
   =SessionCard.money-forms.test.tsx=, "the status-row chips are drawn by the
   task details page only > no other module imports them", fails on the
-  unchanged base. The test lists six modules (L163-170) and finds seven:
+  unchanged base. The test lists six modules (L163-170). The list below is
+  not the test's output: it is the test's file walk and text match applied by
+  hand to the sources at 715daf468d, which find seven:
 
   #+begin_example
   app/src/pages/task-details/TaskDetailsPageView.tsx
@@ -71,3 +73,9 @@
     lists =TaskHealthChips= among the popups placed by call-site offsets; the
     comment that trips this test (L23-25) describes it as placed by the shared
     =anchoredPopupPosition= now.
+
+* Update (2026-12-25)
+
+  Observed's list is now labelled for what it is: the test's walk and match
+  applied by hand to the sources at 715daf468d, not the test's failure output,
+  which is not quoted (see Evidence). The seven paths are unchanged.
