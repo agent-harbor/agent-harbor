@@ -1879,6 +1879,7 @@
     "memcpy",
     "memdev",
     "memfd",
+    "memorystatus",
     "memfile",
     "memstatus",
     "merkle",

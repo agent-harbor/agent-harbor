@@ -661,9 +661,11 @@ length    = demand / target          target = fleet.pulse.cpu-target (0.75)
 and says nothing about the work queued behind it, so overload is measured as
 waiting for a CPU. On Linux that is **PSI `cpu some`** over **0.25** (the
 share of time at least one runnable task of the sessions waited for a CPU),
-the same threshold as the host-room `full` verdict
-([Fleet-Capacity.md → Signal 1](../Fleet-Capacity.md#signal-1-host-room)), so
-the profile and placement agree. Without PSI it is the 1-minute **load above
+the same threshold as the pressure rule of the host-room `full` verdict
+([Fleet-Capacity.md → Signal 1](../Fleet-Capacity.md#signal-1-host-room)). The
+verdict applies it only while the cores are busy too (proposed 2026-12-27;
+approval: pending), so a host with work pinned to a few cores can show as
+overloaded here and still take more work. Without PSI it is the 1-minute **load above
 1.5 × cores** (on macOS the load average counts runnable tasks only; Linux's
 also counts tasks blocked on I/O, which is why PSI is preferred there). On a
 VM, **steal over 0.10** is overload too: the host is taking the cores.
