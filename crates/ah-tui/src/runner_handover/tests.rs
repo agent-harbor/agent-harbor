@@ -713,8 +713,18 @@ fn a_runner_in_its_own_user_service_is_unit_hosted_and_a_session_scope_is_not() 
         "0::/user.slice/user-1000.slice/user@1000.service/app.slice/ah-runner-sess-9-2.service\n";
     let scope = "0::/user.slice/user-1000.slice/session-3.scope\n";
     let other = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/ah-daemon.service\n";
+    // Once the runner has made its session cgroup, it is in a cgroup below its
+    // unit's; in the daemon's unit that one is named for the runner.
+    let moved = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/ah-runner-sess-9.service/runner\n";
+    let moved_child = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/ah-daemon.service/ah-runner-sess-9-77/runner\n";
+    let in_another_runners = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/ah-runner-other-1.service/ah-runner-sess-9-77/runner\n";
+    let scope_in_service = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/ah-runner-sess-9.service/x.scope/y\n";
     assert!(unit_hosted_from_cgroup(unit));
     assert!(unit_hosted_from_cgroup(generation));
+    assert!(unit_hosted_from_cgroup(moved));
+    assert!(!unit_hosted_from_cgroup(moved_child));
+    assert!(!unit_hosted_from_cgroup(in_another_runners));
+    assert!(!unit_hosted_from_cgroup(scope_in_service));
     assert!(!unit_hosted_from_cgroup(scope));
     assert!(!unit_hosted_from_cgroup(other));
     assert!(!unit_hosted_from_cgroup(""));
@@ -1617,8 +1627,8 @@ async fn a_unit_successor_whose_pid_was_reused_is_not_running_and_is_not_signall
 }
 
 /// A unit's main process is identified by its cgroup: only the unit's own
-/// service leaf counts, and the cgroup v2 path is kept to read what is left
-/// of the unit.
+/// service counts, for a process in its cgroup or below it, and the service's
+/// cgroup v2 path is kept to read what is left of the unit.
 #[test]
 fn a_unit_successor_is_known_by_its_own_service_cgroup() {
     let v2 = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/ah-runner-s-2.service\n";
@@ -1639,4 +1649,35 @@ fn a_unit_successor_is_known_by_its_own_service_cgroup() {
         Some(UnitCgroup { v2_path: None })
     );
     assert_eq!(unit_cgroup("", "ah-runner-s-2"), None);
+    // A runner that moved below its unit's cgroup is still in the unit, and the
+    // unit's own cgroup is the one to read.
+    let moved = v2.replace(".service\n", ".service/runner\n");
+    assert_eq!(
+        unit_cgroup(&moved, "ah-runner-s-2"),
+        unit_cgroup(v2, "ah-runner-s-2")
+    );
+    assert_eq!(unit_cgroup(&moved, "ah-runner-s-1"), None);
+}
+
+/// A unit is occupied while anything is left in its cgroup or below it, which
+/// only the kernel's `populated` line says: a runner's own unit cgroup lists no
+/// process once the runner has moved below it.
+#[cfg(unix)]
+#[test]
+fn a_unit_whose_runner_moved_below_its_cgroup_is_occupied() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let successor = UnitSuccessor {
+        unit: "ah-runner-test-occupied-2".to_string(),
+        pid: 0,
+        start_ticks: 0,
+        cgroup: Some(dir.path().to_path_buf()),
+    };
+    std::fs::write(dir.path().join("cgroup.procs"), "").expect("procs");
+    let events = dir.path().join("cgroup.events");
+    std::fs::write(&events, "populated 1\nfrozen 0\n").expect("events");
+    assert!(successor.occupied());
+    std::fs::write(&events, "populated 0\nfrozen 0\n").expect("events");
+    assert!(!successor.occupied());
+    std::fs::remove_file(&events).expect("remove");
+    assert!(!successor.occupied(), "a unit that is gone has no cgroup");
 }
