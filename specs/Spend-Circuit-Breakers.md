@@ -660,23 +660,61 @@ _approval: pending_ for the rest:
 
    The whole rest is proposed because it keeps work going for hours without the
    server, which is what the decision accepts. A cap that has to hold without
-   the server is a branch's cap: only the one proxy that serves the session
-   counts it.
+   the server is a branch's cap, because one proxy counts it. The exception is a
+   session whose nearer proxy sends some turns past the counting one (item 10):
+   then two proxies count it, and each holds the whole rest.
 
 8. **Subscription windows.** For `subscription_window_max_percent` the proxy uses
    the newest reading it has, its own observation of the provider's answers
    included.
 9. **A launch without a proxy that can count** stays refused while a cap applies
    (§ "The session's gate in its proxy", item 7).
-10. **A turn that passes two proxies** is counted by exactly one: the one
-    nearest the agent that reads the request and the provider's usage. A relay
-    that only tunnels the connection reads neither and never counts; behind it,
-    the remote proxy does. Only the counting proxy is given the session's gate.
-    Any further proxy is told, when it is prepared for the session, that the
-    turns are counted elsewhere, and it forwards them without a check, a report
-    or a spend metric. A proxy that was given neither the gate nor that notice
-    refuses the session's turns while a cap applies. Nothing in a request can
-    say so, because the agent writes the request.
+10. **A turn that passes two proxies** is counted by exactly one. Among the
+    proxies the server prepares for the session that can read the request and
+    the provider's usage, it is the one furthest from the agent. That is most
+    often the one many sessions share: forty wrappers in front of one remote
+    proxy then share its one count, and don't hold what is left of a cap forty
+    times. A relay that only tunnels the connection reads neither and never
+    counts.
+    - **Who counts.** The server says in each preparation which part the proxy
+      has. It gives the counting part only to a proxy that has said it follows
+      this rule: when the furthest has not, the next nearer one that has counts
+      instead. When none has, the session goes on as before and the server
+      reports it. The counting proxy is given the session's gate. A nearer one
+      is told which proxy counts, and forwards turns to it without a check or a
+      report. A turn that a nearer proxy sends any other way does not pass the
+      counting one, so the nearer proxy counts it, with a gate of its own for
+      such turns. A refusal by the counting proxy is final: the nearer one hands
+      it to the agent and does not send the turn another way. When a turn did
+      reach the counting proxy and is then sent another way, for example because
+      the connection broke, the second attempt is a turn of its own, with its
+      own request id. Nothing in a request can say who counts, because the agent
+      writes the request.
+    - **A part that is missing.** A proxy that follows this rule may have no
+      part for a session: the server was away when the session was prepared, or
+      its preparation follows the rule but the part is absent or not understood.
+      The proxy asks the server for its part until it has one. Meanwhile it
+      checks the turns itself, as items 4 and 6 say for a session with no answer
+      of its own, and keeps their usage in its file. In the second case,
+      `"refuse_if_capped"` holds even where the setting is `"allow"`: a cap is
+      known from a spend file on the proxy's machine or from an earlier answer
+      for the same organization. Once it knows its part, it delivers the kept
+      usage if it is the counting proxy, or if the turn did not pass the
+      counting one; otherwise it drops it, because the counting proxy reports
+      the same turns. A session that an older server prepared goes on as before
+      and is not refused for this. The preparation carries the version of the
+      rule, which tells the two apart.
+    - **Token metrics are separate from spending.** A proxy that several
+      sessions share records the tokens of every turn it can read, also when it
+      does not count the turn's spend. A label on the metric tells the records
+      of one turn apart: a proxy marks a turn as counted elsewhere only when it
+      was told that another proxy counts it and it forwarded the turn there.
+      Every other turn is marked as counted here. A sum over the turns counted
+      here therefore leaves none out, and has each turn once wherever the
+      proxies know their parts. Without parts, as with an older server, two
+      proxies of a chain can both mark a turn as counted here. The recorder's
+      own `gen_ai.client.token.usage` describes the same turns again, so the two
+      sources are never added together.
 
 ### Which level decides, and the unit of a cap on subscription work
 
