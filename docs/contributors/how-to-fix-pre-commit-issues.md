@@ -72,8 +72,8 @@ What the installer and the report print, and what to do:
 - **`no pinned launcher for this shared hooks directory (...): <reason>`**,
   followed
   by **`left as it is: the hooks directory is shared by several checkouts`**:
-  the launcher could not be written, so nothing in `.git/hooks` was changed,
-  and whatever `50-agent-harbor` was there stays. The reasons, and what to do:
+  the launcher could not be written, so whatever `50-agent-harbor` was in
+  `.git/hooks` stays. The reasons, and what to do:
   - `... is not a configuration path the launcher template ... lists`: the
     launcher runs only `.pre-commit-config.yaml`; install without `--config`.
   - `this host has no Nix store`: no `nix-store` on PATH or no `/nix/store`
@@ -112,6 +112,13 @@ What the installer and the report print, and what to do:
 - **An install whose configuration installs fewer events** removes no
   launcher from a shared `.git/hooks`: other worktrees' configurations may
   still use them.
+- **`<event>.repro-local is not an event this dispatcher serves`**, and git
+  refuses every commit or push: `repro hooks ensure` moved an older
+  facet-dispatcher (revision 3) behind Reprobuild's. Run
+  `scripts/install-git-hooks.sh`, which replaces it there with the current
+  revision. In a checkout too old to do that, run
+  `repro hooks uninstall --vcs .` and then `scripts/install-git-hooks.sh`.
+  Moving the file back by hand does not last: Reprobuild's hooks move it again.
 - **`left as it is: Reprobuild's earlier dispatcher (K1) holds the slot`**:
   Reprobuild's installer converts that slot (`repro hooks ensure`), after which
   the next install writes the facet and turns the wrapper Agent Harbor left at
