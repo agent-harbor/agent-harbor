@@ -1,0 +1,117 @@
+#+TITLE: The task page stories test (GUI, TUI and LLM views) runs out of Node's default heap with real recordings
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 715daf468d
+  :area: webui/app/src/stories/__tests__/task-details-stories-views.test.tsx
+  :observed_with: =yarn vitest run= with one worker over the four real recordings
+  :owner: the WebUI story tests
+  :spec: [[file:../specs/WebUI-Testing-Architecture.md][WebUI-Testing-Architecture.md]] (WTA-AREQ13: the stand-ins of the GUI, TUI and LLM views replay real recordings)
+  :END:
+
+* Observed
+
+  =task-details-stories-views.test.tsx= checks every task page story in the
+  GUI, TUI and LLM views. =TaskDetails.stories.tsx= exports 95 stories. Run in
+  one Vitest worker at Node's default heap limit (2240 MB, as
+  =v8.getHeapStatistics().heap_size_limit= reports it on this host), the
+  worker dies:
+
+  #+begin_example
+  Mark-Compact (reduce) 1998.1 (2055.4) -> 1973.4 (2021.9) MB ... 384840 ms
+  FATAL ERROR: Ineffective mark-compacts near heap limit Allocation failed - JavaScript heap out of memory
+  #+end_example
+
+  It happened about 385 s into the file, after only two stories (=Default=,
+  =LeftWide=) had logged. The host's memory was not short: the run's cgroup
+  peaked at 2.7 GB of a 6 GiB limit.
+
+  - The same file passes 96 of 96 in about 5 minutes with
+    =NODE_OPTIONS=--max-old-space-size=4096=, with a cgroup peak of 3.8 GB.
+  - The same crash, at the same point and about the same heap size, happens
+    with an unrelated WebUI change on top. So it is the file, not that change.
+  - In a whole-suite run the crash takes the worker down, and the rest of the
+    suite's result is lost with it: Vitest then reports =ERR_IPC_CHANNEL_CLOSED=
+    and no result.
+
+* Expected
+
+  Not specified. Proposed: the file runs within Node's default heap, or the
+  suite configures what it needs, so that a plain =yarn vitest run= gives a
+  result. WTA-AREQ13 asks for the views to replay real recordings; it sets no
+  memory budget for the tests that check them.
+
+* Evidence
+
+  The crash, the heap limit, the timings, the cgroup peaks, the 96 of 96 pass
+  at 4096 MB and the whole-suite =ERR_IPC_CHANNEL_CLOSED= are observed in runs
+  made on 2026-12-25 over recordings made fresh at 715daf468d; the runs' output
+  and the recordings are not attached.
+
+  A reproduction, from =webui/app= (one test file runs in one Vitest worker;
+  Vitest's global setup first records any of the four recordings not yet
+  cached):
+
+  #+begin_example
+  yarn vitest run src/stories/__tests__/task-details-stories-views.test.tsx
+  NODE_OPTIONS=--max-old-space-size=4096 yarn vitest run src/stories/__tests__/task-details-stories-views.test.tsx
+  #+end_example
+
+  These are not the observing runs' command lines, which are not recorded
+  here: those runs are described only as =yarn vitest run= with one worker,
+  at the default heap and with =NODE_OPTIONS=--max-old-space-size=4096=. The
+  first command corresponds to the run that died at the default heap, the
+  second to the one that passed 96 of 96 (both observed).
+
+  The reproduction can stop earlier. =TaskDetails.stories.tsx= imports the
+  recorded fixtures (L64), so if the =codex_all_events= recording fails to be
+  made (see
+  =issues/2026-12-25-the-native-tui-harness-gives-the-codex-recorder-a-piped-stdin-so-the-codex-all-events-recording-stops-at-stdin-is-not-a-terminal.org=),
+  the file fails to load before any heap crash. Source lines, read at
+  715daf468d:
+
+  - =webui/app/src/stories/pages/TaskDetails.stories.tsx=: 95 stories
+    (=grep -cE '^export const [A-Z]'=); =task-details-stories-views.test.tsx=
+    L42-44 takes every export but =default= with a =render=, and L59-61 adds
+    one "has stories to check" case: 95 + 1 = 96 tests.
+  - The same test file, L63-87: each story renders the whole page, then waits
+    for the feed, the terminal and the LLM view in turn (=TIMEOUT= 20 s each,
+    L56; 90 s per story, L87); =afterEach(cleanup)= (L19) is the only cleanup
+    between stories.
+  - =webui/app/src/stories/fixtures/recorded/index.ts= L12-15: the four
+    recordings (=codex_all_events=, =claude_code_all_events=,
+    =webui_feed_coverage=, =webui_feed_runs=) the stories replay.
+  - =webui/app/vitest.config.ts= =test= block (L44-64): no =pool=, =execArgv=
+    or heap setting; neither =webui/app/package.json= ("test:run": "vitest
+    run") nor the =Justfile= sets =NODE_OPTIONS= or =--max-old-space-size=.
+
+  Inferred, not shown: that the heap grows because state is kept alive across
+  stories (the first option below); no heap profile was taken.
+
+* Suggested direction
+
+  Possible ways, for whoever takes it:
+
+  - find what the views keep alive across stories (each story's mounted GUI,
+    TUI and LLM render and the recording data behind it), and clean it up
+    between stories;
+  - split the file, so that each Vitest worker process holds fewer stories;
+  - as a stopgap, a heap setting for the WebUI test run (=execArgv= in
+    =vitest.config.ts=, or =NODE_OPTIONS= in the test recipe), with the
+    reason next to it.
+
+* Related
+
+  - =issues/2026-12-25-the-reframedquestionmanagertui-page-story-runs-past-the-default-5-second-test-timeout.org=:
+    another WebUI story test issue from the same runs.
+
+  A search of issues/ at 715daf468d for the test file's name, =heap=,
+  =max-old-space-size=, =out of memory=, =ERR_IPC_CHANNEL_CLOSED= and the
+  mark-compact message found no record of it.
+
+* Notes
+
+  - Measured on Linux at the commit above, with Node's default heap limit of
+    2240 MB on this host. A different host can have a different default.
