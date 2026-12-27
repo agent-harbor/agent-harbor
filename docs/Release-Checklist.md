@@ -23,7 +23,7 @@ After completing the above setup, test the full release pipeline:
 
 - [ ] Push a test tag (e.g., `v0.1.0-test`) or use workflow_dispatch with dry_run
 - [ ] Verify all workflow jobs complete successfully
-- [ ] Verify APT repository is accessible: `curl https://apt.agent-harbor.com/gpg-key.asc`
+- [ ] Verify APT repository is accessible: `curl https://apt.agent-harbor.com/agent-harbor-archive-keyring.asc`
 - [ ] Verify YUM repository is accessible: `curl https://yum.agent-harbor.com/repodata/repomd.xml`
 - [ ] Test install script: `curl -fsSL https://install.agent-harbor.com | sh -s -- --help` (shows help to verify script is accessible)
 - [ ] Delete test tag if needed: `gh release delete v0.1.0-test --cleanup-tag`
@@ -204,7 +204,7 @@ package.
 
 ```bash
 # Test on Ubuntu/Debian
-curl -fsSL https://apt.agent-harbor.com/gpg-key.asc | gpg --show-keys
+curl -fsSL https://apt.agent-harbor.com/agent-harbor-archive-keyring.asc | gpg --show-keys
 
 # Verify package metadata
 curl -fsSL https://apt.agent-harbor.com/dists/stable/InRelease | head -50
@@ -212,11 +212,11 @@ curl -fsSL https://apt.agent-harbor.com/dists/stable/InRelease | head -50
 # Full installation test (in container or VM)
 docker run --rm -it ubuntu:24.04 bash -c '
   apt-get update
-  apt-get install -y curl gpg
-  curl -fsSL https://apt.agent-harbor.com/gpg-key.asc | gpg --dearmor -o /etc/apt/keyrings/agent-harbor.gpg
-  echo "deb [signed-by=/etc/apt/keyrings/agent-harbor.gpg] https://apt.agent-harbor.com stable main" > /etc/apt/sources.list.d/agent-harbor.list
+  apt-get install -y curl
+  curl -fsSL https://apt.agent-harbor.com/agent-harbor-archive-keyring.pgp -o /usr/share/keyrings/agent-harbor-archive-keyring.pgp
+  echo "deb [signed-by=/usr/share/keyrings/agent-harbor-archive-keyring.pgp] https://apt.agent-harbor.com stable main" > /etc/apt/sources.list.d/agent-harbor.list
   apt-get update
-  apt-get install -y agent-harbor
+  apt-get install -y agent-harbor-archive-keyring agent-harbor
   ah --version
 '
 ```
@@ -225,7 +225,7 @@ docker run --rm -it ubuntu:24.04 bash -c '
 
 ```bash
 # Test on Fedora/RHEL
-curl -fsSL https://yum.agent-harbor.com/gpg-key.asc | gpg --show-keys
+curl -fsSL https://yum.agent-harbor.com/agent-harbor-archive-keyring.asc | gpg --show-keys
 
 # Verify repository metadata
 curl -fsSL https://yum.agent-harbor.com/repodata/repomd.xml | head -30
@@ -233,11 +233,19 @@ curl -fsSL https://yum.agent-harbor.com/repodata/repomd.xml | head -30
 # Full installation test (in container or VM)
 docker run --rm -it fedora:40 bash -c '
   curl -fsSL https://yum.agent-harbor.com/agent-harbor.repo -o /etc/yum.repos.d/agent-harbor.repo
-  rpm --import https://yum.agent-harbor.com/gpg-key.asc
-  dnf install -y agent-harbor
+  curl -fsSL https://yum.agent-harbor.com/agent-harbor-archive-keyring.asc -o /etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor
+  dnf install -y agent-harbor-archive-keyring agent-harbor
   ah --version
 '
 ```
+
+### Docs Site
+
+- [ ] When the package repositories are published, push the release commit to
+      `live-docs`: `deploy-sites.yml` then publishes the docs site. Its
+      installation page names the files and the key that this release serves, so
+      it goes live with the release, not before.
+- [ ] Run the page's APT and DNF steps on a clean host.
 
 ### Install Script
 

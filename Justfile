@@ -5483,6 +5483,11 @@ test-install-script-release-contract:
 test-public-pages-stale-routes:
     @python3 -I "{{root-dir}}/tests/public_pages_stale_routes_test.py"
 
+# The APT and DNF steps of the public pages use the key files that the package
+# repositories serve and the keys of packaging/keys/. Reads the tree.
+test-published-key-routes:
+    @python3 -I "{{root-dir}}/tests/published_key_routes_test.py"
+
 # The end-user Docker image is discontinued: no release job builds or pushes
 # it, no Nix output or recipe builds it, the installer does not offer it,
 # packaging/docker/ is gone and the Helm chart is marked deprecated. Reads the

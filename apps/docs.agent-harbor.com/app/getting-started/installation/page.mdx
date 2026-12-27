@@ -66,28 +66,29 @@ Native packages are available for Debian/Ubuntu (APT), Fedora/RHEL (YUM/DNF), Ar
 ### Debian / Ubuntu (APT)
 
 ```bash
-# Import the GPG signing key
-curl -fsSL https://apt.agent-harbor.com/gpg-key.asc | sudo gpg --dearmor -o /etc/apt/keyrings/agent-harbor.gpg
+# Install the signing key
+sudo curl -fsSL https://apt.agent-harbor.com/agent-harbor-archive-keyring.pgp -o /usr/share/keyrings/agent-harbor-archive-keyring.pgp
+sudo chmod 0644 /usr/share/keyrings/agent-harbor-archive-keyring.pgp
 
 # Add the repository
-echo "deb [signed-by=/etc/apt/keyrings/agent-harbor.gpg] https://apt.agent-harbor.com stable main" | \
+echo "deb [signed-by=/usr/share/keyrings/agent-harbor-archive-keyring.pgp] https://apt.agent-harbor.com stable main" | \
   sudo tee /etc/apt/sources.list.d/agent-harbor.list
 
 # Install
-sudo apt update && sudo apt install agent-harbor
+sudo apt update && sudo apt install agent-harbor-archive-keyring agent-harbor
 ```
 
 ### Fedora / RHEL (YUM/DNF)
 
 ```bash
-# Import the GPG signing key
-sudo rpm --import https://yum.agent-harbor.com/gpg-key.asc
+# Install the signing key
+sudo curl -fsSL https://yum.agent-harbor.com/agent-harbor-archive-keyring.asc -o /etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor
 
 # Add the repository
 sudo curl -fsSL https://yum.agent-harbor.com/agent-harbor.repo -o /etc/yum.repos.d/agent-harbor.repo
 
 # Install
-sudo dnf install agent-harbor
+sudo dnf install agent-harbor-archive-keyring agent-harbor
 ```
 
 ### Arch Linux (pacman) and Alpine (apk)
@@ -111,21 +112,24 @@ brew install --cask agent-harbor/tap/agent-harbor
 
 ### GPG Signing Key
 
-All Linux packages are signed with our GPG key. You can verify the key fingerprint:
+The APT and DNF/YUM repositories are signed with our GPG key, which the
+`agent-harbor-archive-keyring` package keeps up to date. The key is new since version 0.6.29: on a
+host set up before, run the install script once more. You can verify the key fingerprint:
 
 | Property    | Value                                               |
 | ----------- | --------------------------------------------------- |
-| Fingerprint | `49A0 5F0A 96A8 38FA 15CA 2783 1E12 51FF 0C8C D19D` |
-| Key ID      | `1E1251FF0C8CD19D`                                  |
+| Fingerprint | `A536 9D35 8049 F91F 1600 4FC3 C50B A8F7 84E3 AC24` |
+| Key ID      | `C50BA8F784E3AC24`                                  |
 | Email       | `security@agent-harbor.com`                         |
 | Type        | RSA 4096-bit                                        |
 
-To verify the key after importing:
+To show the fingerprint of the installed key:
 
 ```bash
-gpg --show-keys /etc/apt/keyrings/agent-harbor.gpg
-# Or for YUM:
-rpm -qa gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE}\t%{SUMMARY}\n' | grep -i harbor
+# Debian / Ubuntu
+gpg --show-keys /usr/share/keyrings/agent-harbor-archive-keyring.pgp
+# Fedora / RHEL
+gpg --show-keys /etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor
 ```
 
 ## Building from Source

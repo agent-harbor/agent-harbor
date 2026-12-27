@@ -363,6 +363,9 @@ jobs:
       - name: Verify the Windows updater's publication and package guard
         run: just test-windows-updates
 
+      - name: Verify the published install steps use the keys the repositories serve
+        run: just test-published-key-routes
+
       - name: Verify the public pages name only install routes that exist
         run: just test-public-pages-stale-routes
 

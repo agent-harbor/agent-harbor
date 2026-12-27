@@ -102,12 +102,16 @@ wc -l gpg-key-base64.txt  # Should output: 0 gpg-key-base64.txt
 
 ### Export the Public Key for Users
 
+`packaging/keys/` holds the trusted public keys, one file per key, named by its
+fingerprint. The repositories, the `agent-harbor-archive-keyring` package and the
+install script all take them from there.
+
 ```bash
-# Export the public key (this will be published in repositories)
-gpg --armor --export "$GPG_KEY_ID" > gpg-key.asc
+# Export the public key into the repository; GPG_KEY_ID is the fingerprint
+gpg --armor --export "$GPG_KEY_ID" > "packaging/keys/$GPG_KEY_ID.asc"
 
 # Verify the public key
-gpg --show-keys gpg-key.asc
+gpg --show-keys "packaging/keys/$GPG_KEY_ID.asc"
 ```
 
 ### Secure Storage
@@ -160,11 +164,11 @@ The public key must be available for users to download and verify packages.
 
 ### Include in Repository Builds
 
-The release workflow automatically includes the public key in the APT and YUM
-repositories at:
+The release workflow serves the keys of `packaging/keys/` at the root of the APT
+and YUM repositories, as a binary keyring and armoured:
 
-- `https://apt.agent-harbor.com/gpg-key.asc`
-- `https://yum.agent-harbor.com/gpg-key.asc`
+- `agent-harbor-archive-keyring.pgp`
+- `agent-harbor-archive-keyring.asc`
 
 ### Document the Fingerprint
 
@@ -206,12 +210,11 @@ its fingerprint has been compared with the published one, so a signature by any
 other key fails.
 
 ```bash
-# The fingerprint from the installation page, without spaces
-EXPECTED=49A05F0A96A838FA15CA27831E1251FF0C8CD19D
-curl -fsSL https://apt.agent-harbor.com/gpg-key.asc -o gpg-key.asc
-gpg --show-keys --with-colons gpg-key.asc | awk -F: '$1 == "fpr" {print $10; exit}' \
-  | grep -qx "$EXPECTED" || { echo "unexpected signing key"; exit 1; }
-gpg --dearmor -o agent-harbor.gpg gpg-key.asc
+# In a checkout of the release: its trusted keys, which the installation page shows
+EXPECTED=$(python3 scripts/archive_keyring.py fingerprints packaging/keys)
+curl -fsSL https://apt.agent-harbor.com/agent-harbor-archive-keyring.pgp -o agent-harbor.pgp
+[ "$(python3 scripts/archive_keyring.py keyring-fingerprints agent-harbor.pgp)" = "$EXPECTED" ] \
+  || { echo "unexpected signing key"; exit 1; }
 ```
 
 ### Verify APT Repository Signature
@@ -219,7 +222,7 @@ gpg --dearmor -o agent-harbor.gpg gpg-key.asc
 ```bash
 # Verify the InRelease file (signed repository metadata) with that key only
 curl -fsSL https://apt.agent-harbor.com/dists/stable/InRelease \
-  | gpgv --keyring ./agent-harbor.gpg
+  | gpgv --keyring ./agent-harbor.pgp
 
 # Verify a .deb package signature
 curl -fsSL https://apt.agent-harbor.com/pool/main/a/agent-harbor/agent-harbor_1.0.0_amd64.deb -o test.deb
@@ -232,7 +235,7 @@ dpkg-sig --verify test.deb
 # Verify the repomd.xml signature with the checked key only
 curl -fsSL https://yum.agent-harbor.com/repodata/repomd.xml.asc -o repomd.xml.asc
 curl -fsSL https://yum.agent-harbor.com/repodata/repomd.xml -o repomd.xml
-gpgv --keyring ./agent-harbor.gpg repomd.xml.asc repomd.xml
+gpgv --keyring ./agent-harbor.pgp repomd.xml.asc repomd.xml
 
 # Verify an .rpm package signature
 curl -fsSL https://yum.agent-harbor.com/packages/agent-harbor-1.0.0.x86_64.rpm -o test.rpm
@@ -248,27 +251,25 @@ tampered package: both must fail.
 
 ```bash
 # Test APT installation
-docker run --rm -it -e EXPECTED=49A05F0A96A838FA15CA27831E1251FF0C8CD19D ubuntu:24.04 bash -c '
+docker run --rm -it -e EXPECTED="$EXPECTED" ubuntu:24.04 bash -c '
   set -e
   apt-get update && apt-get install -y curl gpg
-  curl -fsSL https://apt.agent-harbor.com/gpg-key.asc -o /tmp/gpg-key.asc
-  gpg --show-keys --with-colons /tmp/gpg-key.asc | awk -F: "\$1 == \"fpr\" {print \$10; exit}" | grep -qx "$EXPECTED"
-  gpg --dearmor -o /etc/apt/keyrings/agent-harbor.gpg /tmp/gpg-key.asc
-  echo "deb [signed-by=/etc/apt/keyrings/agent-harbor.gpg] https://apt.agent-harbor.com stable main" \
+  curl -fsSL https://apt.agent-harbor.com/agent-harbor-archive-keyring.pgp -o /usr/share/keyrings/agent-harbor-archive-keyring.pgp
+  [ "$(gpg --show-keys --with-colons /usr/share/keyrings/agent-harbor-archive-keyring.pgp | awk -F: "/^pub/ {p = 1} p && /^fpr/ {print \$10; p = 0}" | sort)" = "$EXPECTED" ]
+  echo "deb [signed-by=/usr/share/keyrings/agent-harbor-archive-keyring.pgp] https://apt.agent-harbor.com stable main" \
     > /etc/apt/sources.list.d/agent-harbor.list
   apt-get update
-  apt-get install -y agent-harbor
+  apt-get install -y agent-harbor-archive-keyring agent-harbor
   ah --version
 '
 
 # Test YUM installation (the served .repo file sets repo_gpgcheck=1 and gpgcheck=1)
-docker run --rm -it -e EXPECTED=49A05F0A96A838FA15CA27831E1251FF0C8CD19D fedora:40 bash -c '
+docker run --rm -it -e EXPECTED="$EXPECTED" fedora:40 bash -c '
   set -e
-  curl -fsSL https://yum.agent-harbor.com/gpg-key.asc -o /tmp/gpg-key.asc
-  gpg --show-keys --with-colons /tmp/gpg-key.asc | awk -F: "\$1 == \"fpr\" {print \$10; exit}" | grep -qx "$EXPECTED"
-  rpm --import /tmp/gpg-key.asc
+  curl -fsSL https://yum.agent-harbor.com/agent-harbor-archive-keyring.asc -o /etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor
+  [ "$(gpg --show-keys --with-colons /etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor | awk -F: "/^pub/ {p = 1} p && /^fpr/ {print \$10; p = 0}" | sort)" = "$EXPECTED" ]
   curl -fsSL https://yum.agent-harbor.com/agent-harbor.repo -o /etc/yum.repos.d/agent-harbor.repo
-  dnf install -y agent-harbor
+  dnf install -y agent-harbor-archive-keyring agent-harbor
   ah --version
 '
 ```
@@ -288,10 +289,10 @@ configuration from the runner.
 ## Key Rotation
 
 An installed APT client trusts exactly the keys in its local `signed-by`
-keyring (`/etc/apt/keyrings/agent-harbor.gpg`), which the installer wrote once.
-Changing `gpg-key.asc` on the repository host does not change that keyring, and
-`scripts/build-apt-repo.sh` regenerates `gpg-key.asc` from the signing key on
-every build. A rotation is therefore a change of what clients trust, and it
+keyring (`/usr/share/keyrings/agent-harbor-archive-keyring.pgp`), which the
+`agent-harbor-archive-keyring` package owns. Changing the served keyring does not
+change that file; an upgrade of the package does. Both are built from
+`packaging/keys/`. A rotation is therefore a change of what clients trust, and it
 differs by whether the old key can still be trusted.
 
 ### Planned Rotation
@@ -299,17 +300,18 @@ differs by whether the old key can still be trusted.
 For expiry or a periodic rotation (for example every 2 years), while the old
 key is still sound:
 
-1. **Generate the new key** following Step 1 and publish its fingerprint
-   (Step 3) next to the current one.
-2. **Sign with both keys.** Releases sign the repository metadata with the old
-   and the new key, and `gpg-key.asc` carries both public keys. A client that
-   trusts either key accepts the release.
-3. **Bring every installed client to trust the new key** while releases are
-   still signed by the old one, over the channel the old key already
-   authenticates.
-4. **Sign with the new key only** once that has had time to reach installed
-   clients, and drop the old key from `gpg-key.asc` and the published
-   fingerprints.
+1. **Generate the new key** following Step 1.
+2. **Ship both keys.** In one release, `packaging/keys/` gains the new key and
+   the installation page shows both fingerprints. The old key still signs. An
+   upgrade brings the keyring package with both keys to each host, over the
+   channel the old key already authenticates.
+3. **Sign the metadata with both keys.** From the next release and for at least
+   60 days, both keys sign the repository metadata. Each `.rpm` keeps one
+   signature.
+4. **Sign with the new key only.** After that, the old key leaves
+   `packaging/keys/` and the installation page.
+
+[Packaging.md](../../specs/Packaging.md), "A later rotation", is the rule.
 
 ### Compromise
 
@@ -323,11 +325,18 @@ trusted, including a new key delivered through the repository:
 3. **Generate a new key** following Step 1, publish its fingerprint (Step 3),
    and re-sign the current repository metadata and packages with it alone. No
    overlap period: the old key is never used again.
-4. **Tell users to re-bootstrap**: re-run the installer, or repeat the
-   fingerprint comparison of Step 4 and replace
-   `/etc/apt/keyrings/agent-harbor.gpg` and the imported RPM key by hand.
-   Installed clients keep refusing new releases until they do, which is
-   intended.
+4. **Tell users to replace the key by hand.** The installer does not rewrite a
+   key file that the keyring package owns, so running it again is not enough.
+   Download the new keyring, compare its fingerprint with the installation page,
+   and put it in the place of the old one:
+   - Debian / Ubuntu: `/usr/share/keyrings/agent-harbor-archive-keyring.pgp`.
+   - Fedora / RHEL: `/etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor`. DNF also keeps
+     its own copies of the old key: find it with `rpm -qi gpg-pubkey`, remove it
+     with `sudo rpm -e gpg-pubkey-<version>-<release>`, and delete the
+     repository's cache, `/var/cache/dnf/agent-harbor-*` or
+     `/var/cache/libdnf5/agent-harbor-*`.
+
+   Installed clients keep refusing new releases until then, which is intended.
 
 ## Troubleshooting
 

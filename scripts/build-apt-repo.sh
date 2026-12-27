@@ -349,15 +349,16 @@ This is the official APT repository for Agent Harbor.
 ## Quick Setup
 
 ```bash
-# Download and install the GPG key
-curl -fsSL https://apt.agent-harbor.com/gpg-key.asc | sudo gpg --dearmor -o /etc/apt/keyrings/agent-harbor.gpg
+# Install the signing key
+sudo curl -fsSL https://apt.agent-harbor.com/agent-harbor-archive-keyring.pgp -o /usr/share/keyrings/agent-harbor-archive-keyring.pgp
+sudo chmod 0644 /usr/share/keyrings/agent-harbor-archive-keyring.pgp
 
 # Add the repository (Ubuntu/Debian)
-echo "deb [signed-by=/etc/apt/keyrings/agent-harbor.gpg] https://apt.agent-harbor.com stable main" | sudo tee /etc/apt/sources.list.d/agent-harbor.list
+echo "deb [signed-by=/usr/share/keyrings/agent-harbor-archive-keyring.pgp] https://apt.agent-harbor.com stable main" | sudo tee /etc/apt/sources.list.d/agent-harbor.list
 
 # Update and install
 sudo apt update
-sudo apt install agent-harbor
+sudo apt install agent-harbor-archive-keyring agent-harbor
 ```
 
 ## Available Packages
@@ -390,13 +391,13 @@ If you prefer to verify the key manually:
 
 ```bash
 # Download the key
-curl -fsSL https://apt.agent-harbor.com/gpg-key.asc -o agent-harbor.asc
+curl -fsSL https://apt.agent-harbor.com/agent-harbor-archive-keyring.pgp -o agent-harbor-archive-keyring.pgp
 
-# Verify the key fingerprint (replace with actual fingerprint)
-gpg --show-keys agent-harbor.asc
+# Compare the fingerprint with https://docs.agent-harbor.com/getting-started/installation
+gpg --show-keys agent-harbor-archive-keyring.pgp
 
-# Import the key
-sudo gpg --dearmor -o /etc/apt/keyrings/agent-harbor.gpg agent-harbor.asc
+# Install the key
+sudo install -m 0644 agent-harbor-archive-keyring.pgp /usr/share/keyrings/agent-harbor-archive-keyring.pgp
 ```
 
 ## Supported Distributions

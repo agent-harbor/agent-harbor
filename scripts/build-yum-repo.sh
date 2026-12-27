@@ -350,12 +350,12 @@ This is the official YUM/DNF repository for Agent Harbor.
 # Download and install the repository configuration
 sudo curl -fsSL https://yum.agent-harbor.com/agent-harbor.repo -o /etc/yum.repos.d/agent-harbor.repo
 
-# Import the GPG key
-sudo rpm --import https://yum.agent-harbor.com/gpg-key.asc
+# Install the signing key
+sudo curl -fsSL https://yum.agent-harbor.com/agent-harbor-archive-keyring.asc -o /etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor
 
 # Install Agent Harbor
-sudo dnf install agent-harbor
-# Or on older systems: sudo yum install agent-harbor
+sudo dnf install agent-harbor-archive-keyring agent-harbor
+# Or on older systems: sudo yum install agent-harbor-archive-keyring agent-harbor
 ```
 
 ## Available Packages
@@ -395,14 +395,14 @@ baseurl=https://yum.agent-harbor.com
 enabled=1
 gpgcheck=1
 repo_gpgcheck=1
-gpgkey=https://yum.agent-harbor.com/gpg-key.asc
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor
 REPO
 
-# Import the GPG key
-sudo rpm --import https://yum.agent-harbor.com/gpg-key.asc
+# Install the signing key
+sudo curl -fsSL https://yum.agent-harbor.com/agent-harbor-archive-keyring.asc -o /etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor
 
 # Install
-sudo dnf install agent-harbor
+sudo dnf install agent-harbor-archive-keyring agent-harbor
 ```
 
 ## Supported Distributions
