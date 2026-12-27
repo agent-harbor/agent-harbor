@@ -1,0 +1,73 @@
+#+TITLE: A cleanup choice is carried out again on every pass and blocks the next choice
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-26
+  :observed_in: agent-harbor agents @ 309e39e2b06, found by reading the code; not reproduced
+  :area: crates/ah-fs-snapshots/src/cleanup.rs (pending_cleanup_selection, run_cleanup_reconcile_pass), crates/ah-notification-routing/src/router.rs (record_level_triggered_response)
+  :END:
+
+* Observed
+
+  The person ticks some of the resources that the inbox item "prime
+  candidates for cleanup" lists and chooses "Clean up selected". The choice
+  is stored on the item's delivery, which becomes =responded=. The next pass
+  of the daemon removes the chosen resources and shows the rest in the same
+  item. Nothing marks the choice as carried out. As long as the item lives:
+
+  - every later pass reads the same choice again and applies it to the
+    candidates of that moment, not to those the person saw. When "select
+    all" was chosen and one removal fails, the pass ends with an error, the
+    item stays, and the next pass applies "all" again: also to resources that
+    nobody was shown. With single choices a resource is removed without a
+    new question when it comes back under an identity chosen before, for
+    example a mount at the same path or an attachment that gets the same
+    device;
+  - while a chosen resource can't be removed, the item isn't updated;
+  - nobody can choose among the rest. No delivery is open any more, so
+    =POST /api/v1/notifications/{id}/respond= answers =404=, unless somebody
+    reassigns the item.
+
+* Expected
+
+  specs/Notification-Routing.md § "Level-triggered (condition-mirrored)
+  notifications": the source executes the action on the selected subset
+  only, and the item "remains the live mirror of the /remaining/
+  condition". The remaining items can be chosen in their turn, and a choice
+  covers what was shown when it was made.
+
+  Not specified: what a second response does that arrives before the source
+  has acted on the first.
+
+* Evidence
+
+  At 309e39e2b06:
+
+  - =crates/ah-fs-snapshots/src/cleanup.rs:1159=: =pending_cleanup_selection=
+    returns the newest =responded= delivery of the live item. The source
+    never resets it; =consume_cleanup_response= only republishes the item.
+  - =cleanup.rs:614=: =select_candidates= takes every current candidate for
+    =select_all=. =run_cleanup_on_candidates= returns at the first failed
+    removal, before the item is republished.
+  - =cleanup.rs:1248=: =run_cleanup_reconcile_pass= consumes it whenever it
+    is there. =crates/ah-fs-snapshots/src/reestablish.rs:528= and =:724= call
+    it at the daemon's start and on every full pass.
+  - =crates/ah-notification-routing/src/router.rs=: =publish_level_triggered=
+    updates the payload in place and creates no delivery, and
+    =record_level_triggered_response= finds no delivery that is not terminal
+    and returns =NotificationNotFound=.
+
+* Suggested direction
+
+  Resolve a choice against the items that were shown when it was made, "all"
+  included. After the pass has acted, whether every removal succeeded or not,
+  republish the remaining items and make the delivery =delivered= again in
+  the same step. A choice whose removal failed is then asked for again
+  instead of being repeated.
+
+* Related
+
+  - specs/Task-Resource-Management.md § 6.
+  - milestones/Task-Resource-Management.milestones.org, M10.
+  - issues/2026-12-08-a-level-triggered-notification-that-expects-no-response-is-recreated-on-every-pass.org

@@ -5405,6 +5405,11 @@
    :complexity: medium
    :END:
 
+   The key broker's campaign ([[file:Sandboxing/Key-Broker.milestones.org][Key-Broker]]) builds the open manifest parts of this milestone:
+   =gate_routes=, =gate_graphql=, =gate_batches=, =gate_clis=, =gate_commands=, =auth= and =placeholder_shape=
+   with their validation, and rules 8 and 9. The drift report, the built-in example and the
+   auto-updated resources are not part of it.
+
    Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approved 2026-12-01 by ZK (drop-in package); DI1 to DI8 are settled.
    First because the existing machinery nearly supports it (decision DI3): the unclassified-tool rule, the gateway and the M7e executor already gate a connector's stdio MCP server. Estimate 2.5 to 3.5 engineer-weeks with the schema.
 
@@ -5455,6 +5460,12 @@
    :depends_on: M9, M7d
    :complexity: large
    :END:
+
+   [[file:Sandboxing/Key-Broker.milestones.org][Key-Broker]] KBR-M4 builds the first part: the closed route map with action, risk and
+   resource, and the gate stage over a Unix socket. KBR-M10 there adds Git over HTTPS. Open here
+   after both: resolver steering, the proxy listener for other clients, the replayable call and
+   =http-replay=, and the connector servers' secret. The gate stage moves into the broker core
+   shared with M8 once that has landed.
 
    Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approved 2026-12-01 by ZK (drop-in package); DI1 to DI8 are settled.
    Largest piece (5 to 7 engineer-weeks). Coordinates with M8, which moves a third-party session's approved calls out of the launcher's uid: the gate stage is part of the broker core both share, so M10 builds on M8's core when it lands. Resolver steering with the in-netns relay is in this milestone (steering approved 2026-12-01 by ZK (DI2); the relay design agent-proposed, approval pending), which raises its estimate to 7.5 to 10.5 engineer-weeks. It also fixes the connector servers' secret being readable by the agent.
@@ -5578,6 +5589,9 @@
    :complexity: large
    :END:
 
+   [[file:Sandboxing/Key-Broker.milestones.org][Key-Broker]] KBR-M4 runs stock =gh= in mode P over its Unix-socket setting. Open here after
+   it: the conformance table of other tools, and all of mode S.
+
    Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approved 2026-12-01 by ZK (drop-in package); DI1 to DI8 are settled.
    Mode P (the real CLI under the HTTP gate) is 1 engineer-week plus 0.5 per CLI; mode S (shim, gate service, runners) is 4 to 5 (decision DI4).
 
@@ -5687,6 +5701,11 @@
    :depends_on: M10
    :complexity: large
    :END:
+
+   [[file:Sandboxing/Key-Broker.milestones.org][Key-Broker]] KBR-M4 builds the first stage: the scope check, the grant at launch and
+   =ah agent request-access=. Its token is one the broker looks up, bound to one session's socket.
+   That is a stage and does not replace the attenuable token of decision NS2, which stays open here
+   with lifetimes, re-issue and the revocation list.
 
    Proposed 2026-12-01 from the operator's directions of that day: the broker implements granular credentials for a service that does not offer them, the agent uses the stock tool with that credential, and a request for more access is approved like Agent Harbor's sudo gating. Spec: specs/Negotiated-Access-Standard.md and specs/Department-SaaS-Connectors.md § Credential strategy and dynamic gating. approval: pending. Estimate 6 to 8 engineer-weeks, reusing the Sudo Broker's policy engine, approval bus and audit log, and the proposal store.
 

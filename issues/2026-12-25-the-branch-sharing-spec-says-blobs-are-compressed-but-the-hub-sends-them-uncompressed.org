@@ -1,0 +1,55 @@
+#+TITLE: The branch sharing spec says blob responses are compressed on request, but the hub always sends them uncompressed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 715daf468d
+  :area: =specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md=, =crates/ah-rest-server/src/handlers/agentharborfs.rs= (=blob_response=), =crates/ah-rest-server/src/server.rs= (=compression_layer=)
+  :kind: divergence
+  :severity: low
+  :source: a code read of the blob route
+  :END:
+
+* Observed
+
+  - =Cross-Machine-Branch-Sharing.md= says of
+    =GET /api/v1/agentharborfs/blobs/<algo>/<hash>=: "Response body is the
+    blob bytes (Brotli- or zstd-compressed by Accept-Encoding negotiation)."
+  - =blob_response= sends the raw bytes as =application/octet-stream= with
+    their =Content-Length=. It does not look at =Accept-Encoding=.
+  - =compression_layer=, which compresses the hub's other responses, leaves
+    out =application/octet-stream= on purpose: binary chunks that are
+    fetched by range must keep =Accept-Ranges= and =Content-Length=.
+  - So a blob is never compressed, whatever the client asks for. The bytes
+    are correct and match their hash. Only the transfer is larger than the
+    spec says, most of all for text files.
+
+* Expected
+
+  - The spec and the hub agree on whether a blob response is compressed.
+
+* Evidence
+
+  - Read from the sources named above. Not measured on a running hub.
+
+* Suggested direction
+
+  - Correct the spec: blob responses are sent uncompressed, with their
+    length. This matches the code and needs no change to it.
+  - Or compress blobs on this route alone, and leave the rule for
+    =application/octet-stream= as it is. The hash must still be checked
+    over the uncompressed bytes. This is worth it only if a measurement
+    shows that the transfer size matters.
+
+* Related
+
+  - [[file:../specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md][Cross-Machine-Branch-Sharing.md]].
+  - Searched =issues/= for =Accept-Encoding= and =Content-Encoding=; the hits
+    are about model requests, not blobs.
+
+* Confirmation
+
+  Not yet confirmed. Test idea: store a compressible blob, fetch it with
+  =Accept-Encoding: zstd, br= and assert a =Content-Encoding= header. It has
+  none today.

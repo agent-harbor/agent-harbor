@@ -682,6 +682,47 @@ requests take the same path
   broker that runs in the server's own process (an in-process launch, tests)
   is reached through the server's `SudoApprovalBridge` directly.
 
+### A request from a system service [status:proposed]
+
+_Serves: KBR-REQ8 ([Keys with a password](Key-Broker.md#keys-with-a-password))._
+
+The key broker is a system service with an account of its own. When it needs a
+key's password, it asks the person through the same surfaces, with four
+differences:
+
+- **The requester is the service, not a session.** The service opens the request
+  itself. The server knows it by the account it runs under, shows it as a
+  request of that computer, and never as one of a session.
+- **The answer ends at the service.** It travels as sealed bytes, so the server,
+  the daemon and every process of the agents' account can carry it but can
+  neither read nor change it. The service makes a new key pair for each request
+  and sends the public half with it. The person's device encrypts the password
+  to that key, and the service deletes the private half after one answer or when
+  the request ends.
+- **The service signs the request.** Its signature covers the request's id, a
+  random value the service makes at each start, the text to show, the one-time
+  public key and the end time, with a key that only the service can read. The device learned the public half when it was enrolled.
+  It shows the text and asks for the password only when the signature is right.
+  Otherwise whoever carries the request could put a key of its own in it and read
+  the password.
+- **The person's device signs.** The answer carries the same proof as every
+  decision (who decided, the request's id, the hash of exactly what was shown,
+  single use, an end time) and, in addition, a signature by the device's own key
+  over that random value, the id, the hash, the answer (yes or no), the end time, the
+  request's public key and the sealed password, if any. The service counts one
+  answer per request and refuses every later one. The
+  service accepts it only from a device that root enrolled on the service's
+  computer. It checks the signature itself, because a server's statement about
+  who decided proves nothing to a service that does not trust the server's
+  account.
+
+Enrolment goes both ways: root enters the device's key on the service's computer,
+and the person compares the service's key on the device with the one shown there.
+A device on which agents run cannot be enrolled for this. Without an enrolled
+device the request is not sent, and the person unlocks the key on the computer
+itself. The device signature is an optional field of the common proof type, not
+a second type.
+
 ## Configuration
 
 A new `[sudo]` section, following the standard precedence (CLI > `--config` >

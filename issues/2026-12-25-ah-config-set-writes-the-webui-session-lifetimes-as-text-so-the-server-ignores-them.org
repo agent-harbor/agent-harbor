@@ -1,0 +1,63 @@
+#+TITLE: =ah config set= writes the WebUI session lifetimes as text, reports success, and the server then ignores them
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 715daf468d
+  :area: =crates/config-core/src/schema.rs= (=SchemaRoot=), =crates/config-core/src/cli_value.rs= (=typed_cli_value=), =crates/ah-cli/src/webui_sign_in.rs=
+  :kind: defect
+  :severity: medium
+  :source: a code read of how a value on the command line gets its type
+  :END:
+
+* Observed
+
+  - =ah config set webui.session-idle-hours 24= writes
+    =session-idle-hours = "24"=, a string, and reports no problem.
+  - The server takes only a whole number there. It logs an error when it
+    starts and uses the default, 12 hours. =webui.keep-signed-in-days= behaves
+    the same way, with its default of 30 days.
+  - The cause is general. =ah config set= takes a value's type from the
+    configuration schema, and =SchemaRoot= has no =[webui]= section. A key
+    the schema does not describe is written as a string, as
+    =specs/Configuration.md= § "Typed values on the command line" says. So
+    every number or boolean that the code reads but the schema leaves out
+    cannot be set from the command line.
+  - The same gap means that a wrong type or an out-of-range number in the file
+    is not reported when the file is loaded, only in the server's log.
+
+* Expected
+
+  [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]] WSIGN-AREQ4 gives both keys as numbers with defaults. It does not say
+  what =ah config set= does with them. Proposed:
+
+  - =ah config set= writes a documented number as a number, or refuses it and
+    names the type the key takes, as it does for the keys in the schema.
+
+* Evidence
+
+  - Read from the sources named above. Not run.
+
+* Suggested direction
+
+  - Describe =[webui]= in the schema, with the ranges =webui_sign_in.rs=
+    states, and test =ah config set= on both keys through to the value the
+    server uses. A value out of range would then invalidate the whole file
+    rather than fall back to the default, so decide that on purpose.
+  - Find the other keys that are read from the resolved configuration but are
+    missing from the schema, and describe them too.
+  - Until a key is described, have =ah config set= warn that it does not know
+    the key and has written the value as text.
+
+* Related
+
+  - [[file:2026-10-05-a-misspelled-configuration-key-is-silently-ignored.org]]:
+    the schema's open root, seen from a misspelled key.
+
+* Confirmation
+
+  Not yet confirmed. Test idea: run =ah config set webui.session-idle-hours 24=
+  in an empty configuration directory, assert that the file holds the number
+  =24=, and that the server's sign-in settings are then 24 hours. The file
+  holds the text ="24"= today.
