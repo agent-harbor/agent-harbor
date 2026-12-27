@@ -1452,6 +1452,10 @@ ARGUMENTS
 BEHAVIOR:
 
 - Lists all files that were modified during the agent session
+- When the agent works in a copy mounted over the original path, this command
+  and `ah session diff` read that copy, not the original checkout. The copy's
+  final state is captured before the copy is removed.
+  ☐ _Decided 2026-12-27 by the principles council; not implemented yet._
 - Shows file status, lines added/removed, and modification timestamps
 - Supports filtering and JSON output for scripting
 
