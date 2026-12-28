@@ -124,18 +124,32 @@ def git(*args: str, root: Path = HERE) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "-C", str(root), *args], capture_output=True)
 
 
-def prereg_problems(sha: str | None, files=PREREGISTERED, root: Path = HERE) -> list[str]:
+def prereg_problems(sha: str | None, files=PREREGISTERED, root: Path = HERE, at: str | None = None) -> list[str]:
     """The pre-registration commit must be in HEAD's history, and every pre-registered file
-    identical, in the work tree, to its content at that commit (paths relative to `root`)."""
+    identical to its content at that commit (paths relative to `root`): in the work tree, for a
+    run about to start, or at `at`, the HEAD a run recorded, for records checked later. `at`
+    must itself be in HEAD's history and contain the pre-registration commit."""
     if not sha:
         return ["no pre-registration commit given"]
     if git("merge-base", "--is-ancestor", sha, "HEAD", root=root).returncode != 0:
         return [f"{sha} is not an ancestor of HEAD (or not a commit)"]
+    if at is not None:
+        if git("merge-base", "--is-ancestor", at, "HEAD", root=root).returncode != 0:
+            return [f"the recorded head {at} is not an ancestor of HEAD (or not a commit)"]
+        if git("merge-base", "--is-ancestor", sha, at, root=root).returncode != 0:
+            return [f"the recorded head {at[:12]} does not contain the pre-registration commit {sha[:12]}"]
     p = []
     for rel in files:
         shown = git("show", f"{sha}:./{rel}", root=root)
         if shown.returncode != 0:
             p.append(f"{rel} is not in {sha}")
+            continue
+        if at is not None:
+            then = git("show", f"{at}:./{rel}", root=root)
+            if then.returncode != 0:
+                p.append(f"{rel} is missing from the recorded head {at[:12]}")
+            elif then.stdout != shown.stdout:
+                p.append(f"{rel} at the recorded head {at[:12]} differs from the pre-registration commit {sha[:12]}")
             continue
         try:
             now = (root / rel).read_bytes()
@@ -144,6 +158,19 @@ def prereg_problems(sha: str | None, files=PREREGISTERED, root: Path = HERE) -> 
             continue
         if now != shown.stdout:
             p.append(f"{rel} changed since the pre-registration commit {sha[:12]}")
+    return p
+
+
+def recorded_prereg_problems(raws: list[dict], sha: str | None, files=PREREGISTERED, root: Path = HERE) -> list[str]:
+    """prereg_problems for records made earlier: the frozen files are compared at each run's
+    recorded head, not in today's work tree, so later work on shared files (../bulgarian, ...)
+    does not void runs that ran the frozen code. Without runs, the work tree is compared."""
+    if not raws:
+        return prereg_problems(sha, files, root)
+    p = []
+    for head in sorted({r.get("head") for r in raws if r.get("head")}):
+        p += prereg_problems(sha, files, root, at=head)
+    p += [f"{r.get('candidate')}: the run recorded no head" for r in raws if not r.get("head")]
     return p
 
 
@@ -544,7 +571,7 @@ def cmd_export(a) -> int:
     raws, rts = _load_json(a.raw), _load_json(a.roundtrip)
     prereg = raws[0].get("prereg_commit") if raws else None
     pins_bytes = pinsmod.PINS.read_bytes()
-    problems = record_problems(raws, rts, sha256_bytes(pins_bytes), prereg) + prereg_problems(prereg)
+    problems = record_problems(raws, rts, sha256_bytes(pins_bytes), prereg) + recorded_prereg_problems(raws, prereg)
     if problems:
         print("refusing to export:\n  " + "\n  ".join(problems[:40]), file=sys.stderr)
         return REFUSED_EXIT

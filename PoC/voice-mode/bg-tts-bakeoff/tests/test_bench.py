@@ -78,6 +78,46 @@ def test_prereg_problems_on_a_real_repository(tmp_path):
     assert bench.prereg_problems(None, files, tmp_path) == ["no pre-registration commit given"]
 
 
+def _commit(root, msg):
+    _git(root, "add", ".")
+    _git(root, "commit", "-qm", msg)
+    return subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+
+
+def test_records_are_checked_at_their_recorded_head(tmp_path):
+    """A run recorded the HEAD it ran at. Later commits change a frozen shared file (as other work
+    does to ../bulgarian): the work-tree check refuses, the check at the recorded head does not;
+    a run at a head whose frozen files differ, or at a head outside the history, is refused."""
+    _git(tmp_path, "init", "-q")
+    _git(tmp_path, "config", "user.email", "t@example.invalid")
+    _git(tmp_path, "config", "user.name", "t")
+    (tmp_path / "a.txt").write_text("design\n")
+    (tmp_path / "shared.py").write_text("code\n")
+    sha = _commit(tmp_path, "prereg")
+    (tmp_path / "notes.md").write_text("unfrozen\n")
+    ran_at = _commit(tmp_path, "the run's head")
+    files = ("a.txt", "shared.py")
+    (tmp_path / "shared.py").write_text("later work\n")
+    later = _commit(tmp_path, "later work on a shared file")
+    assert bench.prereg_problems(sha, files, tmp_path) == [f"shared.py changed since the pre-registration commit {sha[:12]}"]
+    runs = [{"candidate": "piper", "head": ran_at}, {"candidate": "bgtts", "head": sha}]
+    assert bench.recorded_prereg_problems(runs, sha, files, tmp_path) == []
+    assert bench.recorded_prereg_problems([{"candidate": "zonos", "head": later}], sha, files, tmp_path) == [
+        f"shared.py at the recorded head {later[:12]} differs from the pre-registration commit {sha[:12]}"]
+    assert bench.recorded_prereg_problems([{"candidate": "zonos"}], sha, files, tmp_path) == [
+        "zonos: the run recorded no head"]
+    assert "not an ancestor of HEAD" in bench.recorded_prereg_problems(
+        [{"candidate": "zonos", "head": "0" * 40}], sha, files, tmp_path)[0]
+    # the frozen files as at the pre-registration commit, but in a commit with no parent, joined in
+    side = subprocess.run(["git", "-C", str(tmp_path), "commit-tree", f"{sha}^{{tree}}", "-m", "unrelated"],
+                          capture_output=True, text=True, check=True).stdout.strip()
+    _git(tmp_path, "merge", "-q", "--allow-unrelated-histories", "-s", "ours", "-m", "join", side)
+    assert bench.recorded_prereg_problems([{"candidate": "zonos", "head": side}], sha, files, tmp_path) == [
+        f"the recorded head {side[:12]} does not contain the pre-registration commit {sha[:12]}"]
+    assert bench.recorded_prereg_problems([], sha, files, tmp_path) == [
+        f"shared.py changed since the pre-registration commit {sha[:12]}"]
+
+
 def test_preregistered_files_exist():
     for rel in bench.PREREGISTERED:
         assert (bench.HERE / rel).is_file(), rel

@@ -8,8 +8,11 @@ pre-registration and recompute every figure from its raw records.
 
 It checks that:
 - the pre-registration commit is an ancestor of HEAD and no pre-registered
-  file (bench.PREREGISTERED) changed since it (`--no-git` skips this for a
-  test copy, which then compares with the work tree's pins.json instead);
+  file (bench.PREREGISTERED) differs from it at the head each run recorded,
+  a head in HEAD's history that contains the commit (bench.recorded_prereg_problems:
+  later work on shared files does not void runs of the frozen code; `--no-git`
+  skips this for a test copy, which then compares with the work tree's
+  pins.json instead);
 - the export's pins.json is the one committed with the pre-registration
   (sha256), every candidate it reports had all its sha256 filled, and each run's own weight check (`pins_verify`) matches pins.json
   (drama's may say "unreadable", never a different hash);
@@ -67,7 +70,8 @@ def check(export: dict, git: bool = True, draws_required: int = analysis.DRAWS,
     if export.get("schema") != analysis.SCHEMA_EXPORT:
         return [f"schema {export.get('schema')!r}, expected {analysis.SCHEMA_EXPORT!r}"]
     prereg = (export.get("prereg") or {}).get("commit")
-    p = bench.prereg_problems(prereg) if git else ([] if prereg else ["no pre-registration commit"])
+    runs = (export.get("raw") or {}).get("runs") or []
+    p = bench.recorded_prereg_problems(runs, prereg) if git else ([] if prereg else ["no pre-registration commit"])
     p += pins_problems(export, git, pins_bytes)
     raw = export.get("raw") or {}
     p += bench.record_problems(raw.get("runs") or [], raw.get("roundtrips") or [], export.get("pins_sha256"), prereg)
