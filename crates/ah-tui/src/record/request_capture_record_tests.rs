@@ -1880,6 +1880,42 @@ fn proxy_llm_call_maps_anthropic_cache_and_server_tool_usage() {
     assert_eq!(usage.server_web_search_requests, Some(2));
 }
 
+/// The event of a response with a member nested past the parser's limit can be
+/// read inside a session's event page. It keeps the counts and the other
+/// members, however large the object is.
+#[test]
+fn an_llm_request_event_with_a_deeply_nested_usage_is_readable_in_a_page() {
+    let deep = format!("{}{}", "[".repeat(300), "]".repeat(300));
+    let pad = "p".repeat(20_000);
+    let body = format!(
+        r#"{{"response":{{"usage":{{"input_tokens":10,"output_tokens":3,"pad":"{pad}","deep":{deep}}}}}}}"#
+    );
+    let raw = ah_llm_cost::response_usage(body.as_bytes()).expect("usage");
+    let page = |event: &SessionEvent| {
+        serde_json::to_string(&serde_json::json!({"events": [event]})).expect("JSON")
+    };
+    let read = |page: &str| serde_json::from_str::<serde_json::Value>(page);
+
+    let event = session_event_from_llm_api_call(llm_call(raw.clone()), None);
+    let sent = read(&page(&event)).expect("the page is read");
+    assert!(sent.to_string().contains(&pad), "the large member is kept");
+    let SessionEvent::LlmRequest(mut request) = event else {
+        panic!("not a request: {event:?}");
+    };
+    let usage = std::sync::Arc::make_mut(request.usage.as_mut().expect("usage"));
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens),
+        (Some(10), Some(3))
+    );
+    let kept = usage.raw_provider_usage_json.as_deref().expect("object");
+    let says = ah_llm_cost::raw_usage_reduction(kept).expect("the object says it is reduced");
+    assert_eq!(says.omitted, ["deep"]);
+
+    // Control: the object as it was read makes the page unreadable.
+    usage.raw_provider_usage_json = Some(raw.to_string().into_bytes());
+    assert!(read(&page(&SessionEvent::LlmRequest(request))).is_err());
+}
+
 #[test]
 fn proxy_llm_call_maps_gemini_modality_usage() {
     let data = llm_call(serde_json::json!({

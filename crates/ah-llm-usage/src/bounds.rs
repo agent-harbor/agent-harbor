@@ -19,7 +19,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ah_llm_cost::live_usage::{OMITTED_HEADERS_ENTRY, digest_request_id};
-use ah_llm_cost::{nesting_depth, reduce_raw_usage, rename_provider_marker};
+use ah_llm_cost::{
+    JSON_DEPTH_MAX, nesting_depth, read_json, reduce_raw_usage, rename_provider_marker,
+};
 use ah_rest_api_contract::{
     LLM_USAGE_RAW_USAGE_BYTES_MAX, LLM_USAGE_RECORD_BYTES_MAX, LLM_USAGE_TEXT_MAX,
     LLM_USAGE_WINDOW_HEADERS_BYTES_MAX, LLM_USAGE_WINDOW_HEADERS_MAX, ModalityTokenUsage,
@@ -31,11 +33,10 @@ use serde_json::{Map, Value};
 const CUT_MARK: &str = "…";
 
 /// The most nested levels of a record's provider usage object. The hub's
-/// parser (`serde_json`) reads at most 127 levels
-/// (<https://docs.rs/serde_json/latest/serde_json/struct.Deserializer.html#method.disable_recursion_limit>),
-/// and a post puts 5 around the object: the batch, its `items`, the item, its
-/// `record` and the record's `usage`. The other 10 are a margin.
-const RAW_USAGE_DEPTH_MAX: usize = 127 - 5 - 10;
+/// parser reads at most [`JSON_DEPTH_MAX`] levels, and a post puts 5 around the
+/// object: the batch, its `items`, the item, its `record` and the record's
+/// `usage`. The other 10 are a margin.
+const RAW_USAGE_DEPTH_MAX: usize = JSON_DEPTH_MAX - 5 - 10;
 
 /// The headers of the plan's usage windows, which the account limits and the
 /// spending figures read; the last ones given up.
@@ -88,7 +89,7 @@ pub fn bound_usage_event(record: &mut SessionLlmUsageEvent) -> bool {
         changed = true;
     }
     if is_over(record) {
-        fit_record(record, reported.as_deref());
+        fit_record(record, reported.as_deref().map(object_of).as_deref());
         changed = true;
     }
     changed
@@ -199,6 +200,15 @@ fn as_read(json: &[u8]) -> Cow<'_, [u8]> {
     }
 }
 
+/// The object `raw` stands for: `raw` itself, or the text in it when it is a
+/// JSON string (or an array of byte values), which the hub reads as that text.
+fn object_of(raw: &[u8]) -> Cow<'_, [u8]> {
+    match serde_json::from_slice::<Value>(raw) {
+        Ok(Value::String(_) | Value::Array(_)) => as_read(raw),
+        _ => Cow::Borrowed(raw),
+    }
+}
+
 /// Keep a provider's own member with the marker's name under another name
 /// ([`rename_provider_marker`]), so that a reader finds a marker only where
 /// this crate reduced the object. For a record as it is built, before
@@ -221,7 +231,19 @@ pub(crate) fn rename_marker_of_provider(record: &mut SessionLlmUsageEvent) {
 /// The nested levels of `json`; 0 for bytes that are not JSON, which a record
 /// carries as text.
 fn levels(json: &[u8]) -> usize {
-    serde_json::from_slice::<Value>(json).map_or(0, |value| nesting_depth(&value))
+    read_json::<Value>(json).map_or(0, |value| nesting_depth(&value))
+}
+
+/// Leave out of `raw`, the usage object of a recording's `LlmRequest` event,
+/// the members that nest it too deeply for the hub's answers to be read, as in
+/// a usage record ([`ah_llm_cost::reduce_raw_usage`]). `raw` of any size is
+/// unchanged when it has none.
+pub fn bound_usage_nesting(raw: Vec<u8>) -> Vec<u8> {
+    if levels(&raw) > RAW_USAGE_DEPTH_MAX {
+        reduce_raw_usage(&raw, usize::MAX, RAW_USAGE_DEPTH_MAX, 0)
+    } else {
+        raw
+    }
 }
 
 /// The provider's usage object `raw` within its bounds; `None` when it already
@@ -231,7 +253,7 @@ fn bounded_raw_usage(raw: &[u8]) -> Option<Vec<u8>> {
     let within = |bytes: &[u8]| bytes.len() <= LLM_USAGE_RAW_USAGE_BYTES_MAX;
     if !within(&read) || levels(&read) > RAW_USAGE_DEPTH_MAX {
         Some(reduce_raw_usage(
-            raw,
+            &object_of(raw),
             LLM_USAGE_RAW_USAGE_BYTES_MAX,
             RAW_USAGE_DEPTH_MAX,
             0,

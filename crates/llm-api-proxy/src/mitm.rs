@@ -12289,7 +12289,7 @@ fn stream_response_has_tool_calls(response_body: &[u8], path: &str) -> bool {
         if data.is_empty() || data == "[DONE]" {
             return false;
         }
-        serde_json::from_str::<serde_json::Value>(data)
+        ah_llm_cost::read_json::<serde_json::Value>(data.as_bytes())
             .ok()
             .is_some_and(|event| response_has_tool_calls(&event, path))
     })
@@ -12299,7 +12299,7 @@ fn stream_response_has_tool_calls(response_body: &[u8], path: &str) -> bool {
 /// response is not one document; its tool calls are read event by event
 /// (`stream_response_has_tool_calls`) and its usage by `ah_llm_cost::response_usage`.
 fn parsed_response_json(response_body: &[u8]) -> Option<serde_json::Value> {
-    serde_json::from_slice(response_body).ok()
+    ah_llm_cost::read_json(response_body).ok()
 }
 
 #[cfg(test)]

@@ -424,7 +424,7 @@ pub fn provider_request_id(
             .and_then(Value::as_str)
             .map(str::to_string)
     };
-    if let Ok(document) = serde_json::from_slice::<Value>(response_body) {
+    if let Ok(document) = crate::read_json::<Value>(response_body) {
         return from_document(&document);
     }
     sse_events(response_body).iter().find_map(from_document)
@@ -473,7 +473,7 @@ fn sse_events(body: &[u8]) -> Vec<Value> {
         .filter_map(|line| line.trim_start().strip_prefix("data:"))
         .map(str::trim)
         .filter(|data| !data.is_empty() && *data != "[DONE]")
-        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+        .filter_map(|data| crate::read_json::<Value>(data.as_bytes()).ok())
         .collect()
 }
 

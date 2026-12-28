@@ -344,6 +344,17 @@ fn hub_reads(usage: &Value) -> bool {
     serde_json::from_slice::<LlmProxyUsageBatch>(&sent).is_ok()
 }
 
+/// Per-modality counts that alone are over the record's bound.
+fn many_details() -> Vec<ModalityTokenUsage> {
+    (0..1_000)
+        .map(|i| ModalityTokenUsage {
+            phase: TokenUsagePhase::Input,
+            modality: format!("M{i:04}").into_bytes(),
+            tokens: 2,
+        })
+        .collect()
+}
+
 /// A small member nested too deeply for the post is left out, counted and
 /// named; the other members, the counts and the priced members stay.
 #[test]
@@ -373,19 +384,37 @@ fn a_member_nested_too_deeply_for_the_post_is_left_out() {
         json!({"input_tokens": 5, "output_tokens": 9, "speed": "fast"})
     );
 
-    // A JSON text is read by the hub as the document it holds.
+    // A JSON text is read by the hub as the document it holds, and is reduced
+    // like it, also when the record is over its own bound.
     let mut text = record_of(json!(whole).to_string().as_bytes());
     assert!(bound_usage_event(&mut text));
+    let usage = text.usage.as_deref().expect("usage");
+    assert_eq!(usage.raw_provider_usage_json.as_deref(), Some(raw));
+    let mut text = record_of(json!(whole).to_string().as_bytes());
+    Arc::make_mut(text.usage.as_mut().expect("usage")).modality_details = many_details();
+    assert!(bound_usage_event(&mut text));
+    let usage = text.usage.as_deref().expect("usage");
+    let raw = usage.raw_provider_usage_json.as_deref().expect("object");
+    let object: Value = serde_json::from_slice(raw).expect("object");
+    assert_eq!(object["input_tokens"], 5);
+    assert_eq!(object["speed"], "fast");
+    // So is a text nested past the parser's limit.
+    let deep = format!("{}{}", "[".repeat(300), "]".repeat(300));
+    let beyond = format!(r#"{{"input_tokens":5,"speed":"fast","deep":{deep}}}"#);
+    let mut text = record_of(json!(beyond).to_string().as_bytes());
+    assert!(bound_usage_event(&mut text));
+    let usage = text.usage.as_deref().expect("usage");
+    let raw = usage.raw_provider_usage_json.as_deref().expect("object");
+    let object: Value = serde_json::from_slice(raw).expect("object");
+    assert_eq!(
+        (&object["input_tokens"], &object["speed"]),
+        (&json!(5), &json!("fast"))
+    );
+    assert_eq!(object["ah_reduced"]["omitted"], json!(["deep"]));
 
     // A record that is over its own bound too does not get the member back.
     let mut both = record_of(whole.as_bytes());
-    Arc::make_mut(both.usage.as_mut().expect("usage")).modality_details = (0..1_000)
-        .map(|i| ModalityTokenUsage {
-            phase: TokenUsagePhase::Input,
-            modality: format!("M{i:04}").into_bytes(),
-            tokens: 2,
-        })
-        .collect();
+    Arc::make_mut(both.usage.as_mut().expect("usage")).modality_details = many_details();
     assert!(bound_usage_event(&mut both));
     let usage = both.usage.as_deref().expect("usage");
     let raw = usage.raw_provider_usage_json.as_deref().expect("object");
