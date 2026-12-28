@@ -356,3 +356,20 @@ def test_upload_files_layout(tmp_path):
     files = bench.upload_files("by-model", ld, tmp_path / "key.json", raws, tmp_path)
     assert [r for _, r in files] == ["by-model/piper/bm01.wav", "by-model/listening-key.json"]
     assert Path(files[0][0]) == tmp_path / "piper" / "bm01.wav"
+
+
+def test_export_checks_the_frozen_files_at_the_runs_recorded_heads(tmp_path, monkeypatch):
+    """cmd_export hands its runs to recorded_prereg_problems (tested above on a real repository),
+    not to the work-tree check, and refuses on what it reports."""
+    raw = {"candidate": "piper", "prereg_commit": "p" * 40, "head": "h" * 40}
+    (tmp_path / "RAW-piper.json").write_text(json.dumps(raw))
+    seen = []
+    monkeypatch.setattr(bench, "record_problems", lambda raws, rts, pins_sha, prereg: [])
+    monkeypatch.setattr(bench, "prereg_problems", lambda *a, **k: pytest.fail("the work-tree check was used"))
+    monkeypatch.setattr(bench, "recorded_prereg_problems",
+                        lambda raws, sha: seen.append((raws, sha)) or ["refused at the recorded head"])
+    a = types.SimpleNamespace(raw=[str(tmp_path / "RAW-piper.json")], roundtrip=[], ratings=None, key=None,
+                              uploads=None, out_dir=str(tmp_path / "out"), date="2026-12-03")
+    assert bench.cmd_export(a) == bench.REFUSED_EXIT
+    assert seen == [([raw], "p" * 40)]
+    assert not (tmp_path / "out").exists()
