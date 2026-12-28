@@ -2840,6 +2840,16 @@ list`, `search`, `show` and `status` (its record counts, storage totals
        and `ah server maintenance vacuum --db-path <daemon.sqlite> --server-is-stopped` do, on
        a stopped server; `vacuum` sets `PRAGMA temp_store = FILE` first
        (point `SQLITE_TMPDIR` at a disk with room for the database).
+    5. `drop-legacy-history` drops the legacy history tables only when their content is safe in
+       `history.sqlite`. While a legacy session is missing there, or is newer in the legacy tables
+       than its copy (by its update time), the command refuses, changes nothing and prints how many
+       such sessions there are. Adapter conversations count as sessions here (a detail added
+       here). `ah server maintenance copy-legacy-history --db-path <daemon.sqlite> --server-is-stopped`
+       copies them. Both commands need the history key. The check does not cover the
+       retired blind-index tables of SDS30, which nothing reads any more (a detail added here). Where a
+       release can still ship it, an older binary is also kept from writing to the legacy tables
+       once the completion marker exists. _Design choice, 2026-12-27._ ☐ Not yet built: today the command looks only
+       at the marker.
   - **The reminder that the legacy tables remain.** When the completion
     marker exists and a legacy history table in `daemon.sqlite` still holds
     rows, `ah chat-history status` says that the old copy of the history is
