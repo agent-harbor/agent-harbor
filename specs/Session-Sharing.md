@@ -695,7 +695,11 @@ top.
 - **Audit.** Minting, opening, viewing, suggesting, driving, approving, downgrading,
   and revoking are recorded (who, which grant, when, from where) in the session /
   server audit log and surfaced in the Manage panel. Every co-driver steering message
-  is already in the session record via its participant attribution.
+  is already in the session record via its participant attribution. Removing a
+  participant is recorded like a downgrade. The approver of a proposal that a
+  policy approved is the policy, in the record and in the message the agent
+  gets, never the person who proposed it. _Approved 2026-12-27 by the principles
+  council (q-20261226T032906-8ada54)._
 
 ### Hosted-platform and enterprise additions
 
