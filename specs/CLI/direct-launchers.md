@@ -460,7 +460,7 @@ and `ah code` follow the same rule.
   by it: when they already contain the agent's bypass argument, as `--flag` or
   `--flag=value`, Agent Harbor does not add its own copy.
 - **Refused where there is no agent command line.** With `--acp` (including the
-  ACP launch an empty start selects), `--cloud`, or a Direct API base URL, the
+  ACP launch an empty start selects until the native one is built), `--cloud`, or a Direct API base URL, the
   launch has no agent argv to carry them, so it is refused before anything is
   provisioned rather than run without them. The refusal states the count of
   arguments, not their text, since they may hold a credential.
@@ -796,7 +796,13 @@ conversation second.
 
 Two consequences, both deliberate:
 
-- **An empty start is an ACP launch.** The reverse channel `ah session prompt`
+- **An empty start is the agent's native launch.** It starts the same agent CLI that a
+  prompted launch does, with the same recording, model selection and role route.
+  `ah session prompt` reaches it through the recorder's input route. The `--acp` flavour is
+  used only when `--acp` is given. An agent whose native CLI can't take a later prompt is
+  refused. _Design choice, 2026-12-27._ ☐ Not yet built.
+
+  _Until it is built, an empty start is an ACP launch._ The reverse channel `ah session prompt`
   is delivered over is the ACP session's, so the `--acp` flavour is selected for
   an agent that has one, and an agent with no ACP flavour is refused rather than
   launched into a live session nothing could drive. One consequence for
@@ -804,6 +810,7 @@ Two consequences, both deliberate:
   system-prompt flag, so an empty start's role prompt always takes the
   `assembly` route and rides the first `ah session prompt` (see
   [Configuration.md](../Configuration.md) §"`[prompts]` Section").
+
 - **`auto` differs for this one shape.** A _prompted_ direct launcher keeps the
   foreground under `auto`, because Agent Harbor launches agents by invoking
   these very commands inside an `IN_AGENT_SHELL` shell. An empty start may read
@@ -827,8 +834,9 @@ wait on: `--cloud` (the agent is a vendor's hosted product driven through
 browser automation, so there is no local session to prompt), a Direct API base
 URL (the launch creates a task on a _server_, whose contract rejects an empty
 prompt), `--no-monitoring` (it is exactly what leaves the task-manager socket
-unallocated, so nothing would register a prompt subscriber), and an agent with
-no ACP flavour.
+unallocated, so nothing would register a prompt subscriber), and an agent whose
+native CLI can't take a later prompt (until the native start is built: one with
+no ACP flavour).
 
 ### Remote LLM proxy
 
