@@ -2591,6 +2591,14 @@ the caller `manager` is refused when it starts. This also covers
 `POST /api/v1/sessions`, which has no contract, and an SDK sub-session, which never
 inherits the setting.
 
+A session that joined the Manager's task, or was branched from a Manager session, is
+not refused for a `managerFeed` or `modelFallback` it carries by copy. It starts
+without them
+([Manager-Agent.md FM-AREQ36](../Manager-Agent.md#fm-areq36-claude-codes-manager-sessions-are-made-by-the-proxy-fed-baseline)).
+`POST /api/v1/sessions/{id}/branch` answers `400` when the Manager's launch
+configuration sets a variable the branch would lose, and names the variable and not its
+value. That holds for a person's request and for one with the task's SDK token.
+
 #### Context Breakdown
 
 Approved by the operator on 2026-11-11

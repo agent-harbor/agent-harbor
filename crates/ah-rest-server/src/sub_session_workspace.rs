@@ -147,11 +147,18 @@ pub fn refuse_server_owned_launch_labels(labels: &HashMap<String, String>) -> Re
 /// from the parent's — so it runs under the same assignment. It selects only
 /// among the slots the task's creator declared, and the task-wide part of the
 /// envelope applies to every session of the task whether or not it is kept.
+///
+/// `ah.manager.role` is DROPPED: it names a session the Manager's launch
+/// created. A branch carrying it would be ended, and its task with it, as a
+/// Manager session a previous run left behind when the server starts
+/// (`crate::manager_fresh_spawn::FreshSpawnHost::leftover_sessions`), and the
+/// sessions its agent starts would be recorded as started by the Manager.
 #[must_use]
 pub fn inherited_by_branch(labels: &HashMap<String, String>) -> HashMap<String, String> {
     labels
         .iter()
         .filter(|(key, _)| !key.starts_with(WORKSPACE_LABEL_PREFIX))
+        .filter(|(key, _)| key.as_str() != crate::manager_session::MANAGER_ROLE_LABEL)
         .filter(|(key, _)| {
             !key.starts_with(LAUNCH_LABEL_PREFIX) || key.as_str() == LAUNCH_SLOT_LABEL
         })

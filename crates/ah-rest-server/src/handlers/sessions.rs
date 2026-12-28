@@ -6964,6 +6964,14 @@ async fn resolve_branch_envelope(
             "branched session",
             "branchSession",
         )?;
+    // The rule of a person's branch ([`agent_of_a_branch`]), before the branch
+    // is admitted or anything is forked. The parent is held to it although the
+    // branch runs the agent it names: a proxy or a limit the workspace
+    // configured for the session it goes on from is not left out unsaid. The
+    // named agent is held to it too, since a tier is an entry of the task's own
+    // `agents[]`.
+    agent_of_a_branch(&parent.session.agent)?;
+    let agent = agent_of_a_branch(&agent)?;
 
     // A declared schema is compiled HERE, where the caller declared it — the
     // same rule and the same reason as `create_sub_session`.
@@ -7041,6 +7049,80 @@ async fn resolve_branch_envelope(
     }))
 }
 
+/// What a branch's child takes over from its parent, or is given by the
+/// envelope of a branch admitted as work.
+struct BranchInheritance {
+    labels: HashMap<String, String>,
+    agent: AgentChoice,
+    origin_front_end: ah_domain_types::OriginFrontEnd,
+}
+
+/// `agent` as a branch may run it: without the settings only the Manager's own
+/// launches use. The one rule for a person's branch and for a branch made
+/// through the task's SDK (`specs/Manager-Agent.md`, "A session that goes on
+/// from a Manager session").
+///
+/// # Errors
+///
+/// `400` when the launch configuration sets a variable that is not left out
+/// unsaid
+/// ([`ah_domain_types::manager_feed_launch::drop_manager_launch_settings`]).
+/// The message names the variable and never its value.
+fn agent_of_a_branch(agent: &AgentChoice) -> ServerResult<AgentChoice> {
+    let mut agent = agent.clone();
+    ah_domain_types::manager_feed_launch::drop_manager_launch_settings(&mut agent.settings)
+        .map_err(|lost| {
+            ServerError::BadRequest(format!("this session cannot be branched: {lost}"))
+        })?;
+    Ok(agent)
+}
+
+/// Decide what the child of `parent` takes over, once for a local and a hosted
+/// branch and before anything is forked.
+///
+/// The ENVELOPE decides the labels and the agent, and only for a branch
+/// admitted as work. A human timeline fork continues the timeline it forked, its
+/// parent's labels and its parent's agent, which is what forking a timeline
+/// means.
+///
+/// Neither inherits the parent's `ah.workspace.*`: the child works in its
+/// own materialised copy, and the parent's record (path, provisioning
+/// state, cleanup token) would make the child advertise (and release) the
+/// parent's tree. See `crate::sub_session_workspace::inherited_by_branch`.
+///
+/// A person's branch of a Manager session is an ordinary session
+/// (`specs/Manager-Agent.md` FM-AREQ52): it takes over neither the settings
+/// only the Manager's own launches use ([`agent_of_a_branch`], which an
+/// envelope's agent went through already) nor the origin that says the
+/// Manager's host started it, and keeps the account, the model, the sandbox
+/// and the tool allow-list. The decision reads what the parent carries, so a
+/// branch of a branch stored before this rule is covered too.
+fn branch_inheritance(
+    parent: &Session,
+    envelope: Option<&BranchEnvelope>,
+) -> ServerResult<BranchInheritance> {
+    if let Some(envelope) = envelope {
+        return Ok(BranchInheritance {
+            labels: envelope.labels.clone(),
+            agent: envelope.agent.clone(),
+            origin_front_end: parent.origin_front_end.clone(),
+        });
+    }
+    let agent = agent_of_a_branch(&parent.agent)?;
+    let started_by_the_managers_host =
+        parent.task.labels.contains_key(crate::manager_session::MANAGER_ROLE_LABEL)
+            && parent.origin_front_end == ah_domain_types::OriginFrontEnd::Manager;
+    Ok(BranchInheritance {
+        labels: crate::sub_session_workspace::inherited_by_branch(&parent.task.labels),
+        agent,
+        origin_front_end: if started_by_the_managers_host {
+            ah_domain_types::OriginFrontEnd::Unknown
+        } else {
+            parent.origin_front_end.clone()
+        },
+    })
+}
+
 /// What [`create_hosted_session_branch`] forks.
 struct HostedBranch<'a> {
     parent: &'a InternalSession,
@@ -7048,7 +7130,7 @@ struct HostedBranch<'a> {
     parent_task_id: Option<String>,
     parent_team: Option<ah_local_db::TeamId>,
     request: SessionBranchRequest,
-    envelope: Option<&'a BranchEnvelope>,
+    inherited: BranchInheritance,
 }
 
 /// The snapshot a hosted branch forks from, resolved against the parent's
@@ -7160,7 +7242,7 @@ async fn create_hosted_session_branch(
         parent_task_id,
         parent_team,
         request,
-        envelope,
+        inherited,
     } = branch;
     let snapshot =
         resolve_hosted_branch_snapshot(state, tenant_ctx, parent_session_id, &request).await?;
@@ -7218,12 +7300,11 @@ async fn create_hosted_session_branch(
         .injected_message
         .as_ref()
         .map(|_| format!("msg-{}", uuid::Uuid::new_v4()));
-    let child_labels = envelope.map(|envelope| envelope.labels.clone()).unwrap_or_else(|| {
-        crate::sub_session_workspace::inherited_by_branch(&parent.session.task.labels)
-    });
-    let child_agent = envelope
-        .map(|envelope| envelope.agent.clone())
-        .unwrap_or_else(|| parent.session.agent.clone());
+    let BranchInheritance {
+        labels: child_labels,
+        agent: child_agent,
+        origin_front_end,
+    } = inherited;
     // The child carries the parent's conversation by prompt replay: its
     // executor's `ExecuteAgent` launch takes no native resume arguments
     // (`specs/Hosted-Tenant-Isolation.md` §"Branches").
@@ -7314,7 +7395,7 @@ async fn create_hosted_session_branch(
         // independent afterwards (`specs/Inbox-Prioritization.md`, Session
         // Priority).
         priority: parent.session.priority,
-        origin_front_end: parent.session.origin_front_end.clone(),
+        origin_front_end,
         // A branch or fork runs under its parent's tool allow-list, as it
         // runs under its sandbox.
         allowed_tools: parent.session.allowed_tools.clone(),
@@ -7691,11 +7772,12 @@ async fn create_session_branch_from_request(
                 parent_task_id,
                 parent_team,
                 request,
-                envelope: envelope.as_ref(),
+                inherited: branch_inheritance(&parent.session, envelope.as_ref())?,
             },
         )
         .await;
     }
+    let inherited = branch_inheritance(&parent.session, envelope.as_ref())?;
     let snapshot = resolve_branch_snapshot(state, tenant_ctx, parent_session_id, &request).await?;
     let child_session_id = uuid::Uuid::new_v4().to_string();
     let workspace_path =
@@ -7731,22 +7813,11 @@ async fn create_session_branch_from_request(
         .clone()
         .unwrap_or_else(|| parent.session.task.prompt.clone());
 
-    // The ENVELOPE decides these two, and only for a branch admitted as work.
-    // A human timeline fork continues the timeline it forked — its parent's
-    // labels and its parent's agent — which is what forking a timeline means.
-    //
-    // Neither inherits the parent's `ah.workspace.*`: the child works in its
-    // own materialised copy, and the parent's record — path, provisioning
-    // state, cleanup token — would make the child advertise (and release) the
-    // parent's tree. See `crate::sub_session_workspace::inherited_by_branch`.
-    let mut child_labels =
-        envelope.as_ref().map(|envelope| envelope.labels.clone()).unwrap_or_else(|| {
-            crate::sub_session_workspace::inherited_by_branch(&parent.session.task.labels)
-        });
-    let child_agent = envelope
-        .as_ref()
-        .map(|envelope| envelope.agent.clone())
-        .unwrap_or_else(|| parent.session.agent.clone());
+    let BranchInheritance {
+        labels: mut child_labels,
+        agent: child_agent,
+        origin_front_end,
+    } = inherited;
     refuse_branching_an_allow_listed_session(&parent.session, &child_agent, false)?;
 
     // The parent's history is seeded for the agent the child runs, before the
@@ -7874,7 +7945,7 @@ async fn create_session_branch_from_request(
         // A fork inherits its parent's priority at creation and is independent
         // afterwards (`specs/Inbox-Prioritization.md`, Session Priority).
         priority: parent.session.priority,
-        origin_front_end: parent.session.origin_front_end.clone(),
+        origin_front_end,
         // A branch or fork runs under its parent's tool allow-list, as it
         // runs under its sandbox.
         allowed_tools: parent.session.allowed_tools.clone(),

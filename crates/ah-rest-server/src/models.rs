@@ -5934,6 +5934,21 @@ impl DatabaseSessionStore {
                 planned.push(session_id);
             }
         }
+        // Which sessions the Manager's launch creates, recorded before any of
+        // them can be seen, claimed or addressed: afterwards one is told from a
+        // session added to the same task by this record alone. A launch of any
+        // other caller records nothing.
+        if let Some(task_id) = task_id {
+            let tenant = Self::tenant_context_for_optional_tenant_id(request.org_id.as_deref())?;
+            Box::pin(crate::admission::record_manager_sessions(
+                &self.db,
+                tenant.org_id().as_str(),
+                task_id,
+                &planned,
+            ))
+            .await
+            .map_err(anyhow::Error::msg)?;
+        }
         // The task's one-off LLM credential, at rest only in the vault
         // (`crate::session_credentials`), never in a session row: sealed for
         // EVERY session before ANY of them is in the cache the executor

@@ -1362,6 +1362,25 @@ JWTs for any credential stay the later issue
 (`issues/2026-11-26-scoped-jwts-an-optional-scope-claim-enforced-deny-by-default.org`); the
 configured sandbox profile (B39) is what keeps other processes from reading the token.
 
+**Which sessions are Manager sessions.** A Manager session is one the server recorded as created by the launch it
+admitted for the launch caller `manager`: the session has its own execution contract of that caller, written before
+the session can be seen or started and never changed afterwards. That record alone decides whether a session gets the
+Manager's credential and launch settings, whether its own session token opens the Manager's routes, whether a signed
+token that names it is a Manager's, and whether its continuation is sent the credential. A session that joins the
+Manager's task in any other way (by task id, with the Manager as its parent, as a branch, through the task's SDK, or
+as a continuation) runs under the task's execution contract or its own and is not a Manager session. It starts as an
+ordinary session, without the credential and without the settings only the Manager's launches use, even when its agent
+was copied from the Manager's. No label, request field or other value a caller sends makes a session one. The
+continuation of a resumed Manager session gets the credential that _Resume_ below describes and is not a Manager
+session itself.
+
+**A Manager launched before the server kept these records.** On a single-user server, the task's first session is a
+Manager session when the task's contract names the launch caller `manager`, shows that its launch kept no record, and
+the database first recorded the session within one minute of that contract. A session the database cannot place there,
+such as one on a server that keeps session events only in recording files, is an ordinary session. On a multi-tenant
+server a session without its own record is never a Manager session. In both cases the Manager gets its credential back
+at its next launch.
+
 **How the credential reaches the session** (FM23 step 2, B38; approved 2026-11-26 by operator, relayed
 by fm-mgr). When the executor launches a session whose execution contract was admitted for the launch caller
 `manager`, the server has minted it a Bearer JWT and the executor puts it in the session's
@@ -2241,6 +2260,17 @@ refuses it unless the session's execution contract was admitted for the caller
 `manager`. That second check holds for a session created with no contract
 (`POST /api/v1/sessions`). A sub-session never inherits the setting: the SDK
 removes it from an agent it copies.
+
+**A session that goes on from a Manager session** starts without the Manager's launch settings. A person's branch is
+created without `managerFeed` and `modelFallback`, and keeps the account, the model, the sandbox and the tool
+allow-list. A branch made through the task's SDK runs the agent it names, without these two settings. A branch never
+continues the Manager's own conversation. A branch on this server starts a new conversation from the turns the branched
+session recorded. A branch on an executor starts with those turns replayed in its prompt. A session of the Manager's
+task that still carries the settings starts and restarts without them. The variables a seeded launch always sets go
+with the settings. If the launch configuration sets any other variable, a branch is refused with a message that names
+the variable and not its value: a person's branch and one made through the task's SDK alike, whatever agent it names.
+The start of a session that still carries the settings is refused in the same way. A restart is also refused when the
+conversation it would resume is one its `managerFeed` names.
 
 **A baseline launched from the command line** (`FM-AREQ4`, `FM-AREQ33`, approved
 by the operator 2026-11-24) names a launch configuration in its `managerFeed`

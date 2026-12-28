@@ -470,6 +470,16 @@ async fn place_hosted_task_session(
         crate::models::creation_origin_front_end(state.session_store.as_ref(), request)
             .await
             .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
+    // Before the session exists or is dispatched, as on a server that runs its
+    // own sessions (`DatabaseSessionStore::create_sessions_bound`).
+    Box::pin(crate::admission::record_manager_sessions(
+        &state.db,
+        tenant_ctx.org_id().as_ref(),
+        task_id,
+        &[session_id.to_string()],
+    ))
+    .await
+    .map_err(ServerError::Internal)?;
     crate::hosted_placement::place_session(
         state,
         tenant_ctx,

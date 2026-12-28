@@ -42,6 +42,9 @@ the journal and the workspace index, then hand off.";
 /// verified against Claude Code 2.1.322).
 pub const SEED_AGENT_ENV: &[(&str, &str)] = &[("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "1")];
 
+/// The variables S and its forks always inherit from the launch.
+pub const ALWAYS_INHERITED_ENV: &[&str] = &["PATH", "SSH_AUTH_SOCK"];
+
 /// The tool-use id prefix of a scripted call. Distinct from the monitor
 /// bootstrap's (`crate::monitor_bootstrap::SYNTHETIC_TOOL_USE_ID_PREFIX`),
 /// whose turns are folded out of forwarded requests: seed turns never are.

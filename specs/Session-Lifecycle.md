@@ -575,7 +575,8 @@ operator's approval):_ how a session learns its origin.
   request naming none records the origin of the session `parentSessionId`
   names (a child, branch, fork or continuation records its parent's), else
   `unknown`. The WebUI's client names `webui`, the TUI `tui`, and the
-  sessions the Manager host launches `manager`.
+  sessions the Manager host launches `manager`. A person's branch of such a
+  session records `unknown`.
 - **The launchers.** An `ah` launcher (`ah <agent>`, `ah session new`, `ah
 task`, `ah exec`) records the value of `AH_ORIGIN_FRONT_END`, else `cli`,
   and sends it with the session's direct registrations. The fleet's tmux launcher sets

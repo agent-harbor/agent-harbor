@@ -579,7 +579,8 @@ pub use email_threads::{
     SentOnThread, StoredReply, StoredThread, ThreadOutcome, ThreadTurn,
 };
 pub use execution_contracts::{
-    CALLER_KINDS, ContractInsertOutcome, ExecutionContracts, NewContract, StoredContract,
+    CALLER_KINDS, ContractInsertOutcome, ExecutionContracts, FirstTaskSession, NewContract,
+    StoredContract,
 };
 pub use execution_profiles::{
     ActivationConflict, BindingRevision, ExecutionProfileRevisions, NewBinding, NewRevision,

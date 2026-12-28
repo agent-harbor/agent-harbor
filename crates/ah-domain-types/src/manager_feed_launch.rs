@@ -192,6 +192,79 @@ pub const NO_MODEL_FALLBACK_ENV: &str = "CLAUDE_CODE_NO_MODEL_FALLBACK";
 /// instead.
 pub const MODEL_FALLBACK_SETTING: &str = "modelFallback";
 
+/// The agent settings only the Manager's own launches use. A session whose
+/// agent is copied from the Manager's does not get them.
+pub const MANAGER_LAUNCH_SETTINGS: [&str; 2] = [SETTING_MANAGER_FEED, MODEL_FALLBACK_SETTING];
+
+/// Take the Manager's own launch settings ([`MANAGER_LAUNCH_SETTINGS`]) out of
+/// an agent's `settings`, whatever their values; every other setting stays.
+pub fn remove_manager_launch_settings(settings: &mut HashMap<String, Value>) {
+    for setting in MANAGER_LAUNCH_SETTINGS {
+        settings.remove(setting);
+    }
+}
+
+/// A variable of a Manager's launch configuration that an ordinary session
+/// cannot carry and that is not known to be safe to leave out. Names the
+/// variable and never its value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagerVariableNotDropped(pub String);
+
+impl fmt::Display for ManagerVariableNotDropped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "settings.{SETTING_MANAGER_FEED}: the Manager's launch configuration sets the \
+             variable '{}', which this session would run without",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for ManagerVariableNotDropped {}
+
+/// [`remove_manager_launch_settings`] for a session that goes on from the
+/// Manager's as an ordinary one: a branch, or a session that joined the
+/// Manager's task with its agent.
+///
+/// The settings add variables to the environment only through the launch
+/// configuration. The ones a seeded launch always sets are the Manager's own
+/// and are dropped with it. Any other was named by the workspace's
+/// configuration and may be a proxy, an endpoint or a limit, so it is not
+/// dropped unsaid.
+///
+/// # Errors
+///
+/// The first such variable, by name; `settings` is then unchanged.
+pub fn drop_manager_launch_settings(
+    settings: &mut HashMap<String, Value>,
+) -> Result<(), ManagerVariableNotDropped> {
+    let configured = settings
+        .get(SETTING_MANAGER_FEED)
+        .and_then(|feed| feed.get("launchConfig"))
+        .and_then(|config| config.get("env"))
+        .and_then(Value::as_object);
+    if let Some(name) = configured
+        .into_iter()
+        .flat_map(serde_json::Map::keys)
+        .find(|name| !is_managers_own_variable(name))
+    {
+        return Err(ManagerVariableNotDropped(name.clone()));
+    }
+    remove_manager_launch_settings(settings);
+    Ok(())
+}
+
+/// Whether a launch configuration's variable `name` is one every seeded launch
+/// sets for the Manager itself (`ah manager tui`) or the host adds to a fork.
+fn is_managers_own_variable(name: &str) -> bool {
+    use crate::manager_seed::{ALWAYS_INHERITED_ENV, SEED_AGENT_ENV};
+    name == MANAGER_FORK_ROLE_ENV
+        || name == NO_MODEL_FALLBACK_ENV
+        || ALWAYS_INHERITED_ENV.contains(&name)
+        || SEED_AGENT_ENV.iter().any(|(own, _)| *own == name)
+}
+
 /// Whether `name` can be an environment variable's name.
 fn is_env_name(name: &str) -> bool {
     let mut bytes = name.bytes();
@@ -929,6 +1002,52 @@ mod tests {
         assert!(none.to_setting().get("launchConfig").is_none());
         assert_eq!(none.pinned_executor(), None);
         assert_eq!(none.launch_env().count(), 0);
+    }
+
+    /// An ordinary session that goes on from the Manager's loses the two
+    /// settings and keeps every other. The variables a seeded launch always
+    /// sets go with them; one the workspace's configuration named is refused
+    /// by its name, never with its value, and nothing is dropped.
+    #[test]
+    fn the_managers_settings_are_dropped_unless_a_variable_would_be_lost() {
+        let with_env = |env: Value| {
+            HashMap::from([
+                ("account".to_string(), serde_json::json!("work")),
+                (MODEL_FALLBACK_SETTING.to_string(), serde_json::json!(false)),
+                (
+                    SETTING_MANAGER_FEED.to_string(),
+                    serde_json::json!({
+                        "conversation": ID, "launch": "fork", "stateDir": "/state",
+                        "launchConfig": { "env": env },
+                    }),
+                ),
+            ])
+        };
+        let mut own = with_env(serde_json::json!({
+            "PATH": "/bin",
+            "SSH_AUTH_SOCK": "/run/agent",
+            "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS": "1",
+            NO_MODEL_FALLBACK_ENV: "1",
+            MANAGER_FORK_ROLE_ENV: "event",
+        }));
+        assert_eq!(drop_manager_launch_settings(&mut own), Ok(()));
+        assert_eq!(
+            own,
+            HashMap::from([("account".to_string(), serde_json::json!("work"))])
+        );
+
+        let mut configured = with_env(serde_json::json!({
+            "PATH": "/bin",
+            "HTTPS_PROXY": "http://user:password@proxy.test",
+        }));
+        let before = configured.clone();
+        let refusal = drop_manager_launch_settings(&mut configured)
+            .expect_err("a configured variable is not dropped unsaid")
+            .to_string();
+        assert!(refusal.contains("'HTTPS_PROXY'"), "{refusal}");
+        assert!(refusal.contains("settings.managerFeed"), "{refusal}");
+        assert!(!refusal.contains("password"), "{refusal}");
+        assert_eq!(configured, before);
     }
 
     /// A launch configuration that is not usable is refused, saying which

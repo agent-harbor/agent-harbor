@@ -1292,6 +1292,10 @@ const RESUME_OWNER_KEY: &str = "fm23-resume-owner-key";
 /// The executor credential key the resume hub seals grants with.
 const RESUME_CREDENTIAL_KEY: [u8; 32] = [0x7a; 32];
 
+/// The key the resume hub's session tokens are signed with, so a test mints
+/// one as a launch does.
+const RESUME_SDK_TOKEN_KEY: [u8; 32] = [0x5c; 32];
+
 /// A single-user hub with BYO executors on SQLite (`continuations/launch`
 /// places only there).
 struct ResumeHub {
@@ -1330,6 +1334,8 @@ impl ResumeHub {
         config.platform.byo_executor_enabled = true;
         config.platform.executor_credential_key =
             ah_local_db::ExecutorCredentialKey::from_bytes(&RESUME_CREDENTIAL_KEY);
+        config.platform.sdk_token_key =
+            ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&RESUME_SDK_TOKEN_KEY);
         let deps = DefaultServerDependencies::new_read_only(config.clone()).await.expect("deps");
         let (state, mut abort_handles) = deps.into_state_with_abort_handles();
         let db = state.db.clone();
@@ -1798,5 +1804,1048 @@ fn an_executor_before_resume_credentials_is_sent_none() {
             "a credential grant was sealed for an executor that cannot redeem it".to_string()
         });
         findings.finish();
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Which sessions of the Manager's task are Manager sessions
+// (`ah_rest_server::admission::manager_session_contract`): the ones the
+// server recorded as created by the Manager's launch, and no session that
+// joined the task afterwards. The Manager is launched through the production
+// path and the others are added through the public routes. A state only an
+// earlier server leaves, or one no route produces, is written to the database
+// directly; each such test says which.
+// ---------------------------------------------------------------------------
+
+/// Run `statement` (its `?` bound to `values`) on an in-process database.
+async fn execute(db: &ah_local_db::Database, statement: &str, values: &[&str]) -> u64 {
+    let mut query = sqlx::query(statement);
+    for value in values {
+        query = query.bind(value.to_string());
+    }
+    query
+        .execute(db.pool())
+        .await
+        .unwrap_or_else(|error| panic!("{statement}: {error}"))
+        .rows_affected()
+}
+
+/// The task `session` belongs to.
+async fn task_of(db: &ah_local_db::Database, session: &str) -> String {
+    sqlx::query_scalar("SELECT task_id FROM sessions WHERE id = ?")
+        .bind(session)
+        .fetch_one(db.pool())
+        .await
+        .unwrap_or_else(|error| panic!("the task of {session}: {error}"))
+}
+
+fn database_of(hub: &Hub) -> Arc<ah_local_db::Database> {
+    Arc::clone(&hub.harness.as_ref().expect("an in-process hub").db)
+}
+
+/// `POST /sessions` into `task`, with `extra` fields: the new session's id.
+async fn add_session(hub: &Hub, org: &str, task: &str, extra: Value) -> String {
+    let choice = manager_choice();
+    let mut request = json!({
+        "prompt": "a session added to the task",
+        "task_id": task,
+        "agent": {
+            "agent": { "software": choice.agent },
+            "model": choice.model.clone().unwrap_or_default(),
+        },
+    });
+    for (name, value) in extra.as_object().expect("an object of extra fields") {
+        request[name] = value.clone();
+    }
+    let (status, body) = hub.post(org, "/sessions", &request).await;
+    assert!(
+        (200..300).contains(&status),
+        "the added session was refused ({status}): {body}"
+    );
+    body["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a session id: {body}"))
+        .to_string()
+}
+
+/// A snapshot of `session`'s workspace: its id.
+async fn snapshot_of(hub: &Hub, org: &str, session: &str) -> String {
+    let (status, snapshot) = hub.post(org, "/snapshots", &json!({ "sessionId": session })).await;
+    assert_eq!(status, 201, "snapshot {session}: {snapshot}");
+    snapshot["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a snapshot id: {snapshot}"))
+        .to_string()
+}
+
+/// A person's branch of `session`, from a snapshot of its workspace: the
+/// child's id.
+async fn branch_of(hub: &Hub, org: &str, session: &str) -> String {
+    let snapshot = snapshot_of(hub, org, session).await;
+    let (status, branch) = hub
+        .post(
+            org,
+            &format!("/sessions/{session}/branch"),
+            &json!({
+                "snapshotId": snapshot,
+                "name": "a-persons-branch",
+                "injectedMessage": "try the other approach",
+            }),
+        )
+        .await;
+    assert_eq!(status, 201, "branch {session}: {branch}");
+    branch["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the branch's session id: {branch}"))
+        .to_string()
+}
+
+/// Every way a session joins the task of `manager` after its launch: named by
+/// its task id, with the Manager as its parent too, and as a person's branch
+/// of the Manager's session. Each is in the Manager's task (asserted), so only
+/// the record tells it from the Manager.
+async fn sessions_added_to(hub: &Hub, org: &str, manager: &str) -> Vec<(&'static str, String)> {
+    let db = database_of(hub);
+    let task = task_of(&db, manager).await;
+    let added = vec![
+        (
+            "a session added by task id",
+            add_session(hub, org, &task, json!({})).await,
+        ),
+        (
+            "a session added with the Manager as its parent",
+            add_session(
+                hub,
+                org,
+                &task,
+                json!({ "parentSessionId": manager, "parentSessionIds": [manager] }),
+            )
+            .await,
+        ),
+        (
+            "a person's branch of the Manager's session",
+            branch_of(hub, org, manager).await,
+        ),
+    ];
+    for (what, session) in &added {
+        assert_eq!(
+            task_of(&db, session).await,
+            task,
+            "vacuity: {what} is in the Manager's task"
+        );
+    }
+    added
+}
+
+/// The names in the environment a launch of `session` would give its agent.
+async fn credential_names(hub: &Hub, org: &str, session: &str) -> Vec<String> {
+    executor_of(hub)
+        .manager_credential_env_for_test(org, session)
+        .await
+        .unwrap_or_else(|error| panic!("the environment of {session}: {error}"))
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// A session that joined the Manager's task after its launch is launched
+/// without the Manager's credential, however it joined; the Manager's own
+/// session still gets it, on every launch.
+///
+/// Falsifying mutation: recognize a Manager session by its task's contract and
+/// the check of each added session fails.
+#[test]
+fn a_session_added_to_the_managers_task_gets_no_credential() {
+    run_large("manager-task-added-env", || async {
+        let mut findings = Findings::default();
+        let hub = Hub::start(HubSpec::new(Shape::MultiTenant)).await;
+        let manager = manager_session_of(&hub, ORG_A).await;
+        for (what, session) in Box::pin(sessions_added_to(&hub, ORG_A, &manager)).await {
+            let names = credential_names(&hub, ORG_A, &session).await;
+            findings.check(names.is_empty(), || {
+                format!("{what} is launched with {names:?}")
+            });
+        }
+        // Each call reads the record anew from an executor of its own, as the
+        // first launch, a relaunch and a launch after a restart do.
+        for launch in ["the first launch", "a relaunch"] {
+            let names = credential_names(&hub, ORG_A, &manager).await;
+            findings.check(names.iter().any(|name| name == MANAGER_JWT_ENV), || {
+                format!("{launch} of the Manager's own session holds {names:?}")
+            });
+        }
+        findings.finish();
+    });
+}
+
+/// `method path` with a session's own capability token: the status and body.
+async fn with_session_token(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    url: String,
+    token: &str,
+    body: Option<Value>,
+) -> (u16, String) {
+    let mut request = client
+        .request(method, &url)
+        .header("authorization", format!("AhSessionToken {token}"));
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let response = request.send().await.unwrap_or_else(|error| panic!("{url}: {error}"));
+    (
+        response.status().as_u16(),
+        response.text().await.unwrap_or_default(),
+    )
+}
+
+/// The own session token of a session that joined the Manager's task is
+/// refused (`403`, as no session of the Manager) where the Manager's
+/// conversations are listed, started, read and answered, and nothing is
+/// added to the conversation; the Manager's own token reads it.
+///
+/// Falsifying mutation: recognize a Manager session by its task's contract in
+/// `data_auth::manager_session` and every request is admitted.
+#[test]
+fn the_session_token_of_an_added_session_is_refused_on_the_managers_conversations() {
+    run_large("manager-task-added-token", || async {
+        let mut findings = Findings::default();
+        let hub = Hub::start(HubSpec::new(Shape::MultiTenant)).await;
+        let manager = manager_session_of(&hub, ORG_A).await;
+        let conversation = hub.start_conversation(ORG_A, "another question").await;
+        let one = format!("/manager/conversations/{conversation}");
+        let turns = format!("{one}/turns");
+        let issuer = Arc::clone(&hub.harness.as_ref().expect("an in-process hub").sdk_tokens);
+        let (_, before) = hub.get(ORG_A, &turns).await;
+        for (what, session) in Box::pin(sessions_added_to(&hub, ORG_A, &manager)).await {
+            let token = issuer.mint_session_capability_token(&session, &[]).expect("mint");
+            for (method, path, body) in [
+                (reqwest::Method::GET, "/manager/conversations", None),
+                (
+                    reqwest::Method::POST,
+                    "/manager/conversations",
+                    Some(json!({ "message": "a conversation of an added session" })),
+                ),
+                (reqwest::Method::GET, one.as_str(), None),
+                (reqwest::Method::GET, turns.as_str(), None),
+                (
+                    reqwest::Method::POST,
+                    turns.as_str(),
+                    Some(json!({ "text": "a turn of an added session" })),
+                ),
+            ] {
+                let (status, answer) =
+                    with_session_token(&hub.client, method.clone(), hub.url(path), &token, body)
+                        .await;
+                findings.check(
+                    status == 403 && answer.contains("is not a session of the workspace's Manager"),
+                    || format!("{what}: {method} {path} answers {status}: {answer}"),
+                );
+            }
+        }
+        let (_, after) = hub.get(ORG_A, &turns).await;
+        findings.check(
+            after["items"].as_array().map(Vec::len) == before["items"].as_array().map(Vec::len),
+            || format!("the conversation's turns changed: {before} became {after}"),
+        );
+        let token = issuer.mint_session_capability_token(&manager, &[]).expect("mint");
+        let (status, answer) = with_session_token(
+            &hub.client,
+            reqwest::Method::GET,
+            hub.url(&one),
+            &token,
+            None,
+        )
+        .await;
+        findings.check(status == 200, || {
+            format!("the Manager's own token answers {status}: {answer}")
+        });
+        findings.finish();
+    });
+}
+
+/// `POST path` with the SDK token of `task`: the id of the session it creates.
+async fn sdk_session(hub: &Hub, org: &str, task: &str, path: &str, body: &Value) -> String {
+    let token = hub
+        .harness
+        .as_ref()
+        .expect("an in-process hub")
+        .sdk_tokens
+        .mint_manager_token_for_tenant(task, Some(org))
+        .expect("mint the task's SDK token");
+    let response = hub
+        .client
+        .post(hub.url(path))
+        .header("authorization", format!("AhSdkToken {token}"))
+        .json(body)
+        .send()
+        .await
+        .unwrap_or_else(|error| panic!("POST {path}: {error}"));
+    let status = response.status().as_u16();
+    let answer: Value = response.json().await.unwrap_or(Value::Null);
+    assert_eq!(status, 201, "POST {path}: {answer}");
+    answer["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a session id: {answer}"))
+        .to_string()
+}
+
+/// A session created with the SDK token of the Manager's task is not a
+/// Manager session: a sub-session, whose own contract names the caller
+/// `sub-session`, and a branch, which has no contract of its own (both
+/// asserted). Neither is launched with the credential, and each one's own
+/// session token is refused on the Manager's conversations. The task graph
+/// and the operations create theirs as sub-sessions, by the same function.
+///
+/// Falsifying mutations: accept a session's own contract whatever its caller
+/// (the sub-session), or its task's contract (the branch).
+#[test]
+fn a_session_the_managers_task_creates_through_the_sdk_is_not_a_manager_session() {
+    run_large("manager-task-sdk", || async {
+        let mut findings = Findings::default();
+        let hub = Hub::start(HubSpec::new(Shape::MultiTenant)).await;
+        let db = database_of(&hub);
+        let manager = manager_session_of(&hub, ORG_A).await;
+        let task = task_of(&db, &manager).await;
+        let sub_session = sdk_session(
+            &hub,
+            ORG_A,
+            &task,
+            &format!("/tasks/{task}/sub-sessions"),
+            &json!({
+                "role": "implementation",
+                "prompt": "a part of the work",
+                "agent": "codex",
+                "parentSessionIds": [manager],
+            }),
+        )
+        .await;
+        let snapshot = snapshot_of(&hub, ORG_A, &manager).await;
+        let branch = sdk_session(
+            &hub,
+            ORG_A,
+            &task,
+            &format!("/sessions/{manager}/branch"),
+            &json!({
+                "snapshotId": snapshot,
+                "name": "a-reviewers-branch",
+                "injectedMessage": "review the change",
+                "role": "reviewer",
+                "agent": "codex",
+            }),
+        )
+        .await;
+        let issuer = Arc::clone(&hub.harness.as_ref().expect("an in-process hub").sdk_tokens);
+        for (what, session, own_contract) in [
+            ("the sub-session", &sub_session, Some("sub-session")),
+            ("the SDK's branch", &branch, None),
+        ] {
+            assert_eq!(task_of(&db, session).await, task, "vacuity: {what}'s task");
+            let kind: Option<String> = sqlx::query_scalar(
+                "SELECT caller_kind FROM execution_contracts WHERE session_id = ?",
+            )
+            .bind(session)
+            .fetch_optional(db.pool())
+            .await
+            .expect("read the session's own contract");
+            assert_eq!(kind.as_deref(), own_contract, "vacuity: {what}'s contract");
+            let names = credential_names(&hub, ORG_A, session).await;
+            findings.check(names.is_empty(), || {
+                format!("{what} is launched with {names:?}")
+            });
+            let token = issuer.mint_session_capability_token(session, &[]).expect("mint");
+            let (status, answer) = with_session_token(
+                &hub.client,
+                reqwest::Method::GET,
+                hub.url("/manager/conversations"),
+                &token,
+                None,
+            )
+            .await;
+            findings.check(
+                status == 403 && answer.contains("is not a session of the workspace's Manager"),
+                || format!("{what}'s own token answers {status}: {answer}"),
+            );
+        }
+        findings.finish();
+    });
+}
+
+/// The consent check takes no session that joined the Manager's task for the
+/// Manager: an act with a credential that names one is refused because its
+/// session is not a Manager session, before the target's consent is looked at.
+/// The same act of the Manager's own is refused for the missing consent. The
+/// credential is minted here as the server mints one; no launch gives an added
+/// session any.
+///
+/// Falsifying mutation: recognize a Manager session by its task's contract in
+/// `data_auth::manager_session` and the refusal names the consent instead.
+#[test]
+fn a_credential_naming_an_added_session_is_not_the_managers() {
+    run_large("manager-task-added-consent", || async {
+        let mut findings = Findings::default();
+        let hub = Hub::start(HubSpec::new(Shape::MultiTenant)).await;
+        let manager = manager_session_of(&hub, ORG_A).await;
+        let worker = worker_session(&hub, ORG_A).await;
+        let mut callers = Box::pin(sessions_added_to(&hub, ORG_A, &manager)).await;
+        callers.push(("the Manager's own session", manager.clone()));
+        for (what, session) in callers {
+            let token = mint_manager_jwt_with(
+                hub.server_config.as_ref().expect("the hub's configuration"),
+                &owner_of(ORG_A),
+                &TenantContext::new(TenantId::new(ORG_A).unwrap()),
+                &session,
+                Duration::from_secs(600),
+            )
+            .expect("mint a credential");
+            let response = hub
+                .client
+                .post(hub.url(&format!("/sessions/{worker}/prompt")))
+                .bearer_auth(&token)
+                .json(&json!({ "prompt": "please continue" }))
+                .send()
+                .await
+                .expect("the prompt route answers");
+            let status = response.status().as_u16();
+            let answer = response.text().await.unwrap_or_default();
+            let expected = if session == manager {
+                "has not given the Manager its consent"
+            } else {
+                "which is not a Manager session of this server"
+            };
+            findings.check(status == 403 && answer.contains(expected), || {
+                format!("{what}: {status}, expected a 403 saying {expected:?}: {answer}")
+            });
+        }
+        findings.finish();
+    });
+}
+
+/// Write `session` (none: the task `task` itself) a contract that is a copy of
+/// `from`'s, for the launch caller `kind`: a state no route produces.
+async fn copy_contract(
+    db: &ah_local_db::Database,
+    from: &str,
+    session: Option<&str>,
+    task: &str,
+    kind: &str,
+) {
+    let written = sqlx::query(
+        "INSERT INTO execution_contracts \
+           (org_id, contract_id, team_key, digest, document, origins, caller_kind, caller_ref, \
+            task_id, session_id, request_digest, principal, scope_workspace, created_at) \
+         SELECT org_id, ?, team_key, digest, document, origins, ?, caller_ref, ?, ?, ?, \
+                principal, scope_workspace, created_at \
+           FROM execution_contracts WHERE session_id = ?",
+    )
+    .bind(format!("ctr_{}", uuid::Uuid::new_v4().simple()))
+    .bind(kind.to_string())
+    .bind(task.to_string())
+    .bind(session.map(str::to_string))
+    // As a launch that records its sessions stores one.
+    .bind(session.is_none().then(|| format!("sha256:{}", "0".repeat(64))))
+    .bind(from.to_string())
+    .execute(db.pool())
+    .await
+    .expect("copy a contract")
+    .rows_affected();
+    assert_eq!(written, 1, "vacuity: {from} has a contract to copy");
+}
+
+/// What the record must say. A Manager's launch leaves its session a contract
+/// of its own that names the launch caller `manager` and the launch's task,
+/// and marks the task as one whose sessions are recorded. A session's own
+/// contract for another caller, or one that names another task, does not make
+/// it a Manager session, in the Manager's task or not. Those two are written
+/// to the database directly: no route gives a session either.
+///
+/// Falsifying mutations: accept a session's own contract whatever its caller;
+/// accept one of another task; store no request digest for a Manager's launch.
+#[test]
+fn only_a_record_of_the_managers_launch_of_its_own_task_counts() {
+    run_large("manager-session-record", || async {
+        let mut findings = Findings::default();
+        let hub = Hub::start(HubSpec::new(Shape::MultiTenant)).await;
+        let db = database_of(&hub);
+        let manager = manager_session_of(&hub, ORG_A).await;
+        let task = task_of(&db, &manager).await;
+        let recorded: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM execution_contracts \
+             WHERE session_id = ? AND task_id = ? AND caller_kind = 'manager'",
+        )
+        .bind(&manager)
+        .bind(&task)
+        .fetch_one(db.pool())
+        .await
+        .expect("count the Manager's records");
+        findings.check(recorded == 1, || {
+            format!("the Manager's launch left its session {recorded} records")
+        });
+        let marked: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM execution_contracts \
+             WHERE task_id = ? AND session_id IS NULL AND request_digest IS NOT NULL",
+        )
+        .bind(&task)
+        .fetch_one(db.pool())
+        .await
+        .expect("count the task's contract");
+        findings.check(marked == 1, || {
+            "the Manager's task is not marked as one whose sessions are recorded".to_string()
+        });
+
+        let other_caller = add_session(&hub, ORG_A, &task, json!({})).await;
+        copy_contract(&db, &manager, Some(&other_caller), &task, "sub-session").await;
+        let names = credential_names(&hub, ORG_A, &other_caller).await;
+        findings.check(names.is_empty(), || {
+            format!("a session recorded for the caller `sub-session` is launched with {names:?}")
+        });
+
+        let worker = worker_session(&hub, ORG_A).await;
+        copy_contract(&db, &manager, Some(&worker), &task, "manager").await;
+        let names = credential_names(&hub, ORG_A, &worker).await;
+        findings.check(names.is_empty(), || {
+            format!("a session whose record names another task is launched with {names:?}")
+        });
+        findings.finish();
+    });
+}
+
+/// Leave `task` and its session `manager` as a server from before the records
+/// left them: no record of the session, no digest of the launch's request.
+async fn before_the_records(db: &ah_local_db::Database, task: &str, manager: &str) {
+    for trigger in [
+        "execution_contracts_no_update",
+        "execution_contracts_no_delete",
+    ] {
+        // An earlier call may have dropped it.
+        execute(db, &format!("DROP TRIGGER IF EXISTS {trigger}"), &[]).await;
+    }
+    execute(
+        db,
+        "DELETE FROM execution_contracts WHERE session_id = ?",
+        &[manager],
+    )
+    .await;
+    let unmarked = execute(
+        db,
+        "UPDATE execution_contracts SET request_digest = NULL \
+         WHERE task_id = ? AND session_id IS NULL AND caller_kind = 'manager'",
+        &[task],
+    )
+    .await;
+    assert_eq!(unmarked, 1, "vacuity: the Manager's task has a contract");
+}
+
+/// A single-user hub whose organization's owner signs in with a JWT, which
+/// the Manager's credential needs.
+async fn single_user_hub() -> Hub {
+    Hub::start(HubSpec {
+        single_user_jwt: true,
+        ..HubSpec::new(Shape::SingleUser)
+    })
+    .await
+}
+
+/// Store what the database recorded of `session` as its placement on an
+/// executor, now, and nothing else: the times of its events are removed.
+async fn recorded_by_its_placement_alone(db: &ah_local_db::Database, org: &str, session: &str) {
+    execute(
+        db,
+        "DELETE FROM session_events WHERE session_id = ?",
+        &[session],
+    )
+    .await;
+    let now = chrono::Utc::now().to_rfc3339();
+    execute(
+        db,
+        "INSERT INTO hosted_executor_assignments \
+           (session_id, org_id, executor_id, executor_session_id, command_id, request_payload, \
+            assigned_at, updated_at) \
+         VALUES (?, ?, 'an-executor', 'its-session', ?, '{}', ?, ?)",
+        &[session, org, &format!("command-of-{session}"), &now, &now],
+    )
+    .await;
+}
+
+/// On a single-user server a Manager launched before the server recorded its
+/// sessions stays one after an upgrade, and nothing else becomes one:
+///
+/// * the task's first session, seen as the launch was admitted, is the
+///   Manager's, whether its first event or its placement on an executor (a
+///   single-user server can place its Manager) shows when it was stored; a
+///   session added since is not;
+/// * an ordinary task's session, first of its task too, is not;
+/// * a task marked as recording its sessions is judged by the records alone,
+///   so a launch that stopped before writing one leaves no Manager session;
+/// * when the Manager's session is gone, the added session that is then the
+///   first is still not the Manager's: the database first saw it long after
+///   the launch.
+///
+/// The earlier server's rows, the placement, the removed session and the
+/// passage of time are written to the database directly.
+///
+/// Falsifying mutations, one for each condition: skip the caller, the digest,
+/// the first-session or the time check, or do not read the placement.
+#[test]
+fn a_manager_launched_before_the_records_stays_one_on_a_single_user_server() {
+    run_large("manager-session-upgrade", || async {
+        let mut findings = Findings::default();
+        let hub = single_user_hub().await;
+        let org = default_org();
+        let db = database_of(&hub);
+        let manager = manager_session_of(&hub, org).await;
+        let task = task_of(&db, &manager).await;
+        let added = add_session(&hub, org, &task, json!({})).await;
+        let ordinary = worker_session(&hub, org).await;
+        before_the_records(&db, &task, &manager).await;
+
+        let names = credential_names(&hub, org, &manager).await;
+        findings.check(names.iter().any(|name| name == MANAGER_JWT_ENV), || {
+            format!("the Manager from before the records is launched with {names:?}")
+        });
+        for (what, session) in [
+            ("a session added to that Manager's task", &added),
+            ("an ordinary task's session", &ordinary),
+        ] {
+            let names = credential_names(&hub, org, session).await;
+            findings.check(names.is_empty(), || {
+                format!("{what} is launched with {names:?}")
+            });
+        }
+
+        // The same rows, in a task whose launch records its sessions.
+        let task_contract = "WHERE task_id = ? AND session_id IS NULL";
+        execute(
+            &db,
+            &format!("UPDATE execution_contracts SET request_digest = 'sha256:0' {task_contract}"),
+            &[&task],
+        )
+        .await;
+        let names = credential_names(&hub, org, &manager).await;
+        findings.check(names.is_empty(), || {
+            format!("an unrecorded session of a recording launch is launched with {names:?}")
+        });
+
+        // The earlier task again, its Manager placed on an executor.
+        execute(
+            &db,
+            &format!("UPDATE execution_contracts SET request_digest = NULL {task_contract}"),
+            &[&task],
+        )
+        .await;
+        recorded_by_its_placement_alone(&db, org, &manager).await;
+        let names = credential_names(&hub, org, &manager).await;
+        findings.check(names.iter().any(|name| name == MANAGER_JWT_ENV), || {
+            format!("the placed Manager from before the records is launched with {names:?}")
+        });
+
+        // Launched an hour before the added session was first seen, its own
+        // session gone.
+        let hour_ago = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        execute(
+            &db,
+            &format!("UPDATE execution_contracts SET created_at = ? {task_contract}"),
+            &[&hour_ago, &task],
+        )
+        .await;
+        execute(
+            &db,
+            "DELETE FROM task_launch_params WHERE session_id = ?",
+            &[&manager],
+        )
+        .await;
+        execute(
+            &db,
+            "INSERT INTO session_events (session_id, seq, kind, payload, created_at) \
+             SELECT ?, COALESCE(MAX(seq), 0) + 1, 'status', '{}', ? \
+               FROM session_events WHERE session_id = ?",
+            &[&added, &chrono::Utc::now().to_rfc3339(), &added],
+        )
+        .await;
+        let names = credential_names(&hub, org, &added).await;
+        findings.check(names.is_empty(), || {
+            format!("the first session left, added an hour later, is launched with {names:?}")
+        });
+        findings.finish();
+    });
+}
+
+/// The twin on a multi-tenant server: the same rows make no session a Manager
+/// session. Its credential, and what its own session token opens, come back
+/// with the Manager's next launch.
+///
+/// Falsifying mutation: apply the rule for earlier launches whatever the
+/// deployment mode and the Manager is launched with `AH_JWT`.
+#[test]
+fn a_manager_launched_before_the_records_is_ordinary_on_a_multi_tenant_server() {
+    run_large("manager-session-upgrade-tenants", || async {
+        let mut findings = Findings::default();
+        let hub = Hub::start(HubSpec::new(Shape::MultiTenant)).await;
+        let db = database_of(&hub);
+        let manager = manager_session_of(&hub, ORG_A).await;
+        let task = task_of(&db, &manager).await;
+        let names = credential_names(&hub, ORG_A, &manager).await;
+        findings.check(names.iter().any(|name| name == MANAGER_JWT_ENV), || {
+            format!("vacuity: the recorded Manager is launched with {names:?}")
+        });
+        before_the_records(&db, &task, &manager).await;
+        let names = credential_names(&hub, ORG_A, &manager).await;
+        findings.check(names.is_empty(), || {
+            format!("the Manager from before the records is launched with {names:?}")
+        });
+        let token = hub
+            .harness
+            .as_ref()
+            .expect("an in-process hub")
+            .sdk_tokens
+            .mint_session_capability_token(&manager, &[])
+            .expect("mint");
+        let (status, answer) = with_session_token(
+            &hub.client,
+            reqwest::Method::GET,
+            hub.url("/manager/conversations"),
+            &token,
+            None,
+        )
+        .await;
+        findings.check(
+            status == 403 && answer.contains("is not a session of the workspace's Manager"),
+            || format!("its own token answers {status}: {answer}"),
+        );
+        findings.finish();
+    });
+}
+
+/// A session added to the Manager's task and placed on the same executor is
+/// dispatched without the Manager's credential; the Manager's own session
+/// beside it is dispatched with it. The hub is the hosted one on PostgreSQL.
+///
+/// Falsifying mutations: dispatch by the task's contract and the added session
+/// is delivered `AH_JWT`; record no placed session and the Manager's is not.
+#[test]
+fn a_session_added_to_the_managers_task_is_dispatched_without_its_credential() {
+    run_large("manager-task-added-remote", || async {
+        let mut findings = Findings::default();
+        let (hub, tenants, control) = hosted_pg_hub::start_with_control(1, true).await;
+        let tenant = &tenants[0];
+        let manager = remote_manager_session(&hub, tenant).await;
+        let task: String =
+            sqlx::query_scalar("SELECT CAST(task_id AS TEXT) FROM public.sessions WHERE id = $1")
+                .bind(&manager)
+                .fetch_one(&control.admin)
+                .await
+                .expect("the Manager's task");
+        let added = add_session(&hub, &tenant.org_id, &task, json!({})).await;
+        let delivered = delivered_by_session(&control, tenant, 2, DUE).await;
+        match delivered.get(&added) {
+            Some((_, env)) => findings.check(
+                value_of(env, MANAGER_JWT_ENV).is_none()
+                    && value_of(env, API_BASE_URL_ENV).is_none(),
+                || {
+                    format!(
+                        "the added session was delivered {:?}",
+                        env.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>()
+                    )
+                },
+            ),
+            None => findings.check(false, || {
+                format!("the added session {added} was never dispatched")
+            }),
+        }
+        findings.check(
+            delivered
+                .get(&manager)
+                .is_some_and(|(_, env)| value_of(env, MANAGER_JWT_ENV).is_some()),
+            || "the Manager's own session was delivered no credential".to_string(),
+        );
+        drop(control);
+        findings.finish();
+    });
+}
+
+/// A placed Manager session from before the records is dispatched again
+/// without the Manager's credential: a hosted server has many tenants, so the
+/// record alone decides, and the credential comes back at the next launch. The
+/// earlier server's rows are written by the database's owner.
+///
+/// Falsifying mutation: apply the rule for earlier launches whatever the
+/// deployment mode and the recovered dispatch carries `AH_JWT`.
+#[test]
+fn a_placed_manager_from_before_the_records_is_dispatched_no_credential() {
+    run_large("manager-session-upgrade-remote", || async {
+        let mut findings = Findings::default();
+        let (hub, tenants, mut control) = hosted_pg_hub::start_with_control(1, true).await;
+        let tenant = &tenants[0];
+        let manager = remote_manager_session(&hub, tenant).await;
+        let first_payload = queued_payload(&control, &manager).await;
+        for statement in [
+            "ALTER TABLE public.execution_contracts DISABLE TRIGGER USER".to_string(),
+            format!("DELETE FROM public.execution_contracts WHERE session_id = '{manager}'"),
+            "UPDATE public.execution_contracts SET request_digest = NULL \
+             WHERE caller_kind = 'manager'"
+                .to_string(),
+            "ALTER TABLE public.execution_contracts ENABLE TRIGGER USER".to_string(),
+        ] {
+            sqlx::query(&statement)
+                .execute(&control.admin)
+                .await
+                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        }
+        control.restart_fresh().await;
+        await_redispatch(&control, &manager, &first_payload).await;
+        let mut delivered = delivered_by_session(&control, tenant, 1, DUE).await;
+        let Some((_, env)) = delivered.remove(&manager) else {
+            panic!("the recovered Manager session {manager} never reached its executor");
+        };
+        findings.check(
+            value_of(&env, MANAGER_JWT_ENV).is_none() && value_of(&env, API_BASE_URL_ENV).is_none(),
+            || {
+                format!(
+                    "the recovered Manager session was delivered {:?}",
+                    env.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>()
+                )
+            },
+        );
+        drop(hub);
+        drop(control);
+        findings.finish();
+    });
+}
+
+/// A task the Manager's launch was admitted for, on the resume hub, with
+/// `manager` (an archived session bound to the Manager's launch contract) in
+/// it: the task's id. The hub launches no Manager of its own, so the task and
+/// its contract are written directly.
+async fn managers_task(hub: &ResumeHub, manager: &str) -> String {
+    let task = uuid::Uuid::new_v4().to_string();
+    ah_local_db::TaskStore::for_database(hub.db.as_ref(), &TenantContext::default())
+        .create(&ah_local_db::CreateTaskParams {
+            id: Some(ah_local_db::TaskId(task.clone())),
+            prompt: "the Manager's task".to_string(),
+            workspace_path: None,
+            created_by_user_id: None,
+        })
+        .await
+        .expect("create the Manager's task");
+    copy_contract(&hub.db, manager, None, &task, "manager").await;
+    move_into(hub, manager, &task).await;
+    task
+}
+
+/// Make `session` a session of `task`.
+async fn move_into(hub: &ResumeHub, session: &str, task: &str) {
+    let moved = execute(
+        &hub.db,
+        "UPDATE sessions SET task_id = ? WHERE id = ?",
+        &[task, session],
+    )
+    .await;
+    assert_eq!(moved, 1, "vacuity: {session} is a session of the hub");
+}
+
+/// The continuation of a session that was only added to the Manager's task is
+/// sent no credential, though its task's contract is the Manager's.
+///
+/// Falsifying mutation: test the source of a resume by its task's contract and
+/// the continuation is delivered `AH_JWT`.
+#[test]
+fn a_resumed_session_added_to_the_managers_task_gets_no_credential() {
+    run_large("manager-resume-added", || async {
+        let mut findings = Findings::default();
+        let hub = ResumeHub::start().await;
+        let manager = hub.archived_session("resume-manager-of-the-task").await;
+        ah_rest_server::test_harness::record_manager_launch(&hub.db, &manager, "evaluation")
+            .await
+            .expect("bind the Manager's session to its launch contract");
+        let task = managers_task(&hub, &manager).await;
+        let added = hub.archived_session("resume-added-to-the-task").await;
+        move_into(&hub, &added, &task).await;
+        let gateway = hub.enroll_executor("resume-executor", RESUME_WITH_CREDENTIALS).await;
+        hub.resume_on(&added, "resume-executor").await;
+        let (command_id, request) = hub.claim_resume(&gateway, "resume-executor").await;
+        findings.check(
+            request.get("credential_reference").is_none() && !hub.has_grant(&command_id).await,
+            || format!("the added session's continuation was sent a credential: {request}"),
+        );
+        findings.finish();
+    });
+}
+
+/// The approved resume of a Manager session is the one continuation that gets
+/// the credential, and its effect ends there: the token names the source, and
+/// the continuation is not a Manager session itself. Its own session token is
+/// refused on the Manager's conversation routes, and a continuation of it gets
+/// no credential. Each holds for a continuation without a task, as the route
+/// records it today, and for one recorded in the Manager's task, where the
+/// test puts it.
+///
+/// The last request is the control: with a Manager's record of its own, which
+/// no route gives a continuation, the same token is admitted.
+///
+/// Falsifying mutations: recognize a Manager session by its task's contract in
+/// `data_auth::manager_session` (the token is admitted), or test the source of
+/// a resume by it (the second continuation gets `AH_JWT`): both show in the
+/// Manager's task. Judge a continuation by the session it continues: both
+/// checks fail without a task too. Name the continuation in the resumed token.
+#[test]
+fn the_continuation_of_a_manager_session_is_not_one_itself() {
+    run_large("manager-resume-continuation", || async {
+        let mut findings = Findings::default();
+        for in_the_managers_task in [false, true] {
+            Box::pin(check_continuation(in_the_managers_task, &mut findings)).await;
+        }
+        findings.finish();
+    });
+}
+
+/// [`the_continuation_of_a_manager_session_is_not_one_itself`] for a
+/// continuation without a task, or recorded in the Manager's.
+async fn check_continuation(in_the_managers_task: bool, findings: &mut Findings) {
+    let place = if in_the_managers_task {
+        "in the Manager's task"
+    } else {
+        "without a task"
+    };
+    let hub = ResumeHub::start().await;
+    let source = hub.archived_session("resume-manager-source").await;
+    ah_rest_server::test_harness::record_manager_launch(&hub.db, &source, "evaluation")
+        .await
+        .expect("bind the source to the Manager's launch contract");
+    let task = managers_task(&hub, &source).await;
+    let gateway = hub.enroll_executor("resume-executor", RESUME_WITH_CREDENTIALS).await;
+    let continuation = hub.resume_on(&source, "resume-executor").await;
+    let (command_id, request) = hub.claim_resume(&gateway, "resume-executor").await;
+    let env = hub.redeem("resume-executor", &command_id, &request).await;
+    let named =
+        value_of(&env, MANAGER_JWT_ENV).map(|token| claims_of(token)["ah_manager_session"].clone());
+    findings.check(named == Some(json!(source)), || {
+        format!("{place}: the resumed Manager's token names {named:?}, not the source {source}")
+    });
+
+    if in_the_managers_task {
+        move_into(&hub, &continuation, &task).await;
+    }
+    let key = ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&RESUME_SDK_TOKEN_KEY)
+        .expect("the resume hub's SDK token key");
+    let token = ah_rest_server::sdk_auth::SdkTokenIssuer::from_key(&key)
+        .mint_session_capability_token(&continuation, &[])
+        .expect("mint the continuation's session token");
+    let conversations = format!("{}/api/v1/manager/conversations", hub.base);
+    for (method, body) in [
+        (reqwest::Method::GET, None),
+        (
+            reqwest::Method::POST,
+            Some(json!({ "message": "a conversation of the continuation" })),
+        ),
+    ] {
+        let (status, answer) = with_session_token(
+            &hub.client,
+            method.clone(),
+            conversations.clone(),
+            &token,
+            body,
+        )
+        .await;
+        findings.check(
+            status == 403 && answer.contains("is not a session of the workspace's Manager"),
+            || format!("{place}: the continuation's {method} answers {status}: {answer}"),
+        );
+    }
+
+    hub.resume_on(&continuation, "resume-executor").await;
+    let (command_id, request) = hub.claim_resume(&gateway, "resume-executor").await;
+    findings.check(
+        request.get("credential_reference").is_none() && !hub.has_grant(&command_id).await,
+        || format!("{place}: the continuation's own continuation was sent a credential: {request}"),
+    );
+
+    ah_rest_server::test_harness::record_manager_launch(&hub.db, &continuation, "evaluation")
+        .await
+        .expect("bind the continuation to a launch contract");
+    let (status, answer) = with_session_token(
+        &hub.client,
+        reqwest::Method::GET,
+        conversations,
+        &token,
+        None,
+    )
+    .await;
+    findings.check(!matches!(status, 401 | 403), || {
+        format!("{place}: the control: the token of a recorded session answers {status}: {answer}")
+    });
+}
+
+/// The sessions and executor commands of `hub`.
+async fn sessions_and_commands(hub: &Hub) -> (i64, i64) {
+    let db = database_of(hub);
+    let mut counts = Vec::new();
+    for table in ["sessions", "commands"] {
+        let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+            .fetch_one(db.pool())
+            .await
+            .unwrap_or_else(|error| panic!("count {table}: {error}"));
+        counts.push(count);
+    }
+    (counts[0], counts[1])
+}
+
+/// `POST /sessions/{session}/continuations/launch` as `role` of ORG_A, and
+/// whether it created a session or sent an executor anything.
+async fn continuation_as(hub: &Hub, session: &str, role: &str) -> (u16, String, bool) {
+    let before = sessions_and_commands(hub).await;
+    let response = hub
+        .client
+        .post(hub.url(&format!("/sessions/{session}/continuations/launch")))
+        .bearer_auth(bearer_as(ORG_A, &format!("a-{role}"), role))
+        .json(&json!({ "executor": "an-executor", "agent": "claude-code", "prompt": "go on" }))
+        .send()
+        .await
+        .expect("the continuation route answers");
+    let status = response.status().as_u16();
+    let answer = response.text().await.unwrap_or_default();
+    let created = sessions_and_commands(hub).await != before;
+    (status, answer, created)
+}
+
+/// The Manager's session belongs to the organization and to no team, so a
+/// plain member cannot name it on the continuation route of a multi-tenant
+/// server: the answer is the one for a session that does not exist, and
+/// nothing is created or sent. The member is a `viewer`, the platform's
+/// default organization role, without a workspace grant; a member whose grant
+/// gives a workspace role of operator or higher is not this case.
+///
+/// Falsifying mutation: let every organization role address an
+/// organization-level session and the answer is no longer `404`.
+#[test]
+fn a_viewer_without_a_grant_cannot_continue_the_managers_session() {
+    run_large("manager-continuation-viewer", || async {
+        let hub = Hub::start(HubSpec {
+            resolved_roles: true,
+            ..HubSpec::new(Shape::MultiTenant)
+        })
+        .await;
+        let manager = manager_session_of(&hub, ORG_A).await;
+        let (status, answer, created) = continuation_as(&hub, &manager, "viewer").await;
+        assert_eq!(status, 404, "a viewer's continuation: {answer}");
+        assert!(!created, "a refused continuation created something");
+    });
+}
+
+/// What the continuation route answers an organization operator for the
+/// Manager's session on a multi-tenant server now: the operator may address
+/// the session, and the server places no continuation there (`503`), so
+/// nothing is created or sent.
+#[test]
+fn the_continuation_route_answers_an_operator_that_it_places_none() {
+    run_large("manager-continuation-operator", || async {
+        let hub = Hub::start(HubSpec {
+            resolved_roles: true,
+            ..HubSpec::new(Shape::MultiTenant)
+        })
+        .await;
+        let manager = manager_session_of(&hub, ORG_A).await;
+        let (status, answer, created) = continuation_as(&hub, &manager, "operator").await;
+        assert_eq!(status, 503, "an operator's continuation: {answer}");
+        assert!(!created, "an unavailable continuation created something");
     });
 }

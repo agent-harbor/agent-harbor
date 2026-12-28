@@ -38,6 +38,7 @@
 //! it.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 
 use ah_config_types::execution_profiles::ExecutionProfileBody;
 use ah_config_types::sandbox_profiles::{EffectiveConfig, SandboxProfileCatalog};
@@ -64,7 +65,7 @@ use ah_rest_api_contract::{
     PinnedSandboxProfile, PreviewWorkspace,
 };
 
-use crate::config::{DbLayerSelectors, resolve_database_configuration};
+use crate::config::{DbLayerSelectors, DeploymentMode, resolve_database_configuration};
 use crate::error::{ServerError, ServerResult};
 use crate::state::AppState;
 
@@ -375,6 +376,9 @@ pub async fn by_idempotency_key(
 
 /// The contract a session launches under: its own (a child launch's), else
 /// its task's. `None` for a launch admitted before contracts existed.
+///
+/// This is how a session runs (its profile, limits and grants), not who it is:
+/// whether it is a Manager session is [`manager_session_contract`]'s answer.
 pub async fn contract_for_launch(
     db: &Database,
     org_id: &str,
@@ -394,6 +398,201 @@ pub async fn contract_for_launch(
     };
     let stored = read.await.map_err(|error| format!("read the execution contract: {error}"))?;
     stored.map(AdmittedContract::from_stored).transpose()
+}
+
+/// The contract that makes `session_id` a Manager session, or `None` when it
+/// is not one: the one test of "this is a Manager session" every user of the
+/// rule asks (a launch's credential and feed options, a dispatch, a resume,
+/// the Manager's routes and its consent).
+///
+/// A Manager session is one the server recorded as created by the launch it
+/// admitted for the launch caller `manager`: the session has its own
+/// contract of that caller kind ([`record_manager_sessions`]). Belonging to
+/// the Manager's task is not enough: the task's contract still governs how
+/// such a session runs ([`contract_for_launch`]), but a session added to the
+/// task later, by its task id, a parent, a branch or a continuation, has no
+/// record and is not a Manager session. Nothing a request carries is read.
+///
+/// `task_id` is the task the session's own row (or, before its row exists, the
+/// store's binding) names. A record of another task's launch is not this
+/// session's.
+///
+/// On a single-user server a Manager launched before the server wrote these
+/// records is recognized by what the database recorded then
+/// ([`launched_before_records`]). On a multi-tenant server
+/// (`deployment_mode`) the record alone decides: a session without one is an
+/// ordinary session until the Manager is launched again.
+pub async fn manager_session_contract(
+    db: &Database,
+    deployment_mode: DeploymentMode,
+    org_id: &str,
+    session_id: &str,
+    task_id: Option<&str>,
+) -> Result<Option<AdmittedContract>, String> {
+    let read = async {
+        let mut tx = db.begin_tenant_tx(org_id).await?;
+        let own = ExecutionContracts::for_session(tx.as_mut(), org_id, session_id).await?;
+        let stored = match (own, task_id) {
+            (Some(own), task_id) => is_manager_record(&own, task_id).then_some(own),
+            (None, Some(task_id)) if deployment_mode == DeploymentMode::SingleUser => {
+                launched_before_records(tx.as_mut(), org_id, session_id, task_id).await?
+            }
+            (None, _) => None,
+        };
+        tx.commit().await?;
+        Ok::<_, ah_local_db::Error>(stored)
+    };
+    let stored = read
+        .await
+        .map_err(|error| format!("read the session's Manager launch record: {error}"))?;
+    stored.map(AdmittedContract::from_stored).transpose()
+}
+
+/// Whether `own`, a session's own contract, records the session as one the
+/// Manager's launch created in the task the session belongs to.
+fn is_manager_record(own: &StoredContract, task_id: Option<&str>) -> bool {
+    own.caller_kind == LaunchCallerKind::Manager.as_str()
+        && own.task_id.as_deref().is_none_or(|recorded| task_id == Some(recorded))
+}
+
+/// The longest time between a Manager task's contract and the first record of
+/// the session its launch created, for a launch from before the server wrote
+/// the sessions' own records. The two are written by one request.
+const UNRECORDED_LAUNCH_SECS: i64 = 60;
+
+/// The contract of `task_id` when `session_id` is the session its Manager
+/// launch created before the server recorded such sessions by name, so a
+/// Manager that was running when a single-user server was upgraded stays one.
+///
+/// All of these hold, each read from what the database wrote itself:
+///
+/// * the task's contract was admitted for the launch caller `manager`;
+/// * it carries no request digest. Every Manager launch that also records its
+///   sessions stores one, so a task launched since is judged by the records
+///   alone, even when its launch stopped before writing them;
+/// * the session is the task's first ([`ExecutionContracts::first_session_of_task`]):
+///   a Manager launch creates one session, before anything can be added;
+/// * the database saw the session within [`UNRECORDED_LAUNCH_SECS`] of the
+///   contract, so a session added later does not become the Manager's when the
+///   first one is deleted.
+async fn launched_before_records(
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+    session_id: &str,
+    task_id: &str,
+) -> Result<Option<StoredContract>, ah_local_db::Error> {
+    let Some(contract) = ExecutionContracts::for_task(conn, org_id, task_id).await? else {
+        return Ok(None);
+    };
+    if contract.caller_kind != LaunchCallerKind::Manager.as_str() {
+        return Ok(None);
+    }
+    if contract.request_digest.is_some() {
+        return Ok(None);
+    }
+    let first = ExecutionContracts::first_session_of_task(conn, org_id, task_id).await?;
+    let Some(first) = first.filter(|first| first.session_id == session_id) else {
+        return Ok(None);
+    };
+    let with_the_launch = first
+        .recorded_at
+        .iter()
+        .any(|seen| recorded_with_launch(&contract.created_at, seen));
+    Ok(with_the_launch.then_some(contract))
+}
+
+/// Whether `seen` is at most [`UNRECORDED_LAUNCH_SECS`] after `admitted` (both
+/// RFC 3339, from the database's clock). A time that does not parse, or one
+/// before the admission, is not evidence.
+fn recorded_with_launch(admitted: &str, seen: &str) -> bool {
+    let (Ok(admitted), Ok(seen)) = (
+        chrono::DateTime::parse_from_rfc3339(admitted),
+        chrono::DateTime::parse_from_rfc3339(seen),
+    ) else {
+        return false;
+    };
+    let window = chrono::Duration::zero()..=chrono::Duration::seconds(UNRECORDED_LAUNCH_SECS);
+    window.contains(&seen.signed_duration_since(admitted))
+}
+
+/// Record each of `session_ids`, the sessions a launch is about to create in
+/// `task_id`, as Manager sessions when the task was admitted for the launch
+/// caller `manager`; any other task's sessions are left as they are.
+///
+/// The record is the session's own contract: the task's document, caller and
+/// principal under the session's id, in the table whose rows the database
+/// refuses to change or delete. Only the task launch calls this, with ids the
+/// server generated, before the sessions can be seen or started; no request
+/// names a session here. An error leaves the launch refused: a Manager
+/// session that ran without its record would be an ordinary one.
+///
+/// The task's contract is read in a transaction of its own (it never changes)
+/// and the records are written in one whose first access to a table is the
+/// insert, so on SQLite it waits for another writer instead of failing
+/// (`specs/State-Persistence.md` § "Concurrency and Locking").
+pub async fn record_manager_sessions(
+    db: &Database,
+    org_id: &str,
+    task_id: &str,
+    session_ids: &[String],
+) -> Result<(), String> {
+    let after_read = std::future::ready(());
+    record_manager_sessions_after(db, org_id, task_id, session_ids, after_read).await
+}
+
+/// [`record_manager_sessions`], awaiting `after_read` between the read of the
+/// contract and the write of the records: the moment another connection's
+/// commit must not matter, which a test fixes with it.
+pub(crate) async fn record_manager_sessions_after(
+    db: &Database,
+    org_id: &str,
+    task_id: &str,
+    session_ids: &[String],
+    after_read: impl Future<Output = ()>,
+) -> Result<(), String> {
+    let write = async {
+        let mut read = db.begin_tenant_tx(org_id).await?;
+        let contract = ExecutionContracts::for_task(read.as_mut(), org_id, task_id).await?;
+        read.commit().await?;
+        after_read.await;
+        let Some(launch) =
+            contract.filter(|contract| contract.caller_kind == LaunchCallerKind::Manager.as_str())
+        else {
+            return Ok(());
+        };
+        let mut tx = db.begin_tenant_tx(org_id).await?;
+        for session_id in session_ids {
+            let contract_id = format!("ctr_{}", uuid::Uuid::new_v4().simple());
+            let record = NewContract {
+                contract_id: &contract_id,
+                team_key: &launch.team_key,
+                digest: &launch.digest,
+                document: &launch.document,
+                origins: &launch.origins,
+                caller_kind: &launch.caller_kind,
+                caller_ref: launch.caller_ref.as_deref(),
+                task_id: Some(task_id),
+                session_id: Some(session_id),
+                parent_contract_id: None,
+                idempotency_key: None,
+                request_digest: None,
+                principal: launch.principal.as_deref(),
+                scope_workspace: launch.scope_workspace.as_deref(),
+                binding: launch.binding.as_deref(),
+            };
+            let outcome = ExecutionContracts::insert(tx.as_mut(), org_id, &record).await?;
+            if !matches!(outcome, ContractInsertOutcome::Inserted(_)) {
+                return Err(ah_local_db::Error::generic(format!(
+                    "session {session_id} already has an execution contract"
+                )));
+            }
+        }
+        tx.commit().await?;
+        Ok::<_, ah_local_db::Error>(())
+    };
+    write
+        .await
+        .map_err(|error| format!("record the Manager's sessions of task {task_id}: {error}"))
 }
 
 /// The task's own contract.
@@ -1761,11 +1960,17 @@ pub async fn admit_task_request(
     }
     let request_value = serde_json::to_value(request)
         .map_err(|error| ServerError::Internal(format!("encode the request: {error}")))?;
+    // A Manager launch stores its request's digest without a key too. It is
+    // never compared there; it marks a task whose launch records its sessions,
+    // which the rule for older launches never applies to
+    // ([`launched_before_records`]).
+    let digest_kept =
+        origin.idempotency_key.is_some() || origin.caller.kind == LaunchCallerKind::Manager;
     let spec = LaunchSpec {
         caller: origin.caller.clone(),
         subject: LaunchSubject::default(),
         idempotency_key: origin.idempotency_key.clone(),
-        request_digest: origin.idempotency_key.as_ref().map(|_| {
+        request_digest: digest_kept.then(|| {
             request_digest(&serde_json::json!({
                 "request": request_value,
                 "timeout": origin.schedule_timeout_secs,
