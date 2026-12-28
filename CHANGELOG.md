@@ -48,6 +48,22 @@ view of the same history going forward.
 - **Unsupported Linux sandbox settings are refused** with exit code 2, for
   example `debug = false` or `vm = false` under `[sandbox]`. Remove the
   setting; the session then runs without that restriction.
+- **A repository's configuration only tightens the sandbox.** This concerns
+  `.agents/config.toml` and `.agents/config.user.toml`. In a sandbox profile
+  of yours they can no longer loosen a setting or change `extends`. They can
+  no longer raise a limit or `tmpfs-size` above your value or the host's
+  default, set `kind` (except `local` for a disabled profile), `image` or
+  `vm-*`, or select a profile of kind `devcontainer` or `vm`. Such a launch is
+  refused, and the message names the key; only a
+  [security-critical key](specs/Configuration.md#security-critical-keys-and-the-monotonic-policy-floor)
+  such as `debug` is limited to your value without a refusal, as before. Set the value in your own
+  configuration file instead, as an `AH_SANDBOX_*` variable or with a flag; you
+  choose the profile with `[sandbox] profile`, `AH_SANDBOX_PROFILE` or
+  `--sandbox-profile`. A repository can still select any profile of kind
+  `local`, also a wide one that you have defined, unless you or your
+  administrator select one. To keep it from choosing, set `[sandbox] profile`
+  in your own configuration file. See
+  [Sandbox Profile Catalog](specs/Sandboxing/Sandbox-Profile-Catalog.md#resolution).
 - **Cursor asks before it starts an MCP server.** To approve them all for a
   session, pass `--approve-mcps` to the agent after `--`.
 - **The server refuses requests from web pages of other origins** that change

@@ -6591,7 +6591,10 @@ layers (as the `sandbox-profiles` fragment). `sandbox.profile` selects one; the
 `[sandbox]` section becomes per-invocation overrides applied under the profile's
 `overrides` policy. Where a trusted layer selects a profile, an
 untrusted layer's selection does not replace it; otherwise an untrusted layer selects
-only profiles of kind `local`. It passes no other kind on through `extends`. The legacy `[[sandbox-profile]]` list is read as the keyed
+only profiles of kind `local`. It passes no other kind on through `extends`. So where
+no trusted layer selects a profile, a repository can select any profile of kind `local`,
+the built-in ones and those the user has defined, also a wide one; to keep it from
+choosing, set `[sandbox] profile` in the user file. The legacy `[[sandbox-profile]]` list is read as the keyed
 form with a deprecation warning. See
 [Sandbox Profile Catalog](Sandboxing/Sandbox-Profile-Catalog.md) and
 [Sandbox Spec](Sandboxing/Sandbox-Spec.md).
