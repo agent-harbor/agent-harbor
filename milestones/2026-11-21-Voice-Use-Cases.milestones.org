@@ -1019,6 +1019,39 @@
       threshold: checker exit 0. The verdict it recomputes is judged against the approved bars: memory growth ≤ 150 MB and a 4000-token context answering 3 of 3; corpus CER(graph) − CER(eager) ≤ 0.03 and garbled replies (CER > 0.25) ≤ eager's + 1; the operator's blind listening of 10 pairs finds no defect heard only in the graph clip; graph median and p10 RTF ≥ eager's, stalls ≤ eager's, median first audio ≤ eager's + 0.05 s, 40 of 40 replies complete, at graph median load1 ≥ 30 (otherwise pass_load_not_reached); approved 2026-11-27 by ZK (relayed by voice-mgr; vuc-integ-study-answers-2026-11-27.md)
       status: passing 2026-11-27 (checker exit 0, validity clean; the recomputed verdict is fail, on first audio +0.14 s and the 4000-token context 2 of 3, recorded as the finding)
 
+** VUC-B1: Bulgarian TTS bake-off (Voice-Backend-System.md)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VUC-D1
+   :complexity: medium
+   :manager: @voice-mgr
+   :END:
+
+   The Bulgarian test (2026-11-26) and the operator's call windows found the Bulgarian voice the
+   weakest part of the Bulgarian cascade. This milestone compares newer open TTS models that name
+   Bulgarian with the two voices the call demo offers (BgTTS-38M-V2 and Piper), by round-trip
+   intelligibility, speed on the executors and the operator's own listening. Requested 2026-11-30
+   by the operator (relayed by voice-mgr; =voice-mgr-to-vuc-2026-11-30-bg-tts-bakeoff.md=). Each
+   model's claims were checked against its own card first. Fish Audio Drama 3 runs as an unofficial
+   int4 quantization (=fishaudio/drama-3-int4=) on the operator's own SGLang-Omni server, in a window voice-mgr arranges. The audio
+   is copied to the desk device for his listening. Pre-registration approved 2026-12-01 by ZK
+   (relayed by voice-mgr). The winner can be configured as the TTS backend (Voice-Backend-System.md § Local TTS Backends);
+   the operator's choice goes in his dotfiles.
+
+*** Deliverables
+    - [x] The pre-registration (=PoC/voice-mode/bg-tts-bakeoff/preregistration.md=), approved 2026-12-01 by ZK before any candidate is fetched
+    - [x] The harness, its tests and =pins.json= (revisions and weight sha256), committed as the pre-registration commit aec6cd7875; its listening-sheet amendment 5abc9884e3 (approved 2026-12-03 by ZK) changes =preregistration.md=, which =bench.py= checks byte for byte, so a measured run names 5abc9884e3
+    - [ ] The measured run on the executors, under their gpu locks, voice-mgr warned before each window; results =PoC/voice-mode/bg-tts-bakeoff/results/=, with each model's licence
+    - [ ] Drama 3 rendered through the operator's int4 server, last, in voice-mgr's window
+    - [ ] The operator's blind listening session (sheet and clips copied to the desk device's =~/Documents/bg-tts-bakeoff-2026-12/=; played only in his session)
+    - [ ] His choice recorded: the configured TTS backend, described in his dotfiles
+
+*** Verification
+    - test_name: python3 PoC/voice-mode/bg-tts-bakeoff/check_bakeoff_results.py PoC/voice-mode/bg-tts-bakeoff/results/<date>-bg-tts-bakeoff.json
+      description: vuc_b1_bg_tts_bakeoff. The checker verifies the pre-registration commit, the weight hashes, and recomputes the summary (CER, WER, term recall, time to first audio, real-time factor, intervals) from the raw records
+      threshold: checker exit 0; no pass/fail bar on the figures (the operator chooses)
+      status: pending (no measured run yet)
+
 ** VUC-W1: Wake routing (Voice-Activation.md, Q-B5)
    :PROPERTIES:
    :status: planned
