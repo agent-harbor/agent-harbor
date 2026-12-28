@@ -11586,7 +11586,8 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   `usage.raw_provider_usage_json` at most 16 KiB; the record at most 32 KiB). A
   producer reduces a record to these bounds instead of losing it, and marks what it
   reduced ([LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1),
-  "Records within the hub's bounds"). The
+  "Records within the hub's bounds"). A body nested more than 127 levels deep
+  is not read: the whole batch is refused with `400` and no `code`. The
   proxy posts them when it verifies tokens with this server
   (`--token-verifier server:URL`)
   ([LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1)).

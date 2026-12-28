@@ -600,10 +600,10 @@
    :depends_on: M2j
    :END:
 
-   Follows M2j. Governing text: LLM-Request-Capture.md LRC-AREQ1, "Records within the hub's bounds", which this milestone extends first: the bounds include a nesting depth, and =ah_reduced= is always Agent Harbor's own marker.
+   Follows M2j. Governing text: LLM-Request-Capture.md LRC-AREQ1, "Records within the hub's bounds", which this milestone extends first: the bounds include a nesting depth ("Nesting"), and =ah_reduced= is always Agent Harbor's own marker ("The marker is always ours").
 
 *** Deliverables
-    - [ ] LRC-AREQ1 states both rules.
+    - [X] LRC-AREQ1 states both rules.
     - [ ] A member of the provider's usage object that is nested too deeply for a usage post is left out, and is counted and named in =ah_reduced= like one that is too large. The record keeps its counts and its price, and the other records of its batch arrive.
     - [ ] A provider's own member named =ah_reduced= is kept under another name, so a reader never takes it for the marker.
 

@@ -2954,12 +2954,14 @@ compaction delivers each record once, live.
       from there, because it cannot tell what else was lost. It never drops a
       record for its `seq`.
 - **Records within the hub's bounds**: a producer never emits a record the hub
-  refuses for its size. `ah_llm_usage::usage_event`, which builds the remote
+  refuses for its size or cannot read for its nesting.
+  `ah_llm_usage::usage_event`, which builds the remote
   proxy's, the local capture's and the transcript's records, brings each one
   under the bounds of `POST /api/v1/llm-proxy/usage`
   ([REST API § Remote LLM Proxy](REST-Service/API.md#remote-llm-proxy)). The
   proxy does the same to each item it reads from a backlog file. A record under
-  every bound is not changed.
+  every bound is not changed, except that a provider's own `ah_reduced` member
+  is renamed (below).
   - **The counts are always sent.** Every typed count is read from the
     provider's whole object before anything is left out, and no scalar count is
     ever dropped.
@@ -2973,12 +2975,27 @@ compaction delivers each record once, live.
     object that fits once the whitespace between its members is gone is whole,
     not reduced. Of a document around the usage object, only the usage object is
     kept.
+  - **Nesting** (112 levels). The hub's JSON parser reads at most 127 nested
+    levels, and a usage post puts 5 of them around the provider's object, so an
+    object of more than 122 levels makes the whole post unreadable. An object
+    nested more than 112 levels deep (a margin of 10) is reduced too: every
+    top-level member that makes it so is left out, whatever its size and even
+    if its name is one pricing reads (pricing reads only a text or a number).
+    The members left out are counted and named like the ones that are too
+    large.
   - **A reduced object says so.** It has the member `ah_reduced`, which an
     object as the provider sent it does not have (an object that kept every
     member has it when the record gave up `modalityDetails`): `original_bytes`
-    (the size of the provider's object), `omitted_count`, and `omitted` (the
+    (the size of the provider's object, after the renaming below),
+    `omitted_count`, and `omitted` (the
     names of the largest omitted members, at most 8, each cut to 64 bytes). A
     reader tells the two apart with `ah_llm_cost::raw_usage_reduction`.
+  - **The marker is always ours.** When a record is built, a provider's own
+    member named `ah_reduced`, of the usage object or of the document around
+    it, is renamed to `provider_ah_reduced`, with `provider_` put before it
+    again while that name is taken. Its value is kept, and the object's size
+    does not matter. A record that is already built, as one from a backlog
+    file is, is not renamed: there the member is the marker.
   - **The record** (32 KiB). A record still over the bound gives up, in this
     order and only as far as needed: separate `modalityDetails` entries of one
     phase and modality (added together), the rest of the provider's object
