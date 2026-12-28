@@ -198,6 +198,12 @@ def run(a) -> int:
     return 0
 
 
+def cost_labels(mode: str) -> dict:
+    """The candidate is the run's own, `c2`, because check_p1_results.py joins a
+    cost to its run by that name; the arm says which configuration was measured."""
+    return {"candidate": "c2", "arm": {"final": "F", "partials": "R"}[mode]}
+
+
 def cost(a) -> int:
     """C2's CPU seconds per audio second over all of U, one thread, final-only
     (C2-F's configuration) or with partials (C2-R's)."""
@@ -221,7 +227,7 @@ def cost(a) -> int:
     r1 = resource.getrusage(resource.RUSAGE_SELF)
     cpu = (r1.ru_utime - r0.ru_utime) + (r1.ru_stime - r0.ru_stime)
     rss_mb = r1.ru_maxrss / (1024 * 1024 if sys.platform == "darwin" else 1024)
-    print(json.dumps({"schema": "voice-apps.va-p1.cost.v1", "candidate": f"c2-{'R' if a.mode == 'partials' else 'F'}",
+    print(json.dumps({"schema": "voice-apps.va-p1.cost.v1", **cost_labels(a.mode),
                       "hardware": hardware(), "audio_secs": round(audio, 1), "cpu_secs": round(cpu, 1),
                       "pct_of_one_core": round(100 * cpu / audio, 1), "peak_rss_mb_bench_process": round(rss_mb, 1),
                       "load_start": load0, "load_end": b.host_load(),

@@ -166,6 +166,15 @@ def verdict(cand: str, res: dict, cost: dict | None) -> dict:
     return {"judged": True, "checks": checks, "viable": all(checks.values())}
 
 
+def cost_for(cand: str, rows: list[dict], costs: list[dict]) -> dict | None:
+    """The cost of the configuration the candidate's rows were made with. VA-P1a's
+    arm R marks its rows `hits_by: match`; every other run is arm F, and VA-P1's
+    cost records, written before there were arms, name none."""
+    arms = {"R" if r.get("hits_by") == "match" else "F" for r in rows if r["candidate"] == cand}
+    found = [c for c in costs if c["candidate"] == cand and {c.get("arm", "F")} == arms]
+    return found[-1] if found else None
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("runs", nargs="+", type=Path)
@@ -191,16 +200,17 @@ def main(argv: list[str] | None = None) -> int:
     align = None
     if a.align:
         align = {k: tuple(v) for k, v in json.loads(a.align.read_text())["words"].items()}
-    costs = {}
+    costs = []
     for c in a.cost:
         for line in c.read_text().splitlines():
             if line.strip():
-                rec = json.loads(line)
-                costs[rec["candidate"]] = rec
+                costs.append(json.loads(line))
     revised = tuple(i for rev in manifest.get("revisions", []) for i in rev.get("ids", []))
     scored = score(rows, align, u_secs, match=a.match, revised_u=revised)
-    report = {cand: {**res, "cost": costs.get(cand), "verdict": verdict(cand, res, costs.get(cand))}
-              for cand, res in scored.items()}
+    report = {}
+    for cand, res in scored.items():
+        cost = cost_for(cand, rows, costs)
+        report[cand] = {**res, "cost": cost, "verdict": verdict(cand, res, cost)}
     print(json.dumps({"thresholds": THRESHOLDS, "u_hours": round(u_secs / 3600, 3), "candidates": report},
                      ensure_ascii=False, indent=1))
     return 0
