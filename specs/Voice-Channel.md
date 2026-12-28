@@ -661,6 +661,14 @@ prototypes, with pre-fetched facts, findings were ready 2.3-3.9 s after the
 end of speech and heard 4.7-19.9 s after it, because they waited for the
 talker's own reply to end.
 
+☐ A finding belongs to the call, the responder's conversation and the question it
+answers, and it is delivered only into that conversation. When the conversation
+ends, its page navigates away or its provider account changes while a finding
+waits, the finding is dropped and shown on the call's page as not delivered. A
+finding for a question that the user has moved past is offered once and isn't
+spoken over the new question. Workspace facts reach a third-party responder only
+when the workspace's policy allows prompts to that provider. _Design choice, 2026-12-23._
+
 A finding is heard, not read. The assistant phrases it in plain words, saying what it means for the
 decision and why it matters rather than the identifiers behind it. It names a pull request or issue
 number, a commit hash or revision, a file name or path, a task, milestone or question id, a
