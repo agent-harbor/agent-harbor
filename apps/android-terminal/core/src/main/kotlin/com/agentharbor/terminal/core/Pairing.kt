@@ -273,7 +273,9 @@ class UrlConnectionHttp(private val timeoutMs: Int = 10_000) : HubHttp {
             if (body != null) {
                 c.doOutput = true
                 c.setRequestProperty("Content-Type", "application/json")
-                c.setFixedLengthStreamingMode(body.size)
+                // No streaming mode: in it, HttpURLConnection treats a 401 as an authentication
+                // retry it cannot make and drops the answer, so the `code` that says `not_paired`
+                // would never be read. The bodies are small; buffering them costs nothing.
                 c.outputStream.use { it.write(body) }
             }
             val status = c.responseCode

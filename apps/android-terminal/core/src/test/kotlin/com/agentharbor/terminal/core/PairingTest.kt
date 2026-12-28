@@ -439,4 +439,24 @@ class PairingClientTest {
         val e = assertFailsWith<PairingException> { c.start("z", EndpointSurface.phone(shared = true)) }
         assertEquals(PairingFailure.UNREACHABLE, e.failure)
     }
+
+    @Test
+    fun `the answer of a refused POST is read, so a 401 says why`() {
+        val server = HttpServer.create(InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0)
+        server.createContext("/") { ex ->
+            ex.requestBody.readBytes()
+            val b = "{\"error\":\"the key is not paired\",\"code\":\"not_paired\"}".toByteArray()
+            ex.sendResponseHeaders(401, b.size.toLong())
+            ex.responseBody.use { it.write(b) }
+        }
+        server.start()
+        try {
+            val r = UrlConnectionHttp(timeoutMs = 2_000)
+                .send("POST", "http://127.0.0.1:${server.address.port}/x", emptyList(), "{}".toByteArray())
+            assertEquals(401, r.status)
+            assertEquals(PairingFailure.UNPAIRED, refusalOf(r.status, r.body), r.body)
+        } finally {
+            server.stop(0)
+        }
+    }
 }
