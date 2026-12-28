@@ -265,9 +265,9 @@ _Approved 2026-12-27 by the principles council (q-20261224T134833-f7c9d9):_
   hub refuses a chunk that is not the next one of its segment, one over 5 s, and any chunk from an
   endpoint whose entry is not `listening = "vad-forward"`. It writes the chunks only into the
   endpoint's ring.
-  _Proposed 2026-12-25, pending approval:_ the ring holds at most the samples of 30 s, whatever the
+  _Approved 2026-12-27 by the principles council (q-20261224T134833-f7c9d9):_ the ring holds at most the samples of 30 s, whatever the
   `start` times say, and the hub drops audio 30 s after it received it, by its own clock, also from
-  an endpoint that fell silent. Starts move forward: a chunk that starts more than 10 ms before the
+  an endpoint that fell silent. _Proposed 2026-12-25, pending approval:_ starts move forward: a chunk that starts more than 10 ms before the
   end of the audio held is refused within its segment (`409`), and as the first chunk of a segment
   it means that the endpoint's clock went back, so the hub clears the ring and holds the new segment
   from there. An endpoint whose clock is corrected needs no reset: it loses at most the audio the
@@ -506,7 +506,7 @@ The steps of pairing, and how an endpoint's requests are signed afterwards:
 2. **It asks the hub.** It sends its device name, its public key, its [surface](#voice-endpoints)
    and a random 32-byte nonce. The hub answers with a pairing id, a nonce of its own and an expiry
    5 minutes later. At most 5 pairings from one source address wait on a hub at once; a sixth is
-   refused. _Proposed 2026-12-25, pending approval:_ the endpoint reaches the hub only as "The hub's
+   refused. _Approved 2026-12-27 by ZK (tui answer):_ the endpoint reaches the hub only as "The hub's
    certificate" below says, and it signs this request too, with the key it sends. A key that is
    already paired is answered with its endpoint id, so an endpoint that missed its confirmation
    goes on as paired. A signature that does not verify is refused in the same way for a paired key
@@ -527,7 +527,7 @@ The steps of pairing, and how an endpoint's requests are signed afterwards:
    request from an unknown key or one that was unpaired, with a timestamp more than 60 s from its
    clock, or with a nonce it has seen in that window. A WebSocket is signed at its upgrade.
 
-**The id that signs is the id in the path.** _Proposed 2026-12-25, pending approval._ The request
+**The id that signs is the id in the path.** _Approved 2026-12-27 by ZK (tui answer)._ The request
 of step 2, which has no id yet, signs as the key it sends: its `X-AH-Endpoint` carries that public
 key in base64url, the same value as the `publicKey` in its body, and any other value is
 `bad_signature`. A start is never `not_paired`: the hub holds nothing under a new key, and a new
@@ -535,7 +535,7 @@ device must still be able to start. An endpoint asks about its pairing
 (step 5) as the pairing id, before and after it is confirmed. Every other request it signs as its
 endpoint id, which it learns from that answer.
 
-**The hub's certificate.** _Proposed 2026-12-25, pending approval._ Every endpoint knows how to
+**The hub's certificate.** _Approved 2026-12-27 by ZK (tui answer)._ Every endpoint knows how to
 recognise its hub before its first request, so no other server can answer in the hub's place. The
 code of step 3 proves the endpoint to the hub, never the hub to the endpoint, so the code a person
 types is only as safe as this check: an endpoint that accepted another server would pair through it.
@@ -562,7 +562,7 @@ types is only as safe as this check: an endpoint that accepted another server wo
 - An endpoint reaches no hub over plain `http`, except one on its own loopback address. Only that
   link has no mark: `http://<loopback address>[:<port>]`.
 
-**Why a signed request was refused.** _Proposed 2026-12-25, pending approval._ The `401` names one
+**Why a signed request was refused.** _Approved 2026-12-27 by ZK (tui answer)._ The `401` names one
 of five reasons, as a `code` the endpoint can read. The hub checks in this order and answers the
 first that fails:
 
@@ -675,7 +675,7 @@ what the beat carries:
 - `notes`: the configuration keys the endpoint cannot honour, each `{ "key", "reason" }`
   ([Endpoint configuration](#endpoint-configuration)).
 
-_Proposed 2026-12-25, pending approval:_ a beat holds at most 32 notes; a note's `key` is at most 64
+_Approved 2026-12-27 by the principles council (q-20261224T134833-f7c9d9):_ a beat holds at most 32 notes; a note's `key` is at most 64
 bytes of UTF-8, and its `reason`, `cannotListen` and `lastSpotterHit` at most 512. The hub refuses a
 beat beyond these, and an endpoint shortens its own texts to fit, at a character boundary.
 
@@ -840,7 +840,7 @@ them too. So a terminal reads them at start and whenever a heartbeat's `configVe
 the one it holds, and applies them at once. Until it has read them it uses the defaults. An endpoint
 that is not a phone ignores them. Any endpoint ignores a field of this answer that it does not know,
 outside the entry, so a hub and its endpoints need not be updated together.
-_Proposed 2026-12-25, pending approval._
+_Approved 2026-12-27 by ZK (tui answer)._
 
 `receiver` and `tv` each hold `control`, the device's network-control protocol, and `host`. A key
 the endpoint cannot honour (`takeover = ["cec"]` with no CEC adapter, `duck` with no
@@ -853,7 +853,7 @@ the hub, so an endpoint asks for its own entry with a signed
 `configVersion` differs from the one it holds. The answer is `{ "configVersion", "entry" }`, the
 entry under the endpoint's device name with the file's own key names (`{}` when the file has none),
 and never another endpoint's. A file the hub cannot parse, or one with unknown keys, is answered
-with `422` and the code `config_unreadable` (_Proposed 2026-12-25_: the reason, which quotes the
+with `422` and the code `config_unreadable` (_Approved 2026-12-27 by the principles council (q-20261224T134833-f7c9d9)_: the reason, which quotes the
 file, goes to the hub's log only, never to the endpoint). The endpoint then keeps the entry it last
 read, and the registry shows the error. The endpoint parses the entry with the same strict rules,
 keeps it in memory only, and reports the keys it cannot honour in its heartbeat's `notes`.

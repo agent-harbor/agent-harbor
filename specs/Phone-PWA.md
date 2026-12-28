@@ -303,7 +303,7 @@ _Approved 2026-12-07 by ZK (mobile-pwa, Phone-PWA design from the plan)._
   ([Voice-Apps.md](Voice-Apps.md#voice-endpoints)), so the app tries its own restart before the
   operator is alerted.
 
-_Proposed 2026-12-25, pending approval._
+_Approved 2026-12-27 by ZK (tui answer)._
 
 - **Pairing on the phone.** A terminal is given its hub link
   ([Voice-Apps.md](Voice-Apps.md#pairing-and-signed-requests), "The hub's certificate") when it is

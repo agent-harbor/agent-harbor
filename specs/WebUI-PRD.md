@@ -3208,7 +3208,7 @@ when the request came over HTTPS; nginx on 443 is coming
 - _The client address._ The password throttle and the sign-in log
   (WSIGN-AREQ6) key on that client address, so browsers behind one proxy do
   not share a throttle bucket, and a client cannot choose its bucket.
-  _Proposed 2026-12-25, pending approval:_ it is also the "source address" by
+  _Approved 2026-12-27 by ZK (tui answer):_ it is also the "source address" by
   which the pairings that wait on a hub are limited
   ([Voice-Apps.md](Voice-Apps.md#pairing-and-signed-requests)).
 - The proxy configuration this expects is nginx's
@@ -4078,7 +4078,7 @@ approved 2026-11-30 by ZK (call-surfaces q5)._
 
 ### WCALL-AREQ11: Voice endpoints are paired and managed in Settings `[status:proposed]`
 
-☐ _Proposed (2026-12-25, pending approval):_ Settings → **Voice endpoints**, a tab of its own next
+☐ _Approved 2026-12-27 by ZK (tui answer):_ Settings → **Voice endpoints**, a tab of its own next
 to Calls, is the trusted-device screen of
 [Voice-Apps.md → Pairing and signed requests](Voice-Apps.md#pairing-and-signed-requests), step 4.
 It is shown only where the hub serves the endpoint routes (a self-hosted hub, never a hosted one).
