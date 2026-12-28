@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-23
   :observed_in: agent-harbor @ 4082e5b75c7 (origin/agents), =packaging/nfpm/agent-harbor.yaml=; the live =apt.agent-harbor.com= v0.6.17 =agent-harbor= (=Depends:= lists =chromium=); =ubuntu:24.04= and =debian:12= containers, 2026-11-21
   :area: =packaging/nfpm/agent-harbor.yaml= (=depends:=); =specs/Packaging.md= § System Dependencies
@@ -43,3 +43,24 @@
     =test_the_desktop_stack_is_soft_except_on_arch=). With recommends on, APT
     still installs the snap transitional package on Ubuntu 24.04; whether to
     recommend =chromium= there at all is not decided.
+
+* Resolution
+
+  Resolved by BPP-M2p.
+
+  - =chromium= is a soft dependency: =recommends:= in the =.deb= and =.rpm=,
+    hard only on Arch (53377797086;
+    =test_the_desktop_stack_is_soft_except_on_arch=). So
+    =apt-get install --no-install-recommends agent-harbor= installs no snap.
+  - Related left open whether to recommend =chromium= on Ubuntu at all.
+    Operator decision H3 (a), Zahary Karadjov, 2026-11-25: Ubuntu does not
+    recommend it, and Debian does. One =.deb= serves both, so it recommends
+    the versioned =chromium (>= 1)=, which only a real package or a versioned
+    Provides satisfies. Ubuntu 24.04's =chromium= is the unversioned Provides
+    of the snap transitional =chromium-browser=, so APT skips it there even
+    with recommends on (612ec03c1dd).
+  - =tests/nfpm_package_relations_test.py=
+    (=test_chromium_is_recommended_only_as_a_real_package_on_debian=,
+    =ChromiumRecommendsAptTest=) failed first: the static case read
+    =['chromium']=, and Ubuntu's install simulation installed
+    =chromium-browser= and =snapd=. Both pass since.

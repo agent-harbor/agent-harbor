@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-19
   :observed_in: agent-harbor @ 3e4f6aad817 (bg-packaging, which contains origin/agents 9abc4915f75; the cited lines read the same on both); yum.agent-harbor.com read anonymously 2026-11-19
   :area: =.github/workflows/release.yml= (=build-and-upload-repos=, steps "Download Electron Linux x64 packages" and "Download Electron Linux arm64 packages"); =electron-app/electron-builder.yml= (=deb.packageName=, =rpm.packageName=); =scripts/collect-electron-artifacts.sh=
@@ -122,3 +122,27 @@
   - =2026-11-19-the-release-never-checks-oq-in-the-packages-it-ships-and-never-installs-from-the-arch-and-alpine-repositories.org=
   - =2026-11-03-linux-electron-packages-map-both-architectures-cli-binaries-to-one-destination.org=
     (electron-builder's Linux packages).
+
+* Resolution
+
+  Resolved by BPP-M2p, with option (a) of Suggested direction step 3: the
+  operator chose one =agent-harbor= package on every platform (2026-11-21).
+
+  1. The guard: =scripts/check-repo-package-names.py= refuses a repository
+     input file whose package name no =packaging/nfpm/*.yaml= declares, and
+     two files of one name and architecture. =build-and-upload-repos= runs it
+     after =check-repo-package-versions.sh=. Its test,
+     =tests/release_repo_package_names_test.py=, failed first (42a78d93591).
+  2. The collision: =electron-builder.yml= builds only the Linux AppImage, and
+     =build-and-upload-repos= downloads no =electron-linux-*= package, so
+     electron-builder's =.deb= and =.rpm= are neither built nor repository
+     input (f4a403b132b). The nFPM =agent-harbor= carries the Electron app
+     itself (53377797086).
+  3. The checks of step 4: =verify-apt-repo.sh=, =verify-yum-repo.sh=,
+     =verify-arch-repo.sh= and =verify-alpine-repo.sh= require =/usr/bin/ah=
+     and =/usr/bin/oq= to belong to =agent-harbor= (=dpkg -S=, =rpm -qf=;
+     =scripts/lib/verify-installed-cli.sh=, becde4386d2).
+
+  The live repositories change with the first release built from these
+  commits (0.7.0). BPP-M2p's "release.yml dry run on agents" checks that
+  release's packages and repository installs before the tag.
