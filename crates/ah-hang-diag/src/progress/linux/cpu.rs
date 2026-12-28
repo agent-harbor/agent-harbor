@@ -142,7 +142,14 @@ impl CpuSampler {
     ///
     /// The comm field (field 2) can contain spaces and parentheses, so we
     /// extract it by finding the first '(' and last ')' in the line.
-    fn parse_stat_for_cpu(&self, content: &str, pid: u32) -> Result<CpuTimeSample, CpuSampleError> {
+    ///
+    /// It reads a thread's `/proc/[pid]/task/[tid]/stat` the same way, which
+    /// has the same layout and counts that thread only.
+    pub(crate) fn parse_stat_for_cpu(
+        &self,
+        content: &str,
+        pid: u32,
+    ) -> Result<CpuTimeSample, CpuSampleError> {
         // Find the comm field boundaries (it's enclosed in parentheses and can contain spaces)
         let close_paren = content.rfind(')').ok_or_else(|| {
             CpuSampleError::ParseError(format!(

@@ -218,7 +218,7 @@ fn render_ladder(out: &mut String, bundle: &HangEvidenceBundle) {
     if let Some(progress) = &bundle.progress {
         out.push_str(&format!(
             "  progress over {} ms ({} samples): score {:.2}, {}; {} ms CPU, {} system calls, {} \
-             bytes of file I/O, {} bytes of output\n",
+             bytes of file I/O, {}\n",
             progress.window_ms,
             progress.samples,
             progress.score,
@@ -226,7 +226,7 @@ fn render_ladder(out: &mut String, bundle: &HangEvidenceBundle) {
             progress.cpu_time_ms,
             progress.syscalls.map_or_else(|| "?".to_string(), |count| count.to_string()),
             progress.io_bytes,
-            progress.output_bytes
+            progress.describe_output()
         ));
     }
 }
@@ -465,6 +465,7 @@ mod tests {
             syscalls: Some(2),
             io_bytes: 0,
             output_bytes: 0,
+            output_unknown: false,
             window_ms: 1_700,
         });
         let mut root = ProcessInfo::new(4242);
@@ -569,6 +570,26 @@ mod tests {
             !detail.contains('\u{1b}'),
             "no escape sequence reaches the reader's terminal: {detail:?}"
         );
+    }
+
+    /// Progress evidence taken while the command's output was unknown (a
+    /// process of its tree stopped reporting) says so, never that the
+    /// command printed 0 bytes.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn unknown_output_is_rendered_as_unknown() {
+        let mut bundle = engine_bundle();
+        let concise = render_evidence(&bundle, false);
+        assert!(concise.contains("0 bytes of output"), "{concise}");
+        if let Some(progress) = bundle.progress.as_mut() {
+            progress.output_unknown = true;
+        }
+        let concise = render_evidence(&bundle, false);
+        assert!(
+            concise.contains("bytes of file I/O, output unknown"),
+            "{concise}"
+        );
+        assert!(!concise.contains("bytes of output"), "{concise}");
     }
 
     /// A file that is not an evidence bundle is refused, naming the path.

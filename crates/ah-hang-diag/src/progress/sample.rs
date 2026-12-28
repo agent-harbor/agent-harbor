@@ -74,6 +74,27 @@ pub struct ProgressSample {
     /// `None` indicates the metric is not available on this platform.
     pub syscall_count: Option<u64>,
 
+    /// Cumulative **busy calls** of the process, if the sampler can count
+    /// them: the system calls its units of execution made over intervals in
+    /// which the same unit also used at least 5% of a core
+    /// ([`crate::progress::busy`]). On Linux the unit is a thread and the
+    /// calls are its read and write calls (`syscr` + `syscw`); a process
+    /// that computes and writes counts although it never blocks.
+    ///
+    /// A rise shows the process computing and interacting with the kernel,
+    /// which a busy loop never does, and which a timer thread beside a
+    /// spinning one does not fake, since each unit is judged on its own. It
+    /// is not scored. It serves the rule for a tree whose output is unknown
+    /// (`specs/Agent-Anti-Halting.md`, "Output unknown"), where Linux's
+    /// [`Self::syscall_count`] is too coarse: it counts changes of the state
+    /// seen at each sample, and a process whose calls never block reads as
+    /// running every time, as a busy loop does.
+    ///
+    /// `None` when not available. The engine judges a process whose sampler
+    /// gives none but counts its system calls (macOS) per process instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy_calls: Option<u64>,
+
     /// Cumulative count of file operations (create, modify, delete).
     ///
     /// Tracked via filesystem monitoring or inotify on Linux.
@@ -111,6 +132,15 @@ pub struct ProgressSample {
     /// which is a strong indicator of forward progress.
     pub output_bytes: u64,
 
+    /// Whether the command's output is **unknown** at this sample: a process
+    /// of its tree stopped reporting while it goes on (`ReportsEnd`), so
+    /// [`Self::output_bytes`] no longer counts what it prints. Output then
+    /// leaves the score instead of reading as none
+    /// (`specs/Agent-Anti-Halting.md` § "Implementation:
+    /// `HangDiagnosticEngine`", "Output unknown").
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub output_unknown: bool,
+
     /// Hash of the current stack traces for stability detection.
     ///
     /// When the stack hash remains constant across multiple samples,
@@ -137,11 +167,13 @@ impl ProgressSample {
             timestamp: Instant::now(),
             cpu_time_us: 0,
             syscall_count: None,
+            busy_calls: None,
             file_changes_count: 0,
             io_bytes: 0,
             io_wait_us: None,
             network_bytes: 0,
             output_bytes: 0,
+            output_unknown: false,
             stack_hash: None,
             process_started_at: None,
         }
@@ -173,6 +205,10 @@ impl ProgressSample {
                 (Some(curr), Some(prev)) => Some(curr.saturating_sub(prev)),
                 _ => None,
             },
+            busy_calls: match (self.busy_calls, previous.busy_calls) {
+                (Some(curr), Some(prev)) => Some(curr.saturating_sub(prev)),
+                _ => None,
+            },
             file_changes_count: self.file_changes_count.saturating_sub(previous.file_changes_count),
             io_bytes: self.io_bytes.saturating_sub(previous.io_bytes),
             io_wait_us: match (self.io_wait_us, previous.io_wait_us) {
@@ -181,6 +217,9 @@ impl ProgressSample {
             },
             network_bytes: self.network_bytes.saturating_sub(previous.network_bytes),
             output_bytes: self.output_bytes.saturating_sub(previous.output_bytes),
+            // Whether the output is known is this sample's state: the bytes
+            // counted since the previous one still count either way.
+            output_unknown: self.output_unknown,
             // Stack hash is not a cumulative counter, so delta doesn't apply
             stack_hash: self.stack_hash,
             process_started_at: self.process_started_at,
@@ -286,6 +325,12 @@ impl ProgressSampleBuilder {
         self
     }
 
+    /// Sets the busy calls ([`ProgressSample::busy_calls`]).
+    pub fn busy_calls(mut self, value: Option<u64>) -> Self {
+        self.sample.busy_calls = value;
+        self
+    }
+
     /// Sets the file changes count.
     pub fn file_changes_count(mut self, value: u64) -> Self {
         self.sample.file_changes_count = value;
@@ -313,6 +358,12 @@ impl ProgressSampleBuilder {
     /// Sets the output bytes (stdout + stderr).
     pub fn output_bytes(mut self, value: u64) -> Self {
         self.sample.output_bytes = value;
+        self
+    }
+
+    /// Sets whether the output is unknown ([`ProgressSample::output_unknown`]).
+    pub fn output_unknown(mut self, value: bool) -> Self {
+        self.sample.output_unknown = value;
         self
     }
 
@@ -396,6 +447,18 @@ mod tests {
         assert_eq!(delta.cpu_time_us, 1500);
         assert_eq!(delta.syscall_count, Some(150));
         assert_eq!(delta.io_bytes, 3000);
+    }
+
+    /// Busy calls difference like the other counters, and a sample that
+    /// does not know them gives a delta that does not either. They are no
+    /// activity of their own: a sample with only them is zero activity.
+    #[test]
+    fn busy_calls_difference_and_are_not_activity_by_themselves() {
+        let prev = ProgressSample::builder().busy_calls(Some(40)).build();
+        let curr = ProgressSample::builder().busy_calls(Some(47)).build();
+        assert_eq!(curr.delta_from(&prev).busy_calls, Some(7));
+        assert_eq!(curr.delta_from(&ProgressSample::new()).busy_calls, None);
+        assert!(curr.delta_from(&prev).is_zero_activity());
     }
 
     #[test]

@@ -1,0 +1,73 @@
+#+TITLE: What the unknown-output state still gets wrong after a process's last report
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: agent-harbor agents, the change that reads output as unknown after a process's last report; found by reading the code, not reproduced
+  :area: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs (LiveCommands::reports_ended, adopt_silent_descendants, refresh_output_unknown), crates/ah-agents/src/command_trace_bridge/command_placement.rs (CommandPlacement::adopt_into), crates/ah-hang-diag/src/progress/linux/busy_threads.rs (BusyThreadSampler)
+  :END:
+
+* Observed
+
+  Six cases in which the state is kept, lost or counted wrongly. Each errs
+  in one direction and none is fixed by the change that introduced the state:
+
+  1. A healthy process that installs its filter and then executes another
+     image stays silent in the monitor's eyes until it prints or writes a
+     file itself. The new image loads its own shim and reports again, but a
+     =CommandStart= no longer ends the state (a =posix_spawn= parent's report
+     of the child's start can be stamped after the child's own record), so a
+     command whose exec'ed image never prints keeps unknown output for good.
+  2. The command a silent process belongs to is stored when it is first
+     placed and never resolved again. When the placement later moves the
+     process into another command (=adopt_into=, which folds processes
+     reported before their command's root), the stored key still names the
+     old one, or none.
+  3. A process adopted as silent (a forked child of a silent process) that
+     then sends a =ReportsEnd= of its own is recorded afresh by
+     =reports_ended=: the new entry has no command, and if neither its
+     =command_id= nor its =ppid= places it any more, the command it was
+     adopted into loses the state.
+  4. =BusyThreadSampler= keeps each process's busy-call total by pid. A
+     later process under a reused pid continues that total: the engine reads
+     no growth from it until it passes the old value, and a first sample of
+     the new process can read the old total as its own.
+  5. =LiveCommands::reported= is cleared whole when 4096 live processes are
+     remembered, so a reporting process below a silent one can then be
+     adopted as silent.
+  6. A vfork child's record that arrives before its parent is placed in a
+     monitored command drops the parent's mark for good: the parent rule
+     marks only a placed parent, and nothing tries again.
+
+* Expected
+
+  specs/Agent-Anti-Halting.md, "Output unknown" in the engine's progress
+  signals: a process's state ends when it reports again; the command a silent
+  process belongs to is kept until the state ends; busy calls are judged
+  per unit of execution and never carried from one process to another.
+
+* Evidence
+
+  - =live_anti_halting.rs=, the =LiveInput::Start= arm of =handle=: a start
+    ends no state, by design (case 1).
+  - =refresh_output_unknown= resolves only entries whose =command= is
+    =None= (case 2).
+  - =reports_ended= inserts a new =SilentProcess= with =command: None=
+    through =mark_silent=, which replaces an adopted entry with an older
+    mark (case 3).
+  - =busy_threads.rs=, =BusyThreadSampler::sample=: =tracked= is keyed by
+    pid alone, and =BusyCalls::advance= anchors units whose counters went
+    down but keeps the total (case 4).
+
+* Suggested direction
+
+  1. Compare the process's current executable with the record's =executable=
+     at each check: a different image means an exec, which reloads the shim.
+     That shows most execs; one into the same image stays unknown.
+  2. Resolve a stored key again when the placement reports an =adopt_into=
+     that names the process.
+  3. Keep the adopted entry's command when a record of the process's own
+     arrives, and move only its mark.
+  4. Key =tracked= by pid and start time, as the engine's tree sampling keys
+     its counters.

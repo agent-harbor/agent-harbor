@@ -20,6 +20,9 @@
 //!   file once across processes)
 //! - **File changes** (`files.rs`): File create/modify/delete via inotify
 //! - **Syscall rate** (`syscall.rs`): Syscall changes from `/proc/[pid]/syscall`
+//! - **Busy calls** (`busy_threads.rs`): each thread's read and write calls
+//!   over intervals in which it also used the CPU, from
+//!   `/proc/[pid]/task/[tid]/{stat,io}`
 //! - **Network bytes** (`network.rs`): Socket queue sizes from `/proc/[pid]/net/tcp*`
 //!
 //! # Graceful Degradation
@@ -50,6 +53,7 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
+pub mod busy_threads;
 pub mod cpu;
 pub mod files;
 pub mod io;
@@ -63,6 +67,7 @@ use files::{FileWatchError, FileWatcher};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+pub use busy_threads::BusyThreadSampler;
 pub use cpu::{CpuSampleError, CpuSampler, CpuTimeSample};
 pub use files::FileChangeStats;
 pub use io::{IoBytesSample, IoSampleError, IoSampler};
@@ -81,7 +86,8 @@ pub struct LinuxSamplerConfig {
     pub sample_cpu: bool,
     /// Whether to sample I/O bytes.
     pub sample_io: bool,
-    /// Whether to sample syscall activity.
+    /// Whether to sample syscall activity (and the busy calls,
+    /// [`ProgressSample::busy_calls`]).
     pub sample_syscalls: bool,
     /// Whether to sample network activity.
     pub sample_network: bool,
@@ -166,6 +172,7 @@ impl LinuxSamplerConfig {
 /// - I/O bytes (via `/proc/[pid]/io`)
 /// - File changes (via inotify)
 /// - Syscall activity (via `/proc/[pid]/syscall`)
+/// - Busy calls (via `/proc/[pid]/task/[tid]/{stat,io}`, see `busy_threads.rs`)
 /// - Network activity (via `/proc/[pid]/net/tcp*`)
 ///
 /// The sampler gracefully degrades when some sources are unavailable, returning
@@ -181,6 +188,8 @@ pub struct LinuxProgressSampler {
     io_wait_sampler: IoWaitSampler,
     /// Syscall activity sampler.
     syscall_sampler: SyscallSampler,
+    /// Busy-call sampler (read and write calls with CPU, per thread).
+    busy_sampler: BusyThreadSampler,
     /// Network bytes sampler.
     network_sampler: NetworkSampler,
     /// File watcher (optional, requires setup).
@@ -226,6 +235,7 @@ impl LinuxProgressSampler {
             tmpfs_writes: TmpfsWriteTracker::new(),
             io_wait_sampler: IoWaitSampler::new(),
             syscall_sampler: SyscallSampler::new(),
+            busy_sampler: BusyThreadSampler::new(),
             network_sampler: NetworkSampler::new(),
             file_watcher: Mutex::new(file_watcher),
             config,
@@ -367,6 +377,8 @@ impl ProgressSampler for LinuxProgressSampler {
                     // Graceful degradation
                 }
             }
+            // Advisory, like `io_wait_us`: `None` when unreadable.
+            builder = builder.busy_calls(self.busy_sampler.sample(pid));
         }
 
         // Sample network activity.

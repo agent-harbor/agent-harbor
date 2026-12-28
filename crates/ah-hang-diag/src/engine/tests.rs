@@ -1193,6 +1193,177 @@ fn test_engine_prompt_in_output_raises_interactive_confidence() {
     );
 }
 
+/// While the command's output is unknown (a process of its tree stopped
+/// reporting), the prompt in the output seen before corroborates nothing:
+/// it may no longer be the last thing printed. The bundle says why.
+#[test]
+fn test_engine_prompt_in_unknown_output_corroborates_nothing() {
+    let mut log = TestLog::new("test_engine_prompt_in_unknown_output_corroborates_nothing");
+    let backend = MockBackend::new().with_process(ROOT, 1, "npm").with_level(
+        ROOT,
+        DiagnosticLevel::L0,
+        finding(BlockedCategory::Interactive, 0.6),
+        Duration::ZERO,
+    );
+    let (engine, _) = build_engine(
+        backend,
+        EngineConfig::default().with_max_level(DiagnosticLevel::L0),
+    );
+    let (outcome, _) = run(
+        &engine,
+        &DiagnosisRequest::new(ROOT)
+            .with_progress_aware(false)
+            .with_recent_output("Resolving packages...\nOk to proceed? (y/n) ")
+            .with_output_unknown(Arc::new(AtomicBool::new(true))),
+    );
+    let bundle = outcome.expect("diagnosis").bundle;
+    log.line(format!("{bundle:#?}"));
+    assert!(
+        (bundle.classification.confidence - 0.6).abs() < 1e-6,
+        "{log}"
+    );
+    assert!(
+        !bundle.classification.evidence.iter().any(|line| line.contains("prompt")),
+        "{log}"
+    );
+    assert!(
+        bundle.degraded
+            && bundle
+                .degradation_reasons
+                .iter()
+                .any(|reason| reason.starts_with("output unknown")),
+        "{log}"
+    );
+}
+
+/// The state may begin after the last progress sample: here L0 raises the
+/// flag once its sample is taken. No sample saw it, and the prompt still
+/// corroborates nothing.
+#[test]
+fn test_engine_output_unknown_since_the_last_sample_corroborates_nothing() {
+    let mut log =
+        TestLog::new("test_engine_output_unknown_since_the_last_sample_corroborates_nothing");
+    let diagnose = |flag: Arc<AtomicBool>, raised: &Arc<AtomicBool>| {
+        let backend = MockBackend::new()
+            .with_process(ROOT, 1, "npm")
+            .with_level(
+                ROOT,
+                DiagnosticLevel::L0,
+                finding(BlockedCategory::Interactive, 0.6),
+                Duration::ZERO,
+            )
+            .with_flag_raised_at(ROOT, DiagnosticLevel::L0, Arc::clone(raised));
+        let (engine, _) = build_engine(
+            backend,
+            EngineConfig::default().with_max_level(DiagnosticLevel::L0),
+        );
+        let (outcome, _) = run(
+            &engine,
+            &DiagnosisRequest::new(ROOT)
+                .with_progress_aware(false)
+                .with_recent_output("Ok to proceed? (y/n) ")
+                .with_output_unknown(flag),
+        );
+        outcome.expect("diagnosis").bundle
+    };
+    let says_prompt = |bundle: &HangEvidenceBundle| {
+        bundle.classification.evidence.iter().any(|line| line.contains("prompt"))
+    };
+
+    // Raised while L0 runs: the request says unknown, no sample does.
+    let flag = Arc::new(AtomicBool::new(false));
+    let bundle = diagnose(Arc::clone(&flag), &flag);
+    log.line(format!("{bundle:#?}"));
+    assert!(flag.load(Ordering::Relaxed), "L0 raised the flag: {log}");
+    assert!(!says_prompt(&bundle), "{log}");
+    assert!(
+        (bundle.classification.confidence - 0.6).abs() < 1e-6,
+        "{log}"
+    );
+
+    // The control: another flag is raised, the output stays known, and the
+    // same prompt corroborates.
+    let bundle = diagnose(
+        Arc::new(AtomicBool::new(false)),
+        &Arc::new(AtomicBool::new(false)),
+    );
+    log.line(format!("{bundle:#?}"));
+    assert!(says_prompt(&bundle), "{log}");
+}
+
+/// Clears the caller's unknown-output flag at the tree's second progress
+/// sample: the state ends while the ladder runs.
+struct UnknownUntilSecondSample {
+    calls: AtomicU64,
+    flag: Arc<AtomicBool>,
+}
+
+impl crate::progress::ProgressSampler for UnknownUntilSecondSample {
+    fn sample(&self, _: u32) -> Result<ProgressSample, crate::progress::SamplerError> {
+        if self.calls.fetch_add(1, Ordering::Relaxed) == 1 {
+            self.flag.store(false, Ordering::Relaxed);
+        }
+        Ok(ProgressSample::builder().syscall_count(Some(10)).build())
+    }
+}
+
+/// The progress evidence, the degradation and the prompt rule give one
+/// answer about the output: unknown at a sample of the diagnosis or at its
+/// end. Here the state ends between the L0 and the L1 sample: both still
+/// say so, and the prompt printed before (the request's output, taken at
+/// the start) corroborates nothing at L1.
+#[test]
+fn test_engine_output_unknown_for_part_of_the_diagnosis_is_one_answer() {
+    let mut log =
+        TestLog::new("test_engine_output_unknown_for_part_of_the_diagnosis_is_one_answer");
+    let flag = Arc::new(AtomicBool::new(true));
+    let backend = MockBackend::new()
+        .with_process(ROOT, 1, "ssh")
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L1,
+            finding(BlockedCategory::Interactive, 0.6),
+            Duration::ZERO,
+        )
+        .with_progress_sampler(UnknownUntilSecondSample {
+            calls: AtomicU64::new(0),
+            flag: Arc::clone(&flag),
+        });
+    let (engine, _) = build_engine(
+        backend,
+        EngineConfig::default().with_max_level(DiagnosticLevel::L1),
+    );
+    let (outcome, _) = run(
+        &engine,
+        &DiagnosisRequest::new(ROOT)
+            .with_recent_output("Password: ")
+            .with_output_unknown(Arc::clone(&flag)),
+    );
+    let bundle = outcome.expect("diagnosis").bundle;
+    log.line(format!("{bundle:#?}"));
+    assert!(
+        !flag.load(Ordering::Relaxed),
+        "the state ended during the diagnosis: {log}"
+    );
+    assert!(
+        (bundle.classification.confidence - 0.6).abs() < 1e-6
+            && !bundle.classification.evidence.iter().any(|line| line.contains("prompt")),
+        "the prompt from before corroborates nothing: {log}"
+    );
+    assert!(
+        bundle.progress.as_ref().is_some_and(|progress| progress.output_unknown),
+        "{log}"
+    );
+    assert!(
+        bundle.degraded
+            && bundle
+                .degradation_reasons
+                .iter()
+                .any(|reason| reason.starts_with("output unknown")),
+        "{log}"
+    );
+}
+
 /// A command tree that uses `cpu_fraction` of one core and makes
 /// `syscalls_per_second`, read off the wall clock so that what the engine
 /// measures over its progress window does not depend on how long the levels
