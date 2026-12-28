@@ -831,6 +831,9 @@ How these are built (_amendment, M4 P3b, 2026-11-26_):
   the SDK's sub-session spawn uses: fields the session record does not keep
   (secret shielding, sudo) fall to the daemon's defaults rather than the
   parent's. A peer whose sandbox state cannot be attested is refused.
+  ☐ Planned (milestone M9m of the status-row plan): the caller's sandbox profile
+  can refuse a sandboxed peer this, or allow it more
+  ([SBP-AREQ8](Sandbox-Profiles.md#sbp-areq8-whether-a-sandboxed-agent-may-start-or-steer-sessions-is-a-permission-of-its-profile)).
 - **An older daemon** cannot decode the request and closes the connection.
   The CLI reaches the daemon with the launcher's strict auto-daemonization
   recipe, which already replaces a daemon of another build it may replace;

@@ -54,6 +54,7 @@ Known gaps in the Linux realization, stated here rather than left to be discover
 ## Authoritative Requirements
 
 Stated and confirmed by the developer on 2026-10-09 (SBP-AREQ1 to SBP-AREQ6); SBP-AREQ7 is the operator's decision of 2026-12-09.
+SBP-AREQ8 rests on that decision.
 
 ### SBP-AREQ1: Define a sandbox configuration once, reuse it by name
 
@@ -149,6 +150,191 @@ the user decides it once per profile instead of the product deciding it once
 for all. Observed: a session launched under a profile with
 `agent-harbor-ui = "allowed"` registers its viewer and receives a popup; the
 same session under a built-in profile is refused `not-authorized`, as before.
+
+### SBP-AREQ8: Whether a sandboxed agent may start or steer sessions is a permission of its profile
+
+The operator's decision of 2026-12-09 (quoted at SBP-AREQ7): what an agent may
+do with Agent Harbor is set in the named sandbox profiles the user maintains,
+strict for one role and freer for another, with reasonable defaults shipped.
+☐ Planned: milestone M9m of the status-row plan. The bullets marked _Design_
+are design decisions, reversible, each with its reason.
+
+- **Three profile fields** ([catalog](Sandboxing/Sandbox-Profile-Catalog.md#configuration-representation)):
+
+  | Field              | Values                                   | Default        |
+  | ------------------ | ---------------------------------------- | -------------- |
+  | `start-sessions`   | `refused` \| `sub-sessions` \| `allowed` | `sub-sessions` |
+  | `steer-sessions`   | `refused` \| `sub-sessions` \| `allowed` | `refused`      |
+  | `session-profiles` | names of sandbox profiles                | `[]`           |
+
+  _Design:_ starting and steering are separate fields, because a role can need
+  one without the other: a manager starts work and answers it, a reviewer may
+  start helpers and steer nobody.
+
+- **The role is the profile.** A launch gives an agent its role by the profile it
+  selects; there is no role field and no rule in code for a manager or an
+  implementer. The user writes, for example:
+
+  ```toml
+  [sandbox-profiles.manager]
+  extends = "local"
+  start-sessions = "allowed"
+  steer-sessions = "allowed"
+  session-profiles = ["implementer"]
+
+  [sandbox-profiles.implementer]
+  extends = "local"
+  start-sessions = "refused"
+  ```
+
+- **`start-sessions`.**
+  - `refused`: the sandbox starts no session through the daemon.
+  - `sub-sessions`: a sub-session under its own session's authority, as
+    [Agent Session Supervision, "Callers"](Agent-Session-Supervision.md#32-the-daemon-launches-supervised-sessions)
+    states: the parent's organization, sandbox, tool allow-list and model
+    provider, and nothing wider.
+  - `allowed`: also a session under a profile that `session-profiles` names, in
+    the parent's workspace or in a new working copy of the parent's repository.
+    Everything else stays as for a sub-session.
+    _Design:_ the profile is the one thing the user has decided about in
+    advance, by listing it. The organization, account, model provider and tool
+    allow-list are not in the list, so they stay the parent's; fetching another
+    repository would use the user's credentials, so it is not offered.
+    _Design:_ the daemon makes a new working copy only in a way that runs nothing
+    the repository brings (no hook, no filter), and otherwise refuses it, since
+    the daemon works outside the sandbox.
+- **`steer-sessions`.** Steering is sending a session a prompt, interrupting it or
+  ending it. It reaches only sessions of this host that run in the caller's own
+  sandbox settings or under a profile that `session-profiles` names.
+  - `refused`: none.
+  - `sub-sessions`: of those, the sessions this one started, and those they
+    started, as the daemon itself recorded when it launched them.
+  - `allowed`: any of those.
+    _Design:_ one list bounds both permissions. To steer a session is to act
+    with what that session may do, so it needs the same consent as to start one
+    like it. Every other session, an unsandboxed one included, is out of reach.
+- **What counts as a listed profile.** A name in `session-profiles` stands for the
+  profile as the user's trusted layers define it. A session that was launched
+  under that name with a contribution of an untrusted layer does not count, and
+  none is started so. The caller's own sandbox settings are the ones its launch
+  resolved, with every tightening of that launch, not its profile's name; the
+  session's record holds a digest of them, and two sessions run in the same
+  settings when the digests are equal.
+- **No session steers itself or one it comes from.** Under every value a process is
+  refused steering its own session and every session that one descends from, by
+  any parent its record names, one only a REST request named included.
+  _Design:_ input to a session counts as the person's, and an agent does not speak
+  for the person to itself, nor through a session it started. _Design:_ sessions
+  that do not descend from each other may prompt each other when both profiles
+  allow it, since managers of the same user may work together; each prompt names
+  its sender.
+- **A prompt says who sent it.** The steered session records the sending session
+  with the prompt. A session that takes no prompts answers as it does for the
+  user's own client.
+- **These fields give no right to answer a waiting item.** Who may answer a
+  question, a permission gate or a feedback request for a person is decided by the
+  Manager's mandate and by nothing here
+  ([the consent rule](Manager-Agent.md#the-consent-rule),
+  [Answering Policy](Agent-Question-Automation.md#answering-policy-the-mandates-category-set)).
+  A sandboxed Manager answers within its mandate's categories, by the mandate's
+  own path: the decision the server delivers, or `ah inbox answer`,
+  `ah inbox approve` and `ah session prompt` with the Manager's credential, where
+  its sandbox lets it reach the server. No value of these fields closes or opens
+  that path, `refused` included.
+  - A prompt or an interrupt a sandboxed client sends over the daemon's control
+    socket is refused
+    `waiting-for-person` while the target session is held on a question, a
+    permission gate or a blocking feedback request; the check and the delivery are
+    one step.
+    _Design:_ a held session takes whatever reaches it as the reply
+    ([Delivering to a held question](Agent-Question-Automation.md#delivering-to-a-held-question)),
+    and an interrupt may dismiss the question, so either would decide it without the
+    mandate being asked. No Manager
+    answer takes this route.
+  - What a Manager starts with its credential over the REST routes follows that
+    credential ([FM-AREQ52](Manager-Agent.md#fm-areq52-the-manager-uses-the-ordinary-cli-with-credentials-the-ordinary-cli-accepts)),
+    not `start-sessions`.
+  - A Manager session gets no act from these fields that its mandate does not
+    cover: a prompt it sends over the control socket needs `continue` as well, and
+    interrupting or ending a session stays the operator's
+    ([FM-AREQ52](Manager-Agent.md#fm-areq52-the-manager-uses-the-ordinary-cli-with-credentials-the-ordinary-cli-accepts)).
+    _Design:_ otherwise the profile would be a second, wider mandate. An agent the
+    user merely launches under a profile named `manager` is no Manager session and
+    has the fields alone.
+- **What no value allows.** Attaching to a session's terminal, its socket tunnel,
+  its recorder's and background-process endpoints, workspace preparation and
+  clean-up, session and queue records, the daemon's MCP configuration, drafts,
+  and work on a connected server stay with the user's unsandboxed clients.
+  _Design:_ these carry raw input or change state no single session owns, so the
+  rules above could not be applied to them. Work on another host waits for a
+  rule both hosts apply.
+- **An unsandboxed profile in `session-profiles`** (one whose resolved `kind` is
+  `disabled`, whatever its name) lets the agent start and steer unsandboxed
+  sessions, which have the user's own authority. A launch whose profile lists one
+  prints a warning that names it. _Design:_ warned about and not refused, because
+  the user's own configuration asks for it by name.
+- **Only the control socket.** The fields govern requests to the daemon's control
+  socket. The REST routes keep their own credentials and rules.
+- **How the daemon knows.** From the launcher, as for SBP-AREQ7: its claim carries
+  the resolved fields, and the session's own record holds the same fields as its
+  launch resolved them, so a later edit of the profile changes later launches
+  only. The caller's own statement never counts. More than the defaults needs
+  both, and where they differ the stricter value holds, for the list the names in
+  both. A sandbox nobody claimed has the defaults, or less when its session's
+  record says so; one started inside a claimed sandbox is judged as that one.
+  _Design:_ a daemon that has just restarted knows no claims; the record keeps a
+  `refused` in force meanwhile.
+- **Reaching the daemon.** The sandbox hides the daemon's control socket
+  ([Sensitive-Data-Sources.md](Sensitive-Data-Sources.md), SDS1). A launch whose
+  profile allows any of this gives the agent a socket of the launcher's own, over
+  which only the requests this requirement names pass to the daemon, judged as
+  the sandboxed process's and never as the launcher's. _Design:_ uncovering the
+  daemon's socket would also hand the agent every request the gate leaves open to
+  readers.
+- **A started session is judged by its own profile.** What it may start or steer
+  follows from the profile it runs under, not from its parent's. _Design:_ the
+  user listed that profile, with its fields; computing an intersection along the
+  chain would make one profile mean different things.
+- **Defaults.** Every built-in profile has the defaults above, except
+  `third_party_native_minimal_v1`, where both fields are `refused`. They grant what
+  the daemon already decides on Linux: it accepts a sub-session when the calling
+  session is supervised and its record has a sandbox, and refuses steering. New is
+  the launcher's socket, through which such a launch reaches the daemon at all.
+  _Design:_ sub-sessions stay on by default, because
+  [launches from inside a session](Agent-Session-Supervision.md#32-the-daemon-launches-supervised-sessions)
+  are already specified.
+- **A sub-session is no wider than its parent.** It inherits the parent's secret
+  shielding, its sudo setting and every tightening of the parent's launch, or it is
+  refused. No launch gets the launcher's socket before that is so.
+- **No built-in profile allows more.** Whether Agent Harbor ships a `manager`
+  profile that does is an open question for the operator; until it is answered
+  none ships, and the documentation carries the example above.
+- **The investigation of a silent session** ([Halt-Discovery.md](Halt-Discovery.md))
+  sets both fields to `refused`, whatever the profile says.
+- **Stricter direction.** `allowed` → `sub-sessions` → `refused`, and
+  `session-profiles` to a subset. These are profile fields only: no `[sandbox]`
+  key, flag or environment variable sets them. A repository, or another
+  untrusted layer, may neither set them wider nor select a profile that is wider
+  than the defaults.
+- **Refusals name the field.** A refused request answers `not-authorized` with the
+  field and the profile, so the user knows what to change, and is logged with
+  the calling session.
+- **Platforms.** Linux first. Until a platform has it, a launch whose profile sets
+  one of these fields away from its default warns that it has no effect.
+  - macOS today: the daemon refuses a sandboxed client both starting and steering.
+    ☐ Planned: steering with milestone M9o; starting with M9q, once the daemon
+    launches supervised sessions there.
+  - Windows today: the daemon launches no supervised session, and does not yet
+    tell a sandboxed client apart; for its other requests the pipe's owner-only
+    access is the boundary. ☐ Planned: steering with milestone M9p, starting with
+    M9q.
+
+Rationale: managing other sessions is ordinary work for some agents and out of
+place for others; which is which is the user's to say. Observed: under the
+`manager` profile above an agent starts a session under `implementer`, prompts it
+and stops it, and is refused a session under `local`, a prompt to the user's own
+session and an attach; under `implementer` it is refused all of them; under
+`local` it starts a sub-session and steers nothing.
 
 ## Vocabulary
 

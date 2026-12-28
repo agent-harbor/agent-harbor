@@ -3362,7 +3362,7 @@ launch.
 The operator's decision of 2026-12-11: a configurable host-wide total cap on
 request captures; when the total across all sessions exceeds it, the oldest
 closed sessions' captures are evicted first, logged. ☐ Planned: milestone M2i
-of the status-row plan. The value marked _decision needed_ is the operator's.
+of the status-row plan.
 
 LRC-AREQ8 bounds one session (its recovery bodies at 2 GiB) and removes a
 closed session's directory after 30 days. Many sessions can still add up: a
@@ -3371,8 +3371,9 @@ times the per-session cap within the retention period.
 
 - **A total cap.** The disk space of the capture directories under the root
   (`<root>/<agent>/<session>/`, LRC-AREQ8) is capped in total,
-  `llm-proxy.capture-total-max-bytes` (_decision needed_: the default; proposed
-  10 GiB), taken from the operator's layers like the other capture keys.
+  `llm-proxy.capture-total-max-bytes` (default 10 GiB; a design decision,
+  reversible: room for several sessions at their per-session cap, and small
+  beside a developer's disk), taken from the operator's layers like the other capture keys.
 - **Who enforces it, and when.** Each launch that opens a capture directory,
   in local and in remote mode,
   after the retention sweep and before it creates its own directory, measures

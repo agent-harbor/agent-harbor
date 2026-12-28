@@ -573,7 +573,10 @@ network, what the source's LLM governance narrows. ☐ Not built (SDS29 in the
   endpoints in every state root, `$AH_HOME` included: its control socket
   (`daemon.sock`), its ACP socket (`acp.sock`) and its PID file
   (`server.pid`). The reason above for leaving the root's socket reachable no
-  longer holds. A sandboxed workload is handed only the task-manager socket,
+  longer holds. A sandboxed workload is handed only the task-manager socket
+  (☐ planned, [SBP-AREQ8](Sandbox-Profiles.md#sbp-areq8-whether-a-sandboxed-agent-may-start-or-steer-sessions-is-a-permission-of-its-profile):
+  also a socket of the launcher's that passes on only the requests its profile
+  allows),
   and an `AH_HOME` daemon binds that socket in its own
   `$AH_HOME/run/task-manager/` leaf, which the launch carries
   ([Auto-Daemonization.md](Auto-Daemonization.md) AD-AREQ10); the root still
