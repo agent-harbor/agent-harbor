@@ -2171,6 +2171,8 @@
     "NOROOT",
     "northeurope",
     "nosandbox",
+    "NOSIGNAL",
+    "NOSIGPIPE",
     "nosniff",
     "NOSPC",
     "nostartfiles",

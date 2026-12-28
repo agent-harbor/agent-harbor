@@ -14,7 +14,7 @@
 //! https://man7.org/linux/man-pages/man7/signal-safety.7.html).
 //!
 //! What lives here meets that bar: fixed-size tables of atomics, updated with
-//! compare-and-swap, and a raw `write(2)` loop. Nothing in this module
+//! compare-and-swap, and a raw send loop. Nothing in this module
 //! allocates, locks or blocks.
 //!
 //! - [`ChildTable`] remembers the children this process started (by `fork`
@@ -408,12 +408,16 @@ mod trap {
     }
 }
 
-/// `write(2)` that no hook sees, neither the shim's nor any other library's:
-/// the byte count, or the errno value it failed with. On macOS the trap
-/// ([`trap`]); on Linux `syscall(SYS_write, …)`, since `LD_PRELOAD`
-/// interposes symbols and nobody interposes `syscall`. The Linux call sets
-/// `errno`, which is read here and put back as it was.
-unsafe fn raw_write(fd: i32, buf: &[u8]) -> Result<usize, i32> {
+/// A write to the recorder's socket that no hook sees, neither the shim's nor
+/// any other library's: the byte count, or the errno value it failed with. On
+/// macOS `write(2)` by the trap ([`trap`]); on Linux `syscall(SYS_sendto, …)`,
+/// since `LD_PRELOAD` interposes symbols and nobody interposes `syscall`. The
+/// Linux call sets `errno`, which is read here and put back as it was.
+///
+/// Neither raises `SIGPIPE` when the recorder is gone: Linux is asked here,
+/// and on macOS the socket was when it connected
+/// ([`ah_command_trace_client::io_trait::write_without_sigpipe`]).
+unsafe fn raw_send(fd: i32, buf: &[u8]) -> Result<usize, i32> {
     #[cfg(target_os = "macos")]
     {
         // SAFETY: a live buffer the kernel only reads.
@@ -430,7 +434,17 @@ unsafe fn raw_write(fd: i32, buf: &[u8]) -> Result<usize, i32> {
     {
         let _errno = ErrnoGuard::save();
         // SAFETY: a live buffer the kernel only reads.
-        let n = unsafe { libc::syscall(libc::SYS_write, fd, buf.as_ptr(), buf.len()) };
+        let n = unsafe {
+            libc::syscall(
+                libc::SYS_sendto,
+                fd,
+                buf.as_ptr(),
+                buf.len(),
+                libc::MSG_NOSIGNAL,
+                std::ptr::null::<libc::sockaddr>(),
+                0 as libc::socklen_t,
+            )
+        };
         if n < 0 {
             // SAFETY: this thread's errno slot.
             Err(unsafe { *errno_location() })
@@ -536,7 +550,7 @@ pub(crate) fn write_frame(fd: i32, end: &CommandEnd) -> Result<(), FrameWriteErr
             return Ok(());
         }
         // SAFETY: writes from a live stack buffer.
-        match unsafe { raw_write(fd, &frame[written..]) } {
+        match unsafe { raw_send(fd, &frame[written..]) } {
             Ok(0) => {}
             Ok(n) => {
                 written += n;
@@ -690,10 +704,8 @@ mod tests {
 
         // SAFETY: closes descriptors this test owns.
         unsafe { libc::close(fds[1]) };
-        // SIGPIPE would end the test process; the shim's callers run inside
-        // programs that decide that for themselves.
-        // SAFETY: ignoring SIGPIPE for this test process only.
-        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+        // Rust's runtime ignores SIGPIPE, so this says nothing about the
+        // signal; tests/recorder_ends_first.rs does.
         assert_eq!(
             write_frame(fds[0], &e),
             Err(FrameWriteError::NothingWritten)
@@ -731,7 +743,7 @@ mod tests {
 
     /// A failed write reports its errno value and leaves `errno` as it was.
     #[test]
-    fn a_failed_raw_write_returns_its_errno_and_leaves_errno_alone() {
+    fn a_failed_raw_send_returns_its_errno_and_leaves_errno_alone() {
         // SAFETY: this thread's errno slot.
         #[cfg(target_os = "macos")]
         let errno = unsafe { libc::__error() };
@@ -740,7 +752,7 @@ mod tests {
         // SAFETY: as above.
         unsafe { *errno = libc::EAGAIN };
         // SAFETY: a write to a descriptor that is not open.
-        assert_eq!(unsafe { raw_write(-1, b"x") }, Err(libc::EBADF));
+        assert_eq!(unsafe { raw_send(-1, b"x") }, Err(libc::EBADF));
         assert_eq!(descriptor_identity(-1), None);
         // SAFETY: as above.
         assert_eq!(unsafe { *errno }, libc::EAGAIN);
