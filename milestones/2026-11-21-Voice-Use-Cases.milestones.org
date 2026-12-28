@@ -704,7 +704,7 @@
       status: pending
 
 *** Outstanding Tasks
-    - [ ] Pre-register the threshold in this file before the run; the operator approves it (the threshold above, approved 2026-12-27 by the principles council)
+    - [x] Pre-register the threshold in this file before the run; the operator approves it (the threshold above, approved 2026-12-27 by the principles council)
 
 ** VUC-C3: The brief as the talker's conversation item (Voice-Channel.md)
    :PROPERTIES:
@@ -728,7 +728,7 @@
       status: pending
 
 *** Outstanding Tasks
-    - [ ] Pre-register the threshold in this file before the run; the operator approves it (the threshold above, approved 2026-12-27 by the principles council; the invented-fact run waits for the enforcement mechanism)
+    - [x] Pre-register the threshold in this file before the run; the operator approves it (the threshold above, approved 2026-12-27 by the principles council; the invented-fact run waits for the enforcement mechanism)
 
 ** VUC-C4: Talker-only variant (Voice-Channel.md, Q-A2 b)
    :PROPERTIES:
@@ -747,7 +747,7 @@
       status: pending
 
 *** Outstanding Tasks
-    - [ ] Pre-register the threshold in this file before the run; the operator approves it (the threshold above, approved 2026-12-27 by the principles council)
+    - [x] Pre-register the threshold in this file before the run; the operator approves it (the threshold above, approved 2026-12-27 by the principles council)
 
 ** VUC-C5: Call requests and briefs in the product (VMC7)
    :PROPERTIES:

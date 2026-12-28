@@ -7109,6 +7109,8 @@ where repository content reaches an LLM:
      providers and accounts strictly within $\text{EffectiveProviders} \cap \text{EffectiveAccounts}$,
      defaulting to the session's current `associated_account` so auxiliary calls also benefit from
      and preserve account affinity.
+   - This is the wider term: it is not limited to the short questions that
+     [Auxiliary LLM Calls](Auxiliary-LLM-Calls.md) specifies.
 
 ## Session-to-Account Affinity and Persistence ✓
 

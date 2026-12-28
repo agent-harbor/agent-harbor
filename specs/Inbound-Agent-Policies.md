@@ -280,7 +280,7 @@ CREATE TABLE inbound_session_audit (
     resolved_binding TEXT,               -- binding row or 'unbound'
     resolved_grant_tier TEXT,
     session_id TEXT,                     -- NULL if triage declined
-    decision TEXT NOT NULL,              -- launched|declined|deferred_to_manager
+    decision TEXT NOT NULL,              -- launched|declined|deferred_to_manager|over_cap|refused
     resolution_trace JSONB NOT NULL,     -- the trace of Resolving one event
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -418,6 +418,15 @@ _Approved 2026-12-17 by ZK (Inbound-Agent-Policies M0)._
   - `max_budget_usd`: metered by the spend gate per session; the session pauses at the limit
     (`PausedByBudget`).
   - `max_ahr_mb`: measured on the session's recording; the session pauses at the limit.
+
+  A cap that a running session reaches writes an `inbound_session_audit` row with the decision
+  `over_cap`, the cap and the session. A launch refused at `max_concurrent_per_source` does not
+  start, so its row is `declined`.
+
+- **Refusals in the audit.** In a session that already runs, a refused widening, a refused domain
+  or sudo approval and a declined credential fetch each write a row with the decision `refused`,
+  the field and the route. A declined fetch writes at most one row per credential per session. A
+  widening refused at admission is a launch that does not start: its row is `declined`.
 
 _Approved 2026-12-27 by the principles council (Inbound-Agent-Policies M2 enforcement)._
 

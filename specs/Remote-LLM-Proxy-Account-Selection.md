@@ -1332,6 +1332,9 @@ the switch whenever the request arrives and does not itself ask for it.
 
 Serves: RAR-AREQ4.
 
+Here "auxiliary LLM call" is the wider term: it also covers reviewers, ask-expert agents, compaction
+and title generation, not only the calls that [Auxiliary LLM Calls](Auxiliary-LLM-Calls.md) specifies.
+
 An auxiliary LLM call on repository content (an `ah review` reviewer, an
 ask-expert agent) in remote mode runs through `ah agent start`, so it opens
 its own capture session with its own portable policy and is held to it by
