@@ -1,0 +1,4 @@
+# The installer only. ZONOS3's own dependencies are pinned by the uv.lock of
+# github.com/Zyphra/ZONOS3-Mini at the commit the Dockerfile checks out
+# (`uv sync --locked`), which is the inference stack its card names.
+uv==0.13.10
