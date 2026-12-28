@@ -1,0 +1,69 @@
+#+TITLE: A sandboxed script or workflow operation runs in a copy of the workspace that is dropped, so its writes are lost while it succeeds
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: agent-harbor agents @ e70b103ff4 (by reading); the launcher measured in an earlier debug build
+  :area: crates/ah-rest-server/src/operation_execution.rs (build_command)
+  :END:
+
+* Observed
+
+  A =script= or =workflow= operation of a task can run in a temporary copy of
+  the task's workspace. The copy is dropped when the program ends. Every file
+  the program created or changed in the workspace is lost, the operation still
+  succeeds with its result, and nothing reports the loss.
+
+  In a Git repository on a file system without snapshots, the copy is a Git
+  worktree of the last commit. The program then doesn't see the task's
+  uncommitted changes or untracked files either: a build leaves no output, and
+  a test judges the last commit instead of the task's work.
+
+  The cause: =build_command= runs the program through =ah sandbox= without
+  =--fs-snapshots=, so the launcher takes its default, =auto=: a snapshot of
+  the workspace where a provider can make one, otherwise a Git worktree. Only a
+  directory that is neither runs in place.
+
+  How to see it: run an operation whose script prints =pwd= and creates a file
+  in the workspace. In the Git case =pwd= is a directory below
+  =~/.cache/ah/git-worktrees/= and the file is not in the workspace afterwards.
+
+  No workaround known. The operation's launch takes no option for it, and
+  neither =fs-snapshots = "disable"= (in the repository's or the user's
+  configuration file) nor =AH_FS_SNAPSHOTS=disable= changes it.
+
+* Expected
+
+  =specs/Graph-Workflows.md= says the executor "runs the program contained in
+  the task's workspace", and "scripts and registered commands always run in the
+  task's workspace". So a build step's output has to be in the workspace for
+  the next step, and a check has to see the files the task has changed.
+
+* Evidence
+
+  Linux x86_64, 2026-12-28. The launcher was called as =build_command= calls it
+  (=ah sandbox --sandbox-profile local --mount-rw <run> --command-status-file
+  <file> -- sh <script>=), in a workspace on tmpfs with an edited and an
+  untracked file. The executor itself was not run.
+
+  | Workspace       | Runs in      | Saw the uncommitted files | Its writes are there afterwards | Exit status |
+  |-----------------+--------------+---------------------------+---------------------------------+-------------|
+  | Git repository  | Git worktree | no                        | no                              | 0           |
+  | plain directory | in place     | yes                       | yes                             | 0           |
+
+  With a ZFS snapshot the writes were lost in the same way. Btrfs and
+  AgentHarborFS take the same path in the code; they were not measured. In the
+  Git repository, the same call with each of the three settings above gave the
+  first row again.
+
+* Suggested direction
+
+  Pass =--fs-snapshots disable= in =build_command=, and say in
+  =specs/Graph-Workflows.md= that the program runs in the workspace itself.
+
+* Related
+
+  - [[file:../milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org]],
+    GW2 (script and workflow operations) and GW4 (workflow runs): a run's later
+    steps depend on the files its earlier steps leave in the workspace.
