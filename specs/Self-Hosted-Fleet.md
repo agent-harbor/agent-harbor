@@ -1199,7 +1199,11 @@ JSON documents per request and never holds the User Master Key:
   device roster. Ciphertext and public keys only.
 
 Entries expire after one hour, at most 32 are held per owner, and a document is
-bounded to 256 KiB. The approver re-verifies the request's self-signature and
+bounded to 256 KiB. The owner is the one
+[Credential-Minting-and-Sync.md § The owner of a relay request](Credential-Minting-and-Sync.md#the-owner-of-a-relay-request)
+defines: on a multi-tenant server the requesting account in its organization, so a
+device's request is listed, read, granted and removed only by that account's own
+devices. The approver re-verifies the request's self-signature and
 recomputes its fingerprint from the carried keys; the joiner verifies the
 inviter signature, that the grant names its own device, and that the identity
 keys open under the UMK. A request that fails any check is skipped or refused,

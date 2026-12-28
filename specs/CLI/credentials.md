@@ -1866,6 +1866,14 @@ DESCRIPTION
   every member would hold the same refresh token, and the agent each member runs refreshes
   it (Remote-LLM-Proxy Q61). A team-shared copy of one shared before Q61 is never uploaded
   by `push` or `sync` (it is listed under `withheld`).
+
+  WHERE THE SHARED OBJECT TRAVELS
+  The hosted platform keeps team objects in a store of the team
+  (Platform-Login-and-Credential-Sync.md, "Hosted vault storage"). A self-hosted
+  multi-tenant server keeps no team store: its relay keeps each account's objects apart
+  (Credential-Minting-and-Sync.md, "The owner of a relay request"), so a shared object
+  pushed there reaches only the sharer's own devices, and other members do not receive it.
+  On a single-user server every device is the one user's.
 ```
 
 ### ah credentials sync / push / pull

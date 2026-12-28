@@ -21,7 +21,8 @@
 //! vault fingerprint.
 //!
 //! Endpoints (mounted under `/api/v1`, open server only, scoped to the
-//! caller's tenant like `/vault/objects`):
+//! request's owner like `/vault/objects` (`RelayOwner`; on a multi-tenant
+//! server the caller's account in its organization)):
 //! - `POST   /vault/enrollments`            — post a request (409 if the id exists).
 //! - `GET    /vault/enrollments`            — list the pending (ungranted, unexpired) requests.
 //! - `GET    /vault/enrollments/{id}`       — the request and, once approved, its grant.
@@ -43,7 +44,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{ServerError, ServerResult};
-use crate::handlers::vault_objects::safe_segment;
+use crate::handlers::vault_objects::{RelayOwner, safe_segment};
+use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
 use ah_local_db::TenantContext;
 
@@ -109,11 +111,11 @@ fn enrollments_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("ah-vault-enrollments"))
 }
 
-fn entry_path(owner: &str, id: &str) -> Option<PathBuf> {
-    if !safe_segment(owner) || !safe_segment(id) {
+fn entry_path(owner: &RelayOwner, id: &str) -> Option<PathBuf> {
+    if !safe_segment(id) {
         return None;
     }
-    Some(enrollments_dir().join(owner).join(format!("{id}.json")))
+    Some(owner.store(&enrollments_dir()).join(format!("{id}.json")))
 }
 
 fn now_ms() -> i64 {
@@ -125,7 +127,7 @@ fn expired(stored: &Stored) -> bool {
 }
 
 /// Read an entry; an expired one is deleted and reported absent.
-fn read_entry(owner: &str, id: &str) -> Option<Stored> {
+fn read_entry(owner: &RelayOwner, id: &str) -> Option<Stored> {
     let path = entry_path(owner, id)?;
     let stored: Stored = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
     if expired(&stored) {
@@ -136,7 +138,7 @@ fn read_entry(owner: &str, id: &str) -> Option<Stored> {
 }
 
 /// Atomic write, so a crash mid-write cannot leave half a document.
-fn write_entry(owner: &str, id: &str, stored: &Stored) -> ServerResult<()> {
+fn write_entry(owner: &RelayOwner, id: &str, stored: &Stored) -> ServerResult<()> {
     let path = entry_path(owner, id)
         .ok_or_else(|| ServerError::BadRequest("invalid enrollment id".to_string()))?;
     if let Some(dir) = path.parent() {
@@ -151,12 +153,9 @@ fn write_entry(owner: &str, id: &str, stored: &Stored) -> ServerResult<()> {
 }
 
 /// The live entries of `owner` (expired ones are removed as they are met).
-fn live_entries(owner: &str) -> Vec<(String, Stored)> {
+fn live_entries(owner: &RelayOwner) -> Vec<(String, Stored)> {
     let mut entries = Vec::new();
-    if !safe_segment(owner) {
-        return entries;
-    }
-    let Ok(dir) = std::fs::read_dir(enrollments_dir().join(owner)) else {
+    let Ok(dir) = std::fs::read_dir(owner.store(&enrollments_dir())) else {
         return entries;
     };
     for item in dir.flatten() {
@@ -194,10 +193,11 @@ fn entry_response(id: String, stored: Stored) -> EnrollmentEntry {
 /// POST /api/v1/vault/enrollments
 pub async fn post_request(
     Extension(tenant_ctx): Extension<TenantContext>,
-    State(_state): State<AppState>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    State(state): State<AppState>,
     Json(body): Json<PostRequestBody>,
 ) -> ServerResult<(StatusCode, Json<EnrollmentEntry>)> {
-    let owner = tenant_ctx.org_id().as_str().to_string();
+    let owner = RelayOwner::of_request(state.config.deployment_mode, &tenant_ctx, &principal)?;
     bounded(&body.request, "enrollment request")?;
     let id = body
         .request
@@ -232,9 +232,10 @@ pub async fn post_request(
 /// GET /api/v1/vault/enrollments
 pub async fn list_requests(
     Extension(tenant_ctx): Extension<TenantContext>,
-    State(_state): State<AppState>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    State(state): State<AppState>,
 ) -> ServerResult<Json<ListEnrollmentsResponse>> {
-    let owner = tenant_ctx.org_id().as_str().to_string();
+    let owner = RelayOwner::of_request(state.config.deployment_mode, &tenant_ctx, &principal)?;
     let requests = live_entries(&owner)
         .into_iter()
         .filter(|(_, stored)| stored.grant.is_none())
@@ -246,10 +247,11 @@ pub async fn list_requests(
 /// GET /api/v1/vault/enrollments/{id}
 pub async fn get_request(
     Extension(tenant_ctx): Extension<TenantContext>,
-    State(_state): State<AppState>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ServerResult<Json<EnrollmentEntry>> {
-    let owner = tenant_ctx.org_id().as_str().to_string();
+    let owner = RelayOwner::of_request(state.config.deployment_mode, &tenant_ctx, &principal)?;
     read_entry(&owner, &id)
         .map(|stored| Json(entry_response(id.clone(), stored)))
         .ok_or_else(|| ServerError::NotFound(format!("enrollment request '{id}' not found")))
@@ -258,11 +260,12 @@ pub async fn get_request(
 /// PUT /api/v1/vault/enrollments/{id}/grant
 pub async fn put_grant(
     Extension(tenant_ctx): Extension<TenantContext>,
-    State(_state): State<AppState>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    State(state): State<AppState>,
     Path(id): Path<String>,
     Json(body): Json<PutGrantBody>,
 ) -> ServerResult<Json<EnrollmentEntry>> {
-    let owner = tenant_ctx.org_id().as_str().to_string();
+    let owner = RelayOwner::of_request(state.config.deployment_mode, &tenant_ctx, &principal)?;
     bounded(&body.grant, "enrollment grant")?;
     let mut stored = read_entry(&owner, &id)
         .ok_or_else(|| ServerError::NotFound(format!("enrollment request '{id}' not found")))?;
@@ -279,10 +282,11 @@ pub async fn put_grant(
 /// DELETE /api/v1/vault/enrollments/{id}
 pub async fn delete_request(
     Extension(tenant_ctx): Extension<TenantContext>,
-    State(_state): State<AppState>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ServerResult<StatusCode> {
-    let owner = tenant_ctx.org_id().as_str().to_string();
+    let owner = RelayOwner::of_request(state.config.deployment_mode, &tenant_ctx, &principal)?;
     if let Some(path) = entry_path(&owner, &id) {
         match std::fs::remove_file(path) {
             Ok(()) => {}
@@ -321,11 +325,16 @@ mod tests {
 
     #[test]
     #[serial_test::parallel(env)]
-    fn unsafe_owner_or_id_has_no_path() {
-        assert!(entry_path("owner", "abc123").is_some());
+    fn unsafe_id_has_no_path() {
+        let owner = RelayOwner::of_request(
+            crate::config::DeploymentMode::SingleUser,
+            &TenantContext::default(),
+            &AuthenticatedTenantPrincipal::default(),
+        )
+        .expect("the single-user owner");
+        assert!(entry_path(&owner, "abc123").is_some());
         for hostile in ["", "..", "a/b", "a\\b"] {
-            assert!(entry_path("owner", hostile).is_none(), "{hostile:?}");
-            assert!(entry_path(hostile, "abc123").is_none(), "{hostile:?}");
+            assert!(entry_path(&owner, hostile).is_none(), "{hostile:?}");
         }
     }
 }
