@@ -18,6 +18,10 @@ that `uk_UA-ukrainian_tts`'s third speaker is the validation voice tetiana, and 
 reads letters and has no `ъ`. Its speaker 2 is left out, and a clip needing any missing symbol is
 dropped (§ Voices). The counts follow.
 
+**Amended again 2026-12-24, before approval and before any run:** § Training states C6's full
+training environment and commands, which C5's run directory records. It says how the last step's
+exit status is judged. § CPU cost uses C5's recorded times in place of guesses.
+
 ## Question
 
 C5, openWakeWord trained on one synthetic voice (Piper `bg_BG-dimitar`), scored 0.96 on its own
@@ -87,9 +91,33 @@ of this run.
 
 ## Training
 
-openWakeWord 0.6.0's `train.py`, the release C5 used, with its defaults: the small DNN head on the
-frozen melspectrogram and embedding models, 50,000 steps, its layer size and negative weight. The
-only changes from C5 are the voices, the clip counts and the carriers above.
+openWakeWord 0.6.0's `train.py`, with the defaults that `c5/prepare_training.py` writes into its
+config: the small DNN head on the frozen melspectrogram and embedding models, 50,000 steps, layer
+size 32, negative weight 1,500. The only changes from C5's config are the model's name, the voices,
+the clip counts and the carriers above (`c6/prepare_training.py`).
+
+**The training environment** is C5's, as its run recorded it (its setup script, kept with the run
+outside the repository): Python 3.11 with `openwakeword==0.6.0`, `torch==2.4.1+cpu`,
+`torchaudio==2.4.1+cpu`, `onnx==1.14.0`, `numpy<2`, `scipy<1.15`, `pyarrow<17`, `datasets<3`,
+`setuptools<81`, `speechbrain<1`, `audiomentations<1`, `torch-audiomentations<1`, `acoustics<1`,
+`torchinfo<2`, `torchmetrics<1`, `pyyaml`, `mutagen`, `pronouncing` and `soundfile`. The resolved
+versions are recorded with the run. Clips are generated in a separate environment with
+`piper-tts==1.9.2` (`c6/voices.json`).
+
+**The commands,** in order, each in its own step (the same three that C5's run recorded):
+
+```text
+python -I -c "import openwakeword.utils as u; u.download_models()"
+python -I -m openwakeword.train --training_config <work>/c6.yml --augment_clips
+python -I -m openwakeword.train --training_config <work>/c6.yml --train_model
+```
+
+**The last step exits 1 after it writes the model.** `train.py` writes `pansion_c6.onnx`, then tries
+a TFLite conversion that needs `onnx_tf`, which the environment does not hold. C5's training ended
+the same way, and its `.onnx` is the model that was scored. So the step counts as done when
+`pansion_c6.onnx` exists and the only error in its log is that `onnx_tf` import in
+`convert_onnx_to_tflite`. Any other error fails the step. The exit status and the model's sha256 are
+recorded either way. No TFLite model is made or used.
 
 ## The validation set and the threshold, fixed before the corpus
 
@@ -125,15 +153,18 @@ thread, on the CPU executor; on the small board only on the operator's word.
 
 All of it runs on a CPU executor, under a memory cap of 16 GB and four threads.
 
-| Step                                | Size                                     | Estimate              |
-| ----------------------------------- | ---------------------------------------- | --------------------- |
-| The gate                            | 320 word clips, 320 Parakeet transcripts | minutes               |
-| Clip generation                     | about 12,000 clips, about 7 h of audio   | under 1 h of CPU time |
-| Feature extraction and 50,000 steps | as C5, with about twice the clips        | a few hours           |
-| Threshold and the corpus            | 10.7 h of features, then 981 items       | minutes               |
+| Step                     | Size                                     | Estimate              |
+| ------------------------ | ---------------------------------------- | --------------------- |
+| The gate                 | 320 word clips, 320 Parakeet transcripts | minutes               |
+| Clip generation          | about 12,000 clips, about 7 h of audio   | under 1 h of CPU time |
+| Augmentation             | about 12,000 clips                       | under 10 min          |
+| 50,000 training steps    | as C5, a fixed number of steps           | under 1 h             |
+| Threshold and the corpus | 10.7 h of features, then 981 items       | minutes               |
 
-C5's wall time was not recorded, so these are estimates. This run records the wall and CPU time of
-every step, and stops at 12 h of wall time.
+C5's run, on a CPU executor, recorded its wall times in its logs (not in the repository): 2 min 43 s
+for augmenting 8,000 clips, then 38 min for the 50,000 steps. Its clip generation recorded no time.
+The estimates above scale from those figures. This run records the wall and CPU time of every step
+in the repository, and stops at 12 h of wall time.
 
 ## What is reported
 
