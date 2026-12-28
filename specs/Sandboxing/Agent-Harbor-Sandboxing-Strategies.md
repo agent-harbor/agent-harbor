@@ -138,7 +138,7 @@ separately, are in the documents linked here.
 - **Read‑only baseline** of the host/system image.
 - **Writable working copy** and **writable package manager caches** which will be discarded when the session ends.
 - **Sensitive areas shielded** by default (e.g., credentials); access only on explicit approval.
-- **Dynamic read allow‑list (default)**: first access to a non‑allowed path **blocks** until the develop interactively approves or denies the access; Access can be granted without restarting the sandbox session. The developer choice can be saved in a user, project or company configuration file.
+- **Dynamic read allow‑list (default)**: first access to a non‑allowed path **blocks** until the develop interactively approves or denies the access; Access can be granted without restarting the sandbox session. The developer choice can be saved in a user, project or company configuration file. `🚧`: not implemented on Linux and Windows, where the dynamic mode asks for nothing; on Linux it also leaves the host writable as the user's permissions allow ([Local Sandboxing on Linux §5.4.1](Local-Sandboxing-on-Linux.md)).
 - **Relaxed model with blacklists (opt-in):** read‑only view with a configurable **blacklist** for sensitive directories and a configurable set of writable overlays; no interactive gating. We provide reasonable defaults for both lists.
 
 `[status:approved]` The "read‑only baseline" and "read‑only view" above

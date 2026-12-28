@@ -5910,7 +5910,7 @@ TOML keys (top-level section):
 
 ```toml
 [sandbox]
-mode = "dynamic"         # dynamic|static - Interactive read allow-list vs RO with blacklists
+mode = "dynamic"         # dynamic|static - Host writable as the caller's permissions allow (Linux) vs RO with blacklists
 debug = false            # Enable debugging/ptrace inside sandbox (default: false — see security note)
 allow-network = false    # Enable internet egress via slirp4netns (default: false)
 containers = false       # Allow rootless containers inside sandbox (default: false)
@@ -5940,7 +5940,7 @@ Flag and ENV mapping:
 
 Behavior:
 
-- `dynamic` mode provides interactive read allow-listing with supervisor prompts for file access
+- `dynamic` mode is meant for interactive read allow-listing with supervisor prompts for file access. The prompts are not implemented on Linux and Windows. On Linux, this mode leaves the host writable wherever the caller's permissions allow, except the read-only system directories
 - `static` mode makes the filesystem read-only with blacklists, no interactive gating
 - `--tmpfs-size` accepts size suffixes (k, m, g) or "0" to disable `/tmp` isolation entirely
 - Resource limits apply to the cgroup v2 subtree created for each sandbox session

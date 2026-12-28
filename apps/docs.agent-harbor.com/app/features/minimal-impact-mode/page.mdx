@@ -18,7 +18,7 @@ When you run `ah claude`, `ah codex`, or `ah agy` interactively in your terminal
 ## What Minimal-Impact Mode Does Automatically
 
 1. **Native Interactive TUI (`--agent-ui-style native`)**: Your terminal attaches directly to the agent's native interface via a transparent PTY proxy. Keyboard shortcuts, syntax highlighting, slash commands, and terminal colours behave identically to running the bare binary.
-2. **Local OS Sandbox (`--sandbox-type local`)**: File writes are confined to the current working directory (`rw`), `/tmp`, and the agent's own state directory (such as `~/.claude` or `~/.codex`). The rest of your home directory—including `~/.ssh`, `~/.aws`, and browser profiles—remains inaccessible.
+2. **Local OS Sandbox (`--sandbox-type local`)**: Credential directories such as `~/.ssh` and `~/.aws` are hidden from the agent. On Linux, the default mode does not confine file writes: the agent can write wherever your account may write, except in system directories. There, [`--sandbox-mode static`](/features/sandboxing#what-an-agent-can-write) refuses writes outside the working directory.
 3. **In-Place Working Copy (`--working-copy in-place`)**: Edits land directly in your current directory so your editor and Git status reflect changes immediately, while Agent Harbor records periodic background snapshots for diffing and rollback.
 4. **Live Anti-Halting Supervision**: If the agent stalls mid-plan or asks an unnecessary confirmation question when instructions are already unambiguous, the local supervisor nudges it to verify its work and complete the task.
 5. **Remote Control & Cloud Sync (When Logged In)**: Once you have run `ah login`, every local `ah <agent>` session streams its live `events.ahr` log to the hub. You can inspect diffs, approve domain/sudo requests, or steer the session from `agent-harbor.com`, the Desktop App, `ah tui`, or your phone while your terminal stays attached.
@@ -83,10 +83,10 @@ When you pass an agent's native permission-bypass flag, Agent Harbor honours tha
 | `copilot`         | `--allow-all` / `--yolo`                                | Implies `--no-sandbox`         |
 
 <Callout type="info">
-  If you want the inner agent to skip interactive confirmation prompts *while remaining strictly
-  confined* inside an Agent Harbor sandbox or CoW branch, pass both `--sandbox-type local` (or
-  `devcontainer` / `vm`) and the native bypass flag: ```bash ah claude --sandbox-type local --branch
-  exp/fast-iteration -- --dangerously-skip-permissions ```
+  If you want the inner agent to skip interactive confirmation prompts *while staying inside* an
+  Agent Harbor sandbox or CoW branch, pass both `--sandbox-type local` (or `devcontainer` / `vm`)
+  and the native bypass flag: ```bash ah claude --sandbox-type local --branch exp/fast-iteration --
+  --dangerously-skip-permissions ```
 </Callout>
 
 ---
