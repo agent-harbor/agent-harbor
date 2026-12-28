@@ -8,8 +8,8 @@ last_updated: 2026-12-27
 > **Status:** ☐ Proposed, 2026-10-21; host room revised 2026-11-09 to the
 > operator's CPU-headroom decision of 2026-11-06, and amended 2026-12-27 after
 > the review the operator asked for on 2026-11-16 (the five rules under
-> [Amendments of the review](#amendments-of-the-review); approval: pending).
-> Nothing here is implemented.
+> [Amendments of the review](#amendments-of-the-review); approved by policy
+> 2026-12-27). Nothing here is implemented.
 > Executors already report `load` and `free_slots` in their heartbeat
 > (`ah_connectivity::control_messages::Heartbeat`); the CPU counters, memory and
 > disk figures below are the `ResourceUsage` block
@@ -102,7 +102,9 @@ are absent and the verdict uses the other measures.
 
 <a id="amendments-of-the-review"></a>
 
-**Amendments of the review** (proposed 2026-12-27; approval: pending):
+**Amendments of the review** (approved by policy: design-principles.md § How
+Principles Are Used Across the Lifecycle, principles council 2026-12-27,
+q-20261224T135958-a40da2):
 
 - **CPU pressure counts only when the cores are busy too.** PSI `cpu some` rises
   as soon as one task waits, so work pinned to a few cores reads as pressure on an
