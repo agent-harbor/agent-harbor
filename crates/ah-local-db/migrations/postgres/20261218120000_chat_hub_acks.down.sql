@@ -1,0 +1,5 @@
+-- Copyright 2026 Schelling Point Labs Inc
+-- SPDX-License-Identifier: AGPL-3.0-only
+--
+-- Reverts 20261218120000_chat_hub_acks on PostgreSQL: nothing to undo; the
+-- up migration changes nothing (see it).

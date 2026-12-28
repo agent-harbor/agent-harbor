@@ -79,16 +79,18 @@ pub struct ChatHistoryImportArgs {
     pub json: bool,
 }
 
-/// A command failure with its stable code (`specs/CLI/chat-history.md`).
+/// A command failure with its stable code (`specs/CLI/chat-history.md`),
+/// shared with `ah chat-history sync` (`crate::chat_history_hub_sync`).
 #[derive(Debug)]
-struct Failure {
-    code: &'static str,
-    message: String,
-    extra: Option<Value>,
+pub(crate) struct Failure {
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+    /// Fields added to the `{"error": …}` object (`write-failed`'s).
+    pub(crate) extra: Option<Value>,
 }
 
 impl Failure {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -117,7 +119,7 @@ impl From<BundleError> for Failure {
 
 /// Print `failure` (as `{"error": …}` on stdout under `--json`) and turn it
 /// into the command's error, so the process exits non-zero.
-fn report_failure(failure: Failure, json_output: bool) -> anyhow::Error {
+pub(crate) fn report_failure(failure: Failure, json_output: bool) -> anyhow::Error {
     if json_output {
         let mut error = json!({ "code": failure.code, "message": failure.message });
         if let Some(Value::Object(extra)) = failure.extra {
@@ -131,7 +133,7 @@ fn report_failure(failure: Failure, json_output: bool) -> anyhow::Error {
 }
 
 /// The vault of this device, which must exist.
-fn open_vault(config: &crate::config::ConfigResult) -> Result<Vault, Failure> {
+pub(crate) fn open_vault(config: &crate::config::ConfigResult) -> Result<Vault, Failure> {
     let base = crate::config::base_config_dir(&config.paths);
     let mut credentials = ah_credentials::CredentialsConfig::from_resolved_config(
         &config.resolved_json,
@@ -156,7 +158,7 @@ fn open_vault(config: &crate::config::ConfigResult) -> Result<Vault, Failure> {
 }
 
 /// This vault's identity public keys, read from `umk.json` (no unlock).
-fn vault_trust(vault: &Vault) -> Result<BundleTrust, Failure> {
+pub(crate) fn vault_trust(vault: &Vault) -> Result<BundleTrust, Failure> {
     let wrapped = vault
         .read_wrapped()
         .map_err(|e| Failure::new("no-vault", format!("read the vault identity keys: {e}")))?;
@@ -223,6 +225,36 @@ fn write_private_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
+/// The selection of `--service` and `--browser-profile` (and export's
+/// `--since`): the chats export selects, and `ah chat-history sync` narrows
+/// its own by the same rule (`specs/Hub-Synced-Session-Search.md`
+/// § "`ah chat-history sync`", "What it sends").
+pub(crate) fn selection_filter(
+    service: &str,
+    browser_profile: &str,
+    since: Option<chrono::DateTime<Utc>>,
+) -> Result<BundleExportFilter, Failure> {
+    let service = service.trim();
+    let providers = if service.eq_ignore_ascii_case("all") || service == "*" {
+        None
+    } else {
+        Some(
+            resolve_services(service)
+                .map_err(|e| Failure::new("invalid-argument", format!("{e:#}")))?
+                .into_iter()
+                .map(|s| s.to_string())
+                .collect(),
+        )
+    };
+    let profile = browser_profile.trim();
+    Ok(BundleExportFilter {
+        providers,
+        profile: (!profile.is_empty() && !profile.eq_ignore_ascii_case("all"))
+            .then(|| profile.to_string()),
+        since,
+    })
+}
+
 /// Run `ah chat-history export`.
 pub async fn execute_export(
     args: ChatHistoryExportArgs,
@@ -258,25 +290,7 @@ async fn export(
         })?),
         None => None,
     };
-    let service = args.service.trim();
-    let providers = if service.eq_ignore_ascii_case("all") || service == "*" {
-        None
-    } else {
-        Some(
-            resolve_services(service)
-                .map_err(|e| Failure::new("invalid-argument", format!("{e:#}")))?
-                .into_iter()
-                .map(|s| s.to_string())
-                .collect(),
-        )
-    };
-    let profile = args.browser_profile.trim();
-    let filter = BundleExportFilter {
-        providers,
-        profile: (!profile.is_empty() && !profile.eq_ignore_ascii_case("all"))
-            .then(|| profile.to_string()),
-        since,
-    };
+    let filter = selection_filter(&args.service, &args.browser_profile, since)?;
 
     let mut vault = open_vault(config)?;
     let trust = vault_trust(&vault)?;

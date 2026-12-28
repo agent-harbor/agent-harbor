@@ -587,55 +587,82 @@ OPTIONS
   --json                      Print a JSON report.
 
 OUTPUT
-  Text: Synced to hub macbook-2012: sent=12 in 1 batch, inserted=10
+  Text: Synced to hub home-hub: sent=12 in 1 batch, inserted=10
         updated=1 skipped=1 (unchanged=1 older=0 kept-captured=0
-        account-conflict=0); 1834 already acknowledged.
-        A dry run starts with "Would sync".
+        account-conflict=0), skipped locally=1; 1834 already acknowledged.
+        Skipped locally <sessionId>: <reason>
+        A dry run starts with "Would sync". One "Skipped locally" line
+        follows per chat skipped locally.
   JSON: {"hub", "dryRun", "batches", "sent", "alreadyAcknowledged",
          "inserted", "updated",
          "skipped": {"total", "unchanged", "older", "keptCaptured",
                      "accountConflict"},
-         "sessions": [{"sessionId", "action", "reason"}]}
+         "sessions": [{"sessionId", "action", "reason" (skipped only)}],
+         "skippedLocally": {"total",
+                            "sessions": [{"sessionId", "reason"}]}}
+  "hub" is the server named (--server, else [import] server), else the
+  default enrollment's name. A chat skipped locally fails the bundle's
+  entry checks, is over the entry limit, or does not decode: it is not
+  sent and not acknowledged, so every run reports it again, and the other
+  chats are still sent (exit 0 when nothing else failed). Decided 2026-12-21.
 
 ERRORS
   Exit 0 on success, 1 on failure. With --json a failure also prints
   {"error": {"code", "message"}} on stdout. The codes are the import's
   (Errors, below), as the hub answers them, and:
     no-hub           No hub is named or configured; nothing is sent.
-    request-failed   The hub could not be reached, or answered outside the
-                     route's contract; the batches before it are kept.
+    invalid-argument An unknown service, or a hub URL that does not parse
+                     (Decided 2026-12-21); nothing is
+                     sent.
+    store-error      The history store could not be opened or read, a chat
+                     does not decrypt (every chat shares the history key,
+                     so this is not skipped locally), or the hub
+                     acknowledgements could not be read or recorded.
+    vault-locked     The vault could not be unlocked.
+    no-vault         No vault on this device.
+    sign-failed      The vault could not sign a batch.
+    request-failed   The hub could not be reached, answered outside the
+                     route's contract, or the enrollment daemon issued no
+                     token for it (Decided 2026-12-21); the batches before it are kept.
     not-served       The hub is a multi-tenant server.
-    unauthorized     The hub refused the credential.
+    unauthorized     The hub refused the credential (401, 403), it could not
+                     be renewed (sign in again), or this device has no
+                     credential for the named hub.
+    rate-limited     The hub's request limit refused a batch (429); the
+                     batches before it are kept, and the next run sends the
+                     rest. The message gives the hub's Retry-After as sent
+                     (seconds or an HTTP date), and --json adds it as
+                     "retryAfter". Decided 2026-12-18.
 ```
 
 ### Errors
 
-Both commands exit 0 on success and 1 on failure. A rejected bundle or a
+The commands exit 0 on success and 1 on failure. A rejected bundle or a
 failed export prints the reason on stderr; with `--json` it also prints
 `{"error": {"code", "message"}}` on stdout (`write-failed` adds `sessionId`
 and `writtenBeforeFailure`).
 
-| Code                  | Command | Meaning                                                             |
-| --------------------- | ------- | ------------------------------------------------------------------- |
-| `too-large`           | both    | The bundle would exceed, or exceeds, 2 GiB (checked before reading) |
-| `not-a-bundle`        | import  | The file does not start with `AHH1`                                 |
-| `unsupported-version` | import  | A format version other than 2 (HBR8; 1 before it)                   |
-| `truncated`           | import  | The file ends before the lengths it declares                        |
-| `malformed`           | import  | Any other structural violation, including trailing bytes            |
-| `wrong-recipient`     | import  | Sealed to another vault's identity key                              |
-| `unknown-source`      | import  | Signed by a key other than this vault's identity key                |
-| `bad-signature`       | import  | The signature does not verify (the bundle was changed)              |
-| `key-unwrap-failed`   | import  | The data key does not unwrap                                        |
-| `bad-entry`           | import  | An entry fails its AEAD, its schema, or is a duplicate              |
-| `vault-locked`        | both    | The vault could not be unlocked                                     |
-| `no-vault`            | both    | No vault on this device                                             |
-| `no-sessions`         | export  | No session matches the selection; no file is written                |
-| `output-exists`       | export  | `--output` exists and `--force` was not given                       |
-| `invalid-argument`    | export  | An unknown service or a `--since` that is not an RFC 3339 time      |
-| `sign-failed`         | export  | The vault could not sign the bundle                                 |
-| `store-error`         | both    | The history store could not be opened or read                       |
-| `write-failed`        | import  | A session could not be written; the ones before it were             |
-| `io-error`            | both    | The bundle file could not be read or written                        |
+| Code                  | Command              | Meaning                                                                                               |
+| --------------------- | -------------------- | ----------------------------------------------------------------------------------------------------- |
+| `too-large`           | export, import       | The bundle would exceed, or exceeds, 2 GiB (checked before reading)                                   |
+| `not-a-bundle`        | import               | The file does not start with `AHH1`                                                                   |
+| `unsupported-version` | import               | A format version other than 2 (HBR8; 1 before it)                                                     |
+| `truncated`           | import               | The file ends before the lengths it declares                                                          |
+| `malformed`           | import               | Any other structural violation, including trailing bytes                                              |
+| `wrong-recipient`     | import               | Sealed to another vault's identity key                                                                |
+| `unknown-source`      | import               | Signed by a key other than this vault's identity key                                                  |
+| `bad-signature`       | import               | The signature does not verify (the bundle was changed)                                                |
+| `key-unwrap-failed`   | import               | The data key does not unwrap                                                                          |
+| `bad-entry`           | import               | An entry fails its AEAD, its schema, or is a duplicate                                                |
+| `vault-locked`        | export, import, sync | The vault could not be unlocked                                                                       |
+| `no-vault`            | export, import, sync | No vault on this device                                                                               |
+| `no-sessions`         | export               | No session matches the selection; no file is written                                                  |
+| `output-exists`       | export               | `--output` exists and `--force` was not given                                                         |
+| `invalid-argument`    | export, sync         | An unknown service, a `--since` that is not an RFC 3339 time, or (sync) a hub URL that does not parse |
+| `sign-failed`         | export, sync         | The vault could not sign the bundle                                                                   |
+| `store-error`         | export, import, sync | The history store could not be opened or read                                                         |
+| `write-failed`        | import               | A session could not be written; the ones before it were                                               |
+| `io-error`            | export, import       | The bundle file could not be read or written                                                          |
 
 EXAMPLES:
 

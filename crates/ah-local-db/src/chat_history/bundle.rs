@@ -89,6 +89,23 @@ const FIXED_PREFIX_LEN: usize = 8;
 /// random nonce makes thousands of entries under one data key safe.
 const BUNDLE_CIPHER: ChatAeadCipher = ChatAeadCipher::XChaCha20Poly1305;
 
+/// The most bytes a bundle holds besides its entry frames: the header at its
+/// largest (the fixed prefix, two labels of [`MAX_DEVICE_LABEL_BYTES`] with
+/// their length bytes, the two identity keys, the creation time, the entry
+/// count, the wrapped data key at its largest with its length), the body
+/// length and the signature. A bundle whose entry frames
+/// ([`sealed_entry_len`]) sum to `n` bytes is at most `n` plus this.
+pub const MAX_BUNDLE_FRAMING_BYTES: u64 = (FIXED_PREFIX_LEN
+    + 2 * (1 + MAX_DEVICE_LABEL_BYTES)
+    + 32
+    + 32
+    + 8
+    + 4
+    + 2
+    + MAX_WRAPPED_KEY_BYTES
+    + 8
+    + SIGNATURE_LEN) as u64;
+
 /// One session as it travels in a bundle: exactly the fields of
 /// [`UpsertChatSessionRequest`], so import writes it through the same upsert
 /// as a backfill. The summary is not carried: the upsert derives it from the
@@ -483,6 +500,28 @@ impl BundleBuilder {
         self.buf.extend_from_slice(&signature);
         Ok(self.buf)
     }
+}
+
+/// The bytes `entry` takes in a bundle: its frame, the 4-byte length and
+/// the sealed entry, exactly as [`BundleBuilder::push`] writes it. The sealed
+/// length depends on the entry's compressed size and the cipher, not on the
+/// data key or the AAD, so it is measured by sealing the entry once under a
+/// throwaway key. `ah chat-history sync` splits its chats into bundles by it
+/// (`specs/Hub-Synced-Session-Search.md` § "`ah chat-history sync`",
+/// "Batches"); the entry is compressed twice, once here and once by the
+/// builder.
+///
+/// # Errors
+///
+/// [`BundleError::BadEntry`] (index 0) for an entry a bundle cannot carry,
+/// as [`BundleBuilder::push`] refuses it; [`BundleError::Store`] when the
+/// entry exceeds the store's 64 MiB uncompressed limit or does not seal.
+pub fn sealed_entry_len(entry: &BundleEntry) -> Result<u64, BundleError> {
+    entry.validate().map_err(|reason| BundleError::BadEntry { index: 0, reason })?;
+    let json = serde_json::to_vec(entry).map_err(ChatHistoryError::from)?;
+    let (blob, _) =
+        compress_and_encrypt_bytes(BUNDLE_CIPHER, &SymmetricKey::generate(), &json, &[])?;
+    Ok(4 + blob.len() as u64)
 }
 
 /// Byte ranges of every field of a parsed bundle. Tests use it to tamper with
@@ -1522,6 +1561,40 @@ mod tests {
         let parsed = ParsedBundle::parse(&bytes).unwrap();
         assert_eq!(parsed.header(), &identity.header(2));
         assert_eq!(open(&identity, &bytes).unwrap(), entries);
+    }
+
+    /// `sealed_entry_len` is each entry's frame exactly as the builder writes
+    /// it, and a bundle is at most its frames plus `MAX_BUNDLE_FRAMING_BYTES`
+    /// (the bound `ah chat-history sync` splits its batches by).
+    #[test]
+    fn sealed_entry_len_is_the_frame_the_builder_writes() {
+        let identity = Identity::new();
+        let entries = vec![
+            entry("conv-1", "2026-10-02T00:00:00.000Z", "zephyr one", true),
+            entry(
+                "conv-2",
+                "2026-10-03T00:00:00.000Z",
+                &"zephyr ".repeat(5_000),
+                false,
+            ),
+        ];
+        let bytes = build(&identity, &entries);
+        let parsed = ParsedBundle::parse(&bytes).unwrap();
+        let mut frames = 0u64;
+        for (entry, (len_field, blob)) in entries.iter().zip(&parsed.layout().frames) {
+            let measured = sealed_entry_len(entry).unwrap();
+            assert_eq!(measured, (len_field.len() + blob.len()) as u64);
+            frames += measured;
+        }
+        assert!(bytes.len() as u64 <= frames + MAX_BUNDLE_FRAMING_BYTES);
+
+        // An entry a bundle cannot carry is refused as the builder refuses it.
+        let mut coding = entry("conv-3", "2026-10-03T00:00:00.000Z", "x", false);
+        coding.provider = "coding".to_string();
+        assert!(matches!(
+            sealed_entry_len(&coding),
+            Err(BundleError::BadEntry { .. })
+        ));
     }
 
     /// Every single-byte change anywhere in a bundle is rejected, before any

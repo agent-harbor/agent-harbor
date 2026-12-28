@@ -918,11 +918,14 @@ The device pushes: it seals the bundles and posts them to the hub (Decision
 
   The table, `chat_hub_acks`, lives beside the sync-state tables in
   `daemon.sqlite`, keyed `(hub_url, org_id, owner_user_id, session_id)`. A
-  chat is sent when it has no row for the hub or its `last_synced_at` is
-  later than `acked_write_at`. `--all` sends every selected chat. A row is
-  written only from a hub response, after the batch it belongs to returns;
-  an `account-conflict` skip is not acknowledged, so it is reported again on
-  every run until it is resolved.
+  chat is sent when it has no row for the hub or its `last_synced_at`
+  differs from `acked_write_at`, earlier or later. _Decided 2026-12-21._ `last_synced_at` is wall-clock time,
+  which steps back on an NTP correction or a VM resume, so a later write can
+  carry an earlier stamp; the hub's import rules still decide each resent
+  entry, so a resend is harmless. `--all` sends every selected chat. A row
+  is written only from a hub response, after the batch it belongs to
+  returns; an `account-conflict` skip is not acknowledged, so it is reported
+  again on every run until it is resolved.
 
 - **Batches.** The chats to send are sealed into bundles of at most 32 MiB
   each (an entry larger than that goes alone; an entry is at most 64 MiB
@@ -930,6 +933,19 @@ The device pushes: it seals the bundles and posts them to the hub (Decision
   ingestion route, verified and imported on its own. A failed batch stops
   the run; the batches before it are acknowledged, and the next run sends
   the rest.
+- **A chat that cannot travel.** A local chat that fails the bundle's entry
+  checks (`bad-entry`), is over the entry limit, or does not decode is
+  skipped: the other chats are sent, no acknowledgement is written for it,
+  so it is reported again on every run (as an `account-conflict` skip is),
+  and the report names it with its session id and the reason (`--json`:
+  `skippedLocally`; the text: `skipped locally=N` and a line per chat). The
+  run exits 0 when nothing else failed. _Decided 2026-12-21._ One bad chat must not keep every chat after it, in session id
+  order, off the hub. A store that cannot be read, a missing history key, or
+  a chat that does not decrypt is not one chat's fault: it fails the run
+  `store-error`. Every chat is sealed under the one history key, so a wrong
+  key would otherwise skip them all and exit 0. The chats already loaded for
+  the batch being built are sent and acknowledged before the run stops, as
+  the batches before a failed batch are.
 - **Idempotence.** It holds at two levels. The acknowledgements make a second
   run send nothing that the hub has. And the hub decides every entry by the
   import rules (inserted, updated, or skipped as `unchanged`, `older`,
@@ -940,6 +956,74 @@ The device pushes: it seals the bundles and posts them to the hub (Decision
   second entry and changes no stored row.
 - `--dry-run` sends each batch with `dry_run=true`, reports the hub's
   decisions and records no acknowledgement.
+
+What the bullets above leave to the implementation. _Decided 2026-12-18._
+Implemented in
+`crates/ah-cli/src/chat_history_hub_sync.rs`,
+`crates/ah-local-db/src/chat_history/hub_acks.rs` and migration
+`20261218120000_chat_hub_acks`.
+
+- **The normalized hub URL.** `hub_url` is the hub's origin: the scheme
+  (`http` or `https`), the host in lower case and the port, the scheme's
+  default port dropped, with no path and no trailing slash
+  (`HTTPS://Hub.Example:443/` is `https://hub.example`). The route is
+  addressed from the origin, so two spellings of one origin are one hub.
+- **The table** comes from the migration `20261218120000_chat_hub_acks`
+  of `daemon.sqlite` (SQLite); the chat-history store's open does not create
+  it. The PostgreSQL twin of that version changes nothing (both backends
+  move together, [Database-Migrations.md](../docs/Database-Migrations.md)
+  rule 4), so a PostgreSQL database never has the table, and the store
+  refuses it there: a hub sends no chats to another hub. It is not one of
+  the seven sync-state tables of FSA12, which a hosted server keeps under
+  row security.
+- **The write time acknowledged** is the chat's `last_synced_at` as read
+  when the chats are listed at the start of the run (`''` for a row that
+  has none). A chat written again while the run is sending has another one,
+  so the next run sends it. _Decided 2026-12-21._ The
+  selection and the acknowledgement use the one reading, so a write made
+  after the listing is never acknowledged without being sent.
+- **How a batch is sized.** Each chat's frame is measured by sealing its
+  entry once under a throwaway key (the sealed length does not depend on the
+  key), and a chat joins the current batch while the frames stay within
+  32 MiB less the largest header and signature a bundle has, so a bundle is
+  at most 32 MiB; a chat whose frame is larger goes in a bundle alone. The
+  chats are taken in session id order, and each batch is sent as soon as it
+  is complete. The internal test hook `_AH_TEST_CHAT_SYNC_BATCH_BYTES` lowers
+  the 32 MiB (never raises it), so a test splits a few small chats into
+  several batches.
+- **The hub's answer.** A batch is acknowledged only from a `200` whose
+  report decides every chat of the batch, and only those, once each, with a
+  decision of the route's contract, and whose `dryRun` is the one asked
+  for. Any other answer fails the batch `request-failed`, and nothing of it
+  is acknowledged.
+- **The request limit.** A batch the hub's request limit refuses (`429`)
+  ends the run as `rate-limited`. The error reports the hub's `Retry-After`
+  as the hub sent it (delay-seconds or an HTTP-date): in its message, and
+  as `retryAfter` in the `--json` error object; a `429` without the header
+  has neither. The sync does not wait it out, since a batch is up to
+  32 MiB and a run sends few of them. The next run sends the rest.
+- **A hub without a credential.** A named hub this device has no
+  credential for (none configured, and no enrollment connects to it) fails
+  `unauthorized`, before anything is sent. When the enrollment daemon
+  issues no token for the enrollment that connects to the hub, the run fails
+  `request-failed`, before anything is sent; `unauthorized` stays for a hub
+  with no credential and for a hub's `401` or `403`. _Decided 2026-12-21._ The credential exists; the request for
+  it failed, and running again may succeed. The same holds when the hub
+  refuses the credential during a run and it cannot be renewed: a stored
+  login whose refresh is refused is `unauthorized`, an enrollment whose
+  daemon issues no new token is `request-failed`.
+- **The time limit of a batch** is 10 minutes, from connecting to the end of
+  the hub's answer; past it the batch fails as a hub that could not be
+  reached. The next run sends the batch again, and the hub answers
+  `unchanged` for each chat it had already written.
+- **A hub URL that does not parse** (the configured or enrolled URL is not
+  an `http` or `https` URL with a host) fails `invalid-argument`, before
+  anything is sent, not `no-hub`: a hub is named, and its URL is wrong.
+  _Decided 2026-12-21._ `no-hub` means no hub is named
+  or configured.
+- **The hub in the report** (`hub`, and the text's "to hub …") is the
+  server named (`--server`, else `[import] server`), else the default
+  enrollment's name.
 
 ### The ingestion route
 
@@ -1313,7 +1397,9 @@ chat service.
   `--all` sends everything and the hub answers `unchanged` for each and
   changes no row; a chat sent from two devices of the vault is one entry.
 - `chat_sync_batches_resume_after_a_failed_batch`: a batch that fails leaves
-  the earlier ones acknowledged, and the next run sends only the rest.
+  the earlier ones acknowledged, and the next run sends only the rest. The
+  failure is the hub's request limit: `rate-limited`, with the hub's
+  `Retry-After` reported.
 - `chat_import_route_refuses_another_vaults_bundle`: `wrong-recipient` and
   `unknown-source`, with nothing written and the vault not unlocked; and
   `vault-locked` for a bundle of the hub's vault while that vault is locked,

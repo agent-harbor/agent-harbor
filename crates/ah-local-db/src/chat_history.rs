@@ -3735,14 +3735,20 @@ pub use retired_tables::{
     RETIRED_BLIND_INDEX_TABLES, RetiredBlindIndexTables, drop_retired_blind_index_tables,
 };
 
+// What `ah chat-history sync` has sent to each hub, and what it selects
+// (HSS6), kept in its own file.
+pub(crate) mod hub_acks;
+pub use hub_acks::{HubAck, HubAcks, HubSyncCandidate, ack_decision, needs_send};
+
 // `AHH1` export/import bundles (HBR4), kept in their own file.
 pub(crate) mod bundle;
 pub use bundle::{
     BUNDLE_FORMAT_VERSION, BUNDLE_MAGIC, BundleBuilder, BundleEntry, BundleError,
     BundleExportFilter, BundleHeader, BundleLayout, BundleTrust, ExportedBundle, ImportAction,
-    ImportReport, ImportTarget, ImportedSession, MAX_BUNDLE_BYTES, MAX_DEVICE_LABEL_BYTES,
-    ParsedBundle, SkipReason, StoredImportTarget, VerifiedBundle, bundle_entry_from,
-    export_bundle_from, format_created_at, import_bundle_into, import_decision_in,
+    ImportReport, ImportTarget, ImportedSession, MAX_BUNDLE_BYTES, MAX_BUNDLE_FRAMING_BYTES,
+    MAX_DEVICE_LABEL_BYTES, ParsedBundle, SkipReason, StoredImportTarget, VerifiedBundle,
+    bundle_entry_from, export_bundle_from, format_created_at, import_bundle_into,
+    import_decision_in, sealed_entry_len,
 };
 
 // ===========================================================================

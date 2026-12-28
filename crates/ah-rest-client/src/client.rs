@@ -200,6 +200,11 @@ impl PersistentTransport {
 /// ingestion route ([`RestClient::import_chat_history_bundle`]).
 pub const CHAT_HISTORY_BUNDLE_MEDIA_TYPE: &str = "application/vnd.agent-harbor.ahh";
 
+/// How long one chat-history bundle may take from the connection to the end of
+/// the hub's answer. It bounds a hub that accepts the connection and never
+/// answers; a hub that imports a whole bundle takes far less.
+const CHAT_HISTORY_IMPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// REST API client for agent-harbor service
 #[derive(Debug, Clone)]
 pub struct RestClient {
@@ -1070,6 +1075,8 @@ impl RestClient {
     /// [`CHAT_HISTORY_BUNDLE_MEDIA_TYPE`], naming the sending device in the
     /// `X-AH-Device-Id` header when `device_id` is given.
     ///
+    /// The request is bounded by [`CHAT_HISTORY_IMPORT_TIMEOUT`].
+    ///
     /// Returns the response **whatever its status**, its body unread: the
     /// route's refusals carry codes (`{"error": {"code"}}`) and the
     /// middleware's carry other bodies, which the caller maps itself. The
@@ -1090,6 +1097,7 @@ impl RestClient {
             .http_client
             .post(url)
             .header(CONTENT_TYPE, CHAT_HISTORY_BUNDLE_MEDIA_TYPE)
+            .timeout(CHAT_HISTORY_IMPORT_TIMEOUT)
             .body(bundle);
         if let Some(device_id) = device_id.map(str::trim).filter(|id| !id.is_empty()) {
             request = request.header(

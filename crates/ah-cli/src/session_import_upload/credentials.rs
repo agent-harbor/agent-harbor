@@ -88,6 +88,18 @@ impl EnrollmentTokenScope {
     }
 }
 
+/// The enrollment daemon answered a token request with an error: it issued
+/// no token. Typed, so a caller tells it from a missing credential
+/// (`ah chat-history sync` reports it `request-failed`, not `unauthorized`).
+#[derive(Debug, thiserror::Error)]
+#[error("the enrollment daemon issued no {what} token: {message}")]
+pub(crate) struct NoTokenIssued {
+    /// The token's name ([`EnrollmentTokenScope`]).
+    pub(crate) what: &'static str,
+    /// The daemon's message.
+    pub(crate) message: String,
+}
+
 /// The enrollment daemon's control socket, and how to ask it for tokens.
 #[derive(Debug, Clone)]
 pub(crate) struct EnrollmentDaemon {
@@ -167,9 +179,7 @@ impl EnrollmentDaemon {
                     ..
                 },
             ) => Ok((token.0, remote_server)),
-            (_, ControlResponse::Error { message }) => {
-                bail!("the enrollment daemon issued no {what} token: {message}")
-            }
+            (_, ControlResponse::Error { message }) => Err(NoTokenIssued { what, message }.into()),
             (_, other) => bail!("unexpected answer from the enrollment daemon: {other:?}"),
         }
     }
