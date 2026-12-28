@@ -1,6 +1,6 @@
 # Sandboxing
 
-Agent Harbor provides comprehensive sandbox isolation to ensure AI coding agents cannot harm your computer, access sensitive files, or interfere with each other.
+Agent Harbor runs AI coding agents in a sandbox that hides credential directories from them, gives each session its own processes and network, and limits its resources. Whether it also limits where an agent can write depends on the platform and on the [sandbox mode](#what-an-agent-can-write).
 
 ## Security Posture
 
@@ -8,7 +8,8 @@ The sandbox is designed with a clear threat model: **agents execute potentially 
 
 - No publicly known sandbox escapes
 - Least privilege everywhere
-- Host, secrets, and other tenants protected
+- Secrets and other tenants shielded
+- On Linux, the host sealed against writes in `static` mode
 
 ## Sandbox Strategies
 
@@ -23,13 +24,29 @@ Agent Harbor supports multiple sandboxing approaches:
 
 ## Filesystem Isolation
 
-### Read-Only Baseline
+### What an Agent Can Write
 
-The host filesystem is treated as read-only:
+On Linux, the sandbox mode decides what an agent can write outside its workspace:
 
-- Agents see your project files but cannot modify them directly
-- All writes go to a copy-on-write overlay
-- Changes are discarded when the session ends (unless explicitly saved)
+| Mode                | Writes outside the workspace                                                                                                                                                                                    |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `dynamic` (default) | **Allowed wherever your own account may write**, for example in your home directory, and kept on the host after the session. System directories such as `/etc` and `/usr` are read-only, and `/tmp` is private. |
+| `static`            | Refused, except in the paths you make writable. Writes to common tool caches go to a copy that is discarded when the session ends.                                                                              |
+
+<Callout type="warning">
+  `dynamic` mode is not a write boundary. For code you do not trust, use `static` mode on Linux, or
+  a virtual machine.
+</Callout>
+
+```bash
+ah agent start --agent claude --sandbox --sandbox-mode static --prompt "Run untrusted code"
+```
+
+On Linux, your home directory is read-only in `static` mode, so an agent cannot save its own settings or history there.
+
+On macOS, `/tmp`, `/var/folders` and `~/Library/Logs` stay writable in both modes.
+
+Inside the workspace, edits land in your checkout, or in a separate copy when the session runs in a copy-on-write branch.
 
 ### Sensitive Areas Shielded
 
@@ -43,21 +60,9 @@ By default, access to sensitive directories is blocked:
 | `~/.config/gcloud` | GCloud credentials | Blocked |
 | `~/.azure`         | Azure credentials  | Blocked |
 
-### Dynamic Read Allow-List
+### Interactive Approval
 
-Two access control models are available:
-
-**Default (Interactive Approval)**
-
-- First access to a non-allowed path blocks until you approve or deny
-- Access can be granted without restarting the session
-- Choices can be saved to user, project, or organization config
-
-**Relaxed Mode (Blacklist)**
-
-- Read-only view with configurable blacklist for sensitive directories
-- Configurable set of writable overlays
-- No interactive gating
+Asking you before an agent accesses a path for the first time is planned. It is not available yet: `dynamic` mode does not ask.
 
 ### Writable Carve-Outs
 
@@ -188,8 +193,8 @@ ah agent start --agent claude --sandbox --allow-containers true --prompt "Build 
 
 A properly configured sandbox:
 
-- Launches and tears down in seconds with no host residue
-- Prevents writes outside approved locations
-- Blocks secrets access without explicit approval
+- Launches and tears down in seconds
+- On Linux in `static` mode, prevents writes outside approved locations
+- Hides the credential directories listed above
 - Allows debugging of in-session processes while hiding host processes
 - Makes internet/container/VM access a conscious, explicit action

@@ -149,7 +149,9 @@ removed at teardown. The record's form names the agent's step
    rule 1) that the agent is told to read instructions from
    (`private_site`). An import resolves relative to the file that holds it,
    hence the absolute path. A file the agent does not follow an import to,
-   such as one outside its working directories, is copied instead (step 3).
+   such as one outside its start directory (naming that file's directory
+   with `--add-dir` does not make Claude Code follow it), is copied instead
+   (step 3).
 3. **Copy**: the text of each `AGENTS.md` the agent does not read, root
    first, each headed by an HTML comment naming its absolute path, in an
    instruction file private to this session. A copy is taken at launch: an

@@ -6,7 +6,7 @@
 ## Implementation Status
 
 - Overall Status: In Progress (`🚧`)
-- Native sandbox engine — namespaces, mount sealing, cgroups v2, seccomp: `✓` for static mode and session sandboxes; `🚧` for the interactive dynamic read allow‑list supervisor ([`crates/sandbox-core`](../../crates/sandbox-core), [`crates/sandbox-fs`](../../crates/sandbox-fs), [`crates/sandbox-seccomp`](../../crates/sandbox-seccomp), [`crates/sandbox-cgroups`](../../crates/sandbox-cgroups), [`crates/sandbox-net`](../../crates/sandbox-net))
+- Native sandbox engine — namespaces, mount sealing, cgroups v2, seccomp: `✓` for static mode and session sandboxes; `🚧` for the interactive dynamic read allow‑list supervisor, which no launch starts yet: dynamic mode neither asks for reads nor confines writes (§5.4.1) ([`crates/sandbox-core`](../../crates/sandbox-core), [`crates/sandbox-fs`](../../crates/sandbox-fs), [`crates/sandbox-seccomp`](../../crates/sandbox-seccomp), [`crates/sandbox-cgroups`](../../crates/sandbox-cgroups), [`crates/sandbox-net`](../../crates/sandbox-net))
 - Session sandbox API for delegated agent sessions (`SessionSandbox`, §29): `✓` ([`crates/sandbox-core/src/session.rs`](../../crates/sandbox-core/src/session.rs), [`crates/sandbox-core/tests/session_sandbox_e2e.rs`](../../crates/sandbox-core/tests/session_sandbox_e2e.rs))
   - Hosts‑only DNS allowlist in an isolated network namespace: `✓` ([`crates/sandbox-core/src/process/hosts_only.rs`](../../crates/sandbox-core/src/process/hosts_only.rs))
   - Read‑only root with the `DEFAULT_SESSION_READABLE_PATHS` read view and a minimal `/dev`: `✓` ([`crates/sandbox-core/src/session.rs`](../../crates/sandbox-core/src/session.rs), [`crates/sandbox-core/src/process/fs_policy.rs`](../../crates/sandbox-core/src/process/fs_policy.rs))
@@ -34,7 +34,7 @@
 
 - **Primary Architectural Standard**: Agent Harbor implements an in-house sandbox based on Linux namespaces (`clone3`/`unshare`), mount trees, cgroups v2 resource ceilings, and seccomp system call filtering ([`crates/sandbox-core`](../../crates/sandbox-core) and the `sandbox-*` crates it composes). It is the only Linux sandbox engine: `ah sandbox`, the agent launchers and delegated agent sessions (§29) all run on it, and it needs no external sandbox binary.
 
-- **Dynamic read allow‑list** by default (block‑until‑approved); **static RO/overlay** mode as an opt‑in simplification.
+- **Dynamic read allow‑list** by default (block‑until‑approved; not implemented yet, §5.3); **static RO/overlay** mode as an opt‑in, and the only mode that confines writes today.
 
 - **Debugging enabled** for in‑sandbox processes; configuration allows disabling it.
 
@@ -129,6 +129,9 @@
 
 ### 5.3 Dynamic read allow‑list (default mode)
 
+> **Status:** `🚧`. No launch starts the supervisor, so nothing below is enforced
+> yet. Dynamic mode is the default, and it asks for no access.
+
 - First access to a non‑allowed path **blocks**; the supervisor prompts the human to **approve/deny**.
 
 - Approval takes effect **without restarting** the target process; the access unblocks and succeeds. Denial returns `EACCES/EPERM`.
@@ -192,7 +195,7 @@ An overlay that would contain the workspace or a `--mount-rw` path is skipped (i
 
 **Sealing and its guarantees.** Sealing is one `mount_setattr(2)` call on `/` with `AT_RECURSIVE` and `MOUNT_ATTR_RDONLY`, after every other mount is in place. The writable areas are then made read‑write again, each as its own mount (bind‑mounted onto itself first, so clearing the flag never widens to the containing filesystem). The workload runs with an empty capability bounding set and `NO_NEW_PRIVS`, so it cannot remount. A nested user namespace it creates receives the mounts **locked** (`MNT_LOCK_READONLY`, `MNT_LOCKED`), so it cannot remount them read‑write or unmount a hiding tmpfs. Sealing, the private `/tmp` and the IPC hiding **fail closed**: the launch aborts instead of running a partially sealed workload. This requires Linux ≥ 5.12 (`mount_setattr`).
 
-Dynamic mode keeps the host view writable where DAC allows (interactive agent sessions write their own state under `$HOME`), applies `readonly-paths` (by default `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`), and leaves write gating to the supervisor (§5.3). It hides host session IPC and the root‑run daemons and seals Agent Harbor's endpoint directories exactly as static mode does (above).
+Dynamic mode keeps the host view writable where DAC allows (interactive agent sessions write their own state under `$HOME`), applies `readonly-paths` (by default `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`), and has no write gating of its own: the supervisor (§5.3) is not implemented. **Dynamic mode is not a write boundary**: a workload can change every host file outside those paths that the user may change, and the change stays after the sandbox ends. A caller that needs one uses static mode. §5.5 changes this. It hides host session IPC and the root‑run daemons and seals Agent Harbor's endpoint directories exactly as static mode does (above).
 
 #### 5.4.2 Host endpoints carried into a sandbox `[status:approved]`
 
@@ -583,7 +586,7 @@ fails with `EROFS`, and passes after.
 ## 13) CLI & configuration defaults (Linux)
 
 - **Defaults:**
-  - Mode = **Secure‑Dynamic** (interactive read allow‑list).
+  - Mode = **Secure‑Dynamic** (interactive read allow‑list, `🚧`; see §5.3 and §5.4.1 for what it does today).
 
   - Debugging = **enabled** (scoped to sandbox).
 
@@ -613,7 +616,7 @@ fails with `EROFS`, and passes after.
 
 - Network isolation verified: same‑port binds possible without conflict; `ss` shows only sandbox sockets; egress/inbound toggles behave as configured.
 
-- Filesystem policy verified: writes outside approved areas fail; secrets unreadable without approval; dynamic gating blocks/unblocks correctly; static mode honors blacklists/overlays. For static mode this means: `$HOME`, the workspace's parent, host `/tmp` (also with the workspace under `/tmp`) and every other host path reject writes; overlays and the private `/tmp` discard writes at exit; a nested user namespace cannot remount the tree read‑write; host session sockets (user bus, ssh‑agent) are unreachable — in dynamic mode too — and Agent Harbor endpoint directories are connectable but not writable in either mode.
+- Filesystem policy verified: in static mode, writes outside approved areas fail and blacklists and overlays are honored; secret directories are unreadable in either mode; dynamic gating blocks/unblocks correctly (`🚧`, §5.3). For static mode this means: `$HOME`, the workspace's parent, host `/tmp` (also with the workspace under `/tmp`) and every other host path reject writes; overlays and the private `/tmp` discard writes at exit; a nested user namespace cannot remount the tree read‑write; host session sockets (user bus, ssh‑agent) are unreachable — in dynamic mode too — and Agent Harbor endpoint directories are connectable but not writable in either mode.
 
 - Debugging verified: `ptrace` works **only** in‑sandbox; supervisor non‑attachable.
 

@@ -1,0 +1,228 @@
+{
+ "schema": "voice-apps.va-p1b.voices.v1",
+ "source": "https://huggingface.co/rhasspy/piper-voices",
+ "revision": "97f2183611472245675bc257b5849a85ad0e853e",
+ "url_template": "https://huggingface.co/rhasspy/piper-voices/resolve/{revision}/{path}",
+ "checked": "2026-12-24",
+ "not_used": {
+  "ru_RU-irina-medium": "licence unknown in its MODEL_CARD",
+  "ru_RU-ruslan-medium": "CC BY-NC-SA 4.0, non-commercial"
+ },
+ "voices": [
+  {
+   "key": "bg_BG-dimitar-medium",
+   "role": "training",
+   "licence": "CC0",
+   "speakers": [
+    0
+   ],
+   "input": "espeak-bg",
+   "files": {
+    "bg_BG-dimitar-medium.onnx": {
+     "path": "bg/bg_BG/dimitar/medium/bg_BG-dimitar-medium.onnx",
+     "sha256": "2305bc55def71c799fbfc866d15415f57a3465097b7bf9be41a14a26574ad6f3",
+     "bytes": 63221984
+    },
+    "bg_BG-dimitar-medium.onnx.json": {
+     "path": "bg/bg_BG/dimitar/medium/bg_BG-dimitar-medium.onnx.json",
+     "sha256": "5e604812cfc68864643ae2b76bdfaea24142afb21f1830f099f2362a3280d514",
+     "bytes": 6107
+    },
+    "bg_BG-dimitar-medium.MODEL_CARD": {
+     "path": "bg/bg_BG/dimitar/medium/MODEL_CARD",
+     "sha256": "88fd2a9181a24bb4dbd21b76e2f8aad9eafb43fd1d78cd1ef4a5bbd0ac2eb6f8",
+     "bytes": 425
+    }
+   }
+  },
+  {
+   "key": "ru_RU-denis-medium",
+   "role": "training",
+   "licence": "CC0",
+   "speakers": [
+    0
+   ],
+   "input": "espeak-bg",
+   "files": {
+    "ru_RU-denis-medium.onnx": {
+     "path": "ru/ru_RU/denis/medium/ru_RU-denis-medium.onnx",
+     "sha256": "879bc365cb14d1380e3f5ed6044162ccf54c99f6161871569b7f830aec3ce841",
+     "bytes": 63221984
+    },
+    "ru_RU-denis-medium.onnx.json": {
+     "path": "ru/ru_RU/denis/medium/ru_RU-denis-medium.onnx.json",
+     "sha256": "5891b94580ae739a8cdc5d17591db6800333f85164d13599aca893883d99b9eb",
+     "bytes": 6196
+    },
+    "ru_RU-denis-medium.MODEL_CARD": {
+     "path": "ru/ru_RU/denis/medium/MODEL_CARD",
+     "sha256": "917110d5056810771fd3daea2644bbadf1341816b7631f2043b33be245903432",
+     "bytes": 418
+    }
+   }
+  },
+  {
+   "key": "ru_RU-natasha-medium",
+   "role": "training",
+   "licence": "CC-BY-4.0",
+   "speakers": [
+    0
+   ],
+   "input": "espeak-bg",
+   "files": {
+    "ru_RU-natasha-medium.onnx": {
+     "path": "ru/ru_RU/natasha/medium/ru_RU-natasha-medium.onnx",
+     "sha256": "e8b6fda373e043e0e45d806c92eb782aec3b92e7c04633f44eecde6cd9538b7e",
+     "bytes": 63221984
+    },
+    "ru_RU-natasha-medium.onnx.json": {
+     "path": "ru/ru_RU/natasha/medium/ru_RU-natasha-medium.onnx.json",
+     "sha256": "f3d579337ceba34873c7ef473c522eb83d00587e09863b7991afdc886846e64c",
+     "bytes": 6205
+    },
+    "ru_RU-natasha-medium.MODEL_CARD": {
+     "path": "ru/ru_RU/natasha/medium/MODEL_CARD",
+     "sha256": "eea51aef83f0028269e885d3552bbfcbcfa89426b2ee7f4fd39a322c568cc5a6",
+     "bytes": 494
+    }
+   },
+   "attribution": "Piper voice ru_RU-natasha-medium, trained on the SOVA TTS natasha dataset (CC BY 4.0)"
+  },
+  {
+   "key": "uk_UA-lada-medium",
+   "role": "training",
+   "licence": "Apache-2.0",
+   "speakers": [
+    0
+   ],
+   "input": "espeak-bg",
+   "files": {
+    "uk_UA-lada-medium.onnx": {
+     "path": "uk/uk_UA/lada/medium/uk_UA-lada-medium.onnx",
+     "sha256": "12a880820fa1088643a46c8d483624ca7df7bdca945c3496f5f9fa4386c75317",
+     "bytes": 63221984
+    },
+    "uk_UA-lada-medium.onnx.json": {
+     "path": "uk/uk_UA/lada/medium/uk_UA-lada-medium.onnx.json",
+     "sha256": "75fd595669f0777880f9a0d9d6548151ffe827e799fb67a069ce50af90a1993a",
+     "bytes": 6159
+    },
+    "uk_UA-lada-medium.MODEL_CARD": {
+     "path": "uk/uk_UA/lada/medium/MODEL_CARD",
+     "sha256": "62a27a3c622e5108f7c8da5d6a73046d16ba162ebcfd4a33bc9848d7a0a499bc",
+     "bytes": 661
+    }
+   }
+  },
+  {
+   "key": "uk_UA-ukrainian_tts-medium",
+   "role": "training",
+   "licence": "CC0",
+   "speakers": [
+    0,
+    1
+   ],
+   "input": "letters",
+   "files": {
+    "uk_UA-ukrainian_tts-medium.onnx": {
+     "path": "uk/uk_UA/ukrainian_tts/medium/uk_UA-ukrainian_tts-medium.onnx",
+     "sha256": "7920419ac5f6fd8b6450520f24b52ed5a319cb53dd018fbcd71c9e079cbac84f",
+     "bytes": 76735663
+    },
+    "uk_UA-ukrainian_tts-medium.onnx.json": {
+     "path": "uk/uk_UA/ukrainian_tts/medium/uk_UA-ukrainian_tts-medium.onnx.json",
+     "sha256": "4e96e72917ca9b94edc77d6ccfee03a73f450ba2fc1ca93c2e562bc014e5aa55",
+     "bytes": 2002
+    },
+    "uk_UA-ukrainian_tts-medium.MODEL_CARD": {
+     "path": "uk/uk_UA/ukrainian_tts/medium/MODEL_CARD",
+     "sha256": "ce09d0c9d1d90cdc98d1ea8a4ecbdeb5e937d44593876e4194302c5eabbaad9d",
+     "bytes": 267
+    }
+   },
+   "speaker_names": {
+    "lada": 0,
+    "mykyta": 1,
+    "tetiana": 2
+   },
+   "excluded_speakers": {
+    "2": "tetiana, the validation voice"
+   }
+  },
+  {
+   "key": "ru_RU-dmitri-medium",
+   "role": "validation",
+   "licence": "CC0",
+   "speakers": [
+    0
+   ],
+   "input": "espeak-bg",
+   "files": {
+    "ru_RU-dmitri-medium.onnx": {
+     "path": "ru/ru_RU/dmitri/medium/ru_RU-dmitri-medium.onnx",
+     "sha256": "9ed9941bac7373f2ec1be36627e0e71a349a59ca5522d4363fd50701db05193a",
+     "bytes": 63221984
+    },
+    "ru_RU-dmitri-medium.onnx.json": {
+     "path": "ru/ru_RU/dmitri/medium/ru_RU-dmitri-medium.onnx.json",
+     "sha256": "c3741c9c1558fc38e902fd80d39155c32a7d019d7d17e3a43eac66b7bd3fbe09",
+     "bytes": 6197
+    },
+    "ru_RU-dmitri-medium.MODEL_CARD": {
+     "path": "ru/ru_RU/dmitri/medium/MODEL_CARD",
+     "sha256": "4da875aca6642bd96f0327705e874cbbcc44bc1790ee1d08b3fc0eb266523e5d",
+     "bytes": 454
+    }
+   }
+  },
+  {
+   "key": "uk_UA-tetiana-high",
+   "role": "validation",
+   "licence": "Apache-2.0",
+   "speakers": [
+    0
+   ],
+   "input": "espeak-bg",
+   "files": {
+    "uk_UA-tetiana-high.onnx": {
+     "path": "uk/uk_UA/tetiana/high/uk_UA-tetiana-high.onnx",
+     "sha256": "1206d8447b99632badeb63d6132241f76cf551874e5254eb8836db36aed7c85c",
+     "bytes": 114204024
+    },
+    "uk_UA-tetiana-high.onnx.json": {
+     "path": "uk/uk_UA/tetiana/high/uk_UA-tetiana-high.onnx.json",
+     "sha256": "c96a051028976afc74269f73470651384deb6872431f890cad3b6424d09e812b",
+     "bytes": 4905
+    },
+    "uk_UA-tetiana-high.MODEL_CARD": {
+     "path": "uk/uk_UA/tetiana/high/MODEL_CARD",
+     "sha256": "78aa34be26a6b2bc087767f28d824831f1e8614dcbc92f2d80fd745011fffdcc",
+     "bytes": 294
+    }
+   }
+  }
+ ],
+ "openwakeword_features": {
+  "source": "https://huggingface.co/datasets/davidscripka/openwakeword_features",
+  "revision": "985bf1b47e7f19c07741af82bfe32d5a9dc56096",
+  "files": {
+   "openwakeword_features_ACAV100M_2000_hrs_16bit.npy": {
+    "sha256": "721a66d0682c65a1b5c1da0aa109409cede1d20e28b15235c344b000cbb7654f",
+    "bytes": 17280000128
+   },
+   "validation_set_features.npy": {
+    "sha256": "a56a8a0f8e0efb91900acc6de4c0cdf4c564842e8475a7d49b36c039e17a690f",
+    "bytes": 184836608
+   }
+  }
+ },
+ "packages": {
+  "piper-tts==1.9.2": {
+   "sdist_sha256": "cc3504e9e0d2e38e24526830a665a62b50e9e428787f0bf8aecde59f3243593e",
+   "wheel_manylinux_x86_64_sha256": "d6a62533362dc536efba5a71723a53c12676466904bea0ffe0d9e731b2e212a5"
+  },
+  "openwakeword==0.6.0": {
+   "wheel_sha256": "6f423a4e3ae9dd0e3cd12b50ff8abf69679f687b4ab349d7c82c021c0e2abc9d"
+  }
+ }
+}

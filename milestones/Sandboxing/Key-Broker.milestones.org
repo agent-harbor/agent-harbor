@@ -467,8 +467,8 @@
    :requires: os.linux
    :END:
 
-   Joins the three crates. After this milestone a computer can be switched over
-   (KBR-REQ11).
+   Joins the three crates. After this milestone and KBR-M15 a computer can be
+   switched over (KBR-REQ11).
 
 *** Deliverables
     - [ ] The broker uses real anchors and the real authority, with renewal at half life.
@@ -721,6 +721,11 @@
       status: pending
       negative_control: Another computer's request at the same moment gets a certificate that is not on the list.
       falsifying_mutation: Collecting the serials before the refusal is saved misses the waiting certificate.
+    - test_name: test_a_certificate_the_other_authority_issued_before_the_change_is_revoked
+      description: An assignment ends at the second authority. The first one issues the session a certificate before it has taken the change in. Within two minutes of the change that certificate is on a list, and a target refuses it a minute later.
+      status: pending
+      falsifying_mutation: The exchanged serials name only their computer, so the second authority cannot tell the session's certificate.
+      negative_control: A certificate the first authority issued to another session of the same computer stays off the list.
     - test_name: test_a_block_waiting_for_a_publication_is_not_lost
       description: A block saved while a publication runs is published by the next one.
       status: pending
@@ -900,6 +905,56 @@
       description: A session started from a login that was open before the installation logs in to its target through the broker, and a second account's connection is closed before anything is read from it.
       status: pending
       falsifying_mutation: The socket belongs to a group the served user joins at the installation.
+
+** KBR-M15: Assignments that end reach the targets
+   :PROPERTIES:
+   :status: planned
+   :depends_on: KBR-M5
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+   Spec: [[file:../../specs/Sandboxing/Key-Broker.md][Assignments that end]] (KBR-REQ5).
+   An assignment ended or narrowed through a manager on another computer revokes
+   the session's certificates; the targets and the session's broker read it from
+   the lists. The authority's side (issuing, the serials it records with their
+   session) and the broker's reading of the lists are separate changes.
+
+*** Deliverables
+    - [ ] The authority puts every unexpired certificate of a session on its list when the session's assignment ends or loses a target, with the reason, and issues the list at once.
+    - [ ] The broker fetches each authority's list every minute with the targets' checks, drops a listed certificate of its own with the signing permit, and fetches a new one at once.
+    - [ ] Refusals and =ah health= name a revoked certificate's reason, on the session's computer and on the target.
+    - [ ] =--disconnect= for =ah keys unassign= and =ah keys assign --session=, under the rule for a block.
+
+*** Verification
+    - test_name: e2e_an_assignment_ended_on_another_computer_is_refused_by_the_target
+      description: The manager and the session run on two computers. The manager ends the assignment through its own broker, and the session's broker cannot read the list. The target refuses the session's certificate within a minute of the change.
+      status: pending
+      negative_control: Another session's certificate from the same computer is still accepted by the target.
+      falsifying_mutation: The authority ends the assignment without putting the session's certificates on its list.
+      vacuity_guard: The session logged in to the target with that certificate before the change.
+    - test_name: e2e_a_narrowed_assignment_keeps_its_other_targets
+      description: A manager on another computer takes one of two targets from a session. Within a minute the session's broker finds its certificate on the list and fetches a new one. The session reaches the other target again and is refused the one taken away, with the sentence that its certificate was revoked because its assignment changed.
+      status: pending
+      negative_control: A session whose assignment did not change keeps its certificate and its serial.
+      falsifying_mutation: The broker reads the list but keeps a listed certificate until renewal.
+    - test_name: test_the_broker_refuses_a_list_it_cannot_verify
+      description: A list with another key's signature, with another authority's or CA's name, or with an older version than the last good one, leaves the broker's certificates as they are, and the broker names the refusal.
+      status: pending
+      negative_control: A valid newer list that names one of its certificates makes the broker drop it.
+      falsifying_mutation: The broker applies a list without checking its signature.
+    - test_name: test_a_broker_without_a_list_keeps_serving
+      description: While no list can be fetched, the broker keeps a session's certificate and its logins go on, and =ah health= warns once the last good list is an hour old.
+      status: pending
+      negative_control: The target refuses the same certificate once it has the list.
+    - test_name: e2e_unassign_with_disconnect_ends_open_connections
+      description: After =ah keys unassign --disconnect= the session's open connection to a target ends within a minute, and another session's open connection goes on.
+      status: pending
+      negative_control: =ah keys unassign= without it leaves the open connection running.
+    - test_name: test_health_names_a_revoked_certificate_and_its_reason
+      description: On the session's computer =ah health= names the session and the time of the change. On the target it counts refused logins of revoked certificates by reason, a changed assignment apart from a block.
+      status: pending
+      falsifying_mutation: A list entry without its reason is counted as a block.
 
 * Outstanding Tasks
   - The password prompt on another device ([[file:../../specs/Sandboxing/Sudo-Broker.md][A request from a system service]]): it needs the common proof type of a person's decision, with room for a device signature. Until then a key is unlocked as root in a terminal (KBR-M9).
