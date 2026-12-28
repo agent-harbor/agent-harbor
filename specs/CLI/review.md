@@ -631,7 +631,9 @@ DESCRIPTION
   Auto-discovers the milestone file if FILE is omitted.
 
 OPTIONS
-  --run-tests           Also run referenced tests before closing.
+  --run-tests           Rerun the milestone's verification entries at HEAD
+                        before closing, as `ah milestone complete --run-tests`
+                        does (milestone.md). Every loop passes it (☐).
   --reviewer <WHO>      Who reviewed, as `:review:` records it. Default: the
                         running session's id (`AH_SESSION_ID`), else the
                         operating-system user.

@@ -1292,7 +1292,9 @@ than by trusting an agent to hand-edit `:status:`. This command runs `ah lint`
 plus the `ah milestone check` gates (structural integrity, all deliverables
 `[x]`, verification criteria satisfied) and only then flips the milestone
 `:status:` to `completed`; otherwise it fails loudly and leaves the status
-unchanged. Rationale: agents given only prompt instructions routinely forget to
+unchanged. An orchestrator always passes `--run-tests` (☐), so that the milestone
+closes on tests run at `HEAD` and not on recorded statuses
+([CLI/milestone.md](CLI/milestone.md#ah-milestone-complete)). Rationale: agents given only prompt instructions routinely forget to
 correctly update the milestone file, so the enforced check-then-close boundary is
 more reliable than a prompt reminder. It complements the existing
 [`ah milestone check`](Milestones-Files.md#milestone-file-linter) (which only
