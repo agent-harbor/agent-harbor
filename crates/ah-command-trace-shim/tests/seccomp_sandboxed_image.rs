@@ -45,9 +45,14 @@ use ah_safety_harness::{
 const HELPER_ENV: &str = "AH_TEST_SECCOMP_IMAGE_HELPER";
 /// What the exec cases remove.
 const TARGET_ENV: &str = "AH_TEST_SECCOMP_IMAGE_TARGET";
+/// The recording `rm` stub they run. Not `/bin/rm`: where the host has none
+/// (NixOS), the harness has nothing to bind its stub over.
+const REMOVER_ENV: &str = "AH_TEST_SECCOMP_IMAGE_REMOVER";
 const EXIT_SETUP_FAILED: i32 = 93;
 const EXIT_ACTION_FAILED: i32 = 94;
 const EXIT_UNKNOWN_CASE: i32 = 95;
+/// The forked child of a case was killed by its filter.
+const EXIT_CHILD_KILLED: i32 = 96;
 const CASE_LIMIT: Duration = Duration::from_secs(30);
 const RECORDER_LIMIT: Duration = Duration::from_secs(10);
 
@@ -75,6 +80,9 @@ const WAITING: &[i64] = &[
     libc::SYS_nanosleep,
     libc::SYS_clock_nanosleep,
 ];
+
+/// What a new connection to the recorder takes.
+const CONNECTING: &[i64] = &[libc::SYS_socket, libc::SYS_connect];
 
 /// What copying a large write takes: more memory from the kernel.
 const ALLOCATING: &[i64] = &[libc::SYS_getpid, libc::SYS_mmap, libc::SYS_brk];
@@ -146,6 +154,24 @@ unsafe fn check(ok: bool) {
     }
 }
 
+/// Fork and go on in the child. The parent checks how the child ended and ends
+/// itself.
+unsafe fn continue_in_child() {
+    unsafe {
+        let child = libc::fork();
+        if child == 0 {
+            return;
+        }
+        let mut status = 0;
+        check(libc::waitpid(child, &raw mut status, 0) == child);
+        if libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS {
+            libc::_exit(EXIT_CHILD_KILLED);
+        }
+        check(status == 0);
+        libc::exit(0);
+    }
+}
+
 /// An exec that returns, so what its hook did before it shows.
 unsafe fn exec_missing() {
     let argv = [c"missing".as_ptr(), std::ptr::null()];
@@ -160,6 +186,8 @@ unsafe fn exec_missing() {
 unsafe fn exec_removal() -> ! {
     let target = std::env::var(TARGET_ENV).expect("the target");
     let target = std::ffi::CString::new(target).expect("no NUL in the target");
+    let remover = std::env::var(REMOVER_ENV).expect("the rm stub");
+    let remover = std::ffi::CString::new(remover).expect("no NUL in the stub's path");
     let argv = [
         c"rm".as_ptr(),
         c"-rf".as_ptr(),
@@ -170,7 +198,7 @@ unsafe fn exec_removal() -> ! {
         static environ: *const *const libc::c_char;
     }
     unsafe {
-        libc::execve(c"/bin/rm".as_ptr(), argv.as_ptr(), environ);
+        libc::execve(remover.as_ptr(), argv.as_ptr(), environ);
         eprintln!("exec-errno={}", *libc::__errno_location());
         libc::_exit(1)
     }
@@ -208,16 +236,24 @@ fn sandboxed_helper() {
             // The recorder connection is still open when the filter arrives.
             "prctl-no-close" => install_filter(REPORTING_AND_CLOSING, false),
             // As a daemon does: the filter goes on in a forked child, which
-            // holds a copy of the parent's connection. The parent checks how
-            // the child ended and ends itself.
+            // holds a copy of the parent's connection.
             "prctl-in-child" => {
-                let child = libc::fork();
-                if child != 0 {
-                    let mut status = 0;
-                    check(libc::waitpid(child, &raw mut status, 0) == child);
-                    check(status == 0);
-                    libc::exit(0);
+                continue_in_child();
+                install_filter(REPORTING_AND_CLOSING, false);
+            }
+            // The same, in a child that cannot connect: a first filter, which
+            // the shim does not see, kills it for trying. Only a parent with
+            // threads opens a connection for its child.
+            "prctl-in-cut-off-child" | "prctl-in-cut-off-child-of-threads" => {
+                if install.ends_with("-of-threads") {
+                    std::thread::spawn(|| {
+                        loop {
+                            std::thread::park();
+                        }
+                    });
                 }
+                continue_in_child();
+                install_filter(CONNECTING, true);
                 install_filter(REPORTING_AND_CLOSING, false);
             }
             "prctl-twice" => {
@@ -377,6 +413,7 @@ enum Await {
     Start,
     End,
     Silence,
+    SilenceAndEnd,
 }
 
 /// Run a copy of this binary named `image_name` under the shim.
@@ -455,6 +492,7 @@ fn run_as(image_name: &str, case: &str, awaited: Await) -> Outcome {
             Await::Start => outcome.start_recorded,
             Await::End => outcome.end_recorded,
             Await::Silence => !outcome.silence_reported.is_empty(),
+            Await::SilenceAndEnd => !outcome.silence_reported.is_empty() && outcome.end_recorded,
         };
         if arrived || Instant::now() >= deadline {
             return outcome;
@@ -593,17 +631,50 @@ fn a_process_reports_that_its_reports_stop() {
             "{case}: {age:?}"
         );
     }
-    // The child reports itself; its parent has no filter and goes on.
-    let outcome = assert_untouched("other-daemon", "prctl-in-child:exit", Await::End);
-    let [end] = outcome.silence_reported.as_slice() else {
-        panic!("expected one report, got {:?}", outcome.silence_reported);
-    };
-    assert_ne!(end.pid, outcome.pid);
-    assert_eq!(end.ppid, outcome.pid);
-    assert!(outcome.end_recorded);
+    assert_the_child_reports_itself("prctl-in-child:exit");
 
     let outcome = assert_untouched("other-daemon", "none:exit", Await::End);
     assert!(outcome.silence_reported.is_empty());
+}
+
+/// The child says that its reports stop; its parent has no filter, goes on and
+/// reports its own end.
+fn assert_the_child_reports_itself(case: &str) {
+    let outcome = assert_untouched("other-daemon", case, Await::SilenceAndEnd);
+    let [end] = outcome.silence_reported.as_slice() else {
+        panic!(
+            "{case}: expected one report, got {:?}",
+            outcome.silence_reported
+        );
+    };
+    assert_ne!(end.pid, outcome.pid, "{case}");
+    assert_eq!(end.ppid, outcome.pid, "{case}");
+    assert!(outcome.end_recorded, "{case}");
+}
+
+/// The child of a multithreaded process makes that report over the connection
+/// its parent opened for it before the fork, and opens none itself. Control:
+/// the child of a single-threaded process has to connect, which the same
+/// filter punishes, so the filter does tell the two apart. The filter is in
+/// place from the return of `fork` on; what the shim does before that is not
+/// covered here.
+///
+/// @spec specs/Command-Execution-Tracing.md
+#[test]
+fn a_child_of_a_multithreaded_process_reports_over_the_connection_opened_for_it() {
+    assert_the_child_reports_itself("prctl-in-cut-off-child-of-threads:exit");
+
+    let control = run_as(
+        "other-daemon",
+        "prctl-in-cut-off-child:exit",
+        Await::Nothing,
+    );
+    assert_eq!(
+        control.status.code(),
+        Some(EXIT_CHILD_KILLED),
+        "a child that has to connect must trip the filter, got {:?}",
+        control.status
+    );
 }
 
 /// A reader that does not know a message (an older one meeting `ReportsEnd`)
@@ -704,6 +775,11 @@ fn run_removal(
     let mut child = builder
         .env(HELPER_ENV, format!("{install}:remove"))
         .env(TARGET_ENV, target)
+        .env(REMOVER_ENV, harness.stub_dir().join("rm"))
+        // The stub is a shell script. Without `SHELL`, bash looks the user up
+        // at startup, which may ask nscd over a socket: the filters here
+        // would kill it before it logs.
+        .env("SHELL", "/bin/sh")
         .build()
         .expect("build the sandboxed command")
         .stdin(Stdio::null())
