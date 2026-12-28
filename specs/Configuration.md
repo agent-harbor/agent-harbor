@@ -2713,7 +2713,7 @@ timeout = "2s"      # past this, the message is kept as a draft and the user is 
 
 - `router.llm-provider`: **ENV** `AH_ROUTER_LLM_PROVIDER`. The name of an `[[llm-provider]]` entry
   (URL, `api-style` and key reference). Set: the LLM API proxy uses it as the upstream for the
-  router's one-shot launch ([One-Shot-LLM-Calls.md](One-Shot-LLM-Calls.md)); the agent still runs.
+  router's auxiliary call ([Auxiliary-LLM-Calls.md](Auxiliary-LLM-Calls.md)); the agent still runs.
   Empty: the agent uses its own provider.
 - `router.agent`: **ENV** `AH_ROUTER_AGENT`. The agent whose harness makes the call, as `--agent`
   names it.
