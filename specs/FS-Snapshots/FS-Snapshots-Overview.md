@@ -225,7 +225,10 @@ the canonical repo path>` (mirroring `ah_core::workspace::workspace_id`), so a
    beneath `${XDG_CACHE_HOME:-$HOME/.cache}/ah/`), which is inside the cloned
    dataset. The clone therefore contains the warm cache as a CoW copy of the
    base's blocks at its usual path ("the whole dataset — sibling repositories,
-   caches — is the clone's copy at its usual paths"). (FSS-AREQ-WARM1)
+   caches — is the clone's copy at its usual paths"). A cache in a dataset of
+   its own is cloned with the workspace instead
+   ([§ The datasets of a workspace](#the-datasets-of-a-workspace)).
+   (FSS-AREQ-WARM1)
 2. **Path preservation validates the inheritance.** The branch is mounted at the
    base's canonical path (Linux: mount namespace + bind/mount-over of the clone;
    macOS/Windows: AgentHarborFS path-preserving mount), so `CARGO_TARGET_DIR`
@@ -258,6 +261,271 @@ fingerprints differ → full rebuild) and has no CoW inheritance for
 FSS-AREQ-WARM1. Git isolation is the correctness fallback where no CoW provider
 or path-preserving mount is available; it is cold by construction, and callers
 that need warmth MUST use a CoW provider with path preservation.
+
+## What a ZFS Branch Keeps on Disk
+
+☐ _Planned in [Task-Resource-Management M23](../../milestones/Task-Resource-Management.milestones.org); not implemented yet. Until then a branch pins the whole dataset its workspace lies in._
+
+A ZFS branch keeps the old version of every file of its source datasets that
+is changed or deleted after the branch was made. It therefore takes a
+snapshot of as little as it can: the dataset of its workspace, and the
+datasets of the build caches that workspace uses. When each of these is a
+dataset of its own, a branch contains only its workspace and its build cache,
+and nothing else on the host stays on disk because of it.
+
+What a branch can pin is bounded by the size of those datasets when it was
+made, and it lasts until the branch is deleted.
+[`ah branch list`](../CLI/snapshot.md#ah-branch) shows the amount.
+
+### Why the origin snapshot stays
+
+The snapshot a branch was made from is neither dropped nor promoted away while
+the branch lives:
+
+- **ZFS does not allow it.** A snapshot with a clone cannot be destroyed
+  ([zfs-destroy(8)](https://openzfs.github.io/openzfs-docs/man/master/8/zfs-destroy.8.html)).
+  A deferred destroy (`-d`) only marks it, to go with its last clone.
+- **It would free little.** Most old blocks are still files of the branch, and
+  stay allocated as long as anything refers to them. Only what both sides have
+  replaced since is held by the snapshot alone.
+- **A promote only moves the snapshot.** `zfs promote` makes the clone the
+  owner of the snapshot and the source its dependent
+  ([zfs-promote(8)](https://openzfs.github.io/openzfs-docs/man/master/8/zfs-promote.8.html)).
+  The same blocks are then charged to the branch, and the user's workspace
+  depends on it. Promotion is used for one purpose only: a deleted branch hands
+  its snapshot to a child that needs it
+  ([snapshot.md § ah branch](../CLI/snapshot.md#ah-branch), `delete`).
+- **A full copy** (`zfs send | zfs receive`) would end the sharing, but it
+  costs the whole dataset at every create, which FSS-AREQ-WARM1 forbids.
+
+So the lever is what the snapshot covers, not how long it is listed.
+
+### The datasets of a workspace
+
+A workspace that branches cheaply has this layout, all in one pool and at the
+paths the files already have:
+
+| Dataset           | Holds                                                                                                                       | Belongs to     |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------- | -------------- |
+| workspace         | the directory a branch must contain: the repository, or the workspace root with its sibling repositories                    | this workspace |
+| build output      | the workspace's own output outside the tree, such as its `CARGO_TARGET_DIR`                                                 | this workspace |
+| shared tool cache | one tool's cache that several workspaces use, such as `CARGO_HOME` or a Go build cache; one dataset for each such directory | the host user  |
+
+Build output inside the tree (`target/`, `node_modules/`) is part of the
+workspace dataset and needs nothing more. A clone never includes child
+datasets, so a cache dataset may lie below another dataset without being
+pinned by its branches.
+
+The workspace's record names the cache datasets its branches include. It is
+written when the workspace gets its own dataset
+([below](#giving-a-directory-its-own-dataset)), and the user can change it.
+
+**Making a branch.** `ah branch create` snapshots and clones the workspace
+dataset and each recorded cache dataset, and the branch's view mounts each
+clone over the path of its source:
+
+- _FSS-AREQ-WARM1:_ every cache is inherited by copy-on-write. The cost is one
+  snapshot, one clone and one mount for each dataset, whatever its size.
+- _FSS-AREQ-WARM2:_ every path is the one the host uses, so the cache keys
+  match. File times are the source's too.
+- _FSS-AREQ-WARM3:_ the branch writes to its own clones only. The record gives
+  an answer for each tool-cache directory outside the workspace
+  (`XDG_CACHE_HOME`, `CARGO_HOME`, `GOPATH` and the others of the
+  [default tool-cache overlays](../Sandboxing/Local-Sandboxing-on-Linux.md)):
+  include it, or leave it out. For `XDG_CACHE_HOME` the answers are given for
+  the directories in it, never for the whole, and `CARGO_TARGET_DIR` always has
+  one. The most specific answer wins: a recorded cache is mounted over an empty
+  parent. A cache the user left out is empty in the branch. One without an
+  answer, because it is new, falls under the open point
+  [below](#a-workspace-or-cache-still-in-a-larger-dataset). For a cache with an
+  answer, the live directory is never used.
+  Agent Harbor's own directories stay live as
+  [snapshot.md § ah branch exec](../CLI/snapshot.md#ah-branch-exec) says.
+- _FSS-AREQ-WARM4:_ incremental state is part of the build output and is cloned
+  with it.
+- _FSS-AREQ-WARM5:_ the cache variables pass through unchanged. `ah` reads
+  their values to find the caches and never sets others.
+
+Inside a branch, the sources are that branch's own clones, so a stacked branch
+inherits the caches of its parent branch, not the host's.
+
+Files outside these datasets are the host's live files in the branch's view, as
+files outside the workspace's dataset are today. With a whole home in one
+dataset the branch had its own copies of them. The command that makes the
+layout says so before it changes anything.
+
+**One moment for all.** The snapshots are taken with one `zfs snapshot` command
+that names every dataset. ZFS makes all snapshots of one request in one pool in
+a single step
+([`dsl_dataset_snapshot`](https://github.com/openzfs/zfs/blob/master/module/zfs/dsl_dataset.c)).
+So the branch never holds an old source beside output that was built from a
+newer one, which a tool that compares file times, as
+[Cargo](https://doc.rust-lang.org/nightly/nightly-rustc/cargo/compiler/fingerprint/index.html)
+does, would take as current. A cache in another pool is snapshotted before the
+workspace: a file edited in between is then newer than the cache and is rebuilt.
+
+**Snapshots a branch can be made from later.** `ah snapshot create` and the
+snapshots of a session cover the same datasets in the same way, as one set
+under one snapshot id. The rule on
+[what a retained snapshot may capture](#what-a-retained-zfs-snapshot-may-capture)
+applies to the workspace, and a recorded cache counts as owned when it is the
+root of its dataset. A set is kept or deleted as a whole, also by the cleanup's
+age and count limits. `ah branch create --from-snapshot` uses the caches of
+that set and never today's. Any cache the set does not hold starts
+empty, and `create` says so.
+
+**Deleting it.** Each clone with its origin snapshot is one cleanup obligation,
+and all of a branch's obligations are recorded before the first snapshot is
+made. The ownership rules are in
+[Durable-Execution-State-and-HA.md](../Durable-Execution-State-and-HA.md) and
+[Task-Resource-Management.md](../Task-Resource-Management.md) §4.
+`ah branch delete` removes all of them, or fails and can be repeated. For a
+branch with children it promotes and charges once for each dataset. Nothing a
+branch built returns to the host's caches. The source datasets belong to the
+user: no branch command and no cleanup pass destroys one. A tool or script that
+empties a cache works as before. The space of the emptied files returns when
+the last branch that inherited them is gone.
+
+**A cache on a file system without copy-on-write** cannot be inherited. It
+starts empty in the branch, and `create` says so.
+
+**An empty cache directory** of a branch lies in Agent Harbor's state directory
+on the host. It keeps what the branch writes between two `ah branch exec` runs,
+starts empty again in a stacked branch, and is deleted with its branch.
+
+**Without privileges.** Making, mounting and destroying datasets goes through
+the snapshots daemon, which accepts a request only for directories that belong
+to the caller. On Linux an ordinary user cannot mount a dataset even with
+delegated permissions
+([zfs-allow(8)](https://openzfs.github.io/openzfs-docs/man/master/8/zfs-allow.8.html)).
+Without the daemon there are no ZFS branches at all, as today.
+
+### Why this layout
+
+Each design is judged by what a branch keeps on disk, what it contains, and
+whether FSS-AREQ-WARM1 to FSS-AREQ-WARM5 hold.
+
+| Design                                           | What a branch pins                                                 | What a branch contains                                                   | Cost of a create                      | Shared caches                                             | Result                                                                                                                                                                                                               |
+| ------------------------------------------------ | ------------------------------------------------------------------ | ------------------------------------------------------------------------ | ------------------------------------- | --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Today: the enclosing dataset**                 | everything in it, often the whole home                             | everything in it                                                         | one clone                             | cloned with every branch                                  | Warm, but pins and contains far more than the branch needs.                                                                                                                                                          |
+| **A. Every cache inside the workspace dataset**  | the workspace and its caches                                       | the workspace and its caches                                             | one clone                             | each workspace needs its own copy of every download       | Rejected: tools write outside the tree by default, so `ah` would have to set their paths (FSS-AREQ-WARM5 forbids it). A retained snapshot of the workspace would pin the caches too.                                 |
+| **B. One dataset for the whole cache directory** | the workspace, and the build output of every workspace on the host | the workspace, and the caches of every program and workspace of the user | two clones                            | cloned with every branch                                  | Rejected: build output is what changes most, so a branch would go on pinning and containing files of other workspaces.                                                                                               |
+| **C. A dataset for each cache** (chosen)         | the workspace, its own output, and the shared caches it uses       | the same, and nothing else                                               | one clone for each dataset, a handful | cloned with every branch that uses them; mostly downloads | Meets FSS-AREQ-WARM1 to FSS-AREQ-WARM5 with the paths as they are.                                                                                                                                                   |
+| **D. Copy the cache into the branch**            | the workspace                                                      | the workspace and the copied caches                                      | grows with the number of files        | copied                                                    | Rejected by FSS-AREQ-WARM1. Even when the copy shares blocks, it creates every file: [one published case](https://helix.ml/blog/zfs-clones-for-agent-infrastructure) took almost six minutes for 1.29 million files. |
+
+In all of them, paths are preserved by the branch's view, and the branch's
+owner deletes what the branch made.
+
+Other tools take the same course where they have the same problem:
+
+- [OBuilder](https://github.com/ocurrent/obuilder/blob/master/lib/zfs_store.ml),
+  a build tool on ZFS, keeps each named cache in a dataset of its own and gives
+  every build a clone of its latest snapshot. It then makes the clone the new
+  cache when no other build was faster. That last step is left out here,
+  because FSS-AREQ-WARM3 forbids a branch to change the base's cache.
+- [LXD](https://canonical.com/lxd/docs/latest/reference/storage_zfs_internals/)
+  cannot destroy a deleted image that instances were cloned from. It renames
+  the dataset and removes it with its last instance: the origin stays there too.
+- [BuildKit](https://github.com/moby/buildkit/blob/1e14e513236d79803c79478a8720635967a34be4/frontend/dockerfile/docs/syntax.md)
+  offers one cache to all writers, a lock, or a private cache for each writer.
+  The first is what FSS-AREQ-WARM3 rules out, and a lock would make branches
+  wait for each other.
+
+### A workspace or cache still in a larger dataset
+
+☐ _Open: what `--fs-snapshots auto` does here is not settled. Until it is, `auto` clones the enclosing dataset as it does today._
+
+A repository that is a plain directory of the home dataset has none of the
+datasets above until the user runs the command below. `auto` can do one of three
+things:
+
+| `auto`                                         | What a branch contains and pins                                                                                | Builds in the branch                                                                                                                                                                                       |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **goes on as today**, and names the dataset    | the whole enclosing dataset                                                                                    | Warm: the caches in that dataset are inherited with it.                                                                                                                                                    |
+| **takes another provider**: Git worktree       | the files of the last commit, without uncommitted changes; pins nothing                                        | Cold in every branch: the path differs, so everything is rebuilt ([why](#why-git-worktree-isolation-cannot-be-warm)). A cache outside the repository is the host's live one, which FSS-AREQ-WARM3 forbids. |
+| **takes another provider**: AgentHarborFS      | the workspace, read through to the live directory, so later changes on the host can show through; pins nothing | Warm only for output inside the workspace. A cache outside it is the host's live one, which FSS-AREQ-WARM3 forbids, or starts cold. On Linux `auto` takes it only where its mount exists already.          |
+| **stops with an error** that names the dataset | no branch is made                                                                                              | None are cold. The user first gives the directory its own dataset, or names `--fs-snapshots zfs` to go on as today.                                                                                        |
+
+The same question arises for a single cache when the workspace has its own
+dataset already. There, going on as today means that the branch uses the host's
+live cache: warm, but against FSS-AREQ-WARM3. The other choices are to clone the
+dataset the cache lies in, which pins and contains all of it, to start that
+cache empty, or to stop with an error.
+
+The first three rows cost the same under every design, because the layout is not
+there yet. After an error, the designs differ in what the user has to move once:
+
+| Design | Moved once                                                                             | Builds afterwards                                                                             |
+| ------ | -------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| A      | the workspace, with its caches at new paths                                            | The first build on the host is cold, because the path of the build output changed; then warm. |
+| B      | the workspace, the whole cache directory, and any cache outside it, such as `~/.cargo` | Warm.                                                                                         |
+| C      | the workspace, its build output, the caches it uses                                    | Warm.                                                                                         |
+| D      | the workspace                                                                          | Warm, after every create has copied the caches.                                               |
+
+### Giving a directory its own dataset
+
+[`ah workspace dataset create <PATH>`](../CLI/workspace.md#ah-workspace-dataset)
+moves an existing directory into a new dataset at the same path. It works for a
+workspace and for a cache directory. Only this command does it, for the
+directories the user names or confirms. `ah branch create` never does.
+
+1. **Check.** The path must be a directory of the caller, on ZFS. When it is
+   the root of a dataset already, nothing is moved and only the caches are
+   recorded. The command refuses, and names the cause, when something is
+   mounted below the directory or when the pool has less free space than the
+   directory holds. It prints the directories it will move with their sizes,
+   and asks.
+2. **Copy.** The daemon records the intent and creates the dataset below the
+   one the directory lies in, so it inherits that one's properties, encryption
+   included. The mount point is the exception: it is set on the new dataset. The
+   dataset is first mounted at a staging path beside the directory. The copy
+   keeps owners, modes, times, links, extended attributes, ACLs and sparse
+   files. The original is only read.
+3. **Verify.** Copy and original are compared: names, metadata and content.
+   What changed since is copied again and compared again.
+4. **Switch.** No process may have an open or mapped file or its working
+   directory in the original. When one has, the command names it (pid, name,
+   user), changes nothing and can be run again. Otherwise the daemon swaps the
+   original with an empty directory in one step (`renameat2` with
+   `RENAME_EXCHANGE`). The empty directory belongs to root and takes no writes,
+   so nothing can be created at the old path in the meantime. The original is
+   now `<name>.before-dataset` beside it. The daemon looks for such processes
+   once more, and if it finds one, it swaps back. Then it compares again by
+   size, modification time and change time, copies what was written since step
+   3, and records the state of the original. Only then is the dataset mounted
+   at the old path.
+5. **Keep.** The original stays under its new name until the user runs
+   `ah workspace dataset finish <PATH>`. Until then the files take their space
+   twice, and the command says so. `finish` first compares the original with
+   the state recorded in step 4. When something was written to it since, it
+   names the files and deletes nothing.
+
+**After a reboot.** The daemon mounts a dataset it moved at its path when it
+starts, unless the host has done so already. When the parent is not mounted or
+the encryption key is not loaded yet, it tries again as soon as they are, and
+before it serves a request for that path. `ah workspace dataset show` reports a
+dataset that is not mounted, with the reason. Below a parent with
+`mountpoint=legacy`, only the daemon mounts it (`canmount=noauto`), because the
+host could otherwise mount it before the parent. The empty directory under the
+mount takes no writes, so a program that runs too early fails and does not
+write files that the mount would hide.
+
+What can go wrong:
+
+- **The disk fills up during the copy.** The command stops, destroys the
+  unfinished dataset it made, and leaves the original as it was.
+- **An interruption before the switch.** The original is in place and in use.
+  Running the command again continues the copy; `undo` removes it.
+- **An interruption during the switch.** For a short time the old path shows the empty directory.
+  The recorded intent says how far the switch got, and the daemon completes it
+  or swaps the original back when it starts, before it serves a request.
+- **Undo after the switch.** `ah workspace dataset undo <PATH>` puts the
+  original back. It refuses when files in the dataset changed since the switch,
+  and names them, because the original does not have those changes. It also
+  refuses while a branch or snapshot was made from the dataset, and names it.
+
+The new dataset's name is printed, because a host backup that lists datasets by
+name does not include it by itself.
 
 ## Configuration
 
@@ -375,7 +643,10 @@ dataset of the workspace's own, or `--fs-snapshots git`. The check is part of
 the ZFS provider's retained-snapshot planning, so every caller (snapshot hooks,
 `ah agent fs snapshot`, the REST server's automatic snapshots) is bound by it.
 Workspace preparation is unaffected: a CoW clone of the enclosing dataset is a
-new dataset the session owns.
+new dataset the session owns. A build cache that is the root of its own dataset
+and is recorded for the workspace is owned too
+([§ The datasets of a workspace](#the-datasets-of-a-workspace);
+☐ _planned, not implemented yet_).
 
 ## Provider Selection (Auto)
 

@@ -2865,21 +2865,28 @@
     [[file:../issues/2026-11-25-two-ah-branch-clones-pin-440-gb-of-snapshots-on-nixos-ci-bare-002.org][2026-11-25]]).
 
 *** Deliverables
-    - [ ] Spec first: [[file:../specs/FS-Snapshots/FS-Snapshots-Overview.md][FS-Snapshots-Overview.md]] says that a branch pins only
-      the dataset of its workspace, and why the origin snapshot is not dropped
-      or promoted away; [[file:../specs/CLI/snapshot.md][snapshot.md]] § ah branch says what =list= and =show=
-      report as held space.
-    - [ ] Settle the build cache in that spec text before any code. With a
-      dataset per workspace, a cache in =~/.cache= is outside the clone, so
-      the branch would use the host's live cache. FSS-AREQ-WARM1 (inherit the
-      cache by copy-on-write) and FSS-AREQ-WARM3 (no shared writable cache)
-      both forbid that.
-    - [ ] A supported way to give an existing workspace directory its own
-      dataset through the snapshots daemon. It is never done implicitly by
-      ~ah branch create~, and it leaves the original in place until the copy is
-      verified.
-    - [ ] ~ah branch create~ names the dataset it snapshots when that dataset is
-      larger than the workspace, and still creates the branch.
+    - [X] Spec first: [[file:../specs/FS-Snapshots/FS-Snapshots-Overview.md][FS-Snapshots-Overview.md]] § What a ZFS Branch Keeps on Disk says
+      what a branch pins, why the origin snapshot is neither dropped nor
+      promoted away, and how the build caches stay warm and private
+      (FSS-AREQ-WARM1..3); [[file:../specs/CLI/snapshot.md][snapshot.md]] § Held space says what =list= and
+      =show= report.
+    - [ ] A branch clones the workspace dataset and each build-cache dataset
+      recorded for the workspace, snapshotted with one command, and its view
+      mounts each clone at its source's path. No cache of the host is writable
+      in it. Each clone with its origin is one cleanup obligation, and the
+      branch's one registry record names all of them.
+    - [ ] A snapshot that a branch can be made from covers the same datasets,
+      and =--from-snapshot= never pairs it with newer caches.
+    - [ ] ~ah workspace dataset~ ([[file:../specs/CLI/workspace.md][workspace.md]]) gives an existing workspace or
+      cache directory its own dataset through the snapshots daemon. It is
+      never done by ~ah branch create~, and the original stays until the user
+      ends it with =finish=.
+    - [ ] Settle what =auto= does for a workspace or cache that still lies in a
+      larger dataset: go on as today, take another provider, or stop with an
+      error. FS-Snapshots-Overview.md § A workspace or cache still in a larger
+      dataset compares them. No code for this case before that.
+    - [ ] Whenever ~ah branch create~ snapshots a dataset larger than the workspace
+      or cache it is needed for, it names that dataset.
     - [ ] ~ah branch list~ and ~ah branch show~ report, for each ZFS branch, the
       space its clone holds and the space its origin snapshot holds, in the
       text and in =--json=. A size that cannot be read is shown as unknown,
@@ -2900,11 +2907,26 @@
     - test_name: test_branch_of_a_workspace_dataset_keeps_a_warm_private_build_cache
       description: In a branch of a workspace that is its own dataset, a build reuses the base's artifacts (FSS-AREQ-WARM1), and a write to the cache reaches neither the base's cache nor a sibling branch's (FSS-AREQ-WARM3)
       status: pending
+    - test_name: test_a_branch_from_an_older_snapshot_rebuilds_a_source_changed_since
+      description: A workspace is snapshotted, a source file is changed and built on the host, and a branch is made from the snapshot; a build in the branch gives the output of the old source. Control: the same snapshot paired with the host's current build output gives the output of the new source
+      status: pending
+    - test_name: test_a_write_just_before_the_switch_is_in_the_new_dataset
+      description: A file is written and closed after the verify step and before the rename; it is in the dataset after the switch. A write to the kept original after the switch makes finish refuse and name the file
+      status: pending
+    - test_name: test_deleting_a_parent_branch_keeps_the_childs_workspace_and_caches
+      description: A branch with a cache clone has a child; after the parent is deleted the child reads both, and deleting the child leaves no clone or snapshot of either branch
+      status: pending
+    - test_name: test_no_host_cache_is_writable_in_a_branch
+      description: In a branch, a tool directory the record leaves out is empty, and a write there is seen by the next run in the branch and not by the host. Control: a recorded cache shows the host's files and takes a write that the host does not see
+      status: pending
+    - test_name: test_a_full_pool_or_an_open_file_stops_the_move_and_leaves_the_original
+      description: On a small ZFS test pool the copy runs out of space, and in a second run a process holds a file of the original open; both times the command fails with the reason, no dataset is left mounted at the path, and the original is unchanged
+      status: pending
     - test_name: test_moving_a_workspace_to_its_own_dataset_keeps_the_original_until_verified
       description: The move is interrupted after the copy and before the switch; the original directory is unchanged and usable, and a second run completes. File contents, modes, links and extended attributes match afterwards
       status: pending
     - test_name: test_branch_create_names_a_source_dataset_larger_than_the_workspace
-      description: A branch of a plain directory in a home dataset is created and the output names that dataset. Control: a branch of a workspace dataset prints no such line
+      description: A branch of a plain directory in a home dataset is created with =--fs-snapshots zfs= and the output names that dataset. Control: a branch of a workspace dataset prints no such line
       status: pending
 
 ** M24: Leftover and held branch clones are named, and none goes on an expired lease alone
