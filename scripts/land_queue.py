@@ -2075,6 +2075,8 @@ class Config:
     #: retry per entry; after the last the failure is the queue's own error.
     #: On 2026-11-25 GitHub answered 500 to two pushes 27 s apart, so a single
     #: immediate retry fell inside the same outage.
+    #: A push not made because the registrations could not be read uses one up
+    #: too; when that is the last, the round ends and the next one tries again.
     push_retry_delays: tuple[float, ...] = (30, 60, 120, 240)
     clock: Callable[[], float] = _now
     #: Directories of forward-only database migrations, relative to the
@@ -2147,12 +2149,15 @@ class Candidate:
 
 @dataclass
 class GateResult:
-    status: str  # "landed" | "red" | "lost" | "timeout" | "error" (the queue's own, §3.5)
+    status: str  # "landed" | "red" | "lost" | "timeout" | "error" (the queue's own, §3.5) | "revoked"
     output: str
     log: Path | None
     #: For an "error" the queue named itself (the gate's bridge, §3.3): its
     #: codes and detail, instead of reading them from repro's refusal.
     own: tuple[list[str], str] | None = None
+    #: For "revoked": the candidates ``Queue.revoked`` named before a push,
+    #: with why; that push was not made.
+    gone: Sequence[tuple[Candidate, str]] = ()
 
 
 @dataclass
@@ -2817,11 +2822,14 @@ class Queue:
 
     # -- gate (§3.3) and land (§3.4) -------------------------------------------
 
-    def gate_push(self, base: str, tip: str) -> GateResult:
+    def gate_push(self, base: str, tip: str, candidates: Sequence[Candidate]) -> GateResult:
         """Pushes ``tip`` to the target with the real pre-push hooks: the gate and the CAS in one.
 
         The push is not forced, so git lands it only if the target is still
         ``base``. A refusal while the target moved is a lost race, not a red.
+        The registrations of ``candidates`` are read again before each attempt
+        (``revoked``); when one no longer lets its candidate land, the result
+        is "revoked" and that push is not made.
         """
 
         started = time.monotonic()
@@ -2837,6 +2845,7 @@ class Queue:
         # (``publish_race``) is pushed again once: its record is published.
         delays = list(self.c.push_retry_delays)
         races = 0
+        output, log, unread = "", None, None
         for attempt in range(1 + len(delays)):
             if attempt:
                 self._pause(delays[attempt - 1], started)
@@ -2844,6 +2853,21 @@ class Queue:
                 if moved is not None and moved != base:
                     self.metrics["landing_lost_races_total"] += 1
                     return GateResult("lost", output, log)
+            try:
+                gone = self.revoked(candidates)
+            except LandQueueError as error:
+                # Without the registrations nothing is pushed. The store is on
+                # the same remote service as the target, so an outage that
+                # failed the last push can fail this read too: it is tried
+                # again after the next pause, like the push.
+                unread = f"the registrations could not be read before the push of {tip[:12]}: {error}"
+                self.log(unread)
+                if self.stopping:
+                    break
+                continue
+            unread = None
+            if gone:
+                return GateResult("revoked", output, log, gone=gone)
             self.metrics["landing_gate_runs_total"] += 1
             suffix = f"-retry{attempt}" if attempt else ""
             log = self.c.log_dir / f"{_dt.datetime.now(_dt.timezone.utc):%Y%m%dT%H%M%SZ}-{tip[:12]}{suffix}.log"
@@ -2893,6 +2917,8 @@ class Queue:
                          f"pushing it again in {delays[attempt]:.0f} s")
             else:
                 self.log(f"the push of {tip[:12]} failed on the remote's side ({first}); no retries left")
+        if unread:
+            raise LandQueueError(unread)  # no verdict on the candidates: the next round takes them up
         return GateResult("error", output, log)
 
     #: How long a failed gate waits for the stop that may have ended it. systemd
@@ -3673,15 +3699,9 @@ class Queue:
                 return
             gone = self.revoked([m.candidate for m in merged])
             if gone:
-                # Merged again without them: their snapshots wait for a new review.
                 self.state["in_flight"] = None
                 self._save_state()
-                for cand, why in gone:
-                    self.log(f"{cand.short()} no longer lands: {why}")
-                dropped = {c.branch for c, _ in gone}
-                left = [m.candidate for m in merged if m.candidate.branch not in dropped]
-                if left:
-                    self.land(left, retries)
+                self._land_without(gone, merged, retries)
                 return
             try:
                 unverified = self.batch_problem(base, merged)
@@ -3712,8 +3732,9 @@ class Queue:
                 self.on_queue_error(["managed_hook_unverified"], f"nothing is pushed: {hook}", None)
                 return
             self.log(f"gating {len(merged)} candidate(s) on {base[:12]}: " + ", ".join(m.candidate.short() for m in merged))
-            result = self.gate_push(base, tip)
-            gated += self.last_gate_seconds or 0.0
+            result = self.gate_push(base, tip, [m.candidate for m in merged])
+            if result.log is not None:  # else no gate ran, and the seconds are an earlier one's
+                gated += self.last_gate_seconds or 0.0
             self.state["in_flight"] = None
             self._save_state()
             if result.status == "landed":
@@ -3725,6 +3746,9 @@ class Queue:
                     self.log("the queue's own error is over: it landed again")
                     self.lease_renewed_at = float("-inf")  # land-status stops showing it
                 self.record_landed(merged, tip, GateTime(self.last_gate_seconds or 0.0, gated, lost))
+                return
+            if result.status == "revoked":
+                self._land_without(result.gone, merged, retries)
                 return
             if result.status == "lost":
                 lost += 1
@@ -3741,6 +3765,16 @@ class Queue:
             self._on_red(base, merged, result)
             return
         self.log(f"lost the race {retries} times in a row; the candidates wait for the next round")
+
+    def _land_without(self, gone: Sequence[tuple[Candidate, str]], merged: Sequence[Merged], retries: int) -> None:
+        """Merges and lands the batch again without the candidates ``revoked`` named; none of those is bounced."""
+
+        for cand, why in gone:
+            self.log(f"{cand.short()} no longer lands: {why}")
+        dropped = {c.branch for c, _ in gone}
+        left = [m.candidate for m in merged if m.candidate.branch not in dropped]
+        if left:
+            self.land(left, retries)
 
     def on_queue_error(self, codes: list[str], detail: str, log: Path | None) -> None:
         """The queue cannot land for a reason of its own (§3.5): alert, pause, bounce no one.

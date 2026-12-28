@@ -75,7 +75,14 @@ step by someone else; registrations are not silently taken over.
 #492 (Revoke492Tests): a review revoked after the merge or during a retry.
   test_a_review_revoked_after_the_merge_is_not_pushed
   test_a_review_revoked_during_a_lost_race_leaves_the_retry
-    - the ``revoked`` check removed from ``land``.
+    - the ``revoked`` check removed from both ``land`` and ``gate_push``.
+  test_the_registrations_are_read_again_right_before_the_first_push
+  test_the_registrations_are_read_again_before_a_push_is_retried
+    - the ``revoked`` check removed from ``gate_push``, or made only before the
+      first attempt.
+  test_a_store_that_cannot_be_read_delays_the_push_and_keeps_the_batch
+  test_a_store_that_stays_unreadable_ends_the_round_without_a_verdict
+    - the push made anyway, or the error not caught, when the read fails.
 
 #492 (MergeTree492Tests): a merge-tree without a verdict.
   test_a_merge_tree_failure_pauses_and_alerts_and_bounces_no_one
@@ -814,6 +821,76 @@ class Revoke492Tests(SecurityHarness):
             q.step()
         self.assertNotIn(gone, self.landed_snapshots(self.base))
         self.assertIsNone(self.bounce("gone", gone), "it waits for a new review")
+
+    def test_the_registrations_are_read_again_right_before_the_first_push(self) -> None:
+        keep = self.push(self.session("keep"), ("keep.rs", "fn keep\n"))
+        gone = self.push(self.session("gone"), ("gone.rs", "fn gone\n"))
+        original = lq.Queue.gate_hook_problem  # the last check before ``gate_push``
+        calls: list[int] = []
+
+        def gate_hook_problem(queue: lq.Queue):
+            calls.append(1)
+            if len(calls) == 1:
+                self.revoke("gone")
+            return original(queue)
+
+        q = self.make_queue()
+        with mock.patch.object(lq.Queue, "gate_hook_problem", gate_hook_problem):
+            q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [keep], "the other candidate lands, merged again without it")
+        self.assertEqual(len(self.gate_log()), 1, "the batch that held it was not pushed")
+        self.assertIsNone(self.bounce("gone", gone), "it waits for a new review")
+        self.assertNotIn("queue_error", q.state)
+
+    def test_the_registrations_are_read_again_before_a_push_is_retried(self) -> None:
+        (self.origin / "reject").write_text("1")
+        keep = self.push(self.session("keep"), ("keep.rs", "fn keep\n"))
+        gone = self.push(self.session("gone"), ("gone.rs", "fn gone\n"))
+        q = self.make_queue()
+        q._pause = lambda seconds, started: self.revoke("gone")
+        q.step()
+        self.assertEqual(q.metrics["landing_push_rejections_total"], 1)
+        self.assertEqual(self.landed_snapshots(self.base), [keep])
+        self.assertIsNone(self.bounce("gone", gone), "it waits for a new review")
+        self.assertNotIn("queue_error", q.state)
+
+    def test_a_store_that_cannot_be_read_delays_the_push_and_keeps_the_batch(self) -> None:
+        (self.origin / "reject").write_text("1")
+        one = self.push(self.session("one"), ("one.rs", "fn one\n"))
+        q = self.make_queue()
+        refresh, pauses, failed = q.store.refresh, [], []
+
+        def flaky() -> None:
+            if len(pauses) == 1:
+                failed.append(len(self.gate_log()))
+                raise lq.LandQueueError("the store does not answer")
+            refresh()
+
+        q._pause = lambda seconds, started: pauses.append(seconds)
+        with mock.patch.object(q.store, "refresh", flaky):
+            q.step()
+        self.assertEqual(failed, [1], "read before the second push, which is not made")
+        self.assertEqual(len(pauses), 2, "one pause after the rejection, one after the failed read")
+        self.assertEqual(self.landed_snapshots(self.base), [one], "the same tip lands once the store answers")
+        self.assertNotIn("queue_error", q.state)
+
+    def test_a_store_that_stays_unreadable_ends_the_round_without_a_verdict(self) -> None:
+        one = self.push(self.session("one"), ("one.rs", "fn one\n"))
+        q = self.make_queue()
+        original, revoked = lq.Queue.gate_hook_problem, q.revoked
+
+        def gate_hook_problem(queue: lq.Queue):
+            q.revoked = mock.Mock(side_effect=lq.LandQueueError("the store does not answer"))
+            return original(queue)
+
+        with mock.patch.object(lq.Queue, "gate_hook_problem", gate_hook_problem):
+            with self.assertRaisesRegex(lq.LandQueueError, "could not be read before the push"):
+                q.step()
+        self.assertEqual(self.gate_log(), [], "nothing is pushed")
+        self.assertIsNone(self.bounce("one", one))
+        q.revoked = revoked
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [one], "the next round lands it")
 
 
 class Hook493Tests(SecurityHarness):

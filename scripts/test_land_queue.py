@@ -1704,12 +1704,12 @@ class QueueTests(Harness, unittest.TestCase):
         gate_push = q.gate_push
         pushed: list[str] = []
 
-        def push_during_the_first_gate(base: str, tip: str):
+        def push_during_the_first_gate(base: str, tip: str, *rest):
             if not pushed:
                 pushed.append(self.push(late, ("late.rs", "fn late\n")))
                 time.sleep(1.1)  # a later arrival
                 pushed.append(self.push(later, ("later.rs", "fn later\n")))
-            return gate_push(base, tip)
+            return gate_push(base, tip, *rest)
 
         q.gate_push = push_during_the_first_gate
         self.assertTrue(q.step())
