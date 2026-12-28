@@ -1,0 +1,39 @@
+#+TITLE: A runner in its own unit starts its successor inside that unit
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-12-25
+  :observed_in: agents @ 715daf468d
+  :area: `crates/ah-tui/src/runner_handover.rs` — `unit_hosted_from_cgroup`, `UnitSuccessor`
+  :related: specs/Live-Upgrades.md § Stop and resume, step 4; § Who starts the runner
+  :END:
+
+Found by reading the code; not reproduced by a run.
+
+* Expected
+
+=specs/Live-Upgrades.md=, Stop and resume, step 4: a runner that is a transient
+=ah-runner-*= user service starts its successor as a unit of its own, because the user
+manager stops everything in a unit when its main process exits.
+
+* Actual
+
+A runner whose unit is delegated moves itself into the cgroup =runner= below its unit's
+before it makes its session cgroup. Three places compared only the last component of a
+cgroup path with the unit's name, or read only the unit's own =cgroup.procs=:
+
+- the runner no longer saw that it is in a unit, and started its successor as a child in
+  that unit, which ends with the old runner;
+- a successor in a unit of its own was not recognised once it had moved in the same way;
+- a unit with a running successor counted as empty.
+
+The hand-over's test started the old runner in a unit without =Delegate=yes=, where a
+runner does not move itself, so it passed.
+
+* Resolution
+
+The unit of a process is the nearest unit at or above its cgroup, and whether a unit is
+occupied is read from =cgroup.events=, which covers the cgroups below it. A
+runner that runs inside another runner's unit has no unit of its own, and starts its
+successor as before. The test's unit is delegated as the product's is, and the test checks that the old runner has moved.

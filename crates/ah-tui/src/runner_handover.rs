@@ -1133,8 +1133,8 @@ pub struct UnitSuccessor {
     pub pid: u32,
     /// That process's start time (`/proc/<pid>/stat` field 22).
     pub start_ticks: u64,
-    /// The unit's cgroup directory, whose `cgroup.procs` lists what is left of
-    /// it; `None` where the unit's cgroup v2 path is not known.
+    /// The unit's cgroup directory, whose `cgroup.events` says whether anything
+    /// is left in it or below it; `None` where the unit's cgroup v2 path is not known.
     pub cgroup: Option<PathBuf>,
 }
 
@@ -1163,14 +1163,17 @@ impl UnitSuccessor {
         process_start_ticks(self.pid) == Some(self.start_ticks)
     }
 
-    /// Whether any process is left in the unit (its cgroup lists one). A unit
+    /// Whether any process is left in the unit, in its own cgroup or in one
+    /// below it: a runner moves itself into a cgroup below its unit's
+    /// ([`service_cgroup`]), so the unit's `cgroup.procs` says nothing
+    /// (<https://docs.kernel.org/admin-guide/cgroup-v2.html#un-populated-notification>). A unit
     /// whose cgroup is not known is taken to be occupied while its main
     /// process runs.
     #[cfg(unix)]
     fn occupied(&self) -> bool {
         match &self.cgroup {
-            Some(dir) => std::fs::read_to_string(dir.join("cgroup.procs"))
-                .is_ok_and(|procs| !procs.trim().is_empty()),
+            Some(dir) => std::fs::read_to_string(dir.join("cgroup.events"))
+                .is_ok_and(|events| events.lines().any(|line| line == "populated 1")),
             None => self.running(),
         }
     }
@@ -1196,21 +1199,40 @@ impl UnitSuccessor {
     }
 }
 
-/// Where a process is in a unit's service cgroup ([`unit_cgroup`]).
+/// The cgroup path of the systemd unit that the process at the cgroup `path` is
+/// in, when that unit is a service: `path` itself, or the nearest one above it.
+/// A runner moves itself from its unit's cgroup into one below it, beside the
+/// session cgroup its agent runs in (`ah_proc_contain::linux::delegation`), so
+/// the last component of its path is not the unit's.
+fn service_cgroup(path: &str) -> Option<&str> {
+    let mut unit = path;
+    while !unit.ends_with(".service") {
+        if unit.ends_with(".scope") {
+            return None;
+        }
+        unit = unit.rsplit_once('/')?.0;
+    }
+    Some(unit)
+}
+
+/// Where a unit's service cgroup is ([`unit_cgroup`]).
 #[derive(Debug, PartialEq, Eq)]
 struct UnitCgroup {
-    /// The cgroup v2 path (the `0::` line), when the v2 hierarchy names it.
+    /// Its cgroup v2 path (the `0::` line), when the v2 hierarchy names it.
     v2_path: Option<String>,
 }
 
 /// Whether a `/proc/<pid>/cgroup` listing puts the process in `unit`'s
-/// service, and where; `None` when it is not in the unit.
+/// service, and where that service is; `None` when it is not in the unit.
 fn unit_cgroup(listing: &str, unit: &str) -> Option<UnitCgroup> {
     let leaf = format!("{unit}.service");
     let mut found = None;
     for line in listing.lines() {
         let mut fields = line.splitn(3, ':');
         let (Some(id), Some(_), Some(path)) = (fields.next(), fields.next(), fields.next()) else {
+            continue;
+        };
+        let Some(path) = service_cgroup(path) else {
             continue;
         };
         if path.rsplit('/').next() != Some(leaf.as_str()) {
@@ -1634,14 +1656,19 @@ pub fn successor_unit_name(session_id: &str, generation: u64) -> String {
     ah_core::task_manager_wire::runner_unit_name(session_id, generation)
 }
 
-/// Whether a `/proc/self/cgroup` listing puts the process in a transient
-/// `ah-runner-*` user service, whose successor is then started as a unit of
+/// Whether a `/proc/self/cgroup` listing is that of a runner that is a
+/// transient `ah-runner-*` user service itself, whose successor is then started as a unit of
 /// its own (see [`successor_unit_name`]).
 pub fn unit_hosted_from_cgroup(cgroup: &str) -> bool {
     cgroup.lines().any(|line| {
         let path = line.rsplit(':').next().unwrap_or_default();
-        let unit = path.rsplit('/').next().unwrap_or_default();
-        unit.starts_with("ah-runner-") && unit.ends_with(".service")
+        // `runner` is where a runner moves itself in a unit of its own. In any
+        // other unit, another session's runner's among them, it makes a cgroup
+        // of its own name first (`ah_proc_contain::linux::delegation`).
+        service_cgroup(path).is_some_and(|unit| {
+            matches!(&path[unit.len()..], "" | "/runner")
+                && unit.rsplit('/').next().is_some_and(|name| name.starts_with("ah-runner-"))
+        })
     })
 }
 

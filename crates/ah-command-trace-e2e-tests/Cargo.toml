@@ -75,10 +75,6 @@ name = "https_origin_client"
 path = "src/bin/https_origin_client.rs"
 
 [[bin]]
-name = "http_canned_backend"
-path = "src/bin/http_canned_backend.rs"
-
-[[bin]]
 name = "proxied_http_client"
 path = "src/bin/proxied_http_client.rs"
 

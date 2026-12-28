@@ -1666,7 +1666,7 @@
     - [X] 4. Neither sweep (LRC-AREQ8's retention, LRC-AREQ9's cap) removes a live session's directory on Windows, or a starting one anywhere. On Windows the launch holds its directory with a handle that does not share deletion, and the sweep needs a handle for deletion before it removes anything. Both sweeps leave a directory written since they measured it, and the cap leaves one written in the last 15 minutes. A launch whose hold a sweep refuses tries again, and makes the directory again when it is gone.
     - [X] 5. One launch at a time sweeps a root, so launches that start together evict no more than the cap asks for. Both sweeps look only at directories a launch wrote. The cap counts allocated disk space on Unix, and what is left of a directory whose removal failed, which later sweeps still know for a launch's.
     - [X] 6. No test sweeps a developer's own captures: the suite script, the nextest configuration, the =ah-cli= unit tests' environment snapshot and the two integration tests that launch without that root name a scratch one.
-    - [ ] 7. After the landing: the test of a sandboxed capture runs in CI, in the =sandbox-isolation= job, whose fresh guest has the systemd user manager that a sandboxed launch asks for its scope. =test-sandboxed-session-suites-linux= selects only =ah-cli= tests, so the job gets a step with a recipe of its own, =just test-sandboxed-capture-linux=, that runs exactly this test and fails when it finds none.
+    - [X] 7. The test of a sandboxed capture runs in CI, in the =sandbox-isolation= job, whose fresh guest has the systemd user manager that a sandboxed launch asks for its scope. =test-sandboxed-session-suites-linux= selects only =ah-cli= tests, so the job gets a step with a recipe of its own, =just test-sandboxed-capture-linux=, that runs exactly this test and fails when it finds none. The step runs on promotion to =dev= and has not run there yet.
 
 *** Verification
     - test_name: the_oldest_closed_sessions_are_evicted_to_bring_the_total_within_the_cap
@@ -1725,10 +1725,11 @@
       falsifying_mutation: dropping the export, its parsing or the launch's sweep fails it.
     - test_name: sandboxed_capture_reaches_the_recorder_through_the_notification_sink
       file: crates/ah-command-trace-e2e-tests/tests/transparent_capture_ahr.rs
-      description: The real =ah claude= in its default sandbox, with a stand-in agent and provider: the request sent inside the sandbox is captured, with a capture root of the test's own, and reaches the recorder as one =LlmRequest= with its token usage. Runs in CI's =sandbox-isolation= job (deliverable 7).
-      status: pending (not run on this change: where it was tried there is no systemd user manager, and the launch ends before the capture starts)
+      description: The real =ah claude= in its default sandbox, with a stand-in agent and provider: the request sent inside the sandbox is captured, with a capture root of the test's own below =/tmp=, and reaches the recorder as one =LlmRequest= with its token usage; the capture's log is in that root on the host afterwards. Runs in CI's =sandbox-isolation= job (deliverable 7).
+      status: passing (Linux, on a host with a systemd user manager; both mutations are caught; not yet run in CI)
       allowed_mocks: the agent and the provider
-      falsifying_mutation: leaving the capture directory out of the sandbox's mounts must fail it; to be shown with the first run.
+      falsifying_mutation: leaving the capture directory out of the sandbox's mounts fails it (the sandbox covers =/tmp=, so nothing else carries the log to the host), and so does not handing the capture the recorder's notification sink.
+      negative_control: without a systemd user manager the test fails, and does not skip.
 
 ** M9l: A sandbox profile's access to viewers and dashboards on macOS (SBP-AREQ7)
    :PROPERTIES:

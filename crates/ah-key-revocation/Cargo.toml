@@ -1,0 +1,54 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-key-revocation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "The signed revocation list of the key broker's authorities, and the target's fetcher that turns it into sshd's RevokedKeys (specs/Sandboxing/Key-Broker.md, KBR-M9)"
+
+[features]
+default = []
+# The target's fetcher (module `target`, binary ah-key-revocation-fetch).
+# Off for the authority and its signer, which need only the list format and
+# fetch nothing.
+target = [
+  "dep:ah-process-output",
+  "dep:libc",
+  "dep:serde",
+  "dep:serde_json",
+  "dep:sha2",
+  "dep:toml",
+  "dep:ureq",
+]
+
+[dependencies]
+ah-process-output = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+thiserror = { workspace = true }
+toml = { workspace = true, optional = true }
+ureq = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[[bin]]
+name = "ah-key-revocation-fetch"
+path = "src/bin/ah-key-revocation-fetch.rs"
+required-features = ["target"]
+
+[[test]]
+name = "target"
+path = "tests/target.rs"
+required-features = ["target"]
+
+[[test]]
+name = "vm_e2e"
+path = "tests/vm_e2e.rs"
+required-features = ["target"]

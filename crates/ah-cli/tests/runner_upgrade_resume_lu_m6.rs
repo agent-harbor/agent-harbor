@@ -1113,15 +1113,20 @@ impl Drop for Units {
     }
 }
 
-/// The service unit whose cgroup holds `pid`, read from `/proc/<pid>/cgroup`.
+/// The service unit whose cgroup, or one below it, holds `pid`, read from
+/// `/proc/<pid>/cgroup`.
 fn service_of(pid: u32) -> Option<String> {
     let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
     cgroup.lines().find_map(|line| {
-        line.rsplit('/')
-            .next()
-            .filter(|leaf| leaf.ends_with(".service"))
-            .map(str::to_string)
+        line.rsplit('/').find(|name| name.ends_with(".service")).map(str::to_string)
     })
+}
+
+/// Whether `pid` moved itself into the cgroup a runner makes for itself below
+/// its unit's, as it does before it makes its session cgroup.
+fn is_below_its_unit(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .is_ok_and(|cgroup| cgroup.lines().any(|line| line.ends_with(".service/runner")))
 }
 
 /// Whether the user manager reports `unit` active.
@@ -1177,6 +1182,8 @@ fn start_in_unit(command: &std::process::Command, unit: &str, dir: &Path, log: &
     }
     let status = std::process::Command::new("systemd-run")
         .args(["--user", "--quiet", "--collect", "--property=Type=exec"])
+        // As the product starts it: the runner makes cgroups below the unit's.
+        .arg("--property=Delegate=yes")
         .arg(format!("--unit={unit}"))
         .arg(format!("--working-directory={}", dir.display()))
         .arg(format!(
@@ -1294,6 +1301,10 @@ async fn a_runner_hosted_as_its_own_unit_hands_over_to_a_unit_of_its_own() {
         service_of(old_pid).as_deref(),
         Some(format!("{old_unit}.service").as_str()),
         "the old runner is hosted as its own unit"
+    );
+    assert!(
+        is_below_its_unit(old_pid),
+        "vacuity: the old runner made its session cgroup, as one of a real launch does"
     );
 
     let hooks = Hooks::of(&fixture);

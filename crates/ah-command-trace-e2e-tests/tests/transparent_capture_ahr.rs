@@ -74,10 +74,7 @@ fn apply_isolated_agent_harbor_env(cmd: &mut Command, root: &Path) {
     // A captured launch removes closed sessions' directories under the capture
     // root, which must not be the developer's own.
     cmd.env("_AH_TEST_HOME", fake_home)
-        .env(
-            "AH_REQUEST_CAPTURE_ROOT",
-            root.join(".test-request-capture"),
-        )
+        .env("AH_REQUEST_CAPTURE_ROOT", isolated_capture_root(root))
         .env("AH_HOME", ah_state);
 }
 
@@ -567,7 +564,39 @@ struct HostHomeLaunch {
     events: Vec<SessionEvent>,
     /// `AH_MONITORING_CAPABILITIES` as the agent process saw it.
     agent_capabilities: serde_json::Value,
+    /// What the launch left in the capture logs under its capture root, read
+    /// outside the sandbox before the root was removed. A launch that is not
+    /// captured leaves none.
+    // Read only by the sandboxed test, which is Linux-only.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    capture_logs: Vec<String>,
     log_path: PathBuf,
+}
+
+/// The directory a launch isolated under `root` captures below.
+fn isolated_capture_root(root: &Path) -> PathBuf {
+    root.join(".test-request-capture")
+}
+
+/// The capture logs under `root` (`<root>/<agent>/<session>/captures.ndjson`).
+/// A directory that is missing or cannot be read holds none.
+fn capture_logs_under(root: &Path) -> Vec<String> {
+    let entries = |dir: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect()
+    };
+    entries(root)
+        .iter()
+        .flat_map(|agent| entries(agent))
+        .filter_map(|session| {
+            std::fs::read_to_string(session.join(llm_api_proxy::capture_dir::CAPTURE_LOG_FILE_NAME))
+                .ok()
+        })
+        .collect()
 }
 
 /// Run the wrapper's composition, `ah <agent> --no-sandbox --working-copy
@@ -612,28 +641,16 @@ enum StandInTraffic<'a> {
     /// One non-inference probe and one inference request, with this
     /// `https_origin_client` ([`write_request_sending_stand_in`]).
     Host(&'a Path),
-    /// One inference request, to a backend it runs itself
-    /// ([`write_in_sandbox_request_stand_in`]).
+    /// One inference request and no probe, with this `https_origin_client`
+    /// ([`write_request_sending_stand_in`]).
     // Constructed only by `sandboxed_capture_reaches_the_recorder_through_the_notification_sink`,
     // which is `#[cfg(target_os = "linux")]` because the local sandbox is.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    InSandbox(InSandboxBackend<'a>),
+    InferenceOnly(&'a Path),
     /// One inference request to `<OPENAI_BASE_URL>/responses`, through the
     /// environment proxy as Codex sends it, with this `proxied_http_client`
     /// ([`write_proxied_codex_stand_in`]).
     ProxiedCodex(&'a Path),
-}
-
-/// The inference backend a sandboxed stand-in runs on its own loopback: the
-/// sandbox's network namespace cannot reach one on the host's. Built only
-/// with [`StandInTraffic::InSandbox`], so off Linux its fields are unread.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-struct InSandboxBackend<'a> {
-    client: &'a Path,
-    backend: &'a Path,
-    listen: SocketAddr,
-    response_body: &'a Path,
-    request_log: &'a Path,
 }
 
 /// [`run_recorded_host_home_launch`], with any [`StandInTraffic`], in the
@@ -707,10 +724,12 @@ async fn run_recorded_launch(
     .expect("install the stand-in agent");
     let stand_in = match traffic {
         StandInTraffic::Host(sender) => {
-            write_request_sending_stand_in(&temp.path().join("sender"), &stand_in, sender)
+            let paths = ["/agent-harbor/non-llm-probe", "/v1/messages"];
+            write_request_sending_stand_in(&temp.path().join("sender"), &stand_in, sender, &paths)
         }
-        StandInTraffic::InSandbox(backend) => {
-            write_in_sandbox_request_stand_in(&temp.path().join("sender"), &stand_in, &backend)
+        StandInTraffic::InferenceOnly(sender) => {
+            let paths = ["/v1/messages"];
+            write_request_sending_stand_in(&temp.path().join("sender"), &stand_in, sender, &paths)
         }
         StandInTraffic::ProxiedCodex(client) => {
             write_proxied_codex_stand_in(&temp.path().join("sender"), &stand_in, client)
@@ -762,6 +781,21 @@ async fn run_recorded_launch(
         cmd.env(key, value);
     }
     apply_isolated_agent_harbor_env(&mut cmd, temp.path());
+    // The default sandbox leaves the caller's files writable but covers `/tmp`
+    // with one of its own. Below `/tmp`, only the launch's mount of the capture
+    // directory carries what the capture writes to the host; below `temp`,
+    // which may be in the home, the capture would get there without it.
+    let sandboxed_capture_root = sandboxed.then(|| {
+        tempfile::Builder::new()
+            .prefix("ah-sandboxed-capture-")
+            .tempdir_in("/tmp")
+            .expect("create the capture root below /tmp")
+    });
+    let capture_root = match &sandboxed_capture_root {
+        Some(root) => root.path().to_path_buf(),
+        None => isolated_capture_root(temp.path()),
+    };
+    cmd.env("AH_REQUEST_CAPTURE_ROOT", &capture_root);
     cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
 
     let output = timeout(RECORD_TIMEOUT, cmd.output())
@@ -810,6 +844,7 @@ async fn run_recorded_launch(
     HostHomeLaunch {
         events,
         agent_capabilities,
+        capture_logs: capture_logs_under(&capture_root),
         log_path,
     }
 }
@@ -1423,9 +1458,10 @@ async fn own_plain_http_endpoint_of_a_network_agent_is_captured() {
 /// recorded no `LlmRequest` and superseded its capability with the degraded
 /// profile. The capture now connects to the recorder's sink instead.
 ///
-/// The sandbox's network namespace has only its own loopback, so the
-/// stand-in runs the inference backend there ([`InSandboxBackend`]) and the
-/// route points the provider host's inference endpoints at it.
+/// The backend listens on the host's loopback. A captured launch's route
+/// target there is a necessary service of the session
+/// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §7): the launch has the
+/// capture reach it through the sandbox's uplink.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn sandboxed_capture_reaches_the_recorder_through_the_notification_sink() {
@@ -1433,25 +1469,16 @@ async fn sandboxed_capture_reaches_the_recorder_through_the_notification_sink() 
     let proxy = llm_api_proxy_path();
     let shim = ah_command_trace_e2e_tests::find_shim_path();
     let client = https_origin_client_path();
-    let backend = https_origin_client_path().with_file_name("http_canned_backend");
-    let temp = tempdir().expect("tempdir");
     let case = TRANSPARENT_AHR_CASES
         .iter()
         .find(|case| case.agent == "claude")
         .copied()
         .expect("the claude capture case");
-    let response_body = temp.path().join("response.json");
-    std::fs::write(&response_body, case.response_body).expect("write the canned response");
-    let request_log = temp.path().join("backend-requests.log");
-    // Any port: the sandbox's loopback is its own. Taken from the host's
-    // free ones only so the route names a plausible address.
-    let listen = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("pick a backend port");
+    let (backend_addr, mut backend_rx) = start_backend_http(case.response_body.as_bytes()).await;
     // The upstream is never reached: only the inference request is sent, and
     // the route sends it to the backend.
     let route = format!(
-        "{}=https://{LOOPBACK_UPSTREAM_HOST}:9,backend=http://{listen}",
+        "{}=https://{LOOPBACK_UPSTREAM_HOST}:9,backend=http://{backend_addr}",
         case.origin_host
     );
 
@@ -1466,22 +1493,20 @@ async fn sandboxed_capture_reaches_the_recorder_through_the_notification_sink() 
             ("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:9".into()),
         ],
         &["LLM_API_PROXY"],
-        StandInTraffic::InSandbox(InSandboxBackend {
-            client: &client,
-            backend: &backend,
-            listen,
-            response_body: &response_body,
-            request_log: &request_log,
-        }),
+        StandInTraffic::InferenceOnly(&client),
         true,
     )
     .await;
     let context = format!("log={}", launch.log_path.display());
 
-    let served = std::fs::read_to_string(&request_log).unwrap_or_default();
+    let served = timeout(OBSERVE_TIMEOUT, backend_rx.recv())
+        .await
+        .unwrap_or_else(|_| panic!("the inference request never reached the backend; {context}"))
+        .expect("backend channel");
     assert!(
-        served.starts_with("POST /v1/messages HTTP/1.1"),
-        "the inference request never reached the in-sandbox backend: {served:?}; {context}"
+        served.head.starts_with("POST /v1/messages HTTP/1.1"),
+        "the backend is sent the inference request: {:?}; {context}",
+        served.head
     );
     let llm_events = llm_request_events(&launch.events);
     assert_eq!(
@@ -1511,15 +1536,30 @@ async fn sandboxed_capture_reaches_the_recorder_through_the_notification_sink() 
         "local-mitm",
         "{context}"
     );
+    // The capture runs in the sandbox and writes into the capture root of the
+    // host. This launch's root is below `/tmp`, which the sandbox covers, so
+    // the launch has to mount the capture directory. Without the mount its
+    // files stay in the sandbox and are gone with it, and no later launch can
+    // find or bound them (LRC-AREQ8, LRC-AREQ9).
+    assert!(
+        matches!(launch.capture_logs.as_slice(), [log] if log.contains(r#""path":"/v1/messages""#)),
+        "the sandboxed capture writes its log into the launch's capture root: {:?}; {context}",
+        launch.capture_logs
+    );
 }
 
 /// Write a Claude stand-in at `dir/claude` that runs `fake` with its
 /// arguments (keeping the fake's logs and version output), and then, for a
-/// launch given `ANTHROPIC_BASE_URL`, sends one non-inference probe and one
-/// `/v1/messages` request to that URL with `sender`, trusting only the MITM
-/// CA the capture wrapper provides (`AH_RAW_TLS_MITM_CA_CERT`).
+/// launch given `ANTHROPIC_BASE_URL`, sends one request for each of `paths` to
+/// that URL with `sender`, trusting only the MITM CA the capture wrapper
+/// provides (`AH_RAW_TLS_MITM_CA_CERT`).
 #[cfg(unix)]
-fn write_request_sending_stand_in(dir: &Path, fake: &Path, sender: &Path) -> PathBuf {
+fn write_request_sending_stand_in(
+    dir: &Path,
+    fake: &Path,
+    sender: &Path,
+    paths: &[&str],
+) -> PathBuf {
     use std::os::unix::fs::PermissionsExt as _;
 
     std::fs::create_dir_all(dir).expect("create sender stand-in dir");
@@ -1531,10 +1571,11 @@ case " $* " in *" --version "*|*" -v "*) exit 0 ;; esac
 [ -n "${{ANTHROPIC_BASE_URL:-}}" ] || exit 0
 addr=${{ANTHROPIC_BASE_URL#https://}}
 addr=${{addr%%/*}}
-exec {sender} "$addr" 127.0.0.1 "${{AH_RAW_TLS_MITM_CA_CERT:?no MITM CA}}" /agent-harbor/non-llm-probe /v1/messages
+exec {sender} "$addr" 127.0.0.1 "${{AH_RAW_TLS_MITM_CA_CERT:?no MITM CA}}" {paths}
 "#,
         fake = quote(fake),
         sender = quote(sender),
+        paths = paths.join(" "),
     );
     let path = dir.join("claude");
     std::fs::write(&path, script).expect("write sender stand-in");
@@ -1544,7 +1585,12 @@ exec {sender} "$addr" 127.0.0.1 "${{AH_RAW_TLS_MITM_CA_CERT:?no MITM CA}}" /agen
 }
 
 #[cfg(not(unix))]
-fn write_request_sending_stand_in(_dir: &Path, fake: &Path, _sender: &Path) -> PathBuf {
+fn write_request_sending_stand_in(
+    _dir: &Path,
+    fake: &Path,
+    _sender: &Path,
+    _paths: &[&str],
+) -> PathBuf {
     fake.to_path_buf()
 }
 
@@ -1632,53 +1678,6 @@ async fn start_plain_http_endpoint(
         }
     });
     (addr, received, task)
-}
-
-/// Write a Claude stand-in at `dir/claude` that runs `fake` with its
-/// arguments, and then, for a launch given `ANTHROPIC_BASE_URL`, starts the
-/// [`InSandboxBackend`] on its own loopback and sends one `/v1/messages`
-/// request to that URL with the backend's client, trusting only the MITM CA
-/// the capture wrapper provides.
-#[cfg(unix)]
-fn write_in_sandbox_request_stand_in(
-    dir: &Path,
-    fake: &Path,
-    backend: &InSandboxBackend<'_>,
-) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    std::fs::create_dir_all(dir).expect("create sender stand-in dir");
-    let quote = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
-    let script = format!(
-        r#"#!/bin/sh
-{fake} "$@" || exit $?
-case " $* " in *" --version "*|*" -v "*) exit 0 ;; esac
-[ -n "${{ANTHROPIC_BASE_URL:-}}" ] || exit 0
-addr=${{ANTHROPIC_BASE_URL#https://}}
-addr=${{addr%%/*}}
-exec {backend} {listen} {body} {log} -- {client} "$addr" 127.0.0.1 "${{AH_RAW_TLS_MITM_CA_CERT:?no MITM CA}}" /v1/messages
-"#,
-        fake = quote(fake),
-        backend = quote(backend.backend),
-        listen = backend.listen,
-        body = quote(backend.response_body),
-        log = quote(backend.request_log),
-        client = quote(backend.client),
-    );
-    let path = dir.join("claude");
-    std::fs::write(&path, script).expect("write sender stand-in");
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-        .expect("make sender stand-in executable");
-    path
-}
-
-#[cfg(not(unix))]
-fn write_in_sandbox_request_stand_in(
-    _dir: &Path,
-    fake: &Path,
-    _backend: &InSandboxBackend<'_>,
-) -> PathBuf {
-    fake.to_path_buf()
 }
 
 async fn run_transparent_ahr_case(

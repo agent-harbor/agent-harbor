@@ -72,6 +72,15 @@ for a scope, so the recipe runs through `scripts/in-delegated-cgroup.sh`, which
 enters a `systemd-run --user --scope -p Delegate=yes` scope unless the current
 cgroup is already writable (an AH sandbox, a delegated scope).
 
+`just test-sandboxed-capture-linux` runs one more real launch in the same job:
+`sandboxed_capture_reaches_the_recorder_through_the_notification_sink`
+(`crates/ah-command-trace-e2e-tests/tests/transparent_capture_ahr.rs`). `ah claude`
+starts in the default sandbox posture with a stand-in agent and provider; the
+capture proxy inside the sandbox delivers the request to the recorder outside
+and writes its log into the capture root of the host. The launch asks the
+systemd user manager for its scope and the test fails without one, so it cannot
+run on the generic Linux shard.
+
 **Not run in CI, listed by name.** Five `sandbox_repository_boundary` tests
 drive `ah branch create --fs-snapshots zfs` or set `AH_TEST_ZFS=1` and need a
 ZFS pool plus the ah-fs-snapshots daemon, which no hosted or ephemeral runner
