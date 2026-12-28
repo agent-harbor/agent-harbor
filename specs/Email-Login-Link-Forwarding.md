@@ -487,6 +487,16 @@ backend therefore always uses the real-Chromium engine, never an Electron `Brows
   Agent Browser Profile is sealed into the vault by `ah credentials push` and synchronized to the
   operator's other devices, and that any agent allowed to run `ah browser --profile <NAME>` can
   read the mailbox.
+- ☐ When the run ends, `setup` also writes a
+  [site mode](Agent-Browsers/Agent-Browser-Profiles.md#site-modes) into the profile for
+  the web-mail host: `operator-only`, with the source `email-forwarding-setup`. From then on
+  no agent that drives the profile can open that host, unless the operator's own entry
+  allows it. Engines that can't enforce site modes then refuse the profile. The person's
+  own use of the profile is unchanged. An entry that the operator wrote for that host is kept. A later run of `setup` on the same profile, started from
+  the operator's terminal (`setup` refuses to start inside an agent's task), treats its own
+  entry (the one with this source) as `agent`, in memory, for the setup window it opens
+  (`setupBrowserOpen`) only; no other window or process on the profile gains it. Once this is built, the warning above says so instead of
+  naming the agents. _Design choice, 2026-12-27._
 - The backend never imports cookies into either kind of profile. In particular it does not run
   the cookie priming that `launchRealChromium` performs for `ah ask`.
 
