@@ -137,11 +137,13 @@ fi
 . "$AH_HOOKS_VENDOR_DIR/pinned-launcher-lib.sh"
 
 # The facet composition's listed texts. The dispatcher is the current revision
-# (4); a slot holding it is left as it is. AH_FACET_DISPATCHER_OLDER_SHA256 is
-# the space-separated list of earlier published revisions (3), which an
+# (5); a slot holding it is left as it is. AH_FACET_DISPATCHER_OLDER_SHA256 is
+# the space-separated list of earlier published revisions (3 and 4), which an
 # installer replaces. Every other marker-bearing slot is unlisted (moved aside).
-readonly AH_FACET_DISPATCHER_SHA256=ecd7f422af26466bcbb34e69eaa2bedd769602821235f3c05c91ef3122b6d62c
-readonly AH_FACET_DISPATCHER_OLDER_SHA256="26bb75665553b4654f23cb2a707a0f1df51ef93b422122c1d3ee5051ba92cc62"
+# Revision 3 (AH_FACET_DISPATCHER_R3_SHA256) refuses the name `<event>.repro-local`.
+readonly AH_FACET_DISPATCHER_SHA256=03169c54b3308cef3f9c6189505e795a05f2af1e6f7a073316df3f6c05e6a81a
+readonly AH_FACET_DISPATCHER_R3_SHA256=26bb75665553b4654f23cb2a707a0f1df51ef93b422122c1d3ee5051ba92cc62
+readonly AH_FACET_DISPATCHER_OLDER_SHA256="$AH_FACET_DISPATCHER_R3_SHA256 ecd7f422af26466bcbb34e69eaa2bedd769602821235f3c05c91ef3122b6d62c"
 readonly AH_FACET_BRIDGE_SHA256=d809ac93f2babb7e2a9106f28273ec9892664062f7e3321495488c762eddfc14
 readonly AH_FACET_SUPERSEDED_SHA256=32ea2f637c1e361e9335163c2ab5a3d7fa6798d161155040dd282bca302781e5
 
@@ -1392,11 +1394,22 @@ ah_hooks_fail_chained_unlisted() {
   fail "$1: $1.repro-local, which Reprobuild's earlier dispatcher (K1) runs, holds a dispatcher whose sha256 is not listed; it is left in place. Look at it, then replace it with scripts/hooks/facet-dispatcher-v1.sh (mode 0755)."
 }
 
-# Event $1's moved dispatcher is an older revision, which refuses to run under
-# the name `<event>.repro-local`: replace it with the current one, or, in
-# report mode, fail and name it.
+# Event $1's moved dispatcher is an older revision: replace it with the current
+# one, or, in report mode, name it. Revision 3 refuses to run under the name
+# `<event>.repro-local`, which is a failure; a later one runs.
 ah_hooks_repair_chained() {
   local event="$1" effect
+  if [ "$(ah_hooks_sha256 "$AH_H/$event.repro-local")" != "$AH_FACET_DISPATCHER_R3_SHA256" ]; then
+    if [ -n "$ah_hooks_report" ]; then
+      say "$event: would replace the older facet-dispatcher revision at $event.repro-local."
+    elif ah_hooks_write_dispatcher "$AH_H/$event.repro-local"; then
+      say "$event: replaced the older facet-dispatcher revision at $event.repro-local."
+    else
+      fail "$event: cannot replace the older facet-dispatcher at $event.repro-local; the older one still runs there."
+      return 1
+    fi
+    return 0
+  fi
   effect="$(ah_hooks_refusal_effect "$event")"
   if [ -n "$ah_hooks_report" ]; then
     fail "$event: Reprobuild's installer moved the facet-dispatcher to $event.repro-local, and that older revision refuses to run under this name: $effect. Run scripts/install-git-hooks.sh, which replaces it with the current revision."

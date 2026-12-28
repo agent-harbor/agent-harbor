@@ -78,8 +78,10 @@ LOG_DIR = (
 # The facet composition's listed texts (Reprobuild's hook specification,
 # §"Facet Composition"): the current dispatcher revision, the bridge and the
 # superseded stub. Earlier dispatcher revisions are never vendored or written.
-DISPATCHER_SHA256 = "ecd7f422af26466bcbb34e69eaa2bedd769602821235f3c05c91ef3122b6d62c"
-# The earlier published revision (3), which an install replaces.
+DISPATCHER_SHA256 = "03169c54b3308cef3f9c6189505e795a05f2af1e6f7a073316df3f6c05e6a81a"
+# The earlier published revisions, which an install replaces: 4, and 3, which
+# refuses the name `<event>.repro-local`.
+REVISION_4_SHA256 = "ecd7f422af26466bcbb34e69eaa2bedd769602821235f3c05c91ef3122b6d62c"
 OLDER_DISPATCHER_SHA256 = "26bb75665553b4654f23cb2a707a0f1df51ef93b422122c1d3ee5051ba92cc62"
 BRIDGE_SHA256 = "d809ac93f2babb7e2a9106f28273ec9892664062f7e3321495488c762eddfc14"
 SUPERSEDED_SHA256 = "32ea2f637c1e361e9335163c2ab5a3d7fa6798d161155040dd282bca302781e5"
@@ -856,9 +858,33 @@ class HookFixture(unittest.TestCase):
             if managed:
                 self.plant(f"{event}.repro-managed", k2(event))
 
+    def revision_4(self) -> str:
+        """Revision 4's text: revision 5 without the journal check and with
+        the caller's PATH for its own commands."""
+        text = (ROOT / "scripts" / "hooks" / "facet-dispatcher-v1.sh").read_text()
+
+        def cut(text: str, start: str, end: str) -> str:
+            head, found, rest = text.partition(start)
+            self.assertTrue(found, start)
+            _, found, tail = rest.partition(end)
+            self.assertTrue(found, end)
+            return head + end + tail
+
+        text = text.replace("v1 revision 5", "v1 revision 4", 1)
+        text = cut(text, "# An open journal:", '[ -L "$self" ]')
+        text = cut(text, "# The dispatcher's own commands", "uid=$(id -u)")
+        text = cut(text, '    if ! [ "$realtop" -ef "$tree" ]', "    case $realhooks/ in")
+        text = text.replace("CDPATH= command cd -- ", "cd ", 1)
+        text = text.replace(
+            "bare=$(git", 'abs() { (cd -P -- "$1" 2>/dev/null && pwd -P) ; }\nbare=$(git', 1
+        )
+        text = text.replace("PATH=$callpath ", "")
+        self.assertEqual(hashlib.sha256(text.encode()).hexdigest(), REVISION_4_SHA256)
+        return text
+
     def older_dispatcher(self) -> str:
         """Revision 3's text: revision 4 without the chained name."""
-        text = (ROOT / "scripts" / "hooks" / "facet-dispatcher-v1.sh").read_text()
+        text = self.revision_4()
         text = text.replace("v1 revision 4", "v1 revision 3", 1)
         text = text.replace("event=${event%.repro-local}\n", "", 1)
         self.assertEqual(
@@ -1385,8 +1411,11 @@ class MigrationTests(HookFixture):
         self.assertTrue(young.exists(), "a temporary younger than an hour is kept")
         self.assertFalse(scratch.exists(), self.log.hint())
         self.assertFalse(lock_d.exists(), self.log.hint())
-        self.assertFalse(
-            (self.repo / ".git" / "ah-install-git-hooks.lock").exists(), self.log.hint()
+        # Without flock(1) (macOS) nothing can tell that it is free, so it stays.
+        self.assertEqual(
+            (self.repo / ".git" / "ah-install-git-hooks.lock").exists(),
+            shutil.which("flock") is None,
+            self.log.hint(),
         )
         self.assertTrue(saved.exists(), "removed only after T1")
         self.assertTrue(mine.exists(), "not a temporary's name")
@@ -1598,6 +1627,23 @@ class ChainedDispatcherTests(HookFixture):
         )
         self.assert_checked()
 
+    def test_revision_4_there_still_runs_and_is_replaced(self) -> None:
+        """Unlike revision 3 it serves the name, so a report is no failure."""
+        self.install()
+        for event in ("pre-commit", "pre-push"):
+            self.plant(event, self.revision_4())
+        self.reprobuild_v0()
+        self.commit()
+        self.take_marks()
+        report = self.install("--report")
+        self.assertIn("would replace the older", report.stderr, self.log.hint())
+        self.assertNotIn("refused", report.stderr, self.log.hint())
+        self.install()
+        self.assertEqual(
+            sha256(self.hook("pre-commit.repro-local")), DISPATCHER_SHA256
+        )
+        self.assert_checked()
+
     def test_an_unlisted_one_is_moved_aside_and_replaced(self) -> None:
         self.install()
         spoof = self.older_dispatcher() + "exit 0\n"
@@ -1781,6 +1827,292 @@ class MovedCheckoutTests(HookFixture):
         result = self.commit(cwd=worktree)
         self.assertIn("pinned launcher", result.stderr, self.log.hint())
         self.assertEqual(self.take_marks(), [], self.log.hint())
+
+
+class DispatcherPathTests(HookFixture):
+    """The dispatcher's own commands never come from the work tree or the
+    hooks directory; the facets get the caller's PATH."""
+
+    COMMANDS = ("git", "find", "id", "mktemp", "cat", "rm")
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.install()
+        self.planted_ran = self.tmp / "planted.txt"
+        self.facet_path_seen = self.tmp / "facet-path.txt"
+        for event in ("pre-commit", "pre-push"):
+            # The dispatcher starts a facet with an interpreter argument on a
+            # line of its own: one of each kind.
+            for name, first in (("80-local", "#!/bin/sh"), ("81-local", "#!/bin/sh -e")):
+                self.plant(
+                    f"{event}.d/{name}",
+                    f'{first}\nprintf "%s\\n" "$PATH" >>"{self.facet_path_seen}"\n',
+                )
+            # Only the dispatcher and this probe run: the other facets start
+            # git themselves, through the PATH they are given.
+            self.hook(f"{event}.d/{FACET}").unlink()
+
+    def plant_commands(self, folder: Path) -> Path:
+        """Stand-ins that record their run and then do the real command's work."""
+        for name in self.COMMANDS:
+            real = shutil.which(name)
+            self.assertIsNotNone(real, name)
+            write_executable(
+                folder / name,
+                f'#!/bin/sh\necho {name} >>"{self.planted_ran}"\nexec {real} "$@"\n',
+            )
+        return folder
+
+    def run_hook(
+        self, event: str, path: str, *, name: str | None = None, **extra: str
+    ) -> subprocess.CompletedProcess[str]:
+        """The hook as git starts it: at the top of the work tree."""
+        self.facet_path_seen.unlink(missing_ok=True)
+        self.planted_ran.unlink(missing_ok=True)
+        return self.run_cmd([str(self.hook(name or event))], PATH=path, **extra)
+
+    def test_a_command_in_the_checkout_is_not_run(self) -> None:
+        tree = self.plant_commands(self.repo / "dev-bin")
+        inside_hooks = self.plant_commands(self.hook("tools"))
+        link = self.tmp / "looks-outside"
+        link.symlink_to(tree)
+        system = self.env()["PATH"]
+        cases = {
+            "in the work tree": str(tree),
+            "in the hooks directory": str(inside_hooks),
+            "through a link": str(link),
+            "through dots": f"{self.bin}/../repo/dev-bin",
+            "relative": "dev-bin",
+        }
+        for label, entry in cases.items():
+            for event in ("pre-commit", "pre-push"):
+                with self.subTest(entry=label, event=event):
+                    path = f"{entry}:{system}"
+                    result = self.run_hook(event, path)
+                    self.assertEqual(result.returncode, 0, self.log.hint())
+                    self.assertFalse(self.planted_ran.exists(), self.log.hint())
+                    self.assertEqual(
+                        self.facet_path_seen.read_text(), f"{path}\n" * 2, self.log.hint()
+                    )
+
+    def test_revision_4_runs_it(self) -> None:
+        """The control: the same stand-ins do run under revision 4."""
+        tree = self.plant_commands(self.repo / "dev-bin")
+        self.plant("pre-push", self.revision_4())
+        result = self.run_hook("pre-push", f"{tree}:{self.env()['PATH']}")
+        self.assertEqual(result.returncode, 0, self.log.hint())
+        ran = set(self.planted_ran.read_text().split())
+        self.assertLessEqual({"git", "find", "id", "mktemp"}, ran, self.log.hint())
+
+    def test_the_current_folder_is_not_searched(self) -> None:
+        """An empty entry means the current folder, which is the work tree."""
+        self.plant_commands(self.repo)
+        for path in (f":{self.env()['PATH']}", f"{self.env()['PATH']}:"):
+            with self.subTest(path=path[:1] or "end"):
+                result = self.run_hook("pre-commit", path)
+                self.assertEqual(result.returncode, 0, self.log.hint())
+                self.assertFalse(self.planted_ran.exists(), self.log.hint())
+
+    def test_with_nothing_left_it_refuses_and_runs_nothing(self) -> None:
+        tree = self.plant_commands(self.repo / "dev-bin")
+        for path in (str(tree), "", "dev-bin"):
+            with self.subTest(path=path):
+                result = self.run_hook("pre-commit", path)
+                self.assertEqual(result.returncode, 1, self.log.hint())
+                self.assertIn("PATH names no directory outside", result.stderr)
+                self.assertFalse(self.planted_ran.exists(), self.log.hint())
+                self.assertFalse(self.facet_path_seen.exists(), self.log.hint())
+
+    def test_a_push_from_outside_a_configured_work_tree(self) -> None:
+        """With core.worktree (every submodule has it) git starts the hook
+        where it was called, not at the top. The push goes on; it is refused
+        only when PATH names a folder inside the work tree git names."""
+        self.run_ok(["git", "config", "core.worktree", str(self.repo)])
+        no_hooks = self.tmp / "no-hooks"
+        no_hooks.mkdir()
+        self.run_ok(["git", "-c", f"core.hooksPath={no_hooks}", "commit", "-q",
+                     "--allow-empty", "-m", "x"])
+        remote = self.tmp / "remote.git"
+        self.run_ok(["git", "init", "-q", "--bare", str(remote)])
+        git_dir = str(self.repo / ".git")
+        push = ["push", "-q", f"file://{remote}"]
+        for n, (command, cwd) in enumerate((
+            (["git", *push], self.repo / ".git"),
+            (["git", f"--git-dir={git_dir}", *push], self.tmp),
+            (["git", f"--git-dir={git_dir}", f"--work-tree={self.repo}", *push], self.tmp),
+        )):
+            with self.subTest(command=command[1], cwd=cwd.name, n=n):
+                self.facet_path_seen.unlink(missing_ok=True)
+                self.run_ok([*command, f"HEAD:refs/heads/b{n}"], cwd=cwd)
+                self.assertTrue(self.facet_path_seen.exists(), self.log.hint())
+        tree = self.plant_commands(self.repo / "dev-bin")
+        path = f"{tree}:{self.env()['PATH']}"
+        self.facet_path_seen.unlink(missing_ok=True)
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        refused = self.run_cmd(
+            ["git", f"--git-dir={git_dir}", *push, "HEAD:refs/heads/no"], cwd=elsewhere, PATH=path
+        )
+        self.assertNotEqual(refused.returncode, 0, self.log.hint())
+        self.assertIn("inside the work tree", refused.stderr, self.log.hint())
+        self.assertFalse(self.facet_path_seen.exists(), self.log.hint())
+        # Named in GIT_WORK_TREE, the tree is known before any command runs.
+        self.planted_ran.unlink(missing_ok=True)
+        result = self.run_cmd(
+            [str(self.hook("pre-commit"))], cwd=elsewhere, PATH=path,
+            GIT_DIR=git_dir, GIT_WORK_TREE=str(self.repo),
+        )
+        self.assertEqual(result.returncode, 0, self.log.hint())
+        self.assertFalse(self.planted_ran.exists(), self.log.hint())
+
+    def test_another_spelling_of_the_work_tree(self) -> None:
+        """Where names ignore case (macOS), the checkout entered under
+        another spelling commits, and its tools are still left out."""
+        other = self.tmp / "REPO"
+        if not other.exists():
+            self.skipTest("this file system tells upper and lower case apart")
+        self.plant_commands(self.repo / "dev-bin")
+        git, system = shutil.which("git"), self.env()["PATH"]
+        for shell in ("sh", "bash", "dash"):
+            if not shutil.which(shell):
+                continue
+            for cwd, tools in ((other, self.repo / "DEV-BIN"), (self.repo, other / "dev-bin")):
+                for command in (f"{shell} .git/hooks/pre-commit",
+                                f"{git} commit -q --allow-empty -m x"):
+                    with self.subTest(shell=shell, cwd=cwd.name, command=command.split()[0]):
+                        self.facet_path_seen.unlink(missing_ok=True)
+                        self.run_ok(
+                            [shell, "-c", f'cd "{cwd}" && {command}'],
+                            cwd=self.tmp, PATH=f"{tools}:{system}",
+                        )
+                        self.assertTrue(self.facet_path_seen.exists(), self.log.hint())
+                        # git itself starts no command of PATH here.
+                        self.assertFalse(self.planted_ran.exists(), self.log.hint())
+
+    def test_an_exported_cd_function_does_not_stop_a_commit(self) -> None:
+        """bash as sh imports a caller's functions: a `cd` that prints must
+        neither end up in a path nor keep the hook running."""
+        bash = shutil.which("bash")
+        self.assertIsNotNone(bash)
+        result = subprocess.run(
+            [bash, "-c", 'cd() { builtin cd "$@" && echo "now in $PWD"; }; '
+             "pwd() { echo elsewhere; }; export -f cd pwd; "
+             'exec "$0" "$1"', bash, str(self.hook("pre-commit"))],
+            cwd=self.repo, env=self.env(), stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.facet_path_seen.exists(), result.stderr)
+
+    def test_with_nothing_left_a_post_event_only_reports(self) -> None:
+        self.plant_commands(self.repo / "dev-bin")
+        self.plant("post-commit", self.hook("pre-commit").read_text(encoding="utf-8"))
+        self.plant("post-commit.d/80-local", f'#!/bin/sh\n: >"{self.facet_path_seen}"\n')
+        self.facet_path_seen.unlink(missing_ok=True)
+        shell = shutil.which("bash")
+        result = self.run_cmd([shell, str(self.hook("post-commit"))], PATH="dev-bin")
+        self.assertEqual(result.returncode, 0, self.log.hint())
+        self.assertIn("no facet is run", result.stderr, self.log.hint())
+        self.assertFalse(self.facet_path_seen.exists(), self.log.hint())
+
+    def test_under_dash_too(self) -> None:
+        dash = shutil.which("dash")
+        if not dash:
+            self.skipTest("no dash on PATH")
+        tree = self.plant_commands(self.repo / "dev-bin")
+        path = f"{tree}:{self.env()['PATH']}"
+        self.run_ok([dash, str(self.hook("pre-push"))], PATH=path)
+        self.assertFalse(self.planted_ran.exists(), self.log.hint())
+        self.assertEqual(self.facet_path_seen.read_text(), f"{path}\n" * 2)
+        self.hook(".facets.journal").write_text(
+            "# facet-journal v1 x run \\033[2J\\c now\n", encoding="utf-8"
+        )
+        refused = self.run_cmd([dash, str(self.hook("pre-push"))])
+        self.assertEqual(refused.returncode, 1, self.log.hint())
+        self.assertIn("run \\033[2J\\c now", refused.stderr, self.log.hint())
+
+    def test_commits_from_every_place_git_allows_still_run_the_facets(self) -> None:
+        """From a subdirectory, a linked worktree, another directory (-C, and
+        --git-dir with a relative --work-tree), and with CDPATH set."""
+        sub = self.repo / "sub"
+        sub.mkdir()
+        # `cd` looks here first for a relative folder: no facet in it.
+        decoy = self.tmp / "decoy"
+        (decoy / ".git" / "hooks" / "pre-commit.d").mkdir(parents=True)
+        linked = self.tmp / "linked tree"
+        no_hooks = self.tmp / "no-hooks"
+        no_hooks.mkdir()
+        off = ["-c", f"core.hooksPath={no_hooks}"]
+        self.run_ok(["git", *off, "commit", "-q", "--allow-empty", "-m", "base"])
+        self.run_ok(["git", *off, "worktree", "add", "-q", str(linked), "-b", "linked"])
+        commit = ["commit", "-q", "--allow-empty", "-m", "x"]
+        for label, command, cwd, extra in (
+            ("subdirectory", ["git", *commit], sub, {}),
+            ("linked worktree", ["git", *commit], linked, {}),
+            ("-C", ["git", "-C", "repo", *commit], self.tmp, {}),
+            ("--work-tree", ["git", "--git-dir=repo/.git", "--work-tree=repo", *commit],
+             self.tmp, {}),
+            ("CDPATH", ["git", *commit], self.repo, {"CDPATH": str(decoy)}),
+            ("CDPATH with .", ["git", *commit], self.repo, {"CDPATH": f".:{decoy}"}),
+        ):
+            with self.subTest(place=label):
+                self.facet_path_seen.unlink(missing_ok=True)
+                self.run_ok(command, cwd=cwd, **extra)
+                self.assertTrue(self.facet_path_seen.exists(), self.log.hint())
+
+
+class DispatcherJournalTests(HookFixture):
+    """While an installer's journal is open, no facet runs."""
+
+    def test_an_open_journal_refuses_a_commit_and_only_reports_after_one(self) -> None:
+        self.install()
+        for event in ("pre-commit", "post-commit"):
+            slot = self.hook(event)
+            if not slot.exists():
+                self.plant(event, self.hook("pre-commit").read_text())
+            self.plant(
+                f"{event}.d/80-local",
+                f'#!/bin/sh\necho ran:{event} >>"$AH_TEST_MARKS"\n',
+            )
+        journal = self.hook(".facets.journal")
+        named = "# facet-journal v1 reprobuild repro hooks ensure --resume\n"
+        for label, text, words in (
+            ("named", named, "reprobuild repro hooks ensure --resume"),
+            ("no first line", "", "does not say which installer"),
+            ("escape codes", "# facet-journal v1 x \x1b[2J\x07run\n", "not printable"),
+        ):
+            with self.subTest(journal=label):
+                journal.write_text(text, encoding="utf-8")
+                before = self.snapshot()
+                refused = self.commit(expect=1)
+                self.assertIn(words, refused.stderr, self.log.hint())
+                self.assertNotIn("\x1b", refused.stderr, self.log.hint())
+                self.assertIn(str(journal.name), refused.stderr, self.log.hint())
+                post = self.run_cmd([str(self.hook("post-commit"))])
+                self.assertEqual(post.returncode, 0, self.log.hint())
+                self.assertIn(words, post.stderr, self.log.hint())
+                self.assertEqual(self.take_marks(), [], self.log.hint())
+                self.assertEqual(self.snapshot(), before, self.log.hint())
+        journal.unlink()
+        journal.symlink_to("gone")
+        self.commit(expect=1)
+        # Before every other check: a slot that is a link, no `.d`, re-entry.
+        self.hook("pre-merge-commit").symlink_to(self.hook("pre-commit"))
+        self.plant("pre-rebase", self.hook("pre-commit").read_text())
+        for event, extra in (
+            ("pre-merge-commit", {}),
+            ("pre-rebase", {}),
+            ("pre-commit", {"FACET_DISPATCHER": f"v1:{self.hooks}:pre-commit"}),
+        ):
+            with self.subTest(first=event):
+                result = self.run_cmd([str(self.hook(event))], **extra)
+                self.assertEqual(result.returncode, 1, self.log.hint())
+                self.assertIn("was interrupted", result.stderr, self.log.hint())
+        self.hook("pre-merge-commit").unlink()
+        self.hook("pre-rebase").unlink()
+        journal.unlink()
+        self.commit()
+        self.assertIn("ran:pre-commit", self.take_marks(), self.log.hint())
 
 
 class DispatcherModeTests(HookFixture):
