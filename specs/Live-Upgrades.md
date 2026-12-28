@@ -2891,6 +2891,10 @@ over pin 11 (efe2c0ec9c0), which predates `ahead`. Its bridge, pin 11b, is
 6222559f486 on branch `pin11b-bridge`: efe2c0ec9c0 plus only the `ahead`
 runner change of f278fb110 (`crates/ah-db-migrations` and its tests).
 
+☐ Planned: `just test-pin-compatibility` also holds the golden bytes of every
+`TaskManagerMessage` frame that a follower can receive, as it does for
+`SessionEvent`, so that a new or changed frame can't be added unseen.
+
 **Rings (after LU-M13).** A pin reaches the hosts in the stages of
 § Canary Rollout, never every host in one pass (LU-AREQ12); each stage runs
 the procedure below on its own hosts. Decided (operator, 2026-11-18, adopting the recommendation).
