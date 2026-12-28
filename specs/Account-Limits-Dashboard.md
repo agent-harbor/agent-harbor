@@ -5869,7 +5869,9 @@ So, following
   The server takes `device_id` from the credential, never from the payload.
 
 - On a multi-tenant server, every query is scoped to the caller's
-  `(org_id, user)` through the existing tenant middleware.
+  organization (`org_id`) through the existing tenant middleware. Every member of the
+  organization sees the usage windows of its pooled accounts, which carry no
+  credential. A person's own accounts stay visible only to that person. _Design choice, 2026-12-27._
 
 **Secrets.** The response types have no field that can carry a token,
 cookie or seed. `source_detail` is built from a fixed vocabulary
