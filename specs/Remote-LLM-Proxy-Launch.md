@@ -131,6 +131,18 @@ kept in step with it. The fallback keys on the proxy's answer about the
 **agent**, not about an account or the connection, because only that answer
 says the operator did not ask for this agent to be proxied.
 
+## Settings that would take the session off the proxy
+
+☐ Planned. A launch removes the variables that would route the agent around the
+proxy. An agent's own configuration can set them again. Every remote-mode launch
+therefore reads the agent's known configuration sources (the repository's, the
+user's and managed ones) and refuses with `policy_route_overridden` when one
+of them sets a removed variable. The message names the file and the variable.
+
+A session under a repository LLM policy is launched only when its egress is
+confined to the proxy, as in the default Linux sandbox, or when that check is
+clean. _Design choice, 2026-12-27._
+
 ## The default Linux sandbox (decision Q93)
 
 `ah <agent>` runs the agent in the Linux namespace sandbox unless

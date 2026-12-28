@@ -1206,6 +1206,10 @@ proxy host applies the policy to its own accounts:
 - **Trust.** The policy only narrows: the device is authenticated by its
   device token, which already lets it name any proxy-host account, so a
   missing or altered policy cannot widen what the token permits.
+- ☐ **Settings that change the route.** A session under a repository LLM policy starts only when its
+  egress is confined to the proxy or the launch's check of the agent's settings
+  is clean
+  ([Remote-LLM-Proxy-Launch.md](Remote-LLM-Proxy-Launch.md#settings-that-would-take-the-session-off-the-proxy)).
 
 ### AH-Managed Agent Homes and Subscription Token Refresh
 
