@@ -2038,6 +2038,7 @@ command fails with `origin_unreachable`.
 ah session share <SESSION_ID> [--mode view|suggest|drive] [--scope anyone-with-link|signed-in|org-members] [--ttl <DURATION>] [--copy] [--yes] [--remote-server <URL>]
 ah session share list <SESSION_ID> [--remote-server <URL>]
 ah session share revoke <SESSION_ID> (--link <LINK_ID> | --all) [--remote-server <URL>]
+ah session share set-scope <SESSION_ID> --link <LINK_ID> --scope <SCOPE> [--yes] [--remote-server <URL>]   # planned
 ```
 
 `ah session share` mints (or reuses) a share for a session and prints its
@@ -2051,6 +2052,10 @@ policy — a scope broader than `sharing.max-scope` is refused with an audited e
 the permalink on the clipboard when one is available. Minting an `anyone-with-link`
 share requires `--yes` (or an interactive confirmation), matching the WebUI's
 first-time per-scope confirmation.
+
+☐ `set-scope` changes who can open a live link and keeps its permalink. Widening to
+`anyone-with-link` needs `--yes` (or an interactive confirmation) every time
+([Session Sharing](../Session-Sharing.md#hosted-storage-and-resolution)).
 
 The permalink origin is resolved from the server's `service-base-url` /
 `sharing.share-base-url`, so a self-hosted server prints links under its own domain.

@@ -171,6 +171,9 @@ anyone-with-link|signed-in|org-members] [--ttl <duration>] [--copy]` mints (or
   first-time confirmation.
 - `ah session share list <SESSION_ID>` prints the active links (mode, scope,
   expiry, current participant counts) — the **Manage** panel's link list.
+- ☐ `ah session share set-scope <SESSION_ID> --link <LINK_ID> --scope <scope>`
+  changes who can open a live link
+  ([Hosted storage and resolution](#hosted-storage-and-resolution)).
 - `ah session share revoke <SESSION_ID> --link <LINK_ID>` (or `--all`) revokes,
   matching the per-link **Revoke**.
 
@@ -346,12 +349,21 @@ it is an opaque, revocable handle to one grant row, not a secret derived from
 anything. It is not hashed, and it is compared with plain equality. Access is
 split between two operations:
 
-- **Owner operations: mint, list, revoke.** Each runs in its own transaction
+- **Owner operations: mint, list, revoke, and (☐ planned) change scope.** Each runs in its own transaction
   signed for the owning org. In hosted mode `share_grants` is under forced
   row-level security on `org_id`
   ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#registry)). The
   request role holds SELECT, INSERT and UPDATE on it. Revocation sets
   `revoked_at`, and nothing deletes a grant.
+
+  ☐ **Changing the scope of a live grant** keeps its permalink. Only the owner can
+  do it. Narrowing takes effect at once and closes each open view that the new
+  scope doesn't admit. Widening to _Anyone with the link_ needs a confirmation
+  every time (`--yes` in the CLI), because the link may already have been passed on,
+  and no change goes beyond the tenant's maximum scope. Each change is recorded: who made
+  it, the old and the new scope, and when. The grant's `scope` is the current one.
+  _Design choice, 2026-12-27._
+
 - **Permalink resolution** crosses orgs by design: the grantee may be outside
   the owning org, so there is no org context to sign. It resolves only by the
   permalink's **`(session_id, token)` pair**, and only to a live grant (not
