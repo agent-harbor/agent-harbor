@@ -45,9 +45,10 @@ Known gaps in the Linux realization, stated here rather than left to be discover
   kernel.
 - **The `seccomp` filter is a deny filter, not a default-deny allowlist.** It refuses the
   escape-relevant syscall surface (`ptrace`, `process_vm_readv`, `setns`, `mount`, `bpf`, the
-  keyring calls, …) with a default of `ALLOW`. A true allowlist must enumerate every syscall
-  a modern language runtime issues, and a missing entry is a `SIGSYS` in production rather
-  than a refused operation. The filter is defence-in-depth _inside_ the boundary; the
+  keyring calls, …) with a default of `ALLOW`. On `x86_64` it kills a process that issues an
+  x32 syscall number, as it kills one that issues another architecture's. A true allowlist
+  must enumerate every syscall a modern language runtime issues, and a missing entry is a
+  `SIGSYS` in production rather than a refused operation. The filter is defence-in-depth _inside_ the boundary; the
   boundary itself is Landlock plus the network namespace, both of which are default-deny by
   construction.
 
