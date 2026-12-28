@@ -39,6 +39,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import pty
 import re
 import shutil
 import signal
@@ -66,8 +67,11 @@ FIXTURES = ROOT / "scripts" / "fixtures" / "git-hook-facets"
 # Agent Harbor's pinned launcher: its template, the library that
 # substitutes it, reads closure rows and checks a body, and this repository's
 # rows file. Not in VENDORED: the installer does not write it yet.
-LAUNCHER_NAME = "agent-harbor-prek-v1"
+LAUNCHER_NAME = "agent-harbor-prek-v2"
+# The earlier listed template: older checkouts still write it.
+OLDER_LAUNCHER_NAME = "agent-harbor-prek-v1"
 LAUNCHER_TEMPLATE = ROOT / "scripts" / "hooks" / f"{LAUNCHER_NAME}.sh"
+OLDER_LAUNCHER_TEMPLATE = ROOT / "scripts" / "hooks" / f"{OLDER_LAUNCHER_NAME}.sh"
 LAUNCHER_LIB = ROOT / "scripts" / "hooks" / "pinned-launcher-lib.sh"
 LAUNCHER_ROWS = ROOT / "hook-launchers" / f"{LAUNCHER_NAME}.closures"
 LOG_DIR = (
@@ -89,7 +93,8 @@ SUPERSEDED_SHA256 = "32ea2f637c1e361e9335163c2ab5a3d7fa6798d161155040dd282bca302
 # placeholders (Reprobuild's hook specification, §"Facet Composition", "A
 # template with per-system closures"), and the one configuration path it
 # lists. Proposed for the facet composition's list of launcher templates.
-LAUNCHER_TEMPLATE_SHA256 = "65e6177f7c15577dfb96ae0628d3e0ae82f8bbf2ee56e3ab1305d8ed13a8a9de"
+LAUNCHER_TEMPLATE_SHA256 = "0b1b79702b75aca89ba14e64ddc3a609ee589c25652a0aedefd61c680f1c4943"
+OLDER_LAUNCHER_TEMPLATE_SHA256 = "65e6177f7c15577dfb96ae0628d3e0ae82f8bbf2ee56e3ab1305d8ed13a8a9de"
 LAUNCHER_PREK_PLACEHOLDER = "PREK=@PREK@"
 LAUNCHER_CONFIG_PLACEHOLDER = "# facet-config: -"
 LAUNCHER_CONFIG = ".pre-commit-config.yaml"
@@ -639,7 +644,9 @@ class HookFixture(unittest.TestCase):
             checkout / "scripts" / "install-git-hooks.sh",
             INSTALLER.read_text(encoding="utf-8"),
         )
-        for path in (*VENDORED.values(), LAUNCHER_TEMPLATE, LAUNCHER_LIB):
+        for path in (
+            *VENDORED.values(), LAUNCHER_TEMPLATE, OLDER_LAUNCHER_TEMPLATE, LAUNCHER_LIB
+        ):
             if path.exists():
                 target = checkout / "scripts" / "hooks" / path.name
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -2890,6 +2897,15 @@ def render_launcher(
     return result.stdout
 
 
+def row_sha256(launcher: bytes) -> str:
+    """The sha256 a closure row of the current template holds: the launcher's
+    with its configuration line put back to the placeholder."""
+    first, _, rest = launcher.split(b"\n", 2)
+    return hashlib.sha256(
+        b"\n".join((first, LAUNCHER_CONFIG_PLACEHOLDER.encode(), rest))
+    ).hexdigest()
+
+
 def store_path(name: str, hash_char: str = "a") -> str:
     """A well-formed store path that need not exist."""
     return f"/nix/store/{hash_char * 32}-{name}"
@@ -2919,7 +2935,7 @@ class PinnedLauncherTemplateTests(unittest.TestCase):
 
     @staticmethod
     def row(system: str, path: str, config: str = LAUNCHER_CONFIG) -> str:
-        digest = hashlib.sha256(render_launcher(path, config)).hexdigest()
+        digest = row_sha256(render_launcher(path, config))
         return f"{system} 0.3.11 {path} {digest}"
 
     # --- the template
@@ -2929,6 +2945,11 @@ class PinnedLauncherTemplateTests(unittest.TestCase):
         lib = LAUNCHER_LIB.read_text(encoding="utf-8")
         self.assertIn(f"readonly AH_LAUNCHER_TEMPLATE_SHA256={LAUNCHER_TEMPLATE_SHA256}\n", lib)
         self.assertIn(f"readonly AH_LAUNCHER_TEMPLATE_NAME={LAUNCHER_NAME}\n", lib)
+        self.assertEqual(sha256(OLDER_LAUNCHER_TEMPLATE), OLDER_LAUNCHER_TEMPLATE_SHA256)
+        self.assertIn(
+            f"readonly AH_LAUNCHER_OLDER_TEMPLATE={OLDER_LAUNCHER_NAME}={OLDER_LAUNCHER_TEMPLATE_SHA256}\n",
+            lib,
+        )
         self.assertRegex(LAUNCHER_NAME, r"^[a-z][a-z0-9-]*$")
         self.assertEqual(LAUNCHER_TEMPLATE.name, f"{LAUNCHER_NAME}.sh")
 
@@ -2958,12 +2979,12 @@ class PinnedLauncherTemplateTests(unittest.TestCase):
         self.assertIn(f"may declare: `{LAUNCHER_CONFIG}`.", text)
 
     def test_the_template_enters_no_dev_shell(self) -> None:
-        """No code line names a way into a dev shell; the worktree tests check
-        that none is entered."""
+        """No code line names a way into a dev shell, but the message that
+        prints one; the worktree tests check that none is entered."""
         code = [
             line
             for line in LAUNCHER_TEMPLATE.read_text(encoding="utf-8").splitlines()
-            if not line.lstrip().startswith("#")
+            if not line.lstrip().startswith(("#", 'printf "\\n    cd \'%s\' && nix develop'))
         ]
         for word in ("nix-env.sh", "nix develop", "nix-shell", "direnv", "IN_NIX_SHELL", ".envrc"):
             self.assertFalse([line for line in code if word in line], word)
@@ -3052,22 +3073,29 @@ class PinnedLauncherTemplateTests(unittest.TestCase):
     ) -> None:
         """This repository's rows read whole and name a prek for each of the
         four systems; each row's sha256 is that of the launcher the library
-        writes with its store path, and its version is the store name's."""
+        writes with its store path (the earlier template's: as written; the
+        current one's: its configuration line as the placeholder), and its
+        version is the store name's."""
         self.assertEqual(
             LAUNCHER_ROWS, ROOT / "hook-launchers" / f"{LAUNCHER_NAME}.closures"
         )
-        result = self.lib("ah_launcher_read_rows", str(LAUNCHER_ROWS))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        rows = [line.split(" ") for line in result.stdout.decode().splitlines()]
-        self.assertEqual(
-            sorted({system for system, *_ in rows}), sorted(LAUNCHER_SYSTEMS)
-        )
-        for system, version, path, sha in rows:
-            with self.subTest(system=system, path=path):
-                self.assertTrue(path.endswith(f"-prek-{version}"), path)
-                self.assertEqual(
-                    hashlib.sha256(render_launcher(path)).hexdigest(), sha
-                )
+        older_rows = LAUNCHER_ROWS.with_name(f"{OLDER_LAUNCHER_NAME}.closures")
+        for file, template, digest in (
+            (LAUNCHER_ROWS, LAUNCHER_TEMPLATE, row_sha256),
+            (older_rows, OLDER_LAUNCHER_TEMPLATE, lambda b: hashlib.sha256(b).hexdigest()),
+        ):
+            result = self.lib("ah_launcher_read_rows", str(file))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            rows = [line.split(" ") for line in result.stdout.decode().splitlines()]
+            self.assertEqual(
+                sorted({system for system, *_ in rows}), sorted(LAUNCHER_SYSTEMS)
+            )
+            for system, version, path, sha in rows:
+                with self.subTest(file=file.name, system=system, path=path):
+                    self.assertTrue(path.endswith(f"-prek-{version}"), path)
+                    self.assertEqual(
+                        digest(render_launcher(path, template=template)), sha
+                    )
 
     def test_the_reader_returns_every_well_formed_row(self) -> None:
         rows = [
@@ -3186,6 +3214,28 @@ class PinnedLauncherTemplateTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn(b"not listed", result.stderr)
+
+    def test_a_checker_accepts_the_earlier_template_from_its_own_rows(self) -> None:
+        """An older checkout's launcher in a shared hooks directory stays
+        listed, by its own copy of the rows and never by the current one's."""
+        here, path = "x86_64-linux", store_path("prek-0.3.11")
+        older = render_launcher(path, template=OLDER_LAUNCHER_TEMPLATE)
+        body = self.file("body", older)
+        older_row = f"{here} 0.3.11 {path} {hashlib.sha256(older).hexdigest()}\n"
+        folder = Path(self.env["XDG_STATE_HOME"]) / "agent-harbor" / "hook-launchers"
+        folder.mkdir(parents=True)
+        (folder / f"{LAUNCHER_NAME}.closures").write_text(
+            REVISION_LINE + self.row(here, path) + "\n" + older_row.replace("prek-0.3.11 ", "prek-0.3.12 "),
+            encoding="utf-8",
+        )
+        self.assertEqual(self.lib("ah_launcher_accepts", str(body), here).returncode, 1)
+        (folder / f"{OLDER_LAUNCHER_NAME}.closures").write_text(
+            REVISION_LINE + older_row, encoding="utf-8"
+        )
+        accepted = self.lib("ah_launcher_accepts", str(body), here)
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        body.write_bytes(older + b"\n")
+        self.assertEqual(self.lib("ah_launcher_accepts", str(body), here).returncode, 1)
 
     def test_a_checker_reads_the_installers_copy_never_the_tree(self) -> None:
         """A checkout whose own rows file lists the body changes nothing: the
@@ -3452,6 +3502,7 @@ class WorktreeLauncherTests(WorktreeFixture):
             worktree_config("L1", missing_tool=True), encoding="utf-8"
         )
         self.run_ok(["git", "add", ".pre-commit-config.yaml"], cwd=tree)
+        # No flake.nix in the fixture, so no command to copy.
         fix = "enter the repository's dev shell"
         # The launcher's own sentence: prek names only the check, and its
         # output (passed through) may quote the entry.
@@ -3475,6 +3526,198 @@ class WorktreeLauncherTests(WorktreeFixture):
             result = self.push(cwd=tree, expect=1)
             self.assertIn(named, result.stderr, self.log.hint())
             self.assertIn(fix, result.stderr, self.log.hint())
+
+    def printed(self, result: subprocess.CompletedProcess[str], what: str) -> str:
+        """The command a refusal prints: exactly one, alone on its line."""
+        lines = [x for x in result.stderr.splitlines() if "nix develop" in x]
+        self.assertEqual(len(lines), 1, self.log.hint())
+        self.assertRegex(lines[0], rf"^    cd '.*' && nix develop '.*' -c git {what} [.]{{3}}$")
+        return lines[0]
+
+    def assert_words_only(self, result: subprocess.CompletedProcess[str], what: str) -> None:
+        self.assertNotIn("nix develop", result.stderr, self.log.hint())
+        self.assertIn(
+            f"enter the repository's dev shell and run the git {what} again",
+            result.stderr, self.log.hint(),
+        )
+
+    def refusing_tree(self, name: str, config: str | None = None) -> Path:
+        """A linked worktree whose commits and pushes are refused: a check's
+        tool is missing."""
+        tree = self.tmp / name
+        self.run_ok(["git", "worktree", "add", "-q", str(tree), "-b", f"for-{name.encode().hex()}"])
+        (tree / ".pre-commit-config.yaml").write_text(
+            config or worktree_config("L1", missing_tool=True), encoding="utf-8"
+        )
+        self.run_ok(["git", "add", ".pre-commit-config.yaml"], cwd=tree)
+        return tree
+
+    def add_flake(self, tree: Path) -> None:
+        (tree / "flake.nix").write_text("{ }\n", encoding="utf-8")
+        self.run_ok(["git", "add", "flake.nix"], cwd=tree)
+
+    def test_the_printed_command_makes_the_commit_and_the_push(self) -> None:
+        """A check's tool is missing in a work tree whose path holds a space
+        and a quote. The refusal prints a command alone on its line; copied,
+        with git's arguments in place of the dots, it makes the commit (and the
+        push) from any folder, another repository's included. `nix develop` is
+        a stand-in that adds the tool to PATH."""
+        self.shared_fixture()
+        tree = self.refusing_tree("it's a tree")
+        shell = self.tmp / "dev-shell"
+        write_executable(shell / MISSING_TOOL, "#!/bin/sh\nexit 0\n")
+        write_executable(
+            self.bin / "nix",
+            '#!/bin/sh\n[ "$1" = develop ] && [ -f "$2/flake.nix" ] && [ "$3" = -c ] || exit 98\n'
+            f'shift 3\nPATH="{shell}:$PATH" exec "$@"\n',
+        )
+        self.assert_words_only(self.commit(cwd=tree, expect=1), "commit")
+        (tree / "flake.nix").write_text("{ }\n", encoding="utf-8")
+        self.assert_words_only(self.commit(cwd=tree, expect=1), "commit")  # not tracked
+        self.add_flake(tree)
+        self.take_marks()
+
+        def subject(where: Path) -> str:
+            return self.run_ok(["git", "log", "-1", "--format=%s"], cwd=where).stdout.strip()
+
+        # Refused through git -C from another repository with staged work, and
+        # run again there: that repository is left alone.
+        other = self.repo
+        (other / "staged-here").write_text("x", encoding="utf-8")
+        self.run_ok(["git", "add", "staged-here"], cwd=other)
+        before = subject(other)
+        refused = self.run_cmd(["git", "-C", str(tree), "commit", "-q", "-m", "x"], cwd=other)
+        self.assertEqual(refused.returncode, 1, self.log.hint())
+        line = self.printed(refused, "commit")
+        self.run_ok(["sh", "-c", line.replace("...", "-q -m 'by the command'")], cwd=other)
+        self.assertEqual((subject(tree), subject(other)), ("by the command", before))
+        self.assertIn(f"L1:pre-commit:{tree}", self.take_marks(), self.log.hint())
+
+        # Refused in a subfolder: a path given relative to it still fits.
+        sub = tree / "sub's"
+        sub.mkdir()
+        (sub / "file").write_text("x", encoding="utf-8")
+        self.run_ok(["git", "add", "file"], cwd=sub)
+        refused = self.run_cmd(["git", "commit", "-q", "-m", "x", "file"], cwd=sub)
+        self.assertEqual(refused.returncode, 1, self.log.hint())
+        line = self.printed(refused, "commit")
+        self.run_ok(["sh", "-c", line.replace("...", "-q -m 'of a file' file")], cwd=self.tmp)
+        self.assertEqual(subject(tree), "of a file")
+
+        remote = self.tmp / "remote.git"
+        self.run_ok(["git", "init", "-q", "--bare", str(remote)])
+        self.run_ok(["git", "remote", "add", "origin", f"file://{remote}"])
+        push = "-q origin HEAD:refs/heads/spaced"
+        refused = self.run_cmd(["git", "push", *push.split()], cwd=tree)
+        self.assertEqual(refused.returncode, 1, self.log.hint())
+        line = self.printed(refused, "push")
+        self.run_ok(["sh", "-c", line.replace("...", push)], cwd=self.tmp)
+        self.run_ok(["git", "rev-parse", "--verify", "refs/heads/spaced"], cwd=remote)
+        post = self.run_dispatcher("post-commit", tree)
+        self.assertEqual(post.returncode, 0, self.log.hint())
+        self.assertIn(MISSING_TOOL, post.stderr, self.log.hint())
+        self.assertIn("Start git from the repository's dev shell", post.stderr)
+        self.assertNotIn("nix develop", post.stderr, "the commit is already made")
+
+    def test_a_check_that_exits_127_gets_the_printed_command(self) -> None:
+        """The check starts, and a program it runs is missing: prek reports
+        status 127 on its standard output. A check that only prints such a
+        line, or fails otherwise, gets no advice."""
+        self.shared_fixture()
+        for name, entry, advised in (
+            ("t-127", f"sh -c {MISSING_TOOL}", True),
+            ("t-prints", "sh -c 'echo \"- exit code: 127\"; exit 1'", False),
+            ("t-fails-1", "sh -c 'exit 1'", False),
+        ):
+            with self.subTest(entry=entry):
+                config = worktree_config("L1", missing_tool=True).replace(
+                    f"entry: {MISSING_TOOL} --check", f"entry: {entry}"
+                )
+                tree = self.refusing_tree(name, config)
+                self.add_flake(tree)
+                refused = self.commit(cwd=tree, expect=1)
+                self.assertIn("exit code: ", refused.stdout + refused.stderr, self.log.hint())
+                if advised:
+                    self.assertIn("status 127", refused.stderr, self.log.hint())
+                    self.printed(refused, "commit")
+                    post = self.run_dispatcher("post-commit", tree)
+                    self.assertEqual(post.returncode, 0, self.log.hint())
+                else:
+                    self.assertNotIn("dev shell", refused.stderr, self.log.hint())
+
+    def test_a_commit_in_a_terminal(self) -> None:
+        """git's output is a terminal: the advice after status 127 is printed,
+        colour forced or not, and a check's own output is still no terminal."""
+        self.shared_fixture()
+        for name, entry, advised, env in (
+            ("tty-127", f"sh -c {MISSING_TOOL}", True, {}),
+            ("tty-127-colour", f"sh -c {MISSING_TOOL}", True, {"PREK_COLOR": "always"}),
+            ("tty-check", "sh -c 'test ! -t 1 && test ! -t 2'", False, {}),
+        ):
+            with self.subTest(name=name):
+                config = worktree_config("L1", missing_tool=True).replace(
+                    f"entry: {MISSING_TOOL} --check", f"entry: {entry}"
+                )
+                tree = self.refusing_tree(name, config)
+                self.add_flake(tree)
+                ours, theirs = pty.openpty()
+                with subprocess.Popen(
+                    ["git", "commit", "-q", "-m", "x"], cwd=tree, stdin=subprocess.DEVNULL,
+                    stdout=theirs, stderr=theirs,
+                    env={**self.env(), "TERM": "xterm-256color", **env},
+                ) as process:
+                    os.close(theirs)
+                    output = b""
+                    while True:
+                        try:
+                            chunk = os.read(ours, 65536)
+                        except OSError:  # Linux: the other end is closed
+                            break
+                        if not chunk:
+                            break
+                        output += chunk
+                    status = process.wait(timeout=COMMAND_BOUND_SECONDS)
+                os.close(ours)
+                text = output.decode(errors="replace")
+                self.assertEqual(status, 1 if advised else 0, text)
+                self.assertEqual("&& nix develop '" in text, advised, text)
+
+    def test_no_command_is_printed_where_it_could_not_work(self) -> None:
+        self.shared_fixture()
+        for name in ("a#b", "a?bc", "a\x1b[1mbcd", "a\nbcdef"):
+            with self.subTest(tree=name):
+                tree = self.refusing_tree(name)
+                self.add_flake(tree)
+                self.assert_words_only(self.commit(cwd=tree, expect=1), "commit")
+        # An event other than a commit or a push: words, and the right ones.
+        tree = self.refusing_tree(
+            "merging", worktree_config("L1", missing_tool=True).replace(
+                f"stages: [{', '.join(LAUNCHER_EVENTS)}]",
+                "stages: [pre-merge-commit, pre-rebase]",
+            ),
+        )
+        self.add_flake(tree)
+        for event, again in (("pre-merge-commit", "git commit"), ("pre-rebase", "git command")):
+            with self.subTest(event=event):
+                self.hook(f"{event}.d").mkdir()
+                self.place_facet(event, render_launcher(str(REAL_PREK_STORE_PATH)))
+                args = ["main"] if event == "pre-rebase" else []
+                result = self.run_cmd([str(self.hook(f"{event}.d/{FACET}")), *args], cwd=tree)
+                self.assertEqual(result.returncode, 1, self.log.hint())
+                self.assertNotIn("nix develop", result.stderr, self.log.hint())
+                self.assertIn(f"dev shell and run the {again} again", result.stderr)
+        # A script of the tree that is gone is not a tool of the dev shell.
+        tree = self.refusing_tree(
+            "no-script", worktree_config("L1", missing_tool=True).replace(
+                f"entry: {MISSING_TOOL}", "entry: ./scripts/gone.sh"
+            ),
+        )
+        self.add_flake(tree)
+        refused = self.commit(cwd=tree, expect=1)
+        self.assertIn("./scripts/gone.sh, or the interpreter", refused.stderr, self.log.hint())
+        self.assertNotIn("dev shell", refused.stderr, self.log.hint())
+        left = [x.name for x in self.tmp.glob("ah-launcher.*")]
+        self.assertEqual(left, [], "the launcher leaves no temporary folder")
 
     def test_a_missing_pinned_prek_fails_closed_with_another_prek_on_path(
         self,
@@ -3669,7 +3912,7 @@ class LauncherInstallTests(WorktreeFixture):
         """A closure row for `path`: by default for this host, with the
         sha256 of the launcher the library writes with it."""
         if sha is None:
-            sha = hashlib.sha256(render_launcher(path)).hexdigest()
+            sha = row_sha256(render_launcher(path))
         return f"{system or self.system} 0.3.11 {path} {sha}"
 
     def commit_rows(self, rows: list[str]) -> bytes:
@@ -4023,6 +4266,28 @@ class LauncherInstallTests(WorktreeFixture):
         self.assertTrue(self.gc_root(self.prek).is_symlink(), "the root stays")
         self.assertTrue(self.rows_copy.is_file(), "the copy stays")
 
+    def test_either_launcher_of_an_event_no_longer_installed_is_removed(self) -> None:
+        """In a hooks directory one checkout runs: the current template's
+        launcher and the earlier one's are both its own."""
+        config = self.repo / ".pre-commit-config.yaml"
+        for template in (LAUNCHER_TEMPLATE, OLDER_LAUNCHER_TEMPLATE):
+            with self.subTest(template=template.name):
+                config.write_text(worktree_config("M"), encoding="utf-8")
+                self.install()
+                self.place_facet("pre-push", render_launcher(self.prek, template=template))
+                config.write_text(
+                    worktree_config("M").replace(
+                        f"default_install_hook_types: [{', '.join(LAUNCHER_EVENTS)}]",
+                        "default_install_hook_types: [pre-commit]",
+                    ),
+                    encoding="utf-8",
+                )
+                self.install("--report")
+                self.assertTrue(self.facet_path("pre-push").exists(), self.log.hint())
+                self.install()
+                self.assertFalse(self.facet_path("pre-push").exists(), self.log.hint())
+                self.assertTrue(self.facet_path("pre-commit").exists(), self.log.hint())
+
     # --- where it cannot be written ------------------------------------------------
 
     def test_no_launcher_is_written_and_one_in_place_stays(self) -> None:
@@ -4121,6 +4386,60 @@ class LauncherInstallTests(WorktreeFixture):
                     )
         self.assertEqual(finals["ah-first"], finals["reprobuild-first"], self.log.hint())
 
+    def test_an_older_checkout_and_this_one_install_in_either_order(self) -> None:
+        """One checkout's installer writes the earlier template, another's the
+        current one, into the same hooks directory: each install succeeds and
+        leaves its own launcher, never a `80-local` or an unlisted copy; both
+        launchers stay listed; and each keeps its own copy of the rows."""
+        older_body = render_launcher(self.prek, template=OLDER_LAUNCHER_TEMPLATE)
+        trees = self.add_worktrees()
+        older_tree = trees["wt1"]
+        older_rows = older_tree / "hook-launchers" / f"{OLDER_LAUNCHER_NAME}.closures"
+        older_rows.parent.mkdir(exist_ok=True)
+        older_rows.write_text(
+            f"{self.system} 0.3.11 {self.prek} {hashlib.sha256(older_body).hexdigest()}\n",
+            encoding="utf-8",
+        )
+        self.run_ok(["git", "add", str(older_rows)], cwd=older_tree)
+        self.commit_without_hooks(older_tree)
+        self.copy_installer(older_tree)
+        lib = older_tree / "scripts" / "hooks" / LAUNCHER_LIB.name
+        text = lib.read_text(encoding="utf-8")
+        for current, earlier in (
+            (f"_NAME={LAUNCHER_NAME}\n", f"_NAME={OLDER_LAUNCHER_NAME}\n"),
+            (f"_SHA256={LAUNCHER_TEMPLATE_SHA256}\n", f"_SHA256={OLDER_LAUNCHER_TEMPLATE_SHA256}\n"),
+            (f"={OLDER_LAUNCHER_NAME}={OLDER_LAUNCHER_TEMPLATE_SHA256}\n", "=none=none\n"),
+        ):
+            self.assertEqual(text.count(current), 1, current)
+            text = text.replace(current, earlier)
+        lib.write_text(text, encoding="utf-8")
+        current_body = render_launcher(self.prek)
+        steps = {"older": (older_tree, older_body), "current": (None, current_body)}
+        for order in (("older", "current"), ("current", "older")):
+            self.reset_hooks()
+            if self.state_dir.exists():
+                shutil.rmtree(self.state_dir)
+            for name in order * 2:
+                with self.subTest(order=order, installs=name):
+                    cwd, body = steps[name]
+                    self.install(cwd=cwd)
+                    for event in LAUNCHER_EVENTS:
+                        self.assertEqual(self.facet_path(event).read_bytes(), body)
+                        self.assertEqual(
+                            sorted(p.name for p in self.hook(f"{event}.d").iterdir()),
+                            [FACET], self.log.hint(),
+                        )
+                    accepted = launcher_lib(
+                        "ah_launcher_accepts", str(self.facet_path("pre-commit")),
+                        env=self.env(),
+                    )
+                    self.assertEqual(accepted.returncode, 0, accepted.stderr)
+                    self.assert_commit_runs_own_checks(trees["wt2"])
+        copies = sorted(p.name for p in self.rows_copy.parent.iterdir())
+        self.assertEqual(
+            copies, [f"{OLDER_LAUNCHER_NAME}.closures", f"{LAUNCHER_NAME}.closures"]
+        )
+
     def test_with_reprobuilds_earlier_dispatcher_in_the_slot_nothing_is_written(
         self,
     ) -> None:
@@ -4175,7 +4494,7 @@ class WiringTests(unittest.TestCase):
             "PinnedLauncherTemplateTests",
         ):
             self.assertIn(f"scripts.test_install_git_hooks.{name}", check, name)
-        for path in (LAUNCHER_TEMPLATE, LAUNCHER_LIB):
+        for path in (LAUNCHER_TEMPLATE, OLDER_LAUNCHER_TEMPLATE, LAUNCHER_LIB):
             self.assertIn(f"../scripts/hooks/{path.name}", check, path.name)
         self.assertIn("../hook-launchers\n", check)
         # A skipped real-tool class fails the check: the tools must be found.
@@ -4204,9 +4523,10 @@ class WiringTests(unittest.TestCase):
         entry = config.split("      - id: shfmt\n", 1)[1].split("\n      - id:", 1)[0]
         pattern = re.search(r"exclude: (\S+)", entry)
         assert pattern
-        self.assertTrue(
-            re.search(pattern.group(1), str(LAUNCHER_TEMPLATE.relative_to(ROOT)))
-        )
+        for template in (LAUNCHER_TEMPLATE, OLDER_LAUNCHER_TEMPLATE):
+            self.assertTrue(
+                re.search(pattern.group(1), str(template.relative_to(ROOT)))
+            )
 
     def test_the_hook_s_files_filter_names_every_file_it_tests(self) -> None:
         config = (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
@@ -4225,6 +4545,7 @@ class WiringTests(unittest.TestCase):
             "Justfile",
             "scripts/fixtures/git-hook-facets/k5-current.pre-commit",
             f"scripts/hooks/{LAUNCHER_NAME}.sh",
+            f"scripts/hooks/{OLDER_LAUNCHER_NAME}.sh",
             "scripts/hooks/pinned-launcher-lib.sh",
             f"hook-launchers/{LAUNCHER_NAME}.closures",
             *(str(p.relative_to(ROOT)) for p in VENDORED.values()),
