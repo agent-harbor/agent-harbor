@@ -4,10 +4,10 @@
 // Test code may print the path of its log on failure (Logging Guidelines).
 #![allow(clippy::disallowed_methods)]
 
-//! A usage record whose provider usage object is over the hub's bound still
-//! reaches the hub, with its counts and its price
+//! A usage record whose provider usage object is over the hub's bound, or
+//! nested too deeply for it, still reaches the hub, with its counts and its price
 //! (`specs/LLM-Request-Capture.md` LRC-AREQ1, "Records within the hub's
-//! bounds"; M2j of
+//! bounds"; M2j and M2k of
 //! `milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org`).
 //!
 //! The proxy's real forwarder (`UsageForwarder`) posts through its real
@@ -28,23 +28,24 @@
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ah_llm_cost::PriceTable;
 use ah_llm_cost::session_cost::request_cost;
 use ah_llm_usage::{CapturedUsage, UsageSource, usage_event, usage_record};
 use ah_rest_api_contract::{
-    LLM_USAGE_RAW_USAGE_BYTES_MAX, LlmProxyUsageItem, SessionEvent, SessionLlmUsageEvent,
-    TokenUsage,
+    LLM_USAGE_RAW_USAGE_BYTES_MAX, LlmProxyUsageBatch, LlmProxyUsageItem, SessionEvent,
+    SessionLlmUsageEvent, TokenUsage,
 };
 use ah_rest_server::ServerConfig;
 use ah_rest_server::config::{AcpConfig, DeploymentMode};
 use ah_rest_server::test_harness::rest_harness::RestHarness;
 use ah_rest_server::test_harness::test_controller::TestTaskController;
-use futures::StreamExt as _;
+use futures::{StreamExt as _, future::BoxFuture};
 use llm_api_proxy::remote::{
-    RetryPolicy, ServerClient, ServiceToken, UsageFeedConfig, UsageForwarder, UsageSink as _,
+    PostAnswer, RetryPolicy, ServerClient, ServiceToken, UsageFeedConfig, UsageForwarder,
+    UsagePoster, UsageSink as _,
 };
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -78,6 +79,29 @@ impl Drop for TestLog {
             let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
             eprintln!("test log: {} ({size} bytes)", self.path.display());
         }
+    }
+}
+
+/// The real server client, with the number of items of each post it sent.
+#[derive(Debug)]
+struct Counted {
+    inner: ServerClient,
+    posts: Mutex<Vec<usize>>,
+}
+
+impl Counted {
+    fn posts(&self) -> Vec<usize> {
+        self.posts.lock().expect("lock").clone()
+    }
+}
+
+impl UsagePoster for Counted {
+    fn post<'a>(
+        &'a self,
+        batch: &'a LlmProxyUsageBatch,
+    ) -> BoxFuture<'a, anyhow::Result<PostAnswer>> {
+        self.posts.lock().expect("lock").push(batch.items.len());
+        self.inner.post(batch)
     }
 }
 
@@ -150,17 +174,26 @@ impl Hub {
             .to_string()
     }
 
-    /// The forwarder under test, its backlog file in `state_dir`.
-    fn forwarder(&self, state_dir: &Path) -> Arc<UsageForwarder> {
-        let client = ServerClient::without_connection_reuse(
+    /// The proxy's client of this server.
+    fn client(&self) -> ServerClient {
+        ServerClient::without_connection_reuse(
             self.harness.rest_url.trim_end_matches('/'),
             ServiceToken::new(&self.service_token).expect("service token"),
             None,
             Duration::from_secs(10),
         )
-        .expect("server client");
+        .expect("server client")
+    }
+
+    /// The forwarder under test, its backlog file in `state_dir`.
+    fn forwarder(&self, state_dir: &Path) -> Arc<UsageForwarder> {
+        Self::forwarder_through(Arc::new(self.client()), state_dir)
+    }
+
+    /// The forwarder under test, posting through `poster`.
+    fn forwarder_through(poster: Arc<dyn UsagePoster>, state_dir: &Path) -> Arc<UsageForwarder> {
         UsageForwarder::start_configured(
-            Arc::new(client),
+            poster,
             UsageFeedConfig {
                 retry: RetryPolicy {
                     first_backoff: Duration::from_millis(20),
@@ -390,6 +423,84 @@ async fn an_oversized_usage_object_reaches_the_hub_with_its_counts_and_price() {
     );
     let after = hub.records(&session, &ids).await;
     assert!(!after.contains_key("req-whole"), "and does not arrive");
+}
+
+/// A small usage object nested past what the hub can read in a post costs
+/// neither its own record nor the others of its batch. With the whole object
+/// put back the hub takes none of the three.
+#[tokio::test]
+async fn a_usage_object_nested_too_deep_costs_no_record_of_its_batch() {
+    let mut log = TestLog::new("nested-object");
+    let hub = Hub::start().await;
+    let state = tempfile::tempdir().expect("state dir");
+    let poster = Arc::new(Counted {
+        inner: hub.client(),
+        posts: Mutex::new(Vec::new()),
+    });
+    let forwarder = Hub::forwarder_through(poster.clone(), state.path());
+    let session = format!("ses-nested-{}", uuid::Uuid::new_v4().simple());
+    let model = "claude-opus-5-5";
+    let plain = json!({"input_tokens": 70_000, "output_tokens": 9_000, "speed": "fast"});
+    // 124 levels: the proxy's own parser reads the object (at most 127), the
+    // hub's does not inside a post, which adds 5.
+    let mut nested = plain.clone();
+    nested["deep"] = (0..123).fold(json!(1), |inner, _| json!([inner]));
+    let text = nested.to_string();
+    assert!(serde_json::from_str::<Value>(&text).is_ok());
+    assert!(text.len() < 1_024, "the object is small");
+    assert!(
+        serde_json::from_str::<Value>(&format!("[[[[[{text}]]]]]")).is_err(),
+        "nested too deeply for a post"
+    );
+
+    // Emitted without a wait between them, so that one post carries them.
+    let emit = |ids: [&str; 3], middle: SessionLlmUsageEvent| {
+        for record in [
+            built(&session, ids[0], model, &plain),
+            middle,
+            built(&session, ids[2], model, &plain),
+        ] {
+            forwarder.emit(hub.item(&session, record));
+        }
+    };
+    let ids = ["req-first", "req-nested", "req-last"];
+    emit(ids, built(&session, ids[1], model, &nested));
+    assert!(
+        settle(|| !poster.posts().is_empty() && forwarder.held() == 0).await,
+        "every post answered"
+    );
+    log.line(format!("{:?}; {:?}", poster.posts(), forwarder.drops()));
+    assert_eq!(forwarder.drops().refused, 0, "no record is refused");
+    assert_eq!(poster.posts(), [3], "one post carried the three records");
+
+    let arrived = hub.records(&session, &ids).await;
+    let expected = built(&session, "req-plain", model, &plain);
+    for id in ids {
+        let record = &arrived[id];
+        assert_eq!(counts(record), counts(&expected), "{id}: every count");
+        assert!((dollars(record) - dollars(&expected)).abs() < 1e-9, "{id}");
+        let object = record
+            .usage
+            .as_deref()
+            .and_then(|usage| usage.raw_provider_usage_json.as_deref())
+            .expect("the object");
+        let omitted = ah_llm_cost::raw_usage_reduction(object).map(|says| says.omitted);
+        let deep = (id == "req-nested").then(|| vec!["deep".to_string()]);
+        assert_eq!(omitted, deep, "{id}");
+    }
+
+    // Control: the hub cannot read a post with the whole object in it.
+    let whole = with_whole_object(
+        built(&session, "req-whole", model, &nested),
+        "req-whole",
+        &nested,
+    );
+    emit(["req-before", "req-whole", "req-after"], whole);
+    assert!(
+        settle(|| forwarder.drops().refused == 3).await,
+        "the whole batch is refused: {:?}",
+        forwarder.drops()
+    );
 }
 
 /// A backlog file whose record carries an object over the bound, as a proxy

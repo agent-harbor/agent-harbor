@@ -16,6 +16,9 @@ use serde_json::json;
 /// does not see).
 const BUDGET: usize = 16 * 1024;
 
+/// A nesting limit no object here reaches, but for the tests of the limit.
+const DEPTH: usize = 16;
+
 /// What pricing reads from the object of one request.
 fn price_inputs(raw: &[u8]) -> (PricingModifiers, Option<f64>) {
     let usage = TokenUsage {
@@ -106,7 +109,7 @@ fn a_reduced_object_prices_as_the_whole_one() {
     for (provider, dialect, usage) in providers() {
         for (how, whole) in padded(&usage) {
             let raw = serde_json::to_vec(&whole).expect("JSON");
-            let reduced = reduce_raw_usage(&raw, BUDGET, 0);
+            let reduced = reduce_raw_usage(&raw, BUDGET, DEPTH, 0);
             log.line(format!(
                 "{provider}, {how}: {} to {} bytes, {:?}",
                 raw.len(),
@@ -160,7 +163,7 @@ fn a_reader_tells_a_reduced_object_from_a_whole_one() {
     }
     members.insert(long_name.clone(), json!("y".repeat(9_000)));
     let raw = serde_json::to_vec(&whole).expect("JSON");
-    let reduced = reduce_raw_usage(&raw, BUDGET, 0);
+    let reduced = reduce_raw_usage(&raw, BUDGET, DEPTH, 0);
     let says = raw_usage_reduction(&reduced).expect("reduced");
     log.line(format!("{says:?}"));
 
@@ -189,7 +192,7 @@ fn a_reader_tells_a_reduced_object_from_a_whole_one() {
     // At most eight names; a member beside the usage object is named with
     // its parent.
     let around = json!({"response": {"usage": whole, "output": "o".repeat(30_000)}});
-    let reduced = reduce_raw_usage(&serde_json::to_vec(&around).expect("JSON"), 1_000, 0);
+    let reduced = reduce_raw_usage(&serde_json::to_vec(&around).expect("JSON"), 1_000, DEPTH, 0);
     let says = raw_usage_reduction(&reduced).expect("reduced");
     assert_eq!(says.omitted.len(), OMITTED_NAMES_MAX);
     assert_eq!(says.omitted[0], "response.output");
@@ -233,15 +236,16 @@ fn a_reduction_always_fits() {
     ];
     for (what, raw) in cases {
         for budget in [0, 5_000, BUDGET] {
-            let reduced = reduce_raw_usage(&raw, budget, 3);
+            let reduced = reduce_raw_usage(&raw, budget, DEPTH, 3);
             let says = raw_usage_reduction(&reduced).expect(what);
             assert_eq!(says.original_bytes, raw.len() as u64, "{what}");
             assert_eq!(says.omitted_modality_details, 3, "{what}");
             assert!(reduced.len() <= budget.max(8 * 1024), "{what}, {budget}");
         }
     }
-    let kept: Value = serde_json::from_slice(&reduce_raw_usage(br#"{"speed":"fast","a":1}"#, 0, 0))
-        .expect("JSON");
+    let kept: Value =
+        serde_json::from_slice(&reduce_raw_usage(br#"{"speed":"fast","a":1}"#, 0, DEPTH, 0))
+            .expect("JSON");
     assert_eq!(kept["speed"], "fast");
     assert!(kept.get("a").is_none());
 
@@ -251,7 +255,7 @@ fn a_reduction_always_fits() {
         serde_json::to_vec(&json!({"speed": format!("fast{}", " ".repeat(20_000))})).expect("JSON");
     assert!(price_inputs(&raw).0.fast);
     assert_eq!(
-        price_inputs(&reduce_raw_usage(&raw, BUDGET, 0)),
+        price_inputs(&reduce_raw_usage(&raw, BUDGET, DEPTH, 0)),
         price_inputs(&raw)
     );
 }
@@ -266,8 +270,67 @@ fn a_reduced_object_is_not_read_as_an_envelope() {
     }});
     let raw = serde_json::to_vec(&whole).expect("JSON");
     assert!(price_inputs(&raw).0.fast);
-    let reduced = reduce_raw_usage(&raw, BUDGET, 0);
+    let reduced = reduce_raw_usage(&raw, BUDGET, DEPTH, 0);
     assert!(price_inputs(&reduced).0.fast);
     let kept: Value = serde_json::from_slice(&reduced).expect("JSON");
     assert_eq!(kept["input_tokens"], 2);
+}
+
+/// A small member that nests the object past the limit is left out, counted
+/// and named, bare and in an envelope; one at the limit is kept.
+#[test]
+fn a_member_nested_too_deeply_is_left_out_and_named() {
+    let nested = |levels: usize| (0..levels).fold(json!(1), |inner, _| json!([inner]));
+    assert_eq!(nesting_depth(&json!("text")), 0);
+    assert_eq!(nesting_depth(&json!({"a": [], "b": 1})), 2);
+    let usage = json!({
+        "input_tokens": 2, "speed": "fast", "at": nested(DEPTH - 1), "past": nested(DEPTH),
+        // A priced member the readers take nothing from.
+        "cost": nested(DEPTH),
+    });
+    assert_eq!(nesting_depth(&usage), DEPTH + 1);
+    for whole in [
+        usage.clone(),
+        json!({"usage": usage}),
+        json!({"response": {"usage": usage}}),
+    ] {
+        let raw = whole.to_string().into_bytes();
+        assert!(raw.len() < BUDGET, "the size is no reason");
+        let reduced = reduce_raw_usage(&raw, BUDGET, DEPTH, 0);
+        assert_eq!(price_inputs(&reduced), price_inputs(&raw));
+        let says = raw_usage_reduction(&reduced).expect("reduced");
+        assert_eq!((says.omitted_count, says.omitted.len()), (2, 2));
+        let kept: Value = serde_json::from_slice(&reduced).expect("JSON");
+        assert_eq!(nesting_depth(&kept), DEPTH);
+        assert_eq!(kept["at"], usage["at"]);
+        for name in ["past", "cost"] {
+            assert!(says.omitted.contains(&name.to_string()), "{name}");
+            assert!(kept.get(name).is_none(), "{name}");
+        }
+    }
+}
+
+/// The provider's own member with the marker's name is renamed wherever a
+/// reader or a reduction would meet it, in every envelope a usage object
+/// comes in, and nothing else changes.
+#[test]
+fn a_providers_marker_member_is_renamed_in_every_envelope() {
+    let usage = json!({"input_tokens": 2, "ah_reduced": {"mine": true}});
+    let renamed = json!({"input_tokens": 2, "provider_ah_reduced": {"mine": true}});
+    let envelopes: [fn(&Value) -> Value; 6] = [
+        Value::clone,
+        |usage| json!({"usage": usage, "id": 1}),
+        |usage| json!({"usageMetadata": usage}),
+        |usage| json!({"message": {"usage": usage, "id": 1}}),
+        |usage| json!({"response": {"usage": usage}}),
+        |usage| json!({"response": {"usageMetadata": usage}}),
+    ];
+    for envelope in envelopes {
+        let mut document = envelope(&usage);
+        assert!(rename_provider_marker(&mut document));
+        assert_eq!(document, envelope(&renamed));
+        assert!(!rename_provider_marker(&mut document), "renamed twice");
+        assert_eq!(document, envelope(&renamed));
+    }
+    assert!(!rename_provider_marker(&mut json!([1, 2])));
 }

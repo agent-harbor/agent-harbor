@@ -153,7 +153,9 @@ fn request_id_of(captured: &CapturedUsage<'_>, source: UsageSource) -> Vec<u8> {
 /// producer (the local capture's recorder, the remote proxy) builds the
 /// wire record with, so a record reads the same whichever proxy served it.
 /// The record is within every bound the hub checks ([`bound_usage_event`]);
-/// its token counts are read from the provider's whole object first.
+/// its token counts are read from the provider's whole object first. A
+/// provider's own member with the name of the reduction's marker is renamed,
+/// so a reader never takes it for ours.
 pub fn usage_event(captured: &CapturedUsage<'_>, source: UsageSource) -> SessionLlmUsageEvent {
     let optional = |bytes: &[u8]| (!bytes.is_empty()).then(|| bytes.to_vec());
     let role = if captured.role.is_empty() {
@@ -187,6 +189,7 @@ pub fn usage_event(captured: &CapturedUsage<'_>, source: UsageSource) -> Session
         // not in the record it builds here (LRC-AREQ1, "Record numbers").
         number: None,
     };
+    bounds::rename_marker_of_provider(&mut record);
     bound_usage_event(&mut record);
     record
 }

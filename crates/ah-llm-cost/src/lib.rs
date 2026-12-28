@@ -76,7 +76,10 @@ pub use observation::{
 pub use prices::{CostBreakdown, PriceTable, PricingModifiers, ResolvedRates, reported_cost_usd};
 pub use prompt::{CacheDirectives, CachePoint};
 pub use quota::{PlanQuota, QuotaStatus};
-pub use raw_usage::{PricedMember, RawUsageReduction, raw_usage_reduction, reduce_raw_usage};
+pub use raw_usage::{
+    PricedMember, RawUsageReduction, nesting_depth, raw_usage_reduction, reduce_raw_usage,
+    rename_provider_marker,
+};
 pub use spend::{
     DispatchAdmission, DispatchRefusal, DispatchScope, RoleReservation, ScopeSpend, SpendCrossing,
     SpendEnforcer, SpendEnforcerPolicy, SpendLimit, SpendNotice, SpendRefusal, SpendUtilization,

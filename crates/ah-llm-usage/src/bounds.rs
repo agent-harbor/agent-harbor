@@ -6,8 +6,9 @@
 //!
 //! The hub refuses a record over one of the `LLM_USAGE_*_MAX` bounds of
 //! `POST /api/v1/llm-proxy/usage`, and a refused record is lost with its
-//! token counts. [`bound_usage_event`] gives up what a record can do without
-//! and never a scalar count. Every size is measured as the hub measures it,
+//! token counts. It cannot read a post that is nested past its JSON parser's
+//! limit at all ([`RAW_USAGE_DEPTH_MAX`]). [`bound_usage_event`] gives up what
+//! a record can do without and never a scalar count. Every size is measured as the hub measures it,
 //! on the record it has read back from JSON: text is UTF-8 with invalid bytes
 //! replaced, the provider's object and the window headers are written without
 //! the whitespace the provider may have sent, and bytes that are not a JSON
@@ -18,7 +19,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ah_llm_cost::live_usage::{OMITTED_HEADERS_ENTRY, digest_request_id};
-use ah_llm_cost::reduce_raw_usage;
+use ah_llm_cost::{nesting_depth, reduce_raw_usage, rename_provider_marker};
 use ah_rest_api_contract::{
     LLM_USAGE_RAW_USAGE_BYTES_MAX, LLM_USAGE_RECORD_BYTES_MAX, LLM_USAGE_TEXT_MAX,
     LLM_USAGE_WINDOW_HEADERS_BYTES_MAX, LLM_USAGE_WINDOW_HEADERS_MAX, ModalityTokenUsage,
@@ -28,6 +29,13 @@ use serde_json::{Map, Value};
 
 /// What ends a text that was cut.
 const CUT_MARK: &str = "…";
+
+/// The most nested levels of a record's provider usage object. The hub's
+/// parser (`serde_json`) reads at most 127 levels
+/// (<https://docs.rs/serde_json/latest/serde_json/struct.Deserializer.html#method.disable_recursion_limit>),
+/// and a post puts 5 around the object: the batch, its `items`, the item, its
+/// `record` and the record's `usage`. The other 10 are a margin.
+const RAW_USAGE_DEPTH_MAX: usize = 127 - 5 - 10;
 
 /// The headers of the plan's usage windows, which the account limits and the
 /// spending figures read; the last ones given up.
@@ -44,8 +52,8 @@ const PLAN_WINDOW_PREFIXES: [&str; 3] = [
 ///   replaced by its digest ([`digest_request_id`]).
 /// - Too many or too large window headers: the plan windows are kept first,
 ///   and [`OMITTED_HEADERS_ENTRY`] counts what was left out.
-/// - A provider usage object over its bound is reduced
-///   ([`ah_llm_cost::reduce_raw_usage`]).
+/// - A provider usage object over its bound, or nested more than 112 levels
+///   deep, is reduced ([`ah_llm_cost::reduce_raw_usage`]).
 /// - A record still over its own bound adds up its per-modality counts of one
 ///   phase and modality, then reduces the object further, then gives up the
 ///   per-modality counts, whose room the object gets. What is left (the
@@ -132,7 +140,8 @@ fn fit_record(record: &mut SessionLlmUsageEvent, reported: Option<&[u8]>) {
     if let Some(reported) = reported {
         let room = room_for_object(record);
         if let Some(usage) = record.usage.as_mut().map(Arc::make_mut) {
-            usage.raw_provider_usage_json = Some(reduce_raw_usage(reported, room, 0));
+            usage.raw_provider_usage_json =
+                Some(reduce_raw_usage(reported, room, RAW_USAGE_DEPTH_MAX, 0));
         }
     }
 
@@ -148,6 +157,7 @@ fn fit_record(record: &mut SessionLlmUsageEvent, reported: Option<&[u8]>) {
         usage.raw_provider_usage_json = Some(reduce_raw_usage(
             reported.unwrap_or_default(),
             room,
+            RAW_USAGE_DEPTH_MAX,
             details,
         ));
     }
@@ -189,13 +199,43 @@ fn as_read(json: &[u8]) -> Cow<'_, [u8]> {
     }
 }
 
-/// The provider's usage object `raw` within its bound; `None` when it already
+/// Keep a provider's own member with the marker's name under another name
+/// ([`rename_provider_marker`]), so that a reader finds a marker only where
+/// this crate reduced the object. For a record as it is built, before
+/// [`bound_usage_event`]: in one that is already built the member is ours.
+pub(crate) fn rename_marker_of_provider(record: &mut SessionLlmUsageEvent) {
+    let Some(raw) = record.usage.as_ref().and_then(|usage| usage.raw_provider_usage_json.as_ref())
+    else {
+        return;
+    };
+    let Ok(mut document) = serde_json::from_slice::<Value>(&as_read(raw)) else {
+        return;
+    };
+    if rename_provider_marker(&mut document) {
+        if let Some(usage) = record.usage.as_mut().map(Arc::make_mut) {
+            usage.raw_provider_usage_json = serde_json::to_vec(&document).ok();
+        }
+    }
+}
+
+/// The nested levels of `json`; 0 for bytes that are not JSON, which a record
+/// carries as text.
+fn levels(json: &[u8]) -> usize {
+    serde_json::from_slice::<Value>(json).map_or(0, |value| nesting_depth(&value))
+}
+
+/// The provider's usage object `raw` within its bounds; `None` when it already
 /// is. Whitespace goes first: an object that then fits is whole.
 fn bounded_raw_usage(raw: &[u8]) -> Option<Vec<u8>> {
     let read = as_read(raw);
     let within = |bytes: &[u8]| bytes.len() <= LLM_USAGE_RAW_USAGE_BYTES_MAX;
-    if !within(&read) {
-        Some(reduce_raw_usage(raw, LLM_USAGE_RAW_USAGE_BYTES_MAX, 0))
+    if !within(&read) || levels(&read) > RAW_USAGE_DEPTH_MAX {
+        Some(reduce_raw_usage(
+            raw,
+            LLM_USAGE_RAW_USAGE_BYTES_MAX,
+            RAW_USAGE_DEPTH_MAX,
+            0,
+        ))
     } else if within(raw) || !within(&as_read(&read)) {
         // The hub takes both. In the second case what it reads (the text of a
         // JSON string) would take more if it were sent instead.

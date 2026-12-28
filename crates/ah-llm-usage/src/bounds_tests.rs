@@ -9,7 +9,7 @@ use super::*;
 use crate::{CapturedUsage, UsageSource, usage_event, usage_record};
 use ah_llm_cost::live_usage::RequestRole;
 use ah_llm_cost::session_cost::RealCostBasis;
-use ah_rest_api_contract::{TokenUsage, TokenUsagePhase};
+use ah_rest_api_contract::{LlmProxyUsageBatch, LlmProxyUsageItem, TokenUsage, TokenUsagePhase};
 use serde_json::json;
 
 fn json_len(record: &SessionLlmUsageEvent) -> usize {
@@ -44,6 +44,12 @@ fn record_of(raw: &[u8]) -> SessionLlmUsageEvent {
 fn object_of(bytes: usize) -> Vec<u8> {
     let empty = br#"{"pad":""}"#.len();
     format!(r#"{{"pad":"{}"}}"#, "p".repeat(bytes - empty)).into_bytes()
+}
+
+/// A usage object of exactly `levels` nested levels, all of them in `deep`.
+fn nested_object(levels: usize) -> Value {
+    let deep = (1..levels).fold(json!(1), |inner, _| json!([inner]));
+    json!({"input_tokens": 5, "output_tokens": 9, "speed": "fast", "deep": deep})
 }
 
 /// `count` headers whose JSON takes `bytes` bytes.
@@ -116,6 +122,8 @@ fn at_and_past_each_bound() -> Vec<(&'static str, SessionLlmUsageEvent, SessionL
         record_of(&object_of(LLM_USAGE_RAW_USAGE_BYTES_MAX)),
         record_of(&object_of(LLM_USAGE_RAW_USAGE_BYTES_MAX + 1)),
     ));
+    let nested = |levels| record_of(nested_object(levels).to_string().as_bytes());
+    cases.push(("the object's nesting", nested(112), nested(113)));
     cases.push((
         "the record",
         record_of_size(LLM_USAGE_RECORD_BYTES_MAX),
@@ -318,4 +326,142 @@ fn a_record_over_its_bound_gives_up_detail_in_order() {
     assert_eq!(says.omitted_count, 0);
     assert_eq!(object["speed"], "fast");
     assert_eq!(object["pad"], "p".repeat(12_000));
+}
+
+/// Whether the hub's JSON parser reads a post whose record carries `usage`.
+fn hub_reads(usage: &Value) -> bool {
+    let post = LlmProxyUsageBatch {
+        items: vec![LlmProxyUsageItem {
+            capture_session_id: "cs".into(),
+            ah_session_id: "ses".into(),
+            device_id: "device".into(),
+            token_sha256: "0".repeat(64),
+            seq: Some(1),
+            record: Some(record_of(usage.to_string().as_bytes())),
+        }],
+    };
+    let sent = serde_json::to_vec(&post).expect("JSON");
+    serde_json::from_slice::<LlmProxyUsageBatch>(&sent).is_ok()
+}
+
+/// A small member nested too deeply for the post is left out, counted and
+/// named; the other members, the counts and the priced members stay.
+#[test]
+fn a_member_nested_too_deeply_for_the_post_is_left_out() {
+    // The parser's limit and the levels of the post are the ones the bound of
+    // 112 is derived from.
+    assert!(hub_reads(&nested_object(127 - 5)));
+    assert!(!hub_reads(&nested_object(127 - 5 + 1)));
+
+    let whole = nested_object(124).to_string();
+    let mut record = record_of(whole.as_bytes());
+    assert!(bound_usage_event(&mut record));
+    let usage = record.usage.as_deref().expect("usage");
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens),
+        (Some(5), Some(9))
+    );
+    let raw = usage.raw_provider_usage_json.as_deref().expect("object");
+    let says = ah_llm_cost::raw_usage_reduction(raw).expect("reduced");
+    assert_eq!((says.omitted_count, says.omitted), (1, vec!["deep".into()]));
+    assert_eq!(says.original_bytes, whole.len() as u64);
+    let mut object: Map<String, Value> = serde_json::from_slice(raw).expect("object");
+    assert!(hub_reads(&Value::Object(object.clone())));
+    object.remove("ah_reduced");
+    assert_eq!(
+        Value::Object(object),
+        json!({"input_tokens": 5, "output_tokens": 9, "speed": "fast"})
+    );
+
+    // A JSON text is read by the hub as the document it holds.
+    let mut text = record_of(json!(whole).to_string().as_bytes());
+    assert!(bound_usage_event(&mut text));
+
+    // A record that is over its own bound too does not get the member back.
+    let mut both = record_of(whole.as_bytes());
+    Arc::make_mut(both.usage.as_mut().expect("usage")).modality_details = (0..1_000)
+        .map(|i| ModalityTokenUsage {
+            phase: TokenUsagePhase::Input,
+            modality: format!("M{i:04}").into_bytes(),
+            tokens: 2,
+        })
+        .collect();
+    assert!(bound_usage_event(&mut both));
+    let usage = both.usage.as_deref().expect("usage");
+    let raw = usage.raw_provider_usage_json.as_deref().expect("object");
+    let says = ah_llm_cost::raw_usage_reduction(raw).expect("reduced");
+    assert_eq!(says.omitted, ["deep"]);
+    assert_eq!(says.omitted_modality_details, 1_000);
+}
+
+/// The object of the record a producer builds from `usage`; bounding the
+/// record again leaves it as it is.
+fn built_object(usage: &Value) -> Vec<u8> {
+    let raw = usage.to_string().into_bytes();
+    let record = usage_event(
+        &CapturedUsage {
+            request_id: b"req_1",
+            raw_usage_json: &raw,
+            input_tokens: 5,
+            output_tokens: 9,
+            ..CapturedUsage::default()
+        },
+        UsageSource::RemoteProxy,
+    );
+    let mut again = record.clone();
+    assert!(!bound_usage_event(&mut again), "bounded twice");
+    assert_eq!(again, record);
+    let usage = record.usage.as_deref().expect("usage");
+    usage.raw_provider_usage_json.clone().expect("object")
+}
+
+/// A provider's own member with the marker's name is kept under another name,
+/// so a reader finds a marker only where Agent Harbor reduced the object.
+#[test]
+fn a_providers_own_marker_member_is_not_read_as_ours() {
+    // Shaped as a marker, so it would be read as one.
+    let theirs = json!({"original_bytes": 7, "omitted_count": 1, "omitted": ["x"]});
+    let small = json!({"input_tokens": 5, "output_tokens": 9, "ah_reduced": theirs});
+    let reads = |usage: &Value| ah_llm_cost::raw_usage_reduction(usage.to_string().as_bytes());
+    assert_eq!(reads(&small).expect("a marker").original_bytes, 7);
+
+    // Under the bound: every member is there and none reads as a marker.
+    let mut taken = small.clone();
+    taken["provider_ah_reduced"] = json!("theirs too");
+    let around = json!({"id": "resp_1", "ah_reduced": theirs, "usage": small});
+    let cases = [
+        (
+            &small,
+            json!({"input_tokens": 5, "output_tokens": 9, "provider_ah_reduced": theirs}),
+        ),
+        (
+            &taken,
+            json!({"input_tokens": 5, "output_tokens": 9, "provider_ah_reduced": "theirs too",
+                   "provider_provider_ah_reduced": theirs}),
+        ),
+        (
+            &around,
+            json!({"id": "resp_1", "provider_ah_reduced": theirs,
+                   "usage": {"input_tokens": 5, "output_tokens": 9,
+                             "provider_ah_reduced": theirs}}),
+        ),
+    ];
+    for (usage, expected) in cases {
+        let built = built_object(usage);
+        assert_eq!(ah_llm_cost::raw_usage_reduction(&built), None, "{usage}");
+        let built: Value = serde_json::from_slice(&built).expect("JSON");
+        assert_eq!(built, expected);
+    }
+
+    // Over the bound: the marker is ours and the provider's member is kept.
+    let mut large = small.clone();
+    large["pad"] = json!("p".repeat(LLM_USAGE_RAW_USAGE_BYTES_MAX));
+    for usage in [large.clone(), json!({"response": {"usage": large}})] {
+        let built = built_object(&usage);
+        let says = ah_llm_cost::raw_usage_reduction(&built).expect("reduced");
+        assert_eq!((says.omitted_count, says.omitted), (1, vec!["pad".into()]));
+        assert!(says.original_bytes > LLM_USAGE_RAW_USAGE_BYTES_MAX as u64);
+        let built: Value = serde_json::from_slice(&built).expect("JSON");
+        assert_eq!(built["provider_ah_reduced"], theirs);
+    }
 }

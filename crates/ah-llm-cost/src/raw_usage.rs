@@ -4,8 +4,8 @@
 //! The provider's usage object as a usage record carries it
 //! (`ah_domain_types::TokenUsage::raw_provider_usage_json`): which of its
 //! members pricing reads, and how a producer brings an object over the hub's
-//! bound under it (`specs/LLM-Request-Capture.md` LRC-AREQ1, "Records within
-//! the hub's bounds").
+//! bounds of size and nesting under them (`specs/LLM-Request-Capture.md`
+//! LRC-AREQ1, "Records within the hub's bounds").
 //!
 //! One list, [`PricedMember`], serves both sides: the price readers
 //! ([`crate::PricingModifiers::from_usage`], [`crate::reported_cost_usd`])
@@ -22,10 +22,14 @@ use serde_json::{Map, Value};
 use crate::usage::usage_object;
 
 /// The member that marks a reduced object and says what it left out
-/// ([`RawUsageReduction`]). An object as the provider sent it does not have
-/// it; one that kept every member does when its record gave up the
-/// per-modality counts.
+/// ([`RawUsageReduction`]). A whole object in a record does not have it: a
+/// provider's own member of this name is renamed when the record is built
+/// ([`rename_provider_marker`]). One that kept every member has it when its
+/// record gave up the per-modality counts.
 pub const REDUCED_MEMBER: &str = "ah_reduced";
+
+/// What a provider's own member with the marker's name gets before its name.
+const PROVIDER_PREFIX: &str = "provider_";
 
 /// The most omitted members a reduced object names.
 pub const OMITTED_NAMES_MAX: usize = 8;
@@ -105,6 +109,72 @@ pub fn raw_usage_reduction(raw: &[u8]) -> Option<RawUsageReduction> {
     serde_json::from_value(object.get(REDUCED_MEMBER)?.clone()).ok()
 }
 
+/// Rename a provider's own member named [`REDUCED_MEMBER`], of `document` and
+/// of the usage object found in it ([`usage_object`]), to
+/// `provider_ah_reduced`, prefixed again while that name is taken; whether
+/// there was one. Its value is kept.
+///
+/// For the object as the provider sent it, before any reduction: in a record
+/// that is already built the member is Agent Harbor's marker.
+pub fn rename_provider_marker(document: &mut Value) -> bool {
+    let path = usage_path(document);
+    let mut renamed = rename_marker_member(document);
+    if !path.is_empty() {
+        let usage = path.iter().try_fold(document, |value, name| value.get_mut(name));
+        renamed |= usage.is_some_and(rename_marker_member);
+    }
+    renamed
+}
+
+/// The names that lead from `document` to the usage object in it
+/// ([`usage_object`]); none when it contains none.
+fn usage_path(document: &Value) -> Vec<String> {
+    let Some(usage) = usage_object(document) else {
+        return Vec::new();
+    };
+    let named = |value: &Value| {
+        let mut members = value.as_object().into_iter().flatten();
+        members
+            .find(|(_, child)| std::ptr::eq(*child, usage))
+            .map(|(name, _)| name.clone())
+    };
+    if let Some(name) = named(document) {
+        return vec![name];
+    }
+    let mut members = document.as_object().into_iter().flatten();
+    members
+        .find_map(|(name, inner)| Some(vec![name.clone(), named(inner)?]))
+        .unwrap_or_default()
+}
+
+/// Rename the member [`REDUCED_MEMBER`] of `object` itself; whether it had one.
+fn rename_marker_member(object: &mut Value) -> bool {
+    let Some(members) = object.as_object_mut() else {
+        return false;
+    };
+    let Some(value) = members.remove(REDUCED_MEMBER) else {
+        return false;
+    };
+    let mut name = format!("{PROVIDER_PREFIX}{REDUCED_MEMBER}");
+    while members.contains_key(&name) {
+        name.insert_str(0, PROVIDER_PREFIX);
+    }
+    members.insert(name, value);
+    true
+}
+
+/// How many arrays and objects `value` nests one in the other: 0 for a
+/// scalar. A [`Value`] read from JSON has at most 127 levels, the parser's
+/// limit, which bounds the recursion.
+pub fn nesting_depth(value: &Value) -> usize {
+    let deepest = match value {
+        Value::Array(items) => items.iter().map(nesting_depth).max(),
+        Value::Object(members) => members.values().map(nesting_depth).max(),
+        _ => return 0,
+    };
+    1 + deepest.unwrap_or(0)
+}
+
 /// The bytes `value` takes as compact JSON.
 fn json_bytes(value: &Value) -> usize {
     serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
@@ -150,7 +220,8 @@ fn members_around(document: &Value, usage: &Value) -> Vec<(String, usize)> {
     around
 }
 
-/// `raw`, the provider's usage object, reduced to `budget` bytes of JSON.
+/// `raw`, the provider's usage object, reduced to `budget` bytes of JSON and
+/// to `max_depth` nested levels ([`nesting_depth`]).
 ///
 /// The result is an object with the marker [`REDUCED_MEMBER`], every
 /// [`PricedMember`] the provider's object has, and as many of its other
@@ -159,13 +230,22 @@ fn members_around(document: &Value, usage: &Value) -> Vec<(String, usize)> {
 /// [`PRICED_VALUE_BYTES_MAX`]. The marker and the priced members are kept whatever the budget
 /// is, and take under 8 KiB ([`PRICED_VALUE_BYTES_MAX`]).
 ///
+/// A member that nests the object deeper than `max_depth` is left out whatever
+/// its size, a priced one too: the readers take only a text or a number. The
+/// marker itself needs 3 levels.
+///
 /// Of a document that contains the usage object ([`usage_object`]) only the
 /// usage object is reduced and returned, which the price readers read alike.
 /// Bytes that are not a JSON object leave only the marker.
 ///
 /// `omitted_modality_details` is what the marker says the record gave up
 /// beside the object ([`RawUsageReduction::omitted_modality_details`]).
-pub fn reduce_raw_usage(raw: &[u8], budget: usize, omitted_modality_details: u64) -> Vec<u8> {
+pub fn reduce_raw_usage(
+    raw: &[u8],
+    budget: usize,
+    max_depth: usize,
+    omitted_modality_details: u64,
+) -> Vec<u8> {
     let document = serde_json::from_slice::<Value>(raw).unwrap_or(Value::Null);
     let usage = usage_object(&document).unwrap_or(&document);
 
@@ -178,7 +258,10 @@ pub fn reduce_raw_usage(raw: &[u8], budget: usize, omitted_modality_details: u64
     let mut others = Vec::new();
     for (name, value) in usage.as_object().into_iter().flatten() {
         let bytes = member_bytes(name, value);
-        if let Some(priced) = priced_value(name, value) {
+        // The object around the member is one level more.
+        if nesting_depth(value) >= max_depth {
+            omitted.push((name.clone(), bytes));
+        } else if let Some(priced) = priced_value(name, value) {
             kept.insert(name.clone(), priced);
         } else if name == REDUCED_MEMBER || reads_as_document(name, value) {
             // The marker is ours, and an object with a usage object in it
