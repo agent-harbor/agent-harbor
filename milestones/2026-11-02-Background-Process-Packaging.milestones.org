@@ -2012,7 +2012,7 @@
           portable ah builds); daemon_installed_version_activation and
           device_ca_key_access_launch still name agent-harbor-cli as the Nix
           derivation's pname, which proposal Q10 leaves out of BPP-M2p.
-    - [ ] install/:
+    - [X] install/:
           - --variant retired (agent-harbor accepted as a no-op; every other
             value and a bare --variant exit 2), through refuse_dropped_option;
           - the --full/--cli-only/--fs-only messages changed;
