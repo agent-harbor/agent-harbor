@@ -751,7 +751,7 @@ that fails or panics costs only its own recipient:
   naming the variable at startup. On the hosted platform no server holds
   login mail under this key: the login-mail instance (§ Adapters) seals each
   held mail to the mailbox owner's X25519 public key, and only a device or
-  executor where the owner is logged in opens it. A held mail that does not
+  executor of the owner whose vault is unlocked opens it. A held mail that does not
   open with the server's key is left in place and expires with its login;
   until then the account's authenticator reports the key mismatch instead of
   taking a later held mail of the same account.
@@ -828,7 +828,7 @@ It terminates SMTP itself (STARTTLS ends inside the TEE, and an MTA-STS policy
 in `enforce` mode makes senders require TLS to it), runs the login-mail steps
 of the pipeline (DKIM and DMARC, correlation, extraction) inside the instance,
 and seals each held mail to its owner's public key (§ "Held mail is
-encrypted"). Apart from a device or executor where the owner is logged in, which
+encrypted"). Apart from a device or executor of the owner whose vault is unlocked, which
 opens it, nothing outside the instance sees a login link or code in the clear
 ([Platform-Login-and-Credential-Sync.md § Threat model](Platform-Login-and-Credential-Sync.md#threat-model)).
 The instance answers the sender's `250` only once the mail is sealed and
