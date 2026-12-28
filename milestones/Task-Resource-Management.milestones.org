@@ -2841,6 +2841,132 @@
       description: A hosted branch, its intent and a volume are created after a database backup; the backup is restored; inventory finds the volume and rebuilds its ledger row under the right organization. A volume whose =ah-org= names no known organization is listed as unassignable and not deleted. Control: a volume recorded before the backup is matched to its existing row.
       status: pending
 
+** M23: A branch pins only its own workspace, and ~ah branch list~ shows what it holds
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M19
+   :complexity: large
+   :END:
+
+*** Goal
+    A ZFS branch stops keeping alive files that have nothing to do with its
+    workspace, and its owner can see the space it holds.
+
+    The operator asked (2026-12-24) whether the snapshot can be dropped once
+    the branch exists. On ZFS it cannot, and dropping it would free nothing:
+    the clone itself shares the old blocks
+    ([[file:../issues/2026-12-24-ah-branch-keeps-base-snapshots-alive-pinning-stale-files.org][the answer, per provider]]).
+    What bounds the cost is a smaller source. The provider snapshots the
+    mounted dataset with the longest mount point above the working directory
+    (=get_dataset_and_mountpoint_for_path=, =crates/ah-fs-snapshots/src/zfs.rs=).
+    A workspace that is a dataset of its own is therefore pinned alone today; a
+    plain directory in a home dataset pins the whole home
+    ([[file:../issues/2026-11-18-a-cow-overlay-branch-of-a-directory-that-is-not-its-own-dataset-clones-the-whole-parent-dataset.org][2026-11-18]],
+    [[file:../issues/2026-11-25-two-ah-branch-clones-pin-440-gb-of-snapshots-on-nixos-ci-bare-002.org][2026-11-25]]).
+
+*** Deliverables
+    - [ ] Spec first: [[file:../specs/FS-Snapshots/FS-Snapshots-Overview.md][FS-Snapshots-Overview.md]] says that a branch pins only
+      the dataset of its workspace, and why the origin snapshot is not dropped
+      or promoted away; [[file:../specs/CLI/snapshot.md][snapshot.md]] § ah branch says what =list= and =show=
+      report as held space.
+    - [ ] Settle the build cache in that spec text before any code. With a
+      dataset per workspace, a cache in =~/.cache= is outside the clone, so
+      the branch would use the host's live cache. FSS-AREQ-WARM1 (inherit the
+      cache by copy-on-write) and FSS-AREQ-WARM3 (no shared writable cache)
+      both forbid that.
+    - [ ] A supported way to give an existing workspace directory its own
+      dataset through the snapshots daemon. It is never done implicitly by
+      ~ah branch create~, and it leaves the original in place until the copy is
+      verified.
+    - [ ] ~ah branch create~ names the dataset it snapshots when that dataset is
+      larger than the workspace, and still creates the branch.
+    - [ ] ~ah branch list~ and ~ah branch show~ report, for each ZFS branch, the
+      space its clone holds and the space its origin snapshot holds, in the
+      text and in =--json=. A size that cannot be read is shown as unknown,
+      never as zero. The snapshot's figure is ZFS's =used=, which counts only
+      blocks no other snapshot shares, so it is labelled as a lower bound.
+
+    Not in this milestone: a size limit, a refusal, or a forced re-cut of an
+    old branch. Each would be a new limit for the user and needs the operator's
+    decision and a requirement first.
+
+*** Verification
+    - test_name: test_a_branch_of_a_workspace_dataset_does_not_pin_its_parent_dataset
+      description: On a real ZFS test pool, a workspace dataset below a home dataset is branched, then a large file in the home dataset is deleted; the pool's free space grows by about its size while the branch lives. Control: the same workspace as a plain directory of the home dataset, where the deletion frees nothing
+      status: pending
+    - test_name: test_branch_list_shows_the_space_a_zfs_branch_holds
+      description: On a real ZFS test pool, a file is written in a branch and another is deleted from its source; ah branch list and its JSON report the clone's and the origin snapshot's sizes as zfs reports them, and both grow. Control: a branch whose dataset is gone shows its size as unknown, not zero
+      status: pending
+    - test_name: test_branch_of_a_workspace_dataset_keeps_a_warm_private_build_cache
+      description: In a branch of a workspace that is its own dataset, a build reuses the base's artifacts (FSS-AREQ-WARM1), and a write to the cache reaches neither the base's cache nor a sibling branch's (FSS-AREQ-WARM3)
+      status: pending
+    - test_name: test_moving_a_workspace_to_its_own_dataset_keeps_the_original_until_verified
+      description: The move is interrupted after the copy and before the switch; the original directory is unchanged and usable, and a second run completes. File contents, modes, links and extended attributes match afterwards
+      status: pending
+    - test_name: test_branch_create_names_a_source_dataset_larger_than_the_workspace
+      description: A branch of a plain directory in a home dataset is created and the output names that dataset. Control: a branch of a workspace dataset prints no such line
+      status: pending
+
+** M24: Leftover and held branch clones are named, and none goes on an expired lease alone
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M19
+   :complexity: medium
+   :END:
+
+*** Goal
+    A branch clone that nobody uses any more, or that something still holds, is
+    shown with its size and its holder, so that its owner can close it. What may
+    be deleted does not grow: [[file:../specs/Task-Resource-Management.md][Task-Resource-Management.md]] § 4, "Leases alone
+    never destroy a branch", stays as it is.
+
+    That section already requires every busy failure to name the holders. The
+    scan that finds them (=holders::scan=,
+    =crates/ah-fs-snapshots/src/leak_gc/holders.rs=) serves the leak GC with the
+    caller's own view of =/proc=. ~ah branch rm~ and ~ah branch delete~ name no
+    holder
+    ([[file:../issues/2026-10-12-ah-branch-rm-fails-busy-without-naming-the-process-holding-the-clone.org][2026-10-12]],
+    [[file:../issues/2026-12-10-ah-branch-delete-fails-to-unmount-a-clone-names-no-holder-and-leaves-the-branch-terminating.org][2026-12-10]]),
+    and a clone held in another mount namespace was found pinning 134 GiB
+    ([[file:../issues/2026-12-24-ah-gc-reaper-cannot-free-expired-clone-mounted-in-another-namespace.org][2026-12-24]]).
+
+*** Deliverables
+    - [ ] When a destroy or an unmount of a clone fails as busy, ~ah branch rm~,
+      ~ah branch delete~ and ~ah gc zfs-snapshots~ name each holder (pid,
+      =comm=, uid), or say that none is visible. The snapshots daemon does the
+      scan, because it can read every process's =mountinfo=; it returns those
+      three fields and nothing else about a process.
+    - [ ] The branch stays retryable after a busy failure: a later delete, once
+      the holder is gone, finishes it, and a dataset that is already gone counts
+      as unmounted.
+    - [ ] A finished session leaves no mount namespace of its own that holds the
+      clone. A holder outside the session is reported, never stopped.
+    - [ ] ~ah health~ and ~ah branch list~ show a clone or origin snapshot that
+      no branch record names, with its age and its holder, as "leftover". The
+      GC still never destroys one
+      ([[file:../issues/2026-10-18-zfs-branch-snapshots-with-no-branch-workspace-row-are-never-reaped.org][2026-10-18]]);
+      removing it stays an explicit act of its owner.
+    - [ ] Cleanup candidates cover branches that only the branch catalog records
+      and name the creating session and the parent (§ 6, BO1;
+      [[file:../issues/2026-11-25-cleanup-candidates-miss-catalog-only-and-orphaned-branches.org][2026-11-25]]).
+
+*** Verification
+    - test_name: test_an_expired_lease_alone_deletes_no_branch_clone
+      description: On a real ZFS test pool, a branch with an uncommitted file has an expired lease, a dead owner process and no holder; ah gc zfs-snapshots --apply with minimum age 0, the leak GC and the reconciler each run, and the clone, its origin snapshot and the file survive. Control: the same branch after ah branch rm is removed
+      status: pending
+    - test_name: test_branch_rm_names_the_process_that_holds_the_clone
+      description: A process in a private mount namespace holds a branch's clone; ah branch rm fails and names its pid, comm and uid, the process still runs, and after it exits a second ah branch rm succeeds. Control: with no holder the first call succeeds
+      status: pending
+    - test_name: test_a_finished_session_leaves_no_namespace_holding_its_clone
+      description: A sandboxed session on a ZFS branch ends while a process it started has left the launcher's process tree; no mountinfo on the host names the clone afterwards. Control: before the session ends the same scan finds it
+      status: pending
+    - test_name: test_a_leftover_clone_is_listed_with_its_holder_and_kept
+      description: A clone and origin snapshot that no branch record names appear in ah health and ah branch list as leftover, with age and holder, and are still there after every GC pass. Control: a recorded branch is not marked leftover
+      status: pending
+    - test_name: test_catalog_only_branch_becomes_a_cleanup_candidate
+      description: A git worktree branch idle past the abandonment threshold is a cleanup candidate that names its creating session and its parent, marked deleted when the parent is gone. Control: the same branch inside the threshold is not a candidate
+      status: pending
+
 * References
   - [[file:../specs/Task-Resource-Management.md][Task-Resource-Management.md]] — the abstract model this plan implements.
   - [[file:../specs/AgentHarborFS/FsKit-Resource-Management.md][FsKit-Resource-Management.md]] — the FSKit provider details (M0, M2, M6).

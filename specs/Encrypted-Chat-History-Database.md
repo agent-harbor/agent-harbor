@@ -1891,11 +1891,11 @@ inside the index, before the candidate cap, on both backends.
   fails at connect time.
 - **The page cache of `history.sqlite`.** Each history connection sets `PRAGMA cache_size` right after `PRAGMA key`, from the `history` pool's size in the hub option `sqlitePageCache`. Its hits, misses and bytes in use are exported as the `history` pool's ([State-Persistence.md § Concurrency and Locking](State-Persistence.md#concurrency-and-locking)). A miss decrypts the page again (HMAC-SHA512 and AES), so the cache, not the disk, bounds the cost of reading a large history. With a cache configured, the history pool keeps at least one connection and no idle timeout closes it.
 - Migration: existing chat rows are decrypted with the current key hierarchy
-  and copied into `history.sqlite`. **Proposed (for operator approval; changes
-  this requirement, which said the old tables are then dropped and
-  `VACUUM`ed):** the old tables are left in `daemon.sqlite` and the completed
-  copy is recorded in a marker. Dropping them and reclaiming the space is an
-  explicit offline step (see "The migration never blocks the server" below).
+  and copied into `history.sqlite`. The old tables are left in `daemon.sqlite`
+  and the completed copy is recorded in a marker. Dropping them and reclaiming
+  the space is an explicit offline step (see "The migration never blocks the
+  server" below), and `ah chat-history status` reminds the user of it (see
+  "The reminder that the legacy tables remain" below).
 - **The seam SDS3 replaces (since SDS8).** Agents and the CLI read history
   only through `ah_local_db::history::HistoryStore` (the conversation model of
   [Sensitive-Data-Sources.md § History conversation model and delivery as implemented (SDS8)](Sensitive-Data-Sources.md#history-conversation-model-and-delivery-as-implemented-sds8)).
@@ -2808,8 +2808,7 @@ list`, `search`, `show` and `status` (its record counts, storage totals
     layer and the `-wal` copied, the `-shm` left for the backup's first
     opener to rebuild, so the copy drops none of the daemon's own locks;
     see SDS3, "An opener without the key fails clearly"), and copies
-    (idempotent, one record per transaction). **Proposed (for operator approval; replaces "drops the
-    legacy history tables and vacuums only after a completed copy"):** it
+    (idempotent, one record per transaction). It
     does not drop the legacy tables or `VACUUM`; it records the completed
     copy in `<history.sqlite>.sds3-migrated`, and an open that finds the
     marker (and `history.sqlite`) does not copy again. Rows a process
@@ -2841,6 +2840,13 @@ list`, `search`, `show` and `status` (its record counts, storage totals
        and `ah server maintenance vacuum --db-path <daemon.sqlite> --server-is-stopped` do, on
        a stopped server; `vacuum` sets `PRAGMA temp_store = FILE` first
        (point `SQLITE_TMPDIR` at a disk with room for the database).
+  - **The reminder that the legacy tables remain.** When the completion
+    marker exists and a legacy history table in `daemon.sqlite` still holds
+    rows, `ah chat-history status` says that the old copy of the history is
+    still in `daemon.sqlite` and names the two offline commands above, in the
+    order to run them: `drop-legacy-history`, then `vacuum`. It prints nothing
+    about them before the copy is complete or once the tables are empty or
+    gone. The check only reads; `status` never drops a table.
   - **The CLI becomes a history-key holder.** `ah chat-history` installs
     the foreign-database helper and declares isolation before it opens the
     store, as the daemon does, so its cookie checks run in `ah foreign-helper`.
