@@ -13,9 +13,10 @@ use crate::passthrough::{EnvBuffers, PassthroughConfig, RewriteBuffers, SudoInte
 use crate::signal_safe::{self, ChildTable, FrameWriteError, PendingEnds};
 use ah_command_trace_client::{ClientConfig, CommandTraceClient};
 use ah_command_trace_proto::{
-    CommandChunk, CommandEnd, CommandStart, REPORTS_END_SECCOMP_FILTER, ReportsEnd,
-    UNATTRIBUTED_COMMAND_ID, command_id_for_pid,
+    CommandChunk, CommandEnd, CommandStart, UNATTRIBUTED_COMMAND_ID, command_id_for_pid,
 };
+#[cfg(target_os = "linux")]
+use ah_command_trace_proto::{REPORTS_END_SECCOMP_FILTER, ReportsEnd};
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, OsString, c_void};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
