@@ -1995,7 +1995,9 @@ it:
   `unexpected-page`. Besides the broad-match lexicon, the checker refuses a rule naming the address
   whose text negates or excepts its sender condition ("not from", "is not", "except", "unless",
   "other than", …; `filter-not-sender-scoped`), which would forward every other sender.
-- **The positive probe** probes the first requested login sender profile.
+- **The positive probe** probes the first requested login sender profile. The positive probe sends
+  one login mail for each requested login sender profile (☐ planned), because unattended logins
+  rely on each of them.
 - **Activation.** The server checks the record against its own records: the record's positive
   probe must be the probe it saw taken (the take of a `purpose: probe` login records its nonce on
   the owner row), and no arrival since the record's `negativeProbe.sentAt` may come from a domain
@@ -2016,8 +2018,8 @@ verification-incomplete`, `409 verification-failed`, `409 login-mailbox-active`,
 - **CLI.** `--surface <browser|desktop>` and `--allow-page-content-to-model` are added; the default
   confirmation sender domain is the last two labels of the web-mail's host (no Public Suffix List),
   which the operator confirms with the origins.
-- **Rotation** of a Tier-2 mailbox keeps its channel state; the provider's rule then points at the
-  old address until the operator updates it.
+- **Rotation** of a Tier-2 mailbox returns it to `pending-verification` (☐ planned), because the
+  provider's rule points at the old address until the operator updates it. _Design choice, 2026-12-23._
 
 #### Part T2B implementation notes
 
@@ -2409,7 +2411,12 @@ it:
   mailbox (one set up by `--mode manual` or `--mode playbook`, or before this change) `verify`
   runs the same probes as a re-verification and reports `"activation": "already-active"`; a
   failed probe there is reported but does not demote the mailbox (no route demotes one; the
-  report names `revoke`). The `--json` document is `{action, account, error?, gate: {readBack:
+  report names `revoke`). A mailbox that the Tier-2 gate activated is different: a failed probe
+  returns it to `pending-verification` and closes its open login, until `verify` passes
+  (☐ planned). ☐ Planned as
+  well: the server records the start of such a check before the first probe is sent. Until the
+  check concludes, the mailbox serves no unattended login, and a check that doesn't conclude
+  within its bound, cancelled or not, counts as failed. The `--json` document is `{action, account, error?, gate: {readBack:
 null, operatorConfirmed, positiveProbe, negativeProbe, channelState, activation}}`.
 - **IMAP-read options.** `--imap-tls <implicit|none>` (default `implicit`) makes the transport
   explicit; `none` is refused unless the host is a loopback address (`localhost`, `127.0.0.0/8`,
