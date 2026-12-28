@@ -6,7 +6,7 @@
     python3 test_p1a.py
 
 No stored transcript, corpus item or alignment is read: VA-P1a scores
-nothing before the operator approves p1a-preregistration.md. Every text,
+nothing before p1a-preregistration.md is approved. Every text,
 time and row below is written here. No mocks: the scorer's own functions are
 called on these rows.
 """

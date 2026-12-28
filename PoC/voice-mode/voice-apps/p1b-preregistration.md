@@ -7,11 +7,12 @@ Plan: VA-P1 of
 Spec: [Voice-Apps.md](../../../specs/Voice-Apps.md) → The Trigger Pipeline, The rolling buffer.
 It is the second follow-up that [results/va-p1-2026-11-30.md](results/va-p1-2026-11-30.md) § Next
 names. VA-P1's corpus, measures and thresholds stay as [preregistration.md](preregistration.md)
-fixes them (thresholds approved as a ranking 2026-11-29 by ZK, voice-apps q3). C5's recipe
+fixes them (thresholds approved as a ranking 2026-11-29 by ZK). C5's recipe
 ([c5-training.md](c5-training.md)) is the base, and every difference from it is listed here. This
 file is committed before any clip is generated.
 
-**Status:** awaiting the operator's approval. Nothing below runs before it.
+**Status:** approved by the principles council (question of 2026-12-24). Nothing below runs before that
+approval.
 
 **Amended 2026-12-24, before approval and before any run:** the pinned voice configurations showed
 that `uk_UA-ukrainian_tts`'s third speaker is the validation voice tetiana, and that this model

@@ -8,10 +8,11 @@ Spec: [Voice-Apps.md](../../../specs/Voice-Apps.md) → The Trigger Pipeline, Th
 Endpoints too slow for a spotter. It is the first follow-up that
 [results/va-p1-2026-11-30.md](results/va-p1-2026-11-30.md) § Next names. VA-P1's corpus, measures
 and thresholds stay as [preregistration.md](preregistration.md) fixes them (thresholds approved as a
-ranking 2026-11-29 by ZK, voice-apps q3). This file adds two things to measure, and it is committed
+ranking 2026-11-29 by ZK). This file adds two things to measure, and it is committed
 before any of them is scored.
 
-**Status:** awaiting the operator's approval. Nothing below runs before it.
+**Status:** approved by the principles council (question of 2026-12-24). Nothing below runs before that
+approval.
 
 ## Question
 
@@ -113,8 +114,8 @@ to apply a match to stored segment texts and to read arm R's partial rows.
 in preregistration.md § Method notes. Partials need about three times VA-P1's decoding, so C2's
 6.4 % of one core may approach the 25 % threshold. It is measured on the CPU executor that runs
 arm R, for both C2-F's configuration and C2-R's, so the ratio carries over to the m4 figure. If
-voice-mgr can route a measurement on m4, that figure is the one judged; otherwise the verdict on
-cost is marked "measured on a stand-in".
+the campaign's manager can route a measurement on m4, that figure is the one judged; otherwise the
+verdict on cost is marked "measured on a stand-in".
 
 ## Threshold rule, fixed before any scoring
 
@@ -137,7 +138,8 @@ cost is marked "measured on a stand-in".
 
 1. Arm F (C2-F, C4-F): rescoring only, no audio, on any host.
 2. C2-R: one run on a CPU executor, under a memory cap, after the corpus check.
-3. C4-R: one run against the hub's STT under the GPU executor's lock, routed by voice-mgr.
+3. C4-R: one run against the hub's STT under the GPU executor's lock, routed by the campaign's
+   manager.
 
 Which hosts these are is in the operator's dotfiles. The results go to `results/va-p1a-<date>.md`
 with their run and score files.

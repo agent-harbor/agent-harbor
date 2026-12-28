@@ -5,8 +5,8 @@
 
     python3 test_p1a_partials.py      # needs numpy (the VA-P1 bench environment)
 
-No corpus item or model is read: VA-P1a runs nothing before the operator
-approves p1a-preregistration.md. The transcriber below is a stand-in, and
+No corpus item or model is read: VA-P1a runs nothing before
+p1a-preregistration.md is approved. The transcriber below is a stand-in, and
 that is deliberate: what is tested is the one-worker timing and which audio
 each transcription receives, which must not depend on a recogniser. It
 returns a fixed text and a fixed compute time and records the sample counts
