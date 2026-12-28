@@ -20,12 +20,17 @@
  * with its blocked notice; a ring that no longer rings here is left as it is,
  * and the page says why ({@link AnswerOnOpenNote}).
  *
+ * The route keeps one page as `{id}` changes, so everything the page knows
+ * about a call (its record, whether `?answer=1` was acted on, its note and
+ * a verdict's error) belongs to that id: it starts over when the id changes,
+ * and a read that returns for an earlier id is dropped.
+ *
  * The page never opens a ring stream or a call's event stream of its own: it
  * reads the shell's ({@link ShellCalls}), so an answer from here is the
  * shell's answer, and the shell's call bar and panel take the call.
  */
 
-import { createEffect, createSignal, onCleanup, type Accessor } from 'solid-js';
+import { createComputed, createEffect, createSignal, on, onCleanup, type Accessor } from 'solid-js';
 
 import type { VoiceCallRecord } from '@agent-harbor/rest-client';
 import { format, t } from '@agent-harbor/webui-shared/l10n';
@@ -78,17 +83,41 @@ export function createCallPageVM(services: CallPageServices, opts: CallPageOptio
   const [record, setRecord] = createSignal<VoiceCallRecord | undefined>();
   const [loaded, setLoaded] = createSignal(false);
   const [failed, setFailed] = createSignal(false);
+  const [answerNote, setAnswerNote] = createSignal<AnswerOnOpenNote | undefined>();
+  const [verdictBusy, setVerdictBusy] = createSignal<number | undefined>();
+  const [verdictError, setVerdictError] = createSignal<string | undefined>();
+  /** The id whose `?answer=1` the page has acted on. */
+  let answerOnOpenFor: string | undefined;
 
-  const read = () =>
-    services.records.list().then(
+  /** Reads the records for the current id; a result for an earlier id is dropped. */
+  const read = () => {
+    const id = opts.id();
+    return services.records.list().then(
       list => {
-        setRecord(list.find(r => r.recordId === opts.id()));
+        if (id !== opts.id()) return;
+        setRecord(list.find(r => r.recordId === id));
         setLoaded(true);
         setFailed(false);
       },
-      () => setFailed(true),
+      () => {
+        if (id === opts.id()) setFailed(true);
+      },
     );
-  void read();
+  };
+  // Per-call state starts over for each id, before anything renders it, and
+  // the new call's record is read. This also makes the first read.
+  createComputed(
+    on(opts.id, () => {
+      setRecord(undefined);
+      setLoaded(false);
+      setFailed(false);
+      setAnswerNote(undefined);
+      setVerdictBusy(undefined);
+      setVerdictError(undefined);
+      answerOnOpenFor = undefined;
+      void read();
+    }),
+  );
   // A call that is not over changes: its record is read again until it ends.
   const timer = setInterval(() => {
     if (!record()?.endedAt) void read();
@@ -111,24 +140,22 @@ export function createCallPageVM(services: CallPageServices, opts: CallPageOptio
     return loaded() ? 'missing' : 'loading';
   };
 
-  // ?answer=1: answer once, as soon as the page knows whether the ring still
-  // rings here. The rings come from the shell at once; the record needs a
-  // read, so a ring that is gone is judged only once the record is loaded.
-  const [answerNote, setAnswerNote] = createSignal<AnswerOnOpenNote | undefined>();
-  let answerOnOpenDone = false;
+  // ?answer=1: answer once per id, as soon as the page knows whether the ring
+  // still rings here. The rings come from the shell at once; the record needs
+  // a read, so a ring that is gone is judged only once the record is loaded.
+  // Acting on it, answered or not, consumes it: the route drops ?answer=1.
   createEffect(() => {
-    if (answerOnOpenDone || !opts.answerOnOpen?.()) return;
+    const id = opts.id();
+    if (answerOnOpenFor === id || !opts.answerOnOpen?.()) return;
     const current = state();
     if (current === 'loading') return;
-    answerOnOpenDone = true;
-    if (current === 'ringing') void services.shell?.rings.answer(opts.id());
+    answerOnOpenFor = id;
+    if (current === 'ringing') void services.shell?.rings.answer(id);
     else if (current === 'elsewhere') setAnswerNote('answered_elsewhere');
     else if (current === 'ended') setAnswerNote('ended');
     opts.onAnswerOnOpenDone?.();
   });
 
-  const [verdictBusy, setVerdictBusy] = createSignal<number | undefined>();
-  const [verdictError, setVerdictError] = createSignal<string | undefined>();
   /** Answers the record's verdict `n`, then reads the record again for its new state. */
   const answerVerdict = async (n: number, action: CallVerdictAction, text?: string) => {
     const callId = record()?.callId;

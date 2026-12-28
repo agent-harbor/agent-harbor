@@ -28,6 +28,8 @@ import {
 } from '../../../stand-ins/calls';
 import { CallPageView } from '../CallPageView';
 import { createCallPageVM } from '../call-page-vm';
+import { CallPageServicesProvider } from '../call-page-services-context';
+import CallRoute from '../../../routes/(app)/calls/[id]';
 
 afterEach(cleanup);
 
@@ -196,5 +198,91 @@ describe("/calls/{id}?answer=1, from the ring's notification (WCALL-AREQ3)", () 
     await waitFor(() => expect(page().dataset['state']).toBe('ringing'));
     expect(log).toEqual([]);
     expect(screen.queryByTestId('call-page-answer-note')).toBeNull();
+  });
+});
+
+describe('/calls/{id}?answer=1 through the route, which is reused as {id} changes', () => {
+  // The route component itself, as the app mounts it: Solid's router keeps it
+  // when only `:id` or the query changes, so all per-call state must follow the id.
+  function route(at: string, options: Parameters<typeof createStandInCallPageServices>[0]) {
+    const history = createMemoryHistory();
+    history.set({ value: at });
+    render(() => (
+      <MetaProvider>
+        <CallPageServicesProvider factory={() => createStandInCallPageServices(options)}>
+          <MemoryRouter history={history}>
+            <Route path="/calls/:id" component={CallRoute} />
+          </MemoryRouter>
+        </CallPageServicesProvider>
+      </MetaProvider>
+    ));
+    return history;
+  }
+  const answers = (log: string[]) => log.filter(line => line.startsWith('respond '));
+
+  it('answers call B once after call A, and shows none of A on B', async () => {
+    const log: string[] = [];
+    const history = route('/calls/request-unanswered?answer=1', {
+      rings: [STORY_URGENT_RING],
+      log,
+    });
+    expect((await screen.findByTestId('call-page-answer-note')).textContent).toBe(
+      'Not answered here: this call has already ended.',
+    );
+    await waitFor(() => expect(history.get()).toBe('/calls/request-unanswered'));
+
+    history.set({ value: `/calls/${STORY_URGENT_RING.ringId}?answer=1` });
+    await waitFor(() =>
+      expect(answers(log)).toEqual([`respond ${STORY_URGENT_RING.ringId} answer`]),
+    );
+    await waitFor(() => expect(history.get()).toBe(`/calls/${STORY_URGENT_RING.ringId}`));
+    // B is not A's ended call: neither A's record nor A's note shows on it.
+    expect(page().dataset['state']).not.toBe('ended');
+    expect(screen.queryByTestId('call-page-answer-note')).toBeNull();
+    expect(screen.queryByTestId('call-record')).toBeNull();
+
+    // A reload of B, now that its ?answer=1 is consumed, does not answer again.
+    const reloadedAt = history.get();
+    cleanup();
+    route(reloadedAt, { rings: [STORY_URGENT_RING], log });
+    await waitFor(() => expect(page().dataset['state']).toBe('ringing'));
+    expect(answers(log)).toHaveLength(1);
+  });
+
+  it("never shows call A's ended record on an unknown call B", async () => {
+    const history = route('/calls/request-unanswered', {});
+    await waitFor(() => expect(page().dataset['state']).toBe('ended'));
+    history.set({ value: '/calls/no-such-ring' });
+    expect(await screen.findByTestId('call-page-missing')).toBeTruthy();
+    expect(screen.queryByTestId('call-record')).toBeNull();
+  });
+
+  it('does not answer again on a reload once ?answer=1 was consumed', async () => {
+    const log: string[] = [];
+    const options = { rings: [STORY_URGENT_RING], log };
+    const history = route(`/calls/${STORY_URGENT_RING.ringId}?answer=1`, options);
+    await waitFor(() => expect(answers(log)).toHaveLength(1));
+    await waitFor(() => expect(history.get()).toBe(`/calls/${STORY_URGENT_RING.ringId}`));
+    const reloadedAt = history.get();
+    cleanup();
+    route(reloadedAt, options);
+    await waitFor(() => expect(page().dataset['state']).toBe('ringing'));
+    expect(answers(log)).toHaveLength(1);
+  });
+
+  it('consumes ?answer=1 when the answer is refused for a blocked microphone', async () => {
+    const log: string[] = [];
+    const history = route(`/calls/${STORY_URGENT_RING.ringId}?answer=1`, {
+      rings: [STORY_URGENT_RING],
+      microphone: 'denied',
+      log,
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId('call-page-ringing').textContent).toContain(
+        'The microphone is blocked in this browser.',
+      ),
+    );
+    await waitFor(() => expect(history.get()).toBe(`/calls/${STORY_URGENT_RING.ringId}`));
+    expect(answers(log)).toEqual([]);
   });
 });
