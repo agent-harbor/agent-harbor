@@ -626,7 +626,7 @@ fn resolve_recording_upload_request(
 /// credential itself).
 fn auth_mode_from_request(req: &Request<Body>) -> &'static str {
     match req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
-        Some(v) if v.starts_with("Bearer ") => "bearer-jwt",
+        Some(v) if crate::auth::is_bearer_scheme(v) => "bearer-jwt",
         Some(v) if v.starts_with("ApiKey ") => "api-key",
         Some(v) if v.starts_with("AhSdkToken ") => "sdk-token",
         Some(v) if v.starts_with(RECORDING_UPLOAD_PREFIX) => "recording-token",
@@ -792,8 +792,7 @@ fn is_agentharborfs_share_bearer_request(
     if !is_agentharborfs_share_capability_path(path) {
         return false;
     }
-    let Some(token) = authorization.and_then(|value| value.strip_prefix("Bearer ")).map(str::trim)
-    else {
+    let Some(token) = authorization.and_then(crate::auth::bearer_token) else {
         return false;
     };
     token.starts_with("ahct_")
@@ -941,13 +940,14 @@ fn resolve_single_user_tenant_context(
     let mut api_key_user_id = None;
     match credentials.auth_header.as_deref() {
         Some(auth) if auth.starts_with("ApiKey ") => {
-            let api_key = auth.trim_start_matches("ApiKey ").trim();
+            let api_key = crate::auth::scheme_credential(auth, "ApiKey")
+                .ok_or_else(|| TenantError::Unauthorized("Invalid API key".to_string()))?;
             api_key_user_id = auth_config
                 .validate_api_key(api_key)
                 .map_err(|_| TenantError::Unauthorized("Invalid API key".to_string()))?;
         }
-        Some(auth) if auth.starts_with("Bearer ") => {
-            let token = auth.trim_start_matches("Bearer ").trim();
+        Some(auth) if crate::auth::is_bearer_scheme(auth) => {
+            let token = crate::auth::bearer_token(auth).unwrap_or_default();
             auth_config
                 .validate_jwt(token)
                 .map_err(|err| TenantError::Unauthorized(format!("Invalid JWT token: {err}")))?;
@@ -985,7 +985,8 @@ fn validate_single_user_sdk_token(
     auth: &str,
     sdk_tokens: Option<Arc<SdkTokenIssuer>>,
 ) -> Result<(), TenantError> {
-    let token = auth.trim_start_matches("AhSdkToken ").trim();
+    let token = crate::auth::scheme_credential(auth, "AhSdkToken")
+        .ok_or_else(|| TenantError::Unauthorized("Invalid AhSdkToken credential".to_string()))?;
     let Some(issuer) = sdk_tokens else {
         return Err(TenantError::Unauthorized(
             "AhSdkToken authentication is not configured".to_string(),
@@ -1041,7 +1042,9 @@ async fn resolve_tenant_from_request_credentials(
     sdk_tokens: Option<Arc<SdkTokenIssuer>>,
 ) -> Result<(TeamContext, AuthenticatedTenantPrincipal, Option<Claims>), TenantError> {
     let token = match credentials.auth_header.as_deref() {
-        Some(auth) if auth.starts_with("Bearer ") => auth.trim_start_matches("Bearer "),
+        Some(auth) if crate::auth::is_bearer_scheme(auth) => {
+            crate::auth::bearer_token(auth).unwrap_or_default()
+        }
         Some(auth) if auth.starts_with("ApiKey ") => {
             return Err(TenantError::Unauthorized(
                 "ApiKey authentication is not allowed in multi-tenant mode".to_string(),
@@ -1198,7 +1201,8 @@ fn resolve_tenant_from_sdk_token(
     auth: &str,
     sdk_tokens: Option<Arc<SdkTokenIssuer>>,
 ) -> Result<TenantContext, TenantError> {
-    let token = auth.trim_start_matches("AhSdkToken ").trim();
+    let token = crate::auth::scheme_credential(auth, "AhSdkToken")
+        .ok_or_else(|| TenantError::Unauthorized("Invalid AhSdkToken credential".to_string()))?;
     let Some(issuer) = sdk_tokens else {
         return Err(TenantError::Unauthorized(
             "AhSdkToken authentication is not configured".to_string(),
@@ -1539,6 +1543,23 @@ impl IntoResponse for TenantError {
 mod tests {
     use super::*;
     use axum::http::Request as HttpRequest;
+
+    /// The log names a Bearer credential whatever the case of its scheme word.
+    #[test]
+    fn the_log_names_a_bearer_credential_in_any_case() {
+        let mode = |authorization: &str| {
+            let req = Request::builder()
+                .header(header::AUTHORIZATION, authorization)
+                .body(Body::empty())
+                .unwrap();
+            auth_mode_from_request(&req)
+        };
+        for scheme in ["Bearer", "bearer", "BEARER"] {
+            assert_eq!(mode(&format!("{scheme} token")), "bearer-jwt", "{scheme}");
+        }
+        assert_eq!(mode("Basic token"), "other");
+        assert_eq!(mode("ApiKey token"), "api-key");
+    }
 
     /// Self-Hosted-Fleet M5: an executor's recording-upload token is accepted
     /// only by a single-user server with a session secret, only on the two

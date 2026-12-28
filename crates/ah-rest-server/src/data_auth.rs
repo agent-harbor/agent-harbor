@@ -345,9 +345,9 @@ fn presents_proxy_service_token(headers: &HeaderMap) -> bool {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
+        .and_then(crate::auth::bearer_token)
         .is_some_and(|token| {
-            token.trim().starts_with(ah_rest_api_contract::LLM_PROXY_SERVICE_TOKEN_PREFIX)
+            token.starts_with(ah_rest_api_contract::LLM_PROXY_SERVICE_TOKEN_PREFIX)
         })
 }
 
@@ -1041,8 +1041,14 @@ fn presented_credential(headers: &HeaderMap) -> Presented<'_> {
     match scheme {
         SESSION_TOKEN_SCHEME => Presented::SessionToken(rest),
         UI_TOKEN_SCHEME => Presented::UiToken(rest),
-        SDK_TOKEN_SCHEME => Presented::SdkToken(rest),
-        "ApiKey" | "Bearer" => Presented::RestCredential,
+        SDK_TOKEN_SCHEME => match crate::auth::scheme_credential(value, SDK_TOKEN_SCHEME) {
+            Some(token) => Presented::SdkToken(token),
+            None => Presented::UnknownScheme,
+        },
+        "ApiKey" => Presented::RestCredential,
+        // The scheme word in any case, as `auth::bearer_token` reads it; the
+        // tenant layer validates the credential.
+        s if s.eq_ignore_ascii_case("Bearer") => Presented::RestCredential,
         _ => Presented::UnknownScheme,
     }
 }

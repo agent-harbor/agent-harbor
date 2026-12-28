@@ -546,7 +546,7 @@ pub async fn appservice_transaction(
     let bearer = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
+        .and_then(crate::auth::bearer_token)
         .map(str::to_string)
         .ok_or_else(|| ServerError::Auth("missing Authorization: Bearer header".to_string()))?;
 

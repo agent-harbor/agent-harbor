@@ -60,9 +60,9 @@
 //!   enrollment's `chat_history_import` token (its executor id), the owner's
 //!   API key (the deployment owner `single-user`), a per-user API key (its
 //!   user) and a login session exchanged for the owner's key
-//!   (`POST /api/v1/auth/api-key/session`, its subject), also with the
-//!   scheme word repeated, which the tenant middleware admits; a refused
-//!   bundle's log line names it too.
+//!   (`POST /api/v1/auth/api-key/session`, its subject); the same
+//!   credentials with the scheme word repeated are refused `401`; a refused
+//!   bundle's log line names its uploader too.
 //!
 //! The multi-tenant `501` is a case of its own
 //! ([`multi_tenant_answers_501_before_reading_the_body`]): it depends on the
@@ -1647,19 +1647,6 @@ pub async fn records_the_uploader(backend: Backend) {
             serde_json::json!({"kind": "login-session", "principal": "single-user"}),
             "uploader=login-session single-user",
         ),
-        // The scheme word repeated: the tenant middleware strips every
-        // leading copy and admits the credential, so the route must
-        // attribute it as well, never answer it `401`.
-        (
-            Cred::ApiKey(format!("ApiKey {USER_KEY}")),
-            serde_json::json!({"kind": "api-key", "principal": KEY_USER}),
-            "uploader=api-key fixture-key-user",
-        ),
-        (
-            Cred::Bearer(format!("Bearer {access_token}")),
-            serde_json::json!({"kind": "login-session", "principal": "single-user"}),
-            "uploader=login-session single-user",
-        ),
     ] {
         let answer = hub.post(&bundle, &cred, true).await;
         assert_eq!(answer.status, StatusCode::OK, "{logged}: {answer:?}");
@@ -1667,6 +1654,24 @@ pub async fn records_the_uploader(backend: Backend) {
         assert!(
             !logs.lines_with(&["chat_history_import", logged]).is_empty(),
             "the import's log line names the uploader ({logged})"
+        );
+    }
+
+    // The scheme word repeated: the header is not one scheme word, one
+    // space and a credential, so the hub refuses it `401` and attributes
+    // nothing (the credential inside is the one accepted above).
+    for (cred, what) in [
+        (Cred::ApiKey(format!("ApiKey {USER_KEY}")), "ApiKey ApiKey"),
+        (
+            Cred::Bearer(format!("Bearer {access_token}")),
+            "Bearer Bearer",
+        ),
+    ] {
+        let answer = hub.post(&bundle, &cred, true).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::UNAUTHORIZED,
+            "{what}: a repeated scheme word is refused: {answer:?}"
         );
     }
 

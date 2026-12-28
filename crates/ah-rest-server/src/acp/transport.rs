@@ -589,11 +589,17 @@ fn authenticate(
     // Prefer Authorization header
     if let Some(value) = headers.get(axum::http::header::AUTHORIZATION) {
         if let Ok(v) = value.to_str() {
-            if let Some(stripped) = v.strip_prefix("ApiKey ") {
-                return auth.validate_api_key(stripped).map(|_| None);
+            if v.starts_with("ApiKey ") {
+                return match crate::auth::scheme_credential(v, "ApiKey") {
+                    Some(key) => auth.validate_api_key(key).map(|_| None),
+                    None => Err(ServerError::Auth("Invalid API key".to_string())),
+                };
             }
-            if let Some(stripped) = v.strip_prefix("Bearer ") {
-                return auth.validate_jwt(stripped).map(Some);
+            if crate::auth::is_bearer_scheme(v) {
+                return match crate::auth::bearer_token(v) {
+                    Some(token) => auth.validate_jwt(token).map(Some),
+                    None => Err(ServerError::Auth("Invalid bearer token".to_string())),
+                };
             }
         }
     }

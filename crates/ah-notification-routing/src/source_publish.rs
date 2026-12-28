@@ -131,10 +131,26 @@ fn presented_secret(headers: &HeaderMap) -> Option<String> {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .map(str::trim)
+        .and_then(bearer_credential)
         .filter(|token| token.starts_with(crate::store::SOURCE_TOKEN_PREFIX))
         .map(str::to_string)
+}
+
+/// The credential of an `Authorization: Bearer` header, by the hub's one
+/// rule for it (`ah_rest_server::auth::scheme_credential`, which this crate
+/// does not depend on): the scheme word `Bearer` in any case, exactly one
+/// space, and a credential that is not empty and holds no whitespace.
+/// Anything else (a repeated scheme word, two spaces, a space after the
+/// credential) presents no source token.
+fn bearer_credential(authorization: &str) -> Option<&str> {
+    let (word, credential) = authorization.split_once(' ')?;
+    if !word.eq_ignore_ascii_case("Bearer")
+        || credential.is_empty()
+        || credential.contains(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(credential)
 }
 
 /// The token the request presents, authenticated in `org_id`. `Ok(None)`
@@ -463,5 +479,46 @@ pub(crate) async fn revoke_source_token(
         Err(HandlerError::NotFound(format!(
             "no source token named `{name}`"
         )))
+    }
+}
+
+#[cfg(test)]
+mod bearer_credential_tests {
+    use super::*;
+
+    fn presented(authorization: &str) -> Option<String> {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            authorization.parse().expect("a header value"),
+        );
+        presented_secret(&headers)
+    }
+
+    /// A source token in `Authorization` is read by the hub's one Bearer
+    /// rule: the scheme word in any case, exactly one space, a credential
+    /// holding no whitespace.
+    ///
+    /// Mutation: strip `Bearer ` and trim, as before, and the two-space and
+    /// lower-case rows go red.
+    #[test]
+    fn a_source_token_is_read_by_the_hubs_bearer_rule() {
+        let token = format!("{}abc", crate::store::SOURCE_TOKEN_PREFIX);
+        for scheme in ["Bearer", "bearer", "BEARER"] {
+            assert_eq!(
+                presented(&format!("{scheme} {token}")),
+                Some(token.clone()),
+                "vacuity: {scheme}"
+            );
+        }
+        for header in [
+            format!("Bearer Bearer {token}"),
+            format!("Bearer  {token}"),
+            format!("Bearer {token} x"),
+        ] {
+            assert_eq!(presented(&header), None, "no source token: {header:?}");
+        }
+        assert_eq!(bearer_credential(&format!("Bearer {token} ")), None);
+        assert_eq!(bearer_credential("Bearer "), None);
     }
 }

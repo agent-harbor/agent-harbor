@@ -362,8 +362,8 @@ pub(crate) async fn caller(
     let api_key = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("ApiKey "))
-        .map(str::trim);
+        .filter(|value| value.starts_with("ApiKey "))
+        .and_then(|value| crate::auth::scheme_credential(value, "ApiKey"));
     match api_key
         .map(|key| crate::auth::AuthConfig::from_server_config(&state.config).validate_api_key(key))
     {

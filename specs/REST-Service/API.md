@@ -12148,7 +12148,14 @@ M6b's: a client reads a server that predates them with `""`, `""`, `""`, `standa
 ### Authentication Examples
 
 - API Key: `Authorization: ApiKey <token>`
-- OIDC/JWT: `Authorization: Bearer <jwt>`
+- OIDC/JWT: `Authorization: Bearer <jwt>`: the scheme word `Bearer` in any case, one space and the
+  token, which holds no whitespace. The server validates a Bearer credential, and reads what it
+  names, by this one rule; any other `Bearer` header is refused with `401`.
+- Every credential the server reads from `Authorization` (`Bearer`, `ApiKey`, `AhSdkToken`) is one
+  scheme word, exactly one space and the credential, which is not empty and holds no whitespace.
+  The scheme word `Bearer` is read in any case; `ApiKey` and `AhSdkToken` are written exactly so.
+  On a server that requires authentication, a repeated scheme word (`Bearer Bearer <jwt>`) or two
+  spaces is refused with `401`.
 
 ### Rate Limiting and Quotas
 

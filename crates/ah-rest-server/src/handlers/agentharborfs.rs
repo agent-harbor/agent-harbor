@@ -461,15 +461,9 @@ fn capability_token(
     let value = value
         .to_str()
         .map_err(|_| ServerError::Forbidden("invalid Authorization header".to_string()))?;
-    let Some(token) = value.strip_prefix("Bearer ") else {
+    let Some(token) = crate::auth::bearer_token(value) else {
         return Ok(None);
     };
-    let token = token.trim();
-    if token.is_empty() {
-        return Err(ServerError::Forbidden(
-            "empty AgentHarborFS share bearer token".to_string(),
-        ));
-    }
     if !token.starts_with("ahct_") {
         return Ok(None);
     }

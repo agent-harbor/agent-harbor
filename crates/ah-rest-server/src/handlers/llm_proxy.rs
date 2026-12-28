@@ -704,8 +704,7 @@ pub(crate) async fn authenticate_service(
     let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .map(str::trim)
+        .and_then(crate::auth::bearer_token)
         .filter(|token| token.starts_with(LLM_PROXY_SERVICE_TOKEN_PREFIX))
         .filter(|token| token.len() <= MAX_TOKEN_LEN)
         .ok_or_else(refused)?;
