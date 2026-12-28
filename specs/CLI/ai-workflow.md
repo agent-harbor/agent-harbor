@@ -944,8 +944,8 @@ ah implement --agent codex --file specs/MVP.milestones.org
 
 ☐ Before `ah implement` dispatches implementation, resolve the optional
 `:landing_branch:` in the milestone file's `* Document` drawer and assign it
-if absent. Use the enabled branching practice and explicit task input to
-designate a feature or integration branch. Existing assignments are retained;
+if absent. Use explicit task input, the enabled branching practice or
+the repository's branch roles, in that order, to designate a feature or integration branch. Existing assignments are retained;
 conflicts require explicit reassignment.
 
 ☐ When the active `branching-model` practice's `publish-landing-branch-on-start`

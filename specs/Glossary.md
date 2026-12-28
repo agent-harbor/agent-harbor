@@ -152,7 +152,8 @@ refer to the canonical term and include the legacy name in parentheses.
   A milestones file declares the branch it lands on with the `:landing_branch:`
   property of its `* Document` heading
   ([Milestones-Files.md](Milestones-Files.md)); a file without one lands on its
-  repository's agentic mainline (`agents`, or `latest` in a spec repository).
+  repository's agentic mainline
+  ([Manager-Agent.md → FM-AREQ41](Manager-Agent.md#fm-areq41-areqs-live-in-spec-files-the-ledger-scans-the-agentic-mainlines-and-the-active-branches)).
   When a branch is active is
   [Manager-Agent.md → FM-AREQ43](Manager-Agent.md#fm-areq43-who-works-on-each-areq-is-computed-and-the-manager-fills-the-gaps-in-its-journal)'s
   rule.

@@ -8223,8 +8223,8 @@ then prepares the spec edit at once: one commit that flips the card in place fro
 (with the edited text, if any), on a branch `areq/approve-<id>` on top of the branch
 that holds the card, built without touching any checkout (`landing.state: "pending"`, `branch` set, `message` says how it
 lands). `ah agent areq land <KEY> --session <handle>`, run in the repo's dev shell,
-registers it with the landing queue and pushes it (`queued`), or for a spec repo pushes
-it and opens a PR to `latest` (`pr_open`, `url`). Once the card is on the integration
+registers it with the landing queue and pushes it (`queued`), or, when the repository has
+no landing queue serving the branch that holds the card, pushes it and opens a PR into that branch (`pr_open`, `url`). Once the card is on the integration
 branch the ledger reports `landed`. A failure at any step is `failed` with its reason;
 the approval stands. The server never commits to a mainline.
 
@@ -8267,7 +8267,7 @@ Body: `{ "title"?: string, "text"?: string }` (at least one).
 stage (its `detail` names the stage), except that an agent-added AREQ
 (`provenance: "agent"`) may be edited too. The edited text is a spec edit of the
 card and lands the way approval's does, through the landing queue or a pull
-request to `latest`
+request into the branch that holds it
 ([Manager-Agent.md → Approving, rewording and rejecting](../Manager-Agent.md#approving-rewording-and-rejecting)).
 ☐ TODO (ux-ledger): the in-place card edit replaces the proposal-record path,
 which the operator struck on 2026-11-19.
