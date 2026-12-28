@@ -542,8 +542,11 @@ again.
    for the manager's own computer works only in a session that this manager started, which the anchor's recorded parent shows. The session anchor that redeems it owns the assignment; a second attempt is refused, logged and shown to the manager.
 3. The authority binds the assignment to that computer and session.
    `ah keys assign --session <id>` changes a running session's assignment and
-   `ah keys unassign` ends it. An approved access request does the same. Both
-   take effect at the next certificate, which the broker fetches at once.
+   `ah keys unassign` ends it. An approved access request does the same. A change
+   that adds targets takes effect when the session first asks for one of them: the
+   broker then fetches a new certificate at once. A change that ends an
+   assignment or takes a target from it also revokes the session's certificates,
+   wherever it is made ([Assignments that end](#assignments-that-end)).
 
 `ah keys` talks to the session's broker on its one socket, the agent socket, with the agent protocol extension `keys@agent-harbor.com`. A sandboxed session therefore needs no second endpoint. The command never uses `SSH_AUTH_SOCK`.
 
@@ -1007,7 +1010,7 @@ session up to 10 seconds later.
   denied. That holds for a session it refused also while it can't be reached.
 - **What the two tell each other.** Each fetches the other's changes every
   minute, signed and numbered: assignments and removals, blocks, and the serial
-  numbers of issued certificates with their computers. The later change of an
+  numbers of issued certificates with their computers and sessions. The later change of an
   entry wins, and where the order is not certain, the removal does. An authority
   that starts, or could not reach the other for a while, fetches these changes
   before it issues anything.
@@ -1067,7 +1070,8 @@ is above the last good one; the same version must be the same file. The
 authority writes the file, and any web server may publish it. The authority's computer can do that itself: a server under an account of its own hands out the published files by their names, read-only and to the configured addresses only. That is the one service there besides the brokers' own connection. A target
 that cannot reach the authority still refuses the certificates when they
 expire, within 24 hours. The authority issues its list anew every 15 minutes, and
-at once after every block or unblock, each time with a higher version. On a
+at once after every block or unblock and after a change that ends an assignment or
+takes a target from it, each time with a higher version. On a
 target, `ah health` warns when the last good list of an authority was issued more
 than an hour ago, or when no fetch of it has succeeded for an hour, because the
 published copy may then be stale and hide a newer list.
@@ -1122,6 +1126,54 @@ first round after the configuration stops naming it. The
 installer writes an empty list before it changes `sshd`'s
 configuration, and never replaces a list that is already there, because an empty one would lift every revocation. On NixOS the list is `/var/lib/ah-key-broker/target/revoked-keys.krl`, since `/etc` is generated there, and the fetcher replaces the file by rename only after
 `ssh-keygen` has read the new one.
+
+### Assignments that end
+
+_Serves: KBR-REQ5._
+
+A session's manager often runs on another computer than the session, and its
+certificate may be valid for a day, so its broker learns of a change from the
+lists, not from the manager. When an assignment ends or loses a target, the
+authority where the change is made adds every certificate it issued to that
+session and that has not expired to its revocation list, by its CA and serial,
+and issues the list at once. A narrowed assignment is revoked too, because the
+old certificate names the target taken from it. Each entry says why: a block or
+a changed assignment.
+
+- **The target decides.** Targets fetch the list every minute, so one refuses
+  the session's old certificate within a minute of the change.
+- **The broker reads the same list.** Every minute it fetches each authority's
+  list from the address the targets use, with the same checks: the list key,
+  the authority and its CA, and a version above its last good one. When a
+  certificate of its own is on the list, it drops that certificate and the
+  session's signing permit, and fetches a new certificate at once. A session
+  whose assignment lost one target thus keeps the others after at most a
+  minute without any. When the change is made through the broker of the
+  session's own computer, that broker drops the certificate at once.
+- **The refusal names the cause.** Once the broker has found the entry, and
+  until the new certificate is there, it refuses the session's logins with the
+  sentence that its certificate was revoked because its assignment changed.
+  `ah health` on the session's computer names the session and the time of the
+  change. On a target, which refuses before the broker knows, `ah health`
+  counts the refused logins of revoked certificates by their reason.
+- **With two authorities** the change reaches the other one within a minute
+  ("What the two tell each other"). A certificate that the other one issued
+  to the session before it took the change in, it learns of by its serial in
+  the next round, and puts on its own list. So every certificate of the session
+  is on a list within two minutes of the change, and targets refuse it a
+  minute later.
+- **When a list cannot be fetched.** A target keeps its last good list, and a
+  certificate revoked after it goes on serving there until it expires, within
+  24 hours, as for a block. `ah health` on the target warns after an hour. A
+  broker that cannot fetch the list keeps the session's certificate, as during
+  an outage, because the targets decide.
+- **Open connections** follow the rule for a block. They stay until they end,
+  unless the manager gives `--disconnect` to `ah keys unassign` or
+  `ah keys assign --session <id>`. The list then also names those
+  certificates among the ones whose connections end, and each target ends the
+  connections it can confirm, within a minute of installing the list. A
+  narrowed assignment ends this way the connections to the targets the session
+  keeps, too, because they used the same certificate.
 
 ### Keys with a password
 
