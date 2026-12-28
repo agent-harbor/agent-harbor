@@ -189,7 +189,7 @@ which needs the exact bytes. A payload with only parsed fields is refused
 - These endpoints are separate from the Email Channel's per-install relay
   webhook (`/api/v1/chat/email/relay-webhook/<secret>`, `email-cutover.md`
   §2.3), which serves a tenant's own bot mailbox on the tenant's domain.
-- The front-door rate limit counts relay requests per client IP (default 60
+- The front-door rate limit also covers relay requests (default 60
   a minute; `requests_per_second` in the server TOML's `[rate_limit]` table
   raises it). A busy domain behind one provider may need a higher limit.
 
@@ -280,9 +280,15 @@ IP: Worker subrequests and Lambda functions share egress addresses with
 other tenants of their platform. A
 request whose `X-AH-Signature` names a configured, unrevoked key with a fresh
 timestamp counts against `inbound-email.adapter-requests-per-minute` (default 3000) for that key; anything else on the route (unsigned, unknown or revoked
-key, stale timestamp) counts per client IP against the general limit. Key ids
+key, stale timestamp) counts against the general limit. Key ids
 are not secret, so someone who knows one can spend that key's allowance with
 requests that are then refused `401`; the adapter sees `429` and retries.
+
+☐ Planned: the key's allowance is charged only after the signature verifies, and
+failed signatures are counted for each pair of key and client address
+(`inbound-email.bad-signatures-per-minute`). Behind a reverse proxy, list its
+address in `webui.trusted-proxies`, which `ah-rest-server --config` then reads
+too. _Design choice, 2026-12-28._
 
 ## 5. NixOS module
 

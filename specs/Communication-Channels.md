@@ -342,6 +342,37 @@ X-AH-Signature: keyid=<id>, ts=<unix>, nonce=<random>, sig=<hex>
   then refused `401`; it cannot get a message accepted, and the adapter
   retries the `429`. Implementation: `middleware::rate_limit`
   (`RateLimitState::bucket_for`), `InboundEmailApi::rate_limit_key_id`.
+- **Failed signatures (☐ planned).** The key's allowance is charged only after
+  the signature has verified, and before the nonce is claimed. Requests whose
+  signature doesn't verify are counted for each pair of key id and client
+  address (for IPv6, its /64 prefix) against
+  `inbound-email.bad-signatures-per-minute` (default 60). A pair past that limit
+  is refused with a retryable `429` before the body is read, and the nonce stays
+  unclaimed. This count doesn't affect requests with the same key from other
+  addresses.
+  - The table of pairs is bounded, and its entries expire after a minute without
+    a failure. When it is full, the entry that has been idle longest makes room.
+  - The client address is found as for the web sign-in
+    ([WebUI-PRD.md](WebUI-PRD.md)): behind a proxy listed in
+    `webui.trusted-proxies` it is the address which that proxy added, otherwise
+    the peer's own. `ah-rest-server --config` reads this key too. Behind an
+    unlisted proxy all clients count as one address, so the server logs a warning,
+    at most once a minute, when an unlisted peer sends a forwarded address.
+  - At most `inbound-email.max-unverified-reads` bodies (default 32) are read at
+    the same time before their signatures are checked, and together they hold at
+    most `inbound-email.max-unverified-bytes` (☐ planned, default 256 MiB); a
+    request that would pass it is answered `429` without its body being read. One
+    client address holds at most a quarter of these places (at least one), and a
+    body has to arrive within 30 seconds. A read
+    that ends without a verified signature counts as a failure. A request past
+    either limit on places is answered `429` without its body being read.
+  - An adapter that shares its address with a sender of failing requests is
+    refused with it and retries. Tests cover this case: another address with the
+    same key is accepted, a refused request can be sent again with its nonce, and
+    the delay is measured against the time for which a login waits for its mail.
+
+  _Design choice, 2026-12-28._ The numbers and ranges, the /64 prefix, the expiry and
+  eviction rules and the names of the keys are details added here.
 
 Implementation: `ah_rest_server::inbound_email` (request verification, keys,
 replay store, dispatch seam), `handlers::inbound_email` (the route),
@@ -425,14 +456,16 @@ request is authenticated:
    form: `400` (a missing `X-AH-Signature` is `401`).
 2. The key must be configured and not revoked, and `ts` within the window of
    the server clock (`inbound-email.signature-window-seconds`, default ±300 s):
-   otherwise `401`. The body has not been read yet.
+   otherwise `401`. The body has not been read yet. ☐ Planned: a pair of key and
+   address with too many failed signatures is answered `429` here.
 3. The body is read up to `inbound-email.max-message-bytes` (default 25 MiB,
    Cloudflare Email Routing's maximum message size; the existing relay webhooks
    inherit the 2 MiB default of the HTTP framework): `413` beyond it, whether
    declared by `Content-Length` or discovered while a chunked body streams. An
    empty body is `400`. The HMAC is then compared in constant time: `401` on
    mismatch.
-4. The nonce is claimed (retry semantics below).
+4. The nonce is claimed (retry semantics below). ☐ Planned: the key's allowance
+   is charged just before, `429` when it is used up.
 5. The body must parse as an RFC 5322 message with a header section (`400`);
    the sender is verified (below) and the recipients routed through the address
    model.
