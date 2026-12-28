@@ -116,6 +116,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 - [ ] FM31: The Manager Enhances an Inbox Item Before Presenting It
 - [ ] FM32: Commits Reach the Manager as Deltas in Its Pre-Fork Baseline
 - [ ] FM33: Journaled Sessions: the Manager's Journal-and-Fork Strategy for Any Session
+- [ ] FM35: A Session Hands Part of a Limited Approval to the Session It Starts
 
 ** FM0: Specification and Prompt Alignment for Fleet & Campaign Manager
    :PROPERTIES:
@@ -5216,3 +5217,53 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       description: Slice 8. The real Claude Code over the proxy-fed baseline: --journaled setup, enter, two answers from two forks whose usage shows the base read from cache, and a reset forced by a low threshold. Planned file: =tests/journaled-session-live/run.sh= (not created yet).
       status: pending
       allowed_mocks: none (live provider; run by hand, not in CI)
+
+** FM35: A Session Hands Part of a Limited Approval to the Session It Starts
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+   =max_requests= belongs to the decision that granted it and to one session (Negotiated-Access-Standard.md § What =max_requests= counts). A session started by another one therefore holds no limited entry unless its parent hands over a part of its own. Without a way to do that at launch, every limited action of a worker is asked for again, also when the person has just approved it for the session that starts the worker.
+
+   What exists: standing approvals and the narrowing of a child's contract (Execution-Profiles.md); the gateway's count per decision and session; the check that refuses a standing approval as an answer to a child's request for a limited entry.
+
+*** Spec Changes
+    - spec: specs/Execution-Profiles.md
+      sections: Capability grants (Standing approvals, Merge)
+      summary: An entry without max_requests is issued again for the child's session; an entry with max_requests is issued to a child only as the part its parent hands over.
+      commits: pending
+      approval: approved 2026-12-28 by policy (routine Design, under the operator's ruling of 2026-12-21)
+    - spec: specs/Task-Orchestration-SDK.md
+      sections: The sub-session's execution contract
+      summary: Planned with slice 1: spawnSession.execution names the part of each limited entry the child gets, and the error when the parent has less left.
+      commits: pending
+      approval: pending
+
+*** Deliverables
+    - [ ] Slice 1: the launch request names, per limited entry, how many requests the child gets. The server takes them from the parent's count and records the child's entry in one database transaction, so that two launches at the same time never hand over more than is left. A part of zero, a part above the remainder, and an entry the parent doesn't hold are refused with the entry named, and no session starts.
+    - [ ] Slice 2: the child's entry carries the parent's =decision_id=, so that a new decision of the person ends both. The gate counts the child under its own session; what the child leaves unused doesn't flow back, also when its launch fails after the transaction (the audit row says so).
+    - [ ] Slice 3: every path that starts a child goes through the same function: the SDK's =spawnSession=, a workflow graph's nodes, =ah task= from inside a session, and the copy the server starts to handle an event. A path that names no part hands over nothing.
+    - [ ] Slice 4: the approval screen and =ah session show= say for each limited entry how much is left and how much was handed over to which session.
+
+*** Verification
+    - test_name: a_child_gets_exactly_the_part_its_parent_names
+      description: Slice 1. A parent with ten requests, three of them used, hands over four; the child makes four and its fifth is held; the parent makes three more and its next is held. Planned file: =crates/ah-rest-server/tests/limited_entry_handover.rs= (not created yet).
+      status: pending
+      allowed_mocks: none (the real gate and database)
+      falsifying_mutation: record the child's entry without raising the parent's count; the parent's eleventh request goes through
+      negative_control: an entry without max_requests works in both sessions without a hand-over
+    - test_name: two_launches_at_once_never_hand_over_more_than_is_left
+      description: Slice 1. With five left, two launches ask for four each at the same time; exactly one starts. Planned file: =crates/ah-rest-server/tests/limited_entry_handover.rs= (not created yet).
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: read the remainder outside the transaction
+    - test_name: a_new_decision_ends_the_childs_part_too
+      description: Slice 2. The person renews the parent's approval; the child's next request under the old decision is held. Planned file: =crates/ah-rest-server/tests/limited_entry_handover.rs= (not created yet).
+      status: pending
+      falsifying_mutation: give the child's entry a decision_id of its own
+    - test_name: every_path_that_starts_a_child_hands_over_nothing_unasked
+      description: Slice 3. For each of the four paths, a child started without a named part holds no limited entry and the parent's count is unchanged. Planned file: =crates/ah-rest-server/tests/limited_entry_handover.rs= (not created yet).
+      status: pending
+      vacuity_guard: the parent holds a limited entry with requests left in every case, and the same path with a named part hands it over
