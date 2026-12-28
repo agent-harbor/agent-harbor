@@ -880,3 +880,137 @@ async fn manager_conversation_kickoff_names_conversation_and_history() {
     assert!(!kickoff.contains("Message two"), "{kickoff}");
     server.shutdown();
 }
+
+/// The conversation's fused stream as `(kind, data)` frames, read until
+/// `done` holds for what was read, or until ten seconds pass, which fails.
+async fn stream_until(
+    server: &ConversationServer,
+    id: &str,
+    done: impl Fn(&[(String, serde_json::Value)]) -> bool,
+) -> Vec<(String, serde_json::Value)> {
+    use futures::StreamExt as _;
+    let response = server.client.get(format!("{}/{id}/events", server.base)).send().await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let mut bytes = response.bytes_stream();
+    let mut buffer = String::new();
+    let mut frames = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !done(&frames) {
+        let chunk = tokio::time::timeout_at(deadline, bytes.next())
+            .await
+            .unwrap_or_else(|_| panic!("the stream did not get there: {frames:?}"))
+            .expect("the stream is open")
+            .expect("a chunk");
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(end) = buffer.find("\n\n") {
+            let raw: String = buffer.drain(..end + 2).collect();
+            let kind = raw.lines().find_map(|l| l.strip_prefix("event:")).map(str::trim);
+            let data = raw.lines().find_map(|l| l.strip_prefix("data:")).map(str::trim);
+            if let (Some(kind), Some(data)) = (kind, data) {
+                frames.push((kind.to_string(), serde_json::from_str(data).unwrap()));
+            }
+        }
+    }
+    frames
+}
+
+fn lineage(frames: &[(String, serde_json::Value)]) -> Vec<(String, bool, u64)> {
+    frames
+        .iter()
+        .filter(|(kind, _)| kind == "lineage")
+        .map(|(_, data)| {
+            (
+                data["sessionId"].as_str().unwrap().to_string(),
+                data["reused"].as_bool().unwrap(),
+                data["forTurn"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// The turn router (`specs/Manager-Agent.md` § Manager Conversations, "The
+/// turn router"; FM27 slice 2 of
+/// `milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org`) decides
+/// where each operator turn goes and records the decision as soon as it is
+/// made, before the session's reply: within the window the conversation's own
+/// session is kept; after it a fresh fork takes the turn; and inside the
+/// window a journal that moved on also gets a fresh fork. The client reads
+/// one continuous conversation, whose lineage frames alone tell the sessions
+/// apart.
+#[tokio::test]
+async fn a_turn_after_the_stickiness_window_lands_in_a_new_fork() {
+    let workspace = workspace();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let host = Arc::new(ScriptedForks::with_gate(Some(gate.clone())));
+    let server = ConversationServer::start(&host, &workspace).await;
+
+    // The first turn's decision is on the stream while its session is still
+    // answering (the gate holds the reply).
+    let id = server.create("Where is the ledger?").await;
+    let early = stream_until(&server, &id, |frames| !lineage(frames).is_empty()).await;
+    let first = lineage(&early)[0].clone();
+    assert_eq!(
+        (first.1, first.2),
+        (false, 1),
+        "a fresh session for turn 1: {early:?}"
+    );
+    assert!(
+        !early.iter().any(|(kind, data)| kind == "turn" && data["author"] == "manager"),
+        "recorded before the reply: {early:?}"
+    );
+    gate.add_permits(1);
+    server.answer(&id, 2).await;
+
+    // Within the window: the same session, kept.
+    server.post(&id, "And the sidebar?").await;
+    gate.add_permits(1);
+    server.answer(&id, 4).await;
+
+    // After the window: a new fork.
+    host.advance(Duration::from_secs(31 * 60));
+    server.post(&id, "Still there?").await;
+    gate.add_permits(1);
+    server.answer(&id, 6).await;
+
+    // Negative control: inside the new fork's window, but the journal moved
+    // on, so the router does not keep it.
+    write_entry(workspace.path(), "moved-while-talking");
+    server.post(&id, "One more?").await;
+    gate.add_permits(1);
+    server.answer(&id, 8).await;
+
+    let frames = stream_until(&server, &id, |frames| {
+        frames.iter().filter(|(kind, _)| kind == "turn").count() >= 8
+    })
+    .await;
+    let decisions = lineage(&frames);
+    assert_eq!(decisions.len(), 4, "{decisions:?}");
+    let (s1, s2, s3) = (&decisions[0].0, &decisions[2].0, &decisions[3].0);
+    assert_eq!(
+        decisions,
+        [
+            (s1.clone(), false, 1),
+            (s1.clone(), true, 3),
+            (s2.clone(), false, 5),
+            (s3.clone(), false, 7),
+        ],
+        "kept within the window, new after it, new when the journal moved"
+    );
+    assert!(s1 != s2 && s2 != s3 && s1 != s3, "{decisions:?}");
+    assert_eq!(host.spawned().len(), 3, "{:?}", host.given());
+    // One continuous conversation: its turns in order, each Manager turn
+    // naming the session its decision named.
+    let turns: Vec<&serde_json::Value> =
+        frames.iter().filter(|(kind, _)| kind == "turn").map(|(_, data)| data).collect();
+    let seqs: Vec<u64> = turns.iter().map(|t| t["seq"].as_u64().unwrap()).collect();
+    assert_eq!(seqs, (1..=8).collect::<Vec<_>>());
+    for (turn, decision) in [(1, s1), (3, s1), (5, s2), (7, s3)] {
+        assert_eq!(
+            turns[turn]["forkSessionId"],
+            decision.as_str(),
+            "turn {}",
+            turn + 1
+        );
+    }
+    server.shutdown();
+}
