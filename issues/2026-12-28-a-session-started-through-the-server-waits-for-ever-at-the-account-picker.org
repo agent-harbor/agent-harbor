@@ -1,0 +1,57 @@
+#+TITLE: A session started through the server waits for ever at the account picker
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: ah 0.6.25; the code is the same at agents b8f4afdafc
+  :area: =crates/ah-cli/src/agent/account_resolution.rs= (=resolve_account=, =prompt_account_selection=), =crates/ah-cli/src/agent/start.rs= (=allow_interactive=, =credentials_config_from_env=), =crates/ah-cli/src/agent/credential_selection.rs= (=apply_configured_credentials=)
+  :spec: =specs/Credentials-Management.md= ("Account Resolution Algorithm"), =specs/Configuration.md= (=selection-strategy=)
+  :END:
+
+* Observed
+
+  A host stores two Claude accounts, with no default account. An interactive
+  session is created with =POST /api/v1/sessions= and names no account. Its
+  launcher prints
+
+  : Multiple credential accounts available:
+  :   1) two  [active]
+  :   2) one  [active]
+  : Select account (1-2), or press Enter for most recent:
+
+  in the session's recorded terminal and waits. The agent never starts, and
+  no request reaches the provider. The session goes on showing as running.
+
+  Setting =selection-strategy = "balanced"= under =[credentials]= in the
+  user's =config.toml= changes nothing. =--accounts-strategy balanced= on the
+  command line gets past the question, and so does an account named in the
+  session's agent settings.
+
+* Causes
+
+  1. The question is asked when the launch is interactive, standard input is
+     a terminal and the strategy is the default one. The terminal of a session
+     the server started is a recorder's, so the test for a terminal passes
+     with nobody there.
+  2. =apply_configured_credentials= takes =[credentials.selection]= and
+     =default-accounts= from the resolved configuration, but not
+     =selection-strategy=. A launch therefore always has the default strategy
+     unless the command line names another.
+
+* Expected
+
+  - A session nobody watches never waits at a question that only a terminal can
+    answer. When its account can't be decided, the launch is refused, and the
+    session's failure says how many accounts there are and how to name one.
+  - A configured =selection-strategy= decides, as =specs/Configuration.md=
+    says, for this launch and for one from a person's terminal.
+  - A person who runs =ah claude= in their own terminal, with no strategy set,
+    is still asked.
+
+* Tests
+
+  - A session created through the server, two stored accounts, none named: it
+    fails with that reason, and the agent is not started.
+  - The same with =selection-strategy = "balanced"= configured: it starts on
+    the account the selection chooses.
