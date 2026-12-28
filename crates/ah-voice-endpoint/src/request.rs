@@ -244,6 +244,53 @@ mod tests {
         );
     }
 
+    /// A known vector shared with the WebUI's end-to-end endpoint helper
+    /// (`webui/e2e-tests/test-helpers/voice-endpoint-vector.check.ts` pins the
+    /// same numbers for `requestSignature`): a home screen and the hub must
+    /// agree byte for byte. Ed25519 is deterministic, so one key and one
+    /// message give one signature; the vector was computed with RFC 8032's
+    /// reference code after it reproduced the RFC's own test vectors.
+    #[test]
+    fn a_known_vector_signs_byte_for_byte() {
+        // The seed is the bytes 1 to 32; the nonce the bytes 0 to 15.
+        let seed: [u8; 32] = std::array::from_fn(|i| i as u8 + 1);
+        let signer = ProvenanceSigner::from_seed(seed);
+        let endpoint = b64(&signer.verifying_key().to_bytes());
+        assert_eq!(endpoint, "ebVWLo_mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ");
+        let nonce_bytes: [u8; 16] = std::array::from_fn(|i| i as u8);
+        let nonce = b64(&nonce_bytes);
+        assert_eq!(nonce, "AAECAwQFBgcICQoLDA0ODw");
+        let at = DateTime::parse_from_rfc3339("2026-12-25T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        // `sign` writes the timestamp as JavaScript's `toISOString` does.
+        let timestamp = sign(&signer, &endpoint, "POST", "/a", b"", at).timestamp;
+        assert_eq!(timestamp, "2026-12-25T10:00:00.000Z");
+        let path = "/api/v1/voice/endpoints/pairings";
+        let body = br#"{"deviceName":"Kitchen speaker"}"#;
+        let signed = context(&endpoint, "POST", path, &timestamp, &nonce, body);
+        assert_eq!(
+            hex::encode(Sha256::digest(&signed)),
+            "d3bfc18e4e550f687ccc74a2130bcd90f680ccac22917c5595668596588ea784"
+        );
+        let signature = b64(&signer.sign_context(LABEL, &signed));
+        assert_eq!(
+            signature,
+            "tODGE0Xz0miO85fP3IPWmgs_QeaAd3Lh2ThBtSuFNgaNnrJsxu4nUX5_bt51qfRoi9puJ8FP57m_6iZJnJztCQ"
+        );
+        // The hub's check takes it, as it would from the WebUI helper.
+        let headers = SignedHeaders {
+            endpoint,
+            timestamp,
+            nonce,
+            signature,
+        };
+        assert_eq!(
+            verify(&signer.verifying_key(), &headers, "POST", path, body, at),
+            Ok(at)
+        );
+    }
+
     #[test]
     fn any_change_breaks_the_signature() {
         let k = ProvenanceSigner::generate();

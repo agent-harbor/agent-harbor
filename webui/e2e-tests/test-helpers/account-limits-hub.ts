@@ -99,7 +99,17 @@ export async function startHub(key: HubKey, port: number, logFile: string): Prom
       '--named-api-keys-file',
       key.file,
     ],
-    { stdio: ['ignore', 'pipe', 'pipe'] },
+    {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      // A home of its own (the key's private directory), as start-servers.sh
+      // gives the page's mock: the hub writes no file of the developer's.
+      env: {
+        ...process.env,
+        HOME: key.dir,
+        AH_HOME: join(key.dir, 'ah-home'),
+        XDG_CONFIG_HOME: join(key.dir, 'config'),
+      },
+    },
   );
   const log = createWriteStream(logFile, { flags: 'a' });
   child.stderr?.pipe(log);

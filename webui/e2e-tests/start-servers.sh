@@ -198,10 +198,22 @@ fi
 # until then the daemon has no hub (`local_only`), as before.
 ACCOUNT_LIMITS_HUB_CONFIG="$TEST_RUN_DIR/account-limits-hub.json"
 rm -f "$ACCOUNT_LIMITS_HUB_CONFIG"
+# The mock is the real hub code, and the hub writes into its configuration
+# directory (paired voice endpoints go to `$AH_HOME/voice-endpoints.toml`,
+# else `~/.config/agent-harbor/`). Give it a home of this run's own, so no
+# spec can write into the developer's configuration. Specs read where it is
+# from AH_E2E_MOCK_AH_HOME.
+MOCK_HOME="$TEST_RUN_DIR/mock-home"
+mkdir -p "$MOCK_HOME/ah-home" "$MOCK_HOME/config"
+chmod 700 "$MOCK_HOME"
+export AH_E2E_MOCK_AH_HOME="$MOCK_HOME/ah-home"
 # The mock stores user preferences like the real server (a JSON file). Keep that file in this
 # run's directory: without it a spec that writes a preference (the Show real cost choice,
 # WPAR-AREQ1) would overwrite the developer's own ~/.config/agent-harbor/preferences.json.
 AH_USER_PREFERENCES_PATH="$TEST_RUN_DIR/user-preferences.json" \
+  HOME="$MOCK_HOME" \
+  AH_HOME="$AH_E2E_MOCK_AH_HOME" \
+  XDG_CONFIG_HOME="$MOCK_HOME/config" \
   "$MOCK_SERVER_BIN" \
   --bind 127.0.0.1:0 \
   --cors \

@@ -143,6 +143,17 @@ impl BuildState {
         }
     }
 
+    /// [`Self::of`] for a process known by its runtime root (a runner's live
+    /// reference), which may link to the installed version's launcher or be
+    /// linked to by it ([`CurrentBuild::is_runtime_root`]).
+    fn of_root(installed: Option<&CurrentBuild>, root: Option<&Path>) -> Self {
+        match (installed, root) {
+            (Some(installed), Some(root)) if installed.is_runtime_root(root) => Self::Current,
+            (Some(_), Some(_)) => Self::Behind,
+            _ => Self::Unknown,
+        }
+    }
+
     /// The word printed for this state; `behind` is the word for [`Self::Behind`]
     /// (`behind` for the daemon, `runner behind` for a session, § Display).
     fn label(self, behind: &'static str) -> &'static str {
@@ -854,7 +865,7 @@ pub(crate) fn sessions_with_runner_behind(
     newest
         .into_iter()
         .filter(|(_, reference)| {
-            BuildState::of(Some(installed), Some(&reference.runtime_root.root))
+            BuildState::of_root(Some(installed), Some(&reference.runtime_root.root))
                 == BuildState::Behind
         })
         .map(|(session_id, _)| session_id.to_string())
@@ -1342,7 +1353,7 @@ pub fn compose_status(
                     &session.agent.agent.version,
                 )
                 .map(str::to_string),
-                runner_build: BuildState::of(
+                runner_build: BuildState::of_root(
                     installed,
                     runner.as_ref().map(|runner| runner.root.as_path()),
                 ),

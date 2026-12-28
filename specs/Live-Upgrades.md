@@ -3319,8 +3319,14 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
 - **What is current.** The runtime root named by the current pointer
   (`current.json`) of the activation store in `AH_ACTIVATION_STORE`, which
   the Home Manager module exports and moves on every switch. A build is
-  current when its executable's canonical path lies under that root; for
-  a daemon, the executable its payload identity names. A host whose
+  current when its executable's canonical path lies under that root, or in
+  the very directory the root's `bin/ah` resolves to; for
+  a daemon, the executable its payload identity names. The second case is a
+  package that only links another one's `bin`, as the fleet servers' does.
+  For such a package the activation records as the root the sibling package
+  the launcher lives in, so that clients that know only the first case agree;
+  the pointer's `installed_version_dir` keeps the activated directory, which
+  the runtime pin links to and the successor runs with. A host whose
   environment names no activation store has no current build, and the
   identity policy of LU-M1 applies unchanged. The fleet gets a store from
   the Home Manager module (LU-M2's dotfiles deliverable). _Amended in

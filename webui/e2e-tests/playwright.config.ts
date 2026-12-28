@@ -191,6 +191,8 @@ export default defineConfig({
         '**/fixed-height-cards.spec.ts',
         '**/mock-api-example.spec.ts',
         '**/model-selection-task-payload.spec.ts',
+        // start-servers.sh gives the mock hub a home of the run's own.
+        '**/harness-private-home.spec.ts',
         // Status-Row-And-Cost-Meter M12d (WPAR-AREQ4): the launch dialog's Account
         // row per agent and the web account picker, driven against the real SSR
         // task entry card with the picker endpoint doubled via the mock control API
