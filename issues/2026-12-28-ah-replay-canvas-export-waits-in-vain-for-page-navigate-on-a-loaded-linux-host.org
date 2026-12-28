@@ -1,0 +1,41 @@
+#+TITLE: ah replay canvas export waits in vain for Page.navigate on a loaded Linux host
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: agent-harbor =b17e3aea59=, Linux
+  :area: =ah replay canvas export=, =crates/ah-cli/tests/replay_canvas_export_determinism.rs=
+  :END:
+
+* Observed
+
+  =ah replay canvas export= ends after about a minute with:
+
+  #+begin_example
+  Error: CDP timeout waiting for `Page.navigate` (id=9)
+  #+end_example
+
+  Two tests fail with it: =e2e_export_4k60_deterministic_frame_hashes= and
+  =test_export_verify_determinism_flag_passes=.
+
+* Expected
+
+  The export finishes, or says what the browser was waiting for. The two tests
+  pass on a Linux host that has the development shell's Chromium.
+
+* Evidence
+
+  Both tests failed this way in each of three runs on 2026-12-28, on one build
+  host that was busy with other builds the whole time. They were not run on an
+  idle host, so whether load alone causes it is open.
+
+* Suggested direction
+
+  Run the two tests on an idle host first. If they pass there, make the time
+  the export waits for the page fit a loaded host, and add to the error what
+  the page had loaded by then.
+
+* Related
+
+  None.

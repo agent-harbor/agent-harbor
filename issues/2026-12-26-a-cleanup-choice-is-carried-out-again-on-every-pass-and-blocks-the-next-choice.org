@@ -37,8 +37,8 @@
   condition". The remaining items can be chosen in their turn, and a choice
   covers what was shown when it was made.
 
-  Not specified: what a second response does that arrives before the source
-  has acted on the first.
+  A second response that arrives before the source has acted on the first is
+  refused with =409= (same section, "One response at a time").
 
 * Evidence
 
