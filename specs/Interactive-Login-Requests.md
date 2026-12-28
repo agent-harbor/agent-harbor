@@ -631,6 +631,28 @@ decision. The rest stands: opening a request's surface and its remote view,
 and deciding from any caller that is not an approved app, still need the
 person credential confirmed by the operating system.
 
+**Replacing a lost passkey** (☐ planned, hosted deployments). This is not part
+of APR-AREQ6 and doesn't change it. A person with
+several passkeys removes a lost one by confirming with another. A person who has
+lost the last one has two ways back, and both end with that person registering a new
+first passkey from their signed-in browser session:
+
+- a **recovery code**. A set of single-use codes, each of at least 80 random bits, is
+  shown once, when the first passkey is registered. The server stores only their hashes,
+  compares them in constant time, and allows five failed attempts an hour per person,
+  then stops and notifies the person. A code permits one registration. It never decides
+  a request or stands in for an assertion;
+- a **reset by an administrator** of the organization. The administrator confirms
+  with their own passkey, can't reset their own, and can't register one for the
+  person. An agent, an API token and the person's own session can't reset. The
+  person then registers within 24 hours, from a session signed in after the reset.
+
+Either way the person's old passkeys, unused recovery codes and open confirmations stop
+working, and a new set of codes is shown with the new passkey. Each removal, use of a
+code, lockout and reset is audited. The person is notified at once by email and in each
+signed-in session, and no reset is made without that notice.
+_Design choice, 2026-12-27._
+
 ### APR-AREQ7: Every capability has an effect, set by the workspace admin `[status:approved]`
 
 Decided by the operator on 2026-11-24, after the operator's directive of
