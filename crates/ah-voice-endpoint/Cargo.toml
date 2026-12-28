@@ -22,13 +22,27 @@ getrandom = "0.3"
 hex = { workspace = true }
 # HMAC-SHA256 for the pairing code (the same primitive ah-remote-holder uses).
 hmac = "0.12"
+# The TLS client side of the hub link (src/hub_tls.rs), behind `tls`.
+rustls = { workspace = true, optional = true, features = ["std"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 # voice-endpoints.toml entries (config), parsed strictly by hub and endpoint.
 toml = { workspace = true }
+# The public roots a `#public` link is verified against, compiled in.
+webpki-roots = { version = "0.26", optional = true }
+# The SubjectPublicKeyInfo of a presented certificate, for its fingerprint.
+x509-parser = { version = "0.16", optional = true }
 zeroize = "1.8"
 
+[features]
+# The rustls configuration a hub link decides, for endpoints. The hub does not
+# enable it; the caller brings the crypto provider.
+tls = ["dep:rustls", "dep:webpki-roots", "dep:x509-parser"]
+
 [dev-dependencies]
+# Certificates for src/hub_tls.rs's tests, and the provider they run with.
+rcgen = { workspace = true }
+rustls = { workspace = true, features = ["ring"] }
 tempfile = { workspace = true }

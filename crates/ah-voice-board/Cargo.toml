@@ -20,12 +20,15 @@ path = "src/main.rs"
 [dependencies]
 # The protocol the hub speaks: device key, signed requests, pairing,
 # heartbeat, segments and the config entry.
-ah-voice-endpoint = { workspace = true }
+ah-voice-endpoint = { workspace = true, features = ["tls"] }
 anyhow = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true }
 # WAV fixtures for FileCapture (tests and the `segments` command).
 hound = "3.5"
+# The provider for the hub link's TLS: ring, as ureq uses, builds for the
+# board's static musl target.
+rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -34,4 +37,9 @@ thiserror = { workspace = true }
 ureq = { version = "2.9", features = ["json"] }
 
 [dev-dependencies]
+# Fingerprints computed independently of the code under test (tests/hub_tls.rs).
+hex = { workspace = true }
+# CAs and server certificates for the TLS tests.
+rcgen = { workspace = true }
+sha2 = { workspace = true }
 tempfile = { workspace = true }

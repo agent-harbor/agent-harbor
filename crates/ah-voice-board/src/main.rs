@@ -37,6 +37,8 @@ struct Cli {
 enum Command {
     /// Pair with the hub; prints the code to type on a trusted device
     Pair {
+        /// The hub link from "Add a device": `https://<host>[:<port>]`
+        /// followed by `#fp=<fingerprint>` or `#public`.
         #[arg(long)]
         hub: String,
         #[arg(long)]

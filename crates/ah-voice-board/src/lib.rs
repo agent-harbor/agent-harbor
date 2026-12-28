@@ -11,6 +11,7 @@
 //! - [`segmenter`]: speech segments, cut into chunks of at most 5 s.
 //! - [`duplex`]: half duplex while the board plays sound of its own.
 //! - [`link`]: the signed link to the hub, the https rule, and pairing.
+//! - [`tls`]: the HTTP agent, with the TLS the hub link decides.
 //! - [`device`]: the temperature and Wi-Fi facts of the heartbeat.
 //! - [`capability`]: what the board can honour of `takeover` and
 //!   `spoken_line`, and the notes for what it cannot.
@@ -25,6 +26,7 @@ pub mod install;
 pub mod link;
 pub mod segmenter;
 pub mod service;
+pub mod tls;
 pub mod vad;
 
 use std::path::Path;

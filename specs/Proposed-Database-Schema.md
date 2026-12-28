@@ -77,6 +77,11 @@ explicitly select `single_user` semantics **on PostgreSQL** (the single-owner Po
 Profile Selection): one owner principal, API-key authentication, no JWT tenancy, no row-level
 security. A PostgreSQL URL alone never selects it.
 
+_Proposed 2026-12-25, pending approval:_ `deployment_mode` takes the two values above, also written
+`single-user` and `multi-tenant`. A server does not start on any other value, and its error names
+the value. Without a `deployment_mode`, it does not start on a database that is neither SQLite nor
+PostgreSQL. A key of the `[server]` section that it does not know is named in a warning at start.
+
 **Safety Guardrail:** In single-user mode, unauthenticated requests are _always_
 assigned to tenant zero (`00000000-0000-0000-0000-000000000000`). There is no way
 to access other tenants without JWT authentication. This ensures that even if

@@ -535,6 +535,76 @@
       negative_control: Each refused request is answered when signed and formed properly
       falsifying_mutation: Exempting every leaf of /voice/endpoints/{id}/ from authentication; not evicting the ring
       status: pending
+    - test_name: the_start_is_signed_as_the_key_it_sends
+      file: crates/ah-voice-board/src/link.rs
+      description: The board's pairing start carries the four signature headers; X-AH-Endpoint is the publicKey of its body, and the signature verifies with that key (Voice-Apps.md § Pairing and signed requests, step 2)
+      vacuity_guard: Asserts the request line and the body's key equal to the device key
+      negative_control: The signature is checked with the real request verifier
+      falsifying_mutation: Signing the start as another id; sending it unsigned
+      status: pending
+    - test_name: a_paired_key_is_told_its_endpoint_id_at_the_start
+      file: crates/ah-voice-board/src/link.rs
+      description: A start answered 200 with an endpoint id is taken as paired at once, with no code shown and no status poll; the record keeps that id and no pairing id (Voice-Apps.md § Pairing and signed requests, step 2)
+      vacuity_guard: The stand-in hub answers one request only, so a poll would fail the pairing
+      negative_control: a_record_written_by_ah_voice_endpoint_pair_loads (the record without a pairing id is read back)
+      falsifying_mutation: Reading a 200 start as a new pairing
+      status: pending
+    - test_name: a_pinned_link_pairs_with_the_hub_that_has_its_ca
+      file: crates/ah-voice-board/tests/hub_tls.rs
+      description: Over a real TLS handshake with a CA made in the test, a #fp= link to a server presenting that CA after its own certificate pairs, and the record keeps the link with its mark (Voice-Apps.md § Pairing and signed requests, "The hub's certificate")
+      vacuity_guard: Asserts exactly one request, the start, reached the server
+      negative_control: This is the control of the TLS refusals below
+      falsifying_mutation: Accepting no chain at all under a #fp= link (the verifier refusing everything)
+      status: pending
+    - test_name: a_fake_hub_with_another_root_fails_at_tls
+      file: crates/ah-voice-board/tests/hub_tls.rs
+      description: A server at the link's address presenting another CA fails the handshake; the board sends no request, stores nothing, and its error names the fingerprint (Voice-Apps.md § Pairing and signed requests, "The hub's certificate")
+      vacuity_guard: Asserts the board did connect to the server
+      negative_control: a_pinned_link_pairs_with_the_hub_that_has_its_ca
+      falsifying_mutation: Accepting any chain under a #fp= link
+      status: pending
+    - test_name: a_relay_presenting_the_hubs_root_beside_its_own_certificate_fails_at_tls
+      file: crates/ah-voice-board/tests/hub_tls.rs
+      description: A relay presenting the hub's public root certificate in its chain, with a server certificate from its own CA, fails the handshake; no request, nothing stored (Voice-Apps.md § Pairing and signed requests, "The hub's certificate")
+      vacuity_guard: Asserts the board did connect to the relay
+      negative_control: a_pinned_link_pairs_with_the_hub_that_has_its_ca
+      falsifying_mutation: Accepting a chain because it contains the pinned certificate, without validating the server certificate against it
+      status: pending
+    - test_name: a_link_with_neither_mark_is_refused_before_any_connection
+      file: crates/ah-voice-board/tests/hub_tls.rs
+      description: The board binary given a link without a mark exits non-zero naming #fp= and #public, and never connects to the hub listening at that address (Voice-Apps.md § Pairing and signed requests, "The hub's certificate")
+      vacuity_guard: A TLS server listens at the link's address and counts every connection
+      negative_control: a_pinned_link_pairs_with_the_hub_that_has_its_ca
+      falsifying_mutation: Treating a link without a mark as #public
+      status: pending
+    - test_name: a_root_only_in_the_system_store_does_not_satisfy_a_public_link
+      file: crates/ah-voice-board/tests/hub_tls.rs
+      description: With a test CA in the device's store (SSL_CERT_FILE and SSL_CERT_DIR), a #public link to a server whose certificate it issued fails the handshake; only the roots built into the board count (Voice-Apps.md § Pairing and signed requests, "The hub's certificate")
+      vacuity_guard: The same server and certificate answer a #fp= link for the same name
+      negative_control: The pinned request succeeds and is counted
+      falsifying_mutation: Adding the device store's roots to those a #public link is verified against
+      status: pending
+    - test_name: a_hub_showing_one_self_signed_certificate_is_pinned_by_that_certificate
+      file: crates/ah-voice-board/tests/hub_tls.rs
+      description: A hub that shows one self-signed server certificate, and nothing else, pairs under a #fp= link with that certificate's fingerprint (Voice-Apps.md § Pairing and signed requests, "The hub's certificate")
+      vacuity_guard: Asserts the start reached the server
+      negative_control: a_pinned_link_pairs_with_the_hub_that_has_its_ca
+      falsifying_mutation: Looking for the pinned certificate only after the server's own
+      status: pending
+    - test_name: a_self_signed_certificate_is_still_checked_for_its_address_and_dates
+      file: crates/ah-voice-board/tests/hub_tls.rs
+      description: A pinned self-signed certificate for another address, or out of its dates, fails the handshake; no request (Voice-Apps.md § Pairing and signed requests, "The hub's certificate")
+      vacuity_guard: Asserts the board did connect, for each case
+      negative_control: a_hub_showing_one_self_signed_certificate_is_pinned_by_that_certificate
+      falsifying_mutation: Accepting the server's own certificate once it is the pinned one, without validating it
+      status: pending
+    - test_name: a_self_signed_ca_certificate_is_refused_as_the_servers_own
+      file: crates/ah-voice-board/tests/hub_tls.rs
+      description: A self-signed certificate marked as a CA, as `openssl req -x509` makes by default, is refused as the server's own even when pinned (Voice-Apps.md § Pairing and signed requests, "The hub's certificate")
+      vacuity_guard: Asserts the board did connect
+      negative_control: a_hub_showing_one_self_signed_certificate_is_pinned_by_that_certificate
+      falsifying_mutation: Validating the server's own certificate with the CA rules turned off
+      status: pending
 
 *** Outstanding Tasks
     - [ ] Operator: approve the install as one question with the exact steps, once the service and its hub side pass their tests

@@ -80,6 +80,9 @@ pub enum PairingRefusal {
     WrongCode { cancelled: bool },
     #[error("the pairing is already decided")]
     AlreadyDecided,
+    /// The signed request that asks to pair was received before.
+    #[error("the request was already used")]
+    Replayed,
 }
 
 /// One pairing, waiting or decided.
@@ -92,6 +95,9 @@ pub struct Pairing {
     pub source: IpAddr,
     pub expires_at: DateTime<Utc>,
     code: String,
+    /// The nonce of the signed request that started it. A pairing is kept
+    /// longer than a request's clock window, so the request cannot be replayed.
+    start_nonce: String,
     wrong_codes: u8,
     pub state: PairingState,
     pub endpoint_id: Option<String>,
@@ -124,6 +130,11 @@ impl Pairing {
     /// The pinned key, as the registry stores it.
     pub fn public_key_b64(&self) -> String {
         b64(&self.public_key)
+    }
+
+    /// Whether the request signed by `public_key` with `nonce` started it.
+    fn started_by(&self, public_key: &[u8; 32], nonce: &str) -> bool {
+        self.public_key == *public_key && self.start_nonce == nonce
     }
 }
 
@@ -262,16 +273,33 @@ impl VoiceEndpoints {
         self.pairings.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Taken after [`Self::lock`] where both are held.
+    fn nonces_lock(&self) -> std::sync::MutexGuard<'_, NonceWindow> {
+        self.nonces.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     /// Step 2: start a pairing for `request` from `source`. The caller has
+    /// verified the request's signature, whose nonce is `signed_nonce`, and
     /// checked that the key is not already paired.
+    ///
+    /// The nonce is kept with the pairing and not in the nonce window: anybody
+    /// can sign with a new key, and the pairings are bounded where the
+    /// window's keys are not.
     pub fn start(
         &self,
         request: PairingRequest,
+        signed_nonce: &str,
         source: IpAddr,
         now: DateTime<Utc>,
     ) -> Result<(Pairing, [u8; 32]), PairingRefusal> {
         let mut pairings = self.lock();
         pairings.retain(|_, p| !p.stale(now));
+        // The window holds it when the key was paired then and is not now.
+        if pairings.values().any(|p| p.started_by(&request.public_key, signed_nonce))
+            || self.nonces_lock().holds(&b64(&request.public_key), signed_nonce)
+        {
+            return Err(PairingRefusal::Replayed);
+        }
         if pairings.values().filter(|p| p.source == source && p.waiting(now)).count()
             >= MAX_WAITING_PER_SOURCE
         {
@@ -296,6 +324,7 @@ impl VoiceEndpoints {
             source,
             expires_at: now + PAIRING_LIFETIME,
             code,
+            start_nonce: signed_nonce.to_string(),
             wrong_codes: 0,
             state: PairingState::Pending,
             endpoint_id: None,
@@ -303,6 +332,22 @@ impl VoiceEndpoints {
         };
         pairings.insert(id, pairing.clone());
         Ok((pairing, hub_nonce))
+    }
+
+    /// Step 2 from a key that is already paired: record the nonce of its
+    /// verified request, signed at `at`, or refuse it as seen before.
+    pub fn start_paired(
+        &self,
+        public_key: &[u8; 32],
+        signed_nonce: &str,
+        at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<(), RequestRefusal> {
+        // It may be the request that started the pairing, sent again since.
+        if self.lock().values().any(|p| p.started_by(public_key, signed_nonce)) {
+            return Err(RequestRefusal::Replayed);
+        }
+        self.nonces_lock().check_and_record(&b64(public_key), signed_nonce, at, now)
     }
 
     /// The pairings waiting now, oldest expiry first.
@@ -390,17 +435,12 @@ impl VoiceEndpoints {
             request.body,
             now,
         )?;
-        self.nonces.lock().unwrap_or_else(|p| p.into_inner()).check_and_record(
-            signer,
-            &request.headers.nonce,
-            at,
-            now,
-        )
+        self.nonces_lock().check_and_record(signer, &request.headers.nonce, at, now)
     }
 
     /// Forget an unpaired endpoint: its nonces, its beat and its ring.
     pub fn forget(&self, endpoint_id: &str) {
-        self.nonces.lock().unwrap_or_else(|p| p.into_inner()).forget(endpoint_id);
+        self.nonces_lock().forget(endpoint_id);
         if let Some(mut live) = self.live_lock().remove(endpoint_id) {
             live.ring.clear();
         }
@@ -728,7 +768,7 @@ mod tests {
         let hub = VoiceEndpoints::default();
         let k = ProvenanceSigner::generate();
         let r = request(&k, "board");
-        let (p, hub_nonce) = hub.start(r.clone(), ip(1), now()).unwrap();
+        let (p, hub_nonce) = hub.start(r.clone(), "n", ip(1), now()).unwrap();
         // The endpoint derives the same code from what it sent and was told.
         let code = pairing_code(&r.public_key, &r.endpoint_nonce, &hub_nonce, &p.id);
         let wrong = if code == "000000" { "000001" } else { "000000" };
@@ -748,7 +788,14 @@ mod tests {
             Err(PairingRefusal::AlreadyDecided)
         );
 
-        let (q, _) = hub.start(request(&ProvenanceSigner::generate(), "b2"), ip(1), now()).unwrap();
+        let (q, _) = hub
+            .start(
+                request(&ProvenanceSigner::generate(), "b2"),
+                "n",
+                ip(1),
+                now(),
+            )
+            .unwrap();
         for cancelled in [false, false, true] {
             assert_eq!(
                 hub.check_code(&q.id, "x", now()),
@@ -766,7 +813,14 @@ mod tests {
     #[test]
     fn a_pairing_expires_after_five_minutes() {
         let hub = VoiceEndpoints::default();
-        let (p, _) = hub.start(request(&ProvenanceSigner::generate(), "b"), ip(1), now()).unwrap();
+        let (p, _) = hub
+            .start(
+                request(&ProvenanceSigner::generate(), "b"),
+                "n",
+                ip(1),
+                now(),
+            )
+            .unwrap();
         let later = now() + Duration::minutes(5);
         assert_eq!(
             hub.get(&p.id).unwrap().state_at(later - Duration::seconds(1)),
@@ -787,27 +841,57 @@ mod tests {
     fn five_wait_per_source_address() {
         let hub = VoiceEndpoints::default();
         for _ in 0..MAX_WAITING_PER_SOURCE {
-            hub.start(request(&ProvenanceSigner::generate(), "b"), ip(1), now()).unwrap();
+            hub.start(
+                request(&ProvenanceSigner::generate(), "b"),
+                "n",
+                ip(1),
+                now(),
+            )
+            .unwrap();
         }
         assert_eq!(
-            hub.start(request(&ProvenanceSigner::generate(), "b"), ip(1), now())
-                .unwrap_err(),
+            hub.start(
+                request(&ProvenanceSigner::generate(), "b"),
+                "n",
+                ip(1),
+                now()
+            )
+            .unwrap_err(),
             PairingRefusal::TooManyWaiting
         );
         // Another address is not held back.
-        hub.start(request(&ProvenanceSigner::generate(), "b"), ip(2), now()).unwrap();
+        hub.start(
+            request(&ProvenanceSigner::generate(), "b"),
+            "n",
+            ip(2),
+            now(),
+        )
+        .unwrap();
         assert_eq!(hub.waiting(now()).len(), MAX_WAITING_PER_SOURCE + 1);
         // Once the first five expired, the address may start pairing again;
         // only that new pairing is waiting then.
         let later = now() + Duration::minutes(6);
-        hub.start(request(&ProvenanceSigner::generate(), "b"), ip(1), later).unwrap();
+        hub.start(
+            request(&ProvenanceSigner::generate(), "b"),
+            "n",
+            ip(1),
+            later,
+        )
+        .unwrap();
         assert_eq!(hub.waiting(later).len(), 1);
     }
 
     #[test]
     fn cancel_only_a_waiting_pairing() {
         let hub = VoiceEndpoints::default();
-        let (p, _) = hub.start(request(&ProvenanceSigner::generate(), "b"), ip(1), now()).unwrap();
+        let (p, _) = hub
+            .start(
+                request(&ProvenanceSigner::generate(), "b"),
+                "n",
+                ip(1),
+                now(),
+            )
+            .unwrap();
         hub.cancel(&p.id, now()).unwrap();
         assert_eq!(hub.cancel(&p.id, now()), Err(PairingRefusal::Gone));
         assert_eq!(hub.cancel("pair-none", now()), Err(PairingRefusal::Unknown));

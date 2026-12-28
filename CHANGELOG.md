@@ -93,6 +93,12 @@ view of the same history going forward.
 
 ### Changed
 
+- **A voice endpoint recognises its hub by the hub link it is given.** The
+  link says how the hub's certificate is checked (`#fp=` or `#public`), and
+  an endpoint reaches its hub only that way; the pairing start is signed. An
+  `ah voice endpoint` of an earlier version cannot pair with a hub of this
+  version, and an endpoint paired before must be given the hub's new link
+  once: its key and endpoint id stay. See [Voice Apps](specs/Voice-Apps.md).
 - **A session placed on an enrolled executor is refused when its sandbox
   asks for a restriction that launch does not carry.** A task, session,
   sub-session, branch or continuation placed on an enrolled executor is

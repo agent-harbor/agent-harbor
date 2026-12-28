@@ -13,10 +13,13 @@
 //! then the right one with a room. The endpoint learns it is paired, and the
 //! hub's `voice-endpoints.toml` holds its entry. Then:
 //!
-//! - the paired endpoint's signed status request is answered (`ah voice
-//!   endpoint status`), and a replay of one signed request is refused;
-//! - an unpaired key, signing as the paired endpoint, is refused (negative
-//!   control: the same request signed with the pinned key is answered);
+//! - `ah voice endpoint status` says so, and names the hub's reason when it is
+//!   refused for another than being unpaired;
+//! - `ah voice endpoint pair` with the paired key ends at once with the same
+//!   endpoint id, and asks for no code;
+//! - an unpaired key, asking about the pairing, is refused (negative control:
+//!   the same request signed with the pinned key is answered), and so is a
+//!   replay;
 //! - unpairing revokes at once: the next status request is refused, the
 //!   registry is empty, and the config entry stays.
 //!
@@ -254,19 +257,48 @@ async fn voice_endpoint_pairing_integration() -> Result<()> {
         log.context()
     );
 
-    // An unpaired key signing as the paired endpoint is refused; the pinned
+    // The same id with another key is refused, and that is not "not paired".
+    let copy = tmp.path().join("another-key");
+    std::fs::create_dir(&copy)?;
+    std::fs::copy(
+        endpoint_dir.join("endpoint.json"),
+        copy.join("endpoint.json"),
+    )?;
+    let (ok, text) = endpoint_status(&copy, &mut log)?;
+    ensure!(
+        !ok && text.contains("bad_signature") && !text.contains("not paired"),
+        "status with another key; {}",
+        log.context()
+    );
+
+    // Pairing again with the paired key ends at once, without a code.
+    let again = Command::new(ah_bin())
+        .args(["voice", "endpoint", "pair", "--name", "kitchen-board"])
+        .args(["--hub", &hub.rest_base(), "--state-dir"])
+        .arg(&endpoint_dir)
+        .reliable_output()
+        .context("run ah voice endpoint pair again")?;
+    let text = String::from_utf8_lossy(&again.stdout).into_owned();
+    log.record(format!("pair again -> {} {text}", again.status));
+    ensure!(
+        again.status.success() && text.trim() == format!("Paired as {endpoint_id}."),
+        "a paired key learns its id; {}",
+        log.context()
+    );
+
+    // An unpaired key asking about the pairing is refused; the pinned
     // key's own request is answered (negative control), and its replay is not.
     let path = format!("{PAIRINGS_PATH}/{pairing_id}");
     let stranger = ProvenanceSigner::generate();
     ensure!(
-        signed_get(&hub, &path, &stranger, &endpoint_id).await? == StatusCode::UNAUTHORIZED,
+        signed_get(&hub, &path, &stranger, &pairing_id).await? == StatusCode::UNAUTHORIZED,
         "{}",
         log.context()
     );
     let pinned = ah_voice_endpoint::key::EndpointKey::load_or_create(&endpoint_dir)?;
     let headers = ah_voice_endpoint::request::sign(
         pinned.signer(),
-        &endpoint_id,
+        &pairing_id,
         "GET",
         &path,
         b"",
@@ -328,7 +360,7 @@ async fn voice_endpoint_pairing_integration() -> Result<()> {
         log.context()
     );
     ensure!(
-        signed_get(&hub, &path, pinned.signer(), &endpoint_id).await? == StatusCode::UNAUTHORIZED,
+        signed_get(&hub, &path, pinned.signer(), &pairing_id).await? == StatusCode::UNAUTHORIZED,
         "{}",
         log.context()
     );

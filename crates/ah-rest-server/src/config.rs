@@ -15,7 +15,11 @@ use ah_config_types::starting_point::StartingPointConfig;
 use ah_core::EventStoragePolicy;
 use ah_domain_types::AcpLaunchCommand;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, net::SocketAddr, path::PathBuf};
+use std::{
+    collections::{BTreeMap, HashMap},
+    net::SocketAddr,
+    path::PathBuf,
+};
 
 // =============================================================================
 // Deployment Mode Configuration (Multi-Tenant Support)
@@ -25,7 +29,8 @@ use std::{collections::HashMap, net::SocketAddr, path::PathBuf};
 ///
 /// See specs/Multi-Tenant-Access-Point.status.org and
 /// specs/Proposed-Database-Schema.md for design rationale.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(try_from = "String")]
 pub enum DeploymentMode {
     /// Single-user mode (default for SQLite).
     ///
@@ -46,6 +51,23 @@ pub enum DeploymentMode {
     /// - Requests without valid JWT are rejected with 401 Unauthorized
     /// - Requests with JWT missing org_id claim are rejected with 403 Forbidden
     MultiTenant,
+}
+
+impl TryFrom<String> for DeploymentMode {
+    type Error = String;
+
+    /// Read the `server.deployment_mode` setting. An unknown value is an
+    /// error and never a default: the mode decides who is authenticated and
+    /// how tenants are kept apart.
+    fn try_from(setting: String) -> Result<Self, Self::Error> {
+        match setting.as_str() {
+            "single_user" | "single-user" => Ok(Self::SingleUser),
+            "multi_tenant" | "multi-tenant" => Ok(Self::MultiTenant),
+            _ => Err(format!(
+                "unknown deployment mode `{setting}`: use `single_user` or `multi_tenant`"
+            )),
+        }
+    }
 }
 
 impl DeploymentMode {
@@ -72,6 +94,19 @@ impl DeploymentMode {
     }
 }
 
+/// How a server's [`DeploymentMode`] was decided. [`DeploymentMode`] alone does
+/// not tell a server configured for a single user from one that fell back to
+/// that mode; [`ServerConfig::deployment_mode_is_certain`] does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeploymentModeSource {
+    /// Nobody stated it: it follows from the database, or is the default.
+    #[default]
+    Inferred,
+    /// `server.deployment_mode` states it, or the selection of single-owner
+    /// PostgreSQL does.
+    Stated,
+}
+
 /// Return `true` if `url` is a PostgreSQL connection URL. The real-hosted boot
 /// branch is gated on this: forced RLS is a PostgreSQL-only mechanism, so the
 /// server only serves the DB-backed `platform_router` over the request-role pool
@@ -81,6 +116,12 @@ pub fn is_postgres(url: &str) -> bool {
         || url.starts_with("postgresql://")
         || url.starts_with("postgres:")
         || url.starts_with("postgresql:")
+}
+
+/// Return `true` if `database` names an SQLite database: an `sqlite:` URL, a
+/// plain path, or `:memory:`.
+fn is_sqlite(database: &str) -> bool {
+    database.starts_with("sqlite:") || !database.contains("://")
 }
 
 /// Decode a 32-byte enterprise-SSO KEK from an operator-supplied string (hex or
@@ -685,6 +726,9 @@ pub struct ServerConfig {
     ///
     /// If not explicitly set, auto-detected from database URL.
     pub deployment_mode: DeploymentMode,
+
+    /// How [`Self::deployment_mode`] was decided.
+    pub deployment_mode_source: DeploymentModeSource,
 
     /// Platform feature configuration for commercial/hosted deployments.
     pub platform: PlatformConfig,
@@ -1747,8 +1791,52 @@ impl ServerConfig {
         }
         self.database_path = url.to_string();
         self.deployment_mode = DeploymentMode::SingleUser;
+        self.deployment_mode_source = DeploymentModeSource::Stated;
         self.single_owner_postgres = true;
         Ok(self)
+    }
+
+    /// Set an unstated [`Self::deployment_mode`] to the one the database stands
+    /// for: SQLite a single user, PostgreSQL several tenants. Any other
+    /// database stands for neither, and is refused. `ah-rest-server` calls this
+    /// once it has read its command line and its configuration file, either of
+    /// which may name the database.
+    pub fn settle_deployment_mode(mut self) -> Result<Self, String> {
+        if self.deployment_mode_source == DeploymentModeSource::Stated {
+            return Ok(self);
+        }
+        self.deployment_mode = if is_postgres(&self.database_path) {
+            DeploymentMode::MultiTenant
+        } else if is_sqlite(&self.database_path) {
+            DeploymentMode::SingleUser
+        } else {
+            // Only the scheme: the rest of the URL may hold a password.
+            let scheme = self.database_path.split("://").next().unwrap_or_default();
+            return Err(format!(
+                "server.deployment_mode is not set, and a `{scheme}` database does not settle \
+                 it: set it to `single_user` or `multi_tenant` in the file given with --config"
+            ));
+        };
+        Ok(self)
+    }
+
+    /// Whether the configuration settles [`Self::deployment_mode`]: it is
+    /// stated, or it is the one the database stands for (SQLite a single
+    /// user, PostgreSQL several tenants). `false` for an unstated one beside
+    /// a database that stands for the other mode or for none. A surface that
+    /// only a single-user server may offer asks this as well as the mode.
+    pub fn deployment_mode_is_certain(&self) -> bool {
+        match self.deployment_mode_source {
+            DeploymentModeSource::Stated => true,
+            DeploymentModeSource::Inferred => {
+                let database = self.database_path.as_str();
+                if is_postgres(database) {
+                    self.deployment_mode == DeploymentMode::MultiTenant
+                } else {
+                    self.deployment_mode == DeploymentMode::SingleUser && is_sqlite(database)
+                }
+            }
+        }
     }
 }
 
@@ -1810,6 +1898,7 @@ impl Default for ServerConfig {
             starting_point: None,
             enable_webui: false,
             deployment_mode,
+            deployment_mode_source: DeploymentModeSource::default(),
             platform: PlatformConfig::default(),
             sharing: SharingConfig::default(),
             chat_history_key_storage: ah_local_db::ChatHistoryKeyStorage::default(),
@@ -3016,18 +3105,43 @@ pub struct TomlServerConfig {
     /// Enable CORS
     pub cors: Option<bool>,
 
-    /// Deployment mode: "single_user" or "multi_tenant"
+    /// Deployment mode: "single_user" or "multi_tenant"; any other value is
+    /// refused.
     ///
     /// If not specified, auto-detected from database URL:
     /// - SQLite -> single_user
     /// - PostgreSQL -> multi_tenant
-    pub deployment_mode: Option<String>,
+    pub deployment_mode: Option<DeploymentMode>,
 
     /// Event storage policy: "ahr_only", "sqlite_indexed", or "hybrid"
     pub event_storage_policy: Option<String>,
 
     /// Directory where session recordings are stored
     pub recordings_dir: Option<String>,
+}
+
+/// The keys in the `[server]` section of the TOML text `contents` that
+/// [`TomlServerConfig`] does not have, sorted.
+fn unknown_server_keys(contents: &str) -> Vec<String> {
+    /// Each flattened field takes the keys it knows, in this order, so the map
+    /// is left with those the section's own type does not take
+    /// (<https://serde.rs/attr-flatten.html>).
+    #[derive(Deserialize)]
+    struct Section {
+        #[serde(flatten)]
+        _known: TomlServerConfig,
+        #[serde(flatten)]
+        unknown: BTreeMap<String, serde::de::IgnoredAny>,
+    }
+    #[derive(Deserialize)]
+    struct File {
+        server: Option<Section>,
+    }
+    toml::from_str::<File>(contents)
+        .ok()
+        .and_then(|file| file.server)
+        .map(|section| section.unknown.into_keys().collect())
+        .unwrap_or_default()
 }
 
 /// Environment variable naming a file that holds the shared API key (the file
@@ -3562,6 +3676,17 @@ impl ServerConfig {
                 source: e,
             })?;
 
+        // Not refused: a file written for another version may hold such a key.
+        // But a misspelled setting has no effect, and that must show.
+        let unknown = unknown_server_keys(&contents);
+        if !unknown.is_empty() {
+            tracing::warn!(
+                config_file = %path,
+                "unknown keys in the [server] section, ignored: {}",
+                unknown.join(", ")
+            );
+        }
+
         let mut config = self.merge_toml(&toml_config);
         // The operations registry is validated as a whole, and an invalid one
         // refuses the configuration: registering part of it would grant
@@ -3746,18 +3871,13 @@ impl ServerConfig {
         config.apply_llm_proxy_section(&toml.llm_proxy);
 
         // Merge deployment mode (explicit config overrides auto-detection)
-        if let Some(mode) = &toml.server.deployment_mode {
-            config.deployment_mode = match mode.as_str() {
-                "single_user" | "single-user" => DeploymentMode::SingleUser,
-                "multi_tenant" | "multi-tenant" => DeploymentMode::MultiTenant,
-                _ => {
-                    // If unrecognized, keep auto-detected value
-                    config.deployment_mode
-                }
-            };
+        if let Some(mode) = toml.server.deployment_mode {
+            config.deployment_mode = mode;
+            config.deployment_mode_source = DeploymentModeSource::Stated;
         } else if toml.server.database_path.is_some() {
             // Re-detect deployment mode if database_path changed
             config.deployment_mode = DeploymentMode::from_database_url(&config.database_path);
+            config.deployment_mode_source = DeploymentModeSource::Inferred;
         }
 
         if let Some(issuers) = &toml.auth.jwt_issuers {

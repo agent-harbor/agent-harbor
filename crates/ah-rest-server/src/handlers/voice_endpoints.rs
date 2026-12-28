@@ -8,8 +8,8 @@
 //! ([`is_endpoint_request`]): an unpaired endpoint's `POST .../pairings`,
 //! limited per source address, and an endpoint's `GET .../pairings/{id}`,
 //! signed with the key it named. Every other route is the user's, on a
-//! trusted device. Voice endpoints are a home hub's devices: a multi-tenant
-//! server answers `404` on every route.
+//! trusted device. Voice endpoints are a home hub's devices: a server that is
+//! not clearly configured for a single user answers `404` on every route.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -23,14 +23,14 @@ use ah_voice_endpoint::request::{
 };
 use ah_voice_endpoint::segment::{ChunkError, ChunkPlace, decode_pcm};
 use ah_voice_endpoint::wire::{
-    ConfirmPairing, PairingStarted, PairingState, PairingStatus, StartPairing,
+    AlreadyPaired, ConfirmPairing, PairingStarted, PairingState, PairingStatus, StartPairing,
 };
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, OriginalUri, Path, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -96,11 +96,22 @@ fn error(status: StatusCode, message: impl Into<String>) -> Response {
 }
 
 fn not_served() -> Response {
-    error(StatusCode::NOT_FOUND, "voice endpoints are not served here")
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({
+            "error": "voice endpoints are not served here: this server is not configured as a \
+                      single-user hub (server.deployment_mode)",
+            "code": "voice_endpoints_not_served",
+        })),
+    )
+        .into_response()
 }
 
+/// Whether this server may have more than one user, as far as its
+/// configuration tells. A configuration that leaves it open counts as yes.
 fn hosted(state: &AppState) -> bool {
-    state.config.deployment_mode == DeploymentMode::MultiTenant
+    state.config.deployment_mode != DeploymentMode::SingleUser
+        || !state.config.deployment_mode_is_certain()
 }
 
 fn refusal(r: PairingRefusal) -> Response {
@@ -112,6 +123,7 @@ fn refusal(r: PairingRefusal) -> Response {
         PairingRefusal::Unknown => StatusCode::NOT_FOUND,
         PairingRefusal::Gone => StatusCode::GONE,
         PairingRefusal::AlreadyDecided => StatusCode::CONFLICT,
+        PairingRefusal::Replayed => return unauthorized(RequestRefusal::Replayed),
     };
     let body = match r {
         PairingRefusal::WrongCode { cancelled } => {
@@ -122,8 +134,13 @@ fn refusal(r: PairingRefusal) -> Response {
     (status, Json(body)).into_response()
 }
 
+/// A refused signed request: the reason as a code, and in words.
 fn unauthorized(r: RequestRefusal) -> Response {
-    error(StatusCode::UNAUTHORIZED, r.to_string())
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": r.to_string(), "code": r.code() })),
+    )
+        .into_response()
 }
 
 fn db_error(e: impl std::fmt::Display) -> Response {
@@ -145,6 +162,32 @@ fn signed_headers(headers: &HeaderMap) -> Option<SignedHeaders> {
     })
 }
 
+/// The signature headers, as far as they can be checked without the signer's
+/// key.
+fn checked_headers(
+    headers: &HeaderMap,
+    now: DateTime<Utc>,
+) -> Result<SignedHeaders, RequestRefusal> {
+    let signed = signed_headers(headers).ok_or(RequestRefusal::Malformed)?;
+    signed.check(now)?;
+    Ok(signed)
+}
+
+/// The signature headers of a request that must be signed as `id`, the id in
+/// its path. Refused here is refused before the hub looks anything up, so the
+/// answer says nothing about what it holds.
+fn headers_signed_as(
+    headers: &HeaderMap,
+    id: &str,
+    now: DateTime<Utc>,
+) -> Result<SignedHeaders, RequestRefusal> {
+    let signed = checked_headers(headers, now)?;
+    if signed.endpoint != id {
+        return Err(RequestRefusal::BadSignature);
+    }
+    Ok(signed)
+}
+
 fn path_and_query(uri: &Uri) -> &str {
     uri.path_and_query().map(|pq| pq.as_str()).unwrap_or_else(|| uri.path())
 }
@@ -160,17 +203,27 @@ fn endpoint_json(row: &VoiceEndpointRow) -> Value {
     })
 }
 
-/// `POST /api/v1/voice/endpoints/pairings`: an unpaired endpoint starts
-/// pairing (step 2).
+/// `POST /api/v1/voice/endpoints/pairings`: an endpoint starts pairing (step
+/// 2), signed as the key it sends. A key that is already paired is answered
+/// with its endpoint id, after its signature was checked: whoever only knows
+/// the key learns nothing about it.
 pub async fn start_pairing(
     State(state): State<AppState>,
     peer: Option<ConnectInfo<SocketAddr>>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     if hosted(&state) {
         return not_served();
     }
-    let body: StartPairing = match serde_json::from_slice(&body) {
+    let now = Utc::now();
+    let signed = match checked_headers(&headers, now) {
+        Ok(s) => s,
+        Err(r) => return unauthorized(r),
+    };
+    let start: StartPairing = match serde_json::from_slice(&body) {
         Ok(b) => b,
         Err(e) => {
             return error(
@@ -179,24 +232,59 @@ pub async fn start_pairing(
             );
         }
     };
-    let request = match PairingRequest::parse(&body) {
+    let request = match PairingRequest::parse(&start) {
         Ok(r) => r,
         Err(r) => return refusal(r),
     };
-    match VoiceEndpointStore::for_database(&state.db)
-        .by_key(&ah_voice_endpoint::b64(&request.public_key))
-        .await
-    {
-        Ok(Some(_)) => return error(StatusCode::CONFLICT, "this key is already paired"),
+    let public_key = ah_voice_endpoint::b64(&request.public_key);
+    if signed.endpoint != public_key {
+        return unauthorized(RequestRefusal::BadSignature);
+    }
+    let Ok(key) = ProvenanceVerifier::from_bytes(request.public_key) else {
+        return unauthorized(RequestRefusal::BadSignature);
+    };
+    let at = match ah_voice_endpoint::request::verify(
+        &key,
+        &signed,
+        method.as_str(),
+        path_and_query(&uri),
+        &body,
+        now,
+    ) {
+        Ok(at) => at,
+        Err(r) => return unauthorized(r),
+    };
+    let store = VoiceEndpointStore::for_database(&state.db);
+    match store.by_key(&public_key).await {
+        Ok(Some(row)) => {
+            if let Err(r) =
+                state.voice_endpoints.start_paired(&request.public_key, &signed.nonce, at, now)
+            {
+                return unauthorized(r);
+            }
+            if let Err(e) = store.touch(&row.endpoint_id).await {
+                return db_error(e);
+            }
+            return Json(AlreadyPaired {
+                endpoint_id: row.endpoint_id,
+            })
+            .into_response();
+        }
         Ok(None) => {}
         Err(e) => return db_error(e),
     }
-    // Without a peer address (an in-process router), every request counts
-    // against one unspecified address.
-    let source = peer
-        .map(|ConnectInfo(addr)| addr.ip())
-        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-    match state.voice_endpoints.start(request, source, Utc::now()) {
+    // Behind the hub's own proxy every request has the proxy's address as its
+    // peer, and all devices would share one limit; there the client is the one
+    // that proxy names (WebUI-PRD.md WSIGN-AREQ5). Without a peer address (an
+    // in-process router), every request counts against one unspecified address.
+    let source = crate::webui_session::request_origin(
+        peer.map(|ConnectInfo(addr)| addr.ip()),
+        &headers,
+        &state.ui_auth.web_sessions().config().trusted_proxies,
+    )
+    .client
+    .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    match state.voice_endpoints.start(request, &signed.nonce, source, now) {
         Ok((pairing, hub_nonce)) => (
             StatusCode::CREATED,
             Json(PairingStarted {
@@ -211,8 +299,9 @@ pub async fn start_pairing(
 }
 
 /// `GET /api/v1/voice/endpoints/pairings/{pairingId}`: the endpoint asks
-/// about its pairing, signed with the key it named (step 5). A pairing whose
-/// endpoint was unpaired since is refused like an unknown key.
+/// about its pairing, signed as the pairing with the key it named (step 5),
+/// before and after it is confirmed. A pairing whose endpoint was unpaired
+/// since is refused like an unknown one.
 pub async fn pairing_status(
     State(state): State<AppState>,
     Path(pairing_id): Path<String>,
@@ -225,53 +314,16 @@ pub async fn pairing_status(
     if hosted(&state) {
         return not_served();
     }
-    let Some(signed) = signed_headers(&headers) else {
-        return unauthorized(RequestRefusal::Malformed);
-    };
     let now = Utc::now();
-    // A paired endpoint signs as its endpoint id and is checked against the
-    // registry, so it is answered after the hub forgot the pairing (a
-    // restart, or `DECIDED_KEPT` later), and refused at once when unpaired.
-    if signed.endpoint.starts_with(ENDPOINT_ID_PREFIX) {
-        let store = VoiceEndpointStore::for_database(&state.db);
-        let row = match store.by_id(&signed.endpoint).await {
-            Ok(Some(row)) => row,
-            Ok(None) => return unauthorized(RequestRefusal::Unpaired),
-            Err(e) => return db_error(e),
-        };
-        let Some(key) = ah_voice_endpoint::b64_fixed::<32>(&row.public_key)
-            .and_then(|k| ProvenanceVerifier::from_bytes(k).ok())
-        else {
-            return unauthorized(RequestRefusal::Unpaired);
-        };
-        let endpoint_id = row.endpoint_id.clone();
-        if let Err(r) = state.voice_endpoints.verify_signed(
-            &key,
-            &endpoint_id,
-            &SignedRequest {
-                headers: &signed,
-                method: method.as_str(),
-                path_and_query: path_and_query(&uri),
-                body: b"",
-            },
-            now,
-        ) {
-            return unauthorized(r);
-        }
-        if let Err(e) = store.touch(&endpoint_id).await {
-            return db_error(e);
-        }
-        return Json(PairingStatus {
-            state: PairingState::Paired,
-            endpoint_id: Some(endpoint_id),
-        })
-        .into_response();
-    }
+    let signed = match headers_signed_as(&headers, &pairing_id, now) {
+        Ok(s) => s,
+        Err(r) => return unauthorized(r),
+    };
     let Some(pairing) = state.voice_endpoints.get(&pairing_id) else {
         return unauthorized(RequestRefusal::Unpaired);
     };
     let Ok(key) = ProvenanceVerifier::from_bytes(pairing.public_key) else {
-        return unauthorized(RequestRefusal::Unpaired);
+        return db_error("a pairing's key cannot be read");
     };
     if let Err(r) = state.voice_endpoints.verify_signed(
         &key,
@@ -456,12 +508,8 @@ async fn paired_endpoint(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<VoiceEndpointRow, Response> {
-    let Some(signed) = signed_headers(headers) else {
-        return Err(unauthorized(RequestRefusal::Malformed));
-    };
-    if signed.endpoint != endpoint_id || !endpoint_id.starts_with(ENDPOINT_ID_PREFIX) {
-        return Err(unauthorized(RequestRefusal::BadSignature));
-    }
+    let now = Utc::now();
+    let signed = headers_signed_as(headers, endpoint_id, now).map_err(unauthorized)?;
     let store = VoiceEndpointStore::for_database(&state.db);
     let row = match store.by_id(endpoint_id).await {
         Ok(Some(row)) => row,
@@ -471,7 +519,8 @@ async fn paired_endpoint(
     let Some(key) = ah_voice_endpoint::b64_fixed::<32>(&row.public_key)
         .and_then(|k| ProvenanceVerifier::from_bytes(k).ok())
     else {
-        return Err(unauthorized(RequestRefusal::Unpaired));
+        // The hub's fault, not the endpoint's: it must not pair again.
+        return Err(db_error("an endpoint's pinned key cannot be read"));
     };
     state
         .voice_endpoints
@@ -484,7 +533,7 @@ async fn paired_endpoint(
                 path_and_query: path_and_query(uri),
                 body,
             },
-            Utc::now(),
+            now,
         )
         .map_err(unauthorized)?;
     store.touch(endpoint_id).await.map_err(db_error)?;

@@ -522,6 +522,11 @@ device paired again keeps its settings. The registry lists every endpoint with i
 room, surface, when it was paired and when it was last seen; the room can be changed there.
 _Approved 2026-12-12 by ZK (VA-I1 pairing and signed requests)._
 
+**Which hubs.** _Proposed 2026-12-25, pending approval._ Only a hub configured for a single user
+serves the voice endpoint routes. Any other server answers `404` on every one of them, and so does a
+server whose configuration does not settle which of the two it is: one with no `deployment_mode`
+beside a database other than SQLite.
+
 ### Health
 
 _Approved 2026-11-27 by ZK, with the outage grouping and the deaf window (voice-apps q5)._ An
