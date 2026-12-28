@@ -3841,10 +3841,9 @@ fn should_timeout(cmd: &Command, elapsed: Duration, config: &TimeoutConfig) -> T
         };
     }
 
-    // PRIORITY 3: Extend deadline if making genuine forward progress
-    if assessment.forward_progress_score > config.progress_threshold
-        && elapsed < config.max_extended_timeout
-    {
+    // PRIORITY 3: Extend deadline if making genuine forward progress,
+    // however often it was extended before (AAH-AREQ3)
+    if assessment.forward_progress_score > config.progress_threshold {
         return TimeoutDecision::Extend {
             reason: assessment.dominant_activity,
             new_deadline: Instant::now() + config.extension_increment,
