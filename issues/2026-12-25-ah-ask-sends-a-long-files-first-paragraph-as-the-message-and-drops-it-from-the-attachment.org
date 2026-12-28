@@ -1,0 +1,62 @@
+#+TITLE: =ah ask= sends a long file's first paragraph as the chat message and drops it from the attachment
+
+* Issue
+  :PROPERTIES:
+  :status: open (awaiting decision)
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 715daf468d
+  :area: electron-app/src/main/browser-automation/adapters/chatgpt/index.ts (ChatGptAdapter.submitPrompt)
+  :kind: design
+  :severity: low
+  :source: ah spec refine field test 2026-10-20, re-tested 2026-12-25
+  :END:
+
+* Observed
+
+  =ChatGptAdapter.submitPrompt= against the repository's own ChatGPT page fixture
+  (=interactiveChatPage=). The case is an 18,621-character prompt that starts with
+  a heading; the control is the same text with a question after =---=:
+
+  #+begin_example
+  case: file alone, first line a heading
+    message sent: "# Title of the file"      attached: 18600 of 18621 characters
+  control: file + trailing question
+    message sent: "Is this design sound?"    attached: the whole file, 18621 characters
+  #+end_example
+
+  Over 12,000 characters (=LARGE_PROMPT_PASTE_THRESHOLD=), text before the first
+  blank line is taken as the instruction when it has 500 characters or fewer. A
+  document's title passes that test. The model then receives a heading as its
+  whole instruction, and the attachment has lost its title. The default message
+  ("Please review the attached content thoroughly ...") is not used in this case. It is
+  used only when there is no blank line, the first paragraph is over 500 characters,
+  or the rest is 12,000 characters or fewer.
+
+* Expected
+
+  Not specified. Proposed: the attachment always holds the whole input, and a
+  first paragraph that is a Markdown heading is never used as the message.
+
+* Evidence
+
+  Run on Linux on 2026-12-25: the adapter at 715daf468d, bundled with esbuild and
+  driven through Playwright in Chromium 155. No live service was contacted.
+  Reproduce it by opening =interactiveChatPage= as =chatgpt-submit-flow.test.ts= does,
+  submitting the prompt, and reading =window.__sent=. Outside Electron, set
+  =AH_AUTOMATION_CHROMIUM_VERSION_OVERRIDE=.
+
+  Read, not run: =GeminiAdapter.submitPrompt= takes a first paragraph of up to 1,000
+  characters and has no rule for a trailing question. There, =-f file "question"=
+  would send the file's first paragraph and leave the question in the attachment.
+
+* Suggested direction
+
+  Keep the leading-paragraph rule for callers that join an instruction and a body,
+  but skip it when the paragraph starts with =#=, and attach the full prompt in
+  every case. Passing the instruction and the file separately from the CLI would
+  remove the guess, at the cost of a protocol change.
+
+* Related
+
+  - =issues/2026-12-10-ah-ask-joins-prompt-file-and-question-instead-of-taking-the-first-input.org=
+  - =issues/2026-12-25-the-chatgpt-answer-reader-can-return-the-users-prompt-or-a-status-line-as-the-answer.org=

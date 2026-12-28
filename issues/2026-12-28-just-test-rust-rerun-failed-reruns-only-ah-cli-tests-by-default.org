@@ -1,0 +1,77 @@
+#+TITLE: =just test-rust-rerun-failed= reruns only =ah-cli= tests unless it is given a package selection
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-28
+  :observed_in: agent-harbor @ c7059e7805
+  :area: Justfile (test-rust-rerun-failed), scripts/parse-test-results.py (cmd_rerun_filter)
+  :kind: divergence
+  :severity: medium
+  :source: reading the recipe while reviewing a change to test-rust
+  :END:
+
+* Observed
+
+  Read, not run.
+
+  The first leg of =just test-rust= tests this workspace (=cargo nextest run --workspace=,
+  less the platform's excludes). =test-rust-rerun-failed= builds a filter from the failed
+  tests of the last nextest run in this workspace, for example ~package(=ah-core) & test(=some_test)~, and passes it to
+  =cargo nextest run ... --profile single -E '<filter>'= with no =--workspace= and no
+  =-p=. The root =Cargo.toml= sets ~default-members = ["crates/ah-cli"]~, so Cargo
+  builds only =ah-cli=, and the filter can select only from its tests:
+
+  | Failed in the last run     | What the rerun does                                            |
+  |----------------------------+----------------------------------------------------------------|
+  | only =ah-cli= tests        | reruns them                                                    |
+  | =ah-cli= and other crates  | reruns the =ah-cli= tests only, and passes if those pass       |
+  | only other crates          | selects no test; nextest's default is then to fail with exit 4 |
+
+  In the second row nothing in the exit code says that failures were left out.
+
+* Expected
+
+  docs/contributors/how-to-run-all-test-suites-to-fix-issues.md lists the command as
+  "re-run only what failed last time". Every failed test of this workspace is rerun,
+  whatever its crate.
+
+* Evidence
+
+  Inferred from reading at c7059e7805; nothing was run. A second reader checked this record
+  against the code. The table stood; the reader corrected the status, the source of the
+  filter and the description of =just test-rust=.
+
+  - =Justfile=, =test-rust-rerun-failed=: the =cargo nextest run= line has no package
+    selection. =Cargo.toml=: =default-members=.
+  - The comment above =test-durable-ha-pg= in the same =Justfile= records this effect,
+    measured in CI for another recipe: a bare =cargo nextest run -E <filter>= builds the
+    default members and only then filters, so its =ah-local-db= tests never ran.
+  - The behaviour for an empty selection is from the help text of cargo-nextest 0.9.143
+    (=--no-tests=, default =auto=).
+
+* Suggested direction
+
+  Pass =--workspace= with the excludes =test-rust= uses, or one =-p= for each package named
+  in the filter, which builds less. A caller can already add =--workspace= as an extra
+  argument. The regression test is a report with one failure in =ah-cli= and one in
+  another crate: the recipe's =cargo= arguments must select both packages.
+
+* Related
+
+  - =issues/2026-11-27-test-rust-package-focused-does-not-list-the-tests-that-passed-so-a-binary-that-ran-no-tests-looks-like-one-that-passed.org=:
+    another test command whose green result can hide that tests did not run.
+
+* Confirmation
+
+  Not yet confirmed. The recipe to drive is =just test-rust-rerun-failed=, in agent-harbor.
+
+  - Input: a nextest report for this workspace (=target/nextest/default/junit.xml=) with two
+    failed tests, one in =ah-cli= and one in another crate that builds quickly.
+  - Run the recipe without arguments. The defect shows when nextest's run lists only =ah-cli=
+    binaries and the other crate's test is not run, and the exit code is 0 if the =ah-cli=
+    test passes.
+  - Control: the same report with =just test-rust-rerun-failed --workspace= runs both tests.
+  - A cheaper regression test needs no build: =scripts/test_just_variadic_args.py= already
+    drives this recipe with a stand-in =cargo= that records its arguments. It would assert
+    that they select both packages.
