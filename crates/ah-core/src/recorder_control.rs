@@ -249,6 +249,59 @@ mod tests {
         assert!(!format!("{owner:?}").contains(&hex::encode(owner.as_bytes())));
     }
 
+    /// A connection that a process under a Seatbelt profile left to its child
+    /// before it exited may neither register as a recorder nor steer; an
+    /// ordinary client may (the control).
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_connection_left_to_a_sandboxed_child_is_refused() {
+        let (ordinary, _client, _server) = own_process_peer().await;
+        assert!(
+            authorize_steering(&ordinary).is_ok(),
+            "an ordinary client must be admitted"
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("follower.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        let mut left =
+            ah_ipc::peer::seatbelt_peer::spawn_and_leave_to_child(&path).expect("spawn the peer");
+        let (server, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(30), listener.accept())
+                .await
+                .expect("the peer connects within 30s")
+                .expect("accept");
+        let peer = PeerProcess::of_unix_stream(&server);
+        assert_eq!(peer.pid(), Some(left.connector_pid() as i32));
+        assert!(left.wait_connector().expect("the connector exits"));
+        // A peek that does not wait: EAGAIN while the child holds the
+        // connection, 0 once it is closed.
+        let mut byte = [0u8; 1];
+        // SAFETY: `byte` is valid for a write of one byte; the descriptor is
+        // the stream's for the duration of the call.
+        let read = unsafe {
+            libc::recv(
+                std::os::fd::AsRawFd::as_raw_fd(&server),
+                byte.as_mut_ptr().cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        assert!(
+            read == -1 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock,
+            "the child must still hold the connection"
+        );
+        assert!(
+            authorize_steering(&peer).is_err(),
+            "a connection left to a sandboxed child must not steer"
+        );
+        let capability = RecorderControlCapability::mint();
+        assert!(
+            authorize(&peer, "ses-a", capability.as_bytes()).is_err(),
+            "a connection left to a sandboxed child must not register as a recorder"
+        );
+    }
+
     /// The process shape of every Linux sandbox: a new user and PID
     /// namespace. It is refused whatever capability it presents.
     #[cfg(target_os = "linux")]

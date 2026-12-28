@@ -1625,6 +1625,9 @@ A recorder's follower socket (the session socket, `AH_CMDTRACE_SESSION_SOCKET`)
 applies the first rule to steering: `InjectInput`, `Signal`, `PtyResize` and
 `DeliverQuestionAnswer` are obeyed only from a connection the kernel attests
 unsandboxed; a sandboxed connection may follow the output and nothing more.
+On macOS the kernel answers for the last process that used the peer's end of
+a connection, so Agent Harbor's clients open these sockets close-on-exec and
+never pass a connection on to another process.
 
 The recorder attests a connection when it accepts it, and on macOS the kernel
 reports a peer's pid only while the peer is connected (`LOCAL_PEEREPID` fails

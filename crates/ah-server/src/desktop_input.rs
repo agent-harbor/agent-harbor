@@ -1268,6 +1268,28 @@ mod tests {
         }
     }
 
+    /// A caller the kernel cannot attest is not admitted, not even as an
+    /// agent: Unknown is not Sandboxed. On macOS a peer that has ended is
+    /// Unknown, and its pid may already be another process's. The control:
+    /// the same facts with Sandboxed are an agent.
+    #[test]
+    fn a_caller_that_cannot_be_attested_is_not_admitted_as_an_agent() {
+        let mut facts = sandboxed_agent();
+        assert_eq!(
+            classify(&facts),
+            Ok(Caller::Agent),
+            "a sandboxed caller is an agent"
+        );
+        facts.sandbox = SandboxAttestation::Unknown("the kernel cannot say".to_string());
+        assert!(
+            matches!(
+                classify(&facts),
+                Err(refusal) if refusal.message.starts_with("the caller could not be attested")
+            ),
+            "a caller that cannot be attested must be refused as such"
+        );
+    }
+
     fn click() -> DesktopOp {
         DesktopOp::Click {
             x: 1.0,

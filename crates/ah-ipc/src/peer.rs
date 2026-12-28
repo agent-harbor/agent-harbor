@@ -312,6 +312,62 @@ impl PeerProcess {
         }
     }
 
+    /// Whether the process that uses the peer's end of `socket` now is the
+    /// one this account was read for: `Err`, with the reason, when it is
+    /// not or the kernel cannot say. A server reads the account at accept and
+    /// asks this again with each request that needs the peer to be
+    /// unsandboxed, so that a connection that another process took over
+    /// since (a child it was left to) does not carry the first one's
+    /// attestation.
+    ///
+    /// On macOS the kernel makes the audit token when it is read, for the
+    /// last process that used the peer's end: the token read again must name
+    /// the same pid and pid version, and `LOCAL_PEERPID` the same pid. On
+    /// Linux the kernel's account of a peer is the connecting process's and
+    /// does not change, so there is nothing to compare; elsewhere neither.
+    /// `socket` must be the connection this account was read from.
+    #[cfg(unix)]
+    pub fn still_the_same_peer_on(
+        &self,
+        socket: std::os::fd::BorrowedFd<'_>,
+    ) -> Result<(), String> {
+        match &self.inner {
+            Inner::Unknown => Err("the connection carries no kernel peer credentials".to_string()),
+            #[cfg(target_os = "macos")]
+            Inner::Unix { audit_token, .. } => {
+                use std::os::fd::AsRawFd as _;
+                let Some(then) = audit_token else {
+                    return Err("the peer's audit token was unknown at accept".to_string());
+                };
+                let fd = socket.as_raw_fd();
+                let now = crate::codesign::macos::peer_audit_token(fd);
+                let pid_now = unix_peer_credentials(fd).and_then(|(_, pid)| pid);
+                match now {
+                    Some(now)
+                        if now[5] == then[5]
+                            && now[7] == then[7]
+                            && pid_now == Some(then[5] as i32) =>
+                    {
+                        Ok(())
+                    }
+                    Some(now) => Err(format!(
+                        "another process uses the connection now: pid {} (version {}), not pid \
+                         {} (version {}) as at accept",
+                        now[5], now[7], then[5], then[7]
+                    )),
+                    None => Err(
+                        "the kernel no longer names a process that uses the connection".to_string(),
+                    ),
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            Inner::Unix { .. } => {
+                let _ = socket;
+                Ok(())
+            }
+        }
+    }
+
     /// Whether the peer runs outside every sandbox. See the module
     /// documentation for what that is measured by on each platform.
     pub fn sandbox_attestation(&self) -> SandboxAttestation {
@@ -598,10 +654,21 @@ mod macos {
     pub(super) fn sandbox_check_by_audit_token() -> Option<SandboxCheckByAuditToken> {
         static ADDRESS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
         let address = *ADDRESS.get_or_init(|| {
-            // SAFETY: RTLD_DEFAULT and a NUL-terminated name.
-            let symbol = unsafe {
-                libc::dlsym(libc::RTLD_DEFAULT, c"sandbox_check_by_audit_token".as_ptr())
+            // Asked of libsystem_sandbox itself, never of the first library
+            // that happens to export the name. libSystem has loaded it in
+            // every process, so RTLD_NOLOAD finds it and loads nothing.
+            // SAFETY: a NUL-terminated path; the handle is never closed.
+            let handle = unsafe {
+                libc::dlopen(
+                    c"/usr/lib/system/libsystem_sandbox.dylib".as_ptr(),
+                    libc::RTLD_LAZY | libc::RTLD_LOCAL | libc::RTLD_NOLOAD,
+                )
             };
+            if handle.is_null() {
+                return None;
+            }
+            // SAFETY: a handle dlopen returned and a NUL-terminated name.
+            let symbol = unsafe { libc::dlsym(handle, c"sandbox_check_by_audit_token".as_ptr()) };
             (!symbol.is_null()).then_some(symbol as usize)
         });
         // SAFETY: the function libsystem_sandbox exports under that name has
@@ -626,9 +693,20 @@ mod macos {
     pub(super) fn proc_pidpath_audittoken() -> Option<ProcPidpathAudittoken> {
         static ADDRESS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
         let address = *ADDRESS.get_or_init(|| {
-            // SAFETY: RTLD_DEFAULT and a NUL-terminated name.
-            let symbol =
-                unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"proc_pidpath_audittoken".as_ptr()) };
+            // Asked of libsystem_kernel itself, which exports it, as the
+            // other function is asked of libsystem_sandbox.
+            // SAFETY: a NUL-terminated path; the handle is never closed.
+            let handle = unsafe {
+                libc::dlopen(
+                    c"/usr/lib/system/libsystem_kernel.dylib".as_ptr(),
+                    libc::RTLD_LAZY | libc::RTLD_LOCAL | libc::RTLD_NOLOAD,
+                )
+            };
+            if handle.is_null() {
+                return None;
+            }
+            // SAFETY: a handle dlopen returned and a NUL-terminated name.
+            let symbol = unsafe { libc::dlsym(handle, c"proc_pidpath_audittoken".as_ptr()) };
             (!symbol.is_null()).then_some(symbol as usize)
         });
         // SAFETY: the function libproc exports under that name has this
@@ -1133,6 +1211,45 @@ pub mod seatbelt_peer {
         });
         Ok(SeatbeltPeer { child: Some(child) })
     }
+
+    /// A connection that a process under [`PROFILE`] made and left to its
+    /// child ([`spawn_and_leave_to_child`]).
+    pub struct LeftConnection {
+        connector: Child,
+    }
+
+    impl LeftConnection {
+        /// The pid of the process that connected.
+        pub fn connector_pid(&self) -> u32 {
+            self.connector.id()
+        }
+
+        /// Wait for the process that connected to exit; whether it exited
+        /// with status 0. Its child keeps the connection open for ten
+        /// seconds.
+        pub fn wait_connector(&mut self) -> io::Result<bool> {
+            Ok(self.connector.wait()?.success())
+        }
+    }
+
+    /// Connect to `socket` from a process under [`PROFILE`] that hands the
+    /// connection to its child and exits: `zsh` connects on descriptor 3
+    /// with its `zsocket` builtin, starts `sleep`, which inherits the
+    /// descriptor, and exits. The connection stays open while its connector
+    /// is gone, which is what a check of the process that connected has to
+    /// refuse.
+    pub fn spawn_and_leave_to_child(socket: &Path) -> io::Result<LeftConnection> {
+        let connector = Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", PROFILE, "/bin/zsh", "-c"])
+            .arg("zmodload zsh/net/socket && zsocket -d 3 \"$1\" && { /bin/sleep 10 & } && exit 0")
+            .arg("zsh")
+            .arg(socket)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(LeftConnection { connector })
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -1480,6 +1597,77 @@ mod macos_audit_token_tests {
         );
     }
 
+    /// (7) A connection that another process used after the account was
+    /// read is refused on its next request, and the first process's use of
+    /// it is not: zsh, outside every profile, connects and writes `a`; a
+    /// subshell it starts writes `b` a second later. The script ends with a
+    /// builtin, so zsh does not replace itself with its last command (an
+    /// exec would give the connecting process a new pid version). The
+    /// refusal must name the subshell, not the connecting process, and the
+    /// connecting process must still be attested unsandboxed then.
+    #[tokio::test]
+    async fn a_connection_another_process_took_over_is_refused_on_its_next_request() {
+        use std::os::fd::AsFd as _;
+        use tokio::io::AsyncReadExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("peer.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        let mut connector = std::process::Command::new("/bin/zsh")
+            .arg("-c")
+            .arg(
+                "zmodload zsh/net/socket; zsocket -d 3 \"$1\" || exit 1; print -n a >&3; \
+                 { /bin/sleep 1; print -n b >&3; /bin/sleep 5 } & /bin/sleep 10; :",
+            )
+            .arg("zsh")
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn zsh");
+        let mut server = accept(&listener).await;
+        let mut byte = [0u8; 1];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            server.read_exact(&mut byte),
+        )
+        .await
+        .expect("the first byte within 10s")
+        .expect("read the first byte");
+        assert_eq!(&byte, b"a");
+        let peer = PeerProcess::of_unix_stream(&server);
+        assert_eq!(peer.pid(), Some(connector.id() as i32));
+        assert_eq!(
+            peer.still_the_same_peer_on(server.as_fd()),
+            Ok(()),
+            "the process the account was read for must pass"
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            server.read_exact(&mut byte),
+        )
+        .await
+        .expect("the second byte within 10s")
+        .expect("read the second byte");
+        assert_eq!(&byte, b"b");
+        let taken_over = peer.still_the_same_peer_on(server.as_fd());
+        let connector_now = peer.sandbox_attestation();
+        let connector_pid = connector.id();
+        let _ = connector.kill();
+        let _ = connector.wait();
+        assert_eq!(
+            connector_now,
+            SandboxAttestation::Unsandboxed,
+            "the connecting process still runs outside every sandbox"
+        );
+        assert!(
+            taken_over.as_ref().is_err_and(|reason| reason
+                .starts_with("another process uses the connection now")
+                && !reason.contains(&format!("now: pid {connector_pid} "))),
+            "a connection another process took over must be refused on its next request, naming that process: {taken_over:?}"
+        );
+    }
+
     /// (4) A process under a Seatbelt profile connects, hands the connection
     /// to its child and exits: the connection, still open, is refused.
     #[tokio::test]
@@ -1559,6 +1747,95 @@ mod macos_audit_token_tests {
             ),
             "without the system function a peer must be refused"
         );
+    }
+}
+
+/// The client's side: a client trusts a listener only when the kernel says
+/// the process that listens runs outside every sandbox
+/// ([`PeerProcess::trusted_listener`], [`crate::connect_trusted`]).
+#[cfg(all(test, target_os = "macos"))]
+mod macos_trusted_listener_tests {
+    /// Wait up to ten seconds for `path` to exist.
+    async fn appears(path: &std::path::Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !path.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{} appears",
+                path.display()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A listener in zsh (`zsocket -l` on descriptor 3), followed by `then`.
+    fn zsh_listener(sandboxed: bool, path: &std::path::Path, then: &str) -> std::process::Child {
+        let script = format!("zmodload zsh/net/socket && zsocket -l -d 3 \"$1\" && {then}");
+        let mut command = if sandboxed {
+            let mut command = std::process::Command::new("/usr/bin/sandbox-exec");
+            command.args(["-p", "(version 1)(allow default)", "/bin/zsh"]);
+            command
+        } else {
+            std::process::Command::new("/bin/zsh")
+        };
+        command
+            .arg("-c")
+            .arg(script)
+            .arg("zsh")
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn zsh")
+    }
+
+    /// (L1) An ordinary client trusts its own listener outside every sandbox.
+    #[tokio::test]
+    async fn a_client_trusts_a_listener_outside_every_sandbox() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon.sock");
+        let _listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        crate::connect_trusted(&path)
+            .await
+            .expect("an ordinary client must trust its own listener");
+    }
+
+    /// (L2) A listener that a process under a Seatbelt profile made and left
+    /// to its child before it exited is not trusted.
+    #[tokio::test]
+    async fn a_listener_left_to_a_sandboxed_child_is_not_trusted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon.sock");
+        let mut maker = zsh_listener(true, &path, "{ /bin/sleep 10 & } && exit 0");
+        appears(&path).await;
+        assert!(maker.wait().expect("the listener's maker exits").success());
+        let refused = crate::connect_trusted(&path)
+            .await
+            .err()
+            .expect("a listener left to a sandboxed child must not be trusted");
+        assert_eq!(
+            refused.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{refused}"
+        );
+    }
+
+    /// (L3) A listener whose process has replaced its program in place (the
+    /// daemon's in-place hand-over keeps its listening sockets across an
+    /// exec) is still trusted.
+    #[tokio::test]
+    async fn a_listener_kept_across_an_exec_is_still_trusted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon.sock");
+        let mut listener = zsh_listener(false, &path, "exec /bin/sleep 10");
+        appears(&path).await;
+        // Give zsh the time to reach its exec.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let trusted = crate::connect_trusted(&path).await;
+        let _ = listener.kill();
+        let _ = listener.wait();
+        trusted.expect("a listener kept across an exec must still be trusted");
     }
 }
 
