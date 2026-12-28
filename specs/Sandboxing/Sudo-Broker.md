@@ -276,6 +276,10 @@ The engine yields a `SudoDecision` mapped onto the shared `Decision` /
 `Project`/`Organization` scopes are accepted by the type but initially surface
 only `Session` and `User` in the UI.
 
+Which of these decisions count depends on the computer's approval level
+([Approval Strength](Approval-Strength.md#sudo-broker); approval: pending): at
+`standard` all of them, at `os-prompt` and `strict` no `AllowPersist`.
+
 ### Audit log [status:proposed]
 
 Every invocation (allowed, denied, or escalated) is appended to the session
