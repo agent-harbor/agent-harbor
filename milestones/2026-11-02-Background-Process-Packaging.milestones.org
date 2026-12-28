@@ -2038,12 +2038,13 @@
           RETIRED; agent-harbor/homebrew-tap deletes Formula/agent-harbor.rb.
           In-repo part and the probe's RETIRED status done (0749064095a); the
           tap change is open (decision H1, asked 2026-11-23).
-    - [ ] Hot-upgrade stance: /usr/bin/agent-harbor-gui maps to "Stable
+    - [X] Hot-upgrade stance: /usr/bin/agent-harbor-gui maps to "Stable
           launchers and current pointers" and the icons to "Shell completions,
-          desktop entries, URL handlers" (e8c20aeecf4); the AppArmor profile
-          needs its own stance row in specs/Packaging.md, awaiting the
-          operator, and verify_hot_upgrade_component_stance_is_complete fails
-          on it until then.
+          desktop entries, URL handlers" (e8c20aeecf4). The AppArmor profile
+          has its own stance row in specs/Packaging.md, approved as proposed
+          by Zahary Karadjov on 2026-11-25 (S1)
+          and added in 612ec03c1dd; verify_hot_upgrade_component_stance_is_complete
+          passes with it (Verification, S1).
     - [X] Size follow-ups (approved with the milestone):
           - the Electron tree's copy of the CLI in the nFPM package
             (resources/cli/{ah,llm-api-proxy,ah-fs-snapshots-daemon}) becomes a
@@ -2066,17 +2067,29 @@
           ah-portable-release (no debug artifact: the spec asks for none, and
           ah-musl-release rebuilds the unstripped binary); release.yml runs
           check_nfpm_packages.py --stripped-ah.
-    - [ ] Specs as approved; docs (Migration-Guide-Lightweight-Packages.md,
+    - [X] Specs as approved; docs (Migration-Guide-Lightweight-Packages.md,
           Installing-And-Upgrading.md, Ask-Expert-Command.md,
           Release-Checklist.md, install/README.md); the collect-size and
           repo-script header comments.
-    - [ ] Issues:
+          Done: the spec (98d4b98b8e0); the migration and installation guides
+          and the repository-script headers (c8e52f68ce3); Release-Checklist.md,
+          Ask-Expert-Command.md, install/README.md and collect-size-metrics.sh
+          name no retired package or size. The last size claims, in the
+          Justfile's "Linux Package Bundling" header and release.yml's
+          build-linux comments, now point to specs/Packaging.md, together with
+          the lightweight-size issue's resolution.
+    - [X] Issues:
           - G1 resolved;
           - the lightweight-size issue resolved;
           - new: the hard chromium dependency resolves to the snap transitional
             package on Ubuntu 24.04 (filed:
-            issues/2026-11-23-the-agent-harbor-package-hard-depends-on-chromium-which-on-ubuntu-24-04-is-the-snap-transitional-package.org);
-          - new: the nFPM package's missing icon and desktop integration.
+            issues/2026-11-23-the-agent-harbor-package-hard-depends-on-chromium-which-on-ubuntu-24-04-is-the-snap-transitional-package.org),
+            resolved by H3 (a) (612ec03c1dd);
+          - new: the nFPM package's missing icon and desktop integration. It
+            was fixed by the desktop-integration deliverables above
+            (ff3591e68b2) before an issue was filed, so none was; the
+            Verification entry "the nFPM agent-harbor GUI installs and starts"
+            records its failing-first evidence.
 
 *** Spec Changes
     - spec: specs/Packaging.md
