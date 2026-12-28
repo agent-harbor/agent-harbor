@@ -1028,10 +1028,13 @@ show` says so on the line above the content, for the same reason
   exactly the record that was confirmed. _Design choice, 2026-12-21._ ☐ Not yet
   built: the example shows today's command, which looks the name up in the reader's
   own repository.
-- **`correlation_id` is the artifact, never the occasion.** Two sessions
-  confirming the same issue, or one session confirming it on every pass, is one
+- **`correlation_id` is the confirming session and the artifact, never the
+  occasion** (☐ the session). One session confirming an issue on every pass is one
   line: the entry refreshes in place and keeps its id, so an attached reader is
-  told once. Keying by the occasion is how a 32-minute review once delivered
+  told once. Two sessions are two lines, because the same file name in two
+  repositories or branches can be two different records, and each line's `follow_up`
+  reads its own copy. The example shows today's identity, without the session.
+  _Design choice, 2026-12-21._ Keying by the occasion is how a 32-minute review once delivered
   seventeen `session.slow` lines for a single unchanged condition.
 - **A withdrawal is the same check read backwards.** `ah agent issue withdrawn`
   is admitted exactly when the substrate can no longer see the artifact — closing
@@ -1039,7 +1042,8 @@ show` says so on the line above the content, for the same reason
   ([Recording-Issues](../ah-lib/guides/Recording-Issues.md)) — and it retracts
   through the queue's ordinary mechanism, so a supervisor that already drained
   the confirmation and advanced its cursor is told by a new event carrying
-  `supersedes`. A session cannot retract a finding that is still recorded, which
+  `supersedes`. It retracts the line of the session it is made for, its own by
+  default (☐). A session cannot retract a finding that is still recorded, which
   would hide a live defect from the one reader that cannot poll for it.
 
 Whose queue it lands in is not a question this kind answers for itself: it is
@@ -1092,7 +1096,7 @@ remove. So a `milestones/*.org` file carrying a non-empty `:executive_summary:` 
 admissible artifact for `issue.confirmed`, with the two constraints that answer the
 spam objection directly:
 
-- the `correlation_id` is the **file**, so an agent that reports after every edit
+- the `correlation_id` is the session and the **file** (☐ the session), so an agent that reports after every edit
   costs its parent one line, refreshed in place at its original id. An attached reader
   is told once however constantly the field changes, which is exactly the property the
   earlier wording was protecting;

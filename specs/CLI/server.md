@@ -2173,8 +2173,13 @@ OUTPUT
   `retracted event <n> in session <recipient> as event <m> <route>` when a confirmation was
   standing, and `no standing issue.confirmed for <artifact> in session <recipient>, so
   nothing was retracted` when none was — so running it twice is safe and the second run
-  says what it found rather than claiming a retraction. There is no `--session`: the
-  retraction is keyed by the artifact, not by who is withdrawing it.
+  says what it found rather than claiming a retraction.
+
+  NOT IMPLEMENTED: `--session <ID>` (the session whose confirmation is retracted; defaults to
+  `AH_SESSION_ID`). A confirmation's identity will include its session, so a supervisor that
+  closed the issue names the session that confirmed it. When the named session has no standing
+  confirmation of the artifact, the output lists the sessions that have one. Until then the
+  retraction is keyed by the artifact alone.
 ```
 
 #### ah agent issue show
