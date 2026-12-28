@@ -43,7 +43,8 @@
 //!   a default of 8192 and a 197438-byte frame. The second half is what bites
 //!   on a platform whose default is already large (Linux's
 //!   `net.core.wmem_max` is 212992 bytes by default, which a 192 KB frame
-//!   fits).
+//!   fits). Observed on Linux with `wmem_max` raised to 4194304: 2097152
+//!   bytes (Linux doubles the request), against a default of 212992.
 //! - [`a_full_environment_start_does_not_wait_for_a_stalled_recorder`] proves
 //!   the consequence end to end, and without a wall-clock threshold: the
 //!   recorder answers the handshake and then reads nothing for
@@ -76,10 +77,14 @@ use ah_command_trace_proto::{CommandStart, HandshakeResponse, Response, encode_s
 const HELPER_ENV: &str = "AH_TEST_SENDBUF_HELPER";
 /// Where the helper writes what it observed.
 const REPORT_ENV: &str = "AH_TEST_SENDBUF_REPORT";
-/// Carries the padding that makes the helper's environment as large as a
-/// development shell's, so the `CommandStart` the shim self-reports is the
-/// size the issue is about.
-const PADDING_ENV: &str = "AH_TEST_SENDBUF_PADDING";
+/// The variables `<prefix><n>` carry the padding that makes the helper's
+/// environment as large as a development shell's, so the `CommandStart` the
+/// shim self-reports is the size the issue is about.
+const PADDING_ENV_PREFIX: &str = "AH_TEST_SENDBUF_PADDING_";
+/// Over how many variables the padding is spread. Linux refuses an exec with
+/// one environment string over 32 pages (`MAX_ARG_STRLEN`, execve(2)): 128 KiB
+/// with 4 KiB pages, less than the padding as a whole.
+const PADDING_VARIABLES: usize = 4;
 
 /// `stackable_hooks::auto_propagation::LEAVE_MARKER`, spelled here because
 /// this test does not link `stackable-hooks` (the shim is a `cdylib`); the
@@ -467,8 +472,13 @@ fn run_helper(log: &TestLog, mode: &str, dir: &Path, socket: &Path) -> HelperOut
         .env(HELPER_ENV, mode)
         .env(REPORT_ENV, &report)
         // The environment the shim self-reports has to be the size the issue
-        // is about, so the frame cannot fit a default send buffer.
-        .env(PADDING_ENV, "v".repeat(ENVIRONMENT_BYTES))
+        // is about.
+        .envs((0..PADDING_VARIABLES).map(|n| {
+            (
+                format!("{PADDING_ENV_PREFIX}{n}"),
+                "v".repeat(ENVIRONMENT_BYTES / PADDING_VARIABLES),
+            )
+        }))
         .env("AH_CMDTRACE_SOCKET", socket)
         .env("AH_CMDTRACE_LOG", "0")
         .env(ah_safety_harness::preload_variable(), &shim)
