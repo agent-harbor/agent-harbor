@@ -617,7 +617,10 @@ being baked into the resulting Layer-3 image. The driver guarantees:
    to recipes: a repository may name only paths beneath its checkout,
    and anything wider needs the user's consent, which no version gives
    yet. The checkout is the nearest folder at or above the recipe root
-   that holds `.git`, `.hg` or `.jj`, otherwise the recipe root.
+   that holds `.git`, `.hg` or `.jj`, otherwise the recipe root. A
+   folder found at or above the user's home folder does not count, so a
+   home kept as a checkout does not make all of it inside; the recipe
+   root is the checkout then.
    - **Outside** is any `host_file` source, secret `host_file`, stage or
      finalize script, cache input, share or sibling `Dockerfile` that
      resolves outside the checkout (by `~`, an absolute path, `..`, a
@@ -625,11 +628,16 @@ being baked into the resulting Layer-3 image. The driver guarantees:
      whose target leaves the checkout inside a share or cache input.
      An unset variable without a fallback reads as nothing: `${UNSET}/ah`
      names `/ah`, refused when it exists and passing when it does not. A
-     link elsewhere in the repository does not count.
+     cache input glob is bounded by the folder before its first glob
+     character, and a `..` after that character is refused. A link
+     elsewhere in the repository does not count.
    - The refusal comes after the recipe is parsed and before any runtime
      is reached or any named file is opened. `ah vm build`,
      `ah vm rebuild` and `ah vm starting-point` exit with status 3, and
-     the error carries `approval_required`. The message names every
+     their error message begins with `approval_required`. Branch
+     maintenance, which runs `ah vm starting-point`, records the exit
+     status and the first 2,048 characters of that message with the
+     failed refresh; it returns no `approval_required` code of its own. The message names every
      reference as written and as resolved, with its stage. Recipe text in
      it is escaped (control and bidirectional characters become `\u{..}`)
      and never shortened.
@@ -637,7 +645,11 @@ being baked into the resulting Layer-3 image. The driver guarantees:
      checkout one component at a time, following no link, and a
      non-regular file is refused. VM transfers send a private copy taken
      through that descriptor, never the live path, so a program in an
-     earlier stage cannot redirect a later copy.
+     earlier stage cannot redirect a later copy. On Windows the components
+     are checked for links first and the file is opened after, so a link
+     made between the two steps is not caught there.
+   - An optional host file that is not there is left out of the image,
+     and the `ah vm` commands say so on stderr.
 
 ### `[output]` — tagging, retention, publication
 

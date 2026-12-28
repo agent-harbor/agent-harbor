@@ -905,11 +905,6 @@ pub(super) fn vm_recipe_work_dir(name: &str) -> PathBuf {
 // Handlers
 // ---------------------------------------------------------------------------
 
-/// Implementation of `ah vm build`.
-///
-/// Accepts the orchestrator via Arc so tests can inject a mock. Returns
-/// the rendered stdout payload (so callers — including tests — can assert
-/// on the output without intercepting stdout).
 /// Refuse a recipe that names anything outside its checkout before a
 /// backend is chosen or probed (`specs/Project-VM-Recipes.md` § "Secret +
 /// host-file hygiene"). A recipe that cannot be found or parsed passes here;
@@ -927,9 +922,26 @@ pub fn refuse_outside_recipe_references(recipe: Option<&Path>) -> Result<()> {
         return Ok(());
     };
     let recipe_root = recipe_root_for_path(&recipe_path);
-    ah_vm_recipe::outside::refuse_outside_references(&recipe, &recipe_path, &recipe_root)
+    ah_vm_recipe::outside::refuse_outside_references(&recipe, &recipe_path, &recipe_root)?;
+    // An optional host file that is not there is left out of the image
+    // without an error; say so, since a missing host binary is easy to miss.
+    for (stage, source) in ah_vm_recipe::outside::absent_optional_host_files(&recipe, &recipe_root)
+    {
+        eprintln!(
+            "note: the optional host_file {} of stage {} was not found; the image is built \
+             without it",
+            ah_vm_recipe::outside::escape_repository_text(&source),
+            ah_vm_recipe::outside::escape_repository_text(&stage),
+        );
+    }
+    Ok(())
 }
 
+/// Implementation of `ah vm build`.
+///
+/// Accepts the orchestrator via Arc so tests can inject a mock. Returns
+/// the rendered stdout payload (so callers — including tests — can assert
+/// on the output without intercepting stdout).
 pub fn run_vm_build<O: VmOrchestrator + ?Sized>(
     orch: Arc<O>,
     args: &VmBuildArgs,

@@ -250,6 +250,22 @@ fn every_outside_form_is_refused_before_a_runtime_call_or_a_read() {
             }),
         ),
         (
+            // A `..` after the first glob character leaves the checkout.
+            "cache-input-climbing-glob",
+            Box::new(|_: &Layout| {
+                "cache_key_inputs = [\"stages/*/../../outside/**\"]\n".to_string()
+            }),
+        ),
+        (
+            // The glob cuts a name: the folder before it holds the link.
+            "cache-input-glob-over-a-link",
+            Box::new(|l: &Layout| {
+                std::os::unix::fs::symlink(l.outside.join("pipe"), l.checkout.join("work/creds"))
+                    .unwrap();
+                "cache_key_inputs = [\"work/cre*\"]\n".to_string()
+            }),
+        ),
+        (
             "variable-fallback",
             Box::new(|_: &Layout| host_file("${AH_GATE_TEST_UNSET:-../outside}/pipe")),
         ),
@@ -362,6 +378,24 @@ fn a_recipe_outside_any_checkout_is_bounded_by_its_recipe_root() {
     write_recipe(&l, &host_file("../outside/secret"), "");
     let mock = Arc::new(MockOrchestrator::new());
     assert_refused("no checkout", &build(&l, mock.clone()), &mock);
+}
+
+// A home folder kept as a checkout does not make all of it inside: the
+// recipe root bounds a recipe found below it. Falsifying mutation: drop the
+// home check in `checkout_root`.
+#[test]
+#[serial_test::serial(env)]
+fn a_home_folder_checkout_does_not_widen_the_root() {
+    let _env = env_snapshot::EnvSnapshot::take();
+    let l = layout();
+    isolate(&l);
+    std::fs::remove_dir(l.checkout.join(".hg")).unwrap();
+    let home = l.checkout.parent().unwrap();
+    std::fs::create_dir_all(home.join(".git")).unwrap();
+    std::env::set_var("HOME", home);
+    write_recipe(&l, &host_file("../outside/secret"), "");
+    let mock = Arc::new(MockOrchestrator::new());
+    assert_refused("home checkout", &build(&l, mock.clone()), &mock);
 }
 
 // Falsifying mutation: make the gate skip `host_env` secrets.
@@ -528,6 +562,33 @@ fn a_file_swapped_by_an_earlier_stage_never_delivers_outside_bytes() {
 fn a_parent_folder_swapped_by_an_earlier_stage_never_delivers_outside_bytes() {
     let _env = env_snapshot::EnvSnapshot::take();
     swapped_by_an_earlier_stage(true);
+}
+
+// An optional host file that is not there is left out, and the CLI says so.
+// Falsifying mutation: drop the note in `refuse_outside_recipe_references`.
+#[test]
+#[serial_test::serial(env)]
+fn the_cli_says_when_an_optional_host_file_is_absent() {
+    let l = layout();
+    write_recipe(&l, &host_file("target/debug/ah"), "");
+    let log = l.outside.join("runtime.log");
+    let out = Command::new(env!("CARGO_BIN_EXE_ah"))
+        .args(["vm", "build", "--recipe"])
+        .arg(&l.recipe)
+        .current_dir(&l.checkout)
+        .env("PATH", stub_path(&l.outside.join("bin"), &log))
+        .env("HOME", &l.outside)
+        .env("XDG_CACHE_HOME", l.outside.join("cache"))
+        .env("XDG_CONFIG_HOME", l.outside.join("config"))
+        .stdin(Stdio::null())
+        .reliable_output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains(REFUSAL), "{stderr}");
+    assert!(
+        stderr.contains("optional host_file target/debug/ah of stage alpha was not found"),
+        "{stderr}"
+    );
 }
 
 /// Stub runtimes that log their own name: the refusal must reach none.

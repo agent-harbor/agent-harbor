@@ -115,15 +115,26 @@ pub fn escape_repository_text(text: &str) -> String {
 
 /// The checkout a recipe belongs to: the nearest folder at or above the
 /// recipe root that holds `.git`, `.hg` or `.jj`, otherwise the recipe root
-/// itself. Canonical, so prefix tests on resolved paths are meaningful.
+/// itself. A folder found at or above the home folder does not count (a home
+/// kept as a dotfiles checkout must not make all of it inside); the recipe
+/// root is used then. Canonical, so prefix tests on resolved paths are
+/// meaningful.
 pub fn checkout_root(recipe_root: &Path) -> io::Result<PathBuf> {
     let recipe_root = std::fs::canonicalize(recipe_root)?;
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .and_then(|home| std::fs::canonicalize(home).ok());
     let found = recipe_root.ancestors().find(|dir| {
         [".git", ".hg", ".jj"]
             .iter()
             .any(|vcs| std::fs::symlink_metadata(dir.join(vcs)).is_ok())
     });
-    Ok(found.unwrap_or(&recipe_root).to_path_buf())
+    Ok(match found {
+        Some(dir) if !home.as_deref().is_some_and(|home| home.starts_with(dir)) => {
+            dir.to_path_buf()
+        }
+        _ => recipe_root,
+    })
 }
 
 /// Refuse a recipe that names anything outside its checkout.
@@ -155,7 +166,7 @@ pub fn outside_references(
 ) -> Vec<OutsideReference> {
     let mut found = Vec::new();
     // Kept apart while `check` holds `found`.
-    let mut set_variables = Vec::new();
+    let mut apart = Vec::new();
     let mut inputs: Vec<PathBuf> = Vec::new();
     let mut check = |stage: Option<&str>, kind: &'static str, written: &str, expand: bool| {
         let (path, resolved_to_nothing) = match resolve(written, recipe_root, expand) {
@@ -192,8 +203,21 @@ pub fn outside_references(
             check(name, "script", script, false);
         }
         for input in &stage.cache_key_inputs {
-            let literal = input.split(['*', '?', '[', '{']).next().unwrap_or_default();
-            if let Some(path) = check(name, "cache_key_inputs", literal, false) {
+            // A glob's expansion is bounded by the folder before its first
+            // glob character, unless a `..` after it climbs out again.
+            let (folder, rest) = match input.find(['*', '?', '[', '{']) {
+                Some(at) => {
+                    let literal = &input[..at];
+                    let folder = literal.rfind('/').map_or("", |slash| &literal[..slash]);
+                    (folder, &input[at..])
+                }
+                None => (input.as_str(), ""),
+            };
+            if rest.split(['/', '\\']).any(|part| part == "..") {
+                apart.push(reference(name, "cache_key_inputs", input, None));
+                continue;
+            }
+            if let Some(path) = check(name, "cache_key_inputs", folder, false) {
                 inputs.push(path);
             }
         }
@@ -203,7 +227,7 @@ pub fn outside_references(
         for secret in &stage.secrets {
             if let Some(variable) = &secret.host_env {
                 if std::env::var_os(variable).is_some() {
-                    set_variables.push(reference(name, "secret host_env", variable, None));
+                    apart.push(reference(name, "secret host_env", variable, None));
                 }
             }
             if let Some(file) = &secret.host_file {
@@ -231,12 +255,32 @@ pub fn outside_references(
             );
         }
     }
-    found.extend(set_variables);
+    found.extend(apart);
     for (link, target) in escaping_links(checkout, recipe_root, &inputs) {
         let written = link.strip_prefix(checkout).unwrap_or(&link).display().to_string();
         found.push(reference(None, "link", &written, Some(target)));
     }
     found
+}
+
+/// The optional host files of `recipe` that name nothing that exists, as
+/// `(stage, source)`. The build leaves them out without failing; callers
+/// say so, since a host binary that is not there is easy to miss.
+pub fn absent_optional_host_files(recipe: &Recipe, recipe_root: &Path) -> Vec<(String, String)> {
+    let Ok(recipe_root) = std::fs::canonicalize(recipe_root) else {
+        return Vec::new();
+    };
+    let mut absent = Vec::new();
+    for stage in recipe.execution_stages() {
+        for host_file in stage.host_files.iter().filter(|file| file.optional) {
+            if let Resolved::Path(path, _) = resolve(&host_file.source, &recipe_root, true) {
+                if std::fs::symlink_metadata(&path).is_err() {
+                    absent.push((stage.name.clone(), host_file.source.clone()));
+                }
+            }
+        }
+    }
+    absent
 }
 
 fn reference(
@@ -337,10 +381,18 @@ fn escaping_links(
 
 fn tracked_links(checkout: &Path) -> Option<Vec<PathBuf>> {
     std::fs::symlink_metadata(checkout.join(".git")).ok()?;
+    // The checkout is not trusted, nor is its `.git/config`. Of what
+    // `ls-files` reads, only `core.fsmonitor` can name a program to run; it is
+    // switched off here. The caller's repository variables are dropped so
+    // the command reads this checkout's index and no other.
     let output = Command::new("git")
-        .arg("-C")
+        .args(["-c", "core.fsmonitor=false", "-C"])
         .arg(checkout)
         .args(["ls-files", "-s", "-z"])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_CONFIG_PARAMETERS")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .reliable_output()
