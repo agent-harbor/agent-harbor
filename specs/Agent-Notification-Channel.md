@@ -3367,7 +3367,9 @@ It also carries the exact inserted bytes and their SHA-256. Its
 `provider_original` field gives the provider's response id, `modified: false`,
 and the offset in the provider's (shielded) bytes where the note went, plus the
 provider bytes it replaced, if any. Removing the recorded bytes at that offset
-gives back exactly what the provider sent. The trusted capture keeps those
+gives back exactly what the provider sent. (☐ Planned: under a `third_party_no_store`
+grant the record holds the SHA-256 without the bytes, as
+[Active-Proxy.md](Active-Proxy.md#injected-notes) says.) The trusted capture keeps those
 bytes, and a separate `notification_note_folded` record marks the first request
 that replayed the note folded. The note is never reported as provider output.
 The MITM reports expected tool events and LLM API calls from the provider's
