@@ -1,0 +1,48 @@
+#+TITLE: Two JavaScript tests fail on agents: the approval step kinds lack `setup_plan`, and the lite capabilities fragment is over its size budget
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: agent-harbor =origin/agents= =4e1fbded77= (the test and the text it reads are the same there as on =1cf7bbfe42=, where both tests were run)
+  :area: js-libs/rest-client/tests/approval-requests.test.ts, packages with tests/role-prompt-capabilities.test.ts, ah-lib/roles/fragments/session-capabilities-lite.md
+  :END:
+
+* Observed
+
+  The JavaScript tests were run on =1cf7bbfe42= with a change that touches
+  none of the files below. Two tests fail; the other 1,022 pass.
+
+  1. =test_rest_client_approval_types_match_openapi= ("spells the
+     enumerations as the server does", =approval-requests.test.ts:245=):
+
+     #+begin_example
+     AssertionError: expected [ Array(10) ] to deeply equal [ Array(9) ]
+     +   "setup_plan",
+     #+end_example
+
+     =public-repo/api/openapi.json= lists =setup_plan= in
+     =ApprovalStepKind= since =7d45095a4c=. The list in the test was not
+     extended with it.
+
+  2. "the lite variant stays lite > is bounded in its own right"
+     (=role-prompt-capabilities.test.ts:161=):
+
+     #+begin_example
+     the lite fragment is 1602 bytes; the budget is 1400
+     #+end_example
+
+     =ah-lib/roles/fragments/session-capabilities-lite.md= grew past
+     =LITE_FRAGMENT_MAX_BYTES=.
+
+* Expected
+
+  1. The test lists =setup_plan=. Check at the same time that the client's
+     own type for the step kinds has it.
+  2. The fragment is shortened to its budget. The budget exists because the
+     text is sent with every lite session, so raising it is a decision of its
+     own and not the fix for this test.
+
+* Related
+
+  - =7d45095a4c= feat(extensions): setup plans: approval, applying, reverting
