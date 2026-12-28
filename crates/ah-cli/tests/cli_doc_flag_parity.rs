@@ -584,6 +584,26 @@ const DOCUMENTED_BUT_UNIMPLEMENTED: &[&str] = &[
     // transcript`, whose only owner is that spec section.
     "ah session status",
     "ah session transcript",
+    // One-shot questions to the Manager, specified in specs/CLI/manager.md
+    // § "ah manager ask" (approved 2026-12-17/18) and not implemented yet.
+    // FM28 of milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org
+    // builds it; the commit that adds the command removes this line.
+    "ah manager ask",
+    // The Manager's decision-bundle tool, specified in specs/CLI/manager.md
+    // § "ah agent bundle" (approved 2026-12-18) and not implemented yet.
+    // FM31 of the same milestones file builds it; the commit that adds the
+    // command removes this line.
+    "ah agent bundle",
+    // On-demand chat sync, specified in specs/CLI/chat-history.md and not
+    // implemented yet. HSS6 of
+    // milestones/2026-11-23-Hub-Synced-Session-Search.milestones.org builds
+    // it; the commit that adds the command removes this line.
+    "ah chat-history sync",
+    // Writing a branch's files into a new folder, specified in
+    // specs/CLI/snapshot.md and not implemented yet. WA3o of
+    // milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org
+    // builds it; the commit that adds the command removes this line.
+    "ah branch export",
 ];
 
 /// Every command the CLI specs give a heading to must exist.
