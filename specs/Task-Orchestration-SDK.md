@@ -694,6 +694,38 @@ channel (Slack, Telegram, voice, …) per their notification preferences
 Manager does not pick a channel — the server does, based on user
 presence at send time.
 
+### A loop decision from the Manager
+
+FM4, decided 2026-12-21 under Shared Design Principle 14, _Single Contract
+Ownership, Pragmatic Spec–Implementation Co-Evolution, and Familiar
+Conventions_: the route's contract is API.md's, and this client reads it.
+
+```
+POST /api/v1/manager/loop-decisions
+Body:
+  {
+    "situation": "heartbeat-decision" | "answer-implementer-question",
+    "prompt":    string,
+    "loop":      { "plan": string, "milestone": string, "iteration": number }
+  }
+GET  /api/v1/manager/loop-decisions/{id}?wait=<0..30>
+```
+
+`manager.loopDecision(request, { timeoutMs })` hands a `--loop smart`
+decision point to the server's Manager, which processes it as an event fork
+seeded from the journal ([API.md → Ask the Manager for a Loop Decision](REST-Service/API.md#ask-the-manager-for-a-loop-decision)):
+it posts the decision, then reads it back with
+`GET /api/v1/manager/loop-decisions/{id}?wait=…` until it is no longer
+`running` or `timeoutMs` (default 30 minutes) passes. It resolves to `{ kind: "decided", reply }`,
+or to `{ kind: "no-manager", detail }` when the server runs no Manager, which
+is the loop's cue to decide with its stateless supervisor, or to
+`{ kind: "not-permitted", detail }` on `403 manager_not_permitted`, the same cue,
+when the token acts for a person whose organization role may not use the
+Manager ([The role claim](#authentication-and-scope)). A `failed` decision, a
+timeout and every other refusal, any other `401` or `403` included, throw.
+Only an orchestrating role (`manager`, `supervisor`) may call it, and not a
+token issued to an operation's execution.
+
 ### Asking a model
 
 ```
@@ -990,6 +1022,23 @@ deep-research ask to the claimed session. Before doing so the server re-checks
 that the claimed session is a session of the token's `taskId` in the token's
 tenant (the signed claim is not trusted alone); when it is not, nothing is
 attributed and the ask proceeds unchanged.
+
+**The role claim.** A token minted for a person also carries that person's
+organization role (`owner`, `admin`, `operator`, `member`, …) as the optional
+signed claim `orgRole`, covered by the token's HS256 signature like every other
+claim, so a holder can neither add nor raise it. The role is the
+authenticated principal's as the minting request carried it, never a value
+the request names: the REST caller's for the token
+`POST /tasks/{id}/sdk-token` returns, and the task creator's for the token a
+task executor launch (`AgentHarbor`, `ManagerHarness`) is given. Every other
+token carries none: an operation execution's (it acts with its operation's
+authority), a placed manager-harness session's dispatch, an admitted sub-session's, a
+launch that acts for no person, and every token minted before the claim existed. Minting stays
+open to every member of the tenant and the claim widens no scope. Its one
+reader is
+[`POST /api/v1/manager/loop-decisions`](REST-Service/API.md#ask-the-manager-for-a-loop-decision):
+a token whose claim is not owner, admin or operator, or that carries none, does
+not reach the tenant's Manager, as that person's REST credential does not.
 
 No SDK caller mints tokens; the server does. It mints the Manager's
 task-scoped token when it launches the Manager, and when it admits a
@@ -1695,6 +1744,7 @@ debugging any REST client.
 | `feedback.*`                          | the [feedback endpoint family](REST-Service/API.md#feedback) | —                                                                                                                   |
 | `memory.*`                            | `GET/PUT/POST /api/v1/tasks/{tid}/memory/*`                  | —                                                                                                                   |
 | `channels.notify`                     | `POST /api/v1/manager/notifications`                         | server resolves user's active channel                                                                               |
+| `manager.loopDecision`                | `POST`, `GET /api/v1/manager/loop-decisions[/{id}]`          | the Manager's event fork, seeded from the journal                                                                   |
 | `ask`                                 | `POST /api/v1/ask`                                           | provider discovery, browser profiles, login, agent LLM endpoint                                                     |
 | `submitResult`                        | `POST /api/v1/sessions/{id}/result`                          | —                                                                                                                   |
 | `readGraph` / `putGraph`              | `GET/PUT /api/v1/tasks/{tid}/graph`                          | same as `spawnSession`, per node                                                                                    |

@@ -7797,6 +7797,143 @@ launch configuration chooses what the Manager's forks run. It refuses:
   directory on this host, or `launchConfig` is unusable, names no `workdir`,
   or pins an executor.
 
+##### Ask the Manager for a Loop Decision
+
+The routes by which a `--loop smart` decision point reaches the server's
+Manager (FM4; design decided 2026-12-21 under
+Shared Design Principle 14, _Single Contract Ownership, Pragmatic Spec–Implementation Co-Evolution, and Familiar Conventions_ (`metacraft-dev-guidelines/policies/design-principles.md`): this section owns the contract, and the SDK and both loops link to it;
+the transport is the long-running-operation shape described below; the
+stateless fallback is the honest interim state for a server with no Manager)
+([Long-Horizon-Task-Execution.md → Axis A](../Long-Horizon-Task-Execution.md#axis-a--the-rigiddynamic-spectrum-the-outer-loop);
+[Manager-Agent.md](../Manager-Agent.md) FM-AREQ25).
+
+- `POST /api/v1/manager/loop-decisions`
+- `GET /api/v1/manager/loop-decisions/{id}[?wait=<seconds, 0..30>]`
+
+The loop sends the decision point and the prompt it rendered from the
+situation's template. The server processes it as an event: an event fork of
+its Manager, seeded from the journal and chosen as
+[Manager-Agent.md → Event forks and their lifetime](../Manager-Agent.md#event-forks-and-their-lifetime-fm-areq25)
+says, with the journal duty after the prompt. The fork runs for
+minutes, so the `POST` does not wait for it: it answers `202 Accepted` with
+the decision's id at once, and the loop reads the outcome with the `GET`
+(the long-running-operation shape of
+[Google AIP-151](https://google.aip.dev/151) and
+[RFC 9110 § 15.3.3](https://www.rfc-editor.org/rfc/rfc9110#section-15.3.3)). A
+request held open for the whole fork would be cut by the proxies on a hub's
+path, and a retry of it would start a second fork.
+
+Request:
+
+```json
+{
+  "situation": "heartbeat-decision",
+  "prompt": "<the rendered Heartbeat-Decision.md>",
+  "loop": { "plan": "milestones/<plan>.milestones.org", "milestone": "FM4", "iteration": 2 }
+}
+```
+
+`situation` is `heartbeat-decision` or `answer-implementer-question`. `loop`
+names the decision point and is required. `milestone` is any string that, with
+the iteration, names one question: a loop that asks about several sessions in
+one heartbeat extends it (the native driver sends
+`<milestone>/<session>[/<request>]`), so each session is its own point.
+
+**One decision per decision point.** The id is derived from the caller's
+scope (below) and the decision point (`plan`, `milestone`, `iteration`,
+`situation`), so the same point always gets the same id, as an
+[`Idempotency-Key`](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/)
+would give it. A repeated `POST` with the same prompt (a retry after a lost
+response, or a loop restarted at the same iteration that renders the same
+prompt) answers `202` with the decision already running or made and starts no second fork. A
+repeat that names a running or made decision's point with another prompt is
+`422` with `code: "decision_point_mismatch"`: a decision point is decided once,
+and a different prompt for it is a different question. Only an attempt that
+`failed` is replaced: a `POST` for its point starts a new one, whatever its
+prompt, since a retry renders its prompt again.
+
+A decision, in the `POST`'s `202` and the `GET`'s `200`:
+
+```json
+{ "id": "ld-<32 hex>", "status": "running" | "decided" | "failed",
+  "reply": "<the fork's reply text, once decided>",
+  "code": "manager_failed", "detail": "<why, once failed>" }
+```
+
+The decision carries no session id: the decision id is the loop's handle, and
+the Manager's fork session is internal to it (Manager decision, 2026-12-21).
+
+The `GET` waits up to `wait` seconds (`0` to `30`, default `0`; a larger value
+counts as `30`) while the
+decision is `running`, and answers with its state when it changes or the wait
+ends, as the other long-poll routes do. Both loops use their client's default
+timeout: after 30 minutes without an outcome the client gives up, and the loop
+treats that as a failed decision (below). A finished decision is kept for at
+most an hour; the server keeps them in memory, since a restart ends the fork that
+would make one. An unknown, expired or another scope's id is `404`.
+
+**Who may ask.** The fork acts with the organization's consent, so a decision
+is handed to the Manager only by a person whose organization role is owner,
+admin or operator, with either of the two credentials a loop runs with:
+
+- that person's REST credential (a single-user server's local caller is its
+  owner);
+- a TaskOrchestrationSDK token of an orchestrating role (`manager`,
+  `supervisor`) whose signed role claim names that person's role
+  ([Task-Orchestration-SDK.md → The role claim](../Task-Orchestration-SDK.md#authentication-and-scope)):
+  the token `POST /tasks/{id}/sdk-token` mints for its caller (what `ah exec`
+  gives its loop), or the one a task launch is given for the task's creator.
+
+A plain member, a viewer, and a token whose role claim is another role or that
+carries none (a token minted before the claim existed, or by a launch with no
+person's role in hand) are answered `403 Forbidden` with
+`code: "manager_not_permitted"`. A member reaches the Manager by no
+credential: not its own, not a token minted for it, not its task's launch
+token. That refusal is the loop's cue to decide with its stateless supervisor,
+as for `no_manager` below, and the loop says once why (this account's role may
+not use the server's Manager): a member's loop runs as it did before the
+Manager handled loop decisions. Every other refusal stays a failure, and a
+loop never falls back on a generic `401` or `403`: an SDK token of another
+role, a token issued to an operation's execution (which may not steer
+sessions; [Graph-Workflows.md](../Graph-Workflows.md) § Workflow runs), and an
+agent's session token are `403 Forbidden` without that code.
+
+The role is the signed claim's, never the request's: a role named in the body
+is not read, and a token whose claim is edited fails its signature (`401`).
+
+The caller's scope is the token's task, or the REST principal; a decision is
+read only by the scope that asked for it, in the tenant that asked for it.
+
+The `POST` also refuses:
+
+- `409 Conflict` with `code: "no_manager"`: the server runs no Manager
+  (`AH_MANAGER_WORKSPACE_ROOT` is unset), or could not start it (`detail`
+  carries the reason `GET /api/v1/manager/status` reports). The loop then
+  decides with its stateless supervisor, as it does with no server Manager at
+  all, and says so once in its log;
+- `400 Bad Request`: an unknown `situation`, an empty `prompt`, or no `loop`;
+- `422 Unprocessable Entity` without a `code`: a body that lacks `situation` or
+  `prompt`, or whose `loop` lacks one of its three fields;
+- `413 Payload Too Large`: a body over 256 KiB;
+- `429 Too Many Requests` with `code: "tenant_decisions_full"`: the caller's
+  organization already runs 128 decisions. Each new decision point is a new
+  Manager fork, so one organization's decisions are bounded on their own; an
+  organization at its bound refuses only its own new decisions, and a repeat
+  of a running decision is still answered. The loop treats it as a failed
+  decision (below);
+- `503 Service Unavailable`: the server keeps 4096 decisions and every one of
+  them is running.
+
+A decision whose fork fails or makes no decision is `failed` with
+`code: "manager_failed"`, and so is one whose fork has not finished within an
+hour or ended without a decision, so a decision never holds its
+organization's running place for good. A failed decision takes each
+loop's existing failure path: the native driver logs it and goes on without
+the rest of that heartbeat, and the `ah-lib` loop ends its run with the error. It is never a
+fallback to the stateless supervisor: the
+fallback is only for a server with no Manager (`409 no_manager`) and for a
+caller who may not use it (`403 manager_not_permitted`).
+
 ##### List Channels
 
 - `GET /api/v1/manager/channels`
@@ -12669,6 +12806,8 @@ claims that an endpoint exists.
 | implemented | PUT /api/v1/tasks/{id}/feedback/{fid}/content/{path}         | ah feedback content put <FEEDBACK_ID> <PATH> --task <TASK_ID> --file <FILE> | -                                                                                          |
 | implemented | DELETE /api/v1/tasks/{id}/feedback/{fid}/content/{path}      | ah feedback content delete <FEEDBACK_ID> <PATH> --task <TASK_ID>            | -                                                                                          |
 | implemented | GET /api/v1/manager/status                                   | ah manager status                                                           | -                                                                                          |
+| planned     | POST /api/v1/manager/loop-decisions                          | none                                                                        | `--loop smart` decision point (FM4)                                                        |
+| planned     | GET /api/v1/manager/loop-decisions/{id}                      | none                                                                        | Long-poll a loop decision (FM4)                                                            |
 | implemented | GET /api/v1/manager/channels                                 | ah manager channels list                                                    | -                                                                                          |
 | implemented | POST /api/v1/manager/channels                                | ah manager channels create --type <TYPE>                                    | -                                                                                          |
 | implemented | GET /api/v1/manager/channels/{id}                            | ah manager channels show <CHANNEL_ID>                                       | -                                                                                          |

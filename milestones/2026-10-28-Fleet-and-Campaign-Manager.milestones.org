@@ -25,7 +25,7 @@ Every authoritative requirement in `specs/Manager-Agent.md` (`FM-AREQ1` through 
 - `FM1`: Workspace Index, Org-Mode Manager Journal Linter & Config (`FM-AREQ12`, `FM-AREQ15`)
 - `FM2`: Scoped Manager Seeds (`FM-AREQ23`), the proxy re-arm (`FM-AREQ14`) and `--seed-from` (re-planned 2026-11-27; operator rulings of 2026-11-27)
 - `FM3`: Two-Tier Persistent Manager (`@fleet-manager` & `@<plan-slug>`), 4-Stage Initiative Pipeline, Cross-Campaign Conflict Detection, Operational Problem Solving & Reorganization (`FM-AREQ1`, `FM-AREQ2`, `FM-AREQ3`, `FM-AREQ4`, `FM-AREQ5`, `FM-AREQ14`, `FM-AREQ19`, `FM-AREQ27`, `FM-AREQ31`)
-- `FM4`: Fork-from-Main-Manager Execution (`--loop smart`), Gate-Then-Nudge Journal Exit Contract & Pre-Teardown Experience Preservation (`FM-AREQ12`, `FM-AREQ13`)
+- `FM4`: `--loop smart` Decisions by the Manager & the Journal Exit Contract (`FM-AREQ25`)
 - `FM5`: `Fork-to-Distill` Operator Statement Capture & Post-Hoc Review Sidebar (`FM-AREQ7`, `FM-AREQ11`, `FM-AREQ12`, `FM-AREQ13`)
 - `FM6`: Bandwidth-Aware Self-Adjusting Autonomy, Answering Timeline (`--auto-draft`, `--time-to-answer`) & Post-Reboot Session Resumption (`FM-AREQ14`, `FM-AREQ22`, `FM-AREQ29`)
 - `FM7`: Deterministic `ah session status|list|diff`, `ah session rewind` & Executive Trajectory Reviews (`FM-AREQ11`, `FM-AREQ24`, `FM-AREQ31`)
@@ -89,7 +89,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 - [ ] FM1: Workspace Index, Declarative Org-Mode Manager Journal Schema Enforcer & Config
 - [ ] FM2: Scoped Manager Seeds
 - [ ] FM3: Two-Tier Persistent Manager, Initiative Pipeline, Conflict Detection & Reorganization
-- [ ] FM4: Fork-from-Main-Manager Execution (--loop smart) & Pre-Teardown Experience Preservation
+- [ ] FM4: --loop smart Decisions by the Manager & the Journal Exit Contract
 - [ ] FM5: Fork-to-Distill Operator Statement Capture & Post-Hoc Review Sidebar
 - [ ] FM6: Bandwidth-Aware Self-Adjusting Autonomy, Answering Timeline & Reboot Resumption
 - [ ] FM7: Deterministic ah session status, ah session rewind & Executive Trajectory Reviews
@@ -1697,80 +1697,177 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - =ah-lib/agents/manager/Feedback-Recommendation.md=
     - =tests/e2e-tests/acp-client-runs-scenario/tests/manager_two_tier_supervision.rs= (new)
 
-** FM4: Fork-from-Main-Manager Execution (--loop smart) & Pre-Teardown Experience Preservation
+** FM4: --loop smart Decisions by the Manager & the Journal Exit Contract
    :PROPERTIES:
    :status: planned
-   :depends_on: FM3
+   :depends_on:
    :complexity: large
    :END:
 
-   /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): `--loop smart` spawns a Manager session from the journal at each decision point instead of forking a canonical `@<plan-slug>` session; the Gate-Then-Nudge exit contract and pre-teardown preservation are unaffected. Re-plan against the spawn model before starting. Generalized (operator, 2026-11-18; =FM-AREQ25=): an event is processed by an event fork whose lifetime is set by =manager-event-forking-ttl= and =manager-max-tokens-in-fork=; TTL 0, the default, is one fresh fork per event, so "spawns" above reads "is processed by an event fork" (=FM14=)./
+   /Scope decided 2026-12-21 as routine design under Shared Design Principle 14, /Single Contract Ownership, Pragmatic Spec–Implementation Co-Evolution, and Familiar Conventions/ (=metacraft-dev-guidelines/policies/design-principles.md=), with the operator's journal rulings of 2026-12-20 and 2026-12-21 (no journal entry for what a commit records; distillation amends specs rather than writing entries). Kept: (1) =--loop smart= routing to the server's Manager, with the stateless supervisor as the fallback. Narrowed: (2) the exit contract, to state changes no commit records. Dropped: (3) pre-teardown distillation, and the dependency on FM3: FM4 needs only the event forks FM14 built (=SessionSpawnManagerLlm=), not FM3's two-tier roles. This replaces the plan text of 2026-10-28 and its 2026-11-13 and 2026-11-18 supersession notes; the =FM-AREQ12=/=FM-AREQ13= citations it carried now name other requirements./
 
-   Implement the Fork-from-Main-Manager execution model for `--loop smart` across both the native loop driver (`packages/loop-driver/src/strategies/smart-loop.ts`) and the `ah-lib` loop (`ah-lib/loops/implement.ts`), enforce the mandatory Manager Journal exit contract with Gate-Then-Nudge verification (`FM-AREQ12`), and implement pre-teardown experience preservation before any worker or sub-agent session is archived or deleted (`FM-AREQ13`).
+   Route every =--loop smart= decision point (a heartbeat decision, an implementer's question) to the server's Manager, which processes it as an event fork seeded from the journal (=FM-AREQ25=), and keep the stateless supervisor for a server that runs no Manager. Hold each Manager fork that changes state no commit records to a Gate-Then-Nudge exit contract: it leaves a journal entry of its own, or the server writes one for it.
 
 *** Spec Changes
-    - =specs/Manager-Agent.md= (`FM-AREQ12`, `FM-AREQ13`, `§Fork-from-Main-Manager Execution (--loop smart)`)
-    - =specs/Long-Horizon-Task-Execution.md= (`§Smart Loop Fork-from-Main-Manager`)
-    - =specs/Milestones-Execution.md= (`§Milestone Transitions via Manager Forks`)
+    - spec: specs/REST-Service/API.md
+      sections: Ask the Manager for a Loop Decision
+      summary: A --loop smart decision point reaches the server's Manager: POST /api/v1/manager/loop-decisions answers 202 with an id derived from the decision point, GET …/{id}?wait= long-polls the outcome, 409 no_manager is the loop's cue for the stateless fallback, and a failed decision is never a fallback. Only an owner, admin or operator reaches it, by REST credential or by an SDK token whose signed role claim names that role; a member, a viewer and a token without the claim get 403 manager_not_permitted, which the loop treats like no_manager. An organization runs at most 128 decisions at once (429 tenant_decisions_full), a body is at most 256 KiB, and a decision not finished within an hour fails.
+      commits: pending
+      approval: approved 2026-12-28 (routine Design, under the operator's ruling of 2026-12-21)
+    - spec: specs/Long-Horizon-Task-Execution.md
+      sections: Axis A — the rigid/dynamic spectrum (the outer loop)
+      summary: Both smart loops send each decision point to the server's Manager and fall back to the stateless supervisor only when the server runs none or the loop's account may not use it (403 manager_not_permitted), saying once why; any other refusal fails the decision.
+      commits: pending
+      approval: approved 2026-12-28 (routine Design, under the operator's ruling of 2026-12-21)
+    - spec: specs/Task-Orchestration-SDK.md
+      sections: A loop decision from the Manager; Authentication and scope
+      summary: manager.loopDecision posts the decision point and long-polls it, resolving to the reply, to the no-manager cue, or to the not-permitted cue on 403 manager_not_permitted; every other refusal throws. An SDK token minted for a person carries that person's organization role as the signed orgRole claim (the REST caller's for POST /tasks/{id}/sdk-token, the task creator's for an executor launch), read only by the loop-decision route.
+      commits: pending
+      approval: approved 2026-12-28 (routine Design, under the operator's ruling of 2026-12-21)
+    - spec: specs/Manager-Agent.md
+      sections: Event forks and their lifetime
+      summary: A Manager fork that answered or approved an inbox item, or started a worker, must leave a journal entry naming its session and event; it is nudged up to twice, then the server writes one marked provenance:substrate. Forks that changed nothing or only committed are not checked.
+      commits: pending
+      approval: approved 2026-12-27 by policy (design-principles.md § How Principles Are Used Across the Lifecycle (07d76dbe), principles council 2026-12-27, q-20261224T174718-774a0f)
 
 *** Deliverables
-    - [ ] Update `packages/loop-driver/src/strategies/smart-loop.ts`, `packages/loop-driver/src/strategies/planning.ts`, `packages/loop-driver/src/manager-heartbeat.ts`, and `ah-lib/loops/implement.ts` (and unify `crates/ah-cli/src/implement.rs` routing) so that under `--loop smart`:
-      - /Superseded (2026-11-13; =FM-AREQ25= as generalized 2026-11-18): each decision point is an event processed by an event fork seeded from the journal, not a fork of a canonical =@<plan-slug>= session. Kept for the record:/ Instead of spawning stateless `ah claude --non-interactive` subprocesses per heartbeat, every wake evaluation, implementer question, milestone review, and conflict resolution spawns a short-lived fork (`--seed-from @<plan-slug>`) of the canonical Campaign Manager session.
-      - The fork inherits `@<plan-slug>`'s warm prompt cache (Workspace Index + Behavior Files + Manager Journal; the acceptance threshold is FM12 probe 2's) and performs all ground-truth reading (`specs/`, diffs, test logs) inside the disposable fork so the canonical Manager's context stays clean.
-    - [ ] Enforce the **Gate-Then-Nudge** Manager Fork Exit Contract in `crates/ah-manager-agent/src/fork_runner.rs` (new):
-      - When a state-changing Manager fork ends its turn without writing a lint-valid `.ah/manager-journal/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` entry, the orchestrator sends a follow-up nudge into the fork session instructing it to write the journal entry (up to the retry budget) before falling back to a substrate-synthesized entry (`:CONFIDENCE: substrate-synthesized`).
-      - The gate admits only an entry that names this fork: its `:SESSION_ID:` and the id of the event it processed, in `:REFS:`. An entry another fork wrote, even in the same second under the same slug, does not satisfy it; two forks never share a journal path, because the path carries the fork's event id when the timestamp and slug collide. A nudge or a retry that finds this fork's entry already written does not write a second one.
-    - [ ] Implement Pre-Teardown Experience Preservation (`FM-AREQ13`) in `crates/ah-rest-server/src/handlers/sessions.rs` and `crates/ah-core/src/session_teardown.rs` (new):
-      - Before any worker or sub-agent session is torn down, archived, or its worktree cleaned up, run a teardown distillation hook that checks whether the session produced unrecorded decisions, non-obvious root causes, or environment discoveries, and writes a concise `.ah/manager-journal/<YYYY>/<MM>/<DATETIME>-teardown-<slug>.org` entry (plus `.ah/host-memory/<hostname>.md` only if a host-specific hardware/OS quirk was discovered).
-      - The worktree is removed only after that entry is durably written (fsynced and, where the journal is versioned, committed). When the entry cannot be written, teardown keeps the worktree and its session record, marks the session `teardown-blocked` with the write error, and retries; nothing is deleted while the only record of the findings is the worktree.
+    - [ ] (1) =--loop smart= decision points reach the Manager:
+      - =crates/ah-rest-server/src/handlers/manager_loop_decisions.rs= and =src/manager_loop_decisions.rs= (new): the routes of API.md § Ask the Manager for a Loop Decision. The id is derived from the decision point, so a repeated =POST= never starts a second fork; a repeat with another prompt is =422=; only a =failed= attempt is replaced.
+      - =js-libs/sdk= (=manager.loopDecision=) and =js-libs/rest-client= (=ApiClient.loopDecision=): post, then long-poll until decided, failed or timed out.
+      - =ah-lib/loops/smart/implement.ts= and =implement-decision.ts=, and the native =SMART= strategy (=packages/loop-driver/src/strategies/smart-loop.ts=, =manager-heartbeat.ts=): decide through the Manager; on =no-manager= or =not-permitted= decide with the stateless supervisor and log once why; a failed decision and every other refusal fail the heartbeat.
+      - Who may ask (API.md § Ask the Manager for a Loop Decision, "Who may ask"; Task-Orchestration-SDK.md, "The role claim"): =crates/ah-rest-server/src/sdk_auth.rs= adds the signed =orgRole= claim; =handlers/sdk.rs= (=POST /tasks/{id}/sdk-token=) and =handlers/tasks.rs= (executor launches) mint it from the request's principal; the handler admits an orchestrating token only with an owner, admin or operator claim, else =403 manager_not_permitted=.
+      - Bounds: at most 128 running decisions per organization (=429 tenant_decisions_full=) beside the server's 4096 (=503=); a 256 KiB body bound; a fork not finished within an hour, or whose task ends without a decision, finishes =failed=.
+    - [ ] (2) The exit contract (Manager-Agent.md § Event forks and their lifetime), in =crates/ah-rest-server/src/manager_exit_contract.rs= (new), run when a Manager event fork ends its turn:
+      - A fork that answered or approved an inbox item with its token, or started a worker, passes only with a lint-valid journal entry naming =session:<fork>= and =event:<event>= in =:REFS:=; a fork that changed nothing, or only committed, is not checked.
+      - Otherwise it is nudged, up to two nudges; then the server writes the entry, marked =provenance:substrate= in =:REFS:=. No journal schema change.
 
 *** Verification
-    - test_name: test_manager_fork_gate_then_nudge_exit_contract
-      file: crates/ah-manager-agent/src/fork_runner.rs
-      description: Gate-Then-Nudge unit test (per `Designing-Automated-Tests.md` §Gate-Then-Nudge Testing): when a state-changing Manager fork finishes Turn 1 without writing a `.ah/manager-journal/` entry, the runner sends a nudge prompt on Turn 2; when Turn 2 writes a valid `.org` entry, the gate passes; when the retry budget is exhausted without an entry, a `:CONFIDENCE: substrate-synthesized` entry is written.
+    - test_name: fm4_a_loop_decision_is_processed_by_the_managers_event_path
+      file: crates/ah-rest-server/tests/manager_loop_decisions.rs
+      description: A heartbeat decision and an implementer question posted by the loop's manager token are answered by the installed Manager under their situations, and the reply comes back verbatim through the long-poll.
       status: pending
-      falsifying_mutation: Removing the nudge turn and immediately synthesizing an entry fails the Turn-2 agent-authored entry assertion
-      negative_control: A read-only status-query fork that makes no state change exits cleanly on Turn 1 without a nudge
-    - test_name: test_pre_teardown_hook_preserves_findings_before_session_cleanup
-      file: crates/ah-core/src/session_teardown.rs
-      description: Unit test verifying that tearing down a worker session with an unrecorded root-cause discovery writes a lint-valid `.ah/manager-journal/` teardown entry before the worktree is removed (`FM-AREQ13`).
+      vacuity_guard: The scripted Manager recorded exactly one prompt per decision, under the named situation, carrying the loop's marker
+    - test_name: fm4_the_post_answers_at_once_and_a_repeat_starts_no_second_fork
+      file: crates/ah-rest-server/tests/manager_loop_decisions.rs
+      description: With a Manager that holds its reply, the =POST= answers =202 running= at once; a repeat for the same decision point gets the same id and starts no second fork; another iteration is another decision.
       status: pending
-      vacuity_guard: Asserts the teardown `.org` file exists on disk and cites the torn-down `:SESSION_ID:` in `:REFS:` after session deletion completes
-    - test_name: test_gate_then_nudge_admits_only_the_forks_own_entry
-      file: crates/ah-manager-agent/src/fork_runner.rs
-      description: Two forks for one milestone end in the same second with the same slug; only the fork that wrote an entry naming its own `:SESSION_ID:` and event id passes the gate, the other is nudged.
+      falsifying_mutation: Starting a fork on every =POST= makes the Manager count two turns for one decision point
+    - test_name: fm4_no_manager_is_a_409_no_manager_the_loop_falls_back_on
+      file: crates/ah-rest-server/tests/manager_loop_decisions.rs
+      description: A server with no Manager answers =409 no_manager=, carrying the reason it could not start one.
+      status: pending
+    - test_name: fm4_a_failing_manager_is_a_failed_decision_and_a_retry_runs_again
+      file: crates/ah-rest-server/tests/manager_loop_decisions.rs
+      description: A Manager that makes no decision gives a =failed= decision (=manager_failed=), never a reply; a repeated =POST= for the point runs again.
+      status: pending
+    - test_name: fm4_only_the_loops_own_credential_may_hand_the_manager_a_decision
+      file: crates/ah-rest-server/tests/manager_loop_decisions.rs
+      description: An implementer token and an operation-execution token are refused before the Manager runs; a supervisor token decides; a decision is read only by the scope that asked for it.
+      status: pending
+      negative_control: A supervisor token, an orchestrating role, reaches the Manager
+    - test_name: fm4_a_token_without_the_role_claim_is_not_permitted
+      file: crates/ah-rest-server/tests/manager_loop_decisions.rs
+      description: A manager token without the role claim, and one claiming a member, are 403 manager_not_permitted on the POST and the GET; the owner's REST-minted token for the same task decides.
+      status: pending
+      falsifying_mutation: Admitting an orchestrating token whatever its role claim answers 202 and the Manager runs
+      negative_control: The owner's REST-minted token for the same task decides
+    - test_name: fm4_the_role_in_the_token_cannot_be_raised_by_the_body_or_an_edit
+      file: crates/ah-rest-server/tests/manager_loop_decisions.rs
+      description: A member's token with orgRole and role set to owner in the body is still not permitted; the token with its payload edited to claim owner fails its signature (401); neither reaches the Manager.
+      status: pending
+      falsifying_mutation: Reading the role from the body, or skipping the signature check, answers 202
+      negative_control: The owner's unedited token decides
+    - test_name: fm4_an_oversized_decision_is_refused_before_the_manager
+      file: crates/ah-rest-server/tests/manager_loop_decisions.rs
+      description: A body over 256 KiB is 413 and reaches no Manager; one within the bound decides.
+      status: pending
+      falsifying_mutation: Dropping the route's body limit lets the request reach the handler (202)
+    - test_name: fm4_a_plain_member_reaches_the_manager_by_no_credential_and_an_operator_does
+      file: crates/ah-rest-server/tests/manager_loop_decisions_roles.rs
+      description: On a multi-tenant server, a member's REST credential, a viewer's, the token the member's own task launch was given and the token minted for the member are each 403 manager_not_permitted; an operator's launched token, its token minted for the member's task and its REST credential each decide.
+      status: pending
+      falsifying_mutation: Minting without the caller's role, launching without the creator's, or admitting an orchestrating token whatever its role claim lets a member's credential reach the Manager
+      vacuity_guard: The scripted Manager recorded no prompt after the four refusals and exactly three after the operator's decisions
+    - test_name: fm4_a_decision_is_read_only_in_the_tenant_that_asked_for_it
+      file: crates/ah-rest-server/tests/manager_loop_decisions_roles.rs
+      description: Tenant B's operator, of the same user id and scope, cannot read tenant A's decision (404); the same point asked in B is B's own decision by B's Manager.
+      status: pending
+      falsifying_mutation: Dropping the tenant comparison from the store's read lets tenant B read A's decision
+      negative_control: Tenant A reads its own decision
+    - test_name: fm4_one_tenant_at_its_running_bound_does_not_stop_another
+      file: crates/ah-rest-server/tests/manager_loop_decisions_roles.rs
+      description: With a per-tenant bound of 2 and a server bound of 3, tenant A's third decision is 429 tenant_decisions_full while a repeat is answered, tenant B's first starts, and B's second is 503.
+      status: pending
+      falsifying_mutation: Removing the per-tenant bound lets A's third decision start
+    - test_name: fm4_a_single_user_owners_launched_loop_reaches_the_manager
+      file: crates/ah-rest-server/tests/manager_loop_decisions_roles.rs
+      description: On a single-user server, the token an agent-harbor task launch gives its loop driver claims the owner and decides.
+      status: pending
+      falsifying_mutation: Launching without the creator's role gives a claim-less token, which is refused
+    - test_name: an_sdk_token_decides_only_for_a_person_who_may_use_the_manager
+      file: crates/ah-rest-server/src/handlers/manager_loop_decisions.rs
+      description: The gate admits owner, admin and operator claims, and answers manager_not_permitted for member, viewer, empty, wrongly cased and absent claims.
+      status: pending
+      falsifying_mutation: Admitting an orchestrating SDK token whatever its role claim
+    - test_name: a_fork_that_ends_without_a_decision_finishes_failed
+      file: crates/ah-rest-server/src/handlers/manager_loop_decisions.rs
+      description: A fork task that panics leaves its decision failed, not running; a guard that finished keeps its outcome.
+      status: pending
+      falsifying_mutation: Removing the guard's Drop leaves the decision running
+      negative_control: A finished guard keeps the outcome it recorded
+    - test_name: a_tenant_at_its_running_bound_refuses_only_its_own_new_decisions
+      file: crates/ah-rest-server/src/manager_loop_decisions.rs
+      description: The store refuses a tenant's new decision at its running bound, answers a repeat, starts another tenant's, and frees a place when a decision finishes; the server-wide bound refuses only when every kept decision runs.
+      status: pending
+    - test_name: still works: the stateless supervisor decides, as before
+      file: ah-lib/tests/smart-heartbeat-route.test.ts
+      description: =decideHeartbeat= records the Manager's decision and runs no supervisor; on =no-manager= it runs the supervisor and logs once; a failed decision propagates.
+      status: pending
+      falsifying_mutation: Falling back to the supervisor on a failed decision fails the never-a-fallback case
+    - test_name: still works: the stateless supervisor decides, announced once
+      file: packages/loop-driver/tests/smart-loop-manager-route.test.ts
+      description: The native SMART strategy's Manager-routed client returns the Manager's reply, falls back only on =no-manager= (announced once), and names one decision point per session in a heartbeat.
+      status: pending
+    - test_name: falls back to the stateless supervisor, says why once, and completes its heartbeat
+      file: packages/loop-driver/tests/smart-loop-manager-route.test.ts
+      description: Over the real ApiClient, a server answering 403 manager_not_permitted gives two heartbeats decided by the stateless supervisor and one log line naming the account's role; a generic 403 fails the decision with no fallback.
+      status: pending
+      falsifying_mutation: Dropping not-permitted from the fallback fails the heartbeat
+      negative_control: A generic 403 is not a fallback
+    - test_name: falls back to the stateless supervisor, says why once, and completes
+      file: ah-lib/tests/smart-heartbeat-route.test.ts
+      description: Over the real SDK, 403 manager_not_permitted runs the stateless supervisor for each heartbeat and logs once why; a generic 403 throws and runs no supervisor.
+      status: pending
+      falsifying_mutation: Dropping not-permitted from the SDK's fallback cue makes the heartbeat throw
+      negative_control: A generic 403 runs no supervisor
+    - test_name: posts the decision point, long-polls the decision and resolves to the reply
+      file: js-libs/sdk/tests/loop-decision.test.ts
+      description: The SDK reads =202=, long-polls =GET …/{id}?wait== to =decided=, resolves =409 no_manager= to the fallback cue, and throws on =failed=, a timeout and any other refusal.
+      status: pending
+    - test_name: fm4_exit_contract_nudges_then_synthesizes_for_an_unrecorded_state_change
+      description: (Planned in =crates/ah-rest-server/src/manager_exit_contract.rs=.) A fork that answered an inbox item and ended its turn without an entry is nudged; when the nudge writes an entry naming its session and event, the gate passes; when two nudges write none, the server writes an entry with =provenance:substrate= in =:REFS:= that passes =ah lint=.
+      status: pending
+      falsifying_mutation: Writing the substrate entry without nudging fails the agent-authored entry assertion
+      negative_control: A read-only fork, and one that only committed, end their turn with no nudge
+    - test_name: fm4_exit_contract_admits_only_the_forks_own_entry
+      description: (Planned in =crates/ah-rest-server/src/manager_exit_contract.rs=.) Two forks end in the same second with the same slug; only the fork whose entry names its own session and event passes, and the other is nudged.
       status: pending
       falsifying_mutation: Admitting any lint-valid entry under the timestamp and slug lets the second fork pass on the first fork's entry
-      negative_control: A single fork writing its own entry passes on Turn 1
-    - test_name: test_teardown_keeps_the_worktree_when_the_journal_entry_cannot_be_written
-      file: crates/ah-core/src/session_teardown.rs
-      description: With the journal directory made unwritable, tearing down a worker that has an unrecorded finding leaves its worktree and session record in place, marked `teardown-blocked`; once the directory is writable again, the retry writes the entry and then removes the worktree.
-      status: pending
-      falsifying_mutation: Removing the worktree before checking the write result deletes the only copy of the finding
-      negative_control: With a writable journal, teardown writes the entry and removes the worktree
-    - test_name: e2e_smart_loop_forks_from_campaign_manager_with_zero_main_context_bloat
-      file: tests/e2e-tests/acp-client-runs-scenario/tests/smart_loop_manager_fork.rs
-      description: Higher-layer E2E test in `tests/e2e-tests/acp-client-runs-scenario/` running a 2-milestone campaign under `--loop smart`, verifying each milestone transition forks from `@<plan-slug>`, reads ground-truth files in the fork, writes a `.ah/manager-journal/` entry, and leaves the canonical `@<plan-slug>` transcript free of fork tool-call bloat.
-      status: pending
-      allowed_mocks: LLM API Proxy scenario mock for the LLM only
 
 *** Modules to Study & Entry Points
-    - =crates/ah-cli/src/implement.rs= — `ah implement` CLI dispatch (`stays_on_the_native_driver` vs engine)
-    - =packages/loop-driver/src/strategies/smart-loop.ts= & =planning.ts= — `SMART` and `PLANNING` strategies
-    - =packages/loop-driver/src/manager-heartbeat.ts= — Heartbeat runner
-    - =ah-lib/loops/implement.ts= — TypeScript implement loop
-    - =crates/ah-rest-server/src/handlers/sessions.rs= — Session deletion/archive lifecycle
+    - =crates/ah-rest-server/src/manager_session.rs= — =SessionSpawnManagerLlm=, the event fork
+    - =crates/ah-rest-server/src/manager_fresh_spawn.rs= — the tenant's Manager slot and why it could not start
+    - =ah-lib/loops/smart/implement.ts= — the =--loop smart= engine loop
+    - =packages/loop-driver/src/strategies/smart-loop.ts= & =manager-heartbeat.ts= — the native =SMART= strategy
+    - =ah-lib/specs/manager-journal.schema.toml= — journal entry lint
 
 *** Key Source Files
-    - =crates/ah-manager-agent/src/fork_runner.rs= (new)
-    - =crates/ah-core/src/session_teardown.rs= (new)
-    - =crates/ah-cli/src/implement.rs=
-    - =packages/loop-driver/src/strategies/smart-loop.ts=
-    - =packages/loop-driver/src/strategies/planning.ts=
-    - =packages/loop-driver/src/manager-heartbeat.ts=
-    - =ah-lib/loops/implement.ts=
-    - =crates/ah-rest-server/src/handlers/sessions.rs=
-    - =tests/e2e-tests/acp-client-runs-scenario/tests/smart_loop_manager_fork.rs= (new)
+    - =crates/ah-rest-server/src/handlers/manager_loop_decisions.rs= (new)
+    - =crates/ah-rest-server/src/manager_loop_decisions.rs= (new)
+    - =crates/ah-rest-server/src/manager_exit_contract.rs= (new)
+    - =js-libs/sdk/src/index.ts=, =js-libs/rest-client/src/client.ts=
+    - =ah-lib/loops/smart/implement.ts=, =ah-lib/loops/smart/implement-decision.ts=
+    - =packages/loop-driver/src/strategies/smart-loop.ts=, =packages/loop-driver/src/manager-heartbeat.ts=
 
 ** FM5: Fork-to-Distill Operator Statement Capture & Post-Hoc Review Sidebar
    :PROPERTIES:
