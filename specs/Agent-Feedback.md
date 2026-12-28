@@ -1342,7 +1342,7 @@ kept in order with the request (`GET /api/v1/tasks/{tid}/feedback/{fid}/comments
 directory's `comments.jsonl`, one comment per line, for clients that read the
 directory. A comment's `revision` is the revision the person was looking at.
 
-_Approved 2026-12-20 by ZK (q-20261220T221920-51d647)_: the Manager's comments on a feedback request. A comment posted with a Manager's token is recorded with author `manager`: the
+_Approved 2026-12-20 by ZK (q-20261220T221920-51d647)_: the Manager's comments on a feedback request. A comment posted with a Manager's token is recorded with author `manager`, with the Manager's name and a link to the token's Manager session ([Manager-Agent.md → The record of a Manager act](Manager-Agent.md#the-record-of-a-manager-act)): the
 Manager asking the asker to refine the request before it presents it
 ([Manager-Agent.md → Enhancing a question before it is presented](Manager-Agent.md#enhancing-a-question-before-it-is-presented)).
 It is delivered as a person's comment is, framed as the Manager's words, not the

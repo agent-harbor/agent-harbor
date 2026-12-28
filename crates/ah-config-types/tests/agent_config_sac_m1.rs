@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use ah_config_types::agent_config::{
     AgentConfigResolution, ApprovalMode, ConsentQuery, NoConsent, SecurityState,
 };
-use ah_config_types::policy_floor::{SecurityCriticalKey, SessionPolicy};
+use ah_config_types::policy_floor::{ConfigScopeTier, SecurityCriticalKey, SessionPolicy};
 use config_core::paths::Paths;
 use config_core::{FileLayerPolicy, InjectedLayer, Resolved, Scope, load_all};
 
@@ -343,11 +343,13 @@ approval-mode = "accept-edits"
         key: "agent-config.permissions.allow".into(),
         text: "shell(git push*)".into(),
         scope: "repo".into(),
+        defined_by: ConfigScopeTier::Untrusted,
     };
     let mode_query = ConsentQuery {
         key: "agent-config.permissions.approval-mode".into(),
         text: "never-ask".into(),
         scope: "repo".into(),
+        defined_by: ConfigScopeTier::Untrusted,
     };
     assert_eq!(pending, [&allow_query, &mode_query]);
     assert_eq!(

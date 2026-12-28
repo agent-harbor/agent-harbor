@@ -1232,7 +1232,7 @@ already reserves to the operator. An approval request decided through `ah`,
 by anyone, an agent included, needs that confirmation; only an approved app
 (this requirement) skips it. A manager agent's answers to questions and
 permission gates (`ah inbox answer` and `ah inbox approve`, within its
-`--auto-answer` setting and the consent boundary, FM-REQ54) are not
+mandate and the consent rule, FM-REQ54) are not
 approval requests and are unchanged.
 
 <!-- cspell:ignore descisions behald (the operator's words, quoted verbatim) -->

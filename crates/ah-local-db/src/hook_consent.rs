@@ -7,7 +7,8 @@
 //! A `branch.pre-create` / `branch.post-create` hook introduced by **repo** or
 //! **repo-user** scope is untrusted arbitrary-code-execution. Before AH runs it,
 //! the running user must consent. That consent is durably recorded here so the
-//! **same** command text (from the **same** introducing scope) is not
+//! **same** command text (from the **same** introducing scope and, for a branch
+//! hook, the **same** repository) is not
 //! re-prompted, while a **changed** command text (a different hash) no longer
 //! matches any record and is therefore re-prompted — fail-closed until
 //! re-consented.
@@ -32,7 +33,8 @@ pub struct HookConsentRecord {
     pub hook_key: String,
     /// SHA-256 (hex) of the consented command text.
     pub command_hash: String,
-    /// The config scope that introduced the hook (`repo` / `repo-user`).
+    /// The config scope that introduced the hook, and the real path of the
+    /// repository that gives it (`repo:<path>` / `repo-user:<path>`).
     pub introducing_scope: String,
     /// RFC-3339 UTC timestamp the consent was granted.
     pub consented_at: String,

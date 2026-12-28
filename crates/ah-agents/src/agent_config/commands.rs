@@ -1020,6 +1020,7 @@ fn decide_inner(
                 key: format!("agent-config.commands.{}.prompt", command.name),
                 text: template.clone(),
                 scope: layer.scope.tag.to_string(),
+                defined_by: layer.scope.tier,
             };
             if !consent.is_consented(&query) {
                 return refuse(
@@ -1537,6 +1538,7 @@ mod tests {
             key: "agent-config.commands.sum.prompt".into(),
             text: "Sum: !{git log -1}\n".into(),
             scope: "repo".into(),
+            defined_by: ConfigScopeTier::Untrusted,
         }]);
         let native = decide(&repo, &gemini, &no_tiers, &granted).unwrap();
         assert!(

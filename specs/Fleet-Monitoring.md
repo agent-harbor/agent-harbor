@@ -1598,7 +1598,8 @@ and share/RBAC, and team membership never widens org authority),
 [Organizational-Context.md](Organizational-Context.md) (§ `org` configuration schema
 and § Request categories: grants on `[[org.roles]]`, scoped by `projects = [...]`,
 people in `[[org.people]]`; the effective permission is the intersection of the
-session's consent boundary and the person's role grants) and
+agent's consent boundary, compiled from the Manager's mandate, and the person's role
+grants; approval: pending, replacing "the session's consent boundary") and
 [Session-Sharing.md](Session-Sharing.md) (§ Access Control, Baseline: Drive needs
 `task.steer` for the session's project, and an under-granted caller is capped at
 Suggest). The operator approved this design (2026-11-04, FMON-REQ21): a reader may see a session when all three hold:
@@ -2136,7 +2137,7 @@ proposal (D3):
     [Manager-Agent.md](Manager-Agent.md), with the effective permission the
     intersection of that flag and the grants of the person it acts for. Its value is
     `launched` (an agent may complete only sessions it launched, transitively; the
-    approved default), `none`, or `any`. It is set like the `--auto-answer` knobs:
+    approved default), `none`, or `any`. It is set as an ordinary setting:
     `--allow-session-complete <launched|none|any>` / `AH_ALLOW_SESSION_COMPLETE`, a
     precedence-participating setting.
 - **Refusal.** A call that is not allowed fails with a message naming the missing
@@ -2447,12 +2448,12 @@ D7).
 **Who may answer.** A human needs Drive, `task.steer` for the session's project per
 [Session-Sharing.md](Session-Sharing.md). An **agent** caller (a capability-token or
 `AH_SESSION_ID` caller) needs Drive **and** the consent boundary that governs
-answering for the Manager, `allow_answer_blocking` (`--auto-answer questions` or
+answering for the Manager, `allow_answer_blocking` (the mandate's `questions` or
 `permissions`,
 [Agent-Question-Automation.md](Agent-Question-Automation.md#mapping-onto-consentboundary)),
-the effective permission being the intersection, exactly as for `complete`. A manager
-configured `--auto-answer none` therefore cannot approve a worker's permission
-prompt through `--answer`. A `login_prompt` is never answered by an agent caller
+the effective permission being the intersection, exactly as for `complete`. Under a
+mandate of `none` ([Manager-Agent.md → The mandate and the consent rule](Manager-Agent.md#the-mandate-and-the-consent-rule))
+a manager therefore cannot approve a worker's permission prompt through `--answer`. A `login_prompt` is never answered by an agent caller
 (credentials are entered by a person or by the credential automation), and a
 third-party agent's own destructive-command confirmation is answered only under the
 `safety-prompts` category and its gate

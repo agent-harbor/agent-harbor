@@ -688,6 +688,7 @@ pub async fn explain(
                 resolved.effective.layers(),
                 SessionPolicy::from_env(),
                 db.as_ref(),
+                &crate::agent_config_consent::ConsentTerms::of(&resolved)?,
             )
             .await
             .explain(key)
@@ -847,7 +848,12 @@ fn render_configuration_sources(resolved: &crate::config::ConfigResult) -> Strin
     let _ = writeln!(out, "Configuration layers (lowest precedence first):");
     for scope in Scope::ALL {
         let status = if let Some(error) = resolved.layer_errors.iter().find(|e| e.scope == *scope) {
-            format!("NOT LOADED: {error}")
+            let status = match error.kind {
+                config_core::LayerLoadErrorKind::ValueIgnored => "LOADED IN PART",
+                config_core::LayerLoadErrorKind::Unreadable
+                | config_core::LayerLoadErrorKind::Invalid => "NOT LOADED",
+            };
+            format!("{status}: {error}")
         } else {
             match (*scope, layer_origin(resolved, *scope)) {
                 (Scope::WorkspaceFile, Some(origin)) => format!(
@@ -1237,21 +1243,28 @@ pub async fn explain_security(repo: Option<String>, config_file: Option<&str>) -
     // renderer below stays pure and unit-testable over injected DB layers.
     let mut consent: std::collections::HashMap<&'static str, HookConsent> = Default::default();
     for key in ["branch.pre-create", "branch.post-create"] {
-        let requested = get_nested_json(json, key);
-        let winner = prov.winner.get(key).copied();
-        let state = if requested.is_none() {
-            HookConsent::Unknown
-        } else if !winner.is_some_and(|scope| is_untrusted_layer(prov, scope)) {
-            HookConsent::Trusted
-        } else if let (Some(db), Some(value)) = (db.as_ref(), requested) {
-            let scope_tag = format_scope(winner.expect("winner present"));
-            match branch_hook_consented(db, key, value, scope_tag).await {
-                Ok(true) => HookConsent::Granted,
-                Ok(false) => HookConsent::NotGranted,
-                Err(_) => HookConsent::Unknown,
-            }
-        } else {
-            HookConsent::Unknown
+        let hook = get_nested_json(json, key).and_then(|value| {
+            serde_json::from_value::<ah_config_types::branch::CommandHook>(value.clone()).ok()
+        });
+        let set_by = crate::rest_branch_cmd::hook_scope(prov, key);
+        let state = match &hook {
+            None => HookConsent::Unknown,
+            Some(_) if !is_untrusted_layer(prov, set_by) => HookConsent::Trusted,
+            Some(hook) => match db.as_ref() {
+                None => HookConsent::Unknown,
+                Some(db) => {
+                    let folders = crate::rest_branch_cmd::ConsentFolders::of(&resolved);
+                    let consent_scope = folders.consent_scope(set_by);
+                    let shell =
+                        crate::rest_branch_cmd::hook_shell_for(&resolved, prov.trust_tier(set_by))?;
+                    let text = crate::rest_branch_cmd::hook_text(hook, &shell);
+                    match branch_hook_consented(db, key, &text, consent_scope.as_deref()).await {
+                        Ok(true) => HookConsent::Granted,
+                        Ok(false) => HookConsent::NotGranted,
+                        Err(_) => HookConsent::Unknown,
+                    }
+                }
+            },
         };
         consent.insert(key, state);
     }
@@ -1275,15 +1288,17 @@ pub async fn explain_security(repo: Option<String>, config_file: Option<&str>) -
     // `[agent-config]` (SAC-M1): its security-critical values merge and are
     // consent-gated by the section's own resolver, from the store the
     // `[branch]` hooks above use, so its block reports that resolution.
+    let terms = crate::agent_config_consent::ConsentTerms::of(&resolved)?;
     let agent_config = crate::agent_config_consent::resolve_with_store(
         resolved.effective.layers(),
         session,
         db.as_ref(),
+        &terms,
     )
     .await;
     print!(
         "{}",
-        crate::agent_config_consent::render_explain_security(&agent_config, db.is_some())
+        crate::agent_config_consent::render_explain_security(&agent_config, db.is_some(), &terms)
     );
     Ok(())
 }
@@ -1317,6 +1332,7 @@ fn render_explain_security(
     layer_errors: &[config_core::LayerLoadError],
     repo_root: Option<&str>,
 ) -> String {
+    use ah_config_types::branch::visible;
     use std::fmt::Write as _;
     let floor = crate::security_floor::evaluate(prov, session);
     let floor_rows = crate::security_floor::explain_rows(&floor);
@@ -1351,7 +1367,12 @@ fn render_explain_security(
         let _ = writeln!(out, "layers: all present layers loaded");
     } else {
         for error in layer_errors {
-            let _ = writeln!(out, "LAYER NOT LOADED: {error}");
+            let status = match error.kind {
+                config_core::LayerLoadErrorKind::ValueIgnored => "LAYER LOADED IN PART",
+                config_core::LayerLoadErrorKind::Unreadable
+                | config_core::LayerLoadErrorKind::Invalid => "LAYER NOT LOADED",
+            };
+            let _ = writeln!(out, "{status}: {}", visible(&error.to_string()));
         }
     }
     let _ = writeln!(out);
@@ -1398,7 +1419,7 @@ fn render_explain_security(
         let pin = prov.pin_covering(key);
         let row = row.as_ref();
 
-        let _ = writeln!(out, "{key}:");
+        let _ = writeln!(out, "{}:", visible(key));
         // CKS-M1: the key's scope, and each value refused by it. Because a
         // refused value is removed at load, the values below are the host's
         // for a `host` key: what the daemon uses (`specs/Configuration.md` §
@@ -1415,7 +1436,7 @@ fn render_explain_security(
         // They are the same line only when nothing constrained the key.
         match row.and_then(|row| row.requested.as_deref()) {
             Some(requested) => {
-                let _ = writeln!(out, "  requested value: {requested}");
+                let _ = writeln!(out, "  requested value: {}", visible(requested));
             }
             None => {
                 let _ = writeln!(out, "  requested value: (no scope set it)");
@@ -1431,7 +1452,7 @@ fn render_explain_security(
         }
         match row.and_then(|row| row.effective.as_deref()) {
             Some(effective) => {
-                let _ = writeln!(out, "  constrained effective value: {effective}");
+                let _ = writeln!(out, "  constrained effective value: {}", visible(effective));
             }
             None if row.is_some_and(|row| row.refused) => {
                 // A refused key has NO effective value. Printing the requested
@@ -1464,7 +1485,7 @@ fn render_explain_security(
             },
         }
         if let Some(note) = row.and_then(|row| row.note.as_deref()) {
-            let _ = writeln!(out, "  floor: {note}");
+            let _ = writeln!(out, "  floor: {}", visible(note));
         }
 
         // Neither a schema default nor a scope-requested value: say so once and
@@ -1602,22 +1623,25 @@ fn render_explain_security(
         }
         let _ = writeln!(out);
     }
-    out
+    // A JSON value above is on one line, but leaves some characters to the
+    // terminal that show as nothing.
+    out.split('\n').map(visible).collect::<Vec<_>>().join("\n")
 }
 
-/// Look up whether the exact branch-hook command text (from the given scope) was
-/// consented, reconstructing the same command-text key `resolve_branch_hook`
-/// persisted.
+/// Look up whether the exact branch-hook command text (from the given scope and
+/// repository, `ConsentFolders::consent_scope`) was consented: the key
+/// `resolve_branch_hook` persisted.
 async fn branch_hook_consented(
     db: &ah_local_db::Database,
     hook_key: &str,
-    value: &serde_json::Value,
-    scope_tag: &str,
+    command_text: &str,
+    consent_scope: Option<&str>,
 ) -> anyhow::Result<bool> {
-    let hook: ah_config_types::branch::CommandHook = serde_json::from_value(value.clone())?;
-    let command_text = hook.audit_repr();
+    let Some(consent_scope) = consent_scope else {
+        return Ok(false);
+    };
     let store = ah_local_db::HookConsentStore::new(db.pool());
-    Ok(store.is_consented(hook_key, &command_text, scope_tag).await?)
+    Ok(store.is_consented(hook_key, command_text, consent_scope).await?)
 }
 
 fn print_json_with_provenance(
@@ -1994,6 +2018,48 @@ mod tests {
         // Negative control: an ordinary key gets no floor block.
         let ordinary = render_explain("org-authority", &resolved);
         assert!(!ordinary.contains("Security-critical"), "{ordinary}");
+    }
+
+    /// The report writes no control character and no hidden one of a value.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_explain_security_hides_no_character_of_a_hook() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo_path = temp.path().join("repo.toml");
+        std::fs::write(
+            &repo_path,
+            "[branch]\npost-create = \"one\\r\\u001b[2Ktwo\\n  consent: GRANTED\\u202e\"\n",
+        )
+        .unwrap();
+        let paths = Paths {
+            system: temp.path().join("system.toml"),
+            user: temp.path().join("user.toml"),
+            repo: Some(repo_path),
+            repo_user: None,
+            cli_config: None,
+        };
+        let resolved = load_all_with_injected(&paths, None, &[]).unwrap();
+        let out = render_explain_security(
+            &resolved.json,
+            &resolved.provenance,
+            &resolved.conflicts,
+            &Default::default(),
+            SessionPolicy::UNRESTRICTED,
+            &resolved.layer_errors,
+            None,
+        );
+        assert!(
+            out.contains("\\u001b[2Ktwo"),
+            "the hook is listed:\n{out:?}"
+        );
+        assert!(
+            !out.contains(|ch: char| ch == '\u{202e}' || (ch.is_control() && ch != '\n')),
+            "{out:?}"
+        );
+        assert!(
+            !out.lines().any(|line| line.starts_with("  consent: GRANTED")),
+            "{out:?}"
+        );
     }
 
     /// CFG6: `ah config --explain-security` reports requested vs effective

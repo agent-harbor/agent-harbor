@@ -322,6 +322,10 @@ names `--agent` takes and its refusals, and the other exit statuses. The mandate
 [Manager-Agent.md → Questions from the command line](../Manager-Agent.md#questions-from-the-command-line-ah-manager-ask)
 (FM-REQ57).
 
+From inside a session, asking is on by default wherever a Manager runs
+([Manager-Agent.md → Questions from the command line](../Manager-Agent.md#questions-from-the-command-line-ah-manager-ask);
+_Approved 2026-12-27 by ZK (Manager mandate)._).
+
 ```text
 ah manager ask [<TEXT> | - | --file <FILE>] [--thread <ID>] [--wait]
                [--timeout <DURATION>] [--agent <NAME>]
@@ -527,7 +531,9 @@ ah agent bundle <ITEM> --file <BUNDLE>
 - With `refine`, the command also posts the bundle's `requests` as one comment on the
   item's feedback request
   ([Agent-Feedback.md → Comments and in-place revisions](../Agent-Feedback.md#comments-and-in-place-revisions)),
-  which the server records with author `manager`. An item without a feedback request
+  which the server records with author `manager`, with the Manager's name and a link to the Manager session
+  ([Manager-Agent.md → The record of a Manager act](../Manager-Agent.md#the-record-of-a-manager-act)).
+  An item without a feedback request
   it can revise (a held question) refuses `refine` with exit 2.
 - A bundle with a field the bundle does not have (an answer or a recommendation) is
   refused with exit 2 before anything is sent.

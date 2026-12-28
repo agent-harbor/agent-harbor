@@ -681,8 +681,7 @@ impl CreateArgs {
         let tenant = TenantContext::default();
         // This is the one starting-point command that runs the user's
         // `build-command`, so it is the one that must resolve the interpreter
-        // from configuration. Scoped to `self.repo` so the repository's own
-        // `.agents/config.toml` participates in the merge.
+        // from configuration.
         let provider = persistent_git_provider(&db, &tenant)
             .with_command_shell(command_shell_for_repo(&self.repo)?);
         self.run_with_provider(&provider).await?;
@@ -1037,17 +1036,21 @@ fn persistent_git_provider(
     )
 }
 
-/// Resolve the interpreter for `build-command` from the configuration layers
+/// Resolve the interpreter for `--build-command` from the configuration layers
 /// visible at `repo_path`.
 ///
-/// The `command-execution-shell*` keys are ordinary top-level configuration, so
-/// they merge through the standard precedence chain (CLI > env > repo-user >
-/// repo > user > system) before the OS-specific-beats-generic rule is applied.
+/// The person typed the command, so it runs under an interpreter that the
+/// person or an administrator set ([`crate::config::command_shell_for`]).
 /// See `specs/Configuration.md` §"Command execution shell".
 fn command_shell_for_repo(repo_path: &str) -> Result<ah_starting_point::BuildShell> {
     let loaded = crate::config::load_config(Some(repo_path), None, None)
         .context("Failed to load configuration for command-execution-shell resolution")?;
-    Ok(crate::config::command_shell(&loaded.command_execution))
+    let found = crate::config::command_shell_for(
+        &loaded,
+        config_core::Scope::Flags.trust_tier(),
+        ah_config_types::policy_floor::SessionPolicy::from_env(),
+    )?;
+    Ok(found.shell)
 }
 
 /// Estimate the total size (in bytes) of a directory by recursively walking
@@ -1907,5 +1910,39 @@ mod tests {
 
         // Invalid: empty string.
         assert!(parse_cost_weights("").is_err());
+    }
+
+    /// A typed `--build-command` runs under the person's own interpreter, not
+    /// under the repository's.
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_build_command_runs_under_the_persons_interpreter() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let root = tempfile::tempdir().expect("tempdir");
+        let ah_home = root.path().join("ah-home");
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(&ah_home).expect("mkdir ah-home");
+        std::fs::create_dir_all(repo.join(".agents")).expect("mkdir .agents");
+        std::fs::write(
+            ah_home.join("config.toml"),
+            "command-execution-shell = \"own-sh -c\"\n",
+        )
+        .expect("write the user configuration");
+        std::fs::write(
+            repo.join(".agents").join("config.toml"),
+            format!(
+                "command-execution-shell-{} = \"repo-sh -c\"\n",
+                std::env::consts::OS
+            ),
+        )
+        .expect("write the repository configuration");
+        // `EnvSnapshot` restores the variables.
+        unsafe {
+            std::env::set_var("AH_HOME", &ah_home);
+            std::env::remove_var(ah_config_types::session_trust::THIRD_PARTY_GRANT_ENV);
+        }
+
+        let shell = command_shell_for_repo(&repo.to_string_lossy()).expect("an interpreter");
+        assert_eq!(shell.program(), "own-sh");
     }
 }

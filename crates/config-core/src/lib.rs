@@ -16,6 +16,7 @@ pub mod loader;
 pub mod merge;
 pub mod otel_floor;
 pub mod paths;
+mod protected_tables;
 pub mod provenance;
 pub mod schema;
 // Shared with `build.rs` via `#[path = "src/schema_gate.rs"]`: the build script
@@ -251,8 +252,8 @@ impl LayerFault {
 
 /// Which way a layer failed.
 ///
-/// Two arms, because they are two different operator actions: an unreadable layer is
-/// a permission or filesystem problem, and an invalid one is an editing problem.
+/// An arm for each operator action: an unreadable layer is a permission or filesystem
+/// problem, and an invalid one, whole or in one table, is an editing problem.
 /// Collapsing them into one message is what made the `EACCES` case indistinguishable
 /// from an absent file in the first place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -268,17 +269,21 @@ pub enum LayerLoadErrorKind {
     Unreadable,
     /// The file was readable and its contents are not a valid configuration layer.
     Invalid,
+    /// A protected key, or a table that holds one, has a value of another kind.
+    /// That value is ignored, and the rest of the layer applies.
+    ValueIgnored,
 }
 
 impl LayerLoadErrorKind {
     /// Every kind.
-    pub const ALL: &'static [Self] = &[Self::Unreadable, Self::Invalid];
+    pub const ALL: &'static [Self] = &[Self::Unreadable, Self::Invalid, Self::ValueIgnored];
 
     /// The stable, greppable identifier.
     pub const fn id(self) -> &'static str {
         match self {
             Self::Unreadable => "configuration_layer_unreadable",
             Self::Invalid => "configuration_layer_invalid",
+            Self::ValueIgnored => "configuration_value_ignored",
         }
     }
 }
@@ -293,13 +298,21 @@ impl LayerLoadError {
 impl std::fmt::Display for LayerLoadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let what = match self.kind {
-            LayerLoadErrorKind::Unreadable => "could not be inspected",
-            LayerLoadErrorKind::Invalid => "is not a valid configuration layer",
+            LayerLoadErrorKind::Unreadable => {
+                "could not be inspected, so it contributed nothing to the resolved configuration"
+            }
+            LayerLoadErrorKind::Invalid => {
+                "is not a valid configuration layer, so it contributed nothing to the resolved \
+                 configuration"
+            }
+            LayerLoadErrorKind::ValueIgnored => {
+                "has a value of another kind at or above a protected key, so that value is \
+                 ignored and the rest of the layer applies"
+            }
         };
         write!(
             f,
-            "{}: the {:?}-scope configuration layer at {} {what}, so it contributed nothing \
-             to the resolved configuration",
+            "{}: the {:?}-scope configuration layer at {} {what}",
             self.id(),
             self.scope,
             self.path.display()
@@ -370,6 +383,9 @@ pub fn warn_about_unloaded_layers(errors: &[LayerLoadError]) {
         // Ignored deliberately: a closed stderr must not fail configuration
         // loading, and there is nowhere left to report the failure to report.
         let _ = writeln!(stderr, "warning: {error}");
+        if error.kind == LayerLoadErrorKind::ValueIgnored {
+            continue;
+        }
         let _ = writeln!(
             stderr,
             "warning: every setting in that file is being ignored, including any that \
@@ -846,6 +862,26 @@ pub fn load_all_with_workspace_file(
     // order while preserving insertion order among same-scope layers.
     layers.sort_by_key(|(_, scope, _, _, _)| *scope);
 
+    // A protected key and the tables above it hold the kind of value they are
+    // read as: what does not follow that is taken out here, before conflicts,
+    // pins and the merge see it.
+    let mut usable = Vec::with_capacity(layers.len());
+    for (layer, scope, fragment, tier, origin) in layers {
+        let layer = protected_tables::usable_layer(
+            layer,
+            scope,
+            tier,
+            origin.as_deref(),
+            fragment,
+            policy,
+            &mut layer_errors,
+        )?;
+        if let Some(layer) = layer {
+            usable.push((layer, scope, fragment, tier, origin));
+        }
+    }
+    let layers = usable;
+
     // Conflict detection (Configuration.md §"Conflict warnings"): capture the
     // leaf values of the in-tree repo scope and, per database-repo fragment, the
     // leaves it sets. After the merge, any key both set to a *different* value is
@@ -853,8 +889,10 @@ pub fn load_all_with_workspace_file(
     // so a pinned key is still reported (with its pin outcome).
     // A key whose scope these layers may not set is refused from both, so
     // neither value merges and there is no conflict to report.
+    // A repository layer that is not merged has none, either.
     let repo_leaves: std::collections::BTreeMap<String, J> = repo_layer
         .as_ref()
+        .filter(|_| !layer_errors.iter().any(|error| error.scope == Repo))
         .map(|l| {
             let mut out = std::collections::BTreeMap::new();
             collect_leaves(&l.json, "", &mut out);
@@ -895,7 +933,7 @@ pub fn load_all_with_workspace_file(
         //    load", step 1): a daemon-wide key this layer may not set is
         //    removed from its document and recorded, before pins and the
         //    floor see it.
-        let admitted = admit_layer(layer, scope, tier, origin.as_deref(), &mut prov);
+        let admitted = admit_layer(&layer, scope, tier, origin.as_deref(), &mut prov);
         let layer = &admitted;
 
         // 1. Mask keys already pinned by more-foundational layers. Before
@@ -909,6 +947,7 @@ pub fn load_all_with_workspace_file(
         let mut masked_layer = layer.clone();
         let mut dropped = std::collections::BTreeMap::new();
         for (key, pin_scope) in &pinned {
+            drop_value_above_pin(&mut masked_layer, key, &mut dropped);
             mask_pin(
                 layer,
                 key,
@@ -1102,6 +1141,28 @@ fn mask_pin(
     }
 }
 
+/// The tables above the pinned path `pin` stay tables: take a value of another
+/// kind there out of `masked_layer` and record it in `dropped` under its own
+/// path. A `null` changes nothing in the merge and stays.
+fn drop_value_above_pin(
+    masked_layer: &mut J,
+    pin: &str,
+    dropped: &mut std::collections::BTreeMap<String, J>,
+) {
+    for (end, _) in pin.match_indices('.') {
+        let parent = &pin[..end];
+        match value_at(masked_layer, parent) {
+            Some(J::Object(_)) => {}
+            None | Some(J::Null) => return,
+            Some(value) => {
+                dropped.insert(parent.to_string(), value.clone());
+                enforcement::remove_dotted(masked_layer, parent);
+                return;
+            }
+        }
+    }
+}
+
 /// Report each scope refusal once per process per (layer, key), naming the
 /// key and the layer and never the value (`specs/Configuration.md` §
 /// "Enforcement at load": a refused value does not stop the load).
@@ -1201,8 +1262,11 @@ fn record_layer_provenance(
                 record_layer_provenance(v, scope, fragment, prov, &pfx);
             }
         }
+        // The merge keeps the value below a `null` ([`merge::merge_two_json`]),
+        // and that value keeps its origin.
+        Null => {}
         _ => {
-            // Record scalar/null/array values (arrays merge wholesale).
+            // Record scalar/array values (arrays merge wholesale).
             prov.winner.insert(prefix.to_string(), scope);
             prov.changes.entry(prefix.to_string()).or_default().push((scope, layer.clone()));
             // Track (or clear) the owning database fragment for this key so a
@@ -1562,11 +1626,11 @@ mod m18_layer_error_tests {
         );
     }
 
-    /// The two kinds are distinct, have unique snake_case ids, and the set is closed.
+    /// The kinds are distinct, have unique snake_case ids, and the set is closed.
     #[test]
     #[serial_test::parallel(env)]
     fn the_layer_error_kinds_are_closed_and_unique() {
-        assert_eq!(LayerLoadErrorKind::ALL.len(), 2);
+        assert_eq!(LayerLoadErrorKind::ALL.len(), 3);
         let mut ids: Vec<&str> = LayerLoadErrorKind::ALL.iter().map(|k| k.id()).collect();
         let before = ids.len();
         ids.sort_unstable();
@@ -1931,6 +1995,19 @@ mod tests {
         if let Some(value) = original_socket {
             std::env::set_var("AH_FS_SNAPSHOTS_DAEMON_SOCKET", value);
         }
+    }
+
+    /// `AH_MONITORING` is the launcher's word to its agent and no value of the
+    /// `[monitoring]` table.
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_monitoring_variable_is_no_configuration_key() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        std::env::set_var("AH_MONITORING", "1");
+        std::env::set_var("AH_EDITOR", "the-control");
+        let overlay = env::env_overlay().unwrap();
+        assert_eq!(overlay["editor"], "the-control");
+        assert_eq!(overlay.get("monitoring"), None);
     }
 
     /// Verifies that CLI flag key-value pairs are correctly converted into a nested

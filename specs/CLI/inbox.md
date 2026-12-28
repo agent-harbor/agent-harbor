@@ -71,13 +71,15 @@ own routes (`/sessions/{id}/sudo-approvals/...`, `/domain-approvals/...`) and is
   `/conversation-dispatches/{id}/approve|reject`) to a Manager's token.
 - The server and the credential resolve as for every REST command (`--hub`/`--server`, or
   `AH_API_BASE_URL` with `AH_JWT`, as in a Manager session).
-- Under a Manager's token the route enforces the target session's consent
-  ([Manager-Agent.md → FM-REQ8](../Manager-Agent.md#fm-req8-drafted-and-automatic-answers-on-a-timeline)):
+- Under a Manager's token the route applies the consent rule: the mandate in force for the
+  target session must cover the act
+  ([Manager-Agent.md → The mandate and the consent rule](../Manager-Agent.md#the-mandate-and-the-consent-rule)):
   `answer` needs `questions` (or `all`), `approve` needs `permissions` (or `all`). The server decides
   by what the request is, not by the command: a held permission gate answered on this route, by
   `approve`, by `confirm` or by text such as "Allow once", needs `permissions`. Otherwise the
-  server answers `403` naming consent and the command fails with that reason; a session without
-  auto-answer takes no Manager act at all. An item of another tenant is `404`.
+  server answers `403` (`manager_mandate_not_covered`, or `manager_mandate_unreadable`;
+  approval: pending) and the command fails with that reason; under a
+  mandate that covers no category, or cannot be read, no Manager act is admitted. An item of another tenant is `404`.
 
 **`ah inbox route` is dropped** (decided 2026-11-26 by operator, relayed by fm-mgr: B33): to hand an item
 to another session, brief it with `ah agent command message id:<SESSION_ID> --message <TEXT>` (a
@@ -93,8 +95,9 @@ DESCRIPTION
   The inbox in selector order: one row per item with its position, kind, session
   (title, else id, with its host), its id and its one-line explanation; a
   blocked question's text follows on its own line, then, for an item that
-  carries its session's consent to the Manager (`manager`), a `manager:` line
-  in the words of `ah session show` (`manager: may answer questions`). A
+  carries the mandate's verdict for its session (`manager.workspaceMandate`), a
+  `manager:` line in the words of `ah session show` (`manager: may answer
+  questions`). A
   hub's fleet items do not carry it (HHP-M3); `ah session show` has it.
 
 OPTIONS

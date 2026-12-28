@@ -39,6 +39,7 @@ pub mod shim;
 use std::path::Path;
 
 use ah_config_types::agent_config::{HookCommand, HookEvent, HookOnFailure};
+use ah_config_types::policy_floor::ConfigScopeTier;
 use ah_scenario_format::agent_question::config_facet::{
     ConfigSupport, HookDialect, HookRegistration, NativeForm,
 };
@@ -68,9 +69,23 @@ pub const DEFAULT_TIMEOUT_SECS: u32 = 60;
 pub struct HookRuntime {
     /// The `ah` program a registration runs (an absolute path at launch).
     pub ah_program: String,
-    /// The interpreter and its arguments a command string is appended to
+    /// The interpreter and its arguments that the command string of a
+    /// repository's or an unenrolled workspace's hook is appended to
     /// (`["sh", "-c"]`).
     pub command_shell: Vec<String>,
+    /// The interpreter and its arguments for every other hook: of the user, an
+    /// administrator, the invocation and an Extension.
+    pub own_command_shell: Vec<String>,
+}
+
+impl HookRuntime {
+    /// The interpreter of a command string that a layer of tier `tier` defines.
+    pub fn shell_for(&self, tier: ConfigScopeTier) -> &[String] {
+        match tier {
+            ConfigScopeTier::Untrusted => &self.command_shell,
+            ConfigScopeTier::Configured | ConfigScopeTier::InvokingUser => &self.own_command_shell,
+        }
+    }
 }
 
 impl Default for HookRuntime {
@@ -82,6 +97,7 @@ impl Default for HookRuntime {
         };
         Self {
             ah_program: "ah".to_string(),
+            own_command_shell: command_shell.clone(),
             command_shell,
         }
     }
@@ -304,13 +320,18 @@ impl ConceptEmitter for Hooks {
     }
 }
 
-/// The argv of a hook's command: an argv array as given, a string appended
-/// to the command execution shell.
-fn command_argv(command: &HookCommand, runtime: &HookRuntime) -> Vec<String> {
+/// The argv of the command of a hook from `source`: an argv array as given, a
+/// string appended to the command execution shell of the layer that defines it
+/// ([`HookRuntime::shell_for`]).
+fn command_argv(command: &HookCommand, source: &ItemSource, runtime: &HookRuntime) -> Vec<String> {
+    let tier = match source {
+        ItemSource::Config(layer) => layer.scope.tier,
+        ItemSource::Extension { .. } => ConfigScopeTier::Configured,
+    };
     match command {
         HookCommand::Argv(argv) => argv.clone(),
         HookCommand::Shell(text) => {
-            let mut argv = runtime.command_shell.clone();
+            let mut argv = runtime.shell_for(tier).to_vec();
             argv.push(text.clone());
             argv
         }
@@ -427,7 +448,7 @@ fn register(
                 key: hook.item.source.key("hooks", &hook.item.id),
                 event: hook.item.event,
                 matcher: hook.item.matcher.clone(),
-                argv: command_argv(&hook.item.command, &inputs.hook_runtime),
+                argv: command_argv(&hook.item.command, &hook.item.source, &inputs.hook_runtime),
                 timeout_secs: hook.timeout_secs,
                 deadline_ms: deadline_ms(hook.timeout_secs),
                 on_failure: hook.item.on_failure.unwrap_or(HookOnFailure::Allow),
@@ -507,4 +528,47 @@ fn place_files(
         first.get_or_insert(placement.path);
     }
     first.ok_or_else(|| "nothing to register".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_config_types::agent_config::LayerRef;
+    use ah_config_types::policy_floor::ScopeRef;
+
+    /// A command string runs under the interpreter of the layer that defines
+    /// it, an Extension's under the user's. A list of arguments has none.
+    #[test]
+    fn a_command_string_runs_under_the_interpreter_of_its_layer() {
+        let runtime = HookRuntime {
+            command_shell: vec!["repo-sh".to_string(), "-c".to_string()],
+            own_command_shell: vec!["own-sh".to_string(), "-c".to_string()],
+            ..HookRuntime::default()
+        };
+        let layer = |tier| {
+            ItemSource::Config(LayerRef {
+                scope: ScopeRef::new("a-layer", tier),
+                origin: None,
+            })
+        };
+        let extension = ItemSource::Extension {
+            name: "an-extension".to_string(),
+            dir: "an-extension".into(),
+        };
+        for (source, shell) in [
+            (layer(ConfigScopeTier::Untrusted), "repo-sh"),
+            (layer(ConfigScopeTier::Configured), "own-sh"),
+            (layer(ConfigScopeTier::InvokingUser), "own-sh"),
+            (extension, "own-sh"),
+        ] {
+            let string = HookCommand::Shell("a".to_string());
+            assert_eq!(
+                command_argv(&string, &source, &runtime),
+                [shell, "-c", "a"],
+                "{source:?}"
+            );
+            let list = HookCommand::Argv(vec!["a".to_string()]);
+            assert_eq!(command_argv(&list, &source, &runtime), ["a"], "{source:?}");
+        }
+    }
 }

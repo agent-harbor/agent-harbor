@@ -475,15 +475,15 @@ OPTIONS
                                      `unexpected argument '--task-executor'`. `ah task`
                                      implies the `agent-harbor` engine and exposes no flag
                                      to change it; the flag exists on `ah agent start`.
-                                     The engine-derived `--auto-answer` default below is
-                                     computed from that implied engine.
-  --auto-answer <CATEGORIES>         Comma-separated set of interaction categories AH may
-                                     answer automatically (via the Manager) instead of
-                                     asking a human: questions, permissions, feedback,
-                                     product-decisions, continue, plus `all` / `none`.
-                                     Default is engine-derived (see note). Maps to the Manager's
-                                     ConsentBoundary; see Configuration.md and
-                                     Agent-Question-Automation.md.
+                                     The engine no longer changes what the Manager may
+                                     answer (see `--auto-answer`).
+  --auto-answer <CATEGORIES>         Only `safety-prompts` takes effect (approval:
+                                     pending). The Manager's
+                                     categories (questions, permissions, feedback,
+                                     product-decisions, continue, `all`, `none`) are its
+                                     mandate, read from the trusted configuration layers
+                                     only; given here they are ignored with a warning
+                                     (see note).
   --completion-criteria <FILE>       The task's completion criteria: a JSON file, or TOML
                                      when FILE ends in `.toml`, holding the REST
                                      `completionCriteria` object (required paths and a
@@ -506,13 +506,12 @@ Notes:
   `agent-harbor` (the orchestrated long-horizon engine), not `native` as before. The same
   default applies to `ah implement`, `ah plan`, and `ah research`. The direct agent launchers
   (`ah agent start`, `ah <agent>`) keep the `native` default unless `--task-executor` is given.
-- **`--auto-answer` default is engine-derived**, applied after the engine is resolved: engines
-  `agent-harbor` / `manager-harness` default to `all`; `native` defaults to `none`. So `ah task`
-  (and `implement` / `plan` / `research`) default to `--auto-answer all`, while the direct
-  launchers default to `none`. `--auto-answer` participates in the standard precedence chain
-  (flag > `AH_AUTO_ANSWER` env > `[manager] auto-answer` config); it has no clap `default_value`.
-  See [Configuration.md](../Configuration.md#manager-section) and
-  [Agent-Question-Automation.md](../Agent-Question-Automation.md#answering-policy-the---auto-answer-knob).
+- **What the Manager may answer is its mandate**, not a launch setting (_Approved 2026-12-27 by
+  ZK (Manager mandate)._): the `[manager] auto-answer` set, read only from the trusted
+  configuration layers (approval: pending). `--auto-answer` and `AH_AUTO_ANSWER` do not
+  change it, and a launch that names a Manager category in them prints a warning (approval:
+  pending). See [Configuration.md](../Configuration.md#manager-section) and
+  [Agent-Question-Automation.md](../Agent-Question-Automation.md#answering-policy-the-mandates-category-set).
 - Alias: `--crate-metadata-commits` is accepted as a synonym for `--create-metadata-commits` for convenience.
 - Workspace selection flows through `prepare_workspace_with_fallback`, persisting the chosen provider and working-copy mode alongside session metadata. Cloud agents and any browser-automation flags (including `--browser-profile`, `--workspace`, and `--codex-workspace`) are disabled for this release and will return a clear error.
 - Delivery: `--delivery pr` requires `--target-branch` and an explicit push to a configured remote (non-interactive requires `--push-to-remote true`). `--delivery patch` never pushes; branch delivery prompts unless push intent is provided. This flag's vocabulary is `pr|branch|patch` and nothing else: it decides how a **finished** task's result is handed back. The refinement campaigns spell their own `--delivery` `commit|no-commit|branch|pr`, because a per-round checkpoint inside a running campaign is a different decision — see [`ah spec`](ai-workflow.md#ah-spec-specification-lifecycle). Same flag name, disjoint value sets, on purpose.

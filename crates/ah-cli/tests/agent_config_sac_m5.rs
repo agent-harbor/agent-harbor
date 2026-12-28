@@ -92,6 +92,7 @@ fn runtime() -> HookRuntime {
     HookRuntime {
         ah_program: ah_bin().to_string_lossy().into_owned(),
         command_shell: vec!["sh".into(), "-c".into()],
+        own_command_shell: vec!["sh".into(), "-c".into()],
     }
 }
 
@@ -740,6 +741,7 @@ fn sac_m5_documented_payload_deny_per_agent() {
 /// hook from the user's own layer needs no consent.
 #[tokio::test]
 async fn sac_m5_repo_hook_requires_consent() {
+    use ah_cli::agent_config_consent::ConsentTerms;
     use ah_cli::agent_config_launch::plan_launch;
 
     let mut log = FailureLog::new(SUITE, "sac_m5_repo_hook_requires_consent");
@@ -759,6 +761,7 @@ async fn sac_m5_repo_hook_requires_consent() {
             "[[agent-config.hooks]]\nid = \"guard\"\nevent = \"pre-tool-use\"\ncommand = \"{command}\"\n"
         )
     };
+    let terms = ConsentTerms::new(Some(root.path()), None, runtime());
     let plan_with = |toml_text: String, tier: ConfigScopeTier| {
         let layers = vec![layer(
             if tier == ConfigScopeTier::Untrusted {
@@ -772,6 +775,7 @@ async fn sac_m5_repo_hook_requires_consent() {
         let context = context.clone();
         let target = target.clone();
         let db = &db;
+        let terms = &terms;
         async move {
             plan_launch(
                 &layers,
@@ -781,7 +785,7 @@ async fn sac_m5_repo_hook_requires_consent() {
                 SessionPolicy::UNRESTRICTED,
                 Some(db),
                 &ah_agents::agent_config::LaunchFacts::default(),
-                &runtime(),
+                terms,
             )
             .await
         }
@@ -820,7 +824,9 @@ async fn sac_m5_repo_hook_requires_consent() {
     assert!(question.text.contains("./guard.sh"), "{question:?}");
 
     // 2. Consented: registered, and the snapshot runs that command.
-    ah_cli::agent_config_consent::record_consent(&db, &question).await.unwrap();
+    ah_cli::agent_config_consent::record_consent(&db, &question, &terms)
+        .await
+        .unwrap();
     let second = plan_with(repo_hook("./guard.sh"), ConfigScopeTier::Untrusted).await;
     log.note(&format!("after consent: {:#?}", second.plan.report));
     assert!(
@@ -869,4 +875,139 @@ async fn sac_m5_repo_hook_requires_consent() {
     )
     .await;
     assert_eq!(registered(&user.plan), ["guard"]);
+}
+
+/// A hook runs under the interpreter of the layer that defines it, and a
+/// consent covers a repository's hook with its interpreter: under another one
+/// the hook is withheld. A hook of the user that a repository's toggle restores
+/// keeps the user's.
+#[tokio::test]
+async fn a_consent_covers_the_interpreter_of_a_hook() {
+    use ah_cli::agent_config_consent::{ConsentTerms, record_consent};
+    use ah_cli::agent_config_launch::plan_launch;
+
+    let db = ah_local_db::Database::open_in_memory().await.expect("in-memory consent store");
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let context = DeliveryContext {
+        session_dir: root.path().join("sessions").join("s"),
+        home: AgentHome::Managed(home),
+        workspace: root.path().to_path_buf(),
+        first_turn: true,
+    };
+    let target = TargetAgent::new(AgentSoftware::Claude, Some("2.1.322".into()));
+    let hook = |id: &str, more: &str| {
+        format!(
+            "[[agent-config.hooks]]\nid = \"{id}\"\nevent = \"pre-tool-use\"\n\
+             command = \"a\"\n{more}"
+        )
+    };
+    let layers = [
+        layer(
+            "user",
+            ConfigScopeTier::Configured,
+            &format!(
+                "{}{}",
+                hook("own", ""),
+                hook("restored", "enabled = false\n")
+            ),
+        ),
+        layer(
+            "repo",
+            ConfigScopeTier::Untrusted,
+            &format!(
+                "{}[[agent-config.hooks]]\nid = \"restored\"\nenabled = true\n",
+                hook("given", "")
+            ),
+        ),
+    ];
+    let terms = |repositorys: &str| {
+        let runtime = HookRuntime {
+            command_shell: vec![repositorys.into(), "-c".into()],
+            own_command_shell: vec!["own-sh".into(), "-c".into()],
+            ..runtime()
+        };
+        ConsentTerms::new(Some(root.path()), None, runtime)
+    };
+    let interpreters = |plan: &AgentConfigPlan| -> Vec<(String, String)> {
+        let snapshot = plan
+            .delivery
+            .files
+            .iter()
+            .find(|f| f.path.ends_with("hooks/session.json"))
+            .expect("the snapshot");
+        let snapshot: Value = serde_json::from_slice(&snapshot.contents).expect("JSON");
+        let hooks = snapshot["hooks"].as_array().expect("hooks");
+        let mut found: Vec<_> = hooks
+            .iter()
+            .map(|hook| {
+                let text = |value: &Value| value.as_str().expect("a string").to_string();
+                (text(&hook["id"]), text(&hook["argv"][0]))
+            })
+            .collect();
+        found.sort();
+        found
+    };
+    let runs = |found: &[(&str, &str)]| -> Vec<(String, String)> {
+        found.iter().map(|(id, shell)| (id.to_string(), shell.to_string())).collect()
+    };
+    let facts = ah_agents::agent_config::LaunchFacts::default();
+    let session = SessionPolicy::UNRESTRICTED;
+
+    let first = terms("repo-sh");
+    let planned = plan_launch(
+        &layers,
+        &[],
+        &target,
+        &context,
+        session,
+        Some(&db),
+        &facts,
+        &first,
+    )
+    .await;
+    assert_eq!(interpreters(&planned.plan), runs(&[("own", "own-sh")]));
+    assert_eq!(planned.pending_consent.len(), 2);
+    for question in &planned.pending_consent {
+        record_consent(&db, question, &first).await.expect("record");
+    }
+    let planned = plan_launch(
+        &layers,
+        &[],
+        &target,
+        &context,
+        session,
+        Some(&db),
+        &facts,
+        &first,
+    )
+    .await;
+    assert_eq!(
+        interpreters(&planned.plan),
+        runs(&[
+            ("given", "repo-sh"),
+            ("own", "own-sh"),
+            ("restored", "own-sh")
+        ])
+    );
+
+    let other = terms("other-sh");
+    let planned = plan_launch(
+        &layers,
+        &[],
+        &target,
+        &context,
+        session,
+        Some(&db),
+        &facts,
+        &other,
+    )
+    .await;
+    assert_eq!(
+        interpreters(&planned.plan),
+        runs(&[("own", "own-sh"), ("restored", "own-sh")])
+    );
+    let asked: Vec<&str> = planned.pending_consent.iter().map(|query| query.key.as_str()).collect();
+    assert_eq!(asked, ["agent-config.hooks.given"]);
 }

@@ -5335,7 +5335,7 @@ adds:
 | A launch refuses a connector without a session only when it has write-gated tools (decision B, § The interceptor)                  | Amended: every connector, and the gateway itself, needs a session; a launch with none obtains one from the daemon (§ Every connector call has a session) |
 | One spend envelope per role for every amount (decision R; [Organizational Context](Organizational-Context.md))                     | Amended: an envelope per capability with an amount, under the role's total (open question 3), and a person's own (open question 16)                      |
 
-The Manager Agent's `--auto-answer` rules are unrelated and unchanged: the
+The Manager Agent's mandate (its `[manager] auto-answer` categories) is unrelated and unchanged: the
 Manager never decides a proposal, and a policy-settled proposal is settled by
 the server.
 
