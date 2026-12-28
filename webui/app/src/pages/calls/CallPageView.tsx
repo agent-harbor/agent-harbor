@@ -11,7 +11,7 @@
 
 import { A } from '@solidjs/router';
 import { Title } from '@solidjs/meta';
-import { Match, Switch, type JSX } from 'solid-js';
+import { Match, Show, Switch, type JSX } from 'solid-js';
 
 import { format, t } from '@agent-harbor/webui-shared/l10n';
 
@@ -24,6 +24,21 @@ import type { CallPageVM } from './call-page-vm';
 
 const button =
   'inline-flex min-h-9 items-center rounded-md border border-border-interactive px-3 text-sm font-medium text-primary focus-ring';
+
+/** Why a page opened from the ring's notification did not answer (WCALL-AREQ3). */
+function AnswerNote(props: { vm: CallPageVM }): JSX.Element {
+  return (
+    <Show when={props.vm.answerNote()}>
+      {note => (
+        <p class="text-sm text-primary" role="status" data-testid="call-page-answer-note">
+          {note() === 'answered_elsewhere'
+            ? format(t`Not answered here: another device answered this call first.`)
+            : format(t`Not answered here: this call has already ended.`)}
+        </p>
+      )}
+    </Show>
+  );
+}
 
 export function CallPageView(props: { vm: CallPageVM }): JSX.Element {
   const vm = props.vm;
@@ -116,6 +131,7 @@ export function CallPageView(props: { vm: CallPageVM }): JSX.Element {
         <Match when={vm.state() === 'elsewhere' && vm.record()}>
           {record => (
             <div class="space-y-4 p-6" data-testid="call-page-elsewhere">
+              <AnswerNote vm={vm} />
               <p class="text-sm font-semibold text-primary" role="status">
                 {(() => {
                   const device = record().answeredOn;
@@ -134,7 +150,8 @@ export function CallPageView(props: { vm: CallPageVM }): JSX.Element {
         </Match>
         <Match when={vm.state() === 'ended' && vm.record()}>
           {record => (
-            <div class="p-6" data-testid="call-page-ended">
+            <div class="space-y-4 p-6" data-testid="call-page-ended">
+              <AnswerNote vm={vm} />
               <CallRecord
                 record={record()}
                 onAnswerVerdict={vm.answerVerdict}

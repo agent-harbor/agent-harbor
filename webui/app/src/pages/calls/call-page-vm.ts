@@ -13,12 +13,19 @@
  * - afterwards: its record (`ended`), whose verdict to confirm is answered
  *   here through the call it names, as long as the hub keeps that call.
  *
+ * Opened from a ring's system notification (`?answer=1`, WCALL-AREQ3), the
+ * page counts as the Answer: the click is the user's action, so it answers the
+ * ring once, through the shell's rings, which ask for the microphone first and
+ * answer only once it is granted. A denied microphone leaves the ring ringing
+ * with its blocked notice; a ring that no longer rings here is left as it is,
+ * and the page says why ({@link AnswerOnOpenNote}).
+ *
  * The page never opens a ring stream or a call's event stream of its own: it
  * reads the shell's ({@link ShellCalls}), so an answer from here is the
  * shell's answer, and the shell's call bar and panel take the call.
  */
 
-import { createSignal, onCleanup, type Accessor } from 'solid-js';
+import { createEffect, createSignal, onCleanup, type Accessor } from 'solid-js';
 
 import type { VoiceCallRecord } from '@agent-harbor/rest-client';
 import { format, t } from '@agent-harbor/webui-shared/l10n';
@@ -43,7 +50,20 @@ export interface CallPageOptions {
   id: Accessor<string>;
   /** `?display=`: `large` shows the call in large-screen mode. */
   display: Accessor<string | undefined>;
+  /** `?answer=1`: the page was opened to answer (WCALL-AREQ3). Default: no. */
+  answerOnOpen?: Accessor<boolean> | undefined;
+  /**
+   * Called once the page has acted on `answerOnOpen`, answering or not, so
+   * the route can drop `?answer=1` and a later visit does not answer again.
+   */
+  onAnswerOnOpenDone?: (() => void) | undefined;
 }
+
+/**
+ * Why a page opened to answer did not: the call was answered on another
+ * device, or it is over. (A ring that is missing shows the page's own notice.)
+ */
+export type AnswerOnOpenNote = 'answered_elsewhere' | 'ended';
 
 export type CallPageState =
   | 'loading'
@@ -91,6 +111,22 @@ export function createCallPageVM(services: CallPageServices, opts: CallPageOptio
     return loaded() ? 'missing' : 'loading';
   };
 
+  // ?answer=1: answer once, as soon as the page knows whether the ring still
+  // rings here. The rings come from the shell at once; the record needs a
+  // read, so a ring that is gone is judged only once the record is loaded.
+  const [answerNote, setAnswerNote] = createSignal<AnswerOnOpenNote | undefined>();
+  let answerOnOpenDone = false;
+  createEffect(() => {
+    if (answerOnOpenDone || !opts.answerOnOpen?.()) return;
+    const current = state();
+    if (current === 'loading') return;
+    answerOnOpenDone = true;
+    if (current === 'ringing') void services.shell?.rings.answer(opts.id());
+    else if (current === 'elsewhere') setAnswerNote('answered_elsewhere');
+    else if (current === 'ended') setAnswerNote('ended');
+    opts.onAnswerOnOpenDone?.();
+  });
+
   const [verdictBusy, setVerdictBusy] = createSignal<number | undefined>();
   const [verdictError, setVerdictError] = createSignal<string | undefined>();
   /** Answers the record's verdict `n`, then reads the record again for its new state. */
@@ -124,6 +160,7 @@ export function createCallPageVM(services: CallPageServices, opts: CallPageOptio
     later: (choice: LaterChoice) => void rings()?.later(opts.id(), choice),
     textMe: () => void rings()?.textMe(opts.id()),
     retry: () => void read(),
+    answerNote,
     answerVerdict,
     verdictBusy,
     verdictError,

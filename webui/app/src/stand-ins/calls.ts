@@ -69,11 +69,13 @@ export interface StandInCallsOptions {
   /** How a response from this surface comes out. Default: it wins. */
   respond?: (ring: Ring, response: RingResponse) => RespondResult;
   /** What the microphone answers. Default: granted. */
-  microphone?: 'granted' | 'denied' | 'unavailable';
+  microphone?: 'granted' | 'denied' | 'unavailable' | undefined;
   /** Whether the page is a secure context. Default: yes. */
   secureContext?: boolean;
   /** Whether notices stay (stories) or leave at once (tests). Default: stay. */
   noticesStay?: boolean;
+  /** Where to record what the stand-in was asked. Default: a fresh list. */
+  log?: string[] | undefined;
 }
 
 export interface StandInCalls {
@@ -85,7 +87,7 @@ export interface StandInCalls {
 }
 
 export function createStandInCalls(options: StandInCallsOptions = {}): StandInCalls {
-  const log: string[] = [];
+  const log: string[] = options.log ?? [];
   let listener: ((event: RingEvent) => void) | undefined;
   const emit = (event: RingEvent) => listener?.(event);
   return {
@@ -432,6 +434,10 @@ export function createStandInCallPageServices(
     answers?: string[];
     /** Each answer is refused, as for a call the hub forgot. */
     answerFails?: boolean;
+    /** What the microphone answers on Answer. Default: granted. */
+    microphone?: StandInCallsOptions['microphone'];
+    /** Records what the rings' stand-in was asked (microphone, responses). */
+    log?: string[];
   } = {},
 ): CallPageServices {
   // The verdicts answered so far, by `<callId>/<n>`: their state now.
@@ -444,7 +450,13 @@ export function createStandInCallPageServices(
         return state ? { ...verdict, state } : verdict;
       }),
     }));
-  const rings = createRingsVM(createStandInCalls({ rings: options.rings ?? [] }).services);
+  const rings = createRingsVM(
+    createStandInCalls({
+      rings: options.rings ?? [],
+      microphone: options.microphone,
+      log: options.log,
+    }).services,
+  );
   const answered: AnsweredCall | undefined = options.answered
     ? { ring: options.answered, callId: 'call-1', releaseMicrophone: () => undefined }
     : undefined;

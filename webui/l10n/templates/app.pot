@@ -262,7 +262,7 @@ msgstr ""
 msgid "{$first}; {$joiner} joined at {$when}"
 msgstr ""
 
-#: webui/app/src/pages/calls/CallPageView.tsx:62
+#: webui/app/src/pages/calls/CallPageView.tsx:77
 msgid "All calls"
 msgstr ""
 
@@ -605,7 +605,7 @@ msgstr ""
 msgid "Remove {$name}"
 msgstr ""
 
-#: webui/app/src/pages/calls/CallPageView.tsx:60
+#: webui/app/src/pages/calls/CallPageView.tsx:75
 msgid "There is no such call."
 msgstr ""
 
@@ -664,7 +664,7 @@ msgstr ""
 msgid "normal"
 msgstr ""
 
-#: webui/app/src/pages/calls/CallPageView.tsx:47
+#: webui/app/src/pages/calls/CallPageView.tsx:62
 msgid "Loading the call…"
 msgstr ""
 
@@ -688,7 +688,7 @@ msgstr ""
 msgid "The passkey prompt was closed. Try again to sign in with your passkey."
 msgstr ""
 
-#: webui/app/src/pages/calls/CallPageView.tsx:84
+#: webui/app/src/pages/calls/CallPageView.tsx:99
 msgid "Calls need HTTPS on this address."
 msgstr ""
 
@@ -2242,6 +2242,10 @@ msgid ""
 "* {{{$escalation}. Needs {$count} independent model families to agree on a consensus answer or promotion.}}"
 msgstr ""
 
+#: webui/app/src/pages/calls/CallPageView.tsx:35
+msgid "Not answered here: another device answered this call first."
+msgstr ""
+
 #. minor: the currency's minor unit, e.g. cents
 #: webui/app/src/components/settings/CapabilityPolicySettings.tsx:305
 msgid "per day (minor)"
@@ -2386,7 +2390,7 @@ msgstr ""
 msgid "Receive sign-in links by email"
 msgstr ""
 
-#: webui/app/src/pages/calls/call-page-vm.ts:121
+#: webui/app/src/pages/calls/call-page-vm.ts:157
 msgctxt "noun"
 msgid "Call"
 msgstr ""
@@ -3331,12 +3335,12 @@ msgstr ""
 msgid "Your subscriptions saved {$saved} vs API rates over {$span}."
 msgstr ""
 
-#: webui/app/src/pages/calls/CallPageView.tsx:52
+#: webui/app/src/pages/calls/CallPageView.tsx:67
 msgid "The call could not be loaded."
 msgstr ""
 
 #. device is the name of the device that answered the call.
-#: webui/app/src/pages/calls/CallPageView.tsx:124
+#: webui/app/src/pages/calls/CallPageView.tsx:140
 msgid "In progress on {$device}. This device has no audio for it."
 msgstr ""
 
@@ -4401,7 +4405,7 @@ msgstr ""
 msgid "Agent Harbor renews access on its own when your session expires — your agents won't stall waiting for you to log back in. You'll approve one quick extra step during sign-in."
 msgstr ""
 
-#: webui/app/src/pages/calls/CallPageView.tsx:128
+#: webui/app/src/pages/calls/CallPageView.tsx:144
 msgid "In progress. This device has no audio for it."
 msgstr ""
 
@@ -4784,7 +4788,7 @@ msgstr ""
 msgid "This browser cannot receive notifications. On an iPhone, add Agent Harbor to the Home Screen and open it from there."
 msgstr ""
 
-#: webui/app/src/pages/calls/CallPageView.tsx:54
+#: webui/app/src/pages/calls/CallPageView.tsx:69
 #: webui/app/src/pages/calls/CallsPageView.tsx:37
 msgid "Try again"
 msgstr ""
@@ -4802,7 +4806,7 @@ msgstr ""
 #. The browser tab's title: the page's title, then the product name.
 #. The browser tab title of a call page.
 #: webui/app/src/components/browse-page/BrowsePageFrame.tsx:50
-#: webui/app/src/pages/calls/CallPageView.tsx:40
+#: webui/app/src/pages/calls/CallPageView.tsx:55
 msgid "{$title} — Agent Harbor"
 msgstr ""
 
@@ -5537,6 +5541,10 @@ msgstr ""
 
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:899
 msgid "Sessions per machine"
+msgstr ""
+
+#: webui/app/src/pages/calls/CallPageView.tsx:36
+msgid "Not answered here: this call has already ended."
 msgstr ""
 
 #: webui/app/src/components/org-chart/OrgInspectionDrawer.tsx:42

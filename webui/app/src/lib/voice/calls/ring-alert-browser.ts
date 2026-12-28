@@ -122,8 +122,15 @@ export function createBrowserRingTone(): RingTone | undefined {
   };
 }
 
-/** System notifications, shown only when the permission is already granted. */
-export function createBrowserRingNotifier(): RingNotifier | undefined {
+/**
+ * System notifications, shown only when the permission is already granted.
+ * Clicking one focuses this tab and calls `onOpen` with the ring's id, which
+ * the shell turns into `/calls/{id}?answer=1` (WCALL-AREQ3): the click is the
+ * user's action, so that page answers.
+ */
+export function createBrowserRingNotifier(
+  onOpen?: (ringId: string) => void,
+): RingNotifier | undefined {
   if (typeof Notification === 'undefined') return undefined;
   const open = new Map<string, Notification>();
   return {
@@ -138,6 +145,7 @@ export function createBrowserRingNotifier(): RingNotifier | undefined {
         notification.onclick = () => {
           window.focus();
           notification.close();
+          onOpen?.(ring.ringId);
         };
         open.set(ring.ringId, notification);
       } catch {
@@ -165,13 +173,15 @@ export function createBrowserPageHidden(): Accessor<boolean> {
  * The live ring alert: this tab's lead, the tone, and the notifications while
  * the page is hidden (WCALL-AREQ3).
  */
-export function startBrowserRingAlert(rings: Accessor<Ring[]>): void {
+export type RingAlertStart = (rings: Accessor<Ring[]>, open?: (ringId: string) => void) => void;
+
+export const startBrowserRingAlert: RingAlertStart = (rings, open) => {
   const leader = createBrowserRingTabLeader();
   createRingAlert({
     rings,
     leads: leader.leads,
     hidden: createBrowserPageHidden(),
     tone: createBrowserRingTone(),
-    notifier: createBrowserRingNotifier(),
+    notifier: createBrowserRingNotifier(open),
   });
-}
+};
