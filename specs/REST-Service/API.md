@@ -8071,6 +8071,7 @@ _Approved 2026-11-27 by ZK (the phone proposal, rough notes)._
   - ☐ _Approved 2026-12-27 by the principles council (q-20261224T134833-f7c9d9)._ The endpoint's own routes after pairing, each signed as the path's `endpointId` (any other signer is `401`), and exempt from user authentication like the pairing status request:
     - `POST /api/v1/voice/endpoints/{endpointId}/heartbeat` — the 30 s beat of [Voice-Apps.md → Health](../Voice-Apps.md#health), with the body named there (camelCase JSON; unknown fields, and a `powerLog` of more than 1440 samples, are `422`). Returns `200 { "configVersion" }`. The registry (`GET /api/v1/voice/endpoints`) shows each endpoint's latest beat as `heartbeat` and its notes as `notes`.
     - `POST /api/v1/voice/endpoints/{endpointId}/segments?segment=&chunk=&start=&final=` — one chunk of a VAD-forward speech segment ([Voice-Apps.md → Endpoints too slow for a spotter](../Voice-Apps.md#endpoints-too-slow-for-a-spotter)), `Content-Type: application/octet-stream`, 16-bit little-endian PCM at 16 kHz mono, at most 5 s. Returns `202`. Refused: `409` for a chunk that is not the next of its segment, or an endpoint not in `vad-forward`; `413` over 5 s; `422` for a malformed query or an odd byte count. The registry shows each endpoint's ring as `ring: { "segments", "heldMs" }`, never its audio.
+    - `POST /api/v1/voice/endpoints/{endpointId}/excerpts?segment=&start=&level=&hit=` — one excerpt after the endpoint's own spotter's hit ([Voice-Apps.md → The rolling buffer](../Voice-Apps.md#the-rolling-buffer)), `Content-Type: application/octet-stream`, 16-bit little-endian PCM at 16 kHz mono, at most 30 s (960000 bytes). `hit` is given 1 to 16 times, each `<offsetMs>:<score>:<trigger>`. Returns `202 { "excerptId" }` before any verdict. Refused: `409` for a `segment` and `start` the hub already holds, or an endpoint in `vad-forward`; `413` over 30 s; `422` for an unknown, missing or malformed parameter, an empty body or an odd byte count, or a hit outside the audio; `429` while 4 excerpts of the endpoint are undecided.
     - `GET /api/v1/voice/endpoints/{endpointId}/config` — `{ "configVersion", "entry" }`, the endpoint's own entry in `voice-endpoints.toml` ([Voice-Apps.md → Endpoint configuration](../Voice-Apps.md#endpoint-configuration)); `422` with the reason when the file cannot be parsed.
 - `GET /api/v1/voice/call-records?since=…` — the user's calls, call requests and urgent calls alike, with their outcomes, durations, decisions and verdict states, from the records the hub keeps across restarts. ✓ `{ "records": [...] }`, newest first, at most 500, each with `recordId` (the call request's or urgent call's id), `kind` (`call_request` or `urgent_call`), `title`, `callId` (the call an answer opened), `outcome` (as `ring_ended`'s; null while it rings), `answeredOn` (the label of the surface that gave it), `endReason` (why the answered call ended), `origin`, `decisions` (as the call's `decision` events), `verdicts` (`n`, `state`, `text`, `confidence`), `transcript` (each spoken turn's `role`, `turn` and `text`, at most 2000), `brief`, `rangAt`, `answeredAt` and `endedAt` (RFC 3339; a duration is the difference), `situation`, and an urgent call's `reason`, `urgency`, `whyNow` and `urgentMark` (`yes`, `no` or null). `since` (RFC 3339) keeps the records that rang at or after it. A verdict answered after the hub forgot its call is not recorded.
 - `POST /api/v1/manager/urgent-calls/{callId}/mark` — the user's "was this urgent?" mark, yes or no. ✓ `{ "mark": "yes" | "no" }`; the response gives the record's `recordId` and `urgentMark`. A later mark replaces it. `404` for an unknown call or a call request, `422` for any other value.
@@ -8336,8 +8337,8 @@ request acts on, on `POST /api/v1/sessions/{id}/prompt`, `POST
 `POST /api/v1/tasks/{id}/feedback/{fid}/respond` and `POST
 /api/v1/sessions/{id}/permissions/{reqId}`, `POST
 /api/v1/sessions/{id}/sudo-approvals/{rid}/decision` and `POST
-/api/v1/sessions/{id}/domain-approvals/{rid}/decision` (`ah inbox answer` uses the session feedback respond route and
-`ah inbox approve` the same route with `confirm`: a request that is a held permission gate needs
+/api/v1/sessions/{id}/domain-approvals/{rid}/decision` (`ah inbox answer` uses the session feedback respond route,
+or the task's for a request that names no session (☐ not implemented), and `ah inbox approve` the session's with `confirm`: a request that is a held permission gate needs
 `permissions`, a question `questions`):
 
 - the claimed session must be a Manager session (its execution contract's launch
@@ -8408,7 +8409,9 @@ that returns a secret or a credential (credentials, vault, LLM proxy tokens, enr
 and bootstrap tokens) or a session's content (files, diffs, logs, recording, LLM traffic,
 shares). `ah inbox answer` and `ah inbox approve` (FM-AREQ54, approved 2026-11-26) add no route: both use
 `POST /sessions/{id}/feedback/{request}/respond`, which is on the allowlist with its consent check
-(`permissions` when the request is a held permission gate, else `questions`). An approval request's decision routes stay
+(`permissions` when the request is a held permission gate, else `questions`). For a request that names no
+session (☐ not implemented; _approved 2026-12-27 by the principles council (q-20261225T024409-627735)_), `ah inbox answer` uses `POST /tasks/{id}/feedback/{fid}/respond`, which is on the allowlist too and
+needs `feedback` in the default auto-answer set of the task's creator (as built; the text on Manager mandates, whose approval is pending, replaces this with the mandate of the task's workspace). An approval request's decision routes stay
 refused to a Manager token (the operator decides them). A token without the claim (the installer's own, an
 API key, a session capability token, the WebUI) is unchanged. General scoped JWTs, for any
 credential, stay the later issue
