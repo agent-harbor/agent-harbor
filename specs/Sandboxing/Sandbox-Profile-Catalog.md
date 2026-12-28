@@ -192,8 +192,9 @@ of its order. The orders reuse the policy floor's `Monotonicity` machinery
 Details of the orders: `allow-network` is an override of `network` (`true` ≡
 `host`, `false` ≡ `none`); `allowlist` and `brokered` sit between `host` and
 `none` and are unordered against each other, so moving between them is
-widening. An unset limit is unlimited, the weakest value, for these
-comparisons; the reduction later resolves it to its
+widening. An unset limit is unlimited, the weakest value, when an override is
+compared with its profile (the rule for untrusted layers below differs); the
+reduction later resolves it to its
 [host-relative default](../Configuration.md#host-relative-resource-defaults),
 so a resolved spec always carries `pids-max`, `memory-max` and `tmpfs-size`.
 An unset `tmpfs-size` is likewise weaker than any non-zero size. `tmpfs-size = 0`
@@ -220,18 +221,61 @@ cannot use a profile to turn the sandbox off or open egress, the reduction
 refuses, with `sandbox_untrusted_layer_widens` naming the key, the layer and
 the profile, when:
 
-- an untrusted-tier `sandbox.profile` selects a profile whose `kind` is
-  `disabled`; or
+- an untrusted-tier `sandbox.profile` selects a profile whose `kind` is not
+  `local`. Where a trusted layer selects a profile, that selection applies instead and
+  may have such a kind, except `disabled`, which is refused beside an untrusted-tier
+  selection. With several trusted selections, the one with the highest precedence must
+  name the profile that applies; or
 - in the selected profile, a value set by an untrusted-tier layer makes `kind`,
   `network` (with `egress-allowlist`) or `host-view` wider, by the tighten-only
   orders above, than the same profile merged without that layer's
   contributions (for a profile the layer defines, its parent or the defaults);
   `kind = "disabled"` is wider than every other kind. A value inherited
   through an `extends` link that an untrusted-tier layer wrote counts as that
-  layer's, here and in the floor step, since that layer chose the parent.
+  layer's, here and in the floor step, since that layer chose the parent, unless a
+  trusted layer names the same parent.
 
 A repository may still define and select profiles that are no wider on those
 keys, and may tighten them.
+
+**An untrusted layer only tightens the selected profile.** After the floor, the
+reduction compares the settings of the tighten-only table with the selected
+profile as trusted layers define it, plus the overrides of the environment, the
+command line and the trusted layers. A setting that is wider by the table's orders
+is refused with `sandbox_untrusted_layer_widens`, naming the key, whichever layer
+wrote it. The comparison is made for the selected profile.
+
+- In a profile that a trusted layer defines, an untrusted layer may not change
+  `extends`, whatever the other parent is, nor loosen `overrides`. Naming the same parent again is no change.
+- `kind`, `image` and `vm-*` come from trusted layers only, in every profile: an
+  untrusted layer sets none of them, also where no trusted layer does, except
+  `kind = "local"` for a profile that is `disabled` without it. They count where a
+  trusted layer states them on the profile itself or along `extends` links of trusted
+  layers, not through a profile that only untrusted layers define. _Design:_ the backends
+  do not enforce the same settings, so another backend is not a tighter one.
+- A profile that only untrusted layers define is held to the defaults plus the
+  overrides above, and to the nearest profile it extends that a trusted layer or
+  `ah` defines: it may tighten what it inherits, `overrides` included, and loosen
+  nothing. This holds also where a trusted layer's profile extends it; what that
+  profile states itself applies.
+- `mmap-exec-allowlist` is compared only when both sides have
+  `mmap-exec-policy = "deny-with-allowlist"`; otherwise it has no effect.
+- Nothing is compared when the resulting kind is `disabled`: the rule before this
+  one decides who may choose that.
+- An unset limit or size is its
+  [host-relative default](../Configuration.md#host-relative-resource-defaults) here,
+  on both sides. So where no trusted layer states a limit, an untrusted layer may
+  set one up to the default. A `memory-high` that raises the default `memory-max` is
+  wider, and so is `tmpfs-size = "0"`. `cpu-max` and `io-max` have no default: every
+  value limits.
+- What trusted layers write anywhere in the `extends` chain counts, whoever wrote the
+  links between: the override policy, and a limit or size stated further down.
+- Where trusted layers give path lists of which none contains the other, the one
+  that applies without the untrusted layer is the reference, also for the floor.
+- An untrusted layer's pin on a `[sandbox]` or `sandbox-profiles` setting binds no
+  other layer ([Configuration § pins](../Configuration.md#non-overridable-pins-generalized)).
+- _Design:_ what the floor does not clamp is refused and not clamped here: a launch
+  that runs with other limits than its repository names would hide the difference.
 
 **Confinement is not inherited.** Only the built-in
 `third_party_native_minimal_v1` itself carries its `confinement`; a profile that

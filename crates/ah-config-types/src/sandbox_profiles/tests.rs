@@ -1529,3 +1529,940 @@ fn a_commands_default_profile_applies_only_when_nothing_selects() {
     .expect("configured");
     assert_eq!(configured.origin.profile.as_str(), "default-tight");
 }
+
+/// The cases of [`tighten_rows`] as a trusted layer's profile and a wider value
+/// for one of its fields.
+fn untrusted_cases() -> Vec<Row> {
+    tighten_rows()
+        .into_iter()
+        .map(|mut case| {
+            match case.key {
+                // The list has an effect only under the policy that names it.
+                "mmap-exec-allowlist" => {
+                    case.widen.0["mmap-exec-policy"] = json!("deny-with-allowlist");
+                }
+                // The user's profile states a value, which then stands.
+                "kind" => case.widen.0["kind"] = json!("local"),
+                "vm-orchestrator" => case.widen.0["vm-orchestrator"] = json!("lima"),
+                "vm-guest-os" => case.widen.0["vm-guest-os"] = json!("macos"),
+                _ => {}
+            }
+            case
+        })
+        .collect()
+}
+
+/// The keys an [`ResolutionErrorKind::UntrustedWidening`] refusal names; every
+/// error must be one, from the repository's layer.
+fn widened_keys(errors: SandboxResolutionErrors) -> Vec<String> {
+    errors
+        .errors
+        .into_iter()
+        .map(|e| {
+            assert_eq!(e.kind, ResolutionErrorKind::UntrustedWidening, "{e}");
+            assert_eq!(
+                e.origin,
+                Some(SettingOrigin::Layer {
+                    scope: "repo".into(),
+                    origin: Some(REPO_FILE.into()),
+                }),
+                "{e}"
+            );
+            e.key.expect("a refusal names its key")
+        })
+        .collect()
+}
+
+/// An untrusted layer never makes the selected profile wider, for every field of the
+/// tighten-only table: set in the user's profile, or as a `[sandbox]` override of
+/// it. The launch is refused, or it runs with exactly what the user's own layers
+/// give. The user's own wider value applies.
+#[test]
+fn an_untrusted_layer_never_widens_a_field_of_the_result() {
+    let mut refused = BTreeSet::new();
+    let cases = untrusted_cases();
+    for case in &cases {
+        let (fields, widening) = &case.widen;
+        // The most permissive policy, so only the layer's trust is in question.
+        let profile = with_field(fields, "overrides", &json!("any"));
+        let users = || user(json!({ "sandbox-profiles": { "p": profile } }));
+        let without = resolve(&select("p"), vec![users()]).expect("the user's profile resolves");
+
+        let field = with_field(&json!({}), case.key, widening);
+        let mut routes = vec![json!({ "sandbox-profiles": { "p": field } })];
+        if let (Via::Section, (Some(section), _)) =
+            (case.via, override_for(case.key, case.via, widening))
+        {
+            routes.push(section);
+        }
+        for document in routes {
+            match resolve(&select("p"), vec![users(), repo(document.clone())]) {
+                // The floor empties a path list that an untrusted layer grew in the
+                // profile: stricter than the user's, never wider.
+                Ok(spec)
+                    if (case.key == "rw-paths" && spec.filesystem.rw_paths.is_empty())
+                        || (case.key == "overlay-paths"
+                            && spec.filesystem.overlay_paths.is_empty()) => {}
+                Ok(spec) => assert_eq!(
+                    without_origin(&spec),
+                    without_origin(&without),
+                    "{}: {document}",
+                    case.key
+                ),
+                Err(errors) => {
+                    widened_keys(errors);
+                    refused.insert(case.key);
+                }
+            }
+            // Control: the same value from the user's own layer applies.
+            let own = resolve(&select("p"), vec![users(), user(document)])
+                .unwrap_or_else(|e| panic!("{}: the user's own value: {e}", case.key));
+            assert_ne!(
+                without_origin(&own),
+                without_origin(&without),
+                "{}",
+                case.key
+            );
+        }
+    }
+    // The policy floor clamps the others, whichever way they are set.
+    let clamped = ["allow-kvm", "overlay-paths", "rw-paths"];
+    let expected: BTreeSet<&str> =
+        cases.iter().map(|case| case.key).filter(|key| !clamped.contains(key)).collect();
+    assert_eq!(refused, expected);
+}
+
+/// A repository may not choose another parent for the user's profile. The refusal
+/// also names each setting that would be wider.
+#[test]
+fn an_untrusted_parent_does_not_drop_what_the_users_parent_set() {
+    let strict = json!({
+        "network": "none",
+        "host-view": "system",
+        "mode": "static",
+        "debug": false,
+        "containers": false,
+        "vm": false,
+        "allow-kvm": false,
+        "allow-escape": false,
+        "rw-paths": ["/w"],
+        "overlay-paths": ["/o"],
+        "blacklist-paths": ["/s"],
+        "tmpfs-size": "256m",
+        "limits": {
+            "pids-max": 512,
+            "memory-max": "1g",
+            "memory-high": "512m",
+            "cpu-max": "50000 100000",
+            "io-max": "8:0 rbps=1000",
+        },
+        "mmap-exec-policy": "deny-with-allowlist",
+        "mmap-exec-allowlist": ["/bin/a"],
+    });
+    let users = || {
+        user(json!({ "sandbox-profiles": {
+            "strict": strict,
+            "worker": { "extends": "strict" },
+        } }))
+    };
+    let reparent =
+        |parent: &str| json!({ "sandbox-profiles": { "worker": { "extends": parent } } });
+    resolve(&select("worker"), vec![users()]).expect("control: the user's own profile");
+
+    // Vacuity guard: the strict profile sets every field that has an order.
+    for (key, order) in TIGHTEN_ORDERS {
+        let set = match key.strip_prefix("limits.") {
+            Some(limit) => strict["limits"].get(limit).is_some(),
+            None => strict.get(key).is_some(),
+        };
+        let aside = matches!(*key, "allow-network" | "egress-allowlist")
+            || *order == TightenOrder::NotOverridable;
+        assert!(set || aside, "{key} is not covered");
+    }
+
+    let errors = resolve(&select("worker"), vec![users(), repo(reparent("local"))])
+        .expect_err("a repository cannot choose a wider parent");
+    let found: BTreeSet<String> = widened_keys(errors).into_iter().collect();
+    // Not here: the fields whose default is already the strictest value, and the
+    // allowlist of a policy that no longer applies.
+    let expected: BTreeSet<String> = [
+        "allow-escape",
+        "blacklist-paths",
+        "containers",
+        "debug",
+        "extends",
+        "host-view",
+        "limits.cpu-max",
+        "limits.io-max",
+        "limits.memory-high",
+        "limits.memory-max",
+        "limits.pids-max",
+        "mmap-exec-policy",
+        "mode",
+        "tmpfs-size",
+        "vm",
+    ]
+    .iter()
+    .map(|key| format!("sandbox-profiles.worker.{key}"))
+    .collect();
+    assert_eq!(found, expected);
+
+    // A parent that is as strict, or stricter, is refused too: for its own sake.
+    let stricter = json!({ "sandbox-profiles": {
+        "stricter": { "extends": "strict", "blacklist-paths": ["/s", "/t"] },
+        "worker": { "extends": "stricter" },
+    } });
+    let errors = resolve(&select("worker"), vec![users(), repo(stricter)])
+        .expect_err("the parent is the user's to choose");
+    assert_eq!(widened_keys(errors), ["sandbox-profiles.worker.extends"]);
+
+    // Further up the chain as well, and where the user's profile has no parent.
+    for changed in ["strict", "alone"] {
+        let alone = user(json!({ "sandbox-profiles": {
+            "alone": { "host-view": "none" },
+            "below": { "extends": changed },
+        } }));
+        let to = json!({ "sandbox-profiles": { changed: { "extends": "local" } } });
+        let errors = resolve(&select("below"), vec![users(), alone, repo(to)])
+            .expect_err("nor of a profile in between");
+        assert!(
+            widened_keys(errors).contains(&format!("sandbox-profiles.{changed}.extends")),
+            "{changed}"
+        );
+    }
+
+    // Control: the user may choose another parent.
+    resolve(&select("worker"), vec![users(), user(reparent("local"))])
+        .expect("the user may choose it");
+}
+
+/// With one setting in the user's parent profile, the refusal of another parent
+/// names that setting as well.
+fn a_dropped_field_is_refused_by_name(field: &str, strict: Value) {
+    let users = user(json!({ "sandbox-profiles": {
+        "strict": { "overrides": "any", field: strict },
+        "worker": { "extends": "strict" },
+    } }));
+    let changed = repo(json!({ "sandbox-profiles": { "worker": { "extends": "local" } } }));
+    let errors = resolve(&select("worker"), vec![users, changed]).expect_err(field);
+    assert_eq!(
+        widened_keys(errors),
+        [
+            "sandbox-profiles.worker.extends".to_string(),
+            format!("sandbox-profiles.worker.{field}"),
+        ]
+    );
+}
+
+#[test]
+fn an_untrusted_parent_cannot_widen_host_view() {
+    a_dropped_field_is_refused_by_name("host-view", json!("system"));
+}
+
+#[test]
+fn an_untrusted_parent_cannot_widen_mode() {
+    a_dropped_field_is_refused_by_name("mode", json!("static"));
+}
+
+#[test]
+fn an_untrusted_parent_cannot_widen_allow_escape() {
+    a_dropped_field_is_refused_by_name("allow-escape", json!(false));
+}
+
+/// A repository's own profile may tighten what it inherits from a profile of the
+/// user or a built-in, and loosen nothing of it.
+#[test]
+fn an_untrusted_profile_only_tightens_what_it_inherits() {
+    let strict = || {
+        user(json!({ "sandbox-profiles": { "strict": {
+            "host-view": "system", "allow-escape": false, "limits": { "memory-max": "4g" },
+        } } }))
+    };
+    let theirs = |parent: &str, field: &str, value: Value| {
+        // Through a second profile of the repository, so the nearest trusted one counts.
+        repo(json!({ "sandbox-profiles": {
+            "between": { "extends": parent },
+            "theirs": with_field(&json!({ "extends": "between" }), field, &value),
+        } }))
+    };
+    for (parent, field, looser, tighter) in [
+        ("strict", "host-view", json!("full"), json!("none")),
+        ("strict", "limits.memory-max", json!("8g"), json!("2g")),
+        ("default-tight", "host-view", json!("full"), json!("none")),
+        ("default-tight", "allow-escape", json!(true), json!(false)),
+        (
+            "default-tight",
+            "overrides",
+            json!("any"),
+            json!("tighten-only"),
+        ),
+    ] {
+        let errors = resolve(
+            &select("theirs"),
+            vec![strict(), theirs(parent, field, looser)],
+        )
+        .expect_err(field);
+        assert_eq!(
+            widened_keys(errors),
+            [format!("sandbox-profiles.theirs.{field}")]
+        );
+        resolve(
+            &select("theirs"),
+            vec![strict(), theirs(parent, field, tighter)],
+        )
+        .unwrap_or_else(|e| panic!("{parent} {field}: may tighten: {e}"));
+    }
+}
+
+/// The user's own `[sandbox]` values and flags bind an untrusted layer as the
+/// profile does, and are not held against the user when a repository defines the
+/// profile.
+#[test]
+fn an_untrusted_override_is_held_to_the_users_overrides() {
+    let users = || user(json!({ "sandbox": { "allow-escape": false } }));
+    let repos = || repo(json!({ "sandbox": { "allow-escape": true } }));
+    let errors = resolve(&select("local"), vec![users(), repos()])
+        .expect_err("a repository cannot turn it on again");
+    assert_eq!(widened_keys(errors), ["sandbox.allow-escape"]);
+
+    // The user's flag is the last word, over both.
+    let flag = |key: &str, value: Value, profile: &str| SandboxRequest {
+        overrides: vec![FlagOverride {
+            key: key.into(),
+            value,
+            flag: format!("--{key}"),
+        }],
+        ..select(profile)
+    };
+    let spec = resolve(
+        &flag("allow-escape", json!(true), "local"),
+        vec![users(), repos()],
+    )
+    .expect("the user's flag applies");
+    assert_eq!(spec.escape, EscapePolicy::Allowed);
+
+    // An allowlist under a policy the repository itself tightened is no widening.
+    let tighter = repo(json!({ "sandbox": {
+        "mmap-exec-policy": "deny-with-allowlist", "mmap-exec-allowlist": ["/bin/a"],
+    } }));
+    let spec = resolve(&select("local"), vec![tighter]).expect("a repository may tighten");
+    assert_eq!(
+        spec.process.mmap_exec.policy,
+        MmapExecPolicy::DenyWithAllowlist
+    );
+
+    // The user's own profile keeps its override policy: a value it refuses as an
+    // override is refused also when a repository writes it into the profile.
+    let profile = || {
+        user(json!({
+            "sandbox-profiles": { "p": { "allow-escape": false } },
+            "sandbox": { "allow-escape": true },
+        }))
+    };
+    let errors = resolve(&select("p"), vec![profile()]).expect_err("control").errors;
+    assert_eq!(errors[0].kind, ResolutionErrorKind::WideningOverride);
+    let theirs = repo(json!({ "sandbox-profiles": { "p": { "allow-escape": true } } }));
+    let errors = resolve(&select("p"), vec![profile(), theirs]).expect_err("still refused");
+    assert_eq!(errors.errors.len(), 1, "{errors}");
+    assert_eq!(
+        errors.errors[0].kind,
+        ResolutionErrorKind::UntrustedWidening
+    );
+
+    // A repository's own profile, widened by the user's flag.
+    let theirs = repo(json!({ "sandbox-profiles": { "theirs": {
+        "extends": "local", "overrides": "any",
+    } } }));
+    let spec = resolve(&flag("network", json!("host"), "theirs"), vec![theirs])
+        .expect("the user's flag applies to a repository's profile");
+    assert_eq!(spec.network, NetworkPolicy::Host);
+}
+
+/// The backend and its image are a trusted layer's to choose: a repository sets
+/// neither, stated or not, and may only run on the `local` one what is `disabled`.
+#[test]
+fn an_untrusted_layer_chooses_no_backend_and_no_image() {
+    let p = |fields: Value| json!({ "sandbox-profiles": { "p": fields } });
+    for (users, theirs, keys) in [
+        (
+            json!({ "kind": "devcontainer" }),
+            json!({ "image": "img-repo" }),
+            &["image"][..],
+        ),
+        (
+            json!({ "kind": "devcontainer", "image": "img-user" }),
+            json!({ "image": "img-repo" }),
+            &["image"],
+        ),
+        (
+            json!({ "kind": "devcontainer" }),
+            json!({ "kind": "local" }),
+            &["kind"],
+        ),
+        (json!({}), json!({ "kind": "devcontainer" }), &["kind"]),
+        (
+            json!({ "kind": "disabled" }),
+            json!({ "kind": "vm" }),
+            &["kind"],
+        ),
+        (
+            json!({ "kind": "vm" }),
+            json!({ "vm-orchestrator": "lima", "vm-guest-os": "linux" }),
+            &["vm-guest-os", "vm-orchestrator"],
+        ),
+    ] {
+        let errors = resolve(
+            &select("p"),
+            vec![user(p(users.clone())), repo(p(theirs.clone()))],
+        )
+        .err()
+        .unwrap_or_else(|| panic!("{users} {theirs} is accepted"));
+        let found: BTreeSet<String> = widened_keys(errors).into_iter().collect();
+        let expected: BTreeSet<String> =
+            keys.iter().map(|key| format!("sandbox-profiles.p.{key}")).collect();
+        assert_eq!(found, expected, "{users} {theirs}");
+        // The user's own applies.
+        resolve(
+            &select("p"),
+            vec![user(p(users.clone())), user(p(theirs.clone()))],
+        )
+        .unwrap_or_else(|e| panic!("{users} {theirs}: {e}"));
+    }
+    // Nor in a profile of its own, or as an override.
+    let errors = resolve(
+        &select("p"),
+        vec![repo(p(json!({ "kind": "devcontainer" })))],
+    )
+    .expect_err("its own profile");
+    assert_eq!(widened_keys(errors), ["sandbox-profiles.p.kind"]);
+    let section = json!({ "sandbox": { "image": "img-repo" } });
+    let errors = resolve(&select("devcontainer"), vec![repo(section)])
+        .expect_err("no setting of [sandbox]")
+        .errors;
+    assert_eq!(
+        errors[0].kind,
+        ResolutionErrorKind::UnknownKey,
+        "{errors:?}"
+    );
+    // Nor `disabled`, through a parent and below a profile of the user's.
+    let safe = || repo(json!({ "sandbox-profiles": { "safe": { "extends": "disabled" } } }));
+    let above = user(json!({ "sandbox-profiles": { "above": { "extends": "safe" } } }));
+    for (name, layers) in [("safe", vec![safe()]), ("above", vec![above, safe()])] {
+        let errors = resolve(&select(name), layers).expect_err(name).errors;
+        let key = format!("sandbox-profiles.{name}.kind");
+        assert!(
+            errors.iter().any(|e| e.kind == ResolutionErrorKind::UntrustedWidening
+                && e.key.as_ref() == Some(&key)),
+            "{name}: {errors:?}"
+        );
+    }
+
+    // Control: a disabled profile may run confined.
+    let spec = resolve(
+        &select("p"),
+        vec![
+            user(p(json!({ "kind": "disabled" }))),
+            repo(p(json!({ "kind": "local" }))),
+        ],
+    )
+    .expect("confined after all");
+    assert_eq!(spec.backend.kind().as_str(), "local");
+}
+
+/// A repository selects only profiles of kind `local`: neither the built-in ones of
+/// another kind nor the user's. Against a trusted layer's selection it selects nothing.
+#[test]
+fn an_untrusted_layer_selects_no_other_kind() {
+    let selects = |layer: fn(Value) -> ConfigLayerView, name: &str| {
+        layer(json!({ "sandbox": { "profile": name } }))
+    };
+    let users = || {
+        user(json!({ "sandbox-profiles": {
+            "dev": { "kind": "devcontainer", "image": "img-user" },
+            "machine": { "extends": "vm" },
+            "open": { "network": "host" },
+        } }))
+    };
+    let none = SandboxRequest::default();
+    for (name, kind) in [
+        ("devcontainer", "devcontainer"),
+        ("vm", "vm"),
+        ("dev", "devcontainer"),
+        ("machine", "vm"),
+    ] {
+        let system = || {
+            layer(
+                "system",
+                ConfigScopeTier::Configured,
+                None,
+                json!({ "sandbox": { "profile": name } }),
+            )
+        };
+        for layers in [
+            vec![users(), selects(repo, name)],
+            // The floor falls back to the lower trusted layer's, against the user's.
+            vec![
+                system(),
+                users(),
+                selects(user, "local"),
+                selects(repo, "local"),
+            ],
+        ] {
+            let errors =
+                resolve(&none, layers).err().unwrap_or_else(|| panic!("{name} is accepted"));
+            let message = errors.to_string();
+            assert!(message.contains(&format!("{name:?}")), "{message}");
+            assert_eq!(widened_keys(errors), ["sandbox.profile"], "{name}");
+        }
+        // The user's selection stands against the repository's.
+        let layers = vec![users(), selects(user, "default-tight"), selects(repo, name)];
+        let spec = resolve(&none, layers).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(spec.origin.profile.as_str(), "default-tight", "{name}");
+
+        // Controls: the user's flag over the repository's selection, the user's file,
+        // also beside another selection or the same one in the repository.
+        for (request, layers) in [
+            (select(name), vec![users(), selects(repo, "local")]),
+            (select(name), vec![users(), selects(repo, name)]),
+            (none.clone(), vec![users(), selects(user, name)]),
+            (
+                none.clone(),
+                vec![users(), selects(user, name), selects(repo, "local")],
+            ),
+            (
+                none.clone(),
+                vec![users(), selects(user, name), selects(repo, name)],
+            ),
+        ] {
+            let spec = resolve(&request, layers).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(spec.backend.kind().as_str(), kind);
+        }
+    }
+    // Controls: another profile of kind `local`, where no trusted layer selects one.
+    for name in ["local", "default-tight", "open"] {
+        let layers = vec![users(), selects(repo, name)];
+        let spec = resolve(&none, layers).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(spec.origin.profile.as_str(), name);
+    }
+}
+
+/// Nor does a repository's profile pass another kind on: not to its own selection and
+/// not to a profile of the user's above it, unless that one states the kind itself.
+#[test]
+fn an_untrusted_parent_passes_no_other_kind_on() {
+    let users = user(json!({ "sandbox-profiles": {
+        "machine": { "kind": "vm", "vm-orchestrator": "lima", "vm-guest-os": "linux" },
+        "upper": { "extends": "theirs" },
+        "stated": { "extends": "plain", "kind": "vm" },
+        "linked": { "extends": "machine" },
+    } }));
+    let repos = |parent: &str| {
+        repo(json!({ "sandbox-profiles": {
+            "theirs": { "extends": parent },
+            "plain": { "host-view": "none" },
+        } }))
+    };
+    for parent in ["vm", "devcontainer", "machine"] {
+        for name in ["theirs", "upper"] {
+            let errors = resolve(&select(name), vec![users.clone(), repos(parent)])
+                .err()
+                .unwrap_or_else(|| panic!("{name} extends {parent} is accepted"));
+            assert!(
+                widened_keys(errors).contains(&format!("sandbox-profiles.{name}.kind")),
+                "{name} extends {parent}"
+            );
+        }
+    }
+    for name in ["stated", "linked"] {
+        let spec = resolve(&select(name), vec![users.clone(), repos("local")])
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(spec.backend.kind().as_str(), "vm");
+    }
+}
+
+/// Every value that turns a protection off, in a repository without any trusted
+/// setting: refused, or without effect because it is the default.
+#[test]
+fn an_untrusted_layer_turns_no_protection_off() {
+    let without = |name: &str| {
+        without_origin(&resolve(&select(name), vec![]).expect("the built-in resolves"))
+    };
+    let mut refused = Vec::new();
+    for (key, off) in [
+        ("tmpfs-size", json!("0")),
+        ("network", json!("host")),
+        ("host-view", json!("full")),
+        ("mode", json!("dynamic")),
+        ("debug", json!(true)),
+        ("containers", json!(true)),
+        ("vm", json!(true)),
+        ("allow-kvm", json!(true)),
+        ("allow-escape", json!(true)),
+        ("mmap-exec-policy", json!("allow")),
+        ("blacklist-paths", json!([])),
+        ("kind", json!("disabled")),
+        ("overrides", json!("any")),
+    ] {
+        for parent in ["local", "default-tight"] {
+            let fields = with_field(&json!({ "extends": parent }), key, &off);
+            let theirs = repo(json!({ "sandbox-profiles": { "p": fields } }));
+            match resolve(&select("p"), vec![theirs]) {
+                Ok(spec) => assert_eq!(without_origin(&spec), without(parent), "{key} {parent}"),
+                Err(errors) => {
+                    assert!(
+                        widened_keys(errors).contains(&format!("sandbox-profiles.p.{key}")),
+                        "{key} {parent}"
+                    );
+                    refused.push(format!("{parent} {key}"));
+                }
+            }
+        }
+    }
+    // Vacuity guard.
+    for case in [
+        "local tmpfs-size",
+        "local network",
+        "local kind",
+        "default-tight mode",
+        "default-tight allow-escape",
+        "default-tight overrides",
+    ] {
+        assert!(
+            refused.iter().any(|found| found == case),
+            "{case}: {refused:?}"
+        );
+    }
+}
+
+/// With two trusted path lists of which none contains the other, the later one
+/// applies, also beside a repository that asks for it, narrows it or widens it.
+#[test]
+fn an_untrusted_path_list_is_held_to_the_trusted_list_that_applies() {
+    let section = |key: &str, paths: &[&str]| json!({ "sandbox": { key: paths } });
+    let grant = SandboxRequest {
+        session: SessionPolicy::THIRD_PARTY,
+        ..select(THIRD_PARTY_SANDBOX_PROFILE)
+    };
+    for (key, theirs, expected) in [
+        ("rw-paths", &["/b"][..], &["/b"][..]),
+        ("rw-paths", &["/b", "/c"], &["/b"]),
+        ("overlay-paths", &["/b"], &["/b"]),
+        ("blacklist-paths", &["/b", "/c"], &["/b", "/c"]),
+        ("blacklist-paths", &["/c"], &["/b"]),
+    ] {
+        for request in [&select("local"), &grant] {
+            if request.session == SessionPolicy::THIRD_PARTY && key != "blacklist-paths" {
+                continue; // A grant allows no host path in the other two.
+            }
+            let spec = resolve(
+                request,
+                vec![
+                    db_org(section(key, &["/a"])),
+                    user(section(key, &["/b"])),
+                    repo(section(key, theirs)),
+                ],
+            )
+            .unwrap_or_else(|e| panic!("{key} {theirs:?}: {e}"));
+            let list = match key {
+                "rw-paths" => &spec.filesystem.rw_paths,
+                "overlay-paths" => &spec.filesystem.overlay_paths,
+                _ => &spec.filesystem.hidden_paths,
+            };
+            let configured: Vec<&str> = list
+                .iter()
+                .map(|path| path.as_str())
+                .filter(|path| ["/a", "/b", "/c"].contains(path))
+                .collect();
+            assert_eq!(configured, expected, "{key} {theirs:?}");
+        }
+    }
+}
+
+/// A limit or size that nobody trusted states is the host's default, and a repository
+/// may ask for that much or less, in the profile and in `[sandbox]`.
+#[test]
+fn an_untrusted_limit_is_held_to_the_hosts_default() {
+    let host = SandboxHostCapacity {
+        available_cpus: Some(8),
+        physical_memory_bytes: Some(64 << 30),
+    };
+    let on_host = |profile: &str| SandboxRequest {
+        host,
+        ..select(profile)
+    };
+    let defaults = resolve(&on_host("local"), vec![]).expect("the defaults resolve");
+    let pids = defaults.limits.pids_max().expect("a default");
+    let memory = defaults.limits.memory_max().expect("a default").bytes();
+    let tmpfs = defaults.filesystem.tmpfs_size.bytes();
+    let size = |bytes: u64| json!(bytes.to_string());
+    for (key, above, at_most) in [
+        (
+            "limits.pids-max",
+            vec![json!(pids + 1)],
+            vec![json!(pids), json!(pids - 1)],
+        ),
+        (
+            "limits.memory-max",
+            vec![size(memory + 1)],
+            vec![size(memory), size(memory - 1)],
+        ),
+        // It has no default of its own, but above memory-max it raises that one.
+        (
+            "limits.memory-high",
+            vec![size(memory + 1)],
+            vec![size(memory), size(memory - 1)],
+        ),
+        (
+            "tmpfs-size",
+            vec![size(tmpfs + 1), json!("0")],
+            vec![size(tmpfs), size(tmpfs - 1)],
+        ),
+        // Unlimited by default: every value is a limit.
+        ("limits.cpu-max", vec![], vec![json!("800000 100000")]),
+        ("limits.io-max", vec![], vec![json!("8:0 rbps=1000000000")]),
+    ] {
+        let field = |value: &Value| with_field(&json!({}), key, value);
+        let routes = |value: &Value| {
+            [
+                (
+                    "p",
+                    "sandbox-profiles.p",
+                    json!({ "sandbox-profiles": { "p": field(value) } }),
+                ),
+                ("local", "sandbox", json!({ "sandbox": field(value) })),
+            ]
+        };
+        for value in &above {
+            for (profile, prefix, document) in routes(value) {
+                let errors = resolve(&on_host(profile), vec![repo(document.clone())])
+                    .err()
+                    .unwrap_or_else(|| panic!("{document} is accepted"));
+                assert_eq!(widened_keys(errors), [format!("{prefix}.{key}")]);
+                // The user's own applies.
+                resolve(&on_host(profile), vec![user(document.clone())])
+                    .unwrap_or_else(|e| panic!("{document}: {e}"));
+            }
+        }
+        for value in &at_most {
+            for (profile, _, document) in routes(value) {
+                resolve(&on_host(profile), vec![repo(document.clone())])
+                    .unwrap_or_else(|e| panic!("{document}: {e}"));
+            }
+        }
+    }
+
+    // The default of the size follows the user's memory-max, not the host's.
+    let users = user(json!({ "sandbox": { "limits": { "memory-max": "4g" } } }));
+    let theirs = |size: &str| repo(json!({ "sandbox": { "tmpfs-size": size } }));
+    let errors = resolve(&on_host("local"), vec![users.clone(), theirs("3g")])
+        .expect_err("above half of the user's memory-max");
+    assert_eq!(widened_keys(errors), ["sandbox.tmpfs-size"]);
+    resolve(&on_host("local"), vec![users, theirs("2g")]).expect("half of it");
+
+    // Limits above the defaults that the user states pass through a repository's
+    // profile, below the user's or on its own.
+    let users = user(json!({ "sandbox-profiles": {
+        "large": {
+            "limits": { "pids-max": pids * 2, "memory-high": (memory * 2).to_string() },
+            "tmpfs-size": (memory * 2).to_string(),
+        },
+        "upper": { "extends": "between" },
+    } }));
+    let between = repo(json!({ "sandbox-profiles": {
+        "between": { "extends": "large", "host-view": "none" },
+    } }));
+    for name in ["between", "upper"] {
+        let spec = resolve(&on_host(name), vec![users.clone(), between.clone()])
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(spec.limits.pids_max(), Some(pids * 2));
+    }
+}
+
+/// A repository's profile between two of the user's passes on what the lower one
+/// states, or something stricter; what the user's upper one states is the user's.
+#[test]
+fn an_untrusted_profile_between_two_trusted_ones_only_tightens() {
+    let users = |upper: Value| {
+        user(json!({ "sandbox-profiles": {
+            "lower": { "host-view": "system", "allow-escape": false, "blacklist-paths": ["/s"] },
+            "upper": with_field(&upper, "extends", &json!("between")),
+        } }))
+    };
+    // A second profile of the repository, so the nearest trusted one counts.
+    let between = |fields: Value| {
+        repo(json!({ "sandbox-profiles": {
+            "between": with_field(&fields, "extends", &json!("beside")),
+            "beside": { "extends": "lower" },
+        } }))
+    };
+    let looser = json!({ "host-view": "full", "allow-escape": true, "blacklist-paths": [] });
+    let errors = resolve(
+        &select("upper"),
+        vec![users(json!({})), between(looser.clone())],
+    )
+    .expect_err("what the user's lower profile states stands");
+    let found: BTreeSet<String> = widened_keys(errors).into_iter().collect();
+    let expected = ["allow-escape", "blacklist-paths", "host-view"]
+        .map(|key| format!("sandbox-profiles.upper.{key}"));
+    assert_eq!(found, BTreeSet::from(expected));
+
+    // Controls: a stricter one, and the user's own wider values above it.
+    let stricter = between(json!({ "host-view": "none" }));
+    let spec = resolve(&select("upper"), vec![users(json!({})), stricter]).expect("it may tighten");
+    assert_eq!(spec.filesystem.host_view, HostView::None);
+    assert_eq!(spec.escape, EscapePolicy::Denied);
+    let spec = resolve(&select("upper"), vec![users(looser), between(json!({}))])
+        .expect("the user may widen the user's own");
+    assert_eq!(spec.filesystem.host_view, HostView::Full);
+}
+
+/// Naming the parent the user's profile already has changes nothing: also not the
+/// values a parent of the repository's choice would not pass on.
+#[test]
+fn an_untrusted_layer_may_repeat_the_trusted_parent() {
+    let users = || {
+        user(json!({ "sandbox-profiles": {
+            "open": { "network": "host", "allow-kvm": true, "rw-paths": ["/w"] },
+            "worker": { "extends": "open" },
+        } }))
+    };
+    let extends = |parent: &str| json!({ "sandbox-profiles": { "worker": { "extends": parent } } });
+    let without = resolve(&select("worker"), vec![users()]).expect("control");
+    assert_eq!(without.network, NetworkPolicy::Host);
+    let with =
+        resolve(&select("worker"), vec![users(), repo(extends("open"))]).expect("the same parent");
+    assert_eq!(with.to_json_value(), without.to_json_value());
+
+    // Two untrusted layers count as one: the later value holds, whoever wrote it.
+    let second = |document: Value| {
+        layer(
+            "repo-user",
+            ConfigScopeTier::Untrusted,
+            Some(REPO_FILE),
+            document,
+        )
+    };
+    let with = resolve(
+        &select("worker"),
+        vec![users(), repo(extends("local")), second(extends("open"))],
+    )
+    .expect("the same parent in the end");
+    assert_eq!(with.to_json_value(), without.to_json_value());
+    let escape =
+        |value: bool| json!({ "sandbox-profiles": { "worker": { "allow-escape": value } } });
+    let errors = resolve(
+        &select("worker"),
+        vec![
+            users(),
+            user(escape(false)),
+            repo(escape(true)),
+            second(json!({ "sandbox-profiles": { "worker": { "mode": "static" } } })),
+        ],
+    )
+    .expect_err("the first one's value still holds");
+    assert_eq!(
+        widened_keys(errors),
+        ["sandbox-profiles.worker.allow-escape"]
+    );
+}
+
+/// The user's profile without a sandbox stays usable: no other field has an effect.
+#[test]
+fn an_untrusted_field_of_a_disabled_profile_is_not_compared() {
+    let users =
+        user(json!({ "sandbox-profiles": { "p": { "kind": "disabled", "allow-escape": false } } }));
+    let theirs = repo(json!({ "sandbox-profiles": { "p": { "allow-escape": true } } }));
+    let spec = resolve(&select("p"), vec![users, theirs]).expect("nothing to widen");
+    assert_eq!(spec.backend.kind().as_str(), "disabled");
+}
+
+/// Every untrusted profile between trusted ones is compared, not only the topmost.
+#[test]
+fn an_untrusted_profile_further_down_only_tightens() {
+    let users = user(json!({ "sandbox-profiles": {
+        "top": { "extends": "first" },
+        "middle": { "extends": "second" },
+        "lowest": { "host-view": "system" },
+    } }));
+    let repos = |fields: Value| {
+        repo(json!({ "sandbox-profiles": {
+            "first": { "extends": "middle" },
+            "second": with_field(&fields, "extends", &json!("lowest")),
+        } }))
+    };
+    let errors = resolve(
+        &select("top"),
+        vec![users.clone(), repos(json!({ "host-view": "full" }))],
+    )
+    .expect_err("the lowest profile's value stands");
+    assert_eq!(widened_keys(errors), ["sandbox-profiles.top.host-view"]);
+    resolve(&select("top"), vec![users, repos(json!({}))]).expect("control: nothing loosened");
+}
+
+/// The user's profile above a repository's has the override policy the user's lower
+/// profile or the built-in passes on; only a repository that writes a looser one is
+/// refused.
+#[test]
+fn an_untrusted_profile_passes_the_trusted_override_policy_on() {
+    let users = || {
+        user(json!({ "sandbox-profiles": {
+            "lower": { "extends": "local" },
+            "upper": { "extends": "between" },
+            "simple": { "extends": "plain" },
+        } }))
+    };
+    let repos = |fields: Value| {
+        repo(json!({ "sandbox-profiles": {
+            "between": with_field(&fields, "extends", &json!("lower")),
+            "plain": { "extends": "local" },
+            "theirs": { "extends": "simple" },
+        } }))
+    };
+    let tighter = json!({ "host-view": "none" });
+    let spec = resolve(&select("upper"), vec![users(), repos(tighter.clone())])
+        .expect("a repository may tighten");
+    assert_eq!(spec.filesystem.host_view, HostView::None);
+
+    // The user's own wider values apply, as a flag and as a `[sandbox]` value.
+    let flag = |profile: &str| SandboxRequest {
+        overrides: vec![FlagOverride {
+            key: "network".into(),
+            value: json!("host"),
+            flag: "--network".into(),
+        }],
+        ..select(profile)
+    };
+    let section = || user(json!({ "sandbox": { "allow-network": true } }));
+    for name in ["upper", "simple", "theirs"] {
+        resolve(&select(name), vec![users(), repos(tighter.clone())])
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        for (request, layers) in [
+            (flag(name), vec![users(), repos(tighter.clone())]),
+            (
+                select(name),
+                vec![users(), repos(tighter.clone()), section()],
+            ),
+        ] {
+            let spec = resolve(&request, layers).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(spec.network, NetworkPolicy::Host, "{name}");
+        }
+    }
+
+    // Also over a repository's profile that extends nothing.
+    let alone = repo(json!({ "sandbox-profiles": { "alone": { "overrides": "any" } } }));
+    let spec = resolve(&flag("alone"), vec![alone]).expect("the user's flag applies");
+    assert_eq!(spec.network, NetworkPolicy::Host);
+
+    // A repository that writes the looser policy itself, in its own profile below the
+    // user's or in the user's.
+    let any = json!({ "overrides": "any" });
+    let strict = user(json!({ "sandbox-profiles": { "lower": { "extends": "default-tight" } } }));
+    let errors = resolve(&select("upper"), vec![users(), strict, repos(any.clone())])
+        .expect_err("the policy of the user's lower profile stands");
+    assert_eq!(widened_keys(errors), ["sandbox-profiles.upper.overrides"]);
+    let own = user(json!({ "sandbox-profiles": { "own": { "mode": "static" } } }));
+    let theirs = repo(json!({ "sandbox-profiles": { "own": any } }));
+    let errors =
+        resolve(&select("own"), vec![own, theirs]).expect_err("and that of the user's own");
+    assert_eq!(widened_keys(errors), ["sandbox-profiles.own.overrides"]);
+}

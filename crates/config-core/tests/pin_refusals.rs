@@ -150,49 +150,75 @@ fn configured_and_invoking_user_pins_are_applied_as_declared() {
 #[test]
 fn security_critical_leaves_are_recognised_exactly() {
     logged("security_critical_leaves_are_recognised_exactly", |log| {
-        for (document, leaf, critical) in [
-            (json!({"sandbox": {"debug": true}}), "sandbox.debug", true),
+        let critical = Some(PinRefusal::SecurityCritical);
+        let sandbox = Some(PinRefusal::SandboxSetting);
+        for (document, leaf, reason) in [
+            (
+                json!({"sandbox": {"debug": true}}),
+                "sandbox.debug",
+                critical,
+            ),
             (
                 json!({"secret-shielding": {"secrets": []}}),
                 "secret-shielding.secrets",
-                true,
+                critical,
             ),
             (
                 json!({"extensions": {"trust": {"unsigned": true}}}),
                 "extensions.trust.unsigned",
-                true,
+                critical,
             ),
             (
                 json!({"agent-session-user": "alice"}),
                 "agent-session-user",
-                true,
+                critical,
             ),
             (
                 json!({"extensions": {"default": ["x"]}}),
                 "extensions.default",
-                true,
+                critical,
             ),
-            (json!({"sandbox-extra": 1}), "sandbox-extra", false),
+            (
+                json!({"sandbox": {"allow-escape": true}}),
+                "sandbox.allow-escape",
+                sandbox,
+            ),
+            (
+                json!({"sandbox": {"limits": {"memory-max": "8g"}}}),
+                "sandbox.limits.memory-max",
+                sandbox,
+            ),
+            (
+                json!({"sandbox-profiles": {"p": {"host-view": "full"}}}),
+                "sandbox-profiles.p.host-view",
+                sandbox,
+            ),
+            (
+                json!({"sandbox-profile": [{"name": "p", "type": "container"}]}),
+                "sandbox-profile",
+                sandbox,
+            ),
+            (json!({"sandbox-extra": 1}), "sandbox-extra", None),
             (
                 json!({"sandbox": {"debugger": 1}}),
                 "sandbox.debugger",
-                false,
+                None,
             ),
             (
                 json!({"plugin-host": {"max-crashes": 2}}),
                 "plugin-host.max-crashes",
-                false,
+                None,
             ),
         ] {
             let mut layer = document.clone();
             layer["enforced"] = json!([leaf]);
             let resolved = resolve(log, None, &[InjectedLayer::new(Scope::Repo, layer)])?;
             let prov = &resolved.provenance;
-            if critical {
+            if let Some(reason) = reason {
                 ensure_eq!(
                     log,
                     prov.refused_pins.clone(),
-                    vec![refused(leaf, Scope::Repo, PinRefusal::SecurityCritical)],
+                    vec![refused(leaf, Scope::Repo, reason)],
                     "{leaf}"
                 );
                 ensure!(log, prov.pinned_by.is_empty(), "{leaf} was pinned");
@@ -459,6 +485,11 @@ fn refused_pins_for_selects_the_key_and_its_tables() {
             log,
             PinRefusal::SecurityCritical.describe().contains("security-critical"),
             "describe SecurityCritical"
+        );
+        ensure!(
+            log,
+            PinRefusal::SandboxSetting.describe().contains("a sandbox setting"),
+            "describe SandboxSetting"
         );
         Ok(())
     });

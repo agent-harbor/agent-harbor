@@ -383,9 +383,9 @@ pub enum ResolutionErrorKind {
     NotOverridable,
     /// The policy floor refused.
     PolicyFloor(FloorRefusal),
-    /// An untrusted-tier layer selected a `disabled` profile, or made `kind`,
-    /// `network` or `host-view` wider than the profile without that layer
-    /// (`Sandbox-Profile-Catalog.md` § Resolution).
+    /// An untrusted-tier layer selected a `disabled` profile, changed what a
+    /// profile of a trusted layer is, or made a setting wider than it is without
+    /// that layer (`Sandbox-Profile-Catalog.md` § Resolution).
     UntrustedWidening,
 }
 
@@ -990,6 +990,9 @@ struct MergedProfile {
     /// The same, from layers that are not of the untrusted tier only: what the
     /// profile would be without any untrusted contribution.
     trusted_fields: BTreeMap<String, (Value, SettingOrigin, ConfigScopeTier)>,
+    /// Whether a layer that is not of the untrusted tier defines it, be it as an
+    /// empty table.
+    trusted: bool,
     /// Where the definition was written (one entry per layer).
     defined_in: Vec<SettingOrigin>,
 }
@@ -1011,8 +1014,20 @@ pub struct NormalizedProfile {
     tiers: BTreeMap<String, ConfigScopeTier>,
     settings: Settings,
     /// The same definition merged without any untrusted-tier contribution: the
-    /// reference the untrusted-widening check compares against.
+    /// reference the untrusted-widening checks compare against.
     trusted: Settings,
+    /// Whether it is a built-in or defined by a layer that is not of the
+    /// untrusted tier.
+    trusted_defined: bool,
+    /// Where an untrusted-tier layer chose a parent in its `extends` chain, if one
+    /// did.
+    untrusted_parent: Option<SettingOrigin>,
+    /// The profiles of the `extends` chain that a trusted layer defines and whose
+    /// parent an untrusted-tier layer changed, with the layer that did.
+    changed_parents: Vec<(String, SettingOrigin)>,
+    /// What the profiles of the chain that only untrusted layers define inherit from
+    /// trusted ones ([`SandboxProfileCatalog::passed_on_settings`]).
+    inherited: Vec<Settings>,
 }
 
 impl NormalizedProfile {
@@ -1210,6 +1225,7 @@ impl SandboxProfileCatalog {
             }
             let merged = self.merged.entry(name.clone()).or_default();
             merged.defined_in.push(origin.clone());
+            merged.trusted |= layer.scope.tier != ConfigScopeTier::Untrusted;
             for (field, value) in fields {
                 let entry = (value, origin.clone(), layer.scope.tier);
                 if layer.scope.tier != ConfigScopeTier::Untrusted {
@@ -1241,6 +1257,12 @@ impl SandboxProfileCatalog {
 
     fn defined(&self, name: &str) -> bool {
         BUILTIN_PROFILES.contains(&name) || self.merged.contains_key(name)
+    }
+
+    /// Whether `name` is a built-in or defined by a layer that is not of the
+    /// untrusted tier.
+    fn defined_by_trusted_layer(&self, name: &str) -> bool {
+        BUILTIN_PROFILES.contains(&name) || self.merged.get(name).is_some_and(|m| m.trusted)
     }
 
     /// The fields of `name` as one definition (built-in or merged), each with
@@ -1289,17 +1311,51 @@ impl SandboxProfileCatalog {
         }
         let mut settings = Settings::defaults();
         for profile in chain.iter().rev() {
-            for (field, (value, origin, _)) in self.own_trusted_fields(profile) {
-                if field == "extends" {
-                    continue;
-                }
-                if let Ok(setting) = parse_setting(&field, &value) {
-                    settings.apply(&field, setting, origin);
-                }
-            }
+            self.apply_trusted_fields(profile, &mut settings);
         }
         if name != THIRD_PARTY_SANDBOX_PROFILE {
             settings.confinement = None;
+        }
+        settings
+    }
+
+    /// What trusted layers write in `profile` itself, over `settings`.
+    fn apply_trusted_fields(&self, profile: &str, settings: &mut Settings) {
+        for (field, (value, origin, _)) in self.own_trusted_fields(profile) {
+            if field == "extends" {
+                continue;
+            }
+            if let Ok(setting) = parse_setting(&field, &value) {
+                settings.apply(&field, setting, origin);
+            }
+        }
+    }
+
+    /// The trusted settings that each profile of `chain` which only untrusted layers
+    /// define passes on: those of the nearest profile below it that a trusted layer
+    /// or `ah` defines, with what trusted layers write in the profiles above it.
+    fn passed_on_settings(&self, chain: &[String]) -> Vec<Settings> {
+        (0..chain.len())
+            .filter(|index| !self.defined_by_trusted_layer(&chain[*index]))
+            .filter_map(|index| {
+                let below = chain[index + 1..]
+                    .iter()
+                    .find(|profile| self.defined_by_trusted_layer(profile))?;
+                let mut settings = self.trusted_settings(below);
+                for profile in chain[..index].iter().rev() {
+                    self.apply_trusted_fields(profile, &mut settings);
+                }
+                Some(settings)
+            })
+            .collect()
+    }
+
+    /// What trusted layers write in the profiles of `chain`, root ancestor first,
+    /// whoever wrote the links between them.
+    fn trusted_in_chain(&self, chain: &[String]) -> Settings {
+        let mut settings = Settings::defaults();
+        for profile in chain.iter().rev() {
+            self.apply_trusted_fields(profile, &mut settings);
         }
         settings
     }
@@ -1401,10 +1457,24 @@ impl SandboxProfileCatalog {
         // untrusted layer chose that parent.
         let mut reached_by_trusted_links = Vec::with_capacity(chain.len());
         let mut links_trusted = true;
+        let mut untrusted_parent = None;
+        let mut changed_parents = Vec::new();
         for profile in &chain {
             reached_by_trusted_links.push(links_trusted);
-            let extends_tier = self.own_fields(profile).get("extends").map(|(_, _, tier)| *tier);
-            links_trusted &= extends_tier != Some(ConfigScopeTier::Untrusted);
+            if let Some((parent, origin, ConfigScopeTier::Untrusted)) =
+                self.own_fields(profile).get("extends")
+            {
+                let before = self.own_trusted_fields(profile).remove("extends");
+                // The parent a trusted layer names, repeated, is still its choice.
+                if before.map(|(value, _, _)| value).as_ref() == Some(parent) {
+                    continue;
+                }
+                links_trusted = false;
+                untrusted_parent.get_or_insert_with(|| origin.clone());
+                if self.defined_by_trusted_layer(profile) {
+                    changed_parents.push((profile.clone(), origin.clone()));
+                }
+            }
         }
         for (index, profile) in chain.iter().enumerate().rev() {
             let trusted_parent = reached_by_trusted_links[index];
@@ -1515,6 +1585,12 @@ impl SandboxProfileCatalog {
             return Err(SandboxResolutionErrors { errors });
         }
 
+        let in_chain = self.trusted_in_chain(&chain);
+        let mut trusted = self.trusted_settings(name);
+        let mut inherited = self.passed_on_settings(&chain);
+        for reference in inherited.iter_mut().chain([&mut trusted]) {
+            reference.complete_from(&in_chain);
+        }
         let normalized = settings.normalized_json();
         let canonical = canonical_json::canonicalize(&normalized)
             .expect("a normalized profile holds integers within 2^53 only");
@@ -1526,7 +1602,11 @@ impl SandboxProfileCatalog {
             provenance: settings.origins.clone(),
             tiers,
             settings,
-            trusted: self.trusted_settings(name),
+            trusted,
+            trusted_defined: self.defined_by_trusted_layer(name),
+            untrusted_parent,
+            changed_parents,
+            inherited,
         })
     }
 }
@@ -1926,11 +2006,15 @@ pub fn resolve_sandbox_spec(
             SecurityValue::text(flag.value.clone()),
         ));
     }
-    // The scope of the winning selection (a flag is the invoking user's).
-    let selection_scope = match &request.profile {
-        Some(_) => None,
-        None => selections.last().map(|s| s.scope.clone()),
-    };
+    // The winning selection when an untrusted layer wrote it (a flag is the invoking
+    // user's), and the last name that a layer of another tier selects.
+    let untrusted_selection = selections
+        .last()
+        .filter(|s| request.profile.is_none() && s.scope.tier == ConfigScopeTier::Untrusted);
+    let trusted_selection = selections
+        .iter()
+        .rfind(|s| s.scope.tier != ConfigScopeTier::Untrusted)
+        .and_then(|s| s.value.as_str());
     let selection_origin = request
         .profile
         .as_ref()
@@ -1972,7 +2056,13 @@ pub fn resolve_sandbox_spec(
 
     // 2b. Untrusted layers cannot turn the sandbox off or open what the floor
     //     does not cover (kind, network, host-view).
-    check_untrusted_widening(&profile, selection_scope.as_ref(), &name, &mut errors);
+    check_untrusted_widening(
+        &profile,
+        untrusted_selection,
+        trusted_selection,
+        &name,
+        &mut errors,
+    );
 
     // 3. Override, under the profile's policy. The last override of each key
     //    wins (flags after every layer); a tighten-only profile refuses one
@@ -2076,6 +2166,7 @@ pub fn resolve_sandbox_spec(
     // 4. Floor. Each security-critical sandbox key is judged on everything that
     //    asked for a value: the profile's own field (attributed to the layer
     //    that set it), then every override in precedence order.
+    let requested = settings.clone();
     apply_floor_to_settings(
         request.session,
         &profile,
@@ -2084,6 +2175,22 @@ pub fn resolve_sandbox_spec(
         &mut settings,
         &mut errors,
     );
+    // 4b. The result as a whole is no wider than what the trusted layers and the
+    //     user's own input give. Compared only when nothing else was refused: a
+    //     refused override is in neither.
+    if errors.is_empty() {
+        let trusted = with_trusted_overrides(&profile.trusted, &overrides, profile.trusted_defined);
+        settle_path_lists(&mut settings, &requested, &trusted);
+        check_untrusted_result(
+            &profile,
+            &settings,
+            &trusted,
+            &request.host,
+            &overrides,
+            config,
+            &mut errors,
+        );
+    }
     if !errors.is_empty() {
         return Err(SandboxResolutionErrors { errors });
     }
@@ -2172,7 +2279,8 @@ fn settings_for_host(mut settings: Settings, host: &SandboxHostCapacity) -> Sett
 /// security-critical keys; these three have no floor row.
 fn check_untrusted_widening(
     profile: &NormalizedProfile,
-    selection: Option<&ScopeRef>,
+    selection: Option<&Override>,
+    trusted_selection: Option<&str>,
     name: &str,
     errors: &mut Vec<SandboxResolutionError>,
 ) {
@@ -2187,28 +2295,39 @@ fn check_untrusted_widening(
             message,
         });
     };
-    if full.kind == SandboxKind::Disabled {
-        if let Some(scope) = selection.filter(|s| s.tier == ConfigScopeTier::Untrusted) {
+    // The floor lets the selection of a trusted layer stand against an untrusted one,
+    // with several trusted ones not always the last. So another kind than `local` needs
+    // the last trusted layer's word, and `disabled` is refused in any case.
+    if let Some(selection) = selection {
+        let refused = match full.kind {
+            SandboxKind::Local => None,
+            SandboxKind::Disabled => Some("--no-sandbox"),
+            SandboxKind::Devcontainer | SandboxKind::Vm => {
+                (trusted_selection != Some(name)).then_some("--sandbox-profile")
+            }
+        };
+        if let Some(flag) = refused {
             refuse(
                 "sandbox.profile".into(),
-                Some(SettingOrigin::Layer {
-                    scope: scope.tag.clone(),
-                    origin: None,
-                }),
+                Some(selection.origin.clone()),
                 format!(
-                    "an untrusted {} layer cannot select a profile of kind \"disabled\"; \
-                     select it with --no-sandbox or in your own configuration",
-                    scope.tag
+                    "an untrusted {} layer cannot select {name:?}, a profile of kind {:?}; \
+                     select it with {flag} or in your own configuration",
+                    selection.scope.tag,
+                    full.kind.as_str()
                 ),
             );
         }
-        if trusted.kind != SandboxKind::Disabled && untrusted("kind") {
-            refuse(
-                format!("{PROFILES_KEY}.{name}.kind"),
-                full.origins.get("kind").cloned(),
-                "an untrusted layer cannot set kind = \"disabled\"".into(),
-            );
-        }
+    }
+    if full.kind == SandboxKind::Disabled
+        && trusted.kind != SandboxKind::Disabled
+        && untrusted("kind")
+    {
+        refuse(
+            format!("{PROFILES_KEY}.{name}.kind"),
+            full.origins.get("kind").cloned(),
+            "an untrusted layer cannot set kind = \"disabled\"".into(),
+        );
     }
     if (untrusted("network") || untrusted("egress-allowlist"))
         && !network_not_wider(&full.network_policy(), &trusted.network_policy())
@@ -2240,6 +2359,226 @@ fn check_untrusted_widening(
                 trusted.host_view.as_str()
             ),
         );
+    }
+}
+
+/// `definition` with the overrides of every tier but the untrusted one, applied as
+/// the resolver applies them. With `stated`, a trusted layer wrote the definition
+/// and its override policy holds; one that only untrusted layers wrote has no
+/// policy of its own to hold the user to.
+fn with_trusted_overrides(definition: &Settings, overrides: &[Override], stated: bool) -> Settings {
+    let tighten_only = stated && definition.overrides == OverridesPolicy::TightenOnly;
+    let mut trusted = definition.clone();
+    if !stated {
+        trusted.overrides = OverridesPolicy::Any;
+    }
+    for o in overrides.iter().filter(|o| o.scope.tier != ConfigScopeTier::Untrusted) {
+        // A value that does not parse was refused before.
+        let Ok(setting) = parse_setting(&o.key, &o.value) else {
+            continue;
+        };
+        let mut candidate = trusted.clone();
+        candidate.apply(&o.key, setting, o.origin.clone());
+        let applies = !tighten_only
+            || tighten_order(&o.key)
+                .is_some_and(|order| is_not_wider(&o.key, order, &candidate, definition));
+        if applies {
+            trusted = candidate;
+        }
+    }
+    trusted
+}
+
+/// The path lists after the floor. Where the trusted layers give lists of which none
+/// contains the other, the floor clamps an untrusted list to the first of them,
+/// while the last one applies without that layer. Then the requested list stands if
+/// it is no wider than that one, and that one does otherwise.
+fn settle_path_lists(settings: &mut Settings, requested: &Settings, trusted: &Settings) {
+    fn list<'a>(settings: &'a mut Settings, key: &str) -> &'a mut Vec<HostPath> {
+        match key {
+            "rw-paths" => &mut settings.rw_paths,
+            "overlay-paths" => &mut settings.overlay_paths,
+            "blacklist-paths" => &mut settings.blacklist_paths,
+            other => unreachable!("{other} is not a path list"),
+        }
+    }
+    for key in ["rw-paths", "overlay-paths", "blacklist-paths"] {
+        let order = tighten_order(key).expect("every path list has an order");
+        let mut requested = requested.clone();
+        let clamped = list(settings, key) != list(&mut requested, key);
+        if !clamped || is_not_wider(key, order, settings, trusted) {
+            continue;
+        }
+        let mut source = if is_not_wider(key, order, &requested, trusted) {
+            requested
+        } else {
+            trusted.clone()
+        };
+        *list(settings, key) = std::mem::take(list(&mut source, key));
+    }
+}
+
+impl Settings {
+    /// Completes a reference of [`check_untrusted_result`], whose own `extends` chain
+    /// may end at an untrusted profile, with what trusted layers write in the whole
+    /// chain: the override policy, and the limits it does not state, which would
+    /// otherwise be compared with the host's defaults. The backend is not among them: a
+    /// trusted layer states it on the profile itself or along its own links.
+    fn complete_from(&mut self, in_chain: &Settings) {
+        self.overrides = in_chain.overrides;
+        self.pids_max = self.pids_max.or(in_chain.pids_max);
+        self.memory_max = self.memory_max.or(in_chain.memory_max);
+        self.memory_high = self.memory_high.or(in_chain.memory_high);
+        self.tmpfs_size = self.tmpfs_size.or(in_chain.tmpfs_size);
+    }
+}
+
+fn loosens_overrides(settings: &Settings, trusted: &Settings) -> bool {
+    settings.overrides == OverridesPolicy::Any && trusted.overrides == OverridesPolicy::TightenOnly
+}
+
+/// The fields in which `settings` is wider than `trusted`, by the tighten-only
+/// orders. An unset limit or size is the default `host` gives it, on both sides.
+fn wider_fields(
+    settings: &Settings,
+    trusted: &Settings,
+    host: &SandboxHostCapacity,
+) -> Vec<&'static str> {
+    let on_host = (
+        settings_for_host(settings.clone(), host),
+        settings_for_host(trusted.clone(), host),
+    );
+    TIGHTEN_ORDERS
+        .iter()
+        .filter(|(key, order)| {
+            // `network` stands for its two companions.
+            !matches!(*key, "allow-network" | "egress-allowlist")
+                && *order != TightenOrder::NotOverridable
+                // The allowlist means something only under the policy that has one;
+                // the policies themselves are compared by their own row.
+                && (*key != "mmap-exec-allowlist"
+                    || (settings.mmap_policy, trusted.mmap_policy)
+                        == (
+                            MmapExecPolicy::DenyWithAllowlist,
+                            MmapExecPolicy::DenyWithAllowlist,
+                        ))
+                // Unset on both sides, the size follows from memory-max.
+                && (*key != "tmpfs-size"
+                    || settings.tmpfs_size.is_some()
+                    || trusted.tmpfs_size.is_some())
+                && !is_not_wider(key, *order, &on_host.0, &on_host.1)
+        })
+        .map(|(key, _)| match *key {
+            // Nobody states it: a larger memory-high raised its default.
+            "limits.memory-max"
+                if settings.memory_max.is_none() && trusted.memory_max.is_none() =>
+            {
+                "limits.memory-high"
+            }
+            key => key,
+        })
+        .collect()
+}
+
+/// What `settings` changes in the profile itself: which backend and image it runs on,
+/// and how it may be overridden, is a trusted layer's to say. A backend may enforce
+/// less than another, so an untrusted layer chooses none, except the `local` one for a
+/// profile that is `disabled` without it.
+fn changed_statements(settings: &Settings, trusted: &Settings) -> Vec<&'static str> {
+    let confined = (trusted.kind, settings.kind) == (SandboxKind::Disabled, SandboxKind::Local);
+    let changed = [
+        ("overrides", loosens_overrides(settings, trusted)),
+        ("kind", settings.kind != trusted.kind && !confined),
+        ("image", settings.image != trusted.image),
+        (
+            "vm-orchestrator",
+            settings.vm_orchestrator != trusted.vm_orchestrator,
+        ),
+        ("vm-guest-os", settings.vm_guest_os != trusted.vm_guest_os),
+    ];
+    changed.iter().filter(|(_, changed)| *changed).map(|(key, _)| *key).collect()
+}
+
+/// `Sandbox-Profile-Catalog.md` § Resolution, "An untrusted layer only tightens the
+/// selected profile": compares the resolved `settings`, field by field and defaults
+/// included, with `trusted`, what the same launch gives without any untrusted-tier
+/// contribution ([`with_trusted_overrides`]).
+fn check_untrusted_result(
+    profile: &NormalizedProfile,
+    settings: &Settings,
+    trusted: &Settings,
+    host: &SandboxHostCapacity,
+    overrides: &[Override],
+    config: &EffectiveConfig,
+    errors: &mut Vec<SandboxResolutionError>,
+) {
+    let name = profile.name.as_str();
+    // Which profile a trusted layer's profile extends is that layer's to say, also
+    // when the other parent is as strict.
+    for (changed, origin) in &profile.changed_parents {
+        errors.push(SandboxResolutionError {
+            kind: ResolutionErrorKind::UntrustedWidening,
+            key: Some(format!("{PROFILES_KEY}.{changed}.extends")),
+            origin: Some(origin.clone()),
+            profile: Some(name.to_string()),
+            message: format!(
+                "an untrusted layer cannot change the parent of {changed:?}, which a trusted \
+                 layer defines"
+            ),
+        });
+    }
+    // Runs on the host: no other field has an effect.
+    if settings.kind == SandboxKind::Disabled {
+        return;
+    }
+    let mut wider = wider_fields(settings, trusted, host);
+    // A profile that untrusted layers define may only tighten what it inherits, also
+    // where a trusted layer's profile extends it.
+    for inherited in &profile.inherited {
+        let inherited = with_trusted_overrides(inherited, overrides, true);
+        wider.extend(wider_fields(settings, &inherited, host));
+        if loosens_overrides(settings, &inherited) {
+            wider.push("overrides");
+        }
+    }
+    wider.extend(changed_statements(settings, trusted));
+
+    let untrusted_scopes: BTreeSet<&str> = config
+        .layers()
+        .iter()
+        .filter(|layer| layer.scope.tier == ConfigScopeTier::Untrusted)
+        .map(|layer| layer.scope.tag.as_str())
+        .collect();
+    let mut seen = BTreeSet::new();
+    wider.retain(|key| seen.insert(*key));
+    for key in wider {
+        let origin = settings.origins.get(key);
+        // An override set it when its origin is not the profile's own.
+        let overridden = origin != profile.settings.origins.get(key);
+        let set_by_untrusted = matches!(
+            origin,
+            Some(SettingOrigin::Layer { scope, .. }) if untrusted_scopes.contains(scope.as_str())
+        );
+        errors.push(SandboxResolutionError {
+            kind: ResolutionErrorKind::UntrustedWidening,
+            key: Some(if overridden {
+                format!("{SANDBOX_SECTION_KEY}.{key}")
+            } else {
+                format!("{PROFILES_KEY}.{name}.{key}")
+            }),
+            // Otherwise the layer that chose the parent.
+            origin: if set_by_untrusted {
+                origin.cloned()
+            } else {
+                profile.untrusted_parent.clone().or_else(|| origin.cloned())
+            },
+            profile: Some(name.to_string()),
+            message: format!(
+                "a repository's or workspace's configuration cannot make {key} wider than, or \
+                 different from, what the other layers or this host's defaults give; set it in your own \
+                 configuration file, as an AH_SANDBOX_* variable or with a flag"
+            ),
+        });
     }
 }
 

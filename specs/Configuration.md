@@ -1333,16 +1333,17 @@ Rules:
   repository stating any of its own, and without leaving anything in the
   post-mask history that a consumer refusing untrusted values could see. A
   narrowed leaf that is, contains or lies within a
-  [security-critical key](#security-critical-keys-and-the-monotonic-policy-floor)
-  is not pinned either: untrusted scopes may only narrow those, the floor
-  decides that from every scope's request, and a pin would hide a stricter
-  request from a higher layer before the floor saw it. A declared pin that is
-  not applied is recorded as a **refused pin** (`Provenance::refused_pins`,
-  reason `sets-nothing` or `security-critical`) and shown by `--explain` and
-  `--explain-security`; the layer's values themselves are unaffected. The
-  configured and invoking-user scopes may still pin a key they leave unset: a
-  pin at the default is how a system or user file keeps a repository from
-  setting `agent-session-user` at all (see [Agent session identity](#agent-session-identity)).
+  [security-critical key](#security-critical-keys-and-the-monotonic-policy-floor),
+  or that is a setting of `[sandbox]` or of a sandbox profile, is not pinned
+  either: untrusted scopes may only narrow those, the floor decides that from
+  every scope's request, and a pin would hide a stricter request from a higher
+  layer before the floor saw it. A declared pin that is not applied is recorded
+  as a **refused pin** (`Provenance::refused_pins`, reason `sets-nothing`,
+  `security-critical` or `sandbox-setting`) and shown by `--explain` and `--explain-security`; the
+  layer's values themselves are unaffected. The configured and invoking-user
+  scopes may still pin a key they leave unset: a pin at the default is how a
+  system or user file keeps a repository from setting `agent-session-user` at
+  all (see [Agent session identity](#agent-session-identity)).
 - **Provenance and explainability.** Each key's winning layer, its full change
   history, and whether it is pinned (and by which layer — for a key under a
   pinned table, the table pin that binds it) are tracked as provenance and
@@ -1350,16 +1351,14 @@ Rules:
   because a lower layer pinned the key — or a table containing it — is visible
   under the key's own path, auditable, and testable; so is a key a pin holds at
   its default, which no layer set.
-- **Known gap.** An untrusted layer's pin on an _ordinary_ key it does set still
-  binds the higher layers above it, including the configured database
-  repository layer: that is the developer use above, applied to a scope the
-  floor does not trust. It cannot weaken a security-critical key (refused, as
-  above) or a trusted-only setting that refuses any untrusted value (the pin
-  requires setting the key, and setting it is refused — `[plugin-host]`, a
-  plaintext credential-storage request). A consumer that instead _clamps_ an
-  untrusted value against trusted ones for a key outside the
-  security-critical set would be exposed, and must add the key to that set
-  rather than read the post-mask history alone.
+- **An untrusted layer's pin on an ordinary key.** On any other key it sets, an
+  untrusted layer's pin binds the layers above it, the configured database
+  repository layer included: that is the developer use above. It never binds a
+  security-critical key or a sandbox setting (refused, as above), and a trusted-only
+  setting refuses the untrusted value itself (`[plugin-host]`, a plaintext
+  credential-storage request). A consumer that _clamps_ an untrusted value against
+  trusted ones must have its key in the security-critical set, so that every layer's
+  request reaches it.
 - **Relationship to security-critical keys.** Pins are a general capability;
   the [security-critical monotonic floor](#security-critical-keys-and-the-monotonic-policy-floor)
   is a stricter, value-clamping discipline that additionally constrains
@@ -6124,7 +6123,10 @@ to the smallest `memory.max` of the cgroups the launcher runs in).
 | `tmpfs-size`  | half of the resolved `memory-max` (≥ 1 MiB) | The kernel's own tmpfs default relative to RAM ([tmpfs](https://docs.kernel.org/filesystems/tmpfs.html)). The private `/tmp` and `/dev/shm` are charged to the sandbox's memory cgroup, so they never exceed its memory budget; the size limit turns a runaway `/tmp` into `ENOSPC` before it becomes an OOM kill. A dependency install no longer overflows a fixed 256 MiB. |
 
 An explicit value always wins, including `tmpfs-size = "0"` (no private
-`/tmp`). The resolution is
+`/tmp`); a repository's layers may only lower what the trusted layers or these defaults give
+([Sandbox Profile Catalog § Resolution](Sandboxing/Sandbox-Profile-Catalog.md#resolution)),
+so a larger limit for one repository goes into the user's own file, an
+`AH_SANDBOX_*` variable or a flag. The resolution is
 `ah_config_types::sandbox_defaults::resolve_host_resources`, called by every
 launch path: `ah sandbox run`, `ah agent start` (and the direct launchers built
 on it), REST task creation (the executor host's capacity at task creation),
@@ -6587,7 +6589,9 @@ Add the keyed `[sandbox-profiles.<name>]` table: reusable, named sandbox
 presets that merge field by field across every scope, including the database
 layers (as the `sandbox-profiles` fragment). `sandbox.profile` selects one; the
 `[sandbox]` section becomes per-invocation overrides applied under the profile's
-`overrides` policy. The legacy `[[sandbox-profile]]` list is read as the keyed
+`overrides` policy. Where a trusted layer selects a profile, an
+untrusted layer's selection does not replace it; otherwise an untrusted layer selects
+only profiles of kind `local`. It passes no other kind on through `extends`. The legacy `[[sandbox-profile]]` list is read as the keyed
 form with a deprecation warning. See
 [Sandbox Profile Catalog](Sandboxing/Sandbox-Profile-Catalog.md) and
 [Sandbox Spec](Sandboxing/Sandbox-Spec.md).

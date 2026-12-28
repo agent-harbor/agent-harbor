@@ -284,6 +284,47 @@ fn an_untrusted_pin_cannot_hide_a_security_critical_request() {
     );
 }
 
+/// The same for a sandbox setting the floor has no row for, and for a field of a
+/// sandbox profile: the layers above an untrusted one keep their value.
+#[test]
+fn an_untrusted_pin_hides_no_sandbox_setting_of_another_layer() {
+    logged(
+        "an_untrusted_pin_hides_no_sandbox_setting_of_another_layer",
+        |log| {
+            for (pin, theirs, users, pointer, value) in [
+                (
+                    "sandbox.allow-escape",
+                    json!({"sandbox": {"allow-escape": true}}),
+                    json!({"sandbox": {"allow-escape": false}}),
+                    "/sandbox/allow-escape",
+                    json!(false),
+                ),
+                (
+                    "sandbox-profiles",
+                    json!({"sandbox-profiles": {"p": {"host-view": "full"}}}),
+                    json!({"sandbox-profiles": {"p": {"host-view": "system"}}}),
+                    "/sandbox-profiles/p/host-view",
+                    json!("system"),
+                ),
+            ] {
+                let mut layer = theirs.clone();
+                layer["enforced"] = json!([pin]);
+                let tree = Tree::new();
+                let repo = InjectedLayer::new(Scope::Repo, layer);
+                let db = InjectedLayer::new(Scope::DbRepo, users);
+                let resolved = tree.resolve(log, None, &[repo, db])?;
+                ensure_eq!(log, at(&resolved, pointer), Some(&value), "pin {pin}");
+                ensure!(
+                    log,
+                    resolved.provenance.pinned_by.is_empty(),
+                    "pin {pin} bound something"
+                );
+            }
+            Ok(())
+        },
+    );
+}
+
 /// The restriction is the untrusted tier's alone. A trusted layer may still pin
 /// a key it leaves unset — the documented `enforced = ["agent-session-user"]`
 /// at the user scope — and a trusted table pin still masks the whole table,

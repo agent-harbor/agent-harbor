@@ -16,7 +16,14 @@ use ah_config_types::sandbox_profiles::{
     ENVIRONMENT_SCOPE_TAG, SandboxProfileCatalog, SandboxRequest, SettingOrigin,
     resolve_sandbox_spec,
 };
-use config_core::{InjectedLayer, Scope, load_all_with_injected, paths::Paths};
+use config_core::workspace_file::{
+    EnrolledSource, LoadedRevision, SourceLocator, SourceRevision, WORKSPACE_FILE_PATH,
+    WorkspaceFileLayer,
+};
+use config_core::{
+    FileLayerPolicy, InjectedLayer, Scope, load_all_with_injected, load_all_with_workspace_file,
+    paths::Paths,
+};
 use serde_json::{Value, json};
 
 /// Paths with no file layers, so only the injected layers participate.
@@ -284,4 +291,123 @@ fn test_ah_sandbox_profile_env_leaves_the_legacy_profile_list_intact() {
             .all(|layer| layer.document.get("sandbox-profile").is_none()),
         "the environment layer carries no sandbox-profile key"
     );
+}
+
+/// From real files to the resolved spec: either file of a repository may tighten the
+/// user's profile and is refused, by its path, where it loosens it.
+#[test]
+fn an_untrusted_file_only_tightens_the_users_profile() {
+    for name in ["config.toml", "config.user.toml"] {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let user = dir.path().join("user.toml");
+        let agents = dir.path().join("repo").join(".agents");
+        std::fs::create_dir_all(&agents).expect("create directory");
+        std::fs::write(&user, USERS_PROFILE).expect("write the user's file");
+        let file = agents.join(name);
+        let paths = Paths {
+            user,
+            repo: Some(agents.join("config.toml")),
+            repo_user: Some(agents.join("config.user.toml")),
+            ..no_files()
+        };
+        let launch = |fields: &str| {
+            std::fs::write(&file, format!("[sandbox-profiles.p]\n{fields}\n"))
+                .expect("write the repository's file");
+            selected_spec(&load_all_with_injected(&paths, None, &[]).expect("layers load"))
+        };
+        let spec = launch("host-view = \"none\"").expect("it may tighten");
+        assert_eq!(spec["origin"]["profile"], "p", "{spec}");
+        let error = launch("allow-escape = true").expect_err("it may not loosen");
+        assert!(error.contains("sandbox-profiles.p.allow-escape"), "{error}");
+        assert!(
+            error.contains(file.to_str().expect("UTF-8 path")),
+            "{error}"
+        );
+    }
+}
+
+/// The user's `sandbox.profile` stands against the one in either file of a repository.
+#[test]
+fn the_users_selected_profile_stands_against_a_repositorys_file() {
+    for name in ["config.toml", "config.user.toml"] {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let user = dir.path().join("user.toml");
+        let agents = dir.path().join("repo").join(".agents");
+        std::fs::create_dir_all(&agents).expect("create directory");
+        let file = agents.join(name);
+        let paths = Paths {
+            user: user.clone(),
+            repo: Some(agents.join("config.toml")),
+            repo_user: Some(agents.join("config.user.toml")),
+            ..no_files()
+        };
+        let selected = |users: &str, theirs: &str| {
+            std::fs::write(&user, users).expect("write the user's file");
+            std::fs::write(&file, format!("[sandbox]\nprofile = \"{theirs}\"\n"))
+                .expect("write the repository's file");
+            let resolved = load_all_with_injected(&paths, None, &[]).expect("layers load");
+            let spec = selected_spec(&resolved).expect("the spec resolves");
+            spec["origin"]["profile"].as_str().expect("a profile").to_string()
+        };
+        let users = "[sandbox]\nprofile = \"default-tight\"\n";
+        assert_eq!(selected(users, "local"), "default-tight", "{name}");
+        // Control: the repository's file is read, and selects where the user does not.
+        assert_eq!(selected("", "default-tight"), "default-tight", "{name}");
+    }
+}
+
+const USERS_PROFILE: &str =
+    "[sandbox]\nprofile = \"p\"\n[sandbox-profiles.p]\nallow-escape = false\n";
+
+/// The spec of a launch without flags, as JSON.
+fn selected_spec(resolved: &config_core::Resolved) -> Result<Value, String> {
+    assert!(
+        resolved.layer_errors.is_empty(),
+        "{:?}",
+        resolved.layer_errors
+    );
+    let config = resolved.sandbox_effective_config();
+    let catalog = SandboxProfileCatalog::from_config(&config);
+    resolve_sandbox_spec(&SandboxRequest::default(), &config, &catalog)
+        .map(|spec| spec.to_json_value())
+        .map_err(|errors| errors.to_string())
+}
+
+/// A workspace file's pin on the user's profile holds at the revision the user
+/// enrolled, and binds nothing at another.
+#[test]
+fn an_untrusted_workspace_file_pins_no_value_over_the_users() {
+    let revision = |digit: &str| SourceRevision::parse(&digit.repeat(40)).expect("revision");
+    for (loaded, escape) in [("a", "allowed"), ("b", "denied")] {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let user = dir.path().join("user.toml");
+        std::fs::write(&user, USERS_PROFILE).expect("write the user's file");
+        let paths = Paths { user, ..no_files() };
+        let locator = SourceLocator {
+            repository: ".".to_string(),
+            path: WORKSPACE_FILE_PATH.to_string(),
+        };
+        let layer = WorkspaceFileLayer {
+            locator: locator.clone(),
+            origin: dir.path().join(WORKSPACE_FILE_PATH).display().to_string(),
+            contents: "enforced = [\"sandbox-profiles.p.allow-escape\"]\n\
+                       [sandbox-profiles.p]\nallow-escape = true\n"
+                .to_string(),
+            loaded_revision: LoadedRevision::Commit(revision(loaded)),
+            enrolled: Some(EnrolledSource {
+                locator,
+                revision: revision("a"),
+            }),
+        };
+        let resolved = load_all_with_workspace_file(
+            &paths,
+            None,
+            &[],
+            Some(&layer),
+            FileLayerPolicy::RejectInvalid,
+        )
+        .expect("layers load");
+        let spec = selected_spec(&resolved).expect("the spec resolves");
+        assert_eq!(spec["escape"], escape, "revision {loaded}: {spec}");
+    }
 }
