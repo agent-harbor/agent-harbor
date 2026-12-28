@@ -175,12 +175,37 @@ A scope entry is the NAS form of an authorization detail:
 | `actions`   | One or more of the service's **own action names** (`refunds.create`, `repos.contents.write`); a trailing `.*` matches a family. There is no shared verb set. Instead every action carries one **risk tag** (next table), which the service declares, and which an entry may name in `risks` to cover every action of that tag on the listed resources.                                                                                                                                                                                                                                                                                                                                                           |
 | `risks`     | Optional: risk tags (the next section) instead of, or besides, `actions`: every action of those tags on the listed resources.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `resources` | `type:id` patterns over immutable identifiers; `*` matches one whole identifier of the type and never a `/` or `:`; no pattern crosses a tenant or an account. Entries are combined by union, and where an `allow` and a `hold` entry both match a request, **`hold` wins**. An `allow` entry matches a request whose every resource it names; a `hold` entry matches a request that names, for each resource type the hold names, a resource of that type the hold names, whatever else the request names. So a hold on one branch holds a push that also names its repository, a hold on one base holds a pull request moved to or from that base, and a hold that names a base holds no read that names none. |
-| `limits`    | Optional: `max_amount` (per request; a cumulative cap is the capability model's limit), `max_requests`, `expires`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `limits`    | Optional: `max_amount` (per request; a cumulative cap is the capability model's limit), `max_requests` ([what it counts](#what-max_requests-counts)), `expires`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `mode`      | `allow` (an in-scope request runs) or `hold` (each in-scope request is held for approval on demand: [the core exchange](#the-hold-approve-and-resume-exchange)). Default `allow`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 
 A grant is a list of scope entries. The effective authority of a credential is
 **always a subset** of the full credential's, of the organization's ceiling, and of
 what the operator approved.
+
+#### What `max_requests` counts
+
+The limit belongs to the decision that granted it: the launch grant, one answer of
+a person or a manager, or one standing approval. It is the most calls let through in
+the session under that decision, counted across every entry issued under it,
+narrower or not.
+
+- **The decision's id**, the entry's `decision_id`, is set by the source of the
+  grant, from its own record, and never by the session. A gate that does not know
+  the decision counts all limited entries of the same action together. A gate that
+  does not accept the member refuses the entry, so a source sends it only to a gate
+  that accepts it, and otherwise leaves it out.
+- **A new count** starts only with a new decision. A renewal or an edit by a person
+  is one. An automatic extension, a re-issue or a narrower copy is not.
+- **A lost count**, for example after a restart of the gate, counts as used up.
+- **A session started by another session** gets no count of its own. It receives a
+  limited entry only as a part its parent hands over, which lowers the parent's
+  count by the same amount. What the child leaves unused does not flow back. A
+  standing approval does not answer a child's request for a limited entry. A copy
+  of a session that the server starts to handle an event is a child too, whatever
+  the event was.
+- **A session that continues under a new id**, after a resume, a restart or a move
+  to another account, takes over the remaining count, and the old id keeps nothing.
+  An unknown remainder counts as used up.
 
 ### The risk tag
 
