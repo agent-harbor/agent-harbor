@@ -77,6 +77,8 @@ The TypeScript layer is **higher-level execution logic** that orchestrates agent
   - `loop-state.json`: Current iteration, phase, and progress markers
   - Custom files for strategy-specific needs
 
+- **One live campaign per in-place working copy** (☐): the loop state, the backlog and the context files under `.ah/` belong to the working copy, not to the task. So a loop-driven task that would work in place in the working copy of another live loop-driven task is refused, and the refusal names that task. The check and the start of the task are one atomic step, also when different servers run the two tasks, so two tasks started at the same moment can't both pass. A campaign that has to run beside another takes an isolated, worktree or copy-on-write working copy, which has its own `.ah/`. Several sessions of one campaign, such as concurrent in-place reviewers, are not affected. _Design choice, 2026-12-23._
+
 - **Flexibility**: Since the TypeScript layer can be customized per task, the JSON/filesystem approach offers full flexibility. Different execution strategies can maintain different state shapes without schema changes.
 
 ### Layer Separation Rationale
