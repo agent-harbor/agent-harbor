@@ -968,6 +968,74 @@ and the daemon answers `identity-unverifiable`, launching nothing; launches
 without it are unchanged. What a supervised launch answers on those platforms
 is an open question for M4m and M4w.
 
+**A launch from inside a session is a session of its own.** _Operator
+decision 2026-12-22._ The rules below are authoritative requirements:
+
+1. **Its own obligation.** A launch that a process of a supervised session
+   (the parent) makes through a launch surface (`ah <agent>`,
+   `ah agent start`, `ah task`, `ah ask` and the other surfaces of rule 1),
+   from the parent's agent, its tools or its terminal, is supervised as any
+   other launch: the daemon commits an obligation of its own for it (rules 1
+   to 4) and starts its runner as a transient unit of its own, with its own
+   process group and session cgroup (rule 3). The child is no member of the
+   parent's containment.
+2. **Independent lifetimes.** The end of the parent, and a stop, cancel,
+   pause, fence or recovery of the parent, neither ends nor stops nor
+   fences the child, and the reverse holds too. The parent's completion
+   does not wait for the child. Each obligation is reconciled and recovered
+   on its own (§4).
+3. **The parentage is recorded, for display.** The child's session names
+   the parent in `parentSessionIds`. The edge carries neither authority
+   (§7.2) nor lifetime. _Manager's decision 2026-12-28, reversible:_ the
+   daemon records the parent only when it attests that the caller descends
+   from the parent's live runner (the `/proc` ancestry check that a
+   sandboxed caller passes, `crates/ah-session-supervision/src/launch_authority.rs`).
+   A launch whose named parent it cannot attest is launched without a
+   parent, not refused, and its answer says that no parent was recorded
+   and why, so that a missing edge (for example a launch through a
+   terminal server outside the runner's tree) is visible.
+4. **The parent lists its children.**
+   [`ah session children`](CLI/session.md#ah-session-children--ah-session-tree)
+   and `ah session show` (its `Children:` count) list these launches with
+   the sub-sessions of a fan-out, and a session can call them for its own
+   id from inside itself; from inside its sandbox it may ask for its own id
+   only.
+5. **The parent's final phase.** Before a session's completion is proposed
+   (§8), its final phase reports the uncommitted files of its workspace and
+   its children that are still running, so that its agent or its Manager
+   decides what becomes of them. Neither blocks the completion, and the
+   completion stops no child.
+6. **Closing a branch.** Closing a branch that sessions work in (deleting a
+   filesystem branch, [CLI/snapshot.md § ah branch](CLI/snapshot.md#ah-branch),
+   or retiring a task's branch) first looks for sessions still active in it,
+   whether or not they are related by parentage, and names them. What it
+   does then is decided with the branch commands.
+
+**How this differs from orchestrated sub-sessions.** The sub-sessions that a
+fan-out or the SDK creates through the shared spawn path (`ah review`'s
+reviewers, an `ah-lib` loop's workers, an SDK sub-session) keep the rules of
+§2.2 "Children before parents": their parent publishes no terminal status
+while their work goes on and keeps its resources until theirs are released.
+A sandboxed caller keeps the authority rules of "Callers" above, whatever it
+launches: it names its parent, the parent's live runner must be its
+ancestor, and the child takes the parent's organization, sandbox, tool
+allow-list and model provider and may widen none of them. Rules 1 to 6
+concern the lifetime and the record of a launch, not its authority.
+
+**Opting out inside a session.** A session's own supervision mode is not
+inherited: `--unsupervised`, `supervision.launch = false`, `--no-record` and
+the passthrough modes make a launch from inside a session unmanaged as they
+do anywhere ("Opting out" above). An unmanaged launch is no session of its
+own: it stays in the parent's session cgroup, ends with the parent and is
+not listed as its child.
+
+_As built (2026-12-28):_ a launch from inside a supervised session that the
+daemon does not launch runs unmanaged in the parent's session cgroup and is
+stopped with the parent. A supervised launch from an unsandboxed caller
+records no parent: the daemon keeps `parentSessionId` only for a sandboxed
+caller (`crates/ah-rest-server/src/supervised_launch.rs`). M4 of the plan
+builds rules 1 to 5.
+
 ### 3.3 Runner heartbeats and lifecycle reports
 
 _Operator decision 2026-11-25._ These are requirements. The

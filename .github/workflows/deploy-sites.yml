@@ -681,12 +681,16 @@ jobs:
     # On `push`, publish to the Cloudflare Pages production branch (`main`) when
     # `live-docs` is pushed.
     if: >-
-      ${{ (github.event_name != 'push' ||
-           github.ref_name == 'live-docs') &&
-          (github.event_name != 'workflow_dispatch' ||
-           (!inputs.production_webui &&
-            !inputs.recover_production_webui_evidence &&
-            inputs.recovery_authorization == '')) }}
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name != 'workflow_run' ||
+       github.event.workflow_run.head_repository.full_name == github.repository) &&
+      ((github.event_name != 'push' ||
+            github.ref_name == 'live-docs') &&
+           (github.event_name != 'workflow_dispatch' ||
+            (!inputs.production_webui &&
+             !inputs.recover_production_webui_evidence &&
+             inputs.recovery_authorization == '')))
     uses: ./.github/workflows/reusable-deploy-site.yml
     with:
       label: Docs site
@@ -710,10 +714,14 @@ jobs:
     name: Deploy WebUI
     # The marketing production push must not redeploy the app.
     if: >-
-      ${{ github.event_name != 'push' &&
-          (github.event_name != 'workflow_dispatch' ||
-           (!inputs.recover_production_webui_evidence &&
-            inputs.recovery_authorization == '')) }}
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name != 'workflow_run' ||
+       github.event.workflow_run.head_repository.full_name == github.repository) &&
+      (github.event_name != 'push' &&
+           (github.event_name != 'workflow_dispatch' ||
+            (!inputs.recover_production_webui_evidence &&
+             inputs.recovery_authorization == '')))
     uses: ./.github/workflows/reusable-deploy-site.yml
     with:
       label: WebUI
@@ -737,11 +745,15 @@ jobs:
     name: Deploy WebUI Storybook
     # The marketing production push must not redeploy Storybook.
     if: >-
-      ${{ github.event_name != 'push' &&
-          (github.event_name != 'workflow_dispatch' ||
-           (!inputs.production_webui &&
-            !inputs.recover_production_webui_evidence &&
-            inputs.recovery_authorization == '')) }}
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name != 'workflow_run' ||
+       github.event.workflow_run.head_repository.full_name == github.repository) &&
+      (github.event_name != 'push' &&
+           (github.event_name != 'workflow_dispatch' ||
+            (!inputs.production_webui &&
+             !inputs.recover_production_webui_evidence &&
+             inputs.recovery_authorization == '')))
     uses: ./.github/workflows/reusable-deploy-site.yml
     with:
       label: WebUI Storybook
@@ -763,12 +775,16 @@ jobs:
   deploy-website:
     name: Deploy Website
     if: >-
-      ${{ (github.event_name != 'push' ||
-           github.ref_name == 'live-marketing-website') &&
-          (github.event_name != 'workflow_dispatch' ||
-           (!inputs.production_webui &&
-            !inputs.recover_production_webui_evidence &&
-            inputs.recovery_authorization == '')) }}
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name != 'workflow_run' ||
+       github.event.workflow_run.head_repository.full_name == github.repository) &&
+      ((github.event_name != 'push' ||
+            github.ref_name == 'live-marketing-website') &&
+           (github.event_name != 'workflow_dispatch' ||
+            (!inputs.production_webui &&
+             !inputs.recover_production_webui_evidence &&
+             inputs.recovery_authorization == '')))
     uses: ./.github/workflows/reusable-deploy-site.yml
     with:
       label: Website
@@ -890,7 +906,7 @@ jobs:
   comment-deployments:
     name: Comment all deployment links
     runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
-    if: github.event.pull_request.number && always()
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event.pull_request.number && always())
     needs: [deploy-docs-site, deploy-webui, deploy-webui-storybook, deploy-website]
     permissions:
       pull-requests: write

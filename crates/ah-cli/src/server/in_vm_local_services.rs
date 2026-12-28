@@ -719,8 +719,8 @@ fn build_acp_client_arg_plan(
         session_home.display().to_string(),
     ];
     if let Some(prompt) = prompt {
-        args.push("--prompt".to_string());
-        args.push(prompt.to_string());
+        // One `--prompt=<text>` argument: the prompt is passed on as text.
+        args.push(format!("--prompt={prompt}"));
     }
     if let Some(model) = model {
         args.push("--model".to_string());
@@ -7660,7 +7660,8 @@ fn spawn_cmdtrace_server_with_trigger(
                     // The exec-time veto is answered by the CommandTraceServer
                     // itself (from the session's removal policy), never by a
                     // recorder-side sink. @spec specs/Agent-Safety-Prompts.md
-                    | ah_command_trace_proto::Request::ExecCheck(_) => {
+                    | ah_command_trace_proto::Request::ExecCheck(_)
+                    | ah_command_trace_proto::Request::ReportsEnd(_) => {
                         return None;
                     }
                 };
@@ -10886,9 +10887,9 @@ mod tests {
             Path::new("/home/agent"),
         )
         .expect("the ACP bridge argv");
-        let prompt_at = args.iter().position(|arg| arg == "--prompt").expect("--prompt");
+        let prompt = args.iter().find_map(|arg| arg.strip_prefix("--prompt=")).expect("--prompt=");
         assert_eq!(
-            args[prompt_at + 1],
+            prompt,
             "# EP2 base\n\nEP2-SYSTEM-TEXT\n\nEP2-TASK-FRAGMENT\n\nImplement it.",
             "log={}",
             log_path.display()
@@ -11004,6 +11005,54 @@ mod tests {
         assert_eq!(plan.prompt_dir, Some(".gemini/agent-harbor-prompts"));
     }
 
+    /// The in-VM ACP bridge command passes the prompt on as text: `ah tui
+    /// acp-client` reads it as its prompt whatever it says, and the model
+    /// and output options stay as built. Read by the real `ah` parser.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_acp_bridge_command_takes_the_prompt_as_text() {
+        use clap::CommandFactory as _;
+        for prompt in [
+            "--",
+            "--no-sandbox",
+            "--model=x",
+            "-p",
+            "-x",
+            "review the diff",
+        ] {
+            let args = build_acp_client_arg_plan(
+                "mock-agent",
+                Some(prompt),
+                Some("mock-acp"),
+                true,
+                None,
+                Path::new("/home/agent"),
+            )
+            .expect("the ACP bridge argv");
+            let mut argv = vec!["ah".to_string()];
+            argv.extend(args.iter().cloned());
+            let parse_argv = argv.clone();
+            let mut matches = crate::on_ah_main_stack(move || {
+                crate::Cli::command().try_get_matches_from(parse_argv)
+            })
+            .unwrap_or_else(|error| panic!("prompt {prompt:?} is refused: {error}\nargv={argv:?}"));
+            let (_, mut tui) = matches.remove_subcommand().expect("tui");
+            let (name, client) = tui.remove_subcommand().expect("acp-client");
+            assert_eq!(name, "acp-client", "argv={argv:?}");
+            assert_eq!(
+                client.get_one::<String>("prompt").map(String::as_str),
+                Some(prompt),
+                "prompt {prompt:?} must arrive as the prompt; argv={argv:?}"
+            );
+            assert_eq!(
+                client.get_one::<String>("model").map(String::as_str),
+                Some("mock-acp"),
+                "argv={argv:?}"
+            );
+            assert!(client.get_flag("non_interactive"), "argv={argv:?}");
+        }
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn build_acp_client_arg_plan_runs_acp_command_through_bridge() {
@@ -11034,8 +11083,7 @@ mod tests {
                 "mock-agent --scenario '/workspace/fixtures/security review.yaml'",
                 "--session-home",
                 "/home/agent",
-                "--prompt",
-                "review the diff",
+                "--prompt=review the diff",
                 "--model",
                 "mock-acp",
                 "--non-interactive",

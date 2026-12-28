@@ -645,6 +645,34 @@ pub use crate::routing::{
     ConfiguredAccount, GovernedRepo, RepoMatchSubject, RepoPolicyLayer, RoutingLayer,
     RuleEvaluationError,
 };
+/// The `[credentials] default-accounts` table of a resolved configuration
+/// document (`credentials` -> `default-accounts`): the "default mapping" step
+/// of account resolution (`specs/Credentials-Management.md` § Account
+/// Resolution Algorithm, `specs/Configuration.md` § `[credentials]`), keyed by
+/// agent type.
+///
+/// Empty when the table is absent. A table that does not parse as a map from
+/// agent type to account name is reported with a warning that names the table
+/// and never quotes a value of the file, and is empty too: no default, so the
+/// launch selects among its accounts.
+pub fn default_accounts_from_resolved(
+    resolved: &serde_json::Value,
+) -> std::collections::HashMap<String, String> {
+    let Some(table) = resolved.get("credentials").and_then(|c| c.get("default-accounts")) else {
+        return std::collections::HashMap::new();
+    };
+    match serde_json::from_value(table.clone()) {
+        Ok(defaults) => defaults,
+        Err(_) => {
+            tracing::warn!(
+                "[credentials] default-accounts of the configuration is invalid; \
+                 using no default account"
+            );
+            std::collections::HashMap::new()
+        }
+    }
+}
+
 /// The `[credentials.selection]` table of a resolved configuration document
 /// (`credentials` -> `selection`), the shared extraction both the local
 /// launcher and any other reader of the resolved JSON use (`MAS-INV7`).
@@ -1642,6 +1670,31 @@ mod tests {
             (REAL_CREDENTIAL_STORE_TEST_OVERRIDE_ENV, "true",)
         ])));
         assert!(!real_credential_store_test_override_active_with(|_| None));
+    }
+
+    /// The `default-accounts` table of a resolved document is read as it is,
+    /// and an absent or invalid one gives no default.
+    #[test]
+    fn default_accounts_are_read_from_the_resolved_configuration() {
+        let read = default_accounts_from_resolved(&serde_json::json!({
+            "credentials": {"default-accounts": {"codex": "main", "claude": "work"}}
+        }));
+        assert_eq!(
+            read,
+            HashMap::from([
+                ("codex".to_string(), "main".to_string()),
+                ("claude".to_string(), "work".to_string()),
+            ])
+        );
+        assert!(default_accounts_from_resolved(&serde_json::json!({})).is_empty());
+        assert!(default_accounts_from_resolved(&serde_json::json!({"credentials": {}})).is_empty());
+        assert!(
+            default_accounts_from_resolved(&serde_json::json!({
+                "credentials": {"default-accounts": {"codex": 3}}
+            }))
+            .is_empty(),
+            "an invalid table gives no default"
+        );
     }
 
     /// Tests default account lookup returns correct agent mappings or None.

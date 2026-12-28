@@ -5332,6 +5332,12 @@ test-release-linux-repo-packages:
 test-yum-repo-rpm-signing:
     @"{{root-dir}}/tests/yum-repo-rpm-signing-test"
 
+# Validate scripts/build-signed-linux-repos.sh: it signs only with a key
+# packaging/keys names, says which key it expected and found, and leaves no key
+# on the runner. Throwaway keys; the real signing programs.
+test-build-signed-linux-repos:
+    @"{{root-dir}}/tests/build-signed-linux-repos-test"
+
 # Validate scripts/archive_keyring.py: packaging/keys holds the sealed release
 # key alone, named by its fingerprint, and the keyrings and the pinned list
 # built from it agree with gpg and gpgv (specs/Packaging.md § "The release key
@@ -5936,6 +5942,13 @@ test-workflow-reprobuild-paths-contract:
 # `dev`), so a failed run can be replayed at the revision it used.
 test-workflow-action-pins-contract:
     @python3 "{{root-dir}}/tests/workflow_action_pins_contract.py"
+
+# Run before a dry run of release.yml: branches without CI (such as `agents`)
+# run none of these tests. It builds no release.
+#
+# Run the contract tests of the release workflows at once.
+test-release-contracts:
+    @python3 "{{root-dir}}/tests/release_contracts.py"
 
 # Validate that the manual release publisher keeps least-privilege tokens,
 # env-only inputs and a fail-closed expected artifact set.

@@ -59,6 +59,7 @@ jobs:
   # configured-but-unreachable Postgres is a FAILURE, not a green skip.
   # --------------------------------------------------------------------------
   durable-ha-pg:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Durable-HA Postgres tests
     # Ephemeral Postgres from the dev shell; the old `microvm` label is served by no agent-harbor runner.
     runs-on: [self-hosted, linux, x64]
@@ -160,6 +161,7 @@ jobs:
   # work), which provide the KVM nested-virtualisation nixosTests require.
   # --------------------------------------------------------------------------
   oss-vm-checks:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: OSS nixosTest VM checks | ${{ matrix.check }}
     # `kvm`: nixosTest VMs need /dev/kvm. Served by the ephemeral KVM runner class.
     runs-on: [self-hosted, linux, x64, kvm]
@@ -210,7 +212,7 @@ jobs:
     needs: [durable-ha-pg, oss-vm-checks]
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 5
-    if: always()
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (always())
     steps:
       - name: Check job results
         run: |

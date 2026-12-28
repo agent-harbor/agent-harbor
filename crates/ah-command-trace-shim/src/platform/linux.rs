@@ -49,9 +49,12 @@ fn current_executable_basename() -> Option<String> {
 /// `exit` it reconnected to the recorder (`getppid` to describe the process,
 /// then `socket` and `connect`), and the client saw a reset. The shim cannot
 /// ask whether a filter is installed without a syscall of its own (`prctl`
-/// and `seccomp` are killed too), so it is inert in the image, as in Node,
-/// and keeps propagating: the authenticated session (`sshd-session`) and
-/// the commands it starts are traced as usual.
+/// and `seccomp` are killed too), so it is silent in the image from the start
+/// ([`crate::silence`]) and keeps propagating: the authenticated session
+/// (`sshd-session`) and the commands it starts are traced as usual.
+///
+/// An image that installs its filter through the C library's `prctl` needs no
+/// name here: the `prctl` hook sees it.
 fn current_executable_is_seccomp_sandboxed() -> bool {
     current_executable_basename().is_some_and(|name| is_seccomp_sandboxed_basename(&name))
 }
@@ -167,6 +170,9 @@ fn initialize_shim() {
 
     let is_node = current_executable_is_node();
     let is_sandboxed = current_executable_is_seccomp_sandboxed();
+    if is_sandboxed {
+        crate::silence::begin();
+    }
     let state = if is_node || is_sandboxed {
         // The shim deliberately stays inert (state = Disabled) inside Node
         // processes: trace hooks remain installed but every callback

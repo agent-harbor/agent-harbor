@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: provisional
+  :status: open
   :recorded: 2026-12-11
   :observed_in: agent-harbor @ 56b0a9b1b
   :area: specs/TUI-PRD.md, specs/Configuration.md
@@ -76,9 +76,37 @@
   - milestones/2026-11-17-TUI-Workspace-Tools.milestones.org
   - specs/Terminal-Multiplexers/tmux.md (task window layout)
 
+* Resolution so far
+
+  - =specs/TUI-PRD.md= § Task Creation Workflow: Local Mode step 3 and Connected Servers Mode
+    step 3 describe one pane per session with no shell or editor pane beside it, and point to
+    TWT-AREQ1. Local Mode says what the pane runs: =ah agent record= around the command that
+    starts the agent.
+  - =specs/Configuration.md= § "[workspace-tools] Section" is marked implemented for local
+    sessions, in the live session TUI and in the viewer it leaves open after the recording ends, with the =.ahr= replay viewer's tools (M4b) and remote, devcontainer and VM
+    sessions (M5) planned.
+
+  Read at 884200ca67: =SessionLauncher= (=crates/ah-tui-multiplexer/src/session_launcher.rs=)
+  gives the layout no editor or log command and opens one pane per session; =get_agent_command=
+  (=crates/ah-core/src/agent_executor.rs=) builds the pane's command; the milestone file has M0
+  to M4 =completed=, M4b and M5 =planned=.
+
+  What remains:
+
+  - The "☐ Proposed (2026-10-23)" marker that opens =specs/TUI-PRD.md= § Task Window and Workspace
+    Tools. It is corrected separately, not by this change.
+  - A run of the M0 regression test at the current tip (see Confirmation).
+
 * Confirmation
 
-  Not yet confirmed.
+  Not yet confirmed: the test below was found and read, not run.
+
+  The M0 regression test is =e2e_task_window_has_only_the_session_pane= in
+  =tests/e2e-tests/launcher-commands/tests/launcher_task_window.rs= (package
+  =launcher-commands-e2e=, test binary =launcher_task_window=). It launches =ah task create= on a
+  private tmux server, with =tui-user-shell= unset and set, and asserts one pane in the task window.
+  Its command is
+  =just test-rust-package launcher-commands-e2e -E 'test(=e2e_task_window_has_only_the_session_pane)'=.
 
   This is a documentation contradiction; a test cannot show it. What would
   settle it is a review of the two sections against the M0 regression test

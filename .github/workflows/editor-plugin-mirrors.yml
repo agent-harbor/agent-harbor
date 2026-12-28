@@ -75,6 +75,7 @@ jobs:
   # change that would break publishing therefore fails before it is merged
   # rather than during a release.
   check:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Validate mirror trees
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
@@ -105,7 +106,7 @@ jobs:
   publish:
     name: Publish ${{ inputs.channel || 'release' }}
     needs: check
-    if: ${{ vars.ENABLE_PUBLIC_RELEASE == 'true' && github.event_name != 'pull_request' }}
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.ENABLE_PUBLIC_RELEASE == 'true' && github.event_name != 'pull_request')
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
     permissions:

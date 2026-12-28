@@ -314,7 +314,15 @@ provider (OpenCode) records that instead of a list. The records live in
 
 - **Shape.** One entry per concept key of that suite, shared (`commands`,
   `agent-sandbox`, `compaction.threshold`, …) or agent-specific
-  (`agents.codex.model-verbosity`), plus `native` and each `native-files.<id>`:
+  (`agents.codex.model-verbosity`), plus `native`, each `native-files.<id>`
+  and `proxy-read`, the agent's read tool as the LLM API proxy injects it
+  (its name, path argument, other required arguments, the tools whose path
+  arguments count as touching a path, the agent's own load marker, how it
+  names a conversation, and how it takes a session-only allow rule for the
+  injected paths; `PROXY_READ`; the record types `NativeForm::ProxyRead` and
+  `ProxyReadAllow` are planned, phase 2c;
+  [Proxy-Delivery.md § The tool map](Shared-Agent-Configuration/Proxy-Delivery.md#the-tool-map);
+  settled in design review on 2026-12-27, with "measure first"; the principles are the operator's statements of 2026-12-16 (SAC-REQ7 to 10)):
   - `support`: `supported`, `partial` with what is lost, `unsupported` with
     the reason, or `unverified`;
   - `native_form`: how the value is delivered (a settings path, a flag, a
@@ -346,7 +354,10 @@ provider (OpenCode) records that instead of a list. The records live in
     headless launch expands a command, a record listing it `unsupported`
     delivering commands to interactive launches only; a subagent's `tools`, `model`, `effort`,
     `max-turns`, `skills` and `mcp-servers`, a rule's `apply` values, the
-    instructions' fallbacks `system-prompt` and `first-turn`, a hook's events,
+    instructions' fallbacks `system-prompt` and `first-turn`, `agents-md`'s
+    `native`, `nested` and `user-level` loading
+    ([Instructions-and-Rules.md § `agents-md`](Shared-Agent-Configuration/Instructions-and-Rules.md#agents-md);
+    settled in design review on 2026-12-27, with "measure first"; the principles are the operator's statements of 2026-12-16 (SAC-REQ7 to 10)), a hook's events,
     a permission rule list's rule kinds (`bare-tool`, `shell-pattern`,
     `path-pattern`, `web-fetch-domain`, `mcp`) and whether its rules hold
     under the launcher's unattended flag (`unattended`), an approval mode's
@@ -380,8 +391,10 @@ provider (OpenCode) records that instead of a list. The records live in
   release and a release whose version is unknown (a failed `--version` probe)
   have no record. The exceptions are `Any`: agents with no version to anchor
   to (Qwen Code, absent from the survey's hosts; ZCode, which is never run, so
-  its launch has no version; the Cursor and Antigravity GUI launchers,
-  measured on macOS in SAC-M9), Codex's `commands` entry before `0.118.0`,
+  its launch has no version; the GUI launchers' entries other than
+  `commands` and `rules`, which hold from the release SAC-M9 measured,
+  `CURSOR_GUI_MEASURED_VERSION` and `ANTIGRAVITY_GUI_MEASURED_VERSION` in
+  `config_facet.rs`), Codex's `commands` entry before `0.118.0`,
   and GitHub Copilot CLI's `skills` entry (read from its documentation, with
   no version).
 - **Readers.** The Shared Agent Configuration translator (whether and how to
@@ -415,8 +428,11 @@ provider (OpenCode) records that instead of a list. The records live in
     `unsupported`: Codex from `0.118.0` (custom prompts removed), Muse from
     `1.4.15`, MiniMax Code from `0.7.6`; `unverified`, `Any`, with the reason
     and the documented form: Codex before `0.118.0`, Qwen Code, GitHub
-    Copilot CLI, Goose, Amp, ZCode, Antigravity CLI, and the Cursor and
-    Antigravity GUI launchers.
+    Copilot CLI, Goose, Amp, ZCode, Antigravity CLI, and the GUI launchers
+    before the release SAC-M9 measured. From that release the GUI launchers
+    are `supported` (SAC-M9: the application lists the delivered command;
+    invoking one needs a sign-in, so the template features are what their
+    records say).
   - Every other key but `subagents`, `permissions.*` and `hooks` (SAC-M10,
     seeded 2026-12-04) from the native-forms tables of
     Instructions-and-Rules.md,
@@ -427,9 +443,14 @@ provider (OpenCode) records that instead of a list. The records live in
     `apply` value as a feature, `permissions.approval-mode` each mode. A cell a table marks
     unverified, leaves empty, or fills with "none documented" (MiniMax Code's
     permission rules) is `unverified` with that reason, since a missing
-    document is no evidence the agent lacks the feature; the GUI
-    launchers are `unverified` for every key but `skills`, `mcp-servers` and
-    `permissions.strict`.
+    document is no evidence the agent lacks the feature. The GUI launchers
+    are `supported` for `rules` from the first release on which SAC-M9
+    observed all four `apply` values (the application loads each delivered
+    rule), the
+    Antigravity GUI is `unsupported(no-session-private-location)` for the
+    session settings (its launcher starts the one shared application with no
+    setting of the session's), and both are `unverified` for every other key
+    but `skills`, `mcp-servers` and `permissions.strict`.
     Where Session-Settings.md has no per-agent table, the entries rest on the
     survey's measurements (`agents.<agent>.model`'s native forms,
     `context.respect-gitignore`) or on the launcher's source (the model of

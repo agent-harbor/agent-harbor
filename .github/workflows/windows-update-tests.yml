@@ -71,6 +71,7 @@ concurrency:
 
 jobs:
   verdict-parity:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Windows updater | verdict parity
     runs-on: [self-hosted, windows, x64]
     concurrency:
@@ -143,6 +144,7 @@ jobs:
           Invoke-Pester -Configuration $c
 
   msi-update-e2e:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Windows updater | MSI update end to end
     runs-on: [self-hosted, windows, x64]
     concurrency:

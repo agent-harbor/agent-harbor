@@ -108,7 +108,8 @@ Dispatch `release.yml` with `dry_run: true` on the release branch. With
 inside electron-builder (`build-resources/customSign.cjs`, which runs
 `scripts/sign-windows-local.sh --sign-file`), and "Verify the installers and
 the binaries inside them are signed" checks the installers and every PE file
-they install.
+they install. The run keeps the checksums and that result
+(`windows-x64-signing-record`) for a day, not the signed installers.
 A dry run takes about 12 hours on one of the two Windows slots, so schedule
 it; do not repeat it to confirm a result you already have.
 

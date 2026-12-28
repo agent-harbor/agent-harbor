@@ -40,8 +40,11 @@ Also checked: ci.yml's `Type-check the Windows CLI crates` step
 (`just check-cli-windows-x64`, in `build-electron-windows`) fails the run when
 it fails. `test-rust-windows` is allowed to fail, so this step is what stops a
 Unix-only API used outside a `#[cfg(unix)]` item. It must stay the only step
-that runs the recipe, its command must be exactly the recipe, and neither it
-nor its job may carry `continue-on-error` or `if:`, whatever the value. The job
+that runs the recipe, its command must be exactly the recipe, neither it nor
+its job may carry `continue-on-error`, the step carries no `if:`, and the job
+carries exactly the same-repository condition (it runs for a pull request only
+when the pull request's branch is in this repository), character for
+character; a missing or any other condition on the job is refused. The job
 may not carry `needs:` (it would be skipped with a skipped job, and a skipped
 job fails nothing) or `strategy:` (the matrix would then decide whether and how
 often it runs). The step's shell must be exactly `bash`, which GitHub runs with
@@ -80,7 +83,11 @@ TYPE_CHECK_RECIPE = "check-cli-windows-x64"
 TYPE_CHECK_RUN = f"dev-exec just {TYPE_CHECK_RECIPE}"
 TYPE_CHECK_SHELL = "bash"
 # Keys that let the job or the step be skipped, or fail without failing the run.
-FORBIDDEN_KEYS = {"job": ("continue-on-error", "if", "needs", "strategy"), "step": ("continue-on-error", "if")}
+FORBIDDEN_KEYS = {"job": ("continue-on-error", "needs", "strategy"), "step": ("continue-on-error", "if")}
+# The one condition the type-check job carries, compared character for character with its `if:` as BaseLoader reads it.
+SAME_REPOSITORY = (
+    "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
+)
 SHA = "0123456789abcdef0123456789abcdef01234567"
 RUN_ID = "50031836611"
 # (event, ref) -> whether the run joins the per-commit group ("sha") or a group
@@ -304,6 +311,8 @@ def type_check_violations(text: str) -> list[str]:
     _, job, step = found[0]
     wrong = [f"the {kind} has {key}: {node[key]}" for kind, node in (("job", job), ("step", step))
              for key in FORBIDDEN_KEYS[kind] if key in node]
+    if job.get("if") != SAME_REPOSITORY:
+        wrong.append(f"the job's if is not exactly the same-repository condition: {job.get('if')!r}")
     if step["run"].strip() != TYPE_CHECK_RUN:
         wrong.append(f"the command is {step['run']!r}, not {TYPE_CHECK_RUN!r}")
     if step.get("shell") != TYPE_CHECK_SHELL:
@@ -319,13 +328,18 @@ def a_failing_windows_type_check_fails_ci() -> None:
 def the_type_check_contract_refuses_each_regression() -> None:
     text = (WORKFLOWS / "ci.yml").read_text()
     job = f"  {TYPE_CHECK_JOB}:\n"
+    job_if = f"{job}    if: {SAME_REPOSITORY}\n"
     step = f"      - name: {TYPE_CHECK_STEP}\n"
     shell = f"{step}        shell: {TYPE_CHECK_SHELL}\n"
     run = f"        run: {TYPE_CHECK_RUN}\n"
     # (text to replace, replacement, what the refusal must say)
     for old, new, refusal in (
         (job, job + "    continue-on-error: true\n", "the job has continue-on-error"),
-        (job, job + "    if: github.event_name == 'merge_group'\n", "the job has if"),
+        (job_if, job + "    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.owner.login"
+         " == github.repository_owner\n", "the job's if is not exactly the same-repository condition"),
+        (job_if, job, "the job's if is not exactly the same-repository condition"),
+        (job_if, job + f"    if: ({SAME_REPOSITORY}) && (github.run_attempt == '1')\n",
+         "the job's if is not exactly the same-repository condition"),
         (job, job + "    needs: [changes]\n", "the job has needs"),
         (job, job + "    strategy:\n      matrix:\n        arch: ${{ fromJSON(vars.WINDOWS_ARCHES) }}\n",
          "the job has strategy"),

@@ -48,6 +48,7 @@ concurrency:
 
 jobs:
   windows-x64:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: ReproOS provider | windows-x64
     runs-on: [self-hosted, windows, x64]
     concurrency:

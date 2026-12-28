@@ -1063,3 +1063,65 @@ async fn launching_a_continuation_of_an_allow_listed_session_is_refused() {
         "a source with no list is not refused for one: {status} {response}"
     );
 }
+
+/// `POST …/continuations/launch` refuses a source session whose sandbox asks
+/// for a restriction an executor's resume does not carry, naming its key: the
+/// continuation would run without it. A source whose sandbox asks for none
+/// of them goes on to placement, which finds no executor here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_continuation_of_a_session_with_a_dropped_restriction_is_refused() {
+    let harness = spawn_server_placing(DeploymentMode::SingleUser, true).await;
+    let owner = Auth::ApiKey(OWNER_KEY);
+    let body = json!({"executor": "byo-executor-a", "agent": "claude-code", "prompt": "go on"});
+    for (label, sandbox, key) in [
+        (
+            "hidden",
+            json!({"mode": "static", "blacklist-paths": ["/srv/hidden"]}),
+            Some("sandbox.blacklist-paths"),
+        ),
+        (
+            "read-only",
+            json!({"ro-paths": ["/srv/reference"]}),
+            Some("sandbox.ro-paths"),
+        ),
+        (
+            "read-only-workspace",
+            json!({"read-only-workspace": true}),
+            Some("sandbox.read-only-workspace"),
+        ),
+        (
+            "defaults",
+            json!({"mode": "dynamic", "allow-network": false, "rw-paths": ["/srv/out"]}),
+            None,
+        ),
+    ] {
+        let (source, _) = import(&harness, &owner, &format!("native-{label}"), true).await;
+        sqlx::query("UPDATE sessions SET runtime_config = ? WHERE id = ?")
+            .bind(json!({ "sandbox": sandbox }).to_string())
+            .bind(&source)
+            .execute(harness.db.pool())
+            .await
+            .expect("record the source's sandbox");
+        let (status, response) = harness
+            .post(
+                &format!("/api/v1/sessions/{source}/continuations/launch"),
+                &owner,
+                &body,
+            )
+            .await;
+        match key {
+            Some(key) => {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {response}");
+                assert!(
+                    response.to_string().contains(key)
+                        && response.to_string().contains("enrolled executor"),
+                    "{label}: {response}"
+                );
+            }
+            None => assert!(
+                !response.to_string().contains("enrolled executor: the executor's launch"),
+                "{label}: the server's own defaults are accepted: {status} {response}"
+            ),
+        }
+    }
+}

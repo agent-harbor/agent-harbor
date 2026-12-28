@@ -73,11 +73,11 @@ instead of falling back to a host command.
 
 ### Window Isolation and Project Routing
 
-Antigravity operates as a single-instance Electron application. Multiple workspaces/branches cannot run as separate GUI instances due to Electron's singleton locks. Instead, Agent Harbor achieves isolation by scoping conversations to a dedicated project UUID:
+Antigravity operates as a single-instance Electron application. Multiple workspaces/branches cannot run as separate GUI instances due to Electron's singleton locks. Instead, Agent Harbor achieves isolation by scoping conversations to the application's project for exactly the branch workspace:
 
-- A per-branch JSON configuration is registered under `~/.gemini/config/projects/<project-uuid>.json`.
-- The workspace directory is mapped inside `~/.gemini/projects.json`.
-- Prompt delivery is routed specifically to the isolated project ID.
+- The Antigravity GUI launcher writes nothing in the user's own `~/.gemini`. It reads the application's project registry (`~/.gemini/config/projects/<project-uuid>.json`) for the one project whose only folder is the workspace itself (decoded `folderUri`, compared exactly), and never registers one there or in `~/.gemini/projects.json`. A folder without such a project is refused, naming the remedy ([Antigravity-Launcher.md](../Antigravity-Launcher.md), open question 12).
+- A project of a parent directory is never used.
+- Prompt delivery is routed specifically to that project ID.
 
 In remote LLM proxy mode an `antigravity` launch is refused (decision Q56,
 [Remote-LLM-Proxy-Goose-Qwen-Copilot.md § The Antigravity GUI](../Remote-LLM-Proxy-Goose-Qwen-Copilot.md#the-antigravity-gui-decision-q56)):
@@ -117,10 +117,13 @@ for the full derivation.
 
 ### How to run the agent with a set of MCP servers?
 
-MCP configurations translate into the global `~/.gemini/config/mcp_config.json` file. The local language server automatically reads and registers them upon starting up.
+The application's language server reads the user's `~/.gemini/config/mcp_config.json` when it starts.
 
-Antigravity also reads a workspace `.agents/mcp_config.json`, and `agy mcp
-add` edits the user file; a custom agent may carry its own `mcpServers`
+For the Antigravity GUI (`ah antigravity`): the launcher writes nothing in the user's own `~/.gemini`, and `~/.gemini/config/mcp_config.json` is the only MCP location the application is known to read for a session (its bundled documentation names it and a plugin's `mcp_config.json`). Its MCP servers are therefore not delivered: each is reported `unsupported` with `no-session-private-location`, a `required` one fails the launch, and MCP servers given to the launch itself refuse it.
+
+Antigravity also reads a workspace `.agents/mcp_config.json` (documented for
+the CLI; not measured in the GUI, so the GUI launcher does not deliver there),
+and `agy mcp add` edits the user file; a custom agent may carry its own `mcpServers`
 (<https://antigravity.google/docs/customization-discovery?tab=cli>, checked
 2026-12-04).
 
@@ -140,7 +143,13 @@ shares the Gemini home. Sources, all checked 2026-12-04:
 
 - **Instruction files:** `AGENTS.md` and `GEMINI.md` in the workspace and
   each parent up to the repository root; `~/.gemini/AGENTS.md`,
-  `~/.gemini/GEMINI.md`.
+  `~/.gemini/GEMINI.md`. agy reads none of them, nor its rules, unless its
+  `listExperiments` answer turns on the experiment flag that gates rule
+  loading (`ANTIGRAVITY_RULE_FLAG`,
+  `crates/ah-domain-types/src/agent_config_delivery.rs`; what agy then loads
+  is its `instructions.agents-md` record in
+  `crates/ah-scenario-format/src/agent_question/config_facet_records.rs`;
+  [Scenario-Format.md § Antigravity CLI's experiment flags](../Scenario-Format.md#antigravity-clis-experiment-flags)).
 - **Rules:** `.agents/rules/*.md` and `~/.gemini/config/rules/*.md`. A rule
   file **must** have frontmatter `trigger: always_on | model_decision | glob
 | manual` (with `description` and `globs` as the trigger needs); a rule
@@ -175,7 +184,9 @@ inherit|flash|pro`, `commandExecutionPolicy`, `mcpServers`, `skills`.
   `exclude`.
 
 **Agent Harbor's Extensions facets** for the Antigravity GUI: MCP servers
-**supported** through `~/.gemini/config/mcp_config.json`; skills
+**unsupported** (`no-session-private-location`: their location is
+the user's own `~/.gemini/config/mcp_config.json`, which a launch never
+writes); skills
 **unverified** (Antigravity reads `.agents/skills`, but Agent Harbor has no
 skill writer for it yet); plugins unsupported.
 

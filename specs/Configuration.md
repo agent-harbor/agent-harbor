@@ -5091,7 +5091,12 @@ string.
 
 ### `[workspace-tools]` Section
 
-☐ Proposed (2026-10-23). The tools the session TUI opens in a task's workspace
+✓ Implemented for local sessions, in the live session TUI and in the viewer it leaves open after
+the recording ends. ☐ Planned: the tools of the `.ahr` replay viewer (milestone M4b of
+[TUI Workspace Tools](../milestones/2026-11-17-TUI-Workspace-Tools.milestones.org)) and of
+remote, devcontainer and VM sessions (M5).
+
+The tools the session TUI opens in a task's workspace
 ([TUI-PRD.md → Task Window and Workspace Tools](TUI-PRD.md#task-window-and-workspace-tools)):
 `workspace-tools.terminal` (command template; default the login shell),
 `workspace-tools.changes` (command template; default none), `workspace-tools.editor`

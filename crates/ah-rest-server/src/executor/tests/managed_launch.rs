@@ -543,7 +543,10 @@ async fn test_session_supervision_rest_capsule_never_holds_secret_values() -> an
         capsule.arguments
     );
     assert!(
-        capsule.arguments.iter().any(|argument| argument.starts_with("prompt:sha256:")),
+        capsule
+            .arguments
+            .iter()
+            .any(|argument| argument.starts_with("--prompt=prompt:sha256:")),
         "the prompt is recorded by its digest only: {:?}",
         capsule.arguments
     );
@@ -2873,4 +2876,100 @@ fn capsule_with_model(
     let mut changed = capsule.clone();
     changed.model = model.to_string().into();
     changed
+}
+
+/// A task's prompt reaches the launcher the executor starts as text: the
+/// launched command reads it as its prompt, whatever it says, and the
+/// session's sandbox flags, model and workspace stay as the executor built
+/// them, with nothing handed to the agent's own command line. The task is
+/// stored as `POST /api/v1/tasks` stores it, the executor starts it, and the
+/// command line the stand-in `ah` received is read by the real `ah` parser.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn a_task_prompt_reaches_the_launcher_as_text() -> anyhow::Result<()> {
+    use clap::CommandFactory as _;
+    for prompt in [
+        "--",
+        "--no-sandbox",
+        "--model=x",
+        "--sandbox-profile=disabled",
+        "-p",
+        "-x",
+        "fix the failing test",
+    ] {
+        let fixture = LaunchFixture::new(Vec::new()).await?;
+        let mut request = make_request();
+        request.prompt = prompt.to_string();
+        request.workspace_path = Some(fixture.workspace_path.to_string_lossy().into_owned());
+        request.working_copy_mode = Some("in_place".to_string());
+        request.sandbox = Some(SandboxConfig {
+            allow_network: Some(false),
+            ..SandboxConfig::default()
+        });
+        let session_id = fixture.store.create_session(&request).await?.pop().expect("a session");
+        fixture.executor.start_task(&session_id).await?;
+        wait_for_launcher_pid(fixture.launcher_dir.path()).await?;
+
+        let received = std::fs::read_to_string(fixture.launcher_dir.path().join("args"))?;
+        let received: Vec<String> = received.lines().map(str::to_string).collect();
+        // The recorder runs the agent command after its `--`; that command's
+        // first word is the `ah` binary.
+        let separator = received
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or_else(|| panic!("the recorder's `--`: {received:?}"));
+        let mut argv = vec!["ah".to_string()];
+        argv.extend(received[separator + 2..].iter().cloned());
+        let parse_argv = argv.clone();
+        let mut matches =
+            ah_core::async_entrypoint::run_on_entrypoint_stack("ah-cli-parse", move || {
+                ah_cli::Cli::command().try_get_matches_from(parse_argv)
+            })
+            .expect("spawn the ah CLI parse thread")
+            .unwrap_or_else(|error| panic!("prompt {prompt:?} is refused: {error}\nargv={argv:?}"));
+        assert_eq!(matches.subcommand_name(), Some("claude"), "argv={argv:?}");
+        let launcher = matches.remove_subcommand().expect("the launcher").1;
+        let text = |id: &str| launcher.try_get_one::<String>(id).ok().flatten().cloned();
+        assert_eq!(
+            text("prompt").or_else(|| text("prompt_text")).as_deref(),
+            Some(prompt),
+            "prompt {prompt:?} must arrive as the prompt; argv={argv:?}"
+        );
+        assert_eq!(text("sandbox_profile"), None, "argv={argv:?}");
+        assert_eq!(text("sandbox"), None, "argv={argv:?}");
+        assert_eq!(
+            launcher.try_get_one::<bool>("no_sandbox").ok().flatten().copied(),
+            Some(false),
+            "prompt {prompt:?} must leave the sandbox selection as built; argv={argv:?}"
+        );
+        assert_eq!(
+            launcher.try_get_one::<bool>("allow_network").ok().flatten().copied(),
+            Some(false),
+            "prompt {prompt:?} must leave the session's sandbox flags as built; argv={argv:?}"
+        );
+        assert_eq!(text("model").as_deref(), Some("sonnet"), "argv={argv:?}");
+        assert_eq!(
+            launcher.try_get_one::<std::path::PathBuf>("cwd").ok().flatten().cloned(),
+            Some(fixture.workspace_path.clone()),
+            "argv={argv:?}"
+        );
+        // The one native argument pair the executor itself may append: the
+        // fixed native session id of an agent whose capability entry names
+        // one (`fixed_native_session_id`).
+        let passthrough: Vec<String> = launcher
+            .try_get_many::<String>("extra_args")
+            .ok()
+            .flatten()
+            .map(|values| values.cloned().collect())
+            .unwrap_or_default();
+        let fixed_session_id = passthrough.len() == 2
+            && passthrough[0] == "--session-id"
+            && !passthrough[1].starts_with('-');
+        assert!(
+            passthrough.is_empty() || fixed_session_id,
+            "prompt {prompt:?} must not hand arguments to the agent's own command line; argv={argv:?}"
+        );
+    }
+    Ok(())
 }

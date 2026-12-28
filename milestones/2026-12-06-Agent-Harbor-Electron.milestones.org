@@ -101,6 +101,7 @@
     - [ ] The app moves from Electron 41 to 44 (electron-app/package.json and its lockfile at the version electron/build.toml names), as PKG-REQ7 item 4 asks (specs/Packaging.md); a prerequisite, since electronDist must match the app's electron version
     - [ ] release.yml and the fleet signing job fetch the recorded archive, check its hash and pass it to electron-builder as electronDist
     - [ ] nix/macos-app.nix takes the same archive as a fixed-output path by its recorded hash, substituted from the Attic cache, with no S3 read key for Nix (specs/Agent-Harbor-Electron.md § Build and Release)
+    - [ ] The build job's upload to that cache, which =electron-build.yml= does not run yet, is wired through a protected environment before the item above
     - [ ] The release checks read the framework's AgentHarborElectronBuild marker and fail without it
     - [ ] A release dry run builds, signs and notarizes the DMG from our build
 

@@ -56,6 +56,11 @@
   =GITHUB_ACTIONS= is set (keeping =AH_RUN_CI_SKIPPED_TESTS= as the
   override), after which the =CLAUDECODE= carve-out is no longer needed.
 
+  A run should not count a test that skipped itself as passed.
+  =skip_in_ci!= returns from the test, which nextest can only report as a
+  pass; the run's summary, or its exit status, should show the number of
+  recorded skips beside the passes.
+
 * Evidence
 
   Measured at =7a089ee96= on nixos-ci-bare-001 (Linux), in a fresh clone:
@@ -87,6 +92,34 @@
   =CI=1=, =ci-skip-tracker=, =CLAUDECODE=, =export CI=1=): no record of this
   defect. The 2026-11-27 WebUI vitest record mentions =CI=1= for another
   reason.
+
+  2026-12-24, at =884200ca67= with later changes to =ah-mux= applied, on Linux:
+  =just test-rust-package-focused ah-mux -p ah-mux-core= without the zellij
+  module reported "295 tests run: 295 passed". 53 of the 295 recorded a skip
+  in =.ci-skipped-tests/= and ran nothing, all of them tests that need a real
+  multiplexer or terminal:
+
+  | Module                             | Tests |
+  |------------------------------------+-------|
+  | =tmux::tests=                      |    21 |
+  | =wezterm::tests::gui=              |    13 |
+  | =kitty::tests::gui=                |    10 |
+  | =screen::tests=                    |     4 |
+  | =tests::pty= (=integration_tests=) |     3 |
+  | =tests::gui= (=integration_tests=) |     2 |
+
+  So a change to one of these backends looks tested when its real-terminal
+  tests did not run. Unsetting =CI= before =just= does not help: the dev
+  shell that the recipe enters sets it again.
+
+  =AH_RUN_CI_SKIPPED_TESTS=1= is the switch that runs them: =is_ci()= looks
+  at it before =CI= (and after =CLAUDECODE=). Run with it on
+  2026-12-25, with later changes to =ah-mux= applied, with no skip recorded:
+
+  | Tests           | Ran | Passed |
+  |-----------------+-----+--------|
+  | zellij          |  63 |     63 |
+  | tmux and screen | 107 |    107 |
 
 * Related
 

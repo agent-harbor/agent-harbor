@@ -1,0 +1,78 @@
+#+TITLE: =just test-mux-kitty= and =just test-mux-wezterm= fail after a passing comprehensive test, because nextest selects only ignored tests
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 884200ca67
+  :area: Justfile, crates/ah-mux/tests/integration_tests.rs, docs/contributors/running-gui-tests.md
+  :kind: defect
+  :severity: low
+  :END:
+
+* Observed
+
+  Both recipes run the comprehensive test with =cargo test= and then the GUI unit tests with
+  =cargo nextest run -p ah-mux --run-ignored=only -E "test(/kitty::tests::gui/)"= (or =wezterm=). No
+  test in those two modules is ignored any more, so nextest finds no test to run and exits 4. The
+  recipe fails although the comprehensive test passed, and the GUI unit tests do not run.
+
+  Commit 038d5f961a (2026-01-17) moved the tests into the =gui= modules, marked them =#[ignore]= and
+  added the second command. Commit 65b2015c31 (2026-02-25) removed the marks, 11 in =kitty.rs= and 13
+  in =wezterm.rs=, and left the recipes as they were. Many of these tests now skip themselves with
+  =skip_in_ci!= where =CI= is set, and the development shell sets it.
+
+  =test_kitty_comprehensive= in =tests/integration_tests.rs= is still ignored; its recipe passes
+  =--include-ignored=. The comprehensive tests of WezTerm and Tilix are not ignored and skip
+  themselves where =CI= is set.
+
+  =test-mux-tilix= does not have this fault: its one nextest command names one test and has no
+  =--run-ignored=. But as that test skips itself where =CI= is set, the recipe can pass there without
+  having tested Tilix.
+
+  Four smaller faults nearby:
+
+  - =print_test_result= logs why a comprehensive test failed at info level, and without =RUST_LOG=
+    that level is not shown. The assertion then says just "kitty comprehensive test failed".
+  - The comprehensive tests prepare the name of a log file under =target/test-logs=
+    (=init_tracing_with_file=), and =print_test_result= logs it if the file exists. Nothing writes
+    that file.
+  - =docs/contributors/running-gui-tests.md= says that the GUI unit tests are ignored by default, and
+    shows the same =--run-ignored=only= command.
+  - The comment on =test_kitty_comprehensive= says that it fails under =cargo nextest=. On 2026-12-25,
+    on a busy host, it passed there in 3 of 5 runs at =884200ca67= and in 7 of 7 with later changes to
+    =ah-mux= applied. One failure was a command's time limit, the other said "Failed to start test
+    session".
+
+* Evidence
+
+  Run on 2026-12-25 on Linux, at =884200ca67= with later changes to =ah-mux= applied, with =CI= unset
+  outside the recipe and =AH_RUN_CI_SKIPPED_TESTS=1=:
+
+  - =just test-mux-wezterm=: the comprehensive test passed; then "0 tests run: 0 passed",
+    "error: no tests to run", exit 4.
+  - =just test-mux-kitty=: the comprehensive test failed, so the second command was not reached; the
+    log does not show the reason. That this recipe fails in the same way after a pass is from reading
+    it and the module.
+
+* Expected
+
+  The recipes run the GUI unit tests of their multiplexer as well as the comprehensive test, and pass
+  when all of them pass. A failed comprehensive test says why.
+
+* Fix direction
+
+  - In both recipes, drop =--run-ignored=only= and set =AH_RUN_CI_SKIPPED_TESTS=1=. Set it for
+    =test-mux-tilix= too.
+  - Put the reason of a failure into the assertion, or log it as an error.
+  - Write the comprehensive tests' log to the named file, or remove the name.
+  - Correct the guide.
+
+* Confirmation
+
+  =just test-mux-kitty= and =just test-mux-wezterm= report 1 comprehensive test and every test of the
+  =gui= module as run, none of them with a recorded skip, and exit 0.
+
+* Related
+
+  - =issues/2026-11-30-the-dev-shell-exports-ci-1-so-skip-in-ci-skips-environment-gated-tests-in-the-shell-the-test-guides-require.org=

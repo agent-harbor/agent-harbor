@@ -22,8 +22,12 @@ familiar AH flow possible:
    cwd handling (see
    [Shared GUI-IDE launcher concerns](#shared-gui-ide-launcher-concerns)).
 2. `ah antigravity [PROMPT]` launches (or attaches to) the Antigravity
-   GUI with the workspace directory registered as a **dedicated,
-   per-branch** Antigravity project.
+   GUI and uses the application's **own project for exactly the
+   workspace directory**. The launcher writes nothing in the
+   user's own `~/.gemini`; it reads the application's project registry
+   and never registers a project there. A folder the application has no
+   project for is refused, naming the remedy (add the folder to
+   Antigravity as a project).
 3. The starting prompt is delivered programmatically via
    `agentapi new-conversation`; follow-ups map to
    `agentapi send-message`; status polling maps to
@@ -140,6 +144,42 @@ Three independent discovery paths, in order of preference:
 2. Process table: the `--csrf_token <uuid>` argument.
 3. The `language_server.log` file adjacent to the port lines.
 
+### The Antigravity GUI under SAC-M9
+
+The principles the Antigravity GUI launcher follows since SAC-M9
+(2026-12-18). What was measured, and on which release, is in the code that
+depends on it: `crates/ah-agents/src/antigravity_gui.rs`
+(`language_server_handshake`, `IsolatedInstance`, `LanguageServerClient`,
+`session_command`), `command_sites` and `rule_sites` in
+`crates/ah-agents/src/agent_config/`, and the facet's
+`ANTIGRAVITY_GUI_MEASURED_VERSION` records
+(`crates/ah-scenario-format/src/agent_question/config_facet.rs`).
+
+- **Discovery** reads the language server's token wherever the release puts
+  it (`language_server_handshake`).
+- **Delivery.** `ah antigravity` reaches the user's own application, on the
+  user's own home and profile, so Shared Agent Configuration delivers its
+  commands and rules to the workspace (rule 3); an application instance on a
+  home of the session's own gets them at its user-level locations (rule 2)
+  ([README § Delivery](Shared-Agent-Configuration/README.md#delivery-where-translated-artifacts-go)).
+  A private home or profile starts the app signed out, so the launcher keeps
+  the user's application (the operator's decision of 2026-12-18, "Keep the
+  user's app; rule 3 (recommended for SAC-M9)").
+- **Session lifetime.** `ah antigravity` stays in the foreground after it
+  creates the conversation, until the application's language server exits
+  or the launch is stopped; the session, and delivery's teardown, follow
+  then, not the conversation's creation.
+- **Isolated test instance** (`IsolatedInstance`): a private home and
+  profile; the updater off by the application's own switch, and the
+  installed application's version and files unchanged afterwards; no network
+  beyond loopback for Chromium and its helpers, checked per process for the
+  whole run. The language server's own network is not contained (a known
+  gap: it does not use the proxy the instance is given), so any connection
+  of it fails the run. macOS's preferences daemon writes
+  the application's preferences into the user's own domain whatever the
+  home: the run refuses to start when that domain exists, and removes it
+  when the run created it.
+
 ### The `agentapi` CLI
 
 `~/.gemini/antigravity/bin/agentapi` is a one-line wrapper:
@@ -187,6 +227,17 @@ Conversation state lives under `~/.gemini/antigravity/` (`conversations/
 <uuid>.db`, `brain/<uuid>/`, `knowledge/`). MCP config:
 `~/.gemini/config/mcp_config.json` (present, empty by default).
 
+All of this is the application's own state in the user's home.
+The Antigravity GUI launcher writes nothing in the user's own `~/.gemini`
+(neither the project files nor `mcp_config.json`); it only reads the
+project registry and the application's logs. Its commands and rules are
+delivered by Shared Agent Configuration delivery rule 3 (the workspace,
+excluded from git, removed at teardown), and its MCP servers are not
+delivered: each is reported `unsupported` with
+`no-session-private-location`, so a `required` one fails the launch, and
+MCP servers given to the launch itself refuse it
+([Shared-Agent-Configuration/README.md § Delivery](Shared-Agent-Configuration/README.md#delivery-where-translated-artifacts-go)).
+
 ### Headless mode
 
 The Electron main honours `ELECTRON_OZONE_PLATFORM_HINT=headless`: it
@@ -230,10 +281,19 @@ ah antigravity …` or `ah agent fs branch exec <BRANCH_ID> -- …`);
    the launcher takes the workspace directory from its cwd
    (`exec_path`) and `AH_BRANCH_ID` (see
    [Shared GUI-IDE launcher concerns](#shared-gui-ide-launcher-concerns)).
-2. Ensure a **dedicated per-branch project** exists for the workspace
-   dir (read `projects.json` + `config/projects/*.json`;
-   create/register when missing — mechanism TBD, see open questions).
-   Never reuse a pre-existing project that spans other directories.
+2. Find the one project whose resources are exactly one folder, the
+   workspace dir, in the application's project registry, read only (how
+   the release stores it is in `crates/ah-agents/src/antigravity_gui.rs`).
+   Each folder is compared with the workspace path exactly, with no
+   symbolic link resolved. A project
+   that also names other folders is not used, and when several projects
+   name exactly the folder none is chosen; both are refused under either
+   policy, naming the remedy (a project of the folder's own, or removing
+   the duplicate project). With no project naming the folder at all,
+   the launch is refused, naming the remedy (the default), or,
+   under the prepared option (b) policy, the application is asked to
+   create one; Agent Harbor itself never writes the registry (open
+   question 12).
 3. Ensure the app is running (`open -a Antigravity` on macOS; headless
    variant for CI), then discover `<http-port>` + CSRF token via the
    log-file/HTTP handshake above.
@@ -288,7 +348,7 @@ must therefore:
 ## Open questions
 
 1. **Conversation ↔ window/workspace binding.** (CLOSED - Verified) A conversation created via `agentapi` under `ANTIGRAVITY_PROJECT_ID` surfaces in the GUI manager view under the project history side panel.
-2. **Project auto-creation.** (CLOSED - Verified) Externally writing `~/.gemini/config/projects/<uuid>.json` is loaded directly by the language server on startup. No RPC is required.
+2. **Project auto-creation.** (CLOSED - Verified) Externally writing `~/.gemini/config/projects/<uuid>.json` is loaded directly by the language server on startup. No RPC is required. `ah antigravity` no longer does this; it writes nothing in the user's own `~/.gemini` (open question 12).
 3. **`send-message` recipient semantics.** (CLOSED - Verified) The `recipient_id` is the conversation ID (UUID) of the target session/agent thread.
 4. **Headless/CI viability.** Does `ELECTRON_OZONE_PLATFORM_HINT=headless`
    work end-to-end on Linux (Ozone is a Linux concept), and can auth
@@ -312,6 +372,7 @@ must therefore:
     how do multiple concurrent AH sessions share it, and is the CSRF
     token stable across the app's lifetime only?
 11. **Programmatic fresh window.** (CLOSED - Verified) The Electron main app listens on the `antigravity://` custom deep link scheme, which allows opening a window/routing to the correct project or conversation. If a new window is required, the dock menu / desktop automation via `ah desktop` is the reliable fallback.
+12. **A project for a new folder.** (OPEN - operator decision) The launcher writes nothing in the user's own `~/.gemini`, so it uses only a project the application already has for the workspace folder. Every other route found makes the application write its own registry under `~/.gemini`: the language server's `CreateProject`, opening the folder in the application, or the user adding it. A conversation can also be created without a project (`projectId` is optional in `ConversationService.CreateConversation`), but it then has no workspace folder, so the workspace's delivered skills and rules would not apply. Until this is decided, a folder without a project is refused. Option (b) is prepared but off: a launcher policy chooses between refusing (the default) and asking the application to create the project, and nothing selects the second yet. Under (b) the launcher sends `CreateProject` to the application's own language server, on the discovered port with its CSRF token; the project in the request has one resource, the launch's workspace folder as a `file://` URL, and no other field is set (no id, name, settings, backend or files). The launcher then reads the new project from the registry and applies only when no project names the folder at all, and refuses the launch unless exactly one project whose one folder is the workspace folder appears. The application, not Agent Harbor, writes its registry. Not yet measured: whether `CreateProject` needs an id or a name, and whether the project file exists before the server answers. A project created this way stays in the application after the session ends.
 
 ## References
 

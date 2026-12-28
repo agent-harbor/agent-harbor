@@ -837,7 +837,7 @@ pub use rate_limit_parking::{
     PARKABLE_SESSION_STATUSES, ParkedRateLimitWait, RATE_LIMIT_PARKED_STATUS,
     RATE_LIMIT_WAIT_WATCHDOG_GRACE_MS, RateLimitParkError, active_rate_limit_wait,
     active_rate_limit_wait_in_tree, complete_rate_limit_wait, due_rate_limit_wakeups,
-    park_session_for_rate_limit, parked_rate_limit_waits,
+    park_session_for_rate_limit, parked_candidates_sql, parked_rate_limit_waits,
 };
 
 /// Non-cooperative server-crash recovery (Task-Resource-Management M9 §9): the
@@ -928,7 +928,8 @@ pub use command_journal::{
 /// from on reconnect to ANY replica.
 pub use session_events::{
     ACCOUNT_EVENT_KINDS, AppendedSessionEvent, SessionEvent, SessionEventError, SessionEventHook,
-    SessionEventResult, SessionEventStore, SharedSessionEventHook,
+    SessionEventResult, SessionEventStore, SharedSessionEventHook, account_event_kinds_sql,
+    account_events_sql,
 };
 
 /// Executor event-spool + append-ack contract + data-class drop policy

@@ -1356,7 +1356,9 @@ health fix-proxy-trust` either way
   LLM requests. Sandbox egress policy remains responsible for restricting such
   destinations when the task's trust policy requires it. This is the local
   listener's `CONNECT` policy only; the remote proxy service below refuses
-  such targets.
+  such targets. A telemetry host that an agent's integration notes refuse for
+  the launch must not be relayed (not built yet; for example MiniMax Code's,
+  [MiniMax-Code.md](3rd-Party-Agents/MiniMax-Code.md#known-issues-and-quirks)).
 - `ah agent record` creates and advertises a notification socket for supported
   `ah agent start --agent <agent> ...` recordings, and for the direct launchers
   of the same agents (`ah claude --no-record ...`, how the REST server's

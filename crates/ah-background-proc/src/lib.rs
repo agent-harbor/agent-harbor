@@ -181,7 +181,7 @@ pub use response::{AgentResponse, DetailedAgentResponse, SnapshotInfo, available
 pub use snapshot::{DEFAULT_MAX_LINES, PtySnapshot, PtySnapshotData};
 
 #[cfg(unix)]
-pub use containment::{ContainmentError, TreeContainment};
+pub use containment::{ContainmentError, HostProcess, TreeContainment, host_process};
 #[cfg(unix)]
 pub use control::{
     BackgroundControl, BackgroundEntry, ControlAnswer, ControlClientError, ControlEndpoint,

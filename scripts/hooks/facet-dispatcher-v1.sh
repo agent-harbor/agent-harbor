@@ -1,5 +1,5 @@
 #!/bin/sh
-# facet-dispatcher v1 revision 3
+# facet-dispatcher v1 revision 4
 # The owner-neutral git hook dispatcher (reprobuild spec CLI/hooks.md, "Facet
 # Composition"). Every tool that installs facets ships this file byte for
 # byte; this script, not the prose around it, is the normative behaviour.
@@ -7,6 +7,7 @@
 self=$0
 event=${self##*/}
 event=${event%.legacy}
+event=${event%.repro-local}
 case $event in
 pre-commit|prepare-commit-msg|commit-msg|pre-merge-commit|pre-push|pre-rebase|pre-applypatch|applypatch-msg|pre-auto-gc|push-to-checkout|sendemail-validate|update|pre-receive|reference-transaction) blocking=1 ;;
 post-commit|post-checkout|post-merge|post-rewrite|post-applypatch|post-receive|post-update|post-index-change) blocking=0 ;;

@@ -34,28 +34,53 @@
 #     T2. Another owner's known shape is never adopted: it is reported, named
 #     with its owner's installer, and left as it is (see "Held" below);
 #   * `H/<event>.d/50-agent-harbor`, its facet, only while the slot holds the
-#     current dispatcher revision: prek's own `PREK=` and `exec "$PREK"
-#     hook-impl` lines (taken from `prek install` run into a private scratch
-#     directory), preceded by the dev-shell entry and a check that git runs it
-#     for the work tree it was installed for. Its header names the
-#     configuration it runs (`# facet-config:`) and that work tree
-#     (`# facet-worktree:`). Written only when its bytes differ, through
-#     `H/<event>.d/.50-agent-harbor.tmp.<pid>` renamed into place, mode 0755;
+#     current dispatcher revision. Where one checkout runs H: prek's own
+#     `PREK=` and `exec "$PREK" hook-impl` lines (taken from `prek install` run
+#     into a private scratch directory), preceded by the dev-shell entry and a
+#     check that git runs it for the work tree it was installed for. Its
+#     header names the configuration it runs (`# facet-config:`) and that work
+#     tree (`# facet-worktree:`). Where several checkouts run H (a main
+#     checkout with linked worktrees, a linked worktree): Agent Harbor's
+#     pinned launcher (scripts/hooks/agent-harbor-prek-v1.sh, written by
+#     scripts/hooks/pinned-launcher-lib.sh from the closure row for this
+#     host's system), the same bytes for every work tree. Written only when
+#     its bytes differ, through `H/<event>.d/.50-agent-harbor.tmp.<pid>`
+#     renamed into place, mode 0755;
 #   * the superseded stub over its earlier wrapper at `H/<event>.repro-local`
 #     (T3), once its facet is written.
 #
-# What it removes: only its own. Its facet for an event it no longer installs;
+# What it removes: only its own. Its facet for an event it no longer installs
+# (where one checkout runs H: in a shared H each work tree's configuration
+# names its own events, so no launcher is removed);
 # its migration leftovers (`H/<event>.agent-harbor-v0` once its facet replaced
 # the bridge, `.repro-dispatcher.saved` after Reprobuild's T1, the `.ah-wrap.*`
 # temporaries and `.ah-install.<pid>.XXXXXX` scratch directories and the
 # private locks of earlier installers); its own temporaries; and any config-hook
 # registration of its own (config hooks are off: nothing registers).
 #
+# The pinned launcher (specs/Repository-Git-Hooks.md, "The pinned launcher"),
+# for a hooks directory several checkouts run. Before writing it, outside H, in
+# Agent Harbor's state folder (${XDG_STATE_HOME:-~/.local/state}/agent-harbor):
+#
+#   * `hook-launchers/agent-harbor-prek-v1.closures`, the copy of the closure
+#     rows it installs from: `# revision <commit>`, the commit at HEAD of this
+#     script's own checkout, then `hook-launchers/agent-harbor-prek-v1.closures`
+#     as committed there (never the working-tree file, never a checked tree's);
+#   * `gcroots/prek-<sha256 of the store path>`, an indirect GC root for the
+#     launcher's store path, made by `nix-store --realise <path> --add-root
+#     <link>`, which also fetches a closure that is not on the host from a
+#     substituter (never a build). Re-asserted on every run, never removed.
+#
+# Where it cannot be written (a configuration path the template does not list,
+# no Nix store, no row for this system, rows not committed; or, failing the
+# run, malformed rows, a row whose sha256 is not its launcher's, a closure that
+# cannot be fetched or rooted), nothing in H changes: whatever
+# `50-agent-harbor` an earlier run left stays, and the report names the
+# reason.
+#
 # Held (specs/Repository-Git-Hooks.md, the ☐ items): the transformations that
 # write ANOTHER owner's facet name (T1 for Reprobuild's earlier dispatcher, T2
-# for a prek or pre-commit shim) are not applied; such a slot is reported. A
-# hooks directory more than one checkout runs (a main checkout with linked
-# worktrees, a linked worktree) is changed in no way: the report names it.
+# for a prek or pre-commit shim) are not applied; such a slot is reported.
 #
 # Refusals: a `core.hooksPath` set in any scope but the repository's own
 # `local` one, a symbolic-link `H`, an `H` outside the git common directory or
@@ -77,7 +102,8 @@
 # migrate, refuse or leave to another owner, and exits non-zero on a refusal or
 # on one of the named failures (a marker-only slot, a present
 # `.unlisted-dispatcher`, a kept `.agent-harbor-v0` that is not K5, an unlisted
-# dispatcher at `<event>.legacy`). Installing is the explicit
+# dispatcher at `<event>.legacy` or `<event>.repro-local`, an older revision or
+# a symbolic link at `<event>.repro-local`). Installing is the explicit
 # `just reinstall-pre-commit-hooks` or this script.
 #
 # Nested checkouts: a declared submodule with its own `.pre-commit-config.yaml`
@@ -98,13 +124,24 @@ set -euo pipefail
 AH_HOOKS_SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 readonly AH_HOOKS_SELF
 readonly AH_HOOKS_VENDOR_DIR="${AH_HOOKS_SELF%/*}/hooks"
+# This script's own checkout: the closure rows come from its HEAD commit.
+readonly AH_HOOKS_ROOT="${AH_HOOKS_SELF%/*/*}"
+
+# The pinned launcher's template name, sha256 and configuration paths, its
+# substitution, the closure rows' reader and the state folder's paths.
+if [ ! -f "$AH_HOOKS_VENDOR_DIR/pinned-launcher-lib.sh" ]; then
+  echo "install-git-hooks: $AH_HOOKS_VENDOR_DIR/pinned-launcher-lib.sh is missing; nothing was written." >&2
+  exit 1
+fi
+# shellcheck source=hooks/pinned-launcher-lib.sh
+. "$AH_HOOKS_VENDOR_DIR/pinned-launcher-lib.sh"
 
 # The facet composition's listed texts. The dispatcher is the current revision
-# (3); a slot holding it is left as it is. AH_FACET_DISPATCHER_OLDER_SHA256 is
-# the list of earlier published revisions an installer replaces: none has been
-# published, so every other marker-bearing slot is unlisted (moved aside).
-readonly AH_FACET_DISPATCHER_SHA256=26bb75665553b4654f23cb2a707a0f1df51ef93b422122c1d3ee5051ba92cc62
-readonly AH_FACET_DISPATCHER_OLDER_SHA256=""
+# (4); a slot holding it is left as it is. AH_FACET_DISPATCHER_OLDER_SHA256 is
+# the space-separated list of earlier published revisions (3), which an
+# installer replaces. Every other marker-bearing slot is unlisted (moved aside).
+readonly AH_FACET_DISPATCHER_SHA256=ecd7f422af26466bcbb34e69eaa2bedd769602821235f3c05c91ef3122b6d62c
+readonly AH_FACET_DISPATCHER_OLDER_SHA256="26bb75665553b4654f23cb2a707a0f1df51ef93b422122c1d3ee5051ba92cc62"
 readonly AH_FACET_BRIDGE_SHA256=d809ac93f2babb7e2a9106f28273ec9892664062f7e3321495488c762eddfc14
 readonly AH_FACET_SUPERSEDED_SHA256=32ea2f637c1e361e9335163c2ab5a3d7fa6798d161155040dd282bca302781e5
 
@@ -754,6 +791,235 @@ ah_hooks_shared_reason() {
   fi
 }
 
+# --- The pinned launcher ---------------------------------------------------------
+#
+# specs/Repository-Git-Hooks.md, "The pinned launcher". Set once per run by
+# `ah_hooks_launcher_prepare`, for a hooks directory several checkouts run:
+#
+#   * ah_launcher_state: `ready` (ah_launcher_body holds the launcher to write),
+#     `unavailable` (reported, the run's status unchanged) or `failed` (a
+#     failure of the run); either of the last two with ah_launcher_reason;
+#   * ah_launcher_path: the row's store path; ah_launcher_copy: the copy of
+#     the rows this checkout would keep in the state folder (both when ready);
+#   * ah_launcher_copy_action: what becomes of the copy in place, which every
+#     checkout of the user shares: `write` (missing, unreadable, or this
+#     checkout holds every row it holds), `keep` (it holds every row of this
+#     checkout: an older branch installs), `diverged` (each holds a row the
+#     other lacks; kept, and the run fails with ah_launcher_copy_conflict).
+ah_launcher_state=""
+ah_launcher_reason=""
+ah_launcher_path=""
+ah_launcher_body=""
+ah_launcher_copy=""
+ah_launcher_copy_action=""
+ah_launcher_copy_conflict=""
+
+ah_hooks_launcher_unavailable() {
+  ah_launcher_state=unavailable
+  ah_launcher_reason="$1"
+}
+ah_hooks_launcher_failed() {
+  ah_launcher_state=failed
+  ah_launcher_reason="$1"
+}
+
+# Whether rows file $2 holds a row that rows file $1 lacks (one row per line).
+# An empty $1 lacks every row; an empty $2 holds none. Guarded, because an
+# empty `grep -f` pattern file means different things to different greps.
+ah_hooks_rows_missing_from() {
+  [ -s "$2" ] || return 1
+  [ -s "$1" ] || return 0
+  grep -Fxv -f "$1" "$2" >/dev/null
+}
+
+# The last row for system $2 in rows text $1, as `<version> <path> <sha256>`.
+ah_hooks_last_row() {
+  local row_system version path sha last=""
+  while read -r row_system version path sha; do
+    [ "$row_system" != "$2" ] || last="$version $path $sha"
+  done <<<"$1"
+  printf '%s' "$last"
+}
+
+# Decide, writing nothing outside the scratch directory, whether this run can
+# write the launcher for configuration $1, and render it. The checks, in
+# order: the template lists the configuration; the host has a Nix store; its
+# system is one a row can name; this script's checkout has the rows committed
+# at HEAD; they read whole; a row names this system; that row's sha256 is the
+# launcher's as rendered; and, against the copy in place, that rows are never
+# dropped from it (`ah_launcher_copy_action`).
+ah_hooks_launcher_prepare() {
+  local config="$1" system rev rows version path sha last="" body_sha
+  local target existing target_rev
+  if ! ah_launcher_listed_config "$config"; then
+    ah_hooks_launcher_unavailable "$config is not a configuration path the launcher template $AH_LAUNCHER_TEMPLATE_NAME lists ($AH_LAUNCHER_CONFIG_PATHS)"
+    return 0
+  fi
+  if ! command -v nix-store >/dev/null 2>&1; then
+    ah_hooks_launcher_unavailable "this host has no Nix store (no nix-store on PATH), and no other pinned form exists yet"
+    return 0
+  fi
+  if [ ! -d /nix/store ]; then
+    ah_hooks_launcher_unavailable "this host has no Nix store (no /nix/store), and no other pinned form exists yet"
+    return 0
+  fi
+  if ! system="$(ah_launcher_system)"; then
+    ah_hooks_launcher_unavailable "this host's system ($(uname -s 2>/dev/null) $(uname -m 2>/dev/null)) is none a closure row can name"
+    return 0
+  fi
+  if ! rev="$(git -C "$AH_HOOKS_ROOT" rev-parse --verify -q 'HEAD^{commit}' 2>/dev/null)" || [ -z "$rev" ]; then
+    ah_hooks_launcher_unavailable "this installer's checkout $AH_HOOKS_ROOT has no commit, so it has no committed closure rows"
+    return 0
+  fi
+  # As committed: an uncommitted edit of the rows file is not used, so the
+  # copy's revision line names exactly what it holds.
+  if ! git -C "$AH_HOOKS_ROOT" show "$rev:./hook-launchers/$AH_LAUNCHER_TEMPLATE_NAME.closures" >"$ah_hooks_scratch/rows" 2>/dev/null; then
+    ah_hooks_launcher_unavailable "the closure rows are not committed in $rev (hook-launchers/$AH_LAUNCHER_TEMPLATE_NAME.closures in $AH_HOOKS_ROOT)"
+    return 0
+  fi
+  ah_launcher_copy="$ah_hooks_scratch/rows.copy"
+  { printf '# revision %s\n' "$rev" && cat "$ah_hooks_scratch/rows"; } >"$ah_launcher_copy" || die "cannot write $ah_launcher_copy"
+  if ! rows="$(ah_launcher_read_rows "$ah_launcher_copy" copy)"; then
+    ah_hooks_launcher_failed "the closure rows committed in $rev (hook-launchers/$AH_LAUNCHER_TEMPLATE_NAME.closures) were rejected (above)"
+    return 0
+  fi
+  # The last row for this system: rows are append-only, so the newest prek.
+  last="$(ah_hooks_last_row "$rows" "$system")"
+  if [ -z "$last" ]; then
+    ah_hooks_launcher_unavailable "the closure rows list no row for $system (hook-launchers/$AH_LAUNCHER_TEMPLATE_NAME.closures in $rev)"
+    return 0
+  fi
+  read -r version path sha <<<"$last"
+  # The copy in place serves every checkout of this user. Rows are
+  # append-only, so one that holds every row of this checkout is left (its
+  # revision line too), and the launcher is written from ITS last row for
+  # this system, so that the hooks directory does not depend on which
+  # checkout installed last. One where each side holds a row the other lacks
+  # is kept, and fails the run; a launcher is then written only from a row it
+  # holds, or a checker would read that launcher as not listed.
+  ah_launcher_copy_action=write
+  target="$(ah_launcher_rows_copy)"
+  printf '%s' "$rows" >"$ah_hooks_scratch/rows.own"
+  if existing="$(ah_launcher_read_rows "$target" copy 2>/dev/null)"; then
+    printf '%s' "$existing" >"$ah_hooks_scratch/rows.existing"
+    if ! ah_hooks_rows_missing_from "$ah_hooks_scratch/rows.existing" "$ah_hooks_scratch/rows.own"; then
+      ah_launcher_copy_action=keep
+      last="$(ah_hooks_last_row "$existing" "$system")"
+      read -r version path sha <<<"$last"
+    elif ah_hooks_rows_missing_from "$ah_hooks_scratch/rows.own" "$ah_hooks_scratch/rows.existing"; then
+      ah_launcher_copy_action=diverged
+      target_rev="$(sed -n '1s/^# revision //p' "$target")"
+      ah_launcher_copy_conflict="the copy of the closure rows $target (revision $target_rev) and this checkout's rows (revision $rev) have diverged: each holds a row the other lacks. The copy is kept as it is; merge the two branches' rows (they are append-only) and install again"
+      if ! grep -Fxq -- "$system $version $path $sha" "$ah_hooks_scratch/rows.existing"; then
+        ah_hooks_launcher_failed "$ah_launcher_copy_conflict. No launcher is written from this checkout's row for $system ($path), which the copy lacks"
+        return 0
+      fi
+    fi
+  fi
+  ah_launcher_body="$ah_hooks_scratch/launcher"
+  if ! ah_launcher_render "$path" "$config" >"$ah_launcher_body"; then
+    ah_hooks_launcher_failed "the launcher cannot be written from the template $AH_LAUNCHER_TEMPLATE (above)"
+    return 0
+  fi
+  body_sha="$(ah_launcher_sha256 "$ah_launcher_body")" || die "cannot hash $ah_launcher_body"
+  if [ "$body_sha" != "$sha" ]; then
+    ah_hooks_launcher_failed "the closure row for $system names $path with sha256 $sha, which is not that of the launcher it names ($body_sha)"
+    return 0
+  fi
+  ah_launcher_path="$path"
+  ah_launcher_state=ready
+  ah_launcher_reason="prek $version from the closure row for $system"
+}
+
+# The garbage-collection root of store path $1.
+ah_hooks_launcher_root() {
+  local sha
+  sha="$(printf '%s' "$1" | ah_launcher_sha256 -)" || return 1
+  printf '%s/gcroots/prek-%s\n' "$(ah_launcher_state_dir)" "$sha"
+}
+
+# Write file $2 from file $1, mode 0644, through a temporary beside it, only
+# when its bytes differ; sets ah_hooks_state_written when it wrote. Called
+# directly, never in a subshell, so its temporary is removed on any exit.
+ah_hooks_state_written=""
+ah_hooks_put_state() {
+  local source="$1" target="$2" temp
+  ah_hooks_state_written=""
+  if [ -f "$target" ] && [ ! -L "$target" ] && cmp -s "$source" "$target"; then
+    return 0
+  fi
+  temp="$target.tmp.$$"
+  ah_hooks_temps+=("$temp")
+  cp -- "$source" "$temp" && chmod 0644 "$temp" && mv -f -- "$temp" "$target" || {
+    rm -f -- "$temp"
+    return 1
+  }
+  ah_hooks_state_written=1
+}
+
+# Before any launcher is written: the copy of the rows, then the root of the
+# store path, fetching the closure first when it is not on this host. In
+# report mode, only says what an install would do. On a failure, the
+# launcher's state becomes `failed` and nothing is written into H.
+ah_hooks_launcher_apply() {
+  local copy root err="$ah_hooks_scratch/nix-store.err" valid=""
+  copy="$(ah_launcher_rows_copy)"
+  root="$(ah_hooks_launcher_root "$ah_launcher_path")" || die "cannot hash $ah_launcher_path"
+  nix-store --check-validity "$ah_launcher_path" >/dev/null 2>&1 && valid=1
+  if [ -n "$ah_hooks_report" ]; then
+    [ "$ah_launcher_copy_action" != write ] || cmp -s "$ah_launcher_copy" "$copy" 2>/dev/null ||
+      say "would write the copy of the closure rows $copy."
+    [ -n "$valid" ] || say "would fetch the pinned prek $ah_launcher_path from a substituter: it is not on this host."
+    [ "$(readlink "$root" 2>/dev/null)" = "$ah_launcher_path" ] || say "would register the garbage-collection root $root for $ah_launcher_path."
+    return 0
+  fi
+  if ! mkdir -p -- "${copy%/*}" "${root%/*}"; then
+    ah_hooks_launcher_failed "cannot create the state folder's directories ${copy%/*} and ${root%/*}"
+    return 0
+  fi
+  if [ "$ah_launcher_copy_action" = write ]; then
+    # Another checkout of this user may have installed since this run read
+    # the copy (the hooks directory's lock does not cover the state folder):
+    # read it again, and never replace a copy that now holds a row this
+    # checkout lacks. What is left is the window between this read and the
+    # rename.
+    if ah_launcher_read_rows "$copy" copy >"$ah_hooks_scratch/rows.now" 2>/dev/null &&
+      ah_hooks_rows_missing_from "$ah_hooks_scratch/rows.own" "$ah_hooks_scratch/rows.now"; then
+      ah_hooks_launcher_failed "the copy of the closure rows $copy gained a row this checkout lacks while this install ran (another checkout installed); it is kept. Install again"
+      return 0
+    fi
+    ah_hooks_put_state "$ah_launcher_copy" "$copy" || :
+    [ -z "$ah_hooks_state_written" ] || say "wrote the copy of the closure rows $copy ($(sed -n 1p "$copy"))."
+    if ! cmp -s "$ah_launcher_copy" "$copy"; then
+      ah_hooks_launcher_failed "cannot write the copy of the closure rows $copy"
+      return 0
+    fi
+  fi
+  [ -n "$valid" ] || say "fetching the pinned prek $ah_launcher_path from a substituter: it is not on this host."
+  # Realising an output path substitutes it and never builds; --add-root
+  # makes the link and registers it as an indirect root, replacing a link
+  # that names something else.
+  if ! nix-store --realise "$ah_launcher_path" --add-root "$root" >/dev/null 2>"$err"; then
+    ah_hooks_launcher_failed "cannot fetch or root the pinned prek $ah_launcher_path (nix-store --realise --add-root $root): $(tr '\n' ' ' <"$err")"
+    return 0
+  fi
+  # What nix itself says afterwards: the root names the path, and the path is
+  # valid in the store. (The launcher still checks its prek at run time, and
+  # fails closed when it is gone.)
+  if [ "$(readlink "$root" 2>/dev/null)" != "$ah_launcher_path" ] ||
+    ! nix-store --check-validity "$ah_launcher_path" >/dev/null 2>&1; then
+    ah_hooks_launcher_failed "after nix-store --realise, the root $root does not name $ah_launcher_path, or nix does not hold $ah_launcher_path as valid"
+    return 0
+  fi
+}
+
+# Whether facet $1 is a pinned launcher written from Agent Harbor's template
+# (its third line, which no substitution changes).
+ah_hooks_is_own_launcher() {
+  [ -f "$1" ] && [ ! -L "$1" ] &&
+    [ "$(sed -n 3p "$1" 2>/dev/null)" = "# Agent Harbor's pinned launcher, template $AH_LAUNCHER_TEMPLATE_NAME" ]
+}
+
 # --- The shared lock -------------------------------------------------------------
 
 ah_hooks_lock_dir=""
@@ -1113,12 +1379,44 @@ ah_hooks_write_dispatcher() {
   ah_hooks_put "$AH_HOOKS_VENDOR_DIR/facet-dispatcher-v1.sh" "$slot" "$AH_H/.${slot##*/}.facet-dispatcher.tmp.$$" >/dev/null
 }
 
+# What a dispatcher that refuses to run means for event $1.
+ah_hooks_refusal_effect() {
+  case "$1" in post-*) echo "no facet runs for $1" ;; *) echo "every $1 is refused" ;; esac
+}
+
+ah_hooks_fail_chained_link() {
+  fail "$1: $1.repro-local, which Reprobuild's earlier dispatcher (K1) runs, is a symbolic link to a facet-dispatcher, and that refuses to run through a link: $(ah_hooks_refusal_effect "$1"). Replace the link with the file it names, then run this again."
+}
+
+ah_hooks_fail_chained_unlisted() {
+  fail "$1: $1.repro-local, which Reprobuild's earlier dispatcher (K1) runs, holds a dispatcher whose sha256 is not listed; it is left in place. Look at it, then replace it with scripts/hooks/facet-dispatcher-v1.sh (mode 0755)."
+}
+
+# Event $1's moved dispatcher is an older revision, which refuses to run under
+# the name `<event>.repro-local`: replace it with the current one, or, in
+# report mode, fail and name it.
+ah_hooks_repair_chained() {
+  local event="$1" effect
+  effect="$(ah_hooks_refusal_effect "$event")"
+  if [ -n "$ah_hooks_report" ]; then
+    fail "$event: Reprobuild's installer moved the facet-dispatcher to $event.repro-local, and that older revision refuses to run under this name: $effect. Run scripts/install-git-hooks.sh, which replaces it with the current revision."
+  elif ah_hooks_write_dispatcher "$AH_H/$event.repro-local"; then
+    say "$event: replaced the older facet-dispatcher at $event.repro-local, where Reprobuild's installer had moved it and it refused to run."
+  else
+    fail "$event: cannot replace the older facet-dispatcher at $event.repro-local: $effect."
+    return 1
+  fi
+}
+
 # --- One event -------------------------------------------------------------------
 
 # Install (or, in report mode, describe) event $1. Uses AH_H, the mode, the
 # shared reason ($2: empty when one checkout runs H), the configuration ($3).
+# Where several checkouts run H, its facet is the pinned launcher, and nothing
+# is changed for the event unless the launcher is ready (ah_launcher_state).
 ah_hooks_event() {
   local event="$1" shared="$2" config="$3" slot d facet kind why aside legacy_kind other name report
+  local holder where chained=""
   slot="$AH_H/$event"
   d="$AH_H/$event.d"
   facet="$d/$AH_FACET_NAME"
@@ -1137,6 +1435,26 @@ ah_hooks_event() {
     return 0
   fi
   kind="$(ah_hooks_kind "$slot")"
+  # The file that holds the facet-dispatcher, or will: the slot, or
+  # `<event>.repro-local` where Reprobuild's installer moved it behind its own
+  # dispatcher (K1), which runs it from there. It is judged and repaired there
+  # as in the slot, and its facets are written the same.
+  holder="$slot"
+  where="the slot"
+  if [ "$kind" = k1 ]; then
+    if [ -L "$slot.repro-local" ] && ah_hooks_has_dispatcher_marker "$slot.repro-local"; then
+      ah_hooks_fail_chained_link "$event"
+      return 0
+    fi
+    case "$(ah_hooks_kind "$slot.repro-local")" in
+    current | older | unlisted)
+      chained=1
+      holder="$slot.repro-local"
+      where="$event.repro-local, behind Reprobuild's earlier dispatcher (K1)"
+      kind="$(ah_hooks_kind "$holder")"
+      ;;
+    esac
+  fi
 
   # The kept body of an earlier bridge is re-checked on every run.
   if [ -e "$AH_H/$event.agent-harbor-v0" ] && ! ah_hooks_is_wrapper "$AH_H/$event.agent-harbor-v0"; then
@@ -1144,8 +1462,18 @@ ah_hooks_event() {
     return 0
   fi
 
-  if [ -n "$shared" ]; then
-    say "$event: left as it is: the hooks directory is shared by several checkouts ($shared). A facet for one work tree is not written into a hooks directory several checkouts run (specs/Repository-Git-Hooks.md); the slot holds $(ah_hooks_kind_words "$kind")$([ -e "$facet" ] && printf ', and %s is kept' "$event.d/$AH_FACET_NAME")."
+  if [ -n "$shared" ] && [ "$ah_launcher_state" != ready ]; then
+    # The one change made here: a moved dispatcher that refuses its name.
+    if [ -n "$chained" ]; then
+      case "$kind" in
+      older) ah_hooks_repair_chained "$event" || return 0 ;;
+      unlisted)
+        ah_hooks_fail_chained_unlisted "$event"
+        return 0
+        ;;
+      esac
+    fi
+    say "$event: left as it is: the hooks directory is shared by several checkouts ($shared). A facet for one work tree is not written into a hooks directory several checkouts run (specs/Repository-Git-Hooks.md); $where holds $(ah_hooks_kind_words "$(ah_hooks_kind "$holder")")$([ -e "$facet" ] && printf ', and %s is kept' "$event.d/$AH_FACET_NAME")."
     return 0
   fi
 
@@ -1158,6 +1486,8 @@ ah_hooks_event() {
     say "$event: left as it is: Reprobuild's earlier dispatcher (K1) holds the slot. Converting it (T1) writes Reprobuild's facet name, which waits on a decision; Reprobuild's installer converts it. No $AH_FACET_NAME is written while the slot runs no facets."
     if ah_hooks_is_wrapper "$AH_H/$event.repro-local"; then
       say "$event: Agent Harbor's checks run once, from its earlier wrapper at $event.repro-local."
+    elif ah_hooks_is_prek_shim "$AH_H/$event.repro-local"; then
+      say "$event: Agent Harbor's checks run from prek's generated shim at $event.repro-local."
     else
       say "$event: Agent Harbor's checks do not run for $event: nothing of Agent Harbor's is chained at $event.repro-local behind Reprobuild's dispatcher. Reprobuild's installer converts this layout."
     fi
@@ -1212,9 +1542,13 @@ ah_hooks_event() {
     ;;
   absent | current | older)
     if [ -n "$report" ]; then
-      [ "$kind" = current ] || say "$event: would write the facet-dispatcher into the slot ($([ "$kind" = absent ] && echo "it is empty" || echo "it holds an older revision"))."
-      [ "$kind" != current ] || [ -x "$slot" ] ||
-        say "$event: the facet-dispatcher in the slot is not executable, so git runs no facet for $event; an install makes it executable (mode 0755)."
+      if [ -n "$chained" ] && [ "$kind" = older ]; then
+        ah_hooks_repair_chained "$event"
+      elif [ "$kind" != current ]; then
+        say "$event: would write the facet-dispatcher into the slot ($([ "$kind" = absent ] && echo "it is empty" || echo "it holds an older revision"))."
+      elif [ ! -x "$holder" ]; then
+        say "$event: the facet-dispatcher in $where is not executable, so no facet runs for $event; an install makes it executable (mode 0755)."
+      fi
     else
       ah_hooks_ensure_d "$d" || {
         fail "$event: cannot create $d"
@@ -1222,14 +1556,16 @@ ah_hooks_event() {
       }
       # A current dispatcher (its sha256 checked by ah_hooks_kind) whose
       # execute bit is clear is skipped by git, and with it every facet.
-      if [ "$kind" = current ] && [ ! -x "$slot" ]; then
-        chmod 0755 -- "$slot" || {
-          fail "$event: cannot make the facet-dispatcher in $slot executable"
+      if [ "$kind" = current ] && [ ! -x "$holder" ]; then
+        chmod 0755 -- "$holder" || {
+          fail "$event: cannot make the facet-dispatcher in $holder executable"
           return 0
         }
-        say "$event: the facet-dispatcher in the slot was not executable, so git ran no facet; made it executable (mode 0755)."
+        say "$event: the facet-dispatcher in $where was not executable, so no facet ran; made it executable (mode 0755)."
       fi
-      if [ "$kind" != current ]; then
+      if [ -n "$chained" ] && [ "$kind" = older ]; then
+        ah_hooks_repair_chained "$event" || return 0
+      elif [ "$kind" != current ]; then
         ah_hooks_write_dispatcher "$slot" || {
           fail "$event: cannot write the facet-dispatcher into $slot"
           return 0
@@ -1240,7 +1576,7 @@ ah_hooks_event() {
     ;;
   unlisted)
     if [ -n "$report" ]; then
-      fail "$event: the slot carries the facet-dispatcher's marker but its sha256 is not listed; an install moves it to $event.d/.unlisted-dispatcher and writes the canonical text."
+      fail "$event: $where carries the facet-dispatcher's marker but its sha256 is not listed; an install moves it to $event.d/.unlisted-dispatcher and writes the canonical text."
       return 0
     fi
     ah_hooks_ensure_d "$d" || {
@@ -1248,11 +1584,11 @@ ah_hooks_event() {
       return 0
     }
     aside="$(ah_hooks_free_unlisted "$d")"
-    mv -- "$slot" "$d/$aside" && ah_hooks_write_dispatcher "$slot" || {
+    mv -- "$holder" "$d/$aside" && ah_hooks_write_dispatcher "$holder" || {
       fail "$event: cannot replace the unlisted dispatcher"
       return 0
     }
-    say "$event: WARNING: the slot carried the facet-dispatcher's marker but no listed sha256; moved it, unchanged, to $event.d/$aside (never run) and wrote the canonical dispatcher. Look at it, then delete it."
+    say "$event: WARNING: $where carried the facet-dispatcher's marker but no listed sha256; moved it, unchanged, to $event.d/$aside (never run) and wrote the canonical dispatcher. Look at it, then delete it."
     ;;
   unknown)
     if [ -n "$report" ]; then
@@ -1276,7 +1612,8 @@ ah_hooks_event() {
     ;;
   esac
 
-  # The slot now holds (or, reported, would hold) the current dispatcher.
+  # The slot, or $holder behind K1, now holds (or, reported, would hold) the
+  # current dispatcher.
   for name in "$d"/8[0-9]-local; do
     [ -f "$name" ] || continue
     ! ah_hooks_is_k1 "$name" ||
@@ -1288,22 +1625,41 @@ ah_hooks_event() {
   fi
   if [ -n "$report" ]; then
     # Silent when everything is current: shell entry reports only what differs.
-    ah_hooks_is_own_facet "$facet" && ah_hooks_render_facet "$event" "$AH_TOP" "$config" | cmp -s - "$facet" ||
-      say "$event: would write $AH_FACET_NAME (run just reinstall-pre-commit-hooks)."
+    if [ -n "$shared" ]; then
+      cmp -s "$ah_launcher_body" "$facet" 2>/dev/null ||
+        say "$event: would write the pinned launcher as $AH_FACET_NAME ($ah_launcher_reason; run just reinstall-pre-commit-hooks)."
+    else
+      ah_hooks_is_own_facet "$facet" && ah_hooks_render_facet "$event" "$AH_TOP" "$config" | cmp -s - "$facet" ||
+        say "$event: would write $AH_FACET_NAME (run just reinstall-pre-commit-hooks)."
+    fi
     ah_hooks_is_wrapper "$AH_H/$event.repro-local" && say "$event: would replace the earlier wrapper at $event.repro-local with the superseded stub (T3)."
     return 0
   fi
-  ah_hooks_render_facet "$event" "$AH_TOP" "$config" >"$ah_hooks_scratch/$event.facet" || {
+  # Several checkouts: the launcher this run prepared, the same bytes for
+  # every event and work tree. One checkout: the body for its work tree.
+  if [ -n "$shared" ]; then
+    cp -- "$ah_launcher_body" "$ah_hooks_scratch/$event.facet"
+  else
+    ah_hooks_render_facet "$event" "$AH_TOP" "$config" >"$ah_hooks_scratch/$event.facet"
+  fi || {
     fail "$event: cannot render the facet"
     return 0
   }
   case "$(ah_hooks_put "$ah_hooks_scratch/$event.facet" "$facet" "$d/.$AH_FACET_NAME.tmp.$$")" in
-  written) say "$event: wrote $event.d/$AH_FACET_NAME." ;;
+  written)
+    if [ -n "$shared" ]; then
+      say "$event: wrote the pinned launcher as $event.d/$AH_FACET_NAME ($ah_launcher_reason)."
+    else
+      say "$event: wrote $event.d/$AH_FACET_NAME."
+    fi
+    ;;
   esac
   [ -f "$facet" ] || {
     fail "$event: cannot write $facet"
     return 0
   }
+  [ -z "$chained" ] ||
+    say "$event: Reprobuild's earlier dispatcher (K1) holds the slot and runs the facet-dispatcher at $event.repro-local, which runs $AH_FACET_NAME."
   # T5: its leftovers of T2, now that the real facet replaced the bridge.
   if [ -e "$AH_H/$event.agent-harbor-v0" ] && ! ah_hooks_k1_aside "$slot" >/dev/null; then
     rm -f -- "$AH_H/$event.agent-harbor-v0" && say "$event: removed $event.agent-harbor-v0 (its facet replaced the bridge)."
@@ -1353,9 +1709,34 @@ ah_hooks_global_failures() {
     case " $ah_hooks_events " in *" $event "*) continue ;; esac
     ah_hooks_is_wrapper "$file" || fail "$event: $file does not match K5 (Agent Harbor's earlier wrapper, byte for byte); it is left in place."
   done
+  # A moved dispatcher of an event this run did not handle: one the
+  # configuration does not install, or one behind another framework's shim.
+  # Only where Reprobuild's dispatcher (K1) runs it: from the slot, or moved
+  # aside by that shim. A leftover nothing runs refuses nothing.
+  for file in "$AH_H"/*.repro-local; do
+    [ -f "$file" ] || continue
+    event="${file##*/}"
+    event="${event%.repro-local}"
+    if ah_hooks_is_k1 "$AH_H/$event" && [ ! -L "$AH_H/$event" ]; then
+      case " $ah_hooks_events " in *" $event "*) continue ;; esac
+    elif ! ah_hooks_k1_aside "$AH_H/$event" >/dev/null; then
+      continue
+    fi
+    if [ -L "$file" ]; then
+      ! ah_hooks_has_dispatcher_marker "$file" || ah_hooks_fail_chained_link "$event"
+      continue
+    fi
+    case "$(ah_hooks_dispatcher_kind "$file")" in
+    older) ah_hooks_repair_chained "$event" || : ;;
+    unlisted) ah_hooks_fail_chained_unlisted "$event" ;;
+    esac
+  done
   [ "$scope" = all ] || return 0
   for file in "$AH_H"/*.d/.unlisted-dispatcher "$AH_H"/*.d/.unlisted-dispatcher.*; do
     [ -e "$file" ] || continue
+    # An installer from before a revision was listed moved it here (another
+    # branch's, in a shared hooks directory): a listed text, nothing to look at.
+    case "$(ah_hooks_dispatcher_kind "$file")" in current | older) continue ;; esac
     event="${file%/*}"
     event="${event##*/}"
     fail "${event%.d}: $event/${file##*/} is present: a slot carried the facet-dispatcher's marker with an unlisted sha256 and was moved there, never run. Look at it, then delete it."
@@ -1460,7 +1841,8 @@ ah_hooks_registration() {
 }
 
 # Remove its facet for an event it no longer installs ($@: the events it
-# installs). Only its own real facet; a bridge stays with its kept body.
+# installs). Only its own real facet or pinned launcher; a bridge stays with
+# its kept body.
 ah_hooks_prune() {
   local facet event
   for facet in "$AH_H"/*.d/"$AH_FACET_NAME"; do
@@ -1469,7 +1851,7 @@ ah_hooks_prune() {
     event="${event##*/}"
     event="${event%.d}"
     case " $* " in *" $event "*) continue ;; esac
-    ah_hooks_is_own_facet "$facet" || continue
+    ah_hooks_is_own_facet "$facet" || ah_hooks_is_own_launcher "$facet" || continue
     if [ -n "$ah_hooks_report" ]; then
       say "$event: would remove $event.d/$AH_FACET_NAME (the configuration no longer installs $event)."
     else
@@ -1674,6 +2056,16 @@ main() {
   config="$(ah_hooks_config)" || exit 1
   ah_hooks_prek_events ${ah_hooks_prek_args[@]+"${ah_hooks_prek_args[@]}"}
   shared="$(ah_hooks_shared_reason)"
+  # Several checkouts run H: the pinned launcher, or nothing changed in H.
+  if [ -n "$shared" ] && [ -z "$AH_H_MISSING" ]; then
+    ah_hooks_launcher_prepare "$config"
+    [ "$ah_launcher_state" != ready ] || ah_hooks_launcher_apply
+    case "$ah_launcher_state" in
+    unavailable) say "no pinned launcher for this shared hooks directory ($shared): $ah_launcher_reason. No facet in it is changed; a $AH_FACET_NAME already in place stays." ;;
+    failed) fail "no pinned launcher for this shared hooks directory ($shared): $ah_launcher_reason. No facet in it is changed; a $AH_FACET_NAME already in place stays." ;;
+    ready) [ "$ah_launcher_copy_action" != diverged ] || fail "$ah_launcher_copy_conflict. The launcher is written from this checkout's row for this system, which the copy holds too." ;;
+    esac
+  fi
   if [ -n "$AH_H_MISSING" ]; then
     for event in $ah_hooks_events; do
       say "$event: would create $AH_H, write the facet-dispatcher and $AH_FACET_NAME."
@@ -1687,10 +2079,13 @@ main() {
     else
       ah_hooks_global_failures v0
     fi
-    if [ -z "$shared" ]; then
+    if [ -z "$shared" ] || [ "$ah_launcher_state" = ready ]; then
       [ -n "$ah_hooks_report" ] || ah_hooks_remove_leftovers
+      # Only where one checkout runs H: in a shared one, each work tree's
+      # configuration names its own events, and the launcher serves them all,
+      # so one configuration's list never removes a launcher.
       # shellcheck disable=SC2086 # the event names are words.
-      [ -n "$ah_hooks_arg_hook_type" ] || ah_hooks_prune $ah_hooks_events
+      [ -n "$shared" ] || [ -n "$ah_hooks_arg_hook_type" ] || ah_hooks_prune $ah_hooks_events
     fi
   fi
   ah_hooks_registration

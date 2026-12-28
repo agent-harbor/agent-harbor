@@ -26,11 +26,14 @@
 //!   provider key is a throwaway value.
 
 use ah_process_output::ReliableOutput;
+#[path = "support/session_key.rs"]
+mod session_key;
 #[path = "support/remote_proxy.rs"]
 mod support;
 
 use std::sync::Mutex;
 
+use session_key::fresh_session_key;
 use support::*;
 
 /// A throwaway client token, listed by digest in the hashes file.
@@ -680,7 +683,7 @@ async fn prepared_session_keys_authenticate_only_sessions_an_authenticated_clien
     let proxy = ForwardingProxy::start(&mut log, work.path(), &args).await;
     proxy.wait_for_backend(&mut log).await;
 
-    let session_key = "sk-session-4d1c9e7a2b8f0635e1a9c4d7b2f80e63";
+    let session_key = fresh_session_key();
     let session_bearer = format!("Bearer {session_key}");
     let before = proxy.send(&backend_chat(&[("authorization", session_bearer.as_str())])).await;
     assert_client_refusal(
@@ -690,7 +693,7 @@ async fn prepared_session_keys_authenticate_only_sessions_an_authenticated_clien
         "client_token_invalid",
     );
 
-    let prepare = request("POST", "/prepare-session", &[], &prepare_body(session_key));
+    let prepare = request("POST", "/prepare-session", &[], &prepare_body(&session_key));
     let unauthenticated = proxy.send(&prepare).await;
     assert_client_refusal(
         &mut log,
@@ -702,7 +705,7 @@ async fn prepared_session_keys_authenticate_only_sessions_an_authenticated_clien
         "POST",
         "/prepare-session",
         &[("authorization", session_bearer.as_str())],
-        &prepare_body("sk-session-7e2b5a9c1d4f8063b9e2a5c7d1f40b86"),
+        &prepare_body(&fresh_session_key()),
     );
     let still_refused = proxy.send(&as_session).await;
     log.check(
@@ -716,7 +719,7 @@ async fn prepared_session_keys_authenticate_only_sessions_an_authenticated_clien
             "POST",
             "/prepare-session",
             &[("proxy-authorization", token_bearer.as_str())],
-            &prepare_body(session_key),
+            &prepare_body(&session_key),
         ))
         .await;
     log.line(format!(
@@ -736,7 +739,7 @@ async fn prepared_session_keys_authenticate_only_sessions_an_authenticated_clien
     );
     let received = backend.drain();
     log.check(
-        received.len() == 1 && received[0].carries(session_key),
+        received.len() == 1 && received[0].carries(&session_key),
         "the session's request reaches the backend with its own session key, as before",
     );
 
@@ -1036,7 +1039,7 @@ async fn prepare_session_refuses_a_weak_session_key_under_client_auth() {
     }
     log.check(backend.drain().is_empty(), "nothing reached the backend");
 
-    let launcher_form = "sk-session-3f9c2a7be14d4c0e9a51d2b6f08e7c3a";
+    let launcher_form = "sk-session-0123456789abcdef0123456789abcdef";
     let prepared = proxy.send(&authenticated_prepare(launcher_form)).await;
     log.check(
         prepared.status == 200,
@@ -1074,9 +1077,9 @@ async fn an_idle_prepared_session_expires_and_is_removed() {
     let proxy = ForwardingProxy::start(&mut log, work.path(), &args).await;
     proxy.wait_for_backend(&mut log).await;
 
-    let busy = "sk-session-a3f81c6e9b2d4075f1c8e3a6b9d2047e";
-    let idle = "sk-session-6b9e2d5a8c1f4703e6b9d2a5c8f1047b";
-    for key in [busy, idle] {
+    let busy = fresh_session_key();
+    let idle = fresh_session_key();
+    for key in [&busy, &idle] {
         let prepared = proxy.send(&authenticated_prepare(key)).await;
         log.check(prepared.status == 200, format!("{key} is prepared"));
     }
@@ -1142,9 +1145,9 @@ async fn a_busy_prepared_session_ends_at_its_maximum_lifetime() {
     let proxy = ForwardingProxy::start(&mut log, work.path(), &args).await;
     proxy.wait_for_backend(&mut log).await;
 
-    let key = "sk-session-c4e7a1d9b3f6082e5c8a1d4b7e9f0362";
+    let key = fresh_session_key();
     let prepared_at = chrono::Utc::now();
-    let prepared = proxy.send(&authenticated_prepare(key)).await;
+    let prepared = proxy.send(&authenticated_prepare(&key)).await;
     log.line(format!(
         "prepare: {} {}",
         prepared.status,
@@ -1204,11 +1207,7 @@ async fn an_unrepresentable_session_lifetime_is_refused_and_the_longest_is_serve
             "10000000000000".to_string(),
         ]);
         if let Some(proxy) = ForwardingProxy::try_start(work.path(), &args).await {
-            let prepared = proxy
-                .send(&authenticated_prepare(
-                    "sk-session-9d2e6b1f4a8c0735e2b9d6f1a4c8e037",
-                ))
-                .await;
+            let prepared = proxy.send(&authenticated_prepare(&fresh_session_key())).await;
             log.fail(format!(
                 "{flag} 10000000000000 started; /prepare-session answered {} {}",
                 prepared.status,
@@ -1231,11 +1230,7 @@ async fn an_unrepresentable_session_lifetime_is_refused_and_the_longest_is_serve
     ]);
     let proxy = ForwardingProxy::start(&mut log, work.path(), &args).await;
     proxy.wait_for_backend(&mut log).await;
-    let prepared = proxy
-        .send(&authenticated_prepare(
-            "sk-session-5a8d1c4f7b2e0963a5d8c1f4b7e20a96",
-        ))
-        .await;
+    let prepared = proxy.send(&authenticated_prepare(&fresh_session_key())).await;
     log.line(format!(
         "prepare: {} {}",
         prepared.status,

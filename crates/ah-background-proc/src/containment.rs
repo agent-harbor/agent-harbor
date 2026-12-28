@@ -66,6 +66,25 @@ pub enum ContainmentError {
     Unsupported,
 }
 
+/// What the host says the process `pid` is now: its start, in the units the
+/// containment's identity checks use (clock ticks since boot on Linux, far
+/// finer than a second, so a process that reused a pid is told from the one
+/// before it), and its parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostProcess {
+    /// When it started, in the containment's identity units.
+    pub start: u64,
+    /// Its parent's pid.
+    pub parent: u32,
+}
+
+/// The process `pid` names now; `None` when no running process (or only a
+/// zombie) has the pid.
+#[must_use]
+pub fn host_process(pid: u32) -> Option<HostProcess> {
+    imp::host_process(pid)
+}
+
 /// How much of the platform's containment a handle takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tier {
@@ -118,6 +137,42 @@ impl TreeContainment {
     /// As [`Self::contain`].
     pub fn attach(root_pid: u32) -> Result<Self, ContainmentError> {
         imp::attach(root_pid, Tier::WalkOnly).map(|inner| Self { inner })
+    }
+
+    /// [`Self::attach`], but only while `root_pid` still names the process
+    /// that started at `start` ([`host_process`]): a pid recycled since
+    /// `start` was read is refused, never adopted.
+    ///
+    /// The check and the pin are one read of the process's state
+    /// (`/proc/<pid>/stat`), so nothing can replace the process between them.
+    /// Linux only, as that single read is.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::attach`], and [`ContainmentError::Attach`] when the pid
+    /// names another process now.
+    #[cfg(target_os = "linux")]
+    pub fn attach_expecting(root_pid: u32, start: u64) -> Result<Self, ContainmentError> {
+        imp::attach_expecting(root_pid, start).map(|inner| Self { inner })
+    }
+
+    /// [`Self::contain`], but only while `root_pid` still names the process
+    /// that started at `start` ([`host_process`]): a pid recycled since that
+    /// start was read is refused before anything of the tree is frozen,
+    /// moved or adopted. A takeover holds its command this way, by the start
+    /// its transport pinned while the command was still its keeper's child.
+    ///
+    /// On Linux the check and the pin are one read of the process's state
+    /// (`/proc/<pid>/stat`), so nothing can replace the process between
+    /// them. On macOS the attach pins the root by a read of its own, so the
+    /// start is checked before and after it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::contain`], and [`ContainmentError::Attach`] when the pid
+    /// names another process now.
+    pub fn contain_expecting(root_pid: u32, start: u64) -> Result<Self, ContainmentError> {
+        imp::contain_expecting(root_pid, start).map(|inner| Self { inner })
     }
 
     /// The pid the tree was rooted at.
@@ -252,6 +307,17 @@ mod imp {
     #[derive(Debug)]
     pub(super) struct Inner(ProcessTreeContainedProcess);
 
+    pub(super) fn host_process(pid: u32) -> Option<super::HostProcess> {
+        let signed = i32::try_from(pid).ok()?;
+        match ah_proc_contain::walk::probe(signed) {
+            ah_proc_contain::walk::Probe::Live(stat) if !stat.zombie => Some(super::HostProcess {
+                start: stat.start,
+                parent: u32::try_from(stat.ppid).ok()?,
+            }),
+            _ => None,
+        }
+    }
+
     /// macOS has no kernel-side container, so both tiers are the PPID-walk
     /// snapshot and the tier makes no difference here.
     pub(super) fn attach(pid: u32, _tier: super::Tier) -> Result<Inner, ContainmentError> {
@@ -261,6 +327,27 @@ mod imp {
                 reason: error.to_string(),
             }
         })
+    }
+
+    /// The walk pins the root by a read of its own, so the start is checked
+    /// on both sides of the attach: a process that replaced the root before
+    /// the attach still holds the pid after it, or a later one does, and
+    /// either has another start. On macOS an attach only observes (nothing is
+    /// moved or signalled), so a handle refused here is simply dropped.
+    pub(super) fn contain_expecting(pid: u32, start: u64) -> Result<Inner, ContainmentError> {
+        let is_expected = || host_process(pid).map(|process| process.start) == Some(start);
+        let another = || ContainmentError::Attach {
+            pid,
+            reason: "the pid names another process than the one expected".to_string(),
+        };
+        if !is_expected() {
+            return Err(another());
+        }
+        let inner = attach(pid, super::Tier::KernelContainer)?;
+        if !is_expected() {
+            return Err(another());
+        }
+        Ok(inner)
     }
 
     impl Inner {
@@ -312,6 +399,10 @@ mod imp {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
+    /// The reason a pid that names another process than the expected one is
+    /// refused ([`attach_expecting`]).
+    const ANOTHER_PROCESS: &str = "the pid names another process than the one expected";
+
     /// Linux contains the tree in **two** tiers, both rooted at the
     /// taken-over pid:
     ///
@@ -361,7 +452,38 @@ mod imp {
         walker: Walker,
     }
 
+    pub(super) fn host_process(pid: u32) -> Option<super::HostProcess> {
+        let signed = i32::try_from(pid).ok()?;
+        match walk::probe(signed) {
+            walk::Probe::Live(stat) if !stat.zombie => Some(super::HostProcess {
+                start: stat.start,
+                parent: u32::try_from(stat.ppid).ok()?,
+            }),
+            _ => None,
+        }
+    }
+
     pub(super) fn attach(pid: u32, tier: super::Tier) -> Result<Inner, ContainmentError> {
+        attach_pinned(pid, tier, None)
+    }
+
+    /// Hold the tree where it stands, only while `pid` names the process that
+    /// started at `start`.
+    pub(super) fn attach_expecting(pid: u32, start: u64) -> Result<Inner, ContainmentError> {
+        attach_pinned(pid, super::Tier::WalkOnly, Some(start))
+    }
+
+    /// Contain the tree in its own cgroup, only while `pid` names the
+    /// process that started at `start`.
+    pub(super) fn contain_expecting(pid: u32, start: u64) -> Result<Inner, ContainmentError> {
+        attach_pinned(pid, super::Tier::KernelContainer, Some(start))
+    }
+
+    fn attach_pinned(
+        pid: u32,
+        tier: super::Tier,
+        expected_start: Option<u64>,
+    ) -> Result<Inner, ContainmentError> {
         let signed = i32::try_from(pid).map_err(|_| ContainmentError::Attach {
             pid,
             reason: "pid out of range".to_string(),
@@ -383,6 +505,14 @@ mod imp {
                 });
             }
         };
+        // The same read that pins the root: nothing can replace the process
+        // between this check and the pin.
+        if expected_start.is_some_and(|expected| expected != start) {
+            return Err(ContainmentError::Attach {
+                pid,
+                reason: ANOTHER_PROCESS.to_string(),
+            });
+        }
         let guard = Guard::new(signed, start).ok_or_else(|| ContainmentError::Attach {
             pid,
             reason: "pid is not a legal container root".to_string(),
@@ -708,7 +838,15 @@ mod imp {
     #[derive(Debug)]
     pub(super) struct Inner;
 
+    pub(super) fn host_process(_pid: u32) -> Option<super::HostProcess> {
+        None
+    }
+
     pub(super) fn attach(_pid: u32, _tier: super::Tier) -> Result<Inner, ContainmentError> {
+        Err(ContainmentError::Unsupported)
+    }
+
+    pub(super) fn contain_expecting(_pid: u32, _start: u64) -> Result<Inner, ContainmentError> {
         Err(ContainmentError::Unsupported)
     }
 

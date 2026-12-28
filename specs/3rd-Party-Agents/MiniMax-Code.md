@@ -251,7 +251,10 @@ Sources: <https://agent.minimax.io/docs/cli/configuration.md> and
   directory is likely but its format is unmeasured.
 - **Instructions:** `AGENTS.md` (`mcode init`); `CLAUDE.md` is also
   recognised. `--system-prompt[-file]` and `--append-system-prompt[-file]`
-  replace or extend the system prompt.
+  replace or extend the system prompt. Which `AGENTS.md` files MiniMax Code
+  loads, and when (the working directory's, a parent's, a nested one, a
+  user-level one), is its `instructions.agents-md` record in
+  `crates/ah-scenario-format/src/agent_question/config_facet_records.rs`.
 - **Subagents:** Agent Team, Advisor and custom agents in the desktop app;
   the bundle names `agents/.builtin/`, `.mcode/agents` and `.claude/agents`.
   `--mode standard|lightweight` sets the context mode; `/plan` plans.
@@ -279,7 +282,8 @@ SAC-M2 adds one.
   defaultModel: 'minimax/MiniMax-M3' # or the custom provider AH writes
   permissionMode: bypassPermissions # unrestricted launches only; default | auto | bypassPermissions | off
   minimaxModelSource: minimax_api_key # token_plan | minimax_api_key
-  dataContribution: { enabled: false } # mcode defaults it on; a home that already chose keeps its choice
+  dataContribution: { enabled: false } # mcode defaults it on; a home that already chose keeps its choice,
+  # and the telemetry hosts are refused unless the user turned it on
   ```
 
 - Credentials: either a pre-seeded OAuth namespace (see Credentials) or an API
@@ -676,6 +680,18 @@ model configuration "minimax_api/MiniMax-M3" is unavailable`, so the
   international services. `MinimaxCodeAgent::prepare_login` builds the two
   login commands with `--region`; the region-explicit login (M18) does not
   call it yet.
+- **Agent Harbor refuses `mcode`'s telemetry hosts.** `mcode` can report to
+  `data.hailuoai.com` (China) and `data.hailuo.ai` (global), and
+  `dataContribution.enabled: false` does not stop the connection in the
+  China-region TUI (§ Measured behaviour; the global TUI is unmeasured).
+  Third-party harness telemetry is blocked or opted out by default, and opting
+  out is not enough here. So every Agent Harbor launch of `mcode` (TUI, `exec`
+  and ACP) refuses connections to both hosts, in either region, and also when
+  request capture is off. _Proposed:_ the one exception is a user whose own
+  settings turn data contribution on. A setting that is missing or unreadable,
+  or that a workspace or repository sets, does not count. The setting Agent
+  Harbor seeds stays `false`. The refusal must not fail a turn. Not built yet
+  (M17).
 - Headless runs fail (interaction error) on a pending `ask_user` or permission
   request instead of waiting; AH automation must answer through the TUI or ACP.
 - A run's outcome comes from its lifecycle events, not its exit status,

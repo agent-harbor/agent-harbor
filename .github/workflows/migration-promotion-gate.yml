@@ -42,6 +42,7 @@ concurrency:
 
 jobs:
   migration-promotion-gate:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: migration-promotion-gate
     # Runner-mode switch, inline form (metacraft-dev-guidelines
     # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"):

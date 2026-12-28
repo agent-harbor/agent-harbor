@@ -8,9 +8,8 @@
 # `notarytool`. Shared by release.yml's `build-macos` and
 # fleet-pin-sign-macos.yml (specs/Packaging.md § Code Signing and
 # Notarization, PKG-AREQ9 item 3), so that both jobs prepare the credentials
-# the same way. The steps are release.yml's, moved here unchanged; the
-# locations are inputs because the release keeps its historical ones and the
-# fleet job keeps everything under RUNNER_TEMP (PKG-AREQ7 item 2).
+# the same way. The locations are inputs; both jobs keep everything under
+# RUNNER_TEMP (PKG-AREQ7 item 2).
 #
 # Pair it with ./.github/actions/macos-signing-cleanup in an `if: always()`
 # step, given the same locations, so nothing outlives the job.
@@ -50,7 +49,7 @@ inputs:
     required: false
     default: 'false'
   notary-api-key:
-    description: 'Base64 App Store Connect API key (NOTARY_API_KEY)'
+    description: 'Base64 App Store Connect API key (NOTARY_API_KEY); empty writes no key file'
     required: false
     default: ''
   notary-key-path:
@@ -96,6 +95,7 @@ runs:
         CERTIFICATE_PWD: ${{ inputs.certificate-password }}
         CERT_DIR_INPUT: ${{ inputs.cert-dir }}
       run: |
+        umask 077
         CERT_DIR="${CERT_DIR_INPUT:-${RUNNER_TEMP:-/tmp}/codesign}"
         mkdir -p "$CERT_DIR"
         KEYCHAIN_PATH="$CERT_DIR/app-signing.keychain-db"
@@ -202,11 +202,10 @@ runs:
         echo "PEM certificate extracted to $CERT_DIR/"
         echo "Imported signing identity: $SIGNING_IDENTITY"
 
-    # Provisioning profiles. The release places them in the Xcode 16+ standard
-    # directory (the legacy ~/Library/MobileDevice/Provisioning Profiles/ is
-    # deprecated) and skips a profile whose secret is not configured, which
-    # builds without an embedded profile (development mode). The fleet job
-    # requires both (PKG-AREQ9 item 3).
+    # Provisioning profiles, by default in the Xcode 16+ standard directory
+    # (the legacy ~/Library/MobileDevice/Provisioning Profiles/ is
+    # deprecated). The release skips a profile whose secret is not configured;
+    # the fleet job requires both (PKG-AREQ9 item 3).
     - name: Install Provisioning Profiles
       id: profiles
       shell: bash
@@ -248,6 +247,7 @@ runs:
     # requiring an Apple ID password or interactive login.
     - name: Prepare Notarization Key
       id: notary
+      if: ${{ inputs.notary-api-key != '' }}
       shell: bash
       env:
         API_KEY: ${{ inputs.notary-api-key }}

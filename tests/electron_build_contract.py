@@ -125,6 +125,9 @@ def check_workflow(root: Path) -> None:
             f"{WORKFLOW}: push must trigger on electron-build/* tags only, got {push}")
     inputs = (triggers.get("workflow_dispatch") or {}).get("inputs", {})
     require({"version", "revision"} <= set(inputs), f"{WORKFLOW}: dispatch needs the version and revision inputs")
+    credential = re.search(r"\w*ATTIC\w*", text)
+    require(credential is None,
+            f"{WORKFLOW}: names the cache setting {credential.group(0) if credential else ''}; the build job holds none")
     jobs = wf.get("jobs", {})
     require(len(jobs) >= 1, f"{WORKFLOW}: no jobs")
     for name, job in jobs.items():
@@ -139,10 +142,12 @@ def check_workflow(root: Path) -> None:
         for step in job.get("steps", []):
             require("continue-on-error" not in step, f"{WORKFLOW}: step {step.get('name')} must not continue on error")
         joined = "\n".join(runs)
-        phases = ("check-disk", "all", "publish", "cache", "record")
+        phases = ("check-disk", "all", "publish", "record")
         order = [joined.find(f"electron/build.py {phase}") for phase in phases]
         require(all(i >= 0 for i in order) and order == sorted(order),
                 f"{WORKFLOW}: job {name} must run electron/build.py {', '.join(phases)} in that order")
+        # The upload to the Nix cache comes back through a protected environment (AHE-M2).
+        require("electron/build.py cache" not in joined, f"{WORKFLOW}: job {name} must not push to the Nix cache")
         guard = re.search(r'git merge-base --is-ancestor "\$REVISION" "origin/\$branch"', joined)
         require(guard is not None and "for branch in agents dev" in joined and guard.start() < order[0],
                 f"{WORKFLOW}: job {name} must refuse a revision that is on neither agents nor dev before it builds")
@@ -728,7 +733,11 @@ MUTATIONS: dict[str, tuple[str, str, str]] = {
                                              'capture([os.environ.get("NIX_STORE", "nix-store"), "--print-fixed-path"'),
     "workflow-no-revision-guard": (WORKFLOW, '            if git merge-base --is-ancestor "$REVISION" "origin/$branch"; then',
                                    "            if true; then"),
-    "workflow-skips-cache": (WORKFLOW, "electron/build.py cache", "electron/build.py plan"),
+    "workflow-pushes-to-cache": (WORKFLOW, "      - name: Write the archive record\n",
+                                 "      - name: Cache\n        run: python3 electron/build.py cache --root x\n\n"
+                                 "      - name: Write the archive record\n"),
+    "workflow-holds-cache-token": (WORKFLOW, "      PLATFORM: darwin-arm64\n",
+                                   "      PLATFORM: darwin-arm64\n      ATTIC_TOKEN: ${{ secrets.ELECTRON_ATTIC_TOKEN }}\n"),
 }
 
 

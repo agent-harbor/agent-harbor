@@ -1,0 +1,80 @@
+#+TITLE: run-test-suite.sh starts the target pruner even when AH_CARGO_TARGET_LRU=0
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: =agents= at =715daf468df5=, read from the source; not reproduced at run time
+  :area: =scripts/run-test-suite.sh= (=cargo_target_prune=), =scripts/prune-cargo-target-units.sh= (=--suite-start=, =--suite-end=, =--no-prune=), =nix/devshell.nix=, specs/Cargo-Target-Lifetime.md
+  :END:
+
+* Observed
+
+  - =nix/devshell.nix= (lines 933–935) starts
+    =scripts/sweep-cargo-target-lru.sh= and
+    =scripts/prune-cargo-target-units.sh= only when
+    =AH_CARGO_TARGET_LRU= is not =0=. With =AH_CARGO_TARGET_LRU=0= the dev
+    shell starts neither.
+  - =scripts/run-test-suite.sh= still starts
+    =scripts/prune-cargo-target-units.sh= around every suite
+    (=cargo_target_prune start=, line 369, and =cargo_target_prune end=,
+    line 478) with =AH_CARGO_TARGET_LRU=0=. The setting only adds
+    =--no-prune= (line 353). The only guard that skips the call is the one
+    at line 346: the target dir's parent must be named =cargo-target=.
+  - This is the documented behaviour. The comment above
+    =cargo_target_prune= (lines 321–323) says the use-stamp and the record
+    are written even when pruning is off, so that sessions which do prune
+    still see this suite.
+  - A reader who takes =AH_CARGO_TARGET_LRU=0= as the opt-out the dev
+    shell's comment calls it ("=AH_CARGO_TARGET_LRU=0= opts out",
+    =nix/devshell.nix= line 920) expects no pruner process at all. For a
+    test run, the pruner still starts.
+
+* What the source shows about =--no-prune=
+
+  Read at =715daf468df5=, not measured:
+
+  - With =--suite-start= or =--suite-end= and =--no-prune=,
+    =prune-cargo-target-units.sh= writes the use-stamp or the record and
+    exits at line 524 (=((no_prune)) && exit 0=). That is before the
+    holder scan, which reads the cwd, exe, fds, maps, environment and
+    argv of every process (the header comment at line 128;
+    =ah_holders_unavailable= and the scan from line 584 on).
+  - Before that exit, the only process state it reads is the owner's
+    start identity: field 22 of =/proc/<owner-pid>/stat=, through
+    =start_time_of= / =ah_process_start_identity=, for the owner pid the
+    wrapper passes (=--owner-pid=$$=), or =$PPID=.
+
+* Questions
+
+  1. Is it guaranteed, and not only true of today's code path, that
+     =--no-prune= never reads another process's environment, argv, fds or
+     maps? The holder scan reads all of them. A suite run with pruning
+     off should not need to read any other process's state, and a test
+     that runs the pruner with =--no-prune= and fails if it opens
+     =/proc/<pid>/environ= or =/proc/<pid>/cmdline= of any pid but its
+     owner's would make that a guarantee.
+  2. Should one switch turn the whole thing off: no pruner process,
+     neither from the dev shell nor from the test wrapper? Today
+     =AH_CARGO_TARGET_LRU=0= means "start nothing" in one place and
+     "write stamps, don't prune" in the other. If the stamps must stay
+     (other sessions' pruning depends on them), the comment at
+     =nix/devshell.nix= line 920 and the documentation of the variable
+     should say that the test wrapper still starts the pruner, in its
+     stamp-only mode.
+
+* Expected
+
+  - One documented meaning of =AH_CARGO_TARGET_LRU=0= across the dev
+    shell and the test wrapper. docs/contributors/Cargo-Target-Disk-Policy.md
+    (line 346) documents it only as skipping the dev shell's launch, and
+    says nothing about the test wrapper. specs/Cargo-Target-Lifetime.md
+    does not name it.
+  - The stamp-only mode (=--no-prune=) is pinned by a test to reading no
+    process state but its owner's start identity.
+
+* Related
+
+  - [[file:2026-11-24-the-cargo-target-lru-sweep-never-evicts-because-an-inherited-cargo-target-dir-counts-as-a-hold.org]]
+  - [[file:2026-11-29-a-running-suites-unit-first-built-outside-the-wrapper-can-be-pruned-before-its-test-binary-starts-which-ctl-areq3-forbids.org]]
+  - [[file:2026-11-13-tests-kill-processes-by-command-line-pattern.org]]

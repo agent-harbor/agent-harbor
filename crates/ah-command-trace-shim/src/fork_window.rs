@@ -62,6 +62,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 /// stale value from an ancestor never matches `getpid()`.
 static FORKED_CHILD_PID: AtomicU32 = AtomicU32::new(0);
 
+/// Recorded in place of the pid by a child that may not ask for it
+/// ([`crate::silence`]); no process has it.
+const SILENT_CHILD: u32 = u32::MAX;
+
 /// Whether the process that forked this one had more than one thread. Only
 /// meaningful while [`in_forked_child`] holds.
 static FORKED_FROM_THREADED: AtomicBool = AtomicBool::new(false);
@@ -79,8 +83,12 @@ fn current_thread() -> usize {
 /// Record, in the child of a `fork` the shim's hook made, that this process
 /// is that child, and whether its parent was multithreaded when it forked.
 pub(crate) fn note_forked_child(parent_was_threaded: bool) {
-    // SAFETY: getpid has no preconditions.
-    let me = unsafe { libc::getpid() } as u32;
+    let me = if crate::silence::is_silent() {
+        SILENT_CHILD
+    } else {
+        // SAFETY: getpid has no preconditions.
+        unsafe { libc::getpid() as u32 }
+    };
     FORKED_FROM_THREADED.store(parent_was_threaded, Ordering::Relaxed);
     FORKING_THREAD.store(current_thread(), Ordering::Relaxed);
     FORKED_CHILD_PID.store(me, Ordering::Relaxed);
@@ -134,9 +142,13 @@ pub(crate) fn process_is_multithreaded() -> bool {
 }
 
 /// The thread count from `/proc/self/stat` (proc(5): field 20,
-/// `num_threads`), or `None` when it cannot be read.
+/// `num_threads`), or `None` when it cannot be read, or may not be
+/// ([`crate::silence`]).
 #[cfg(target_os = "linux")]
 fn linux_thread_count() -> Option<u64> {
+    if crate::silence::is_silent() {
+        return None;
+    }
     let mut buffer = [0u8; 1024];
     // SAFETY: open/read into a stack buffer of the stated size; the
     // descriptor is closed with the system call itself, not the C library's
@@ -171,8 +183,16 @@ fn linux_thread_count() -> Option<u64> {
 /// on the hook paths, which is correct for every single-threaded process.
 pub(crate) fn in_forked_child() -> bool {
     let recorded = FORKED_CHILD_PID.load(Ordering::Relaxed);
+    if recorded == 0 {
+        return false;
+    }
+    // A silent process may not ask for its pid. The record is its own, or its
+    // parent's if it was forked past the hook: a forked child either way.
+    if crate::silence::is_silent() {
+        return true;
+    }
     // SAFETY: getpid has no preconditions.
-    recorded != 0 && recorded == unsafe { libc::getpid() } as u32
+    recorded == unsafe { libc::getpid() } as u32
 }
 
 /// The longest variable name read here; the names are the shim's own, all

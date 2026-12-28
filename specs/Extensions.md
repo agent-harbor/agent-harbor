@@ -1225,12 +1225,12 @@ At launch the translator materializes the effective Extension set into each
 agent's native surfaces, hooking the existing `<agent>-setup` bootstrap
 and `ah-lib`/`.agents` delivery:
 
-| Piece      | Claude Code                                                                                | Cursor             | Goose                     | Codex                            |
-| ---------- | ------------------------------------------------------------------------------------------ | ------------------ | ------------------------- | -------------------------------- |
-| Skill      | `.claude/skills/<name>/SKILL.md`                                                           | `.cursor/skills/…` | (unverified)              | `.agents/skills/<name>/SKILL.md` |
-| MCP        | the session's own `--mcp-config` (a `.mcp.json` entry on a remote executor or a role root) | `.cursor/mcp.json` | `--with-remote-extension` | `config.toml`                    |
-| Plugin     | plugin install                                                                             | extension          | `--with-extension`        | —                                |
-| Credential | env/keychain per `inject_as`                                                               | env/keychain       | env/keychain              | env/keychain                     |
+| Piece      | Claude Code                                                                                | Cursor                                                                                                                                                                        | Goose                     | Codex                            |
+| ---------- | ------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- | -------------------------------- |
+| Skill      | `.claude/skills/<name>/SKILL.md`                                                           | the launch's delivery (`~/.cursor/skills/…` of a session-owned home; `.cursor/skills/…` on a remote executor or a role root)                                                  | (unverified)              | `.agents/skills/<name>/SKILL.md` |
+| MCP        | the session's own `--mcp-config` (a `.mcp.json` entry on a remote executor or a role root) | the launch's delivery (`~/.cursor/mcp.json` of a session-owned home, else a new workspace `.cursor/mcp.json`; a `.cursor/mcp.json` entry on a remote executor or a role root) | `--with-remote-extension` | `config.toml`                    |
+| Plugin     | plugin install                                                                             | extension                                                                                                                                                                     | `--with-extension`        | —                                |
+| Credential | env/keychain per `inject_as`                                                               | env/keychain                                                                                                                                                                  | env/keychain              | env/keychain                     |
 
 **Claude Code's MCP servers are not written into the workspace.** A local or
 REST launch of Claude Code delivers an Extension's MCP servers through the
@@ -1246,6 +1246,12 @@ this is `TranslationOutcome::mcp_delivery` (`McpDelivery::SessionLaunchConfig`,
 chosen per agent by `launch_mcp_delivery`); `materialize` and `teardown` touch the
 native MCP file only for `McpDelivery::NativeFile`.
 
+**The Cursor launchers' skills and MCP servers are not written by the
+translator in a local launch**. The launch hands them to Shared
+Agent Configuration delivery (`TranslationOutcome::for_local_launch`,
+`SkillDelivery::LaunchConfig`), which places them under its rules and never
+over an existing file.
+
 Beyond the four columns above (facets re-checked against the configuration
 survey of 2026-12-04, `docs/research/Agent-Configuration-Survey-2026-12/`, in
 Shared Agent Configuration milestone SAC-M0): Gemini CLI, Copilot CLI and Amp
@@ -1258,7 +1264,11 @@ Muse, OpenCode, Qwen Code, Grok Build, ZCode, MiniMax Code and Antigravity can
 host skills, but Agent Harbor writes none for them yet, so their skill facet is
 _unverified_, as are the MCP facets of Copilot CLI (its launch flag is not in
 the current command reference), OpenCode, Qwen Code, Grok Build, ZCode and
-MiniMax Code. The authoritative records of skills and MCP servers are the
+MiniMax Code. The Antigravity GUI's MCP facet is _unsupported_
+(`no-session-private-location`): its MCP servers are read from the
+user's own `~/.gemini/config/mcp_config.json`, and the Antigravity GUI
+launcher writes nothing in the user's own `~/.gemini`, so an Extension's
+server is reported and nothing is materialized. The authoritative records of skills and MCP servers are the
 `skills` and `mcp-servers` entries of the
 [Agent Capability Model's configuration facet](Agent-Capability-Model.md#configuration-facet)
 (`crates/ah-scenario-format/src/agent_question/config_facet_records.rs`),

@@ -63,3 +63,24 @@
   exists on the server side for =PUT /api/v1/extensions/defaults= at team
   scope without an active team
   (=issues/2026-12-20-put-extensions-defaults-at-team-scope-without-an-active-team-writes-a-team-fragment-no-request-reads.org=).
+
+* Update 2026-12-26
+
+  Still present at agents @ 45edf6e70f, read from source, not run; the
+  lines the 2026-12-20 entry cites are unchanged. What the record does not
+  yet say:
+
+  - The write site is the =NewConfigFragment= in =apply_sets= whose
+    =scope_key= is =String::new()=
+    (=crates/ah-cli/src/extensions/options.rs:192=).
+  - Because =show_resolved= reads the same empty key, the command's own
+    display agrees with the write: after =--set k=v --scope workspace=,
+    =ah extensions options NAME= reports =k= from the workspace scope
+    (unless a higher scope or =--with= sets it), while the client's DB
+    workspace layer (=crates/ah-cli/src/workspace_db_layer.rs=, which lists
+    the workspace-scope fragments of the workspace's =ws_<ULID>=;
+    =specs/Configuration.md= § Database layers) never reads it. The
+    command's display is therefore no check for this defect; the
+    =--explain= check in "Suggested direction" is. As every workspace
+    shares the empty key, a value set in one workspace also appears in the
+    display of another.

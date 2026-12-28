@@ -149,8 +149,8 @@ Claude Code, Codex CLI, Gemini CLI, Grok Build, Muse Code and OpenCode
 (measured), and Qwen Code, Copilot CLI, Cursor CLI and Goose (documented).
 Amp and Antigravity CLI are `unverified` (measured: no deny observed, no
 hook fired), MiniMax Code is `unverified` (its hooks did not fire), ZCode is
-`unsupported` (`no-session-private-location`), and the Cursor and
-Antigravity GUI launchers are measured on macOS (SAC-M9); their hooks are
+`unsupported` (`no-session-private-location`), and the GUI launchers are
+`unverified` (SAC-M9 measured only their commands and rules); their hooks are
 reported with the facet's reason and not registered.
 
 ### Session-private registration

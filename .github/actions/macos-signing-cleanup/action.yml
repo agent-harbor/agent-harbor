@@ -45,6 +45,12 @@ runs:
         CERT_DIR="${CERT_DIR_INPUT:-${RUNNER_TEMP:-/tmp}/codesign}"
         PROFILE_DIR="$(expand_home "$PROFILE_DIR_INPUT")"
         KEY_PATH="$(expand_home "$NOTARY_KEY_PATH_INPUT")"
+        # Also takes the keychain off the user's search list, which deleting
+        # its file would not.
+        KEYCHAIN="$CERT_DIR/app-signing.keychain-db"
+        if [[ -f "$KEYCHAIN" ]]; then
+          /usr/bin/security delete-keychain "$KEYCHAIN" || true
+        fi
         rm -rf "${CERT_DIR:?}" || true
         rm -f "${KEY_PATH:?}" || true
         # Remove provisioning profiles (may not exist if secrets weren't configured)

@@ -84,7 +84,7 @@ EXPECTED_CALLERS = {
     "nix-ci.yml": 4,
     "packer-images.yml": 2,
     "publish-release.yml": 1,
-    "release.yml": 6,
+    "release.yml": 7,
     "reusable-deploy-site.yml": 1,
     "sandbox-mutants.yml": 1,
     "sdk-release.yml": 1,
@@ -312,6 +312,18 @@ DEPRECATED_WORKFLOW_MARKERS = (
 FORBIDDEN_SETUP_WRITE_INPUTS = (
     "attic-cache",
     "attic-endpoint",
+)
+
+
+# The one condition the package job of nix-ci.yml carries, compared character
+# for character.
+SAME_REPOSITORY = (
+    "github.event_name != 'pull_request' || "
+    "github.event.pull_request.head.repo.full_name == github.repository"
+)
+PACKAGE_JOB_HEADER = f"  build-package:\n    if: {SAME_REPOSITORY}\n    strategy:\n"
+PACKAGE_JOB_CONDITION_REFUSAL = (
+    "nix-ci.yml build-package must carry exactly the same-repository condition"
 )
 
 
@@ -576,8 +588,8 @@ def validate(workflows: dict[str, str], helper_text: str) -> int:
     # numbers are independent transcriptions of the same reviewed inventory, so
     # a typo in one of them cannot hide behind the other.
     require(
-        total_calls == 60,
-        f"expected 60 active setup-nix calls, found {total_calls}; update the "
+        total_calls == 61,
+        f"expected 61 active setup-nix calls, found {total_calls}; update the "
         f"literal in {CONTRACT_FILE} and EXPECTED_SETUP_CALLS in {TOTAL_SIBLING}",
     )
 
@@ -645,13 +657,20 @@ def validate(workflows: dict[str, str], helper_text: str) -> int:
             f"{attribute!r} for aarch64-darwin exactly once, inside the darwin "
             f"guard: {line.strip()!r}",
         )
+    # The job holds the cache's write token. It runs for a pull request only
+    # when the pull request's branch is in this repository, and for every other
+    # event. The key that follows is part of the comparison, so that a condition
+    # continued on the next line is refused too.
     package_job = job_block(nix_ci, "build-package", "nix-ci.yml")
+    conditions = [
+        line
+        for line in package_job.splitlines()
+        if re.match(r"""    ["']?if["']?\s*:""", line)
+    ]
     require(
-        not any(
-            line.startswith("    if:") for line in package_job.splitlines()
-        ),
-        "nix-ci.yml build-package must run on pull requests and the merge queue "
-        "(no job-level if), or nothing publishes the macOS release closure",
+        conditions == [f"    if: {SAME_REPOSITORY}"]
+        and package_job.startswith(PACKAGE_JOB_HEADER),
+        f"{PACKAGE_JOB_CONDITION_REFUSAL}, found {conditions!r}",
     )
 
     installable = 'MAIN_PKG=".#packages.${{ matrix.system }}.agent-harbor"'
@@ -841,10 +860,15 @@ def validate(workflows: dict[str, str], helper_text: str) -> int:
     return total_calls
 
 
-def expect_rejected(workflows: dict[str, str], helper_text: str, label: str) -> None:
+def expect_rejected(
+    workflows: dict[str, str], helper_text: str, label: str, reason: str = ""
+) -> None:
+    """With `reason`, a refusal whose message does not contain it is no proof."""
     try:
         validate(workflows, helper_text)
-    except ContractError:
+    except ContractError as error:
+        if reason not in str(error):
+            raise AssertionError(f"{label} was refused for another reason: {error}")
         return
     raise AssertionError(f"hostile mutation was accepted: {label}")
 
@@ -1299,16 +1323,40 @@ def source_mutation_tests(workflows: dict[str, str], helper_text: str) -> int:
         expect_rejected(mutated, helper_text, f"publish darwin {attribute} unguarded")
         mutations += 1
 
-    package_job_header = "  build-package:\n    strategy:"
-    require(package_job_header in nix_ci, "mutation fixture missed build-package")
-    mutated = copy.deepcopy(workflows)
-    mutated["nix-ci.yml"] = nix_ci.replace(
-        package_job_header,
-        "  build-package:\n    if: github.event_name == 'push'\n    strategy:",
-        1,
+    # The one condition of the package job: changed, missing or extended, it is
+    # refused, and for this reason.
+    require(
+        nix_ci.count(PACKAGE_JOB_HEADER) == 1, "mutation fixture missed build-package"
     )
-    expect_rejected(mutated, helper_text, "publish the release closure only on push")
-    mutations += 1
+    head, tail = "  build-package:\n", "    strategy:\n"
+    for label, condition in (
+        ("publish the release closure only on push", "    if: github.event_name == 'push'\n"),
+        (
+            "admit pull requests by the owner of their repository",
+            "    if: github.event_name != 'pull_request' || github.event.pull_request"
+            ".head.repo.owner.login == github.repository_owner\n",
+        ),
+        ("remove the package job's condition", ""),
+        ("let every pull request in", f"    if: {SAME_REPOSITORY} || true\n"),
+        (
+            "narrow the package job's condition",
+            f"    if: ({SAME_REPOSITORY}) && (github.run_attempt == '1')\n",
+        ),
+        (
+            "continue the package job's condition on the next line",
+            f"    if: {SAME_REPOSITORY}\n      || true\n",
+        ),
+        (
+            "give the package job a second, quoted condition",
+            f'    if: {SAME_REPOSITORY}\n    "if": always()\n',
+        ),
+    ):
+        mutated = copy.deepcopy(workflows)
+        mutated["nix-ci.yml"] = nix_ci.replace(
+            PACKAGE_JOB_HEADER, head + condition + tail, 1
+        )
+        expect_rejected(mutated, helper_text, label, PACKAGE_JOB_CONDITION_REFUSAL)
+        mutations += 1
     return mutations
 
 

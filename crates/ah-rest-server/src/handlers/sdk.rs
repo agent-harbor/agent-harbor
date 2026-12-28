@@ -1239,6 +1239,15 @@ async fn admit_sub_session(
             agent.agent.software.cli_arg()
         )));
     }
+    // A placed sub-session is given a copy of the task's sandbox and runs on
+    // an executor whose launch carries none of it (`hosted_placement`).
+    if hosted {
+        crate::hosted_placement::refuse_restrictions_a_placed_launch_drops(
+            template.and_then(|session| session.sandbox.as_ref()),
+            crate::hosted_placement::PLACED_COPY_INSTEAD,
+        )
+        .map_err(ServerError::BadRequest)?;
+    }
     let session_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now();
     let workspace_path = match inherited.as_ref() {
@@ -6420,6 +6429,99 @@ mod tests {
             before,
             "a refused execution session must record no session row and no launch parameters"
         );
+    }
+
+    /// A hosted deployment places a sub-session on the organization's own
+    /// executor, given a copy of its task's sandbox; that launch carries none
+    /// of it, so a task whose sandbox asks for a restriction it drops spawns
+    /// no sub-session there, and the refusal names the key. A task whose
+    /// sandbox holds only the server's own defaults is accepted.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_hosted_sub_session_is_refused_a_restriction_its_launch_drops() {
+        for (index, (sandbox, key)) in [
+            (
+                serde_json::json!({"blacklist-paths": ["/srv/hidden"]}),
+                Some("sandbox.blacklist-paths"),
+            ),
+            (
+                serde_json::json!({"read-only-workspace": true}),
+                Some("sandbox.read-only-workspace"),
+            ),
+            (
+                serde_json::json!({"mode": "dynamic", "allow-network": false}),
+                None,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let task_id = format!("sdk-hosted-placed-sandbox-{index}");
+            let (mut state, tenant) = structured_result_fixture(&task_id).await;
+            let first = create_sub_session(
+                &state,
+                &tenant,
+                &task_id,
+                spawn_request(None, "the task's first session"),
+            )
+            .await
+            .expect("the task's first session, on this server");
+            let mut recorded = state
+                .session_store
+                .get_session(&first.id)
+                .await
+                .expect("read")
+                .expect("the first session");
+            recorded.session.sandbox = Some(serde_json::from_value(sandbox).expect("a sandbox"));
+            state
+                .session_store
+                .update_session(&first.id, &recorded)
+                .await
+                .expect("record the task's sandbox");
+            // On this server, which carries the sandbox, a sub-session given
+            // a copy of it is not refused for it.
+            if let Err(error) = create_sub_session(
+                &state,
+                &tenant,
+                &task_id,
+                spawn_request(None, "a sub-session on this server"),
+            )
+            .await
+            {
+                assert!(
+                    !error.to_string().contains("enrolled executor: the executor's launch"),
+                    "on this server: {error:?}"
+                );
+            }
+            state.config.deployment_mode = DeploymentMode::MultiTenant;
+            state.config.platform.enabled = true;
+            state.config.platform.byo_executor_enabled = true;
+            let outcome = create_sub_session(
+                &state,
+                &tenant,
+                &task_id,
+                spawn_request(None, "a placed sub-session"),
+            )
+            .await;
+            match key {
+                Some(key) => {
+                    let refused = outcome.expect_err(key);
+                    assert!(
+                        matches!(&refused, ServerError::BadRequest(text)
+                            if text.starts_with(key) && text.contains("enrolled executor")),
+                        "{refused:?}"
+                    );
+                }
+                None => {
+                    if let Err(error) = outcome {
+                        assert!(
+                            !error.to_string().contains("enrolled executor: the executor's launch"),
+                            "{error:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// A sub-session may ask for a workspace of its own, and a continuation may

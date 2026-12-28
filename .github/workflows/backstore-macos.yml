@@ -24,6 +24,7 @@ concurrency:
 
 jobs:
   test-backstore-macos:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, nix-darwin, aarch64-darwin]
 
     steps:

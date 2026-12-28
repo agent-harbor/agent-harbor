@@ -389,7 +389,8 @@ impl AgentExecutor for AcpAgent {
         let mut cmd = Command::new(current_exe);
         cmd.arg("tui").arg("acp-client");
         if let Some(prompt) = &config.prompt {
-            cmd.arg("--prompt").arg(prompt);
+            // One `--prompt=<text>` argument: the prompt is passed on as text.
+            cmd.arg(format!("--prompt={prompt}"));
         }
         if let Some(model) = &config.model {
             cmd.arg("--model").arg(model);

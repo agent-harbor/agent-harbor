@@ -1661,8 +1661,8 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
 /// private socket directory, for the launcher's `--prompt-file`.
 ///
 /// Only for direct launchers (`ah claude`, `ah codex`, …), which all accept
-/// `--prompt-file` and prefer it to a positional prompt; any other agent type
-/// keeps the positional prompt it has always had.
+/// `--prompt-file` and prefer it to `--prompt`; any other agent type keeps
+/// its `--prompt`.
 ///
 /// The directory is checked with [`ensure_private_dir`]; the file is created
 /// fresh (`O_EXCL`, never following a symlink) with mode `0600`, after

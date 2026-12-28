@@ -13,7 +13,8 @@ use crate::passthrough::{EnvBuffers, PassthroughConfig, RewriteBuffers, SudoInte
 use crate::signal_safe::{self, ChildTable, FrameWriteError, PendingEnds};
 use ah_command_trace_client::{ClientConfig, CommandTraceClient};
 use ah_command_trace_proto::{
-    CommandChunk, CommandEnd, CommandStart, UNATTRIBUTED_COMMAND_ID, command_id_for_pid,
+    CommandChunk, CommandEnd, CommandStart, REPORTS_END_SECCOMP_FILTER, ReportsEnd,
+    UNATTRIBUTED_COMMAND_ID, command_id_for_pid,
 };
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, OsString, c_void};
@@ -167,7 +168,8 @@ const RECORDER_FD_FLOOR: i32 = 1000;
 /// them, which close a socket while the thread that started them still holds
 /// the loader lock.
 fn forget_client_in(first: i32, last: i32) {
-    if !client_touched() {
+    // A silent process never uses its connection again.
+    if crate::silence::is_silent() || !client_touched() {
         return;
     }
     let me = signal_safe::getpid();
@@ -194,6 +196,9 @@ fn forget_client_in(first: i32, last: i32) {
 /// thread's flag and slot alike).
 #[cfg(target_os = "linux")]
 fn in_connection_owning_process() -> bool {
+    if crate::silence::is_silent() {
+        return false;
+    }
     if !client_touched() {
         return true;
     }
@@ -295,6 +300,9 @@ fn with_client<F>(f: F)
 where
     F: FnOnce(&mut CommandTraceClient<ShimIO>),
 {
+    if crate::silence::is_silent() {
+        return;
+    }
     // Recursion guard. Inner writes go through libc::write which is
     // hooked; without this every trace event would recurse infinitely.
     let _trace_guard = match TraceGuard::try_enter() {
@@ -474,6 +482,9 @@ fn drain_pending_ends(tc: &mut ThreadClient, me: u32) {
 /// reads the environment. `f` gets the calling process's pid too.
 /// @spec specs/Command-Execution-Tracing.md § "9. Signal-context safety"
 fn with_client_signal_safe(f: impl FnOnce(&mut ThreadClient, u32)) {
+    if crate::silence::is_silent() {
+        return;
+    }
     // Never the first access to `CLIENT` on this thread (it would register
     // the slot's destructor, which allocates).
     if !client_touched() {
@@ -590,6 +601,9 @@ pub fn send_command_start(
 
 /// Send a CommandChunk message for output captured on `fd`.
 pub fn send_command_chunk(fd: i32, data: &[u8]) {
+    if crate::silence::is_silent() {
+        return;
+    }
     let Some(stream_type) = lookup_fd_stream(fd) else {
         return;
     };
@@ -673,6 +687,10 @@ pub fn send_command_end(pid: libc::pid_t, status: libc::c_int) {
 /// holder on its own thread, and a blocking `lock` would never return there.
 /// @spec specs/Command-Execution-Tracing.md § "9. Signal-context safety"
 fn lock_shim_state_for_update() -> Option<std::sync::MutexGuard<'static, ShimState>> {
+    // Nothing is traced any more, so the map need not be kept.
+    if crate::silence::is_silent() {
+        return None;
+    }
     let state = crate::core::get_or_initialize_shim_state()?;
     let patient =
         !(IN_TRACE.try_with(|c| c.get()).unwrap_or(true) || crate::fork_window::in_fork_window());
@@ -931,7 +949,17 @@ fn lock_for_fork<T>(mutex: &Mutex<T>, patient: bool) -> Option<std::sync::MutexG
 /// connecting (see [`my_fork`]). `None` when the shim is not Ready or the
 /// recorder cannot be reached; the child then reports nothing itself.
 fn connection_for_forked_child() -> Option<CommandTraceClient<ShimIO>> {
+    if crate::silence::is_silent() {
+        return None;
+    }
     let _guard = TraceGuard::try_enter()?;
+    bounded_connection()
+}
+
+/// A recorder connection of the caller's own, apart from [`CLIENT`], whose
+/// handshake and writes wait at most [`FORKED_CHILD_CONNECTION_TIMEOUT`]. The
+/// caller holds a [`TraceGuard`] for as long as it uses it.
+fn bounded_connection() -> Option<CommandTraceClient<ShimIO>> {
     // No lock: another thread's `fork` holds the state mutex for as long as
     // its `fork` takes, which on a loaded host outlasts any bounded wait, and
     // a child without this connection cannot report its exec.
@@ -948,7 +976,7 @@ fn connection_for_forked_child() -> Option<CommandTraceClient<ShimIO>> {
     CommandTraceClient::connect(Path::new(socket_path), &config, make_shim_io()).ok()
 }
 
-/// How long the connection [`connection_for_forked_child`] opens may wait on
+/// How long the connection [`bounded_connection`] opens may wait on
 /// the recorder for its handshake, or for a write.
 const FORKED_CHILD_CONNECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -964,6 +992,9 @@ const FORKED_CHILD_CONNECTION_TIMEOUT: std::time::Duration = std::time::Duration
 /// `owner_pid` 0 counts as this process everywhere it is read, so it is left
 /// untouched rather than registered here.
 fn adopt_connection_in_forked_child(client: Option<CommandTraceClient<ShimIO>>) {
+    if crate::silence::is_silent() {
+        return;
+    }
     let me = unsafe { libc::getpid() } as u32;
     SELF_REPORTED_PID.store(me, Ordering::Relaxed);
     if client.is_none() && !client_touched() {
@@ -1007,7 +1038,7 @@ stackable_hooks::hook! {
         // Re-entry through another library's fork handlers must not wait on
         // the locks held here (`lock_shim_state_for_update`).
         let trace_guard = TraceGuard::try_enter();
-        let patient = trace_guard.is_some();
+        let patient = trace_guard.is_some() && !crate::silence::is_silent();
         let state_guard =
             crate::core::get_or_initialize_shim_state().and_then(|s| lock_for_fork(s, patient));
         let pid = stackable_hooks::call_next!();
@@ -1058,6 +1089,9 @@ unsafe fn emit_exec_command_start(
     exec_argv: *const *mut libc::c_char,
     exec_envp: *const *mut libc::c_char,
 ) {
+    if crate::silence::is_silent() {
+        return;
+    }
     let (executable, args, env, cwd) =
         unsafe { extract_command_info(exec_path, exec_argv, exec_envp) };
     // In exec context the *current* process is the child (post-fork),
@@ -1391,7 +1425,7 @@ stackable_hooks::hook! {
         let result = stackable_hooks::call_next!(pid, exec_path, file_actions, attrp, exec_argv, exec_envp);
 
         // If spawn was successful and we have a PID, send CommandStart
-        if result == 0 && !pid.is_null() {
+        if result == 0 && !pid.is_null() && !crate::silence::is_silent() {
 // Check if shim is ready (acquire and release lock immediately to avoid deadlock)
             let is_ready = if let Some(mutex) = crate::core::get_or_initialize_shim_state() {
                 if let Ok(guard) = mutex.lock() {
@@ -1520,7 +1554,7 @@ stackable_hooks::hook! {
         let result = stackable_hooks::call_next!(pid, exec_path, file_actions, attrp, exec_argv, exec_envp);
 
         // If spawn was successful and we have a PID, send CommandStart
-        if result == 0 && !pid.is_null() {
+        if result == 0 && !pid.is_null() && !crate::silence::is_silent() {
 // Check if shim is ready (acquire and release lock immediately to avoid deadlock)
             let is_ready = if let Some(mutex) = crate::core::get_or_initialize_shim_state() {
                 if let Ok(guard) = mutex.lock() {
@@ -1604,7 +1638,7 @@ stackable_hooks::hook! {
     unsafe fn writev(fd: libc::c_int, iov: *const libc::iovec, iovcnt: libc::c_int) -> libc::ssize_t => my_writev {
         let result = stackable_hooks::call_next!(fd, iov, iovcnt);
 
-        if result > 0 {
+        if result > 0 && !crate::silence::is_silent() {
              // Reconstruct written data from iov?
              // Or just iterate iov and append until we reach result size?
              let mut remaining = result as usize;
@@ -1748,7 +1782,7 @@ stackable_hooks::hook! {
     unsafe fn sendmsg(fd: libc::c_int, msg: *const libc::msghdr, flags: libc::c_int) -> libc::ssize_t => my_sendmsg {
         let result = stackable_hooks::call_next!(fd, msg, flags);
 
-        if result > 0 {
+        if result > 0 && !crate::silence::is_silent() {
              // Extract data from msg.msg_iov
              if !msg.is_null() {
                  let iov = (*msg).msg_iov;
@@ -1908,6 +1942,9 @@ stackable_hooks::hook! {
 /// locks or reads the environment.
 /// @spec specs/Command-Execution-Tracing.md § "9. Signal-context safety"
 fn process_wait_result(pid: libc::pid_t, status: libc::c_int) {
+    if crate::silence::is_silent() {
+        return;
+    }
     // Only actual terminations: a stopped child is still running and stays
     // tracked.
     if decode_terminal_status(status).is_none() {
@@ -2051,6 +2088,9 @@ stackable_hooks::hook! {
 /// From `exit`, which is not async-signal-safe: it may connect, like any
 /// ordinary event.
 fn send_self_command_end(exit_code: i32) {
+    if crate::silence::is_silent() {
+        return;
+    }
     // The end is about this process: `send_command_end` names it by its pid.
     let pid = unsafe { libc::getpid() };
     send_command_end(pid, exit_status(exit_code));
@@ -2065,6 +2105,9 @@ fn send_self_command_end(exit_code: i32) {
 /// by the child would hold a slot for good.
 /// @spec specs/Command-Execution-Tracing.md § "9. Signal-context safety"
 fn send_self_end_signal_safe(exit_code: libc::c_int) {
+    if crate::silence::is_silent() {
+        return;
+    }
     let _errno = signal_safe::ErrnoGuard::save();
     let pid = signal_safe::getpid();
     let Some((exit_code, signal)) = decode_terminal_status(exit_status(exit_code)) else {
@@ -2123,6 +2166,92 @@ stackable_hooks::hook! {
 
         // Continue with the real _exit
         stackable_hooks::call_next!(status)
+    }
+}
+
+// ── A seccomp filter installed by this process (Linux) ────────────────────
+
+/// Send what is queued and close this thread's recorder connection, while the
+/// process may still make the syscalls that takes. Left open, the connection
+/// would be closed by its thread-local destructor inside `exit`, under the
+/// filter. A child forked through the hook drops its copy of the parent's; any
+/// other child leaves it alone, since after `vfork` it is the parent's own.
+#[cfg(target_os = "linux")]
+fn release_connection_before_filter() {
+    let _errno = signal_safe::ErrnoGuard::save();
+    with_client_signal_safe(|tc, me| {
+        drain_pending_ends(tc, me);
+        if tc.owner_pid == me || crate::fork_window::in_forked_child() {
+            tc.client = None;
+        }
+    });
+}
+
+/// Go silent ahead of a filter, and tell the recorder so while the shim still
+/// may: the last thing a reader learns about this process from its own shim.
+/// Best effort; with no recorder in reach the filter is installed all the same.
+///
+/// The report goes over a connection of its own, not this thread's: in a child
+/// of `vfork` or of a raw `clone` that one is the parent's. It is opened first
+/// and written last, so that the report's timestamp is later than any report
+/// of another thread. The exception is the child of a multithreaded parent,
+/// which has one thread, must not connect, and holds the connection its parent
+/// opened for it (`fork_window`).
+#[cfg(target_os = "linux")]
+fn go_silent_before_filter() {
+    // Under an earlier filter nothing may be asked or sent any more.
+    if crate::silence::is_silent() {
+        crate::silence::begin();
+        return;
+    }
+    let _errno = signal_safe::ErrnoGuard::save();
+    let pid = signal_safe::getpid();
+    let mut report = ReportsEnd {
+        command_id: command_id_for_pid(pid),
+        pid,
+        // SAFETY: getppid has no preconditions.
+        ppid: unsafe { libc::getppid() } as u32,
+        executable: get_current_executable(),
+        cause: REPORTS_END_SECCOMP_FILTER,
+        timestamp_ns: 0,
+    };
+    if crate::fork_window::in_child_of_threaded_parent() {
+        with_client(|client| {
+            report.timestamp_ns = signal_safe::now_ns();
+            let _ = client.send_reports_end(report);
+        });
+        release_connection_before_filter();
+        crate::silence::begin();
+        return;
+    }
+    let connection = TraceGuard::try_enter().and_then(|_guard| bounded_connection());
+    release_connection_before_filter();
+    crate::silence::begin();
+    // The hooks its write and close go through are silent by now.
+    if let Some(mut client) = connection {
+        report.timestamp_ns = signal_safe::now_ns();
+        let _ = client.send_reports_end(report);
+    }
+}
+
+// `prctl(PR_SET_SECCOMP)` is the one place where the shim learns that a filter
+// is about to apply, and the last moment at which its own syscalls are safe.
+// The variadic arguments are taken and forwarded as the four `unsigned long`s
+// glibc reads (sysdeps/unix/sysv/linux/prctl.c).
+// @spec specs/Command-Execution-Tracing.md § "10. Images that run under a seccomp filter (Linux)"
+#[cfg(target_os = "linux")]
+stackable_hooks::hook! {
+    unsafe fn prctl(option: libc::c_int, arg2: libc::c_ulong, arg3: libc::c_ulong, arg4: libc::c_ulong, arg5: libc::c_ulong) -> libc::c_int => my_prctl {
+        if option != libc::PR_SET_SECCOMP {
+            return stackable_hooks::call_next!(option, arg2, arg3, arg4, arg5);
+        }
+        go_silent_before_filter();
+        let result = stackable_hooks::call_next!(option, arg2, arg3, arg4, arg5);
+        if result != 0 {
+            // No filter was installed: go on recording.
+            crate::silence::take_back();
+        }
+        result
     }
 }
 

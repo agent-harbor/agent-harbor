@@ -151,6 +151,7 @@ jobs:
   # catches recipe drift on every PR that touches the recipe.
   # --------------------------------------------------------------------------
   definition:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Image definition (no guest)
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 20
@@ -179,6 +180,7 @@ jobs:
   # The live half. Needs a self-hosted Apple-Silicon Mac with tart.
   # --------------------------------------------------------------------------
   live:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Live guest suites
     needs: definition
     runs-on: [self-hosted, macOS, aarch64-darwin]

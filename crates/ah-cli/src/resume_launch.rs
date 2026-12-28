@@ -10,7 +10,8 @@
 //! and the agent's own resume option after `--`: `ah <agent> … -- --resume
 //! <id>`. What counts as the prompt is not guessed from the text: the launch
 //! is walked with the `ah <agent>` command's own clap definition, so the
-//! positional `prompt` and `--prompt-file` are found where clap would find them
+//! positional `prompt`, `--prompt` and `--prompt-file` are found where clap
+//! would find them
 //! and an option's value that looks like a prompt is not mistaken for one.
 //!
 //! The agent's resume arguments are the recovery capability registry's
@@ -165,8 +166,11 @@ fn resume_args_with(
             if name == "no-record" {
                 recorded_seen = true;
             }
-            if argument.is_some_and(|argument| argument.get_id() == "prompt_file") {
-                // The launch's prompt, from a file: not submitted again.
+            if argument.is_some_and(|argument| {
+                argument.get_id() == "prompt_file" || argument.get_id() == "prompt_text"
+            }) {
+                // The launch's prompt, from a file or as `--prompt`: not
+                // submitted again.
             } else {
                 kept.extend_from_slice(&args[index..index + span]);
             }
@@ -402,6 +406,47 @@ mod tests {
         .unwrap();
         assert_eq!(
             joined,
+            argv(&["claude", "--no-record", "--", "--resume", ID])
+        );
+    }
+
+    /// A prompt passed as `--prompt`, in either spelling and whatever its
+    /// text, is the launch's prompt too: it is not submitted again.
+    #[test]
+    fn a_prompt_option_is_dropped_in_either_spelling() {
+        for prompt in ["fix the failing test", "--no-sandbox", "--"] {
+            let joined = resume_args(
+                &argv(&[
+                    "claude",
+                    "--no-record",
+                    &format!("--prompt={prompt}"),
+                    "--cwd",
+                    "/ws",
+                ]),
+                ID,
+            )
+            .unwrap();
+            assert_eq!(
+                joined,
+                argv(&[
+                    "claude",
+                    "--no-record",
+                    "--cwd",
+                    "/ws",
+                    "--",
+                    "--resume",
+                    ID
+                ]),
+                "prompt {prompt:?}"
+            );
+        }
+        let spaced = resume_args(
+            &argv(&["claude", "--no-record", "--prompt", "fix the failing test"]),
+            ID,
+        )
+        .unwrap();
+        assert_eq!(
+            spaced,
             argv(&["claude", "--no-record", "--", "--resume", ID])
         );
     }

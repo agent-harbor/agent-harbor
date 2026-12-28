@@ -845,6 +845,81 @@ pub async fn task_executor(
 /// durable payloads").
 pub const SDK_TOKEN_ENV: &str = "AH_SDK_TOKEN";
 
+/// The first sandbox restriction `sandbox` asks for that a session placed on
+/// an enrolled executor would run without, by its key.
+///
+/// The executor launches a placed session from `ExecuteAgent` or
+/// `ResumeAgent`, neither of which carries a sandbox, and runs the agent with
+/// only the executor's own isolation (a guest VM per session only where the
+/// executor is configured to run sessions in guests). The table holds the
+/// keys that a person names as a restriction: hidden paths, read-only paths,
+/// a read-only workspace, the static posture, overlays (writes that do not
+/// reach the host), an executable-mapping restriction (`allow` restricts
+/// nothing), and a named profile (`disabled` asks for no sandbox, so it is
+/// not one).
+pub fn placed_launch_drops(sandbox: &ah_rest_api_contract::SandboxConfig) -> Option<&'static str> {
+    [
+        (
+            !sandbox.blacklist_paths.is_empty(),
+            "sandbox.blacklist-paths",
+        ),
+        (!sandbox.ro_paths.is_empty(), "sandbox.ro-paths"),
+        (
+            sandbox.read_only_workspace == Some(true),
+            "sandbox.read-only-workspace",
+        ),
+        (
+            sandbox.mode == Some(ah_rest_api_contract::SandboxMode::Static),
+            "sandbox.mode \"static\"",
+        ),
+        (!sandbox.overlay_paths.is_empty(), "sandbox.overlay-paths"),
+        (
+            sandbox
+                .mmap_exec_policy
+                .is_some_and(|policy| policy != ah_rest_api_contract::MmapExecPolicy::Allow),
+            "sandbox.mmap-exec-policy",
+        ),
+        (
+            !sandbox.mmap_exec_allowlist.is_empty(),
+            "sandbox.mmap-exec-allowlist",
+        ),
+        (
+            sandbox.profile.as_deref().is_some_and(|profile| profile != "disabled"),
+            "sandbox.profile",
+        ),
+    ]
+    .into_iter()
+    .find_map(|(asked, key)| asked.then_some(key))
+}
+
+/// What to do instead, for a sandbox the request itself names.
+pub const PLACED_REQUEST_INSTEAD: &str =
+    "remove it from the sandbox, or run the task on a server that runs sessions itself";
+
+/// What to do instead, for a sandbox a session is given a copy of (its task's
+/// or its parent's).
+pub const PLACED_COPY_INSTEAD: &str = "the session is given a copy of that sandbox, so such \
+     work runs only on a server that runs sessions itself";
+
+/// Refuse a sandbox restriction a session placed on an enrolled executor
+/// would run without ([`placed_launch_drops`]), naming its key and, in
+/// `instead`, what the caller can do. Every route that places a session
+/// checks it, and [`place_session`] and every dispatch check the session's
+/// sandbox again.
+pub fn refuse_restrictions_a_placed_launch_drops(
+    sandbox: Option<&ah_rest_api_contract::SandboxConfig>,
+    instead: &str,
+) -> Result<(), String> {
+    match sandbox.and_then(placed_launch_drops) {
+        Some(key) => Err(format!(
+            "{key} is not supported for a session placed on an enrolled executor: the \
+             executor's launch does not carry it, and the agent would run without it; \
+             {instead}"
+        )),
+        None => Ok(()),
+    }
+}
+
 /// The `ExecuteAgent` request a placed session's executor receives.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_agent_request(
@@ -946,6 +1021,13 @@ pub async fn place_session(
         extensions_request,
         workspace_uid,
     } = placed;
+    // Whatever route placed it, a session is not placed with a sandbox
+    // restriction its executor's launch would drop.
+    refuse_restrictions_a_placed_launch_drops(
+        internal.session.sandbox.as_ref(),
+        PLACED_REQUEST_INSTEAD,
+    )
+    .map_err(ServerError::BadRequest)?;
     // Whatever built the request, the persisted request and the job carry no
     // dispatch-minted bearer: `dispatch_request` mints it at every dispatch.
     let request = without_dispatch_minted_credentials(request);
@@ -1300,6 +1382,16 @@ async fn dispatch_request(
     tenant: &TenantContext,
     job: &HostedByoExecutionJob,
 ) -> anyhow::Result<PullRpcRequest> {
+    // Every dispatch, the first, a recovered one or a resume: the session's
+    // recorded sandbox asks for nothing its executor's launch would drop.
+    let recorded = state.background_session_store.get_session(&job.session_id).await?;
+    refuse_restrictions_a_placed_launch_drops(
+        recorded.as_ref().and_then(|session| session.session.sandbox.as_ref()),
+        PLACED_REQUEST_INSTEAD,
+    )
+    .map_err(|reason| {
+        anyhow::anyhow!("refusing to dispatch session {}: {reason}", job.session_id)
+    })?;
     let mut request = without_dispatch_minted_credentials(job.request.clone());
     if let PullRpcRequest::ResumeAgent(resume) = &mut request {
         resume.prompt_snapshot = placed_prompt_snapshot(state, tenant, &job.session_id).await?;
@@ -2696,6 +2788,241 @@ pub async fn recover_jobs(state: AppState) {
 mod tests {
     use super::*;
     use crate::config::PlatformConfig;
+    use ah_rest_api_contract::{MmapExecPolicy, SandboxConfig, SandboxMode};
+
+    /// Each sandbox key a placed launch drops, alone in a sandbox, and the key
+    /// its refusal names.
+    fn restrictions_a_placed_launch_drops() -> Vec<(SandboxConfig, &'static str)> {
+        let one = |set: fn(&mut SandboxConfig)| {
+            let mut sandbox = SandboxConfig::default();
+            set(&mut sandbox);
+            sandbox
+        };
+        vec![
+            (
+                one(|s| s.blacklist_paths = vec!["/srv/hidden".to_string()]),
+                "sandbox.blacklist-paths",
+            ),
+            (
+                one(|s| s.ro_paths = vec!["/srv/reference".to_string()]),
+                "sandbox.ro-paths",
+            ),
+            (
+                one(|s| s.read_only_workspace = Some(true)),
+                "sandbox.read-only-workspace",
+            ),
+            (
+                one(|s| s.mode = Some(SandboxMode::Static)),
+                "sandbox.mode \"static\"",
+            ),
+            (
+                one(|s| s.overlay_paths = vec!["/srv/scratch".to_string()]),
+                "sandbox.overlay-paths",
+            ),
+            (
+                one(|s| s.mmap_exec_policy = Some(MmapExecPolicy::Deny)),
+                "sandbox.mmap-exec-policy",
+            ),
+            (
+                one(|s| s.mmap_exec_allowlist = vec!["/usr/lib".to_string()]),
+                "sandbox.mmap-exec-allowlist",
+            ),
+            (
+                one(|s| s.profile = Some("local".to_string())),
+                "sandbox.profile",
+            ),
+        ]
+    }
+
+    /// Sandboxes that ask for none of the restrictions a placed launch drops.
+    fn sandboxes_a_placed_launch_keeps() -> Vec<(&'static str, SandboxConfig)> {
+        let capacity = crate::sandbox_defaults::SandboxHostCapacity {
+            available_cpus: Some(8),
+            physical_memory_bytes: Some(16 * 1024 * 1024 * 1024),
+        };
+        vec![
+            ("none asked", SandboxConfig::default()),
+            (
+                "the server's defaults",
+                crate::sandbox_defaults::resolve_sandbox_defaults_for_host(
+                    SandboxConfig::default(),
+                    capacity,
+                ),
+            ),
+            (
+                "writable paths",
+                SandboxConfig {
+                    rw_paths: vec!["/srv/out".to_string()],
+                    ..SandboxConfig::default()
+                },
+            ),
+            (
+                "the disabled profile",
+                SandboxConfig {
+                    profile: Some("disabled".to_string()),
+                    ..SandboxConfig::default()
+                },
+            ),
+            (
+                "the dynamic posture",
+                SandboxConfig {
+                    mode: Some(SandboxMode::Dynamic),
+                    ..SandboxConfig::default()
+                },
+            ),
+            (
+                "executable mappings allowed",
+                SandboxConfig {
+                    mmap_exec_policy: Some(MmapExecPolicy::Allow),
+                    ..SandboxConfig::default()
+                },
+            ),
+            (
+                "read-only workspace off",
+                SandboxConfig {
+                    read_only_workspace: Some(false),
+                    ..SandboxConfig::default()
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_placed_session_is_refused_each_dropped_restriction_by_key() {
+        for (sandbox, key) in restrictions_a_placed_launch_drops() {
+            let refused =
+                refuse_restrictions_a_placed_launch_drops(Some(&sandbox), PLACED_REQUEST_INSTEAD)
+                    .expect_err(key);
+            assert!(
+                refused.starts_with(key)
+                    && refused.contains("placed on an enrolled executor")
+                    && refused.contains("remove it from the sandbox"),
+                "{refused}"
+            );
+        }
+        assert!(refuse_restrictions_a_placed_launch_drops(None, PLACED_REQUEST_INSTEAD).is_ok());
+        for (label, sandbox) in sandboxes_a_placed_launch_keeps() {
+            assert_eq!(placed_launch_drops(&sandbox), None, "{label}");
+            assert!(
+                refuse_restrictions_a_placed_launch_drops(Some(&sandbox), PLACED_REQUEST_INSTEAD)
+                    .is_ok(),
+                "{label}"
+            );
+        }
+    }
+
+    /// A placed session accepts the server's own defaults.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_placed_session_accepts_the_servers_own_defaults() {
+        let no_network = SandboxConfig {
+            allow_network: Some(false),
+            ..SandboxConfig::default()
+        };
+        assert!(
+            refuse_restrictions_a_placed_launch_drops(Some(&no_network), PLACED_REQUEST_INSTEAD)
+                .is_ok()
+        );
+    }
+
+    async fn mock_state() -> AppState {
+        crate::mock_dependencies::MockServerDependencies::new(ServerConfig::default())
+            .await
+            .expect("mock dependencies")
+            .into_state()
+    }
+
+    fn session_with(sandbox: Option<SandboxConfig>) -> InternalSession {
+        let mut internal = crate::handlers::session_continuation::tests_support_internal_session();
+        internal.session.sandbox = sandbox;
+        internal
+    }
+
+    /// The last net: whatever route placed it, `place_session` refuses a
+    /// session whose sandbox asks for a restriction its launch drops, before
+    /// anything is written.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn place_session_refuses_a_restriction_the_placed_launch_drops() {
+        let state = mock_state().await;
+        let tenant = TenantContext::default();
+        for (sandbox, key) in restrictions_a_placed_launch_drops() {
+            let internal = session_with(Some(sandbox));
+            let record = crate::models::DatabaseSessionStore::record_for_insert(&internal, None)
+                .expect("a record");
+            let session_id = internal.session.id.clone();
+            let refused = place_session(
+                &state,
+                &tenant,
+                PlacedSession {
+                    internal,
+                    record,
+                    launch_params: None,
+                    task_id: None,
+                    team: None,
+                    executor_id: "byo-executor-a".to_string(),
+                    request: PullRpcRequest::GetSessionDiff {
+                        session_id: session_id.clone(),
+                    },
+                    extensions_request: None,
+                    workspace_uid: None,
+                },
+            )
+            .await
+            .err()
+            .expect(key);
+            assert!(
+                matches!(&refused, ServerError::BadRequest(text) if text.starts_with(key)),
+                "{refused}"
+            );
+            assert!(
+                state.session_store.get_session(&session_id).await.expect("read").is_none(),
+                "{key}: nothing is written"
+            );
+        }
+    }
+
+    /// Every dispatch, a recovered one and a resume included, refuses a
+    /// session whose recorded sandbox asks for a restriction the launch
+    /// drops; a session asking for none is not refused for it.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_dispatch_refuses_a_recorded_restriction_the_placed_launch_drops() {
+        let state = mock_state().await;
+        let tenant = TenantContext::default();
+        let mut cases: Vec<(Option<SandboxConfig>, Option<&str>)> =
+            restrictions_a_placed_launch_drops()
+                .into_iter()
+                .map(|(sandbox, key)| (Some(sandbox), Some(key)))
+                .collect();
+        cases.push((None, None));
+        for (index, (sandbox, key)) in cases.into_iter().enumerate() {
+            let mut internal = session_with(sandbox);
+            internal.session.id = format!("dispatch-net-{index}");
+            let session_id = internal.session.id.clone();
+            state
+                .background_session_store
+                .insert_session(internal, None, None)
+                .await
+                .expect("the session row");
+            let job = HostedByoExecutionJob {
+                session_id: session_id.clone(),
+                request: PullRpcRequest::GetSessionDiff { session_id },
+                merge_only: false,
+            };
+            let outcome = dispatch_request(&state, &tenant, &job).await;
+            match key {
+                Some(key) => {
+                    let refused = outcome.expect_err(key).to_string();
+                    assert!(refused.contains(key), "{refused}");
+                }
+                None => {
+                    outcome.expect("a session asking for no restriction is dispatched");
+                }
+            }
+        }
+    }
 
     fn config(mode: DeploymentMode, enabled: bool, fixtures: bool, byo: bool) -> ServerConfig {
         ServerConfig {

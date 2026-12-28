@@ -41,6 +41,7 @@ jobs:
   # any other value resolves to the self-hosted labels (fail-safe). No
   # preflight job, so a saturated fleet does not queue a job twice.
   detect:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     timeout-minutes: 5
     outputs:
@@ -61,7 +62,7 @@ jobs:
 
   e2e:
     needs: detect
-    if: needs.detect.outputs.should_run == 'true'
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (needs.detect.outputs.should_run == 'true')
     # Self-hosted runner pre-baked with incus + zfs + nix.
     # Once `ubuntu-latest-nestedvirt` is GA per CV12, switch to it.
     runs-on: [self-hosted, linux, incus]

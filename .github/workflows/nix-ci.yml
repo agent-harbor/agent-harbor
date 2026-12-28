@@ -34,7 +34,7 @@ jobs:
   # Job 1: Build dev shells for supported platforms
   # ============================================================================
   build-devshell:
-    if: github.event_name != 'push'
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name != 'push')
     strategy:
       fail-fast: false
       matrix:
@@ -179,6 +179,7 @@ jobs:
   # Builds, pushes to Attic, and collects metadata (store path, stats) in one step
   # ============================================================================
   build-package:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     strategy:
       fail-fast: false
       matrix:
@@ -349,6 +350,7 @@ jobs:
   # Bundles this branch's install script and deploys it as a preview
   # ============================================================================
   build-install-script:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Build install script
     needs:
       - build-package
@@ -429,7 +431,7 @@ jobs:
   # Job 4: Summary
   # ============================================================================
   summary:
-    if: github.event_name != 'push' && always()
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name != 'push' && always())
     needs:
       - build-devshell
       - build-package

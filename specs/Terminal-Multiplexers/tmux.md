@@ -1,5 +1,7 @@
 # tmux — Integration Guide
 
+<!-- cspell:ignore icanon -->
+
 This document describes how agents‑workflow integrates with tmux to create/focus multi‑pane layouts and drive interactive sessions non‑interactively.
 
 ## Overview
@@ -45,33 +47,63 @@ The session TUI opens a terminal, the changes viewer or the editor beside its ow
 
 ```
 TOOL=changes                      # terminal | changes | editor
-CMD="lazygit"                     # workspace-tools.<tool>, expanded
-MARK="${TASK_ID}:${TOOL}"
+TOOL_NAME="Changes viewer"        # Terminal | Changes viewer | Editor
+TOOL_CMD="lazygit"                # workspace-tools.<tool>, expanded
+SESSION_ID=$TASK_ID               # the Agent Harbor session, not the tmux one
+MARK="${SESSION_ID}:${TOOL}"
+
+quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+
+# What the pane runs: the tool, then the hold message when it failed
+TOOL_SCRIPT=$(cat <<EOF
+tmux set-option -p remain-on-exit off 2>/dev/null
+ah session run $(quote "$SESSION_ID") --tty -- $(quote "$TOOL_CMD")
+status=\$?
+if [ "\$status" -ne 0 ]; then
+  printf '\r\n[%s exited with status %s] press any key to close' $(quote "$TOOL_NAME") "\$status"
+  stty -icanon -echo min 1 time 0 2>/dev/null
+  dd bs=1 count=1 >/dev/null 2>&1
+fi
+exit 0
+EOF
+)
 
 # Focus an already-open tool for this session, if there is one
-EXISTING=$(tmux list-panes -a -F '#{pane_id} #{@ah_workspace_tool}' | awk -v m="$MARK" '$2==m{print $1; exit}')
+EXISTING=$(tmux list-panes -a -F '#{pane_dead} #{pane_id} #{@ah_workspace_tool}' |
+  awk -v m="$MARK" '$1==0 && $3==m{print $2; exit}')
 if [ -n "$EXISTING" ]; then
-  tmux switch-client -t "$EXISTING" && tmux select-pane -t "$EXISTING"
+  tmux select-window -t "$EXISTING" && tmux select-pane -t "$EXISTING"
 else
-  TOOL_PANE=$(tmux new-window -P -F '#{pane_id}' -n "ah-${TASK_ID}-${TOOL}" -c "$WORKSPACE" "$CMD")
+  TOOL_PANE=$(tmux new-window -P -F '#{pane_id}' -t "${SESSION}:" -n "ah-${TOOL}-${SESSION_ID}" \
+    "tmux set-option -p remain-on-exit on; /bin/sh -c $(quote "$TOOL_SCRIPT")")
   tmux set-option -p -t "$TOOL_PANE" @ah_workspace_tool "$MARK"
-  # A zero exit closes the pane; a non-zero exit keeps it, showing the status
-  tmux set-option -p -t "$TOOL_PANE" remain-on-exit failed
 fi
 ```
 
-`split` placement does not run these commands: it goes through the viewer's one split
-routine ([Clickable-Identifiers.md § Split routine](../Clickable-Identifiers.md#split-routine)),
-which calls `split_pane` on the session's window.
+`split` placement opens the same command, marked the same way, but not in a new window: it
+goes through the viewer's one split routine
+([Clickable-Identifiers.md § Split routine](../Clickable-Identifiers.md#split-routine)),
+which splits the viewer's own pane for the first view beside it, and the largest of the panes it
+opened for each later one.
 
 Notes
 
-- `-c <cwd>` sets per‑pane working directory. [1]
-- `remain-on-exit failed` (tmux 3.4+) keeps only a pane whose command failed. On older tmux
-  the adapter sets `remain-on-exit on` and closes the pane itself after a zero exit.
-- The tool command is wrapped in the session's runtime entry
-  (`ah session run <id> -- <cmd>`), so for a devcontainer, VM or remote session the pane is
-  local while the tool runs where the workspace is.
+- The adapter runs `tmux set-option -p remain-on-exit on` before the command of every window
+  and split it opens, to keep a launch that fails at once on screen. A tool's script turns the
+  option off again and does the holding itself: the pane closes when the tool exits with
+  status 0; after any other status it shows, for example,
+  `[Changes viewer exited with status 3] press any key to close`, and closes on the next key.
+- Known defect: both `set-option -p` commands inside the pane carry no `-t`, so tmux applies
+  them to the active pane of the session's current window, not to the pane that runs them. The
+  two are the same when the tool's window opens in front, as it does here. The adapter opens a
+  window behind the current one (`-d`) when it is not to take the focus or when no client is
+  attached to the session; the commands then change the pane in front and leave the new pane's
+  option as it was. ☐ Planned: address the pane that runs them, with `-t "$TMUX_PANE"`.
+- The tool runs through the session's runtime entry, `ah session run <id> --tty -- <cmd>`,
+  which gives it the session's workspace as its working directory, so `new-window` needs no
+  `-c`. The pane is always local. `ah session run` runs a command in a local session;
+  ☐ planned: in a remote, devcontainer or VM session, which it refuses today (milestone M5 of
+  [TUI Workspace Tools](../../milestones/2026-11-17-TUI-Workspace-Tools.milestones.org)).
 
 ## Launching Commands in Each Pane
 

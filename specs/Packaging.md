@@ -1166,6 +1166,52 @@ The contract above is the target; this list is replaced as the findings change.
 - The website is published by promotion to `live-marketing-website`, outside the
   release workflow, so a release can finish while the website lags.
 
+### What a release requires
+
+Approved by policy 2026-12-26: a release requires the build and install tests of every target
+platform to pass. The rule is not yet met in full: Windows arm64 is best effort, a variable can
+leave out Linux arm64, and macOS has no install test.
+
+`release.yml` starts to publish only after every required platform has been built and
+verified. Publishing means the GitHub releases with the direct downloads, the Linux
+package repositories, the Homebrew tap and the install script. If a job named below as
+required fails, is cancelled or is skipped, none of them changes.
+
+| Platform               | In a release                                                       | Built and verified by                                                                                                                                                                                                                 |
+| ---------------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Linux x86_64           | Required                                                           | `build-linux` and `build-electron-linux-x64`; `verify-linux-packages` installs the `.deb` and the `.rpm` in containers and starts the app from each; `verify-electron-linux` checks the AppImage without starting it                  |
+| macOS on Apple Silicon | Required                                                           | `build-macos`, which also checks what it signed                                                                                                                                                                                       |
+| Windows x86_64         | Required                                                           | `build-windows-x64`, which also checks its installers                                                                                                                                                                                 |
+| Linux arm64            | Required, unless the variable `RELEASE_SKIP_LINUX_ARM64` is `true` | `build-portable-linux-aarch64`, which also checks its tarball, and `build-electron-linux-arm64`. With the variable set, both are skipped and the release goes out without them. A failed job is never accepted, whatever the variable |
+| Windows arm64          | Best effort                                                        | `build-windows-arm64`. The release goes out whether it succeeds or not                                                                                                                                                                |
+
+The install script's own build (`generate-install-script`) and the scan for internal
+host names (`release-fleet-names-gate`) are required as well.
+
+Apart from the two arm64 rows and the first limit below, a release for some platforms
+only is therefore not possible, and no variable or input of `release.yml` allows one.
+The last was the Linux-only exception decided on 2026-12-05 for v0.6.18 and carried over
+to v0.6.19, because v0.6.18 was never released.
+
+Limits:
+
+- Unsigned Windows installers are never published on channel 3.
+- `build-and-upload-repos` installs from the repositories it has built before it uploads
+  them, the only install test of the Arch and Alpine packages. In a release, the other
+  channels wait for this job, so a failed install publishes nothing. After it, `publish`
+  checks the Windows signatures and the file sizes again. If it fails, or an upload
+  breaks off, the channels can stay at different versions. The release gate below reports
+  it.
+- `republish_tag` publishes files of an existing release again and builds nothing.
+- `publish-release.yml`, the manual publisher, stops if an expected file is missing,
+  but does not look at the verify jobs of the runs it takes the files from. Whoever
+  starts it checks them. Its input `allow_missing_arm64` leaves out missing arm64 files.
+
+_Why:_ a user should get the same version from every channel, and never a package whose
+installation check failed. _Observed by:_ `tests/release_publish_order_contract.py`,
+which evaluates the conditions in `release.yml` for every required job that failed, was
+cancelled or was skipped.
+
 ### Release gate and daily check
 
 Two checks enforce [PKG-REQ3](#pkg-req3-a-release-is-not-complete-while-a-public-channel-lags-statusproposed)
@@ -1178,7 +1224,8 @@ built, in a container of that distribution: `agent-harbor` from each of them. Th
 check does not start the GUI ([System Dependencies](#system-dependencies)). It then runs `ah --version` and `oq --version`, and
 checks that `/usr/bin/ah` and `/usr/bin/oq` belong to the installed package
 (`scripts/lib/verify-installed-cli.sh`). A failure stops the release before anything is
-published. Approved 2026-12-11, ☐ not implemented: these installs check signatures in every format, the Arch and
+published. The Homebrew tap waits for this job, in a republish too, and does not move
+unless the job succeeded (`tests/release_publish_order_contract.py`). Approved 2026-12-11, ☐ not implemented: these installs check signatures in every format, the Arch and
 Alpine ones included ([Signed Arch and Alpine repositories](#signed-arch-and-alpine-repositories)).
 
 - **The release gate.** The last job of `release.yml`, `public-channels-gate`, calls
@@ -2549,10 +2596,10 @@ package under `gpgcheck=1`
   set to `GPG_KEY_ID` and SHA-256 as the digest (`%_gpg_digest_algo sha256`), because
   RHEL 9 rejects SHA-1 signatures. It signs after `scripts/check-repo-package-names.py`
   and before the repository metadata is built, so the checksums in `primary.xml` are
-  those of the signed files. A republish signs the release's packages the same way. The
-  repository job does not run in a dry run, so CI exercises the step instead:
-  `just test-yum-repo-rpm-signing` signs a real nFPM package with a throwaway key through
-  the same scripts.
+  those of the signed files. A republish signs the release's packages the same way. CI
+  signs a real nFPM package with a throwaway key through the same scripts
+  (`just test-yum-repo-rpm-signing`), and a dry run signs with the release key itself
+  ([The release key and its keyring package](#the-release-key-and-its-keyring-package)).
 - Before anything is uploaded, the job checks every `.rpm` against an RPM database that
   holds only the keyring built from `packaging/keys/` (`scripts/check-rpm-signatures.sh`
   with the served `agent-harbor-archive-keyring.asc`), and stops the release on a package
@@ -2593,6 +2640,16 @@ repositories serve: `InRelease`, `Release.gpg`, `repodata/repomd.xml.asc` and ea
 stops being used, and no host is moved off it. The infra change that points the
 `GPG_*` placements at the sealed key also corrects the `release-gpg-signing` note that
 said the previous key had no apt users.
+
+**The Linux signing window.** The release key is on the runner only while
+`scripts/build-signed-linux-repos.sh` signs the APT and YUM repositories, in a GnuPG home
+of its own, and is removed when the script ends, also when signing fails; the next step
+removes it if the script was killed. The script signs nothing unless the key in the release secrets is one `packaging/keys/` names;
+it then reports the expected and the found fingerprint. A dry run runs the same step with
+the same secrets on its own packages (`verify-linux-repo-signing`), installs them from the
+signed repositories, uploads nothing and deletes them, so a dry run fails when the release
+could not sign. Verified by `tests/linux_repo_signing_contract.py` and
+`tests/build-signed-linux-repos-test`.
 
 ##### `agent-harbor-archive-keyring`
 
@@ -4004,7 +4061,8 @@ repositories do not serve yet breaks every repository install. So:
   them before every recipe.
 - Every release job that needs nix (it runs `nix`, `just` or
   `scripts/ci-reclaim-nix-store.sh`, or uses a setup-nix action) asks for a
-  runner that has nix: `nixos` on Linux, `nix-darwin` on macOS
+  runner that has nix: `nixos` on Linux, `nix-darwin` on macOS. A job on a fresh
+  runner (`ephemeral`, `eph-linux-*`) installs nix itself with the setup-nix action
   (`tests/release_runs_on_nixos_contract.py`).
 
 _design choice, agent-upgrades 2026-12-16; the operator may overrule_
@@ -4733,6 +4791,8 @@ This prevents redundant daemon installation and FSKit activation prompts for ins
   It installs the full `agent-harbor` with its desktop dependencies, so it runs nightly (on `dev`)
   and in every release dry run (release.yml calls it), and not on every pull request (operator
   decision H2 (a), Zahary Karadjov, 2026-11-25).
+  When production serves no keyring yet, the dry run reports the seven APT and DNF/YUM installs as
+  NOT TESTED, never as passed, and the check after publishing demands them.
 - Unit tests of the bundle, with fake package managers (`just test-install-script-posix-entry`,
   `-one-dispatcher`, `-distro-detection`, `-repo-lines`, `-prerequisites`, `-rerun`, `-dry-run`,
   `-verify`, `-nix-route`): the POSIX entry under dash, busybox `sh` and bash, the route and the exact
@@ -5060,12 +5120,35 @@ Root 2020, and not republishing a release that was never signed (the job warns
 and uploads nothing): Approved by Zahary Karadjov, 2026-11-27
 (bpp-answers-2026-11-27-amendments.md). -->
 
+**What a dry run may write.** `_staging/` is on the public downloads host, so a
+dry run writes nothing outside its own run unless it is dispatched with
+`stage_windows_feed`, which is off by default. The jobs of `release.yml` that
+publish packages, the install script or a release run only for a `v*` tag, or
+for `republish_tag`, which publishes an existing release's files again. Verified
+by `tests/release_publishing_scope_contract.py`.
+
+A dry run signs like a release and checks the signatures in the same job, then
+deletes the signed files. Its artifacts hold their checksums and the results
+(`macos-signing-record`, `windows-<arch>-signing-record`) for one day, and
+unsigned or ad hoc signed macOS and Windows files for three days; these hold
+only built files, checksums and results. The fleet name gate fails
+when a job succeeded and its artifact is gone, except for those signed files.
+
+**The macOS signing window.** The Developer ID key is on the runner only while
+the app and the DMG are signed: it is prepared after the build and removed
+before any other step runs, also when signing fails. No package manager, `just`
+recipe or `nix develop` runs in between, and the job checks before and after
+that no key file exists. The notarization key exists only inside the
+notarization step, which a dry run skips. Verified by
+`tests/macos_signing_window_contract.py`.
+
 Only a release tag's build is configured with the production update feed; dry
 runs and every other build use `_staging/<run id>/windows/`, to which a dry run
-uploads and which the channel probe checks (`--prefix`)
-([Windows Updates](#windows-updates)). Uploads under `_staging/` expire after
-14 days by an R2 lifecycle rule set in `infra` (UPD7 (a), Zahary Karadjov,
-2026-11-25; ☐ pending). These rules are BPP-M2u's, approved 2026-11-25 (UPD3),
+dispatched with `stage_windows_feed` uploads and which the channel probe then
+checks (`--prefix`) ([Windows Updates](#windows-updates)). Uploads under
+`_staging/` expire after 14 days by an R2 lifecycle rule set in `infra` (UPD7
+(a), Zahary Karadjov, 2026-11-25; ☐ pending). These rules are BPP-M2u's,
+approved 2026-11-25 (UPD3),
 not implemented yet. The publish job uploads only the x64 MSI. **arm64 release dependency:** the arm64 MSI is
 published only from a real arm64 build. Each Windows recipe builds the
 installers of one architecture, the one whose CLI it built: `win.target` in

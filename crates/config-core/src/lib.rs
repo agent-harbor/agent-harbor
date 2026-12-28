@@ -581,6 +581,12 @@ fn load_file_layer(
     // is untrusted input, and `ah config` loads configuration itself — does not
     // apply to a path the caller just typed.
     let explicitly_named = scope == Scope::CliConfig;
+    // With no home directory there is no user file: its path is one no account
+    // can create, and inspecting it fails with "not a directory", not "not
+    // found", so it is answered here as absent, at either policy.
+    if !explicitly_named && paths::is_no_home_user_config(path) {
+        return Ok(None);
+    }
     if policy == FileLayerPolicy::IgnoreInvalid && !explicitly_named {
         match path.try_exists() {
             Ok(false) => return Ok(None),
@@ -1590,6 +1596,46 @@ mod m18_layer_error_tests {
         assert!(
             load_all_with_policy(&paths, None, &[], FileLayerPolicy::RejectInvalid).is_err(),
             "RejectInvalid must still refuse, not record"
+        );
+    }
+
+    /// With no home directory there is no user file, and that is not an error
+    /// at either policy. Its path answers "not a directory" rather than "not
+    /// found", so without the check a strict load fails and a lenient one
+    /// records the user layer as unreadable.
+    #[test]
+    #[serial_test::serial(env)]
+    fn without_a_home_the_user_layer_is_absent_at_either_policy() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        for name in [
+            "HOME",
+            "USERPROFILE",
+            "XDG_CONFIG_HOME",
+            "APPDATA",
+            "AH_HOME",
+            "AH_USER_CONFIG_LOCATION",
+        ] {
+            std::env::remove_var(name);
+        }
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut paths = paths_in(root.path());
+        paths.user = paths::resolve_user_config_path(&paths.system);
+        assert!(
+            paths::is_no_home_user_config(&paths.user),
+            "{}",
+            paths.user.display()
+        );
+        let strict = load_all_with_policy(&paths, None, &[], FileLayerPolicy::RejectInvalid);
+        assert!(
+            strict.is_ok(),
+            "without a home a strict load succeeds: {:?}",
+            strict.err()
+        );
+        let lenient = load_all_with_injected(&paths, None, &[]).expect("a lenient load");
+        assert!(
+            lenient.layer_errors.is_empty(),
+            "without a home a lenient load records no layer error: {:?}",
+            lenient.layer_errors
         );
     }
 }

@@ -687,8 +687,33 @@ fn best_preferred_tier(
 /// that does not parse warns (naming the table, never a value) and is `None`;
 /// so does a configuration that cannot be loaded.
 pub fn configured_selection() -> Option<ah_credentials::config::CredentialSelectionConfig> {
+    configured_document()
+        .and_then(|resolved| ah_credentials::config::selection_config_from_resolved(&resolved))
+}
+
+/// The operator's `[credentials.selection]` ([`configured_selection`]) and
+/// `[credentials] default-accounts`
+/// ([`ah_credentials::config::default_accounts_from_resolved`], the "default
+/// mapping" step of account resolution), from one load of the resolved
+/// configuration, set on `config`. A configuration that cannot be loaded
+/// sets the shipped selection defaults and no default account, with the
+/// warning of [`configured_selection`].
+pub fn apply_configured_credentials(config: &mut CredentialsConfig) {
+    let resolved = configured_document();
+    config.selection = resolved
+        .as_ref()
+        .and_then(ah_credentials::config::selection_config_from_resolved);
+    config.default_accounts = resolved
+        .as_ref()
+        .map(ah_credentials::config::default_accounts_from_resolved)
+        .unwrap_or_default();
+}
+
+/// The user's resolved configuration document, `None` (with a warning) when
+/// it cannot be loaded.
+fn configured_document() -> Option<serde_json::Value> {
     match crate::config::load_config(None, None, None) {
-        Ok(loaded) => ah_credentials::config::selection_config_from_resolved(&loaded.resolved_json),
+        Ok(loaded) => Some(loaded.resolved_json),
         Err(error) => {
             // Loud on purpose: a silent fall back to the shipped cap of 2 is
             // the hazard this read exists to remove. The error text is kept
@@ -704,8 +729,9 @@ pub fn configured_selection() -> Option<ah_credentials::config::CredentialSelect
 }
 
 /// The credentials configuration of a launch as the launcher builds it: the
-/// storage location, and the operator's `[credentials.selection]`
-/// ([`configured_selection`]). The one entry the launcher and its tests use.
+/// storage location, and the operator's `[credentials.selection]` and
+/// `[credentials] default-accounts` ([`apply_configured_credentials`]). The
+/// one entry the launcher and its tests use.
 pub fn launcher_credentials_config() -> Result<CredentialsConfig> {
     super::start::AgentStartArgs::credentials_config_from_env()
 }

@@ -68,6 +68,9 @@ FIXTURE_FILES = (
     *(f"crates/ah-cli/tests/{suite}.rs" for suite in dict.fromkeys(contract.HOSTED_SUITES + contract.SANDBOXED_SUITES)),
 )
 
+# The `Rust tests` gate's lines above its condition.
+GATE_HEAD = "    needs: [test, commercial-platform-pg, sandbox-isolation]\n    runs-on: [self-hosted, linux, x64]\n    timeout-minutes: 5\n"
+
 CI_PR_TRIGGER = "  pull_request:\n    branches:\n      - dev\n\n  # Run the pipeline"
 
 # name -> (file, old, new). `old` must occur exactly once in the file.
@@ -187,13 +190,35 @@ MUTATIONS: dict[str, tuple[str, str, str]] = {
     ),
     "gate-skipped-when-a-leg-fails": (
         CI,
-        "    needs: [test, commercial-platform-pg, sandbox-isolation]\n    runs-on: [self-hosted, linux, x64]\n    timeout-minutes: 5\n    if: always()\n",
-        "    needs: [test, commercial-platform-pg, sandbox-isolation]\n    runs-on: [self-hosted, linux, x64]\n    timeout-minutes: 5\n",
+        GATE_HEAD + f"    if: {contract.GATE_IF}\n",
+        GATE_HEAD,
     ),
     "gate-drops-the-isolation-dependency": (
         CI,
-        "    needs: [test, commercial-platform-pg, sandbox-isolation]\n    runs-on: [self-hosted, linux, x64]\n    timeout-minutes: 5\n    if: always()\n",
-        "    needs: [test, commercial-platform-pg]\n    runs-on: [self-hosted, linux, x64]\n    timeout-minutes: 5\n    if: always()\n",
+        GATE_HEAD + f"    if: {contract.GATE_IF}\n",
+        "    needs: [test, commercial-platform-pg]\n    runs-on: [self-hosted, linux, x64]\n    timeout-minutes: 5\n"
+        f"    if: {contract.GATE_IF}\n",
+    ),
+    # -- the one condition a coverage job may carry, exactly --
+    "lint-condition-changed": (
+        CI,
+        f"  lint:\n    if: {contract.SAME_REPOSITORY}\n",
+        "  lint:\n    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.owner.login == github.repository_owner\n",
+    ),
+    "gate-condition-without-always": (
+        CI,
+        GATE_HEAD + f"    if: {contract.GATE_IF}\n",
+        GATE_HEAD + f"    if: {contract.SAME_REPOSITORY}\n",
+    ),
+    "test-matrix-condition-removed": (
+        CI,
+        f"  test-matrix:\n    if: {contract.SAME_REPOSITORY}\n",
+        "  test-matrix:\n",
+    ),
+    "isolation-condition-extra-clause": (
+        CI,
+        f"  sandbox-isolation:\n    if: {contract.SAME_REPOSITORY}\n",
+        f"  sandbox-isolation:\n    if: ({contract.SAME_REPOSITORY}) && (github.run_attempt == '1')\n",
     ),
     # -- the shard matrix --
     "no-linux-shard": (CI, "          LINUX_SHARDS=1\n", "          LINUX_SHARDS=0\n"),
@@ -331,6 +356,17 @@ MUTATIONS: dict[str, tuple[str, str, str]] = {
     ),
 }
 
+# Mutations that must be refused for one specific reason: the contract's message must contain this text, so a
+# refusal for an unrelated reason does not count as proof.
+EXPECTED_REFUSALS: dict[str, str] = {
+    "lint-condition-changed": "lint: cannot conditionally skip coverage; the only condition allowed is exactly ",
+    "gate-condition-without-always": "rust-tests: the gate inspects failed legs, so its condition is exactly ",
+    "isolation-condition-extra-clause": (
+        "sandbox-isolation: cannot conditionally skip coverage; the only condition allowed is exactly "
+    ),
+    "test-matrix-condition-removed": "test-matrix: cannot conditionally skip coverage; the only condition allowed is exactly ",
+}
+
 
 def copy_fixture(root: Path, into: Path) -> None:
     for relative in FIXTURE_FILES:
@@ -406,6 +442,11 @@ def main(argv: list[str]) -> None:
             try:
                 contract.check(tree, args.just)
             except contract.ContractError as error:
+                expected = EXPECTED_REFUSALS.get(name)
+                if expected is not None and expected not in str(error):
+                    raise SystemExit(
+                        f"mutation {name!r} was refused for another reason: {str(error).splitlines()[0]}"
+                    ) from error
                 rejected += 1
                 print(f"rejected {name}: {str(error).splitlines()[0]}")
                 shutil.rmtree(tree, ignore_errors=True)

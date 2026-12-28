@@ -739,6 +739,70 @@ struct BrokerState {
     client: reqwest::Client,
 }
 
+/// The mode of the two handshake files, `broker.pid` and `broker.endpoint`.
+///
+/// The handshake is the broker's published interface for a launcher running at
+/// **another** uid (the agent's), so the launcher must be able to read it whatever
+/// umask the broker was started with: under a service manager's `UMask=0077` the
+/// files used to come out `0600` and the gate refused every third-party-grant launch
+/// as `broker_gate_handshake_unreadable`. Neither file holds a secret: one is a pid,
+/// the other a loopback `ip:port`.
+///
+/// World-readable rather than `0640` and a group: a group-readable mode needs a
+/// group that both the broker's and the agent's accounts are in, and nothing that
+/// starts the two accounts provides one today (`tpwi-m20-broker-probe` runs each at
+/// its own uid with its own gid). [`write_handshake`] is the one place that sets the
+/// mode, so a shared group can replace it there once the accounts have one.
+pub const HANDSHAKE_FILE_MODE: u32 = 0o644;
+
+/// Publish the handshake into `dir`: `broker.pid` first, `broker.endpoint` LAST
+/// (the order `serve` explains), each with [`HANDSHAKE_FILE_MODE`].
+///
+/// Each file is written under a temporary name in the same directory, given its
+/// mode on the open file, and then renamed into place. The mode is set with
+/// `fchmod` after creation because the mode passed when creating a file is masked
+/// by the umask as well; the rename means a launcher never reads a partly written
+/// file, nor one that still has the creation mode.
+pub fn write_handshake(dir: &Path, pid: u32, endpoint: &BrokerEndpoint) -> Result<()> {
+    publish_handshake_file(dir, BROKER_PID_FILE, &pid.to_string())?;
+    publish_handshake_file(dir, BROKER_ENDPOINT_FILE, &endpoint.addr().to_string())
+}
+
+/// Write one handshake file: temporary name, contents, mode, rename.
+fn publish_handshake_file(dir: &Path, name: &str, contents: &str) -> Result<()> {
+    let target = dir.join(name);
+    let staging = dir.join(format!(".{name}.tmp.{}", std::process::id()));
+    // Discarded on purpose: a missing file is the usual case, and a leftover that
+    // cannot be removed makes the `create_new` below fail and say so.
+    let _ = std::fs::remove_file(&staging);
+    let written = stage_then_rename(&staging, &target, contents);
+    if written.is_err() {
+        // Discarded on purpose: the error being returned is the one that matters.
+        let _ = std::fs::remove_file(&staging);
+    }
+    written
+}
+
+/// Create `staging`, write `contents`, set [`HANDSHAKE_FILE_MODE`] on the open file
+/// and rename it to `target`.
+fn stage_then_rename(staging: &Path, target: &Path, contents: &str) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(staging)
+        .with_context(|| format!("create {}", staging.display()))?;
+    file.write_all(contents.as_bytes())
+        .with_context(|| format!("write {}", staging.display()))?;
+    file.set_permissions(std::fs::Permissions::from_mode(HANDSHAKE_FILE_MODE))
+        .with_context(|| format!("chmod {HANDSHAKE_FILE_MODE:o} {}", staging.display()))?;
+    std::fs::rename(staging, target)
+        .with_context(|| format!("rename {} to {}", staging.display(), target.display()))
+}
+
 /// Run the broker until the process is killed.
 ///
 /// Returns only on a bind or hardening failure: a broker that cannot harden must
@@ -811,16 +875,7 @@ pub async fn serve(config: BrokerDaemonConfig) -> Result<()> {
     //    holding its credential, and listening. Writing the pid earlier would let a
     //    launcher establish an isolation profile against a process that had not yet
     //    hardened — the window census axis 6 exists to find.
-    std::fs::write(
-        config.dir.join(BROKER_PID_FILE),
-        std::process::id().to_string(),
-    )
-    .with_context(|| format!("write {}", config.dir.join(BROKER_PID_FILE).display()))?;
-    std::fs::write(
-        config.dir.join(BROKER_ENDPOINT_FILE),
-        endpoint.addr().to_string(),
-    )
-    .with_context(|| format!("write {}", config.dir.join(BROKER_ENDPOINT_FILE).display()))?;
+    write_handshake(&config.dir, std::process::id(), &endpoint)?;
 
     let router = Router::new().fallback(relay_handler).with_state(state);
     axum::serve(listener, router).await.context("serve the credential broker")
@@ -1146,6 +1201,95 @@ mod tests {
         // And a pid file that holds something other than a pid.
         std::fs::write(dir.path().join(BROKER_PID_FILE), b"not-a-pid").expect("write");
         assert!(broker_pid_and_real_uid(dir.path()).is_err());
+    }
+
+    /// Set in the child of [`t_the_handshake_is_readable_by_another_uid_under_umask_077`].
+    const HANDSHAKE_UMASK_CHILD: &str = "LLM_API_PROXY_TEST_HANDSHAKE_UMASK_CHILD";
+
+    /// The handshake files get [`HANDSHAKE_FILE_MODE`] whatever the broker's umask
+    /// is, so a launcher at another uid can read them.
+    ///
+    /// The umask belongs to the whole process, so the test re-runs itself as a child
+    /// of this test binary and sets umask `077` only there. A control file written
+    /// with `std::fs::write` in the same child must come out `0600`: that shows the
+    /// umask really was `077` where the handshake was written. Before the fix, both
+    /// handshake files came out `0600` too.
+    #[test]
+    fn t_the_handshake_is_readable_by_another_uid_under_umask_077() {
+        use ah_process_output::ReliableOutput as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        fn mode_of(path: &Path) -> u32 {
+            std::fs::metadata(path).expect("stat").permissions().mode() & 0o777
+        }
+
+        if std::env::var_os(HANDSHAKE_UMASK_CHILD).is_some() {
+            // SAFETY: `umask` only replaces this process's file-mode creation mask.
+            // This process is the child below, which runs this one test and nothing
+            // else.
+            unsafe { libc::umask(0o077) };
+            let dir = tempfile::tempdir().expect("tempdir");
+            let endpoint = BrokerEndpoint::parse("127.0.0.1:41999").expect("loopback endpoint");
+            write_handshake(dir.path(), 4242, &endpoint).expect("write the handshake");
+
+            for name in [BROKER_PID_FILE, BROKER_ENDPOINT_FILE] {
+                let mode = mode_of(&dir.path().join(name));
+                assert_eq!(
+                    mode, HANDSHAKE_FILE_MODE,
+                    "{name} is {mode:o} under umask 077: another uid cannot read it"
+                );
+            }
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join(BROKER_PID_FILE)).expect("pid"),
+                "4242"
+            );
+            assert_eq!(
+                BrokerEndpoint::from_handshake_dir(dir.path()).expect("endpoint").addr(),
+                endpoint.addr()
+            );
+            let mut names: Vec<String> = std::fs::read_dir(dir.path())
+                .expect("read_dir")
+                .map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            assert_eq!(
+                names,
+                [BROKER_ENDPOINT_FILE, BROKER_PID_FILE],
+                "no staging file is left behind"
+            );
+
+            let control = tempfile::tempdir().expect("tempdir");
+            let control_file = control.path().join("control");
+            std::fs::write(&control_file, b"control").expect("write control");
+            assert_eq!(
+                mode_of(&control_file),
+                0o600,
+                "the umask in this child is not 077, so the rows above prove nothing"
+            );
+            return;
+        }
+
+        // The test's name as the test binary knows it: the module path without the
+        // crate's own name.
+        let test = format!(
+            "{}::t_the_handshake_is_readable_by_another_uid_under_umask_077",
+            module_path!().split_once("::").expect("module path").1
+        );
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", test.as_str(), "--test-threads=1", "--nocapture"])
+            .env(HANDSHAKE_UMASK_CHILD, "1")
+            .reliable_output()
+            .expect("the child runs");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "the umask-077 child failed:\nstdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "the child ran no test (filter {test:?}), so it proves nothing:\n{stdout}"
+        );
     }
 
     /// The header filters drop every hop-by-hop name and keep the ones that carry

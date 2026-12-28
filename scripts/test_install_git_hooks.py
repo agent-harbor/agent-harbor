@@ -63,6 +63,13 @@ VENDORED = {
     "superseded": ROOT / "scripts" / "hooks" / "facet-superseded-v1.sh",
 }
 FIXTURES = ROOT / "scripts" / "fixtures" / "git-hook-facets"
+# Agent Harbor's pinned launcher: its template, the library that
+# substitutes it, reads closure rows and checks a body, and this repository's
+# rows file. Not in VENDORED: the installer does not write it yet.
+LAUNCHER_NAME = "agent-harbor-prek-v1"
+LAUNCHER_TEMPLATE = ROOT / "scripts" / "hooks" / f"{LAUNCHER_NAME}.sh"
+LAUNCHER_LIB = ROOT / "scripts" / "hooks" / "pinned-launcher-lib.sh"
+LAUNCHER_ROWS = ROOT / "hook-launchers" / f"{LAUNCHER_NAME}.closures"
 LOG_DIR = (
     Path(os.environ.get("AH_TEST_LOG_DIR") or ROOT / ".result" / "test-logs")
     / "git-hook-install"
@@ -71,9 +78,19 @@ LOG_DIR = (
 # The facet composition's listed texts (Reprobuild's hook specification,
 # §"Facet Composition"): the current dispatcher revision, the bridge and the
 # superseded stub. Earlier dispatcher revisions are never vendored or written.
-DISPATCHER_SHA256 = "26bb75665553b4654f23cb2a707a0f1df51ef93b422122c1d3ee5051ba92cc62"
+DISPATCHER_SHA256 = "ecd7f422af26466bcbb34e69eaa2bedd769602821235f3c05c91ef3122b6d62c"
+# The earlier published revision (3), which an install replaces.
+OLDER_DISPATCHER_SHA256 = "26bb75665553b4654f23cb2a707a0f1df51ef93b422122c1d3ee5051ba92cc62"
 BRIDGE_SHA256 = "d809ac93f2babb7e2a9106f28273ec9892664062f7e3321495488c762eddfc14"
 SUPERSEDED_SHA256 = "32ea2f637c1e361e9335163c2ab5a3d7fa6798d161155040dd282bca302781e5"
+# The pinned launcher's template, with its two per-install lines written as
+# placeholders (Reprobuild's hook specification, §"Facet Composition", "A
+# template with per-system closures"), and the one configuration path it
+# lists. Proposed for the facet composition's list of launcher templates.
+LAUNCHER_TEMPLATE_SHA256 = "65e6177f7c15577dfb96ae0628d3e0ae82f8bbf2ee56e3ab1305d8ed13a8a9de"
+LAUNCHER_PREK_PLACEHOLDER = "PREK=@PREK@"
+LAUNCHER_CONFIG_PLACEHOLDER = "# facet-config: -"
+LAUNCHER_CONFIG = ".pre-commit-config.yaml"
 
 FACET = "50-agent-harbor"
 FACET_MARKER = "# Agent Harbor's facet v1 (scripts/install-git-hooks.sh)"
@@ -84,6 +101,16 @@ EVENTS = ("pre-commit", "pre-push")
 # A loop detector, not a speed check: a hook whose recursion guard regressed
 # re-executes itself forever, and any finite bound catches that.
 COMMAND_BOUND_SECONDS = 300
+
+# The tools `path_without_nix` keeps from a PATH entry that also holds a
+# nix-store: what the installer, its library, the launcher, git, prek and the
+# fixture stubs run.
+NO_NIX_TOOLS = (
+    "awk basename bash cat chmod cmp cp cut date diff dirname env expr find "
+    "flock git grep head id kill ln ls mkdir mktemp mv od printf ps "
+    "python3 readlink realpath rm rmdir sed sh sha256sum shasum sleep sort "
+    "stat tail tee touch tr true false uname wc xargs"
+).split()
 
 
 def _real_tool(name: str) -> str | None:
@@ -237,6 +264,118 @@ echo "stub: $(basename "$0") must not be called from a hook test" >&2
 echo "$(basename "$0")" >>"$AH_TEST_FORBIDDEN"
 exit 97
 """
+
+
+# A stand-in for `nix-store` over a fixture Nix state, so that no test ever
+# registers a root in, or fetches into, the host's real store. It is first on
+# PATH in every fixture. Its state is the directory $AH_TEST_NIX_STATE:
+#
+#   * `valid`: the store paths it treats as present, one per line;
+#   * `substitutable`: the paths a substituter holds; realising one appends it
+#     to `valid` and records `substituted <path>` in `events`;
+#   * `calls`: one JSON line per call, its arguments and, for each path named
+#     in $AH_TEST_NIX_WATCH (colon-separated), what that path held at the time
+#     of the call (`absent`, `link:<target>` or the sha256 of its bytes): the
+#     tests read the order of the installer's writes from it;
+#   * `events`: `substituted <path>` and `root <link> <path>` lines.
+#
+# It serves the two calls an installer makes, with real nix-store's meaning:
+#
+#   * `--check-validity <path>...`: exit 0 when every path is valid, else 1
+#     with `error: path '<path>' is not valid`;
+#   * `--realise <path> [--add-root <link>]`: realises an output path by
+#     substitution only (an invalid, unsubstitutable path fails with nix's
+#     "no substituter" error and exit 1), then makes `<link>` a symlink to it,
+#     replacing one already there (its directory must exist), records it, and
+#     prints `<link>`. AH_TEST_NIX_ROOT_STATUS makes the root fail.
+#
+# Any other call is recorded as forbidden and fails with status 97.
+STUB_NIX_STORE = r'''#!__PYTHON__
+import hashlib, json, os, sys
+
+state = os.environ["AH_TEST_NIX_STATE"]
+
+
+def lines(name):
+    try:
+        with open(os.path.join(state, name), encoding="utf-8") as fh:
+            return [line.rstrip("\n") for line in fh]
+    except FileNotFoundError:
+        return []
+
+
+def append(name, text):
+    with open(os.path.join(state, name), "a", encoding="utf-8") as fh:
+        fh.write(text + "\n")
+
+
+def held(path):
+    if os.path.islink(path):
+        return "link:" + os.readlink(path)
+    if os.path.isfile(path):
+        with open(path, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+    return "absent"
+
+
+def forbidden(why):
+    print(f"stub nix-store: {why}", file=sys.stderr)
+    append_to = os.environ.get("AH_TEST_FORBIDDEN")
+    if append_to:
+        with open(append_to, "a", encoding="utf-8") as fh:
+            fh.write("nix-store\n")
+    sys.exit(97)
+
+
+args = sys.argv[1:]
+watch = [p for p in os.environ.get("AH_TEST_NIX_WATCH", "").split(":") if p]
+append("calls", json.dumps({"args": args, "watch": {p: held(p) for p in watch}}))
+
+if args[:1] == ["--check-validity"]:
+    status = 0
+    for path in args[1:]:
+        if path not in lines("valid"):
+            print(f"error: path '{path}' is not valid", file=sys.stderr)
+            status = 1
+    sys.exit(status)
+
+if args[:1] in (["--realise"], ["-r"]):
+    path, root, rest = None, None, args[1:]
+    while rest:
+        arg = rest.pop(0)
+        if arg == "--add-root" and rest:
+            root = rest.pop(0)
+        elif arg.startswith("-") or path is not None:
+            forbidden(f"unexpected argument {arg!r} in {args}")
+        else:
+            path = arg
+    if path is None:
+        forbidden(f"no path in {args}")
+    if path not in lines("valid"):
+        if path not in lines("substitutable"):
+            print(
+                f"error: path '{path}' is required, but there is no substituter that can build it",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        append("valid", path)
+        append("events", f"substituted {path}")
+    if root is None:
+        print(path)
+        sys.exit(0)
+    if os.environ.get("AH_TEST_NIX_ROOT_STATUS"):
+        print(f"error: cannot add indirect root '{root}' (fixture failure)", file=sys.stderr)
+        sys.exit(int(os.environ["AH_TEST_NIX_ROOT_STATUS"]))
+    root = os.path.abspath(root)
+    temp = f"{root}.stub-tmp.{os.getpid()}"
+    os.symlink(path, temp)
+    os.replace(temp, root)
+    append("events", f"root {root} {path}")
+    print(root)
+    sys.exit(0)
+
+forbidden(f"unexpected call: {args}")
+'''.replace("__PYTHON__", sys.executable)
 
 
 def k1(event: str) -> str:
@@ -469,6 +608,12 @@ class HookFixture(unittest.TestCase):
         (self.bin / "record.py").write_text(STUB_RECORDER, encoding="utf-8")
         for name in ("tmux", "fleet-ask", "fleet-campaign", "fleet-review"):
             write_executable(self.bin / name, STUB_FORBIDDEN)
+        # The fixture Nix state: nothing valid, nothing substitutable.
+        write_executable(self.bin / "nix-store", STUB_NIX_STORE)
+        self.nix_state = self.tmp / "nix-state"
+        self.nix_state.mkdir()
+        for name in ("valid", "substitutable"):
+            (self.nix_state / name).write_text("", encoding="utf-8")
         self.repo.mkdir()
         self.run_ok(["git", "init", "-q", "-b", "main"])
         self.copy_installer(self.repo)
@@ -490,7 +635,7 @@ class HookFixture(unittest.TestCase):
             checkout / "scripts" / "install-git-hooks.sh",
             INSTALLER.read_text(encoding="utf-8"),
         )
-        for path in VENDORED.values():
+        for path in (*VENDORED.values(), LAUNCHER_TEMPLATE, LAUNCHER_LIB):
             if path.exists():
                 target = checkout / "scripts" / "hooks" / path.name
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -506,6 +651,7 @@ class HookFixture(unittest.TestCase):
                 "AH_TEST_NIX_ENV_RECORD": str(self.nix_env_record),
                 "AH_TEST_MARKS": str(self.marks),
                 "AH_TEST_FORBIDDEN": str(self.forbidden),
+                "AH_TEST_NIX_STATE": str(self.nix_state),
             },
         )
         env["PATH"] = f"{self.bin}{os.pathsep}{env.get('PATH', '')}"
@@ -635,6 +781,95 @@ class HookFixture(unittest.TestCase):
             line.split(" ", 1)[1]
             for line in self.nix_env_record.read_text(encoding="utf-8").splitlines()
         ]
+
+    def nix_mark(self, path: str, kind: str = "valid") -> None:
+        """Make `path` valid, or substitutable, in the fixture Nix state."""
+        with (self.nix_state / kind).open("a", encoding="utf-8") as handle:
+            handle.write(path + "\n")
+
+    def nix_reset(self) -> None:
+        for name in ("valid", "substitutable", "calls", "events"):
+            (self.nix_state / name).write_text("", encoding="utf-8")
+
+    def nix_calls(self) -> list[dict]:
+        calls = self.nix_state / "calls"
+        if not calls.exists():
+            return []
+        return [json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines()]
+
+    def nix_events(self) -> list[str]:
+        events = self.nix_state / "events"
+        return events.read_text(encoding="utf-8").splitlines() if events.exists() else []
+
+    @property
+    def state_dir(self) -> Path:
+        """Agent Harbor's state folder in the fixture's XDG_STATE_HOME."""
+        return Path(self.env()["XDG_STATE_HOME"]) / "agent-harbor"
+
+    @property
+    def rows_copy(self) -> Path:
+        return self.state_dir / "hook-launchers" / f"{LAUNCHER_NAME}.closures"
+
+    def gc_root(self, path: str) -> Path:
+        return self.state_dir / "gcroots" / f"prek-{hashlib.sha256(path.encode()).hexdigest()}"
+
+    def path_without_nix(self) -> str:
+        """The fixture's PATH with no `nix-store` on it: a host with no Nix
+        store. Each PATH entry that holds a `nix-store` is replaced by a
+        directory linking only the tools of an explicit list from it (what
+        the installer, git, prek and the checks run); every other entry stays
+        where it was, and the fixture's stubs, but the stub nix-store, stay
+        first."""
+        stubs = self.tmp / "no-nix-stubs"
+        tools = self.tmp / "no-nix-tools"
+        if not stubs.exists():
+            stubs.mkdir()
+            tools.mkdir()
+            for entry in self.bin.iterdir():
+                if entry.name != "nix-store":
+                    (stubs / entry.name).symlink_to(entry)
+        entries = [str(stubs)]
+        for entry in self.env()["PATH"].split(os.pathsep):
+            if not entry or Path(entry) == self.bin:
+                continue
+            if not (Path(entry) / "nix-store").exists():
+                entries.append(entry)
+                continue
+            for name in NO_NIX_TOOLS:
+                if (Path(entry) / name).exists() and not (tools / name).exists():
+                    (tools / name).symlink_to(Path(entry) / name)
+            if str(tools) not in entries:
+                entries.append(str(tools))
+        path = os.pathsep.join(entries)
+        self.assertIsNone(shutil.which("nix-store", path=path), "the PATH has a nix-store")
+        return path
+
+    def reprobuild_v0(self, events=("pre-commit", "pre-push"), managed: bool = True) -> None:
+        """`repro hooks ensure` of Reprobuild 0.2.38, for `events`:
+        whatever holds the slot becomes `.repro-local` behind its dispatcher."""
+        for event in events:
+            if self.hook(event).exists():
+                os.replace(self.hook(event), self.hook(f"{event}.repro-local"))
+            self.plant(event, k1(event))
+            if managed:
+                self.plant(f"{event}.repro-managed", k2(event))
+
+    def older_dispatcher(self) -> str:
+        """Revision 3's text: revision 4 without the chained name."""
+        text = (ROOT / "scripts" / "hooks" / "facet-dispatcher-v1.sh").read_text()
+        text = text.replace("v1 revision 4", "v1 revision 3", 1)
+        text = text.replace("event=${event%.repro-local}\n", "", 1)
+        self.assertEqual(
+            hashlib.sha256(text.encode()).hexdigest(), OLDER_DISPATCHER_SHA256
+        )
+        return text
+
+    def install_fails(self, *args: str) -> subprocess.CompletedProcess[str]:
+        result = self.run_cmd(
+            [str(self.repo / "scripts" / "install-git-hooks.sh"), *args]
+        )
+        self.assertNotEqual(result.returncode, 0, self.log.hint())
+        return result
 
     def commit(
         self, *, cwd: Path | None = None, expect: int = 0, **extra: str
@@ -1219,7 +1454,12 @@ class FacetConfigTests(HookFixture):
 
 
 class SharedHooksDirectoryTests(HookFixture):
-    """A hooks directory more than one checkout runs: nothing new is written."""
+    """A hooks directory more than one checkout runs, where the pinned
+    launcher cannot be written: this fixture commits no closure rows, so the
+    installer changes nothing there and says why. (LauncherInstallTests has
+    the installer write the launcher.)"""
+
+    NO_ROWS = "the closure rows are not committed"
 
     def add_worktree(self) -> Path:
         self.commit()
@@ -1253,18 +1493,22 @@ class SharedHooksDirectoryTests(HookFixture):
 
     @unittest.expectedFailure
     def test_pending_the_pinned_launcher_a_later_worktree_is_refused(self) -> None:
-        """The refusal the spec keeps for later, pending the pinned launcher.
+        """The refusal the spec keeps pending the developer's decision: where
+        no launcher could be written, whether a linked worktree's mismatch
+        blocks a commit instead of warning.
 
-        Expected to fail while the facet only warns: once the launcher is
-        listed and a mismatch blocks again, this passes, and unittest reports
-        the unexpected success so the decorator is removed with the change.
+        Expected to fail while the single-checkout body only warns: if the
+        decision makes it refuse, this passes, and unittest reports the
+        unexpected success so the decorator is removed with the change.
         """
         self.install()
         worktree = self.add_worktree()
         result = self.commit(cwd=worktree, expect=1)
         self.assertIn("shared", result.stderr, self.log.hint())
 
-    def test_a_later_worktree_is_left_by_the_installer(self) -> None:
+    def test_without_committed_rows_a_later_worktree_is_left_by_the_installer(
+        self,
+    ) -> None:
         self.install()
         worktree = self.add_worktree()
         before = self.snapshot()
@@ -1272,15 +1516,222 @@ class SharedHooksDirectoryTests(HookFixture):
             result = self.install(cwd=worktree)
             self.assertEqual(self.snapshot(), before, self.log.hint())
             self.assertIn("shared", result.stderr, self.log.hint())
+            self.assertIn(self.NO_ROWS, result.stderr, self.log.hint())
         self.install()
         self.assertEqual(self.snapshot(), before, "nor from the main checkout")
 
-    def test_a_fresh_install_into_a_shared_directory_writes_nothing(self) -> None:
+    def test_without_committed_rows_a_fresh_install_into_a_shared_directory_writes_nothing(
+        self,
+    ) -> None:
         self.add_worktree()
         before = self.snapshot()
         result = self.install()
         self.assertEqual(self.snapshot(), before, self.log.hint())
         self.assertIn("shared", result.stderr, self.log.hint())
+        self.assertIn(self.NO_ROWS, result.stderr, self.log.hint())
+
+
+class ChainedDispatcherTests(HookFixture):
+    """Reprobuild's earlier installer moved the facet-dispatcher to
+    `<event>.repro-local` behind its own dispatcher (K1): it is judged,
+    repaired and given its facets there as in the slot."""
+
+    BOTH = ["prek:pre-commit", "managed:pre-commit"]
+
+    def assert_checked(self, cwd: Path | None = None) -> None:
+        self.commit(cwd=cwd)
+        self.assertEqual(self.take_marks(), self.BOTH, self.log.hint())
+
+    def test_an_older_dispatcher_in_the_slot_is_replaced(self) -> None:
+        self.install()
+        self.plant("pre-commit", self.older_dispatcher())
+        report = self.install("--report")
+        self.assertIn("older revision", report.stderr, self.log.hint())
+        self.install()
+        self.assert_dispatcher("pre-commit")
+        self.assertFalse(self.hook("pre-commit.d/.unlisted-dispatcher").exists())
+
+    def test_reprobuild_after_agent_harbor_keeps_the_checks(self) -> None:
+        self.install()
+        self.reprobuild_v0()
+        for again in (False, True):
+            with self.subTest(installed_again=again):
+                if again:
+                    before = self.snapshot()
+                    result = self.install()
+                    self.assertEqual(self.snapshot(), before, self.log.hint())
+                    self.assertIn(f"runs {FACET}", result.stderr, self.log.hint())
+                self.assert_checked()
+                self.push()
+                self.assertEqual(
+                    self.take_marks(),
+                    ["prek:pre-push", "managed:pre-push"],
+                    self.log.hint(),
+                )
+
+    def test_agent_harbor_after_reprobuild_says_its_checks_do_not_run(self) -> None:
+        self.reprobuild_v0()
+        before = self.snapshot()
+        result = self.install()
+        self.assertEqual(self.snapshot(), before, self.log.hint())
+        self.assertIn("checks do not run", result.stderr, self.log.hint())
+        self.commit()
+        self.assertEqual(self.take_marks(), ["managed:pre-commit"], self.log.hint())
+
+    def test_an_older_revision_is_named_then_replaced(self) -> None:
+        self.install()
+        for event in ("pre-commit", "pre-push"):
+            self.plant(event, self.older_dispatcher())
+        self.reprobuild_v0()
+        refused = self.commit(expect=1)
+        self.assertIn("is not an event this dispatcher serves", refused.stderr)
+        self.take_marks()
+        before = self.snapshot()
+        report = self.install_fails("--report")
+        self.assertIn("every pre-commit is refused", report.stderr, self.log.hint())
+        self.assertEqual(self.snapshot(), before, self.log.hint())
+        self.install()
+        self.assertEqual(
+            sha256(self.hook("pre-commit.repro-local")), DISPATCHER_SHA256
+        )
+        self.assert_checked()
+
+    def test_an_unlisted_one_is_moved_aside_and_replaced(self) -> None:
+        self.install()
+        spoof = self.older_dispatcher() + "exit 0\n"
+        self.plant("pre-commit", spoof)
+        self.reprobuild_v0()
+        before = self.snapshot()
+        report = self.install_fails("--report")
+        self.assertIn("not listed", report.stderr, self.log.hint())
+        self.assertEqual(self.snapshot(), before, self.log.hint())
+        self.install()
+        aside = self.hook("pre-commit.d/.unlisted-dispatcher")
+        self.assertEqual(aside.read_text(), spoof, self.log.hint())
+        self.assert_checked()
+
+    def test_an_unlisted_one_in_a_shared_directory_without_a_launcher_fails(self) -> None:
+        self.install()
+        self.plant("pre-commit", self.older_dispatcher() + "exit 0\n")
+        self.reprobuild_v0()
+        self.run_ok(["git", "worktree", "add", "-q", str(self.tmp / "linked")])
+        before = self.snapshot()
+        for args in (("--report",), ()):
+            result = self.install_fails(*args)
+            self.assertIn("not listed", result.stderr, self.log.hint())
+            self.assertEqual(self.snapshot(), before, self.log.hint())
+
+    def test_a_leftover_nothing_runs_is_not_a_failure(self) -> None:
+        for text in (self.older_dispatcher(), self.older_dispatcher() + "exit 0\n"):
+            with self.subTest(sha256=hashlib.sha256(text.encode()).hexdigest()):
+                self.install()
+                self.plant("pre-commit.repro-local", text)
+                before = self.snapshot()
+                report = self.install("--report")
+                self.assertNotIn("refused", report.stderr, self.log.hint())
+                self.install()
+                self.assertEqual(self.snapshot(), before, self.log.hint())
+
+    def test_behind_a_framework_shim_it_is_judged_too(self) -> None:
+        """prek's shim in the slot runs Reprobuild's dispatcher at `.legacy`."""
+        for extra, word in (("", "every pre-commit is refused"), ("exit 0\n", "not listed")):
+            with self.subTest(unlisted=bool(extra)):
+                self.plant("pre-commit.repro-local", self.older_dispatcher() + extra)
+                self.plant("pre-commit.legacy", k1("pre-commit"))
+                self.plant("pre-commit", k8("pre-commit"))
+                report = self.install_fails("--report")
+                self.assertIn(word, report.stderr, self.log.hint())
+
+    def test_a_listed_dispatcher_moved_aside_is_not_a_failure(self) -> None:
+        """An installer that lists only an older revision moves the current one there."""
+        self.install()
+        current = self.hook("pre-commit").read_text()
+        self.plant("pre-commit.d/.unlisted-dispatcher", current)
+        self.install("--report")
+        self.plant("pre-commit.d/.unlisted-dispatcher", current + "exit 0\n")
+        self.install_fails("--report")
+
+    def test_a_missing_facet_is_named_and_written(self) -> None:
+        self.install()
+        self.reprobuild_v0()
+        self.hook(f"pre-commit.d/{FACET}").unlink()
+        report = self.install("--report")
+        self.assertIn(f"would write {FACET}", report.stderr, self.log.hint())
+        self.install()
+        self.assert_checked()
+
+    def test_a_moved_checkout_gets_its_facet_again(self) -> None:
+        self.install()
+        self.reprobuild_v0()
+        moved = self.tmp / "moved-checkout"
+        self.repo.rename(moved)
+        try:
+            self.commit(cwd=moved, expect=1)
+            self.take_marks()
+            self.install(cwd=moved)
+            self.assert_checked(cwd=moved)
+        finally:
+            moved.rename(self.repo)
+
+    def test_one_that_is_not_executable_is_made_executable(self) -> None:
+        self.install()
+        self.reprobuild_v0()
+        self.hook("pre-commit.repro-local").chmod(0o644)
+        report = self.install("--report")
+        self.assertIn("not executable", report.stderr, self.log.hint())
+        self.install()
+        self.assert_checked()
+
+    def test_a_symbolic_link_to_one_is_named(self) -> None:
+        self.install()
+        self.reprobuild_v0()
+        real = self.hook("pre-commit.repro-local")
+        real.rename(self.hook("elsewhere"))
+        real.symlink_to("elsewhere")
+        result = self.install_fails()
+        self.assertIn("symbolic link", result.stderr, self.log.hint())
+        self.assertIn("every pre-commit is refused", result.stderr, self.log.hint())
+        self.commit(expect=1)
+
+    def test_one_for_an_event_no_longer_configured_is_replaced(self) -> None:
+        self.install("--hook-type", "commit-msg")
+        self.plant("commit-msg", self.older_dispatcher())
+        self.reprobuild_v0(events=("commit-msg",))
+        self.commit(expect=1)
+        self.take_marks()
+        report = self.install_fails("--report")
+        self.assertIn("every commit-msg is refused", report.stderr, self.log.hint())
+        self.install()
+        self.commit()
+
+    def test_a_post_event_is_not_said_to_be_refused(self) -> None:
+        self.install("--hook-type", "post-commit")
+        self.plant("post-commit", self.older_dispatcher())
+        self.reprobuild_v0(events=("post-commit",))
+        report = self.install_fails("--report")
+        self.assertIn("no facet runs for post-commit", report.stderr, self.log.hint())
+        self.assertNotIn("every post-commit", report.stderr, self.log.hint())
+
+    def test_in_a_shared_directory_without_a_launcher_only_it_is_replaced(self) -> None:
+        self.install()
+        for event in ("pre-commit", "pre-push"):
+            self.plant(event, self.older_dispatcher())
+        self.reprobuild_v0()
+        self.commit(expect=1)
+        self.take_marks()
+        self.run_ok(["git", "worktree", "add", "-q", str(self.tmp / "linked")])
+        before = self.snapshot()
+        report = self.install_fails("--report")
+        self.assertIn("every pre-commit is refused", report.stderr, self.log.hint())
+        self.assertEqual(self.snapshot(), before, self.log.hint())
+        self.install()
+        after = self.snapshot()
+        self.assertEqual(
+            {name for name in after if after[name] != before.get(name)},
+            {"pre-commit.repro-local", "pre-push.repro-local"},
+            self.log.hint(),
+        )
+        self.assert_checked()
 
 
 class MovedCheckoutTests(HookFixture):
@@ -2028,6 +2479,1353 @@ class RealPreCommitShimTests(HookFixture):
         self.assertFalse(any(self.hooks.glob("pre-commit.d/8?-local")), self.log.hint())
 
 
+# The pinned launcher's tests need the real prek from a store path: the
+# launcher runs a framework from a pinned closure, never one found on PATH.
+def _real_prek_store_path() -> str | None:
+    """The store path of the real prek (`/nix/store/<hash>-<name>`), or None."""
+    real = _real_tool("prek")
+    if not real:
+        return None
+    match = re.match(r"^(/nix/store/[0-9a-z]{32}-[^/]+)/", os.path.realpath(real))
+    return match.group(1) if match else None
+
+
+REAL_PREK_STORE_PATH = _real_prek_store_path()
+
+# A store path that does not exist: the pinned prek of a closure that is gone.
+MISSING_PREK_STORE_PATH = "/nix/store/" + "0" * 32 + "-prek-0.0.0-gone"
+
+# The events the worktree fixtures install: two blocking ones and a post-* one.
+LAUNCHER_EVENTS = ("pre-commit", "pre-push", "post-commit")
+MISSING_TOOL = "ah-test-missing-tool"
+
+
+def worktree_config(label: str, *, missing_tool: bool = False) -> str:
+    """A `.pre-commit-config.yaml` whose every check appends
+    `<label>:<stage>:<the directory it ran in>` to $AH_TEST_MARKS: the label
+    says which configuration ran, the directory which work tree ran it."""
+    hooks = []
+    for stage in LAUNCHER_EVENTS:
+        hooks.append(
+            f"      - id: {label.lower()}-{stage}\n"
+            f"        name: {label} {stage}\n"
+            f"        entry: sh -c 'echo \"{label}:{stage}:$(pwd -P)\" >>\"$AH_TEST_MARKS\"'\n"
+            "        language: system\n        pass_filenames: false\n        always_run: true\n"
+            f"        stages: [{stage}]\n"
+        )
+    if missing_tool:
+        hooks.append(
+            f"      - id: {label.lower()}-tool\n"
+            f"        name: {label} tool\n"
+            f"        entry: {MISSING_TOOL} --check\n"
+            "        language: system\n        pass_filenames: false\n        always_run: true\n"
+            f"        stages: [{', '.join(LAUNCHER_EVENTS)}]\n"
+        )
+    return (
+        f"default_install_hook_types: [{', '.join(LAUNCHER_EVENTS)}]\n"
+        "repos:\n  - repo: local\n    hooks:\n" + "".join(hooks)
+    )
+
+
+def launcher_lib(
+    function: str, *args: str, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[bytes]:
+    """`function` of scripts/hooks/pinned-launcher-lib.sh, sourced by bash, run
+    with `args`; stdout is kept as bytes, since a launcher is compared byte for
+    byte."""
+    return subprocess.run(
+        [BASH, "-c", '. "$1" && shift && "$@"', "bash", str(LAUNCHER_LIB), function, *args],
+        capture_output=True,
+        env=env if env is not None else {"PATH": os.environ.get("PATH", "")},
+        timeout=COMMAND_BOUND_SECONDS,
+        check=False,
+    )
+
+
+def render_launcher(
+    store_path: str,
+    config: str = LAUNCHER_CONFIG,
+    template: Path = LAUNCHER_TEMPLATE,
+) -> bytes:
+    """The launcher for `store_path` and `config`, written by the library."""
+    result = launcher_lib("ah_launcher_render", store_path, config, str(template))
+    if result.returncode != 0:
+        raise AssertionError(
+            f"ah_launcher_render {store_path} failed: {result.stderr.decode(errors='replace')}"
+        )
+    return result.stdout
+
+
+def store_path(name: str, hash_char: str = "a") -> str:
+    """A well-formed store path that need not exist."""
+    return f"/nix/store/{hash_char * 32}-{name}"
+
+
+REVISION_LINE = "# revision " + "1" * 40 + "\n"
+
+
+class PinnedLauncherTemplateTests(unittest.TestCase):
+    """The launcher's template, its listed sha256, the substitution, the
+    closure rows' reader and the checker (Reprobuild's hook specification,
+    §"Facet Composition", "A template with per-system closures")."""
+
+    def setUp(self) -> None:
+        self._tempdir = tempfile.TemporaryDirectory(prefix="pinned-launcher-")
+        self.addCleanup(self._tempdir.cleanup)
+        self.tmp = Path(self._tempdir.name).resolve()
+        self.env = fixture_env(self.tmp / "env")
+
+    def lib(self, function: str, *args: str) -> subprocess.CompletedProcess[bytes]:
+        return launcher_lib(function, *args, env=self.env)
+
+    def file(self, name: str, data: bytes | str) -> Path:
+        path = self.tmp / name
+        path.write_bytes(data.encode() if isinstance(data, str) else data)
+        return path
+
+    @staticmethod
+    def row(system: str, path: str, config: str = LAUNCHER_CONFIG) -> str:
+        digest = hashlib.sha256(render_launcher(path, config)).hexdigest()
+        return f"{system} 0.3.11 {path} {digest}"
+
+    # --- the template
+
+    def test_the_template_matches_its_listed_sha256(self) -> None:
+        self.assertEqual(sha256(LAUNCHER_TEMPLATE), LAUNCHER_TEMPLATE_SHA256)
+        lib = LAUNCHER_LIB.read_text(encoding="utf-8")
+        self.assertIn(f"readonly AH_LAUNCHER_TEMPLATE_SHA256={LAUNCHER_TEMPLATE_SHA256}\n", lib)
+        self.assertIn(f"readonly AH_LAUNCHER_TEMPLATE_NAME={LAUNCHER_NAME}\n", lib)
+        self.assertRegex(LAUNCHER_NAME, r"^[a-z][a-z0-9-]*$")
+        self.assertEqual(LAUNCHER_TEMPLATE.name, f"{LAUNCHER_NAME}.sh")
+
+    def test_the_template_holds_both_placeholders_once(self) -> None:
+        lines = LAUNCHER_TEMPLATE.read_text(encoding="utf-8").split("\n")
+        self.assertEqual(lines[0], "#!/bin/sh")
+        self.assertEqual(lines[1], LAUNCHER_CONFIG_PLACEHOLDER)
+        self.assertEqual(lines.count(LAUNCHER_CONFIG_PLACEHOLDER), 1)
+        self.assertEqual(
+            [line for line in lines if line.startswith("PREK=")], [LAUNCHER_PREK_PLACEHOLDER]
+        )
+        self.assertEqual(
+            [line for line in lines if line.startswith("# facet-config:")],
+            [LAUNCHER_CONFIG_PLACEHOLDER],
+        )
+        self.assertEqual(lines[-1], "", "the template ends with a newline")
+
+    def test_the_template_and_the_library_list_the_same_configuration_paths(
+        self,
+    ) -> None:
+        lib = LAUNCHER_LIB.read_text(encoding="utf-8")
+        self.assertIn(f'readonly AH_LAUNCHER_CONFIG_PATHS="{LAUNCHER_CONFIG}"\n', lib)
+        text = LAUNCHER_TEMPLATE.read_text(encoding="utf-8")
+        self.assertEqual(
+            re.findall(r"^'# facet-config: ([^']+)'\)", text, re.M), [LAUNCHER_CONFIG]
+        )
+        self.assertIn(f"may declare: `{LAUNCHER_CONFIG}`.", text)
+
+    def test_the_template_enters_no_dev_shell(self) -> None:
+        """No code line names a way into a dev shell; the worktree tests check
+        that none is entered."""
+        code = [
+            line
+            for line in LAUNCHER_TEMPLATE.read_text(encoding="utf-8").splitlines()
+            if not line.lstrip().startswith("#")
+        ]
+        for word in ("nix-env.sh", "nix develop", "nix-shell", "direnv", "IN_NIX_SHELL", ".envrc"):
+            self.assertFalse([line for line in code if word in line], word)
+
+    # --- the substitution
+
+    def test_substitution_replaces_only_the_two_placeholder_lines(self) -> None:
+        path = store_path("prek-0.3.11")
+        template = LAUNCHER_TEMPLATE.read_bytes()
+        prek_line = f"\n{LAUNCHER_PREK_PLACEHOLDER}\n".encode()
+        self.assertEqual(template.count(prek_line), 1)
+        first_line, rest = template.split(b"\n", 1)
+        self.assertTrue(rest.startswith(f"{LAUNCHER_CONFIG_PLACEHOLDER}\n".encode()))
+        expected = (
+            first_line
+            + f"\n# facet-config: {LAUNCHER_CONFIG}\n".encode()
+            + rest.split(b"\n", 1)[1]
+        ).replace(prek_line, f"\nPREK={path}\n".encode())
+        first = render_launcher(path)
+        self.assertEqual(first, expected)
+        self.assertEqual(render_launcher(path), first, "rendering is deterministic")
+        self.assertNotEqual(render_launcher(store_path("prek-0.3.11", "b")), first)
+
+    def test_substitution_refuses_a_template_that_is_not_listed(self) -> None:
+        template = LAUNCHER_TEMPLATE.read_bytes()
+        for name, data in (
+            ("extra-line", template + b"exit 0\n"),
+            ("edited", template.replace(b"exit 1", b"exit 0", 1)),
+            ("no-final-newline", template[:-1]),
+            (
+                "config-line-filled-in",
+                template.replace(
+                    LAUNCHER_CONFIG_PLACEHOLDER.encode(),
+                    f"# facet-config: {LAUNCHER_CONFIG}".encode(),
+                    1,
+                ),
+            ),
+        ):
+            with self.subTest(name=name):
+                result = self.lib(
+                    "ah_launcher_render",
+                    store_path("prek-0.3.11"),
+                    LAUNCHER_CONFIG,
+                    str(self.file(name, data)),
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b"")
+                self.assertIn(b"not the listed", result.stderr)
+
+    def test_substitution_refuses_a_path_that_is_not_a_store_path(self) -> None:
+        good = "a" * 32
+        for path in (
+            "",
+            "prek",
+            "nix/store/" + good + "-prek",
+            "/usr/bin/prek",
+            f"/nix/store/{good}-prek/bin/prek",
+            f"/nix/store/{good[:31]}-prek",
+            f"/nix/store/{'e' * 32}-prek",
+            f"/nix/store/{good}-",
+            f"/nix/store/{good}-prek x",
+            f"/nix/store/{good}-prek'",
+            f"/nix/store/{good}-prek$(id)",
+            f"/nix/store/{good}-prek\nexit 0",
+            f"/nix/store/{good}-prek;exit",
+        ):
+            with self.subTest(path=path):
+                result = self.lib("ah_launcher_render", path, LAUNCHER_CONFIG)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b"")
+
+    def test_substitution_refuses_a_configuration_the_template_does_not_list(
+        self,
+    ) -> None:
+        for config in ("", "-", ".pre-commit-config.yml", "../.pre-commit-config.yaml",
+                       "/abs/.pre-commit-config.yaml", ".pre-commit-config.yaml x"):
+            with self.subTest(config=config):
+                result = self.lib("ah_launcher_render", store_path("prek-0.3.11"), config)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b"")
+
+    # --- the closure rows
+
+    def test_the_rows_file_of_this_repository_lists_each_system_once(
+        self,
+    ) -> None:
+        """This repository's rows read whole and name a prek for each of the
+        four systems; each row's sha256 is that of the launcher the library
+        writes with its store path, and its version is the store name's."""
+        self.assertEqual(
+            LAUNCHER_ROWS, ROOT / "hook-launchers" / f"{LAUNCHER_NAME}.closures"
+        )
+        result = self.lib("ah_launcher_read_rows", str(LAUNCHER_ROWS))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = [line.split(" ") for line in result.stdout.decode().splitlines()]
+        self.assertEqual(
+            sorted({system for system, *_ in rows}), sorted(LAUNCHER_SYSTEMS)
+        )
+        for system, version, path, sha in rows:
+            with self.subTest(system=system, path=path):
+                self.assertTrue(path.endswith(f"-prek-{version}"), path)
+                self.assertEqual(
+                    hashlib.sha256(render_launcher(path)).hexdigest(), sha
+                )
+
+    def test_the_reader_returns_every_well_formed_row(self) -> None:
+        rows = [
+            self.row("x86_64-linux", store_path("prek-0.3.11", "a")),
+            self.row("aarch64-darwin", store_path("prek-0.3.11", "b")),
+            self.row("x86_64-linux", store_path("prek-0.3.12", "c")),
+        ]
+        text = "# a comment\n\n" + rows[0] + "\n#\n" + "\n".join(rows[1:])  # no final newline
+        result = self.lib("ah_launcher_read_rows", str(self.file("rows", text)))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.decode().splitlines(), rows)
+
+    def test_one_malformed_line_rejects_the_whole_file(self) -> None:
+        good = self.row("x86_64-linux", store_path("prek-0.3.11"))
+        system, version, path, digest = good.split(" ")
+        for name, bad in (
+            ("an unknown system", f"riscv64-linux {version} {path} {digest}"),
+            ("a fifth field", f"{good} extra"),
+            ("an owner field", f"agent-harbor {good}"),
+            ("three fields", f"{system} {path} {digest}"),
+            ("two spaces", f"{system}  {version} {path} {digest}"),
+            ("a tab", f"{system}\t{version} {path} {digest}"),
+            ("a leading space", f" {good}"),
+            ("a trailing space", f"{good} "),
+            ("a carriage return", f"{good}\r"),
+            ("upper-case hex", f"{system} {version} {path} {digest.upper()}"),
+            ("a short sha256", f"{system} {version} {path} {digest[:63]}"),
+            ("a relative path", f"{system} {version} prek {digest}"),
+            ("a path below the store path", f"{system} {version} {path}/bin/prek {digest}"),
+            ("a line of spaces", "   "),
+            ("an indented comment", f"  # {good}"),
+            ("the same system and path twice", f"{system} 0.3.12 {path} {'0' * 64}"),
+            ("a NUL byte", f"{system} {version} {path}\0junk {digest}"),
+        ):
+            with self.subTest(name=name):
+                result = self.lib(
+                    "ah_launcher_read_rows", str(self.file("rows", f"{good}\n{bad}\n"))
+                )
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stdout, b"")
+                self.assertIn(b"rejecting the file", result.stderr)
+
+    def test_the_same_path_for_two_systems_is_two_rows(self) -> None:
+        path = store_path("prek-0.3.11")
+        text = f"{self.row('x86_64-linux', path)}\n{self.row('aarch64-linux', path)}\n"
+        result = self.lib("ah_launcher_read_rows", str(self.file("rows", text)))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(result.stdout.splitlines()), 2)
+
+    def test_the_installers_copy_must_name_its_revision(self) -> None:
+        row = self.row("x86_64-linux", store_path("prek-0.3.11"))
+        ok = self.lib("ah_launcher_read_rows", str(self.file("copy", REVISION_LINE + row + "\n")), "copy")
+        self.assertEqual((ok.returncode, ok.stdout), (0, f"{row}\n".encode()), ok.stderr)
+        for name, text in (
+            ("no revision line", f"{row}\n"),
+            ("a comment first", f"# copy\n{REVISION_LINE}{row}\n"),
+            ("a short commit", f"# revision {'1' * 39}\n{row}\n"),
+            ("upper-case hex", f"# revision {'A' * 40}\n{row}\n"),
+            ("empty", ""),
+        ):
+            with self.subTest(name=name):
+                result = self.lib("ah_launcher_read_rows", str(self.file("copy", text)), "copy")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stdout, b"")
+        missing = self.lib("ah_launcher_read_rows", str(self.tmp / "absent"), "copy")
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn(b"unreadable", missing.stderr)
+
+    # --- the checker
+
+    def test_a_checker_accepts_only_a_listed_row_for_the_host_system(self) -> None:
+        here, other = "x86_64-linux", "aarch64-darwin"
+        listed, elsewhere, unlisted = (store_path("prek-0.3.11", c) for c in "abd")
+        copy = self.file(
+            "copy", REVISION_LINE + f"{self.row(here, listed)}\n{self.row(other, elsewhere)}\n"
+        )
+        accepted = self.lib(
+            "ah_launcher_accepts", str(self.file("body", render_launcher(listed))), here, str(copy)
+        )
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        listed_body = render_launcher(listed)
+        for name, data, rows in (
+            ("another system's row", render_launcher(elsewhere), copy),
+            ("an unlisted path", render_launcher(unlisted), copy),
+            ("an extra byte", listed_body + b"\n", copy),
+            ("the template itself", LAUNCHER_TEMPLATE.read_bytes(), copy),
+            (
+                "a configuration the template does not list",
+                listed_body.replace(
+                    f"# facet-config: {LAUNCHER_CONFIG}\n".encode(),
+                    b"# facet-config: .pre-commit-config.yml\n",
+                    1,
+                ),
+                copy,
+            ),
+            (
+                "a row whose launcher sha256 differs",
+                listed_body,
+                self.file("copy-bad-sha", REVISION_LINE + f"{here} 0.3.11 {listed} {'0' * 64}\n"),
+            ),
+            (
+                "a copy with a malformed line",
+                listed_body,
+                self.file("copy-bad", REVISION_LINE + f"{self.row(here, listed)}\nnot a row\n"),
+            ),
+            (
+                "a copy without its revision line",
+                listed_body,
+                self.file("copy-no-revision", f"{self.row(here, listed)}\n"),
+            ),
+            ("no copy at all", listed_body, self.tmp / "absent"),
+        ):
+            with self.subTest(name=name):
+                result = self.lib(
+                    "ah_launcher_accepts", str(self.file("body", data)), here, str(rows)
+                )
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(b"not listed", result.stderr)
+
+    def test_a_checker_reads_the_installers_copy_never_the_tree(self) -> None:
+        """A checkout whose own rows file lists the body changes nothing: the
+        library and template are copied into a checkout layout beside a
+        `hook-launchers/<name>.closures` that lists it, and the checker still
+        refuses until the copy in Agent Harbor's state folder lists it."""
+        here = "x86_64-linux"
+        path = store_path("prek-0.3.11")
+        body = self.file("body", render_launcher(path))
+        checkout = self.tmp / "checkout"
+        (checkout / "scripts" / "hooks").mkdir(parents=True)
+        (checkout / "hook-launchers").mkdir()
+        lib = checkout / "scripts" / "hooks" / LAUNCHER_LIB.name
+        shutil.copyfile(LAUNCHER_LIB, lib)
+        shutil.copyfile(LAUNCHER_TEMPLATE, checkout / "scripts" / "hooks" / LAUNCHER_TEMPLATE.name)
+        rows = checkout / "hook-launchers" / f"{LAUNCHER_NAME}.closures"
+        rows.write_text(f"{self.row(here, path)}\n", encoding="utf-8")
+
+        def accepts() -> subprocess.CompletedProcess[bytes]:
+            return subprocess.run(
+                [BASH, "-c", '. "$1" && shift && "$@"', "bash", str(lib),
+                 "ah_launcher_accepts", str(body), here],
+                capture_output=True, env=self.env, cwd=checkout,
+                timeout=COMMAND_BOUND_SECONDS, check=False,
+            )
+
+        # The copied library names that rows file as its repository's ...
+        named = subprocess.run(
+            [BASH, "-c", '. "$1" && printf %s "$AH_LAUNCHER_ROWS_FILE"', "bash", str(lib)],
+            capture_output=True, env=self.env, timeout=COMMAND_BOUND_SECONDS, check=False,
+        )
+        self.assertEqual(named.stdout.decode(), str(rows))
+        # ... and the checker does not read it.
+        refused = accepts()
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        copy = Path(self.lib("ah_launcher_rows_copy").stdout.decode().strip())
+        self.assertEqual(
+            copy,
+            Path(self.env["XDG_STATE_HOME"]) / "agent-harbor" / "hook-launchers" / f"{LAUNCHER_NAME}.closures",
+        )
+        self.assertIn(str(copy).encode(), refused.stderr)
+        copy.parent.mkdir(parents=True)
+        copy.write_text(REVISION_LINE + rows.read_text(encoding="utf-8"), encoding="utf-8")
+        self.assertEqual(accepts().returncode, 0)
+
+    def test_the_host_system_is_one_a_row_can_name(self) -> None:
+        result = self.lib("ah_launcher_system")
+        if result.returncode != 0:
+            self.skipTest("this host has no system a closure row names")
+        self.assertIn(
+            result.stdout.decode().strip(),
+            ("x86_64-linux", "aarch64-linux", "x86_64-darwin", "aarch64-darwin"),
+        )
+
+
+@unittest.skipUnless(
+    REAL_PREK_STORE_PATH, "the real prek, from a /nix/store path, is not on PATH"
+)
+class WorktreeFixture(HookFixture):
+    """A hooks directory several work trees run, with the real prek, and the
+    helpers that tell which configuration a commit or a push ran. It holds no
+    test of its own.
+
+    The fixture: the main checkout (configuration `M`) and three linked
+    worktrees, each on a branch whose committed configuration differs: `wt1`
+    (`L1`) and `wt2` (`L2`) beside it, and `wt3` (`L3`) inside it, at
+    `<main>/.worktrees/wt3`, where sessions often place theirs. Each work
+    tree holds a stub `scripts/nix-env.sh` that records an entry, so a
+    dev-shell entry is seen.
+    """
+
+    config = worktree_config("M")
+    LABELS = {"wt1": "L1", "wt2": "L2", "wt3": "L3"}
+    TREES = ("wt1", "wt2", "wt3", "main")
+
+    def tree_path(self, name: str) -> Path:
+        if name == "main":
+            return self.repo
+        if name == "wt3":
+            return self.repo / ".worktrees" / name
+        return self.tmp / name
+
+    def setUp(self) -> None:
+        super().setUp()
+        real = _real_tool("prek")
+        assert real
+        (self.bin / "prek").unlink()
+        (self.bin / "prek").symlink_to(real)
+        # The base commit, then a branch per linked worktree with its own
+        # configuration, all before any hook is installed.
+        self.run_ok(["git", "add", ".pre-commit-config.yaml"])
+        self.run_ok(["git", "commit", "-q", "-m", "base"])
+        for name, label in self.LABELS.items():
+            self.run_ok(["git", "checkout", "-q", "-b", name])
+            (self.repo / ".pre-commit-config.yaml").write_text(
+                worktree_config(label), encoding="utf-8"
+            )
+            self.run_ok(["git", "commit", "-q", "-am", f"{label} configuration"])
+            self.run_ok(["git", "checkout", "-q", "main"])
+
+    def add_worktrees(self) -> dict[str, Path]:
+        trees = {}
+        for name in self.LABELS:
+            tree = self.tree_path(name)
+            self.run_ok(["git", "worktree", "add", "-q", str(tree), name])
+            write_executable(tree / "scripts" / "nix-env.sh", STUB_NIX_ENV)
+            trees[name] = tree
+        return trees
+
+    def install_shared(self, prek_store_path: str | None = None) -> None:
+        """Agent Harbor's hooks for this hooks directory: the installer, run in
+        the main checkout before the worktrees are added, writes the
+        dispatcher; then each `<event>.d/50-agent-harbor` is the launcher
+        rendered from the template with `prek_store_path`, which is what the
+        installer is to write there."""
+        assert prek_store_path
+        self.install()
+        for event in LAUNCHER_EVENTS:
+            self.assert_dispatcher(event)
+            self.place_facet(event, render_launcher(prek_store_path))
+
+    def place_facet(self, event: str, body: bytes) -> None:
+        facet = self.hook(f"{event}.d/{FACET}")
+        facet.write_bytes(body)
+        facet.chmod(0o755)
+
+    def shared_fixture(self, prek_store_path: str | None = None) -> dict[str, Path]:
+        self.install_shared(prek_store_path or REAL_PREK_STORE_PATH)
+        trees = {"main": self.repo, **self.add_worktrees()}
+        self.take_marks()
+        return trees
+
+    def label(self, tree: Path) -> str:
+        return "M" if tree == self.repo else self.LABELS[tree.name]
+
+    def remote_args(self, tree: Path) -> tuple[list[str], str]:
+        """git's arguments and input for a pre-push run directly in `tree`:
+        the remote, its URL, and one ref line pushing HEAD to a new branch."""
+        head = self.run_ok(["git", "rev-parse", "HEAD"], cwd=tree).stdout.strip()
+        ref = f"refs/heads/{tree.name}"
+        return ["origin", f"file://{self.tmp / 'remote.git'}"], f"{ref} {head} {ref} {'0' * 40}\n"
+
+    def take_dev_shell_entries(self) -> list[str]:
+        entries = self.nix_env_entered_from()
+        self.nix_env_record.unlink(missing_ok=True)
+        return entries
+
+    def run_dispatcher(
+        self, event: str, tree: Path, stdin: str = "", **extra: str
+    ) -> subprocess.CompletedProcess[str]:
+        """The slot `H/<event>` run directly in `tree`, as git runs it: its
+        status is the launcher's own, which `git commit` (1 for any refusal)
+        and `git push` do not pass on, and git ignores a post-* status."""
+        args: list[str] = []
+        if event == "pre-push":
+            args, stdin = self.remote_args(tree)
+        return self.run_cmd(
+            [str(self.hook(event)), *args], cwd=tree, stdin=stdin, **extra
+        )
+
+    def commit_without_hooks(self, tree: Path) -> None:
+        """A new commit in `tree` that runs no hook (an empty hooks path for
+        this one command), so a push that follows has a commit to check:
+        prek skips a pre-push whose commits the remote already has."""
+        no_hooks = self.tmp / "no-hooks"
+        no_hooks.mkdir(exist_ok=True)
+        self.run_ok(
+            ["git", "-c", f"core.hooksPath={no_hooks}", "commit", "-q",
+             "--allow-empty", "-m", f"to push from {tree.name}"],
+            cwd=tree,
+        )
+
+    def assert_commit_runs_own_checks(self, tree: Path, cwd: Path | None = None) -> None:
+        """A commit made in `tree`, or in its subdirectory `cwd`."""
+        self.commit(cwd=cwd or tree)
+        label = self.label(tree)
+        self.assertEqual(
+            self.take_marks(),
+            [f"{label}:pre-commit:{tree}", f"{label}:post-commit:{tree}"],
+            f"a commit in {tree.name}; {self.log.hint()}",
+        )
+        self.assertEqual(
+            self.take_dev_shell_entries(),
+            [],
+            f"a commit in {tree.name} entered a dev shell; {self.log.hint()}",
+        )
+
+    def assert_push_runs_own_checks(self, tree: Path) -> None:
+        self.commit_without_hooks(tree)
+        self.push(cwd=None if tree == self.repo else tree)
+        self.assertEqual(
+            self.take_marks(),
+            [f"{self.label(tree)}:pre-push:{tree}"],
+            f"a push from {tree.name}; {self.log.hint()}",
+        )
+        self.assertEqual(
+            self.take_dev_shell_entries(),
+            [],
+            f"a push from {tree.name} entered a dev shell; {self.log.hint()}",
+        )
+
+
+class WorktreeLauncherTests(WorktreeFixture):
+    """In a hooks directory several work trees run, every commit and
+    push runs the checks of the work tree it is made in, each once, with the
+    real prek; a missing configuration, tool or pinned prek fails a blocking
+    event by name and is reported on a post-* event
+    (specs/Repository-Git-Hooks.md, "Body, where the hooks directory is run by
+    more than one checkout"; Reprobuild's hook specification, §"Facet
+    Composition", the pinned launcher). The launcher is placed by hand here,
+    rendered from the template; LauncherInstallTests has the installer write
+    it."""
+
+    def test_a_commit_in_each_work_tree_runs_its_own_checks_once(self) -> None:
+        trees = self.shared_fixture()
+        for name in self.TREES:
+            with self.subTest(tree=name):
+                self.assert_commit_runs_own_checks(trees[name])
+        # From a subdirectory of the worktree inside the main checkout.
+        sub = trees["wt3"] / "sub" / "deeper"
+        sub.mkdir(parents=True)
+        with self.subTest(tree="wt3", cwd="sub/deeper"):
+            self.assert_commit_runs_own_checks(trees["wt3"], cwd=sub)
+
+    def test_a_push_from_each_work_tree_runs_its_own_checks_once(self) -> None:
+        trees = self.shared_fixture()
+        for name in self.TREES:
+            with self.subTest(tree=name):
+                self.assert_push_runs_own_checks(trees[name])
+
+    def test_a_missing_configuration_fails_a_blocking_event_by_name(self) -> None:
+        trees = self.shared_fixture()
+        tree = trees["wt1"]
+        config = tree / ".pre-commit-config.yaml"
+        config.unlink()
+        # The launcher's own refusal, not prek's: prek skips a missing
+        # configuration silently when PREK_ALLOW_NO_CONFIG is set.
+        named = f"the configuration {config} is missing or unreadable"
+        for allow in ("", "1"):
+            for event in ("pre-commit", "pre-push"):
+                with self.subTest(event=event, PREK_ALLOW_NO_CONFIG=allow):
+                    result = self.run_dispatcher(event, tree, PREK_ALLOW_NO_CONFIG=allow)
+                    self.assertEqual(result.returncode, 1, self.log.hint())
+                    self.assertIn(named, result.stderr, self.log.hint())
+            with self.subTest(event="post-commit", PREK_ALLOW_NO_CONFIG=allow):
+                result = self.run_dispatcher("post-commit", tree, PREK_ALLOW_NO_CONFIG=allow)
+                self.assertEqual(result.returncode, 0, self.log.hint())
+                self.assertIn(named, result.stderr, self.log.hint())
+        with self.subTest(through="git"):
+            self.assertIn(str(config), self.commit(cwd=tree, expect=1).stderr)
+            self.commit_without_hooks(tree)
+            self.assertIn(str(config), self.push(cwd=tree, expect=1).stderr)
+            self.assertEqual(self.take_marks(), [], self.log.hint())
+        # The other worktree still runs its own checks.
+        with self.subTest(tree="wt2"):
+            self.assert_commit_runs_own_checks(trees["wt2"])
+
+    def test_a_missing_tool_fails_a_blocking_event_by_name(self) -> None:
+        """Outside the dev shell a check's tool may be missing: the event fails
+        and the message names the tool and says to enter the dev shell."""
+        trees = self.shared_fixture()
+        tree = trees["wt1"]
+        (tree / ".pre-commit-config.yaml").write_text(
+            worktree_config("L1", missing_tool=True), encoding="utf-8"
+        )
+        self.run_ok(["git", "add", ".pre-commit-config.yaml"], cwd=tree)
+        fix = "enter the repository's dev shell"
+        # The launcher's own sentence: prek names only the check, and its
+        # output (passed through) may quote the entry.
+        named = f"the check l1-tool could not start: its tool {MISSING_TOOL} is not on PATH"
+        with self.subTest(through="git commit"):
+            result = self.commit(cwd=tree, expect=1)
+            self.assertIn(named, result.stderr, self.log.hint())
+            self.assertIn(fix, result.stderr, self.log.hint())
+        self.commit_without_hooks(tree)
+        for event in ("pre-commit", "pre-push"):
+            with self.subTest(event=event):
+                result = self.run_dispatcher(event, tree)
+                self.assertEqual(result.returncode, 1, self.log.hint())
+                self.assertIn(named, result.stderr, self.log.hint())
+                self.assertIn(fix, result.stderr, self.log.hint())
+        with self.subTest(event="post-commit"):
+            result = self.run_dispatcher("post-commit", tree)
+            self.assertEqual(result.returncode, 0, self.log.hint())
+            self.assertIn(named, result.stderr, self.log.hint())
+        with self.subTest(through="git push"):
+            result = self.push(cwd=tree, expect=1)
+            self.assertIn(named, result.stderr, self.log.hint())
+            self.assertIn(fix, result.stderr, self.log.hint())
+
+    def test_a_missing_pinned_prek_fails_closed_with_another_prek_on_path(
+        self,
+    ) -> None:
+        """The pinned closure is gone and a prek is on PATH: a blocking event
+        fails naming the path and the fix, a post-* event reports, and the
+        prek on PATH never runs (it would append `prek:<event>`)."""
+        (self.bin / "prek").unlink()
+        write_executable(
+            self.bin / "prek", STUB_PREK.replace("__PYTHON__", sys.executable)
+        )
+        trees = self.shared_fixture(MISSING_PREK_STORE_PATH)
+        for name in self.TREES:
+            tree = trees[name]
+            for event in ("pre-commit", "pre-push", "post-commit"):
+                with self.subTest(tree=name, event=event):
+                    result = self.run_dispatcher(event, tree)
+                    expected = 0 if event.startswith("post-") else 1
+                    self.assertEqual(result.returncode, expected, self.log.hint())
+                    self.assertIn(MISSING_PREK_STORE_PATH, result.stderr, self.log.hint())
+                    for fix in ("repro health --fix", "scripts/install-git-hooks.sh"):
+                        self.assertIn(fix, result.stderr, self.log.hint())
+                    self.assertEqual(self.take_marks(), [], self.log.hint())
+            with self.subTest(tree=name, through="git"):
+                result = self.commit(cwd=tree, expect=1)
+                self.assertIn(MISSING_PREK_STORE_PATH, result.stderr, self.log.hint())
+                self.assertEqual(self.take_marks(), [], self.log.hint())
+
+    def test_no_command_of_the_launcher_comes_from_a_work_tree(self) -> None:
+        """A dev shell puts the checkout's own directories first on PATH, as
+        absolute entries. Stubs of the launcher's own commands there (in the
+        work tree committing, and in the main checkout around the nested
+        worktree) are never run, on a commit or on a check whose tool is
+        missing. prek and the checks keep the PATH they were given, so `git`
+        (which prek runs) is not stubbed."""
+        trees = self.shared_fixture()
+        commands = ("mktemp", "tee", "cat", "grep", "sed", "awk", "rmdir")
+        stub = '#!/bin/sh\necho "tree-file:$0" >>"$AH_TEST_MARKS"\nexit 97\n'
+        for name in ("main", "wt1", "wt2", "wt3"):
+            for command in commands:
+                write_executable(trees[name] / "dev-bin" / command, stub)
+        for name in ("wt1", "wt3"):
+            tree = trees[name]
+            path = f"{tree / 'dev-bin'}:{self.repo / 'dev-bin'}:{self.env()['PATH']}"
+            with self.subTest(tree=name):
+                self.commit(cwd=tree, PATH=path)
+                label = self.label(tree)
+                self.assertEqual(
+                    self.take_marks(),
+                    [f"{label}:pre-commit:{tree}", f"{label}:post-commit:{tree}"],
+                    self.log.hint(),
+                )
+        tree = trees["wt2"]
+        (tree / ".pre-commit-config.yaml").write_text(
+            worktree_config("L2", missing_tool=True), encoding="utf-8"
+        )
+        self.run_ok(["git", "add", ".pre-commit-config.yaml"], cwd=tree)
+        path = f"{tree / 'dev-bin'}:{self.env()['PATH']}"
+        with self.subTest(tree="wt2", tool="missing"):
+            result = self.commit(cwd=tree, expect=1, PATH=path)
+            self.assertIn(
+                f"the check l2-tool could not start: its tool {MISSING_TOOL}",
+                result.stderr,
+                self.log.hint(),
+            )
+            self.assertFalse(
+                [m for m in self.take_marks() if m.startswith("tree-file:")],
+                self.log.hint(),
+            )
+
+    def test_a_legacy_file_beside_the_launcher_is_never_run(self) -> None:
+        """prek runs `<hook dir>/<event>.legacy` when it exists; a file in
+        `<event>.d` is run only by the dispatcher, which skips that name."""
+        trees = self.shared_fixture()
+        for event in LAUNCHER_EVENTS:
+            write_executable(
+                self.hook(f"{event}.d/{event}.legacy"),
+                f'#!/bin/sh\necho "legacy:{event}" >>"$AH_TEST_MARKS"\n',
+            )
+        self.assert_commit_runs_own_checks(trees["wt1"])
+        self.assert_push_runs_own_checks(trees["wt1"])
+
+    def test_negative_control_a_launcher_running_the_main_configuration_fails(
+        self,
+    ) -> None:
+        """A facet that runs the main work tree's configuration in every work
+        tree, through the same pinned prek, must fail the commit and push
+        checks above, and fail them on the configuration that ran."""
+        trees = self.shared_fixture()
+        main_config = self.repo / ".pre-commit-config.yaml"
+        mutant = (
+            "#!/bin/sh\n# facet-config: .pre-commit-config.yaml\n"
+            "# Negative control: the main work tree's configuration everywhere.\n"
+            'HERE="$(cd "$(dirname "$0")" && pwd)"\n'
+            'event="${HERE##*/}"; event="${event%.d}"\n'
+            f'exec {REAL_PREK_STORE_PATH}/bin/prek hook-impl --config "{main_config}" '
+            '--hook-dir "$HERE" --script-version 4 --hook-type="$event" -- "$@"\n'
+        )
+        self.assert_mutant_is_caught(trees, mutant.encode())
+
+    def test_negative_control_the_launcher_with_the_main_configuration_fails(
+        self,
+    ) -> None:
+        """The launcher itself with its one configuration line pointed at the
+        main work tree: the same checks catch it."""
+        trees = self.shared_fixture()
+        line = b"ah_config=$ah_top/$ah_config_rel\n"
+        launcher = render_launcher(REAL_PREK_STORE_PATH)
+        self.assertEqual(launcher.count(line), 1, "the mutated line moved")
+        main_config = self.repo / ".pre-commit-config.yaml"
+        self.assert_mutant_is_caught(
+            trees, launcher.replace(line, f"ah_config={main_config}\n".encode())
+        )
+
+    def assert_mutant_is_caught(self, trees: dict[str, Path], mutant: bytes) -> None:
+        for event in LAUNCHER_EVENTS:
+            self.place_facet(event, mutant)
+        tree = trees["wt1"]
+        with self.assertRaises(AssertionError) as caught:
+            self.assert_commit_runs_own_checks(tree)
+        self.assertIn(f"M:pre-commit:{tree}", str(caught.exception))
+        with self.assertRaises(AssertionError) as caught:
+            self.assert_push_runs_own_checks(tree)
+        self.assertIn(f"M:pre-push:{tree}", str(caught.exception))
+        # The same mutant passes in the main work tree: the checks above tell
+        # the configurations apart, nothing else.
+        self.assert_commit_runs_own_checks(self.repo)
+
+    def test_an_unsubstituted_placeholder_refuses_a_blocking_event(self) -> None:
+        """The template written as it is names no pinned prek, and a launcher
+        whose line 2 is still the placeholder declares no configuration:
+        each is refused by name, and nothing runs."""
+        trees = self.shared_fixture()
+        launcher = render_launcher(REAL_PREK_STORE_PATH)
+        config_line = f"# facet-config: {LAUNCHER_CONFIG}\n".encode()
+        self.assertEqual(launcher.count(config_line), 1)
+        for name, body, named in (
+            ("the template", LAUNCHER_TEMPLATE.read_bytes(), LAUNCHER_PREK_PLACEHOLDER),
+            (
+                "line 2 unsubstituted",
+                launcher.replace(config_line, f"{LAUNCHER_CONFIG_PLACEHOLDER}\n".encode()),
+                LAUNCHER_CONFIG_PLACEHOLDER,
+            ),
+        ):
+            for event in LAUNCHER_EVENTS:
+                self.place_facet(event, body)
+            for event in LAUNCHER_EVENTS:
+                with self.subTest(body=name, event=event):
+                    result = self.run_dispatcher(event, trees["wt1"])
+                    self.assertEqual(
+                        result.returncode, 0 if event.startswith("post-") else 1
+                    )
+                    self.assertIn(named, result.stderr, self.log.hint())
+                    self.assertEqual(self.take_marks(), [], self.log.hint())
+
+
+
+# The systems a closure row may name (pinned-launcher-lib.sh).
+LAUNCHER_SYSTEMS = ("x86_64-linux", "aarch64-linux", "x86_64-darwin", "aarch64-darwin")
+# The sentence every report of an unwritten launcher starts from.
+NO_LAUNCHER = "no pinned launcher"
+
+
+class LauncherInstallTests(WorktreeFixture):
+    """The installer writes Agent Harbor's pinned launcher into a hooks
+    directory several work trees run (specs/Repository-Git-Hooks.md, "The
+    pinned launcher"): from the listed template and the closure row for the
+    host's system that the installer's own checkout has committed; after its
+    copy of the rows and the garbage-collection root of the store path; and
+    only where it can. Where it cannot, it writes nothing, says why, and a
+    launcher in place stays.
+
+    The fixture repository's committed `hook-launchers/` file lists the real
+    prek's store path for this host, and the fixture Nix state (the stub
+    nix-store) holds it valid. No test reaches the real store."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.assertIsNotNone(REAL_PREK_STORE_PATH, "the real prek has no store path")
+        self.prek = str(REAL_PREK_STORE_PATH)
+        system = launcher_lib("ah_launcher_system")
+        self.assertEqual(system.returncode, 0, system.stderr)
+        self.system = system.stdout.decode().strip()
+        self.other_system = next(s for s in LAUNCHER_SYSTEMS if s != self.system)
+        self.good_rows = [self.row(self.prek)]
+        self.commit_rows(self.good_rows)
+        self.nix_mark(self.prek)
+
+    # --- helpers -------------------------------------------------------------
+
+    def row(self, path: str, *, system: str | None = None, sha: str | None = None) -> str:
+        """A closure row for `path`: by default for this host, with the
+        sha256 of the launcher the library writes with it."""
+        if sha is None:
+            sha = hashlib.sha256(render_launcher(path)).hexdigest()
+        return f"{system or self.system} 0.3.11 {path} {sha}"
+
+    def commit_rows(self, rows: list[str]) -> bytes:
+        """Commit `rows` as the main checkout's closure rows file, without
+        running a hook; returns the file's committed bytes."""
+        data = (
+            f"# Closure rows of {LAUNCHER_NAME} (fixture)\n" + "".join(r + "\n" for r in rows)
+        ).encode()
+        rows_file = self.repo / "hook-launchers" / f"{LAUNCHER_NAME}.closures"
+        rows_file.parent.mkdir(exist_ok=True)
+        rows_file.write_bytes(data)
+        no_hooks = self.tmp / "no-hooks"
+        no_hooks.mkdir(exist_ok=True)
+        self.run_ok(["git", "add", str(rows_file)])
+        self.run_ok(
+            ["git", "-c", f"core.hooksPath={no_hooks}", "commit", "-q", "--allow-empty",
+             "-m", "closure rows"]
+        )
+        return data
+
+    def head(self) -> str:
+        return self.run_ok(["git", "rev-parse", "HEAD"]).stdout.strip()
+
+    def facet_path(self, event: str) -> Path:
+        return self.hook(f"{event}.d/{FACET}")
+
+    def assert_launchers(self, path: str | None = None) -> None:
+        """Every event's `50-agent-harbor` is the launcher for `path`."""
+        expected = render_launcher(path or self.prek)
+        for event in LAUNCHER_EVENTS:
+            facet = self.facet_path(event)
+            self.assertTrue(facet.is_file(), f"no {facet}; {self.log.hint()}")
+            self.assertEqual(facet.read_bytes(), expected, f"{event}: {self.log.hint()}")
+            self.assertEqual(stat.S_IMODE(facet.stat().st_mode), 0o755, self.log.hint())
+
+    def assert_no_facet(self) -> None:
+        self.assertEqual(sorted(self.hooks.glob(f"*.d/{FACET}")), [], self.log.hint())
+
+    def reset_hooks(self) -> None:
+        shutil.rmtree(self.hooks)
+        self.hooks.mkdir()
+
+    def state(self) -> dict:
+        return self.snapshot(self.state_dir) if self.state_dir.exists() else {}
+
+    def add_root_calls(self) -> list[dict]:
+        return [c for c in self.nix_calls() if "--add-root" in c["args"]]
+
+    def marks_of(self, action, tree: Path) -> list[str]:
+        action(tree)
+        return self.take_marks()
+
+    def commit_in(self, tree: Path) -> None:
+        self.commit(cwd=tree)
+
+    def push_from(self, tree: Path) -> None:
+        self.commit_without_hooks(tree)
+        self.push(cwd=None if tree == self.repo else tree)
+
+    def assert_each_tree_runs_its_own_checks(self, trees: dict[str, Path]) -> None:
+        for name in self.TREES:
+            with self.subTest(tree=name):
+                self.assert_commit_runs_own_checks(trees[name])
+                self.assert_push_runs_own_checks(trees[name])
+
+    # --- writing the launcher ---------------------------------------------------
+
+    def test_a_fresh_install_with_worktrees_checks_each_work_tree_once(self) -> None:
+        """The worktrees exist before the first install."""
+        trees = {"main": self.repo, **self.add_worktrees()}
+        self.install()
+        self.assert_launchers()
+        for event in LAUNCHER_EVENTS:
+            self.assert_dispatcher(event)
+        self.assert_each_tree_runs_its_own_checks(trees)
+
+    def test_behind_reprobuilds_dispatcher_each_work_tree_is_checked_once(self) -> None:
+        """Reprobuild's installer moved the dispatcher, then a worktree was added."""
+        for older in (False, True):
+            with self.subTest(older_revision=older):
+                if older:
+                    for event in LAUNCHER_EVENTS:
+                        self.plant(f"{event}.repro-local", self.older_dispatcher())
+                else:
+                    self.install()
+                    self.reprobuild_v0(events=LAUNCHER_EVENTS, managed=False)
+                    trees = {"main": self.repo, **self.add_worktrees()}
+                self.install()
+                self.assert_launchers()
+                self.assert_each_tree_runs_its_own_checks(trees)
+
+    def test_an_install_after_a_worktree_was_added_replaces_the_single_checkout_body(
+        self,
+    ) -> None:
+        self.install()
+        for event in LAUNCHER_EVENTS:
+            self.assert_real_facet(event)
+        trees = {"main": self.repo, **self.add_worktrees()}
+        self.install()
+        self.assert_launchers()
+        self.assert_each_tree_runs_its_own_checks(trees)
+
+    def test_a_second_install_changes_nothing_byte_for_byte(self) -> None:
+        self.add_worktrees()
+        self.install()
+        self.assert_launchers()
+        before = (self.snapshot(), self.state())
+        for _ in range(2):
+            self.install()
+            self.assertEqual((self.snapshot(), self.state()), before, self.log.hint())
+
+    def test_the_rows_copy_and_the_root_come_before_the_launcher_and_are_reasserted(
+        self,
+    ) -> None:
+        self.add_worktrees()
+        facets = [self.facet_path(event) for event in LAUNCHER_EVENTS]
+        watch = ":".join(str(p) for p in (self.rows_copy, *facets))
+        self.install(AH_TEST_NIX_WATCH=watch)
+        rows = (self.repo / "hook-launchers" / f"{LAUNCHER_NAME}.closures").read_bytes()
+        expected_copy = f"# revision {self.head()}\n".encode() + rows
+        root = self.gc_root(self.prek)
+
+        def assert_copy_and_root(calls_before: int) -> dict:
+            self.assertEqual(self.rows_copy.read_bytes(), expected_copy, self.log.hint())
+            self.assertTrue(root.is_symlink(), f"no root {root}; {self.log.hint()}")
+            self.assertEqual(os.readlink(root), self.prek, self.log.hint())
+            calls = self.add_root_calls()[calls_before:]
+            self.assertEqual(len(calls), 1, f"one root per run; {self.log.hint()}")
+            self.assertIn(self.prek, calls[0]["args"], self.log.hint())
+            self.assertIn(str(root), calls[0]["args"], self.log.hint())
+            self.assertIn(f"root {root} {self.prek}", self.nix_events(), self.log.hint())
+            return calls[0]
+
+        self.assertTrue(self.rows_copy.is_file(), f"no {self.rows_copy}; {self.log.hint()}")
+        call = assert_copy_and_root(0)
+        # When the root was registered, the copy was in place and no launcher was.
+        self.assertEqual(
+            call["watch"][str(self.rows_copy)],
+            hashlib.sha256(expected_copy).hexdigest(),
+            self.log.hint(),
+        )
+        for facet in facets:
+            self.assertEqual(call["watch"][str(facet)], "absent", self.log.hint())
+        self.assert_launchers()
+
+        # Re-asserted: a copy edited, a root retargeted; then both removed.
+        self.rows_copy.write_text("# revision " + "0" * 40 + "\n", encoding="utf-8")
+        root.unlink()
+        root.symlink_to("/nonexistent")
+        self.install()
+        assert_copy_and_root(1)
+        self.rows_copy.unlink()
+        root.unlink()
+        self.install()
+        assert_copy_and_root(2)
+        self.assert_launchers()
+
+    def test_the_launcher_replaces_the_bridge_of_its_earlier_wrapper(self) -> None:
+        """Agent Harbor's earlier wrapper (K5) in the slot of a shared hooks
+        directory: T2 keeps it behind the bridge, the launcher then replaces
+        the bridge, and T5 removes the kept wrapper. Each work tree's checks
+        run once."""
+        trees = self.add_worktrees()
+        for event in EVENTS:
+            self.plant(event, k5(event))
+        self.install()
+        self.assert_launchers()
+        for event in EVENTS:
+            self.assert_dispatcher(event)
+            self.assertFalse(self.hook(f"{event}.agent-harbor-v0").exists(), self.log.hint())
+        self.assert_commit_runs_own_checks(trees["wt1"])
+        self.assert_push_runs_own_checks(trees["wt2"])
+
+    def test_after_reprobuilds_t1_the_wrapper_behind_it_becomes_the_stub(self) -> None:
+        """Reprobuild's earlier dispatcher with Agent Harbor's wrapper chained
+        at `.repro-local`; once Reprobuild's installer has converted the slot
+        (T1), the launcher is written and the wrapper becomes the superseded
+        stub (T3): each check still runs once, the work tree's own first."""
+        trees = self.add_worktrees()
+        for event in EVENTS:
+            self.plant(event, k1(event))
+            self.plant(f"{event}.repro-local", k5(event))
+            self.plant(f"{event}.repro-managed", k2(event))
+        self.reprobuild()
+        self.install()
+        self.assert_launchers()
+        for event in EVENTS:
+            self.assertEqual(
+                sha256(self.hook(f"{event}.repro-local")), SUPERSEDED_SHA256, self.log.hint()
+            )
+        tree = trees["wt1"]
+        self.assertEqual(
+            self.marks_of(self.commit_in, tree),
+            [f"L1:pre-commit:{tree}", "managed:pre-commit", f"L1:post-commit:{tree}"],
+            self.log.hint(),
+        )
+        self.assertEqual(
+            self.marks_of(self.push_from, tree),
+            [f"L1:pre-push:{tree}", "managed:pre-push"],
+            self.log.hint(),
+        )
+
+    # --- one copy of the rows for every checkout ---------------------------------
+
+    def other_row(self, name: str, hash_char: str) -> str:
+        """A row for another system: it changes which rows are listed, not
+        which row this host's launcher is written from."""
+        return self.row(store_path(name, hash_char), system=self.other_system)
+
+    def test_an_older_branch_after_a_newer_one_leaves_the_rows_copy(self) -> None:
+        self.add_worktrees()
+        self.commit_rows([*self.good_rows, self.other_row("prek-0.4.0", "c")])
+        self.install()
+        self.assert_launchers()
+        before = (self.snapshot(), self.state())
+        # An older branch's rows, committed later: they lack the newer row.
+        self.commit_rows(self.good_rows)
+        self.install()
+        self.assertEqual((self.snapshot(), self.state()), before, self.log.hint())
+
+    def test_a_newer_branch_after_an_older_one_replaces_the_rows_copy(self) -> None:
+        self.add_worktrees()
+        self.install()
+        data = self.commit_rows([*self.good_rows, self.other_row("prek-0.4.0", "c")])
+        self.install()
+        self.assertEqual(
+            self.rows_copy.read_bytes(),
+            f"# revision {self.head()}\n".encode() + data,
+            self.log.hint(),
+        )
+        self.assert_launchers()
+
+    def test_a_diverged_rows_copy_is_kept_and_the_install_fails(self) -> None:
+        """Two branches each added a row: the copy stays, the install fails
+        naming both revisions, and a launcher is written only from a row the
+        copy holds."""
+        self.add_worktrees()
+        self.commit_rows([*self.good_rows, self.other_row("prek-0.4.0", "c")])
+        first = self.head()
+        self.install()
+        copy = self.rows_copy.read_bytes()
+        with self.subTest(row="this host's row is in the copy"):
+            self.commit_rows([*self.good_rows, self.other_row("prek-0.4.1", "d")])
+            second = self.head()
+            self.reset_hooks()
+            result = self.install_status()
+            self.assertNotEqual(result.returncode, 0, self.log.hint())
+            for text in (first, second, "diverged"):
+                self.assertIn(text, result.stderr, self.log.hint())
+            self.assertEqual(self.rows_copy.read_bytes(), copy, self.log.hint())
+            self.assert_launchers()
+        with self.subTest(row="this host's row is not in the copy"):
+            self.commit_rows([*self.good_rows, self.row(store_path("prek-0.4.2", "f"))])
+            third = self.head()
+            before = self.snapshot()
+            result = self.install_status()
+            self.assertNotEqual(result.returncode, 0, self.log.hint())
+            for text in (first, third, "diverged", NO_LAUNCHER):
+                self.assertIn(text, result.stderr, self.log.hint())
+            self.assertEqual(self.rows_copy.read_bytes(), copy, self.log.hint())
+            self.assertEqual(self.snapshot(), before, self.log.hint())
+            self.assert_launchers()
+
+    def test_an_uncommitted_edit_of_the_rows_is_not_used(self) -> None:
+        """The copy names a commit and holds what that commit holds: a row
+        added to the working-tree file and not committed changes nothing."""
+        self.add_worktrees()
+        self.install()
+        before = (self.snapshot(), self.state())
+        rows_file = self.repo / "hook-launchers" / f"{LAUNCHER_NAME}.closures"
+        with rows_file.open("a", encoding="utf-8") as handle:
+            handle.write(self.row(store_path("prek-0.4.4", "h")) + "\n")
+        self.install()
+        self.assertEqual((self.snapshot(), self.state()), before, self.log.hint())
+
+    def test_a_kept_copy_gives_its_own_newest_row_whichever_branch_installs(
+        self,
+    ) -> None:
+        """A newer branch lists a newer prek for this host; an install from an
+        older branch afterwards keeps the copy and writes the launcher from
+        the copy's newest row for this host, so the hooks directory does not
+        depend on which worktree installed last."""
+        self.add_worktrees()
+        newer = store_path("prek-0.4.0", "c")
+        self.nix_mark(newer, "substitutable")
+        self.commit_rows([*self.good_rows, self.row(newer)])
+        self.install()
+        self.assert_launchers(newer)
+        before = (self.snapshot(), self.state())
+        self.commit_rows(self.good_rows)
+        self.install()
+        self.assertEqual((self.snapshot(), self.state()), before, self.log.hint())
+
+    def test_an_event_one_configuration_does_not_install_keeps_its_launcher(
+        self,
+    ) -> None:
+        """Each work tree's configuration names its own events, and the
+        launcher serves them all: an install whose configuration drops an
+        event removes no launcher from a shared hooks directory."""
+        self.add_worktrees()
+        self.install()
+        self.assert_launchers()
+        config = self.repo / ".pre-commit-config.yaml"
+        config.write_text(
+            config.read_text(encoding="utf-8").replace(
+                "default_install_hook_types: [pre-commit, pre-push, post-commit]",
+                "default_install_hook_types: [pre-commit, pre-push]",
+            ),
+            encoding="utf-8",
+        )
+        self.assertIn(
+            "default_install_hook_types: [pre-commit, pre-push]\n",
+            config.read_text(encoding="utf-8"),
+        )
+        self.install()
+        self.assert_launchers()
+
+    def test_a_listed_closure_not_on_the_host_is_fetched_then_rooted(self) -> None:
+        self.nix_reset()
+        self.nix_mark(self.prek, "substitutable")
+        trees = self.add_worktrees()
+        self.install()
+        self.assertEqual(
+            self.nix_events(),
+            [f"substituted {self.prek}", f"root {self.gc_root(self.prek)} {self.prek}"],
+            self.log.hint(),
+        )
+        self.assert_launchers()
+        self.assert_commit_runs_own_checks(trees["wt1"])
+
+    def test_report_mode_names_the_launcher_and_writes_nothing(self) -> None:
+        self.add_worktrees()
+        before = (self.snapshot(), self.state())
+        result = self.install("--report")
+        self.assertIn("would write the pinned launcher", result.stderr, self.log.hint())
+        self.assertEqual((self.snapshot(), self.state()), before, self.log.hint())
+        self.assertEqual(self.add_root_calls(), [], "report mode registers no root")
+        self.assertEqual(self.nix_events(), [], "report mode fetches nothing")
+
+    def test_a_hooks_directory_no_longer_shared_gets_the_single_checkout_body(
+        self,
+    ) -> None:
+        trees = self.add_worktrees()
+        self.install()
+        self.assert_launchers()
+        for tree in trees.values():
+            self.run_ok(["git", "worktree", "remove", "--force", str(tree)])
+        self.install()
+        for event in LAUNCHER_EVENTS:
+            self.assert_real_facet(event)
+        self.assertTrue(self.gc_root(self.prek).is_symlink(), "the root stays")
+        self.assertTrue(self.rows_copy.is_file(), "the copy stays")
+
+    # --- where it cannot be written ------------------------------------------------
+
+    def test_no_launcher_is_written_and_one_in_place_stays(self) -> None:
+        """Each case, from nothing installed and from a listed launcher in
+        place: no launcher is written, the reason is named, the hooks
+        directory is unchanged, and the exit status says whether it failed."""
+        self.add_worktrees()
+        other_system = next(s for s in LAUNCHER_SYSTEMS if s != self.system)
+        unfetchable = store_path("prek-9.9.9", "b")
+        (self.repo / ".pre-commit-config.yml").write_text(
+            (self.repo / ".pre-commit-config.yaml").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        cases = (
+            # (case, rows to commit, install arguments, environment, named, failure)
+            ("no row for this system", [self.row(self.prek, system=other_system)], [], {},
+             [f"the closure rows list no row for {self.system}"], False),
+            ("a closure that cannot be fetched", [*self.good_rows, self.row(unfetchable)], [], {},
+             [unfetchable, "no substituter"], True),
+            ("no Nix store", None, [], {"PATH": self.path_without_nix()},
+             ["this host has no Nix store"], False),
+            ("a configuration path the template does not list", None,
+             ["--config", ".pre-commit-config.yml"], {},
+             [".pre-commit-config.yml is not a configuration path the launcher template"], False),
+            ("a malformed row", [*self.good_rows, f"{self.system} not-a-row"], [], {},
+             ["rejecting the file"], True),
+            ("a root that cannot be registered", None, [], {"AH_TEST_NIX_ROOT_STATUS": "1"},
+             ["cannot fetch or root the pinned prek", "cannot add indirect root"], True),
+            ("a row whose sha256 is not the launcher's",
+             [*self.good_rows, self.row(store_path("prek-0.4.3", "g"), sha="0" * 64)],
+             [], {}, ["is not that of the launcher it names"], True),
+        )
+        for case, rows, args, env, named, failure in cases:
+            for start in ("nothing installed", "a listed launcher in place"):
+                with self.subTest(case=case, start=start):
+                    self.reset_hooks()
+                    shutil.rmtree(self.state_dir, ignore_errors=True)
+                    self.nix_reset()
+                    self.nix_mark(self.prek)
+                    self.commit_rows(self.good_rows)
+                    if start == "a listed launcher in place":
+                        self.install()
+                        self.assert_launchers()
+                    if rows is not None:
+                        self.commit_rows(rows)
+                    before = self.snapshot()
+                    calls = len(self.nix_calls())
+                    result = self.install_status(*args, **env)
+                    if failure:
+                        self.assertNotEqual(result.returncode, 0, self.log.hint())
+                    else:
+                        self.assertEqual(result.returncode, 0, self.log.hint())
+                    for text in (NO_LAUNCHER, *named):
+                        self.assertIn(text, result.stderr, self.log.hint())
+                    self.assertEqual(self.snapshot(), before, self.log.hint())
+                    if start == "nothing installed":
+                        self.assert_no_facet()
+                    if case == "no Nix store":
+                        self.assertEqual(len(self.nix_calls()), calls, "nix-store was run")
+
+    # --- with Reprobuild's installer -------------------------------------------------
+
+    def test_reprobuilds_installer_before_and_after_ours(self) -> None:
+        """Reprobuild's stub installer and ours, in either order and three
+        rounds each, in the shared hooks directory: the same final bytes, and
+        a commit and a push in each work tree run each check once, the work
+        tree's own first."""
+        trees = {"main": self.repo, **self.add_worktrees()}
+        finals = {}
+        for order in ("ah-first", "reprobuild-first"):
+            with self.subTest(order=order):
+                self.reset_hooks()
+                steps = (self.install, self.reprobuild)
+                if order == "reprobuild-first":
+                    steps = steps[::-1]
+                states = []
+                for _ in range(3):
+                    for step in steps:
+                        step()
+                    states.append(self.without_samples(self.snapshot()))
+                self.assertEqual(states[1], states[2], f"not stable; {self.log.hint()}")
+                finals[order] = states[2]
+                self.assert_launchers()
+                for name in self.TREES:
+                    tree, label = trees[name], self.label(trees[name])
+                    self.assertEqual(
+                        self.marks_of(self.commit_in, tree),
+                        [f"{label}:pre-commit:{tree}", "managed:pre-commit",
+                         f"{label}:post-commit:{tree}"],
+                        f"{order}, a commit in {name}; {self.log.hint()}",
+                    )
+                    self.assertEqual(
+                        self.marks_of(self.push_from, tree),
+                        [f"{label}:pre-push:{tree}", "managed:pre-push"],
+                        f"{order}, a push from {name}; {self.log.hint()}",
+                    )
+        self.assertEqual(finals["ah-first"], finals["reprobuild-first"], self.log.hint())
+
+    def test_with_reprobuilds_earlier_dispatcher_in_the_slot_nothing_is_written(
+        self,
+    ) -> None:
+        """Reprobuild's earlier dispatcher (K1) in the slot, Agent Harbor's
+        earlier wrapper (K5) chained behind it: nothing is written for that
+        event, and the wrapper keeps running its work tree's checks once. An
+        event whose slot is free gets the launcher."""
+        trees = self.add_worktrees()
+        for event in EVENTS:
+            self.plant(event, k1(event))
+            self.plant(f"{event}.repro-local", k5(event))
+            self.plant(f"{event}.repro-managed", k2(event))
+
+        def held() -> dict:
+            return {k: v for k, v in self.snapshot().items() if k.startswith(EVENTS)}
+
+        before = held()
+        result = self.install()
+        self.assertEqual(held(), before, self.log.hint())
+        self.assertIn("Reprobuild's earlier dispatcher", result.stderr, self.log.hint())
+        self.assertTrue(self.facet_path("post-commit").is_file(), self.log.hint())
+        self.assertEqual(
+            self.facet_path("post-commit").read_bytes(),
+            render_launcher(self.prek),
+            self.log.hint(),
+        )
+        tree = trees["wt1"]
+        self.assertEqual(
+            self.marks_of(self.commit_in, tree),
+            [f"L1:pre-commit:{tree}", "managed:pre-commit", f"L1:post-commit:{tree}"],
+            self.log.hint(),
+        )
+        self.assertEqual(
+            self.marks_of(self.push_from, tree),
+            [f"L1:pre-push:{tree}", "managed:pre-push"],
+            self.log.hint(),
+        )
+
+
 class WiringTests(unittest.TestCase):
     """Every path that installs or reports runs this installer."""
 
@@ -2035,8 +3833,19 @@ class WiringTests(unittest.TestCase):
         check = (ROOT / "nix" / "git-hook-install-checks.nix").read_text(
             encoding="utf-8"
         )
-        for name in ("RealPrekFacetTests", "RealPreCommitShimTests"):
+        for name in (
+            "RealPrekFacetTests",
+            "RealPreCommitShimTests",
+            "WorktreeLauncherTests",
+            "LauncherInstallTests",
+            "PinnedLauncherTemplateTests",
+        ):
             self.assertIn(f"scripts.test_install_git_hooks.{name}", check, name)
+        for path in (LAUNCHER_TEMPLATE, LAUNCHER_LIB):
+            self.assertIn(f"../scripts/hooks/{path.name}", check, path.name)
+        self.assertIn("../hook-launchers\n", check)
+        # A skipped real-tool class fails the check: the tools must be found.
+        self.assertIn("grep -q 'skipped'", check)
         for path in VENDORED.values():
             self.assertIn(f"../scripts/hooks/{path.name}", check, path.name)
         self.assertIn("../scripts/fixtures/git-hook-facets", check)
@@ -2054,6 +3863,17 @@ class WiringTests(unittest.TestCase):
         )[0]
         self.assertIn("./scripts/install-git-hooks.sh", recipe)
 
+    def test_no_formatter_rewrites_the_launcher_template(self) -> None:
+        """shfmt indents a compound command's body, which would move the
+        template's `PREK=@PREK@` line and its listed sha256."""
+        config = (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+        entry = config.split("      - id: shfmt\n", 1)[1].split("\n      - id:", 1)[0]
+        pattern = re.search(r"exclude: (\S+)", entry)
+        assert pattern
+        self.assertTrue(
+            re.search(pattern.group(1), str(LAUNCHER_TEMPLATE.relative_to(ROOT)))
+        )
+
     def test_the_hook_s_files_filter_names_every_file_it_tests(self) -> None:
         config = (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
         entry = config.split("      - id: verify-git-hook-install\n", 1)[1].split(
@@ -2070,6 +3890,9 @@ class WiringTests(unittest.TestCase):
             "nix/devshell.nix",
             "Justfile",
             "scripts/fixtures/git-hook-facets/k5-current.pre-commit",
+            f"scripts/hooks/{LAUNCHER_NAME}.sh",
+            "scripts/hooks/pinned-launcher-lib.sh",
+            f"hook-launchers/{LAUNCHER_NAME}.closures",
             *(str(p.relative_to(ROOT)) for p in VENDORED.values()),
         ):
             self.assertTrue(regex.search(rel), rel)

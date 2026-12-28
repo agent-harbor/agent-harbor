@@ -63,11 +63,24 @@ exactly what the verification exists to prevent.
 
 ### Extensions Compatibility
 
-- **MCP**: Merged into the workspace-local `.cursor/mcp.json` file.
+- **MCP**: delivered by Shared Agent Configuration delivery. Under a home of
+  the session's own, `~/.cursor/mcp.json` is written only when it is not
+  there yet (delivery rule 2), and removed at teardown. Otherwise the
+  workspace's `.cursor/mcp.json` is created only when it neither exists nor
+  is tracked: created exclusively, excluded from git for the session, and
+  removed at teardown. An existing file is never rewritten; each server is
+  then reported `unsupported` (`location-occupied`).
 - **Rules**: Written to the workspace `.cursor/rules/` directory as `.mdc`
   files (see [Rules](#rules)); the Agents Window ignores `.md` files there.
-- **Skills**: `.cursor/skills/<name>/SKILL.md`; the Agents Window also reads
-  `.agents/skills/` (see [Cursor-CLI.md § Skill Files](Cursor-CLI.md#skill-files)).
+- **Skills**: the Cursor application reads skills only from the home
+  (`~/.cursor/skills/<name>/SKILL.md`, `~/.agents/skills/`; the release
+  measured is recorded in `crates/ah-agents/src/cursor_gui_app.rs`). They are
+  delivered only under a home of the session's own; with the user's own home,
+  which is every production launch, each skill is reported
+  `unsupported` (`no-session-private-location`) and nothing is written. A
+  skill is never written as a rule. (The Agents Window's documentation also
+  names `.agents/skills/` and `.cursor/skills/` in the project; see
+  [Cursor-CLI.md § Skill Files](Cursor-CLI.md#skill-files).)
 
 ### Rules
 

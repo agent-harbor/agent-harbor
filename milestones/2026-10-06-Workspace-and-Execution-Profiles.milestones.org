@@ -1520,6 +1520,108 @@
     - =crates/ah-session-view/src/view.rs= (=publish_built_baseline=, =prepare=, =verify_heads=, =hidden_paths=, =cleanup=); =crates/ah-named-starting-points/src/contraction.rs= (=deliver=).
     - =specs/CLI/snapshot.md= § "ah branch", "ah branch exec"; =specs/AgentHarborFS/AgentHarborFS.md= § Interpose; =specs/AgentHarborFS/AgentHarborFS-Control-Messages.md= § Bound control channels; =specs/AgentHarborFS/Branch-Directory-Architecture.md= § Control Plane.
 
+** WA3o: Interpose branches survive a restart of the snapshots daemon and of the computer
+   :PROPERTIES:
+   :status: planned
+   :depends_on: WA3b
+   :complexity: large
+   :requires: os.linux os.macos
+   :END:
+
+   Proposed; not approved. Public record:
+   [[file:../issues/2026-12-10-an-interpose-sessions-store-is-deleted-when-the-snapshots-daemon-stops-so-interpose-branches-never-survive-a-restart.org]].
+
+   Goal: work kept in an interpose branch is still there after the snapshots
+   daemon or the computer restarts. The first part keeps the content and gives
+   a command that writes it out. The second part makes the branch usable again.
+
+   Today the store of an interpose session has a new name in the session's
+   temporary runtime directory, and the daemon deletes it when the session
+   ends. A crash of the branch daemon alone is covered: it reopens the store.
+
+*** Deliverables
+    First part: nothing is lost
+    - [ ] Tests first: the restart test below fails on today's tree.
+    - [ ] A session's store lies on disk below a per-user state directory, in a folder of its project, mode 0700. The runtime directory keeps only sockets, status and logs. A place on a memory file system is refused by name.
+    - [ ] A small record beside each store: owner, project path and its file identity, the session, the branch daemon's process id and start time, format version, time of the last use. It is written before the store takes its first branch, and again whenever the branch daemon is started.
+    - [ ] The daemon deletes a store only when it holds no snapshot and no branch other than the default one. If it cannot tell, the store stays and one log line names it. The daemon runs as root for some users: it reaches the folder component by component, without following links, as it does for runtime directories.
+    - [ ] =ah branch export <branch> <folder>= writes a branch of a stopped store into a new folder: the project's files as the branch shows them, or with =--changes= only what the branch changed, with a list of what it deleted. It never writes into an existing folder. It reads the store through a read-only open; =open_persistent= is not used, because it reclaims blobs.
+    - [ ] A branch daemon whose snapshots daemon was killed does not keep the store: the next snapshots daemon ends it, after checking that it is the recorded process, before the store counts as stopped.
+    - [ ] =ah branch list=, and the error of =enter= and =exec=, name a stopped branch and that command. =delete= no longer treats a branch whose daemon is gone as gone with it (=delete_interpose_branch=).
+    Second part: the way back in
+    - [ ] On the next use the daemon opens the project's store again, after checking owner, project identity and version, and with one owner at a time.
+    - [ ] Branch records follow the new endpoint: =ah branch enter=, =exec=, =delete=, =list= and the usage ledger find a reopened branch by the same id.
+    - [ ] =ah branch delete= of the last branch removes the store.
+
+*** Verification
+    The first six tests run on Linux and macOS. The restart of the computer
+    itself is shown on Linux only.
+    - test_name: an_interpose_branch_survives_a_restart_of_the_snapshots_daemon
+      description: Part one. A real daemon of the test's own (socket and state directory in the test's folder), a real branch with a changed, a new, a deleted and an executable file, a link and a snapshot. The daemon is stopped by SIGTERM, and in a second case by SIGKILL, and started again. Export gives exactly these files.
+      file: crates/ah-cli/tests/branch_restart_interpose.rs
+      status: pending
+      vacuity_guard: The daemon's process id differs after the restart, and the exported folder holds the planted text. Before the second start the test removes the whole runtime base, as a reboot does.
+      negative_control: The project's own files are unchanged, byte for byte, before and after.
+      falsifying_mutation: Putting the store back into the runtime directory fails both cases; deleting it at the session's end fails the SIGTERM case.
+    - test_name: a_store_is_deleted_only_when_it_is_empty
+      description: Part one. The stores are real ones, made by the core. A store with only its default branch goes with its session; one with a branch, one with a snapshot only, and one whose database cannot be read stay, and the log names the last.
+      file: crates/ah-fs-snapshots-daemon/src/interpose_manager.rs
+      status: pending
+      vacuity_guard: The empty store existed before the session ended.
+      negative_control: A second project's store is untouched.
+      falsifying_mutation: Reading an unreadable database as "empty" fails the test.
+    - test_name: a_store_place_that_leads_elsewhere_is_refused
+      description: Part one. A link, a folder of another user, one that others can write, and a memory file system in the place of the store are each refused; the planted target stays unchanged. The case of another user needs root and says loudly when it is skipped.
+      file: crates/ah-fs-snapshots-daemon/src/interpose_manager.rs
+      status: pending
+      negative_control: A plain folder of the user's own, mode 0700, on disk is accepted.
+      falsifying_mutation: Leaving out any one of the four checks fails its case.
+    - test_name: export_never_writes_outside_its_folder
+      description: Part one. A branch with a link out of the project, a name with a line break, a file with holes, and an existing target. The link is written as a link; the existing target is refused untouched.
+      file: crates/ah-cli/tests/branch_restart_interpose.rs
+      status: pending
+      falsifying_mutation: Following the link when writing fails the test; writing into an existing folder fails it too.
+    - test_name: a_reopened_branch_is_entered_by_its_old_id
+      description: Part two. After the restart, enter, exec, list and delete work with the id that the launch named; deleting the last branch removes the store.
+      file: crates/ah-cli/tests/branch_restart_interpose.rs
+      status: pending
+      negative_control: A store whose record names another project or user is not opened, and the message says which check failed.
+      falsifying_mutation: Leaving the old endpoint in the record fails the test.
+    - test_name: a_store_has_one_owner_at_a_time
+      description: Part two. Two daemons open one store at the same moment; one serves it, the other says who does.
+      file: crates/ah-fs-snapshots-daemon/src/interpose_manager.rs
+      status: pending
+      falsifying_mutation: Leaving out =store.lock=, and in a second mutant the owner's name in the refusal, each fail the test.
+    - test_name: nix build .#checks.x86_64-linux.interpose-branch-survives-reboot
+      description: A real restart of a virtual machine with the packaged daemon: branch, reboot, export (part one); branch, reboot, enter (part two).
+      status: pending
+      vacuity_guard: The boot id differs after the restart.
+      falsifying_mutation: The same mutants as in the first test.
+
+*** Spec Changes
+    - spec: specs/AgentHarborFS/AgentHarborFS-Persistence.md
+      sections: Which hosts serve persistent stores
+      summary: The snapshots daemon keeps the store of an interpose session on disk in the user's state directory, in a folder of the project. It deletes a store only when it holds no snapshot and no branch other than the default one; one it cannot read stays and is named in the log. The next interpose session of the project opens the store again, and a branch keeps its id.
+      commits: not yet committed
+      approval: pending
+    - spec: specs/CLI/snapshot.md
+      sections: ah branch export (new)
+      summary: Writes a branch of a stopped store into a new folder, as the branch shows it or only what it changed. The section on branches says how long a kept branch lives. The sentence "A branch whose daemon is gone went with it" is replaced.
+      commits: not yet committed
+      approval: pending
+
+*** Notes (open questions)
+    - Who removes old stores, and when? Proposed for the first part: nobody but the user. =ah branch list= shows size and age, and =ah gc= gets a rule only when one is decided. "A store is never swept" (Persistence, § Ownership) holds until then.
+    - One store for each project instead of one for each session? The second part needs the answer, because sessions would then share a database and its owner.
+    - A store keeps a branch's contents on disk for longer than today, secrets in it included. Mode 0700 below the user's own directory is the protection; encryption is not part of this milestone.
+    - Does a project's identity hold after its directory is moved, or its disk mounted elsewhere? If not, =--changes= still works; a full export needs the project's directory named, and reopening asks.
+
+*** Modules to Study & Entry Points
+    - =crates/ah-fs-snapshots-daemon/src/interpose_manager.rs= (=InterposeRuntimePaths::prepare=, =unique_backstore_dir_name=, =cleanup_backstore_until_done=); =crates/ah-fs-snapshots-daemon/src/containment.rs=.
+    - =crates/ah-fs-snapshots/src/agentharborfs.rs= (=AgentHarborFsHarness::start=, the session's runtime directory).
+    - =crates/agentharborfs-core/src/vfs.rs= (=open_persistent=, =recover=); =crates/agentharborfs-core/src/persist.rs=.
+    - =crates/ah-cli/src/branch.rs=, =rest_branch_cmd.rs= and =branch_context.rs= (commands and records of a branch).
+
 ** WA3d: Windows interpose without WinFsp, on a long-lived per-user daemon
    :PROPERTIES:
    :status: planned

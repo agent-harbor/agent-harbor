@@ -382,9 +382,13 @@
     - [ ] Production routes — the MiniMax hosts stay =HermeticTestOnly= until the smoke above runs against a live login or Token Plan key (none on the build hosts; M18), since the built-in provider's inference path (=agent.minimax.*= =/mavis/api/v1/llm/v1=) is unmeasured
     - [X] Transparent AHR and secret-shield matrix shapes (=api.minimax.io= =/anthropic/v1/messages=)
     - [ ] Snapshot-indicator matrix shape
+    - [ ] Telemetry refusal: every Agent Harbor launch of =mcode= refuses =data.hailuoai.com= and =data.hailuo.ai=, with request capture on or off, unless the user's own settings turn data contribution on (=specs/3rd-Party-Agents/MiniMax-Code.md= § Known issues and quirks)
+    - [ ] Origin of the opt-in: the launch knows who set data contribution. The adapter sees only the =config.yaml= in the launch home, not who wrote its =true=, and =agent-config.agents.minimax-code.data-contribution= is an ordinary preference that a repository layer can set. Only the user's own setting lifts the refusal. Also measure whether =mcode= writes =enabled: true= itself, and whether it reads a config from the workspace
 
 *** Verification
     - MITM smoke and matrix cells pass
+    - Telemetry refusal test, with the real =mcode= and local listeners standing in for both telemetry hosts: a TUI turn completes and neither listener is reached, with capture on, with =AH_REQUEST_CAPTURE=0= and with =--no-monitoring=, for =MAVIS_REGION= =cn= and =en=. The same holds for one =exec= turn and one ACP turn. Negative control: with the refusal removed, the TUI turn in region =cn= reaches the =data.hailuoai.com= listener. If =en= opens no telemetry connection even without the refusal, the test records that, so its pass is not read as proof
+    - Opt-in test: with data contribution off, absent, unreadable, or turned on only by a workspace or repository, no listener is reached; with it turned on in the user's own settings, the TUI turn in region =cn= reaches the =data.hailuoai.com= listener
 
 ** M18: Full Credentials Management Parity
    :PROPERTIES:

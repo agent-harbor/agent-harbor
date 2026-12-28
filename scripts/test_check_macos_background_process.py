@@ -466,13 +466,22 @@ class ReleaseWorkflowTests(TestCase):
 
     def test_app_is_checked_after_the_re_sign(self) -> None:
         check = self._index("Check Background Process bundle (app)")
-        self.assertEqual(check, self._index("Sign App Bundle") + 1)
+        # The checks run once the signing key is gone. A new step before them has
+        # to be judged here: it must not change the signed app.
+        steps = [step for _, step in self._step_lines()]
+        self.assertEqual(
+            steps[self._index("Sign App Bundle") + 1 : check],
+            ["Create DMG", "Remove the signing credentials", "Check that no signing key is on the runner after signing"],
+        )
         self.assertIn("scripts/check-macos-background-process.py", self._run_block("Check Background Process bundle (app)"))
 
     def test_dmg_is_checked_after_it_is_made(self) -> None:
         check = self._index("Check Background Process bundle (DMG)")
-        self.assertEqual(check, self._index("Create DMG") + 1)
+        self.assertLess(self._index("Create DMG"), check)
+        self.assertLess(check, self._index("Notarize"))
         self.assertLess(check, self._index("Upload macOS artifact"))
+        for _, step in self._step_lines()[self._index("Create DMG") + 1 : check]:
+            self.assertNotRegex(self._run_block(step), r"rcodesign sign|codesign .*--sign|hdiutil (create|convert)", step)
         block = self._run_block("Check Background Process bundle (DMG)")
         self.assertIn("scripts/check-macos-background-process.py", block)
         self.assertIn("DMG_FILENAME", block)

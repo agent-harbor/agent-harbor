@@ -1,0 +1,20 @@
+# Closure rows of Agent Harbor's pinned launcher template agent-harbor-prek-v1
+# (scripts/hooks/agent-harbor-prek-v1.sh; specs/Repository-Git-Hooks.md,
+# "Agent Harbor's facet"; read by scripts/hooks/pinned-launcher-lib.sh).
+#
+# One row per line, fields separated by single spaces:
+#   <system> <framework version> <absolute store path> <sha256>
+# <system> is x86_64-linux, aarch64-linux, x86_64-darwin or aarch64-darwin;
+# <sha256> is that of the launcher as written (the template with this store
+# path and its configuration path substituted), 64 lowercase hex digits.
+# Empty lines and lines beginning with `#` are ignored. Any other malformed
+# line, or two rows for one system and store path, rejects the whole file.
+#
+# Rows are append-only: never remove a row while a released installer may
+# have written a launcher that names it.
+
+# prek 0.3.11, the out path of this flake's pkgs.prek for each system.
+x86_64-linux 0.3.11 /nix/store/ynj2jbamrgjfmaajlxfhnh1fhvwq0qzy-prek-0.3.11 6723ca8e126845348e033cecb9a89fddcf8725f95a1a7c54a5f6d40f209c8e91
+aarch64-linux 0.3.11 /nix/store/x4nww3rfyr6ypflrsnpmjwvh40nqvfr8-prek-0.3.11 627c74ec449ab3b4e3d3a90aa4faee4708edc2cdfef1bf9cb5cca00441aece36
+x86_64-darwin 0.3.11 /nix/store/1c1l1awmihfg56089240qr40ryq9p7by-prek-0.3.11 29a449e9c381739e871f3269238b4d7f6815612824296995e594cb0278f58c66
+aarch64-darwin 0.3.11 /nix/store/zdpwgxd5caryrvlm3axcbyf2k38qd9xn-prek-0.3.11 5ead47d9cee592984606c50bceabeda5ed1f055dcd32fdf59e271ad83df5339b

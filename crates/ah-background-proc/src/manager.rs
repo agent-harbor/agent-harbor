@@ -920,6 +920,12 @@ impl BackgroundProcessManager {
     /// `ah-proc-contain` handle is attached here, so the only step left is
     /// [`Self::adopt_prepared`], which cannot fail.
     ///
+    /// `start` is the root's start ([`crate::host_process`]) as the caller
+    /// pinned it while it knew the process to be the command (the takeover
+    /// transport pins it when the command's keeper registers it): a pid that
+    /// names another process now is refused before anything of its tree is
+    /// frozen, moved or adopted ([`TreeContainment::contain_expecting`]).
+    ///
     /// This is what makes "never half-detached" hold. Attaching the
     /// containment after the agent's call has already been released would
     /// leave a running, detached command in no manager — not terminated at
@@ -933,17 +939,23 @@ impl BackgroundProcessManager {
     /// - [`TakeoverError::Disabled`] when interactive background management is
     ///   off;
     /// - [`TakeoverError::AtCapacity`] at `max_concurrent`;
-    /// - [`TakeoverError::Containment`] when the tree cannot be contained.
+    /// - [`TakeoverError::Containment`] when the tree cannot be contained, or
+    ///   `root_pid` names another process than the one that started at
+    ///   `start`.
     #[cfg(unix)]
     pub fn prepare_take_over(
         &self,
         root_pid: u32,
+        start: u64,
         terminal: Option<TerminalSession>,
     ) -> Result<PreparedTakeover, TakeoverError> {
         self.ensure_can_take_over()?;
         Ok(PreparedTakeover {
             root_pid,
-            entry: TakenOver::new(TreeContainment::contain(root_pid)?, terminal),
+            entry: TakenOver::new(
+                TreeContainment::contain_expecting(root_pid, start)?,
+                terminal,
+            ),
         })
     }
 
@@ -2654,6 +2666,48 @@ exit 0;
         assert_tree_dead(root, &members, &mut log);
     }
 
+    /// A reservation for a pid that no longer names the command it was
+    /// pinned as is refused before anything happens to the process the pid
+    /// names now: it is not frozen, not moved into a cgroup, and nothing is
+    /// adopted. The start is what tells the two apart (a pid reused for real
+    /// is the takeover server's test in `ah-command-relay`, which refuses it
+    /// before this is reached). Mutation: containing by the pid alone
+    /// (dropping the start) reserves the tree, and this fails.
+    #[test]
+    fn a_reservation_whose_pid_names_another_process_takes_nothing() {
+        let mut log = TestLog::new("a_reservation_whose_pid_names_another_process");
+        let mut tree = ProcessTree::new("bgproc_reservation_other_process");
+        let root = spawn_tree(&mut tree, &mut log);
+        let start = crate::host_process(root).expect("the root runs").start;
+        #[cfg(target_os = "linux")]
+        let cgroup_before =
+            std::fs::read_to_string(format!("/proc/{root}/cgroup")).expect("cgroup");
+
+        let manager = BackgroundProcessManager::default();
+        let refused = manager.prepare_take_over(root, start + 1, None);
+        assert!(
+            matches!(refused, Err(TakeoverError::Containment(_))),
+            "a pid pinned to another start is refused: {:?} {log}",
+            refused.as_ref().map(PreparedTakeover::root_pid)
+        );
+        assert_eq!(manager.taken_over_count(), 0, "nothing adopted: {log}");
+        #[cfg(target_os = "linux")]
+        {
+            let stat = std::fs::read_to_string(format!("/proc/{root}/stat")).expect("stat");
+            let state =
+                stat.rsplit_once(')').and_then(|(_, rest)| rest.trim_start().chars().next());
+            assert_ne!(state, Some('T'), "not frozen: {stat} {log}");
+            assert_eq!(
+                std::fs::read_to_string(format!("/proc/{root}/cgroup")).expect("cgroup"),
+                cgroup_before,
+                "not moved: {log}"
+            );
+        }
+        // Vacuity guard: the same call with the start it has reserves it.
+        let prepared = manager.prepare_take_over(root, start, None).expect("reserve the tree");
+        prepared.release();
+    }
+
     /// A reservation that is **released** rather than adopted leaves the
     /// agent's command exactly as it found it — alive, and in the cgroup it
     /// was in — and leaves nothing behind on the host.
@@ -2674,7 +2728,8 @@ exit 0;
         let members = TreeContainment::attach(root).expect("attach").members();
 
         let manager = BackgroundProcessManager::default();
-        let prepared = manager.prepare_take_over(root, None).expect("reserve the tree");
+        let start = crate::host_process(root).expect("the root runs").start;
+        let prepared = manager.prepare_take_over(root, start, None).expect("reserve the tree");
         assert_eq!(prepared.root_pid(), root, "{log}");
 
         // Where the host delegates a cgroup, the reservation really moved

@@ -154,6 +154,8 @@
 
 *** Key Source Files
     - crates/ah-semantic-index/src/embedding.rs
+    - crates/ah-semantic-index/src/evaluation.rs (=Baseline::shortfalls=, the SI-REQ5 target check)
+    - crates/ah-semantic-index/tests/sie4_endpoint.rs (the two real-endpoint tests, ignored until the endpoint is live, and their offline controls against the stub)
 
 ** SIE5: Workspace-wide search
    :PROPERTIES:

@@ -839,6 +839,196 @@ async fn the_hosted_branch_handler_refuses_an_allow_listed_parent() {
     assert!(!errors[1].contains("tool allow-list"), "{}", errors[1]);
 }
 
+/// In a hosted deployment the branch handler refuses a parent whose sandbox
+/// asks for a restriction the child, placed on the parent's executor, would
+/// run without, naming the key, before anything is forked there; a parent
+/// with only the server's own defaults goes on to the hosted branch path,
+/// which here fails for want of an executor, with a different error.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn the_hosted_branch_handler_refuses_a_restriction_the_placed_child_drops() {
+    let deps =
+        crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+            .await
+            .expect("mock dependencies");
+    let mut state = deps.into_state();
+    state.session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&state.db)));
+    state.config.deployment_mode = DeploymentMode::MultiTenant;
+    state.config.platform.enabled = true;
+    state.config.platform.byo_executor_enabled = true;
+    let org = TenantContext::new(
+        ah_local_db::TenantId::new("48484848-4848-4848-8848-484848484848").unwrap(),
+    );
+    let team = ah_local_db::TeamId::new("59595959-5959-4959-8959-595959595959").unwrap();
+    sqlx::query("INSERT INTO orgs (id, name, slug, status) VALUES (?, 'Hosted', 'hosted-sb', 'active') ON CONFLICT(id) DO NOTHING")
+            .bind(org.org_id().as_str())
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO teams (id, org_id, name, slug, status) VALUES (?, ?, 'T', 't', 'active')",
+    )
+    .bind(team.as_str())
+    .bind(org.org_id().as_str())
+    .execute(state.db.pool())
+    .await
+    .unwrap();
+    for (parent_id, sandbox, key) in [
+        (
+            "hosted-hidden-parent",
+            serde_json::json!({"blacklist-paths": ["/srv/hidden"]}),
+            Some("sandbox.blacklist-paths"),
+        ),
+        (
+            "hosted-read-only-parent",
+            serde_json::json!({"ro-paths": ["/srv/reference"]}),
+            Some("sandbox.ro-paths"),
+        ),
+        (
+            "hosted-defaults-parent",
+            serde_json::json!({"mode": "dynamic", "allow-network": false}),
+            None,
+        ),
+    ] {
+        ah_local_db::test_insert_minimal_session_row(
+            state.db.pool(),
+            parent_id,
+            org.org_id().as_str(),
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE sessions SET team_id = ?, workspace_path = ?, runtime_config = ? WHERE id = ?",
+        )
+        .bind(team.as_str())
+        .bind("/srv/hosted/workspace")
+        .bind(serde_json::json!({ "sandbox": sandbox }).to_string())
+        .bind(parent_id)
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+        let refused = create_session_branch_from_request(
+            &state,
+            &org,
+            parent_id,
+            SessionBranchRequest {
+                snapshot_id: Some("snap".to_string()),
+                ..SessionBranchRequest::default()
+            },
+            BranchIntent::TimelineFork,
+        )
+        .await
+        .expect_err("no executor serves this test, so no branch is created")
+        .to_string();
+        match key {
+            Some(key) => assert!(
+                refused.contains(key) && refused.contains("enrolled executor"),
+                "{parent_id}: {refused}"
+            ),
+            None => assert!(
+                !refused.contains("enrolled executor: the executor's launch"),
+                "{parent_id}: {refused}"
+            ),
+        }
+    }
+}
+
+/// In a hosted deployment `POST /api/v1/sessions` places the session on an
+/// organization's own executor, whose launch carries no sandbox: a request
+/// whose sandbox asks for a restriction that launch drops is refused, naming
+/// the key, before anything is recorded. A sandbox with the server's own
+/// defaults is accepted.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_hosted_session_is_refused_a_restriction_its_launch_drops() {
+    let deps =
+        crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+            .await
+            .expect("mock dependencies");
+    let mut state = deps.into_state();
+    state.config.deployment_mode = DeploymentMode::MultiTenant;
+    state.config.platform.enabled = true;
+    state.config.platform.byo_executor_enabled = true;
+    let call = |sandbox: serde_json::Value| {
+        let request: ah_rest_api_contract::CreateSessionRequest =
+            serde_json::from_value(serde_json::json!({
+                "prompt": "a placed session",
+                "sandbox": sandbox,
+            }))
+            .expect("a create-session request");
+        create_session(
+            Extension(TenantContext::default()),
+            Extension(ah_local_db::TeamContext::new(
+                TenantContext::default(),
+                None,
+            )),
+            None,
+            None,
+            State(state.clone()),
+            Json(request),
+        )
+    };
+    for (sandbox, key) in [
+        (
+            serde_json::json!({"blacklist-paths": ["/srv/hidden"]}),
+            "sandbox.blacklist-paths",
+        ),
+        (
+            serde_json::json!({"ro-paths": ["/srv/reference"]}),
+            "sandbox.ro-paths",
+        ),
+        (
+            serde_json::json!({"mode": "static"}),
+            "sandbox.mode \"static\"",
+        ),
+    ] {
+        match call(sandbox).await {
+            Err(ServerError::BadRequest(text)) => assert!(
+                text.starts_with(key) && text.contains("enrolled executor"),
+                "{key}: {text}"
+            ),
+            Err(other) => panic!("{key}: {other:?}"),
+            Ok(_) => panic!("{key}: a placed session was created with it"),
+        }
+    }
+    if let Err(error) = call(serde_json::json!({"allow-network": false, "mode": "dynamic"})).await {
+        assert!(
+            !error.to_string().contains("enrolled executor: the executor's launch"),
+            "{error:?}"
+        );
+    }
+    // On the server's own executor, which carries the sandbox, the same
+    // restriction is not refused for it.
+    let mut local = state.clone();
+    local.config.deployment_mode = DeploymentMode::SingleUser;
+    local.config.platform.enabled = false;
+    local.config.platform.byo_executor_enabled = false;
+    let request: ah_rest_api_contract::CreateSessionRequest =
+        serde_json::from_value(serde_json::json!({
+            "prompt": "a session on this server",
+            "sandbox": {"mode": "static", "blacklist-paths": ["/srv/hidden"]},
+        }))
+        .expect("a create-session request");
+    let outcome = create_session(
+        Extension(TenantContext::default()),
+        Extension(ah_local_db::TeamContext::new(
+            TenantContext::default(),
+            None,
+        )),
+        None,
+        None,
+        State(local),
+        Json(request),
+    )
+    .await;
+    if let Err(error) = outcome {
+        assert!(
+            !error.to_string().contains("enrolled executor: the executor's launch"),
+            "on the server's own executor: {error:?}"
+        );
+    }
+}
+
 /// Where a branch child could not run under its parent's list, the branch
 /// is refused: a child agent that cannot enforce it, or a hosted branch.
 #[test]

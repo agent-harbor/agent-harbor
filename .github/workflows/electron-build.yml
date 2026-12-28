@@ -20,8 +20,6 @@
 #               electron/patches/ or fail, gn gen + ninja, package the dist
 #               archive, symbols and SHA256SUMS in upstream's names;
 #   publish     upload them to the S3 store under electron/<build id>/;
-#   cache       add the dist archive to the Nix store as a fixed-output path
-#               and push it to the Attic cache, which is how Nix gets it;
 #   record      write the [[archive]] record whose hashes build.toml keeps;
 #               the run uploads it as an artifact, to be committed.
 #
@@ -142,15 +140,8 @@ jobs:
           nix shell --inputs-from . nixpkgs#python3 nixpkgs#rclone -c python3 electron/build.py publish \
             --root "$AHE_ELECTRON_ROOT" --platform "$PLATFORM"
 
-      - name: Push the archive to the Nix cache
-        env:
-          ATTIC_TOKEN: ${{ secrets.ELECTRON_ATTIC_TOKEN }}
-          ATTIC_CACHE: ${{ vars.ELECTRON_ATTIC_CACHE }}
-          ATTIC_ENDPOINT: ${{ vars.ATTIC_ENDPOINT }}
-        run: |
-          set -euo pipefail
-          nix shell --inputs-from . nixpkgs#python3 nixpkgs#attic-client -c python3 electron/build.py cache \
-            --root "$AHE_ELECTRON_ROOT" --platform "$PLATFORM"
+      # The upload to the Nix cache is not wired here. It comes back through a
+      # protected environment, before AHE-M2.
 
       - name: Write the archive record
         run: |

@@ -1,0 +1,68 @@
+#+TITLE: A launch in a folder of a larger repository shows nothing until git status of the whole repository ends
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-26
+  :observed_in: agent-harbor =agents= at 884200ca67b (Linux)
+  :area: =crates/ah-cli/src/detach.rs= (=record_launch_facts=); =crates/ah-cli/src/session_settle.rs= (=check_working_copy_before_status=)
+  :END:
+
+* Observed
+
+  A foreground launch (=ah codex --no-sandbox --working-copy in-place
+  --fs-snapshots disable --home-isolation host=) in a folder without a
+  repository of its own, inside a clone with more than 300 checkouts below
+  it, left the terminal empty for about 8 minutes, without a message. After
+  =git init= in the folder a new launch showed its screen. This was one case,
+  not a measured comparison, and which Git command ran was not seen.
+
+  A trial with the same options shows a command that has this effect. Before
+  the agent starts, the launch records the paths that are already
+  uncommitted. For that it resolves the top level of the repository around
+  the launch folder and runs there, over all of it:
+
+  : git status --porcelain=v1 -z --untracked-files=all --ignore-submodules=dirty
+
+  The launch waits for the command to end. There is no time limit, and
+  nothing tells the user what it is waiting for.
+
+* Expected
+
+  The launch shows its screen first. The paths are collected in the
+  background with a limit, and the screen says so while it matters. A list
+  that was not finished in time is recorded as not taken, so that the
+  session's report does not present files from before the launch as the
+  session's own.
+
+* Evidence
+
+  The trial used a small made-up outer repository, a made-up agent program
+  and a =git= in front of the real one that notes each call and can delay the
+  ones that walk a work tree. Seconds since the launch, on a busy host:
+
+  | =git= | =status= runs | terminal interface begins | agent starts |
+  |-------+---------------+---------------------------+--------------|
+  | as it is | 42.8 to 43.3 | 43.5 | 64.7 |
+  | delayed by 40 s | 47.8 to 87.9 | 88.4 | 112.9 |
+
+  - The interface begins right after =status= ends in both runs; the seconds
+    before it are the daemon's start on that host.
+  - With a repository in the launch folder, =status= runs in that folder
+    only.
+  - =git ls-files= over the outer repository also runs, but the agent starts
+    while it is still running.
+  - =status= runs over the outer repository once more when the session ends,
+    also without a limit.
+  - =specs/Sub-Session-Reporting.md= asks for the paths already uncommitted
+    at launch to be recorded; it does not say how long a launch may wait for
+    them. The launch wait of 5 s in =specs/CLI/session.md= covers the Git
+    baseline, which is another step.
+  - The trial's =ah= was a debug build on the commit above; the version in
+    the first case was not noted.
+  - Not shown: how long this =status= takes in a repository of the size
+    above, and so whether it accounts for all of the 8 minutes.
+
+* Related
+
+  - [[file:2026-11-23-session-git-end-capture-goes-through-repositories-one-after-another.org]]

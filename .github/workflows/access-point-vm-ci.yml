@@ -33,6 +33,7 @@ concurrency:
 
 jobs:
   access-point-vm:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Real hosted access-point VM
     # `kvm`: needs /dev/kvm. Served by the ephemeral KVM runner class.
     runs-on: [self-hosted, linux, x64, kvm]

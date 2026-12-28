@@ -135,6 +135,7 @@ const MAX_SYMLINK_HOPS: usize = 40;
 /// (exactly like `echo > link` would). A relative link target is resolved
 /// against the directory containing the link, as the kernel does.
 pub fn resolve_write_target(path: &Path) -> Result<ConfigWriteTarget> {
+    refuse_no_home_user_config(path)?;
     let mut current = path.to_path_buf();
     let mut hops = 0usize;
     loop {
@@ -195,6 +196,18 @@ pub fn resolve_write_target(path: &Path) -> Result<ConfigWriteTarget> {
         resolved,
         via_symlink,
     })
+}
+
+/// A write to the user configuration file of a process with no home directory
+/// fails, with words that say so rather than the "not a directory" the path
+/// gives (`specs/Configuration.md` § Locations).
+fn refuse_no_home_user_config(path: &Path) -> Result<()> {
+    anyhow::ensure!(
+        !crate::paths::is_no_home_user_config(path),
+        "{}",
+        crate::paths::NO_HOME_WRITE_REFUSAL
+    );
+    Ok(())
 }
 
 /// Whether `path` is a symlink itself, or sits in a directory that is one.
@@ -843,6 +856,7 @@ fn stat_tuple(path: &Path) -> Option<(u64, u64, i64, i64)> {
 /// Read `path` and fingerprint it. A missing file fingerprints as the empty
 /// document, which is the correct base for creating a new config.
 fn fingerprint_path(path: &Path) -> Result<(Vec<u8>, Fingerprint)> {
+    refuse_no_home_user_config(path)?;
     match std::fs::read(path) {
         Ok(bytes) => {
             let fp = Fingerprint {
@@ -1821,5 +1835,32 @@ mod tests {
         );
         assert!(text.contains("accept-remote-tasks = true"), "{text}");
         assert!(temp_files_in(dir.path()).is_empty());
+    }
+
+    /// A write to the user configuration file of a process with no home
+    /// directory fails, with words that say no home directory is known.
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_write_without_a_home_says_no_home_directory_is_known() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        for name in [
+            "HOME",
+            "USERPROFILE",
+            "XDG_CONFIG_HOME",
+            "APPDATA",
+            "AH_HOME",
+            "AH_USER_CONFIG_LOCATION",
+        ] {
+            std::env::remove_var(name);
+        }
+        let root = tempfile::tempdir().expect("tempdir");
+        let user = crate::paths::resolve_user_config_path(&root.path().join("system.toml"));
+        let error = write_config_key(&user, "ui", toml::Value::String("tui".into()))
+            .expect_err("a write without a home fails");
+        assert_eq!(
+            error.to_string(),
+            crate::paths::NO_HOME_WRITE_REFUSAL,
+            "a write without a home says no home directory is known"
+        );
     }
 }

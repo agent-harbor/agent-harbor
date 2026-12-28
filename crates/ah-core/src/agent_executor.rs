@@ -830,18 +830,18 @@ impl AgentExecutor {
             agent_args.push("--from-snapshot".to_string());
             agent_args.push(snapshot_id.clone());
         } else if has_launcher {
-            // Direct launcher commands take prompt as a positional argument,
-            // which is optional. An empty prompt is no prompt: the positional
-            // would still count as one, and it conflicts with the
-            // `--prompt-file` a caller passes for a prompt too large for argv
-            // (clap refuses `[PROMPT]` with `--prompt-file`, even empty).
+            // The prompt is passed on as text: one `--prompt=<text>` argument,
+            // which the launcher reads as its prompt whatever the text says.
+            // An empty prompt is no prompt: it would still count as one, and
+            // it conflicts with the `--prompt-file` a caller passes for a
+            // prompt too large for argv.
             if !prompt.is_empty() {
-                agent_args.push(prompt.to_string());
+                agent_args.push(format!("--prompt={prompt}"));
             }
         } else {
-            // `ah agent start` and `ah acp client` take --prompt as a named flag.
-            agent_args.push("--prompt".to_string());
-            agent_args.push(prompt.to_string());
+            // `ah agent start` and `ah acp client` take the prompt the same
+            // way: as one `--prompt=<text>` argument.
+            agent_args.push(format!("--prompt={prompt}"));
         }
 
         let config = self.config.lock().unwrap();
@@ -2118,8 +2118,8 @@ else:
             "in-place launch must not pass --from-snapshot; args={args:?}"
         );
         assert!(
-            args.iter().any(|arg| arg == "dogfood prompt"),
-            "launcher command must receive the prompt as positional input; args={args:?}"
+            args.iter().any(|arg| arg == "--prompt=dogfood prompt"),
+            "launcher command must receive the prompt as one `--prompt=` argument; args={args:?}"
         );
         assert!(
             args.windows(2).any(|window| window == ["--working-copy", "in-place"]),
@@ -2209,12 +2209,8 @@ else:
 
         let prompt_flag = inner
             .iter()
-            .position(|arg| arg == "--prompt")
-            .expect("ACP command should pass prompt as a named flag");
-        assert_eq!(
-            inner.get(prompt_flag + 1).map(String::as_str),
-            Some("implement the task")
-        );
+            .position(|arg| arg == "--prompt=implement the task")
+            .expect("ACP command should pass the prompt as one `--prompt=` argument");
 
         let bridge_flag = inner
             .iter()
@@ -2872,7 +2868,7 @@ else:
 
         let with_prompt = command("the turn");
         assert!(
-            with_prompt.iter().any(|arg| arg == "the turn"),
+            with_prompt.iter().any(|arg| arg == "--prompt=the turn"),
             "{with_prompt:?}"
         );
         let without = command("");

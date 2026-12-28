@@ -278,13 +278,16 @@ docker run --rm -it -e EXPECTED="$EXPECTED" fedora:40 bash -c '
 
 The `build-and-upload-repos` job of the release workflow
 (`.github/workflows/release.yml`) uses the key; read its steps there rather
-than a copy here. Its "Import GPG signing key" step imports
-`GPG_SIGNING_KEY` and presets `GPG_PASSPHRASE` in `gpg-agent` for each
-keygrip of the key that `GPG_KEY_ID` names, so another key on the runner is
-never selected. The repository builds sign with that key. Its "Clean up GPG
-keys" step runs whatever the job's outcome (`if: always()`, so also on failure
-and cancellation) and deletes the secret and public key and the agent
-configuration from the runner.
+than a copy here. Its "Sign the APT and YUM repositories" step runs
+`scripts/build-signed-linux-repos.sh`, which imports `GPG_SIGNING_KEY` into a
+GnuPG home of its own, checks that it is the key `GPG_KEY_ID` and
+`packaging/keys/` name, signs both repositories, and removes the key again,
+also on failure. The next step removes it if the script was killed.
+
+A dry run runs the same step with the same secrets in its
+`verify-linux-repo-signing` job and uploads nothing. Run one after you change
+the `GPG_*` secrets: when they hold another key, the job fails and names the
+expected and the found fingerprint.
 
 ## Key Rotation
 

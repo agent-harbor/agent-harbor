@@ -221,3 +221,19 @@
   (compare =dist/= with the artifact's size or its "Expected Digest") would
   have failed attempt 1 at 10:08 with the cause named, instead of at 10:12
   in =dpkg-deb=.
+
+* 2026-12-26: a release waits for this job
+
+  This replaces the decision of 2026-11-08 above: a release now requires the
+  build and install tests of its required platforms to pass
+  (specs/Packaging.md § "What a release requires"). The package repositories,
+  the Homebrew tap and the GitHub release wait for =verify-linux-packages=.
+
+  The job now downloads =linux-repo-packages=, the files the repositories are
+  built from, instead of =linux-packages=. In v0.6.17 that artifact held
+  8,462,600,094 bytes and took 83 minutes to download in
+  =build-and-upload-repos=. It has not been measured since.
+
+  Still open: a download that breaks off and reports success. No step of the
+  workflow compares the files that arrived with the artifact's size or its
+  digest, so a partial download does not fail there.

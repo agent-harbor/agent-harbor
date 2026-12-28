@@ -113,6 +113,7 @@ concurrency:
 
 jobs:
   measure:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Build and measure the SDK bundle
     # Pinned to bare-metal for the reason ten other jobs are: this job compiles
     # the Rust workspace with cargo rather than `nix build`, so only a

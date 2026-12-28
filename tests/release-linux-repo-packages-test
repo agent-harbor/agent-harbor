@@ -211,7 +211,7 @@ for excluded in ("!dist/*-nix_*", "!dist/*-nix-*"):
 # The repository job: version gate runs before any repository is built.
 job = block(r"^  build-and-upload-repos:$", r"^  [a-z0-9-]+:$")
 gate = job.find("scripts/check-repo-package-versions.sh dist/packages")
-first_build = job.find("just build-apt-repo")
+first_build = job.find("run: ./scripts/build-signed-linux-repos.sh dist/packages")
 assert gate != -1, "build-and-upload-repos does not run the version gate"
 assert first_build != -1 and gate < first_build, "the version gate must run before the APT repository is built"
 assert '"${RELEASE_VERSION}"' in job[gate:gate + 200], "the gate must be given the resolved release version"
@@ -221,6 +221,7 @@ assert '"${RELEASE_VERSION}"' in job[gate:gate + 200], "the gate must be given t
 names_guard = job.find("just check-repo-package-names dist/packages")
 assert names_guard != -1, "build-and-upload-repos does not run the package-name guard"
 assert gate < names_guard, "the package-name guard must run after the version gate"
+assert names_guard < first_build, "the package-name guard must run before the repositories are signed"
 for build_step in re.findall(r"just (build-[a-z-]+-repo[a-z-]*) ", job):
     assert names_guard < job.find(f"just {build_step} "), f"the package-name guard must run before {build_step}"
 guard_step = job[job.rfind("      - name:", 0, names_guard):names_guard]
@@ -564,8 +565,8 @@ def index(needle, what):
 
 upload = index("just upload-repos", "upload")
 builds = {
-    "apt": index("just build-apt-repo dist/packages dist/apt-repo", "APT build"),
-    "yum": index("just build-yum-repo dist/packages dist/yum-repo", "YUM build"),
+    "apt": index("./scripts/build-signed-linux-repos.sh dist/packages dist/apt-repo dist/yum-repo", "APT build"),
+    "yum": index("./scripts/build-signed-linux-repos.sh dist/packages dist/apt-repo dist/yum-repo", "YUM build"),
     "arch": index("just build-arch-repo-unsigned dist/packages dist/arch-repo", "Arch build"),
     "apk": index("just build-alpine-repo-unsigned dist/packages dist/apk-repo", "Alpine build"),
 }

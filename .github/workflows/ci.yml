@@ -64,6 +64,7 @@ env:
 
 jobs:
   lint:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # Pinned to bare-metal, for the reason the cargo-heavy jobs below are:
     # this job substitutes the devshell and builds the workspace (the `ah`
     # CLI that `ah lint` runs, plus the rustfmt/clippy hooks), and only the
@@ -275,6 +276,13 @@ jobs:
       - name: Verify the APT and YUM repositories sign only with a trusted key and serve its keyring
         run: just test-yum-repo-rpm-signing
 
+      - name: Verify the release signing key is checked, and removed after signing
+        run: just test-build-signed-linux-repos
+
+      # A dry run signs the Linux repositories with the release's step and key.
+      - name: Verify a dry run signs the Linux repositories and keeps nothing
+        run: python3 tests/linux_repo_signing_contract.py
+
       - name: Verify the archive keyring built from packaging/keys
         run: just test-archive-keyring
 
@@ -332,6 +340,20 @@ jobs:
       # A dry run can start from release/<version>.
       - name: Verify the release tarballs are named from any release ref
         run: python3 tests/release_tarball_names_contract.py
+
+      # What may leave a release run: nothing from a dry run unless it asks for
+      # the staging feed, and nothing from a branch.
+      - name: Verify only a release tag publishes
+        run: python3 tests/release_publishing_scope_contract.py
+
+      # specs/Packaging.md, PKG-AREQ3: no channel moves to a release whose
+      # publish job cannot run, and no republish job is skipped by accident.
+      - name: Verify a failed build leaves every channel unchanged
+        run: python3 tests/release_publish_order_contract.py
+
+      # The Developer ID key's time on the runner, and a dry run's signed files.
+      - name: Verify the macOS signing window and that a dry run keeps no signed file
+        run: python3 tests/macos_signing_window_contract.py
 
       # Release and distro-test steps on every runner their labels reach: `just`
       # with no C++ compiler, and python3 with or without nix (dry run 49976735281).
@@ -591,6 +613,7 @@ jobs:
 
   # Generate test matrix dynamically based on available runners per platform
   test-matrix:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # GitHub-hosted minutes are unavailable to this org; this job only emits JSON.
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 5
@@ -646,6 +669,7 @@ jobs:
           echo "matrix=$matrix" >> $GITHUB_OUTPUT
 
   test:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     needs: [test-matrix]
     strategy:
       fail-fast: false
@@ -1101,6 +1125,7 @@ jobs:
   # Postgres path FAILS here instead of skipping green.
   # --------------------------------------------------------------------------
   commercial-platform-pg:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Commercial platform Postgres tests
     # Ephemeral Postgres from the dev shell; no microvm/KVM class needed.
     # Pinned to bare-metal: this job compiles the Rust workspace with cargo, not
@@ -1247,6 +1272,7 @@ jobs:
   # capability shows up red, never as a vacuous green.
   # --------------------------------------------------------------------------
   sandbox-isolation:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Sandbox isolation | x86_64-linux
     runs-on: [self-hosted, linux, x64, ephemeral] # fresh guest: lingering for cgroup delegation (see above)
     # Cold build of `ah` plus the sandbox test closure, like the `test` job.
@@ -1433,7 +1459,7 @@ jobs:
     needs: [test, commercial-platform-pg, sandbox-isolation]
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 5
-    if: always()
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (always())
     steps:
       # tests/agents_branch_ci_contract.py runs this script over every
       # combination of results; keep it free of other expressions.
@@ -1479,6 +1505,7 @@ jobs:
   # suite, and no two steps in a job overlap.
   # --------------------------------------------------------------------------
   typescript:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: TypeScript tests | ${{ matrix.name }}
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
@@ -1586,7 +1613,7 @@ jobs:
     needs: [typescript]
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 5
-    if: always()
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (always())
     steps:
       - name: Check suite results
         run: |
@@ -1602,7 +1629,7 @@ jobs:
     needs: [test, sandbox-isolation]
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 10
-    if: always() && github.event.pull_request.number
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (always() && github.event.pull_request.number)
     permissions:
       contents: read
       pull-requests: write
@@ -1666,6 +1693,7 @@ jobs:
         run: just test-cloud-automation-playwright-mock
 
   webui:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # Pinned to bare-metal: this job compiles the Rust workspace with cargo, not
     # `nix build`, so Attic cannot cache its output — only a persistent
     # CARGO_TARGET_DIR can. Bare-metal hosts keep that cache warm across runs;
@@ -1785,6 +1813,7 @@ jobs:
       #     BASE_URL: http://localhost:3000
 
   editor-support-benchmarks:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Editor support benchmarks (warning-only)
     # `bare-metal`: timing-sensitive; measured without container overhead.
     # `x86-64-v3`: with bare-metal, pins the GPU hosts so numbers stay comparable over time.
@@ -1878,10 +1907,14 @@ jobs:
   # any other value resolves to the self-hosted labels (fail-safe). No
   # preflight job, so a saturated fleet does not queue a job twice.
   build-electron-windows:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Build Electron Windows packages
     runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'windows-latest' || fromJSON('["self-hosted","windows","x64"]') }}
     # Windows capacity is scarce; bound a hung build instead of holding a runner.
     timeout-minutes: 120
+    # Read by `windows-tests-reached`: empty when the job never got that far.
+    outputs:
+      updater-check: ${{ steps.updater-check.outcome }}
 
     steps:
       # `dev-exec yarn install --immutable` below needs the private `platform`
@@ -2178,6 +2211,7 @@ jobs:
         run: dev-exec just build-electron-windows-x64
 
       - name: Check the updater's helper reports the update feed
+        id: updater-check
         shell: bash
         run: |
           VERSION="$(dev-exec python3 -c "import json; print(json.load(open('electron-app/package.json'))['version'])")"
@@ -2202,17 +2236,39 @@ jobs:
           path: dist/*
           retention-days: 1
 
+      # A timed-out setup step skips every later step, so the installer
+      # check never runs. Say so in the summary instead of leaving a skip.
+      - name: Report whether the installer check ran
+        if: always()
+        shell: bash
+        env:
+          CHECK_OUTCOME: ${{ steps.updater-check.outcome }}
+        run: |
+          if [[ "${CHECK_OUTCOME}" != "success" && "${CHECK_OUTCOME}" != "failure" ]]; then
+            msg="Build Electron Windows packages: the installer check never ran (outcome: ${CHECK_OUTCOME:-none}). An earlier step failed or timed out, so this run has no Windows installer result."
+            echo "::error title=Windows installer check did not run::${msg}"
+            echo "FAILED: ${msg}" >> "${GITHUB_STEP_SUMMARY}"
+            exit 1
+          fi
+          echo "Build Electron Windows packages: installer check ${CHECK_OUTCOME}" >> "${GITHUB_STEP_SUMMARY}"
+
   # Windows Rust tests, in the Reprobuild dev environment.
   # Every tool the suite needs is declared in repro.nim's `uses:` and resolves
   # out of the Reprobuild store; this job installs none of them.
   # The Justfile already excludes ah-cli and ah-tui from Windows tests (OOM with MSVC)
   # and uses -j 1 to prevent LLVM memory exhaustion.
   test-rust-windows:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Rust tests | windows-x64 (${{ matrix.shard }}/${{ matrix.total }})
     runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'windows-latest' || fromJSON('["self-hosted","windows","x64"]') }}
     # Windows capacity is scarce; bound a hung shard instead of holding a runner.
     timeout-minutes: 240
     continue-on-error: true
+    # continue-on-error keeps this shard out of the run's verdict.
+    # `windows-tests-reached` reads this output, so a shard that never
+    # reached its test step still turns the run red.
+    outputs:
+      tests: ${{ steps.tests.outcome }}
 
     strategy:
       fail-fast: false
@@ -2766,6 +2822,7 @@ jobs:
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-agentharborfs-winfsp-host-ci.ps1 -DriveLetter Z:
 
       - name: Run Rust tests (shard ${{ matrix.shard }}/${{ matrix.total }})
+        id: tests
         shell: bash
         run: dev-exec just test-rust-shard ${{ matrix.shard }} ${{ matrix.total }}
 
@@ -2786,6 +2843,64 @@ jobs:
             target/agentharborfs-winfsp-host.ci.log.err
           if-no-files-found: ignore
           include-hidden-files: true
+
+      # A timed-out or failed setup step skips the test step. Report that as
+      # its own error, so the summary never shows only a skip.
+      - name: Report whether the Rust tests ran
+        if: always()
+        shell: bash
+        env:
+          TESTS_OUTCOME: ${{ steps.tests.outcome }}
+          DEV_ENV_OUTCOME: ${{ steps.dev-env.outcome }}
+          SHARD: ${{ matrix.shard }}/${{ matrix.total }}
+        run: |
+          if [[ "${TESTS_OUTCOME}" != "success" && "${TESTS_OUTCOME}" != "failure" ]]; then
+            msg="Rust tests | windows-x64 (${SHARD}): the test step never ran (outcome: ${TESTS_OUTCOME:-none}; dev-env setup: ${DEV_ENV_OUTCOME:-not reached}). This run has no Windows test result."
+            echo "::error title=Windows Rust tests did not run::${msg}"
+            echo "FAILED: ${msg}" >> "${GITHUB_STEP_SUMMARY}"
+            exit 1
+          fi
+          echo "Rust tests | windows-x64 (${SHARD}): test step ${TESTS_OUTCOME}" >> "${GITHUB_STEP_SUMMARY}"
+
+  # The Windows test shard runs with continue-on-error, so a shard whose test
+  # step never ran left the run green. This job has no continue-on-error. It
+  # fails the run when a Windows test step did not run to a verdict: skipped
+  # after a setup timeout, or never reached because the job timed out, was
+  # cancelled or lost its runner. It is not a required check, so it blocks no
+  # merge. A test step that ran and failed stays the shard's own (non-blocking)
+  # red; this job only says so in the summary.
+  windows-tests-reached:
+    name: Windows tests | reached their test step
+    needs: [test-rust-windows, build-electron-windows]
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 5
+    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    steps:
+      - name: Check that every Windows test step ran
+        env:
+          RUST_TESTS: ${{ needs.test-rust-windows.outputs.tests }}
+          RUST_RESULT: ${{ needs.test-rust-windows.result }}
+          INSTALLER_CHECK: ${{ needs.build-electron-windows.outputs.updater-check }}
+          INSTALLER_RESULT: ${{ needs.build-electron-windows.result }}
+        run: |
+          status=0
+          report() {
+            local what="$1" outcome="$2" result="$3"
+            case "${outcome}" in
+              success)
+                echo "${what}: ran, passed" >> "${GITHUB_STEP_SUMMARY}" ;;
+              failure)
+                echo "::warning title=${what} failed::${what}: the test step ran and failed (job result: ${result})"
+                echo "${what}: ran, FAILED (job result: ${result})" >> "${GITHUB_STEP_SUMMARY}" ;;
+              *)
+                echo "::error title=${what} did not run::${what}: the test step never ran (step outcome: ${outcome:-none}, job result: ${result}). The run has no result for it."
+                echo "FAILED: ${what}: the test step never ran (step outcome: ${outcome:-none}, job result: ${result})" >> "${GITHUB_STEP_SUMMARY}"
+                status=1 ;;
+            esac
+          }
+          report "Rust tests | windows-x64" "${RUST_TESTS}" "${RUST_RESULT}"
+          report "Windows installer check" "${INSTALLER_CHECK}" "${INSTALLER_RESULT}"
+          exit "${status}"
 
   # --------------------------------------------------------------------------
   # Cache substitution: a build of what the shared cache already holds
@@ -2827,6 +2942,7 @@ jobs:
   # so its failures do not heal by re-running.
   # --------------------------------------------------------------------------
   cache-substitution-windows:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Cache substitution | windows-x64
     # Self-hosted, and deliberately NOT through the CI_RUNNER_MODE switch: the
     # shared cache is reachable only from the fleet (repro-cache resolves to a
@@ -3108,6 +3224,7 @@ jobs:
   # Build Linux packages once, then test across multiple distros
   # This provides continuous validation of the packaging infrastructure
   build-linux-packages:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Build Linux packages
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 150
@@ -3172,6 +3289,7 @@ jobs:
 
   # Test .deb packages across multiple Debian-based distros
   verify-deb-packages:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Verify .deb | ${{ matrix.distro }}
     needs: build-linux-packages
     # Docker jobs run on the generic ephemeral pools: their golden image carries a
@@ -3220,6 +3338,7 @@ jobs:
 
   # Test .rpm packages across multiple RPM-based distros
   verify-rpm-packages:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Verify .rpm | ${{ matrix.distro }}
     needs: build-linux-packages
     # Docker jobs run on the generic ephemeral pools: their golden image carries a
@@ -3267,6 +3386,7 @@ jobs:
 
   # Test Arch Linux packages
   verify-archlinux-packages:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Verify .pkg.tar.zst | archlinux:latest
     needs: build-linux-packages
     # Docker jobs run on the generic ephemeral pools: their golden image carries a
@@ -3305,6 +3425,7 @@ jobs:
 
   # Test Alpine Linux packages
   verify-alpine-packages:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Verify .apk | alpine:latest
     needs: build-linux-packages
     # Docker jobs run on the generic ephemeral pools: their golden image carries a
@@ -3347,6 +3468,7 @@ jobs:
   # Alpine's is busybox and has no bash.
   # M19: Install Script CI Verification; IS-M1 (one installer).
   verify-install-script:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Verify the install script | ${{ matrix.distro }}
     needs: build-linux-packages
     # Docker jobs run on the generic ephemeral pools: their golden image carries a

@@ -47,8 +47,12 @@ does.
 Each agent's table refuses unknown keys, so a key of one agent set under
 another (`agents.claude.model-verbosity`) is an error naming both. The GUI
 applications `cursor` and `antigravity` have no session-private settings
-file; every key here is reported `unsupported(no-session-private-location)`
-for them.
+file: their production launches reach the user's own application, which
+takes no setting of the session's
+([README.md § Delivery](README.md#delivery-where-translated-artifacts-go)).
+Every key here is reported for them with the facet's reason:
+`unsupported(no-session-private-location)`, or `unverified` where no run has
+measured it.
 
 ### Agent names
 
@@ -67,24 +71,24 @@ output styles). The names follow the **`-cli` rule**:
 An agent whose name is its binary's name (`claude`, `codex`, `goose`, …) has
 no other spelling under the rule.
 
-| Agent              | Name              | Aliases                              |
-| ------------------ | ----------------- | ------------------------------------ |
-| Claude Code        | `claude`          | `claude-code`                        |
-| Codex CLI          | `codex`           |                                      |
-| Gemini CLI         | `gemini`          |                                      |
-| Qwen Code          | `qwen`            |                                      |
-| GitHub Copilot CLI | `copilot`         |                                      |
-| Cursor CLI         | `cursor-cli`      | `cursor-agent` (its binary)          |
-| OpenCode           | `opencode`        |                                      |
-| Amp                | `amp`             |                                      |
-| Goose              | `goose`           |                                      |
-| Grok Build         | `grok`            |                                      |
-| Antigravity CLI    | `antigravity-cli` | `agy` (its binary)                   |
-| Muse               | `muse`            |                                      |
-| ZCode              | `zcode`           |                                      |
-| MiniMax Code       | `minimax-code`    | `mcode` (its binary)                 |
-| Cursor (GUI)       | `cursor`          | `cursor-gui`, `cursor-app`           |
-| Antigravity (GUI)  | `antigravity`     | `antigravity-gui`, `antigravity-app` |
+| Agent              | Name              | Aliases                                      |
+| ------------------ | ----------------- | -------------------------------------------- |
+| Claude Code        | `claude`          | `claude-code`                                |
+| Codex CLI          | `codex`           |                                              |
+| Gemini CLI         | `gemini`          |                                              |
+| Qwen Code          | `qwen`            |                                              |
+| GitHub Copilot CLI | `copilot`         |                                              |
+| Cursor CLI         | `cursor-cli`      | `cursor-agent` (its binary)                  |
+| OpenCode           | `opencode`        |                                              |
+| Amp                | `amp`             |                                              |
+| Goose              | `goose`           |                                              |
+| Grok Build         | `grok`            |                                              |
+| Antigravity CLI    | `antigravity-cli` | `agy` (its binary)                           |
+| Muse               | `muse`            |                                              |
+| ZCode              | `zcode`           |                                              |
+| MiniMax Code       | `minimax-code`    | `mcode` (its binary)                         |
+| Cursor (GUI)       | `cursor`          | `cursor-gui`, `cursor-app`, `grok-build-app` |
+| Antigravity (GUI)  | `antigravity`     | `antigravity-gui`, `antigravity-app`         |
 
 These names are not the launcher's. `ah <agent>` and `--agent` keep each
 vendor binary's name, because that is what the user types already: `ah cursor`
@@ -93,6 +97,18 @@ runs the Cursor CLI and `ah agy` the Antigravity CLI. In configuration,
 CLI is `cursor-cli` or its binary-name alias `cursor-agent`; `antigravity` is
 the Antigravity GUI (`ah antigravity`), and the Antigravity CLI is
 `antigravity-cli` or its binary-name alias `agy`.
+
+A GUI application distributed under another name keeps its configuration
+name, and the distribution's name becomes a distinct alias only when no
+other agent answers to it. Cursor is also distributed as "Grok Build" (the
+Homebrew cask `grok-build-app`, with Cursor's bundle identifier): in
+configuration it is `cursor`, and `grok-build-app` is an alias of it (the
+operator's decision of 2026-12-18, "Add a distinct alias"). `grok-build`, the
+command-line shim that distribution installs, is not: the launcher already
+reads `grok-build` as Grok Build (`grok`), xAI's command-line agent, and an
+alias never names two agents. The launcher finds the application by its
+bundle identifier, not by its name
+([Cursor-Launcher.md § The Cursor GUI under SAC-M9](../Cursor-Launcher.md#the-cursor-gui-under-sac-m9)).
 
 A name is matched exactly: no case folding, and none of the launcher's other
 spellings (`cursorcli`, `anti-gravity`). Any other name fails validation,

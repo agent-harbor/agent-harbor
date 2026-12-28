@@ -289,6 +289,15 @@ pub async fn launch_continuation(
             crate::hosted_placement::placed_executor(&state, &tenant_ctx, &continuation_id).await?;
         return replayed_launch(existing, executor, &source_session_id, &continuation_id);
     }
+    // A new continuation is not placed for a source whose sandbox asks for a
+    // restriction the executor's resume does not carry; a replay above
+    // returns a continuation already placed, which every dispatch judges
+    // again.
+    crate::hosted_placement::refuse_restrictions_a_placed_launch_drops(
+        source_session.as_ref().and_then(|s| s.session.sandbox.as_ref()),
+        "run `ah session resume <id> --agent <agent>` on that executor instead",
+    )
+    .map_err(ServerError::BadRequest)?;
 
     // The continuation belongs where its source does: a team-owned source's
     // continuation is that team's, so whoever reaches the source through the

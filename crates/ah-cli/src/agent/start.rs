@@ -16453,11 +16453,11 @@ impl AgentStartArgs {
             ah_credentials::CredentialsConfig::default().with_base_config_dir(base_config_dir);
 
         // `[credentials.selection]` (the cap per account and the overdue
-        // boost) comes from the user's resolved configuration: every launch
-        // path that selects an account reads it here (`MAS-INV7`). The
-        // end-of-session host-home re-import also passes through here and
-        // simply carries the unused table.
-        config.selection = super::credential_selection::configured_selection();
+        // boost) and `[credentials] default-accounts` come from the user's
+        // resolved configuration: every launch path that selects an account
+        // reads them here (`MAS-INV7`). The end-of-session host-home
+        // re-import also passes through here and simply carries them unused.
+        super::credential_selection::apply_configured_credentials(&mut config);
 
         if let Some(storage_path) = std::env::var_os(CREDENTIALS_STORAGE_OVERRIDE_ENV) {
             if storage_path.is_empty() {

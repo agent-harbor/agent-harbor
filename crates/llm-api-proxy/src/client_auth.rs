@@ -861,7 +861,7 @@ mod tests {
 
     #[test]
     fn hexadecimal_keys_count_four_bits_a_digit() {
-        let hex32 = "3f9c2a7be14d4c0e9a51d2b6f08e7c3a";
+        let hex32 = "0123456789abcdef0123456789abcdef";
         let hex31 = &hex32[..31];
         for weak in [
             hex31.to_string(),
@@ -876,7 +876,7 @@ mod tests {
             hex32.to_string(),
             hex32.to_uppercase(),
             format!("sk-session-{hex32}"),
-            "sk-session-8e1f4b7a2c5d40968f3e6a9b1c4d7e02".to_string(),
+            "sk-session-456789abcdef0123456789abcdef0123".to_string(),
         ] {
             assert!(is_strong_session_key(&strong), "{strong:?} refused");
         }
@@ -889,7 +889,7 @@ mod tests {
 
     #[test]
     fn decorated_hexadecimal_keys_still_count_four_bits_a_digit() {
-        let hex32 = "3f9c2a7be14d4c0e9a51d2b6f08e7c3a";
+        let hex32 = "0123456789abcdef0123456789abcdef";
         let hex31 = &hex32[..31];
         let dashed = |hex: &str| {
             hex.as_bytes()
@@ -925,7 +925,7 @@ mod tests {
             format!("SK-SESSION-{hex32}"),
             mixed(hex32),
             dashed(hex32),
-            "3f9c2a7b-e14d-4c0e-9a51-d2b6f08e7c3a".to_string(),
+            "01234567-89ab-cdef-0123-456789abcdef".to_string(),
         ] {
             assert!(is_strong_session_key(&strong), "{strong:?} refused");
             assert_eq!(session_key_strength_bits(&strong), 128.0, "{strong:?}");
@@ -947,8 +947,8 @@ mod tests {
             assert!(!is_strong_session_key(weak), "{weak:?} accepted");
         }
         for strong in [
-            "sk-session-3f9c2a7be14d4c0e9a51d2b6f08e7c3a",
-            "3f9c2a7be14d4c0e9a51d2b6f08e7c3a",
+            "sk-session-0123456789abcdef0123456789abcdef",
+            "0123456789abcdef0123456789abcdef",
             "Zq3vR8mW1xN5pL0kT7yB4c",
             "Zq3v-R8mW_1xN5pL0kT7yB4c",
         ] {

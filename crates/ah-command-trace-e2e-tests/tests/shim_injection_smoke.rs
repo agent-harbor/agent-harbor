@@ -97,7 +97,8 @@ where
                     Request::FileWrite(_) => None,
                     Request::AllowlistInsert(_)
                     | Request::AllowlistMatchConsume(_)
-                    | Request::ExecCheck(_) => None,
+                    | Request::ExecCheck(_)
+                    | Request::ReportsEnd(_) => None,
                 }
             }
         };

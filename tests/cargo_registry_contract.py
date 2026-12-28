@@ -228,11 +228,28 @@ def validate_source_contract(sources: SourceFiles) -> None:
     # `workspaceRustPlatform.buildRustPackage` and `cargoLock =
     # workspaceCargoLock;` and bypasses neither, so it is admitted rather
     # than exempted, which brings the inventory to 28.
-    require(len(native_build.findall(packages)) == 19, "native builder count changed")
-    require(len(static_build.findall(packages)) == 9, "static builder count changed")
+    #
+    # Three more consumers landed without this inventory, and the contract
+    # failed on `agents` from 2026-11-27 on. Each is reviewed here on the
+    # usual terms; each takes the counted builder and `cargoLock =
+    # workspaceCargoLock;` and bypasses neither, so each is admitted rather
+    # than exempted:
+    #
+    # - the 20th native builder, `ah-mock-server`
+    #   (`agent-harbor-mock-server`), added by 230c9f3cf89 (2026-11-27) to
+    #   play scenario and fleet-scenario files;
+    # - the 10th static builder, the `sandbox-crates-musl` check
+    #   (`ah-sandbox-crates-musl-check`), added by 184a0e87d66 (2026-12-08)
+    #   to compile the sandbox crates for the musl release target;
+    # - the 11th static builder, `mock-agent-musl`, added by 210c2f64e4f
+    #   (2026-12-09) for the CodeTracer test kit.
+    #
+    # That brings the inventory to 31.
+    require(len(native_build.findall(packages)) == 20, "native builder count changed")
+    require(len(static_build.findall(packages)) == 11, "static builder count changed")
     require(
-        len(build_starts) == 28,
-        "nix/packages.nix must retain exactly 28 workspace Rust packages",
+        len(build_starts) == 31,
+        "nix/packages.nix must retain exactly 31 workspace Rust packages",
     )
     require(
         "pkgs.rustPlatform.buildRustPackage" not in packages
@@ -249,10 +266,10 @@ def validate_source_contract(sources: SourceFiles) -> None:
         "a Rust package vendors its own Cargo.lock through cargoHash",
     )
     require(
-        packages.count("cargoLock = workspaceCargoLock;") == 26
+        packages.count("cargoLock = workspaceCargoLock;") == 29
         and packages.count("cargoLock = oqCargoLock;") == 2
-        and packages.count("cargoLock =") == 28,
-        "all 28 Rust packages must use only the shared Cargo.lock policy",
+        and packages.count("cargoLock =") == 31,
+        "all 31 Rust packages must use only the shared Cargo.lock policy",
     )
     oq_builders = 0
     for index, start in enumerate(build_starts):
@@ -1748,7 +1765,7 @@ def main() -> None:
         build_exact_fod(crate_drv, crate_inputs)
         build_offline_package(package_drv, package_output, cargo_deps)
     print(
-        "validated 28 Cargo consumers, "
+        "validated 31 Cargo consumers, "
         f"{source_mutants + semantic_mutants + schema_mutants} hostile mutants, "
         f"{dependency_count} dependency crates, 2 platform importers, "
         "1 exact FOD, and 1 offline package"
