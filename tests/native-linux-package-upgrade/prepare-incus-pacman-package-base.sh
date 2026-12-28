@@ -77,15 +77,10 @@ CREATED_BASE=0
 CREATED_VALIDATION_CLONE=0
 CREATED_NETWORK=0
 
-# Prerequisite packages and their repository (core or extra). Closure is kept
-# tight: the Arch container image already preinstalls glibc, ncurses, readline,
-# libevent, systemd-libs, and curl. We stage `bash`, `tar`, `procps-ng`, and
-# `ca-certificates` even though they are present, so `pacman -Sy --needed` can
-# resolve every guest driver target against the local-only repo. `oniguruma`,
-# `fuse-common`, and `libutempter` are required runtime dependencies of `jq`,
-# `fuse3`, and `tmux`.
-PREREQ_CORE_PACKAGES=(bash tar procps-ng ca-certificates)
-PREREQ_EXTRA_PACKAGES=(jq oniguruma fuse3 fuse-common tmux libutempter)
+# What the guest drivers install. Everything these depend on is resolved from
+# the core and extra databases, because the guest sees only the local repository
+# and Arch adds dependencies at any time.
+PREREQ_PACKAGES=(bash tar procps-ng ca-certificates jq fuse3 tmux)
 PACMAN_MIRROR_BASE_URL="https://geo.mirror.pkgbuild.com"
 LOCAL_REPO_NAME="agent-harbor-local-prereqs"
 
@@ -448,12 +443,23 @@ wait_exec_ready() {
   return 1
 }
 
+instance_is_stopped() {
+  incus_cmd list "$1" --format=json | python3 -c '
+import json, sys
+found = [i for i in json.load(sys.stdin) if i.get("name") == sys.argv[1]]
+sys.exit(0 if found and found[0].get("status") == "Stopped" else 1)
+' "$1"
+}
+
 stop_instance() {
   local instance_name=$1
   local out_dir=$2
   local key=$3
   if ! run_incus_capture "$out_dir" "$key-stop" stop "$instance_name" --timeout=30; then
-    run_incus_capture "$out_dir" "$key-stop-force" stop "$instance_name" --force
+    # A slow guest can finish its own shutdown just after the timeout. The
+    # forced stop then fails because nothing runs any more, which is no failure.
+    run_incus_capture "$out_dir" "$key-stop-force" stop "$instance_name" --force ||
+      instance_is_stopped "$instance_name"
   fi
 }
 
@@ -486,51 +492,63 @@ download_repo_db() {
     2>"$PREREQ_DB_DIR/${repo}.db.tar.stderr.log"
 }
 
-resolve_package_filename() {
-  # Parse a pacman desc file to extract %FILENAME%.
-  local repo=$1
-  local pkg_name=$2
-  python3 - "$PREREQ_DB_DIR/${repo}-extracted" "$pkg_name" <<'PY'
+resolve_prereq_closure() {
+  # Print "repo name filename" for each requested package and everything it
+  # depends on, versioned and soname dependencies through %PROVIDES%.
+  python3 -I - "$PREREQ_DB_DIR" "$@" <<'PY'
 import os
+import re
 import sys
 
-extracted_dir, pkg_name = sys.argv[1:]
-matches = []
-for entry in sorted(os.listdir(extracted_dir)):
-    desc_path = os.path.join(extracted_dir, entry, "desc")
-    if not os.path.isfile(desc_path):
-        continue
-    with open(desc_path, "r", encoding="utf-8") as f:
-        lines = [line.rstrip("\n") for line in f]
-    fields = {}
-    current = None
-    for line in lines:
-        if line.startswith("%") and line.endswith("%"):
-            current = line.strip("%")
-            fields[current] = []
-        elif current is not None and line:
-            fields[current].append(line)
-        elif not line:
-            current = None
-    name = fields.get("NAME", [""])[0]
-    if name == pkg_name:
-        filename = fields.get("FILENAME", [""])[0]
-        if not filename:
+db_dir, *wanted = sys.argv[1:]
+packages = {}
+providers = {}
+for repo in ("core", "extra"):
+    root = os.path.join(db_dir, f"{repo}-extracted")
+    for entry in sorted(os.listdir(root)):
+        desc_path = os.path.join(root, entry, "desc")
+        if not os.path.isfile(desc_path):
             continue
-        matches.append(filename)
-if not matches:
-    raise SystemExit(f"could not resolve filename for {pkg_name!r} in {extracted_dir}")
-if len(matches) > 1:
-    raise SystemExit(f"multiple matches for {pkg_name!r}: {matches!r}")
-print(matches[0])
+        fields = {}
+        current = None
+        with open(desc_path, "r", encoding="utf-8") as f:
+            for line in (raw.rstrip("\n") for raw in f):
+                if line.startswith("%") and line.endswith("%"):
+                    current = line.strip("%")
+                    fields[current] = []
+                elif current is not None and line:
+                    fields[current].append(line)
+        name = fields["NAME"][0]
+        if name in packages:
+            continue
+        packages[name] = (repo, fields)
+        for provided in fields.get("PROVIDES", []):
+            providers.setdefault(re.split("[<>=]", provided)[0], []).append(name)
+
+closure = []
+queue = list(wanted)
+while queue:
+    dependency = queue.pop(0)
+    name = re.split("[<>=]", dependency)[0]
+    if name not in packages:
+        candidates = sorted(providers.get(name, []))
+        if not candidates:
+            raise SystemExit(f"nothing in core or extra provides {dependency!r}")
+        name = next((c for c in candidates if c in closure), candidates[0])
+    if name in closure:
+        continue
+    closure.append(name)
+    queue.extend(packages[name][1].get("DEPENDS", []))
+for name in closure:
+    repo, fields = packages[name]
+    print(repo, name, fields["FILENAME"][0])
 PY
 }
 
 download_one_prereq() {
   local repo=$1
   local pkg_name=$2
-  local filename
-  filename=$(resolve_package_filename "$repo" "$pkg_name")
+  local filename=$3
   local url="$PACMAN_MIRROR_BASE_URL/${repo}/os/x86_64/${filename}"
   local target="$PREREQ_PKG_DIR/${filename}"
   curl --fail --location --retry 3 --connect-timeout 10 --max-time 180 --output "$target" "$url" \
@@ -550,13 +568,12 @@ download_prereq_pkgs() {
   download_repo_db core
   download_repo_db extra
 
-  local pkg
-  for pkg in "${PREREQ_CORE_PACKAGES[@]}"; do
-    download_one_prereq core "$pkg"
-  done
-  for pkg in "${PREREQ_EXTRA_PACKAGES[@]}"; do
-    download_one_prereq extra "$pkg"
-  done
+  local closure="$EVIDENCE_DIR/prereq-closure.txt"
+  resolve_prereq_closure "${PREREQ_PACKAGES[@]}" >"$closure"
+  local repo pkg filename
+  while read -r repo pkg filename; do
+    download_one_prereq "$repo" "$pkg" "$filename" </dev/null
+  done <"$closure"
 
   find "$PREREQ_PKG_DIR" -name '*.pkg.tar.zst' -type f -printf '%p %s bytes\n' | sort >"$EVIDENCE_DIR/prereq-pkgs.txt"
 }

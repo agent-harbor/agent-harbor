@@ -77,6 +77,8 @@ CREATED_BASE=0
 CREATED_VALIDATION_CLONE=0
 CREATED_NETWORK=0
 
+# The name under which the guest trusts the key that signs the local index.
+PREREQ_KEY_NAME="agent-harbor-local-prereqs-$run_tag_component.rsa.pub"
 PREREQ_PACKAGES=(jq procps procps-ng ca-certificates tar bash busybox-extras fuse3 tmux)
 ALPINE_MIRROR_URL="https://dl-cdn.alpinelinux.org/alpine/edge/main"
 
@@ -432,12 +434,23 @@ wait_exec_ready() {
   return 1
 }
 
+instance_is_stopped() {
+  incus_cmd list "$1" --format=json | python3 -c '
+import json, sys
+found = [i for i in json.load(sys.stdin) if i.get("name") == sys.argv[1]]
+sys.exit(0 if found and found[0].get("status") == "Stopped" else 1)
+' "$1"
+}
+
 stop_instance() {
   local instance_name=$1
   local out_dir=$2
   local key=$3
   if ! run_incus_capture "$out_dir" "$key-stop" stop "$instance_name" --timeout=30; then
-    run_incus_capture "$out_dir" "$key-stop-force" stop "$instance_name" --force
+    # A slow guest can finish its own shutdown just after the timeout. The
+    # forced stop then fails because nothing runs any more, which is no failure.
+    run_incus_capture "$out_dir" "$key-stop-force" stop "$instance_name" --force ||
+      instance_is_stopped "$instance_name"
   fi
 }
 
@@ -489,6 +502,43 @@ fetch_prereq_apks() {
   find "$PREREQ_APK_DIR" -name '*.apk' -type f -printf '%p %s bytes\n' | sort >"$EVIDENCE_DIR/prereq-apks.txt"
 }
 
+# Sign the local index with a key made for this run; push_prereq_repo installs
+# the public half in the guest, so the drivers' plain `apk add` trusts the
+# repository without --allow-untrusted. The packages in it keep Alpine's own
+# signatures. Format: a gzipped tar segment without end-of-archive blocks,
+# holding .SIGN.RSA256.<key name>, put before the index
+# (https://wiki.alpinelinux.org/wiki/Apk_spec, "Signature").
+sign_prereq_index() {
+  local index=$1
+  local key_dir
+  key_dir=$(mktemp -d)
+  (
+    # The key signs this one index and must not outlive the step, also when it fails.
+    trap 'rm -rf -- "${key_dir:?}"' EXIT
+    openssl genrsa -out "$key_dir/key.pem" 4096 2>/dev/null
+    openssl rsa -in "$key_dir/key.pem" -pubout -out "$PREREQ_REPO_DIR/$PREREQ_KEY_NAME" 2>/dev/null
+    openssl dgst -sha256 -sign "$key_dir/key.pem" -out "$key_dir/signature" "$index"
+    python3 -I - "$index" "$key_dir/signature" ".SIGN.RSA256.$PREREQ_KEY_NAME" <<'PY'
+import gzip
+import sys
+import tarfile
+
+index_path, signature_path, member = sys.argv[1:]
+with open(index_path, "rb") as f:
+    index = f.read()
+with open(signature_path, "rb") as f:
+    signature = f.read()
+info = tarfile.TarInfo(member)
+info.size = len(signature)
+info.mode = 0o644
+segment = info.tobuf(format=tarfile.USTAR_FORMAT) + signature
+segment += b"\0" * (-len(segment) % tarfile.BLOCKSIZE)
+with open(index_path, "wb") as f:
+    f.write(gzip.compress(segment, mtime=0) + index)
+PY
+  )
+}
+
 build_prereq_repo() {
   # apk 3.x resolves <repo>/<arch>/APKINDEX.tar.gz when the repository entry
   # is a directory path. The upstream Alpine mirror co-locates noarch .apk
@@ -509,6 +559,7 @@ build_prereq_repo() {
       *.apk
   ) >"$EVIDENCE_DIR/prereq-repo-apk-index.stdout.log" 2>"$EVIDENCE_DIR/prereq-repo-apk-index.stderr.log"
   test -f "$arch_dir/APKINDEX.tar.gz"
+  sign_prereq_index "$arch_dir/APKINDEX.tar.gz"
   find "$PREREQ_REPO_DIR" -type f -printf '%p %s bytes\n' | sort >"$EVIDENCE_DIR/prereq-repo.txt"
 }
 
@@ -524,6 +575,8 @@ push_prereq_repo() {
 mkdir -p /etc/apk
 cp -f /etc/apk/repositories /etc/apk/repositories.orig 2>/dev/null || true
 printf "%s\n" "/opt/agent-harbor-apk-prereq-repo" >/etc/apk/repositories
+mkdir -p /etc/apk/keys
+cp /opt/agent-harbor-apk-prereq-repo/*.rsa.pub /etc/apk/keys/
 cat /etc/apk/repositories'
 }
 
@@ -765,6 +818,7 @@ PY
 main() {
   trap on_exit EXIT
   need apk
+  need openssl
   need curl
   need incus
   need python3

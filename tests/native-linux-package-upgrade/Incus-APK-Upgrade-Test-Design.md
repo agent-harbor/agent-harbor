@@ -43,9 +43,10 @@ host using host `apk fetch --recursive --root <staging> --arch x86_64`
 against the Alpine edge mirror
 `https://dl-cdn.alpinelinux.org/alpine/edge/main`, verifying each package
 against the Alpine signing keys pinned in the recipe (never
-`--allow-untrusted`, as [Daemon-Hot-Upgrade-Integration-Test-Design.md](../../specs/Daemon-Hot-Upgrade-Integration-Test-Design.md#prepared-guest-environments-and-leasing) requires), then builds an unsigned
+`--allow-untrusted`, as [Daemon-Hot-Upgrade-Integration-Test-Design.md](../../specs/Daemon-Hot-Upgrade-Integration-Test-Design.md#prepared-guest-environments-and-leasing) requires), then builds a
 local repository with host `apk index --allow-untrusted --output
-APKINDEX.tar.gz`, and pushes that repository into the guest. The guest is
+APKINDEX.tar.gz`, signs the index with a key made for the run, and pushes the
+repository and the public key into the guest. The guest is
 configured with only the local `/opt/agent-harbor-apk-prereq-repo` repo
 enabled in `/etc/apk/repositories`, so the proof does not depend on
 guest-side remote APK mirrors or signed APKINDEX downloads.

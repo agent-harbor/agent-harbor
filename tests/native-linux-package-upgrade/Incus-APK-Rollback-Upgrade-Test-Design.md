@@ -75,7 +75,8 @@ The recipe creates generated `ah-incus-apk-base-*` and
 `ah-incus-apk-clone-*` instances plus a generated `ahapk*` Incus bridge,
 fetches a fixed Alpine edge prerequisite `.apk` closure on the host with
 `apk fetch --recursive --root <staging> --arch x86_64 --allow-untrusted`,
-builds an unsigned local repo with host `apk index --rewrite-arch x86_64`,
+builds a local repo with host `apk index --rewrite-arch x86_64`,
+signs its index with a key made for the run and trusted by the guest,
 pushes the repository into the guest at
 `/opt/agent-harbor-apk-prereq-repo/x86_64/`, rewrites
 `/etc/apk/repositories` to only the local repo, validates Alpine and

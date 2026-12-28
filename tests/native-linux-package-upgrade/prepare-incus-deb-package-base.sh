@@ -426,12 +426,23 @@ wait_exec_ready() {
   return 1
 }
 
+instance_is_stopped() {
+  incus_cmd list "$1" --format=json | python3 -c '
+import json, sys
+found = [i for i in json.load(sys.stdin) if i.get("name") == sys.argv[1]]
+sys.exit(0 if found and found[0].get("status") == "Stopped" else 1)
+' "$1"
+}
+
 stop_instance() {
   local instance_name=$1
   local out_dir=$2
   local key=$3
   if ! run_incus_capture "$out_dir" "$key-stop" stop "$instance_name" --timeout=30; then
-    run_incus_capture "$out_dir" "$key-stop-force" stop "$instance_name" --force
+    # A slow guest can finish its own shutdown just after the timeout. The
+    # forced stop then fails because nothing runs any more, which is no failure.
+    run_incus_capture "$out_dir" "$key-stop-force" stop "$instance_name" --force ||
+      instance_is_stopped "$instance_name"
   fi
 }
 

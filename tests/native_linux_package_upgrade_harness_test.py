@@ -32,13 +32,17 @@ test is the harness wiring and the expanded configs, which are real.
 
 from __future__ import annotations
 
+import io
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -110,6 +114,54 @@ class HarnessWiringTest(unittest.TestCase):
                     if FILE_GLOB[family] in block:
                         for component in PACKAGE_SET[:2]:
                             self.assertIn(f"/{component}", block, block)
+
+
+class DriverDaemonTest(unittest.TestCase):
+    """Every guest driver tests one daemon, and keeps what explains a failure.
+
+    A recorder that is not told the daemon's PID file starts a daemon of its
+    own beside the one under test, and the hand-over then fails.
+    """
+
+    def test_the_recorder_and_the_test_use_the_same_daemon(self) -> None:
+        self.assertEqual(len(DRIVERS), 16)
+        for driver in DRIVERS:
+            with self.subTest(driver=driver.name):
+                text = driver.read_text()
+                self.assertRegex(text, r"(?m)^PID_FILE=.*/server\.pid\"?$")
+                self.assertIn('\nexport AH_DAEMON_PID_FILE="$PID_FILE"\n', text)
+                self.assertIn('\nexport AH_DAEMON_CONTROL_SOCK="$CONTROL_SOCK"\n', text)
+
+    def test_the_daemons_version_is_read_from_its_runtime_root(self) -> None:
+        identity = "0.6.28-dev|bin:/var/lib/agent-harbor/versions/0.0.101/bin/ah:1:2:3"
+        with tempfile.TemporaryDirectory(prefix="driver-pid-") as tmp:
+            pid_file = Path(tmp) / "server.pid"
+            pid_file.write_text(json.dumps({"pid": 1, "version": identity,
+                                            "runtime_root": "/var/lib/agent-harbor/versions/0.0.101"}))
+            for driver in DRIVERS:
+                with self.subTest(driver=driver.name):
+                    self.assertNotIn("jq -r '.version // empty' \"$PID_FILE\"", driver.read_text())
+                    result = call_function(driver, ["daemon_runtime_version"], "daemon_runtime_version",
+                                           PID_FILE=str(pid_file), ACTIVATION_STORE="/var/lib/agent-harbor")
+                    self.assertEqual(result.stdout.strip(), "0.0.101", result.stderr)
+
+    def test_the_daemon_logs_are_kept(self) -> None:
+        for driver in DRIVERS:
+            with self.subTest(driver=driver.name), tempfile.TemporaryDirectory(prefix="driver-logs-") as tmp:
+                home, other, evidence = (Path(tmp) / n for n in ("home", "other", "evidence"))
+                for directory in (home, other, evidence):
+                    directory.mkdir()
+                (home / "daemon.log").write_text("from home")
+                (other / "daemon.log").write_text("from the default place")
+                (other / "server.pid.handover").write_text("{}")
+                call_function(driver, ["copy_daemon_logs"], "copy_daemon_logs", AH_HOME=str(home),
+                              PID_FILE=str(other / "server.pid"), EVIDENCE_DIR=str(evidence))
+                self.assertEqual((evidence / "daemon-logs/home/daemon.log.txt").read_text(), "from home")
+                self.assertEqual((evidence / "daemon-logs/pid-file-dir/daemon.log.txt").read_text(),
+                                 "from the default place")
+                self.assertTrue((evidence / "daemon-logs/pid-file-dir/server.pid.handover.txt").exists())
+                snapshot = driver.read_text().split("copy_evidence_snapshot() {", 1)[1].split("\n}\n", 1)[0]
+                self.assertIn("copy_daemon_logs", snapshot)
 
 
 class ExpandedConfigTest(unittest.TestCase):
@@ -240,7 +292,7 @@ class FailedIncusPreparationTest(unittest.TestCase):
         for directory in (state / "instance", state / "network", tools):
             directory.mkdir(parents=True)
         for name, body in {"incus": FAKE_INCUS, "curl": "#!/bin/sh\nexit 22\n",
-                           **dict.fromkeys(("apk", "createrepo_c", "pacman", "repo-add", "rpm"),
+                           **dict.fromkeys(("apk", "createrepo_c", "openssl", "pacman", "repo-add", "rpm"),
                                            "#!/bin/sh\nexit 0\n")}.items():
             (tools / name).write_text(body)
             (tools / name).chmod(0o755)
@@ -327,6 +379,116 @@ class FailedIncusPreparationTest(unittest.TestCase):
                 calls = [line.strip() for line in script.read_text().splitlines()
                          if not line.lstrip().startswith("#") and listing.search(line)]
                 self.assertEqual(calls, [])
+
+
+class IncusPrerequisitesTest(unittest.TestCase):
+    """The steps of a base preparation that failed on real hosts, one by one.
+
+    Mock justification: for the stop, an Incus server cannot be told to finish
+    a shutdown between two calls, so its answers are given here. The index is
+    signed and checked with the real openssl and apk.
+    """
+
+    def test_a_guest_that_stopped_by_itself_is_no_failure(self) -> None:
+        # The clean stop timed out, and so the forced stop is tried.
+        for fmt in PACKAGERS_INCUS:
+            script = HARNESS_DIR / f"prepare-incus-{fmt}-package-base.sh"
+            for status, accepted in (("Stopped", True), ("Running", False), (None, False)):
+                with self.subTest(fmt=fmt, status=status):
+                    machines = [{"name": "base-10", "status": "Stopped"}]
+                    if status:
+                        machines.append({"name": "base-1", "status": status})
+                    result = call_function(
+                        script, ["instance_is_stopped", "stop_instance"], "stop_instance base-1 /unused key",
+                        prelude='run_incus_capture() { return 1; }\nincus_cmd() { printf "%s" "$MACHINES"; }',
+                        MACHINES=json.dumps(machines))
+                    self.assertEqual(result.returncode == 0, accepted, result.stderr)
+
+    def test_the_apk_index_is_trusted_only_with_its_key_and_unchanged(self) -> None:
+        require_tools("apk", "openssl")
+        with tempfile.TemporaryDirectory(prefix="apk-index-") as tmp:
+            work, key = Path(tmp), "test.rsa.pub"
+
+            def index(name: str) -> bytes:
+                record = (f"C:Q1AAAAAAAAAAAAAAAAAAAAAAAAAAA=\nP:{name}\nV:1-r0\nA:x86_64\nS:1\nI:1\nT:t\n"
+                          "U:u\nL:MIT\n\n").encode()
+                buffer = io.BytesIO()
+                with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+                    info = tarfile.TarInfo("APKINDEX")
+                    info.size = len(record)
+                    tar.addfile(info, io.BytesIO(record))
+                return buffer.getvalue()
+
+            def selects_probe(repository: Path, trusted: bool) -> subprocess.CompletedProcess[str]:
+                root = Path(tempfile.mkdtemp(dir=work))
+                (root / "etc/apk/keys").mkdir(parents=True)
+                (root / "etc/apk/arch").write_text("x86_64\n")
+                (root / "etc/apk/repositories").write_text(f"{repository}\n")
+                if trusted:
+                    shutil.copy(work / "signed" / key, root / "etc/apk/keys")
+                apk = ["apk", "--root", str(root), "--arch", "x86_64", "--usermode", "--no-cache"]
+                subprocess.run([*apk, "--initdb", "add"], capture_output=True, check=False, timeout=60)
+                return subprocess.run([*apk, "add", "--simulate", "probe"], capture_output=True, text=True, timeout=60)
+
+            path = work / "signed/x86_64/APKINDEX.tar.gz"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(index("probe"))
+            signed = call_function(HARNESS_DIR / "prepare-incus-apk-package-base.sh", ["sign_prereq_index"],
+                                   f"sign_prereq_index '{path}'", PREREQ_REPO_DIR=str(work / "signed"),
+                                   PREREQ_KEY_NAME=key)
+            self.assertEqual(signed.returncode, 0, signed.stderr)
+            self.assertEqual(sorted(p.name for p in (work / "signed").iterdir()), [key, "x86_64"])
+
+            accepted = selects_probe(work / "signed", trusted=True)
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            self.assertNotEqual(selects_probe(work / "signed", trusted=False).returncode, 0)
+
+            # The same signature over another index.
+            segment = zlib.decompressobj(31)
+            segment.decompress(path.read_bytes())
+            signature = path.read_bytes()[:-len(segment.unused_data)]
+            changed = work / "changed/x86_64/APKINDEX.tar.gz"
+            changed.parent.mkdir(parents=True)
+            changed.write_bytes(signature + index("other") + index("probe"))
+            self.assertNotEqual(selects_probe(work / "changed", trusted=True).returncode, 0)
+
+    def test_a_failed_signing_leaves_no_private_key(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="apk-key-") as tmp:
+            work = Path(tmp)
+            for name in ("tools", "tmp", "repo"):
+                (work / name).mkdir()
+            # It writes the key and fails at the signature.
+            (work / "tools/openssl").write_text(
+                '#!/bin/sh\n[ "$1" != dgst ] || { ls "$TMPDIR"/*/key.pem >"$SEEN"; exit 7; }\n'
+                'while [ $# -gt 0 ]; do [ "$1" != -out ] || echo key >"$2"; shift; done\n')
+            (work / "tools/openssl").chmod(0o755)
+            result = call_function(HARNESS_DIR / "prepare-incus-apk-package-base.sh", ["sign_prereq_index"],
+                                   "sign_prereq_index /unused; echo CONTINUED", TMPDIR=str(work / "tmp"),
+                                   PATH=f"{work / 'tools'}:{os.environ['PATH']}", SEEN=str(work / "seen"),
+                                   PREREQ_REPO_DIR=str(work / "repo"), PREREQ_KEY_NAME="test.rsa.pub")
+            self.assertEqual(result.returncode, 7, result.stderr)
+            self.assertEqual(result.stdout, "")
+            self.assertTrue((work / "seen").read_text().strip())  # Vacuity guard: there was a key.
+            self.assertEqual(list((work / "tmp").iterdir()), [])
+
+    def test_the_pacman_prerequisites_include_what_they_depend_on(self) -> None:
+        script = HARNESS_DIR / "prepare-incus-pacman-package-base.sh"
+        database = {"core": {"libb": "%PROVIDES%\nlibb.so=1-64\n"},
+                    "extra": {"tool": "%DEPENDS%\nliba>=2\nlibb.so=1-64\n", "liba": "%DEPENDS%\ntool\n",
+                              "unused": "", "broken": "%DEPENDS%\nnowhere.so=1-64\n"}}
+        with tempfile.TemporaryDirectory(prefix="pacman-db-") as tmp:
+            for repo, packages in database.items():
+                for name, more in packages.items():
+                    entry = Path(tmp) / f"{repo}-extracted" / f"{name}-1-1"
+                    entry.mkdir(parents=True)
+                    (entry / "desc").write_text(f"%FILENAME%\n{name}-1-1.pkg.tar.zst\n\n%NAME%\n{name}\n\n{more}")
+            result = call_function(script, ["resolve_prereq_closure"], "resolve_prereq_closure tool", PREREQ_DB_DIR=tmp)
+            self.assertEqual(sorted(result.stdout.splitlines()),
+                             ["core libb libb-1-1.pkg.tar.zst", "extra liba liba-1-1.pkg.tar.zst",
+                              "extra tool tool-1-1.pkg.tar.zst"], result.stderr)
+            broken = call_function(script, ["resolve_prereq_closure"], "resolve_prereq_closure broken", PREREQ_DB_DIR=tmp)
+            self.assertNotEqual(broken.returncode, 0)
+            self.assertIn("nowhere.so", broken.stderr)
 
 
 if __name__ == "__main__":

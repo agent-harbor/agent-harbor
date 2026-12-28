@@ -59,7 +59,7 @@ The post-takeover mode does not rely on
 real activation-store current-pointer publication fault instead.
 
 For the live daemon, the proof uses the production default root daemon PID file
-under `/root/.local/state/agent-harbor/daemon.pid`, because apk also strips the
+under `/root/.local/state/agent-harbor/server.pid`, because apk also strips the
 test-only `AH_NFPM_DAEMON_PID_FILE` override before the production scriptlet
 can read it.
 
