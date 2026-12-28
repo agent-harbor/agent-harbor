@@ -1,0 +1,43 @@
+#+TITLE: Two manager prompts tell the agent to run ah session status, which is not built
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: agent-harbor =b17e3aea59=, Linux
+  :area: =ah-lib/agents/manager/Draft-Answer.md=, =ah-lib/agents/manager/Inbox-Item-Brief.md=
+  :END:
+
+* Observed
+
+  =Draft-Answer.md= labels a value "The asking session's =ah session status=",
+  and step 1 of =Inbox-Item-Brief.md= tells the agent to read the session's
+  state with =ah session status <session>=. =ah session= has no subcommand
+  =status=. An agent that follows the brief gets an error at its first step.
+
+* Expected
+
+  A prompt names only commands the CLI has. Either the prompts use a command
+  that exists, such as =ah session show <session>=, or =ah session status= is
+  built (planned as FM7 of the fleet manager's plan).
+
+* Evidence
+
+  =manager_prompts_only_name_commands_the_cli_has= in
+  =crates/ah-cli/tests/manager_prompt_commands.rs= fails on every run:
+
+  #+begin_example
+  prompts name commands the CLI lacks:
+  Draft-Answer.md: `ah session status`: `session` has no subcommand `status`
+  Inbox-Item-Brief.md: `ah session status <session>`: `session` has no subcommand `status`
+  #+end_example
+
+* Suggested direction
+
+  Name =ah session show= in =Inbox-Item-Brief.md= until =status= is built, and
+  word the label in =Draft-Answer.md= without a command.
+
+* Related
+
+  - =issues/2026-12-10-local-mode-cli-examples-use-ah-list-and-ah-session-status-which-do-not-exist.org=
+  - =issues/2026-10-31-the-cli-specs-document-commands-and-flags-the-ah-binary-lacks-so-both-cli-doc-flag-parity-tests-fail.org=

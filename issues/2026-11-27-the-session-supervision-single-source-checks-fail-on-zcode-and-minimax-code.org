@@ -8,19 +8,6 @@
   :area: =ah-cli= =tests/session_supervision_registry_single_source.rs=, ZCode and MiniMax Code adapters
   :END:
 
-* Expected
-
-  =specs/Agent-Session-Supervision.md= makes the recovery capability
-  registry (=ah_recovery_capability=) the single source of every agent's
-  resume spelling and of which agents have a session writer. The two checks
-  that hold the tree to that are expected to pass on a clean =agents= tree:
-
-  - =test_session_supervision_no_resume_flag_literal_outside_the_registry=:
-    no production source outside the registry hard-codes a resume flag.
-  - =test_session_supervision_registry_writer_maps_agree=: the agents with a
-    session-file reader, the agents with a forker writer and the registry
-    agree, apart from the excused ones.
-
 * Observed
 
   =cargo test -p ah-cli --test session_supervision_registry_single_source=
@@ -57,6 +44,43 @@
   =issues/2026-11-17-140-ah-cli-tests-fail-on-a-clean-agents-tree-on-nixos-ci-bare-002.org=,
   with no cause. Since then nothing on =origin/agents= has touched =zcode.rs=,
   the check or =session_writer_registry.rs=.
+
+  *2026-12-28, Linux:* the first check now reports eight literals. The five
+  ZCode lines are still there, with other line numbers, and three came with
+  the Antigravity cloud service (=1f60f195de=):
+
+  #+begin_example
+  crates/ah-cloud-sessions/src/antigravity/driver.rs:567: &[format!("--conversation={conversation}")],
+  crates/ah-cloud-sessions/src/antigravity/driver.rs:585: &[format!("--conversation={conversation}")],
+  crates/ah-cloud-sessions/src/antigravity/screen.rs:280: for marker in ["--conversation=", "--conversation ", "/conversations/"] {
+  #+end_example
+
+  The two in =driver.rs= build the resume argument by hand. The one in
+  =screen.rs= starts nothing: it reads a conversation id from what the agent
+  prints. The writer maps check reports the same difference as before.
+
+* Expected
+
+  =specs/Agent-Session-Supervision.md= makes the recovery capability
+  registry (=ah_recovery_capability=) the single source of every agent's
+  resume spelling and of which agents have a session writer. The two checks
+  that hold the tree to that are expected to pass on a clean =agents= tree:
+
+  - =test_session_supervision_no_resume_flag_literal_outside_the_registry=:
+    no production source outside the registry hard-codes a resume flag.
+  - =test_session_supervision_registry_writer_maps_agree=: the agents with a
+    session-file reader, the agents with a forker writer and the registry
+    agree, apart from the excused ones.
+
+* Evidence
+
+  The output of both checks under Observed, from a run on the clean tree on
+  2026-11-27 and a run on 2026-12-28.
+
+* Related
+
+  - =issues/2026-11-17-140-ah-cli-tests-fail-on-a-clean-agents-tree-on-nixos-ci-bare-002.org=
+  - =issues/2026-11-25-a-relaunch-after-a-server-restart-starts-a-new-claude-conversation.org=
 
 * Not the cause
 

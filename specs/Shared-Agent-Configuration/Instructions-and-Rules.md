@@ -259,7 +259,7 @@ agent version, or behaviour that changed, fails it until it is re-measured
 and the record amended.
 
 Agent Harbor delivers an `AGENTS.md` only when it is a regular file inside
-the repository (SEC-1056): the file is not a symbolic link, no directory
+the repository: the file is not a symbolic link, no directory
 between the repository root and the file is one, its path takes no `..`
 step, and its canonical path is under the repository root's. When Agent
 Harbor reads one (a copy or the last resort), it opens the file without

@@ -109,8 +109,8 @@ release gets a facet-diff line from the upkeep check.
 
 ### SAC-AREQ6: Every launched agent loads AGENTS.md, and Agent Harbor normalizes the agents' behaviour
 
-_Approved 2026-12-13 by sac-mgr on the operator's decision of 2026-12-13._
-Stated by the operator on 2026-12-13 (relayed by sac-mgr): "Agent harbor
+_Approved 2026-12-13 by the operator._
+Stated by the operator on 2026-12-13: "Agent harbor
 should aim to normalize the behavior of all third-party agents by
 configuring them to load AGENTS.md files, and potentially even by
 implementing some of the other more advanced rules through clever use of our
