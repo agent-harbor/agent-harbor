@@ -12017,6 +12017,22 @@ M6b's: a client reads a server that predates them with `""`, `""`, `""`, `standa
     hold the daemon awake
     ([Auto-Daemonization.md](../Auto-Daemonization.md)).
 
+- **Fleet capacity** (☐ proposed with FM8 of
+  `milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org`;
+  approved by policy: design-principles.md § How Principles Are Used Across the
+  Lifecycle (07d76dbe), principles council 2026-12-27, q-20261224T150116-05f9e7;
+  [Fleet-Capacity.md → Surfaces](../Fleet-Capacity.md#surfaces); contract in
+  `ah_rest_api_contract::fleet_capacity`).
+  `GET /api/v1/fleet/capacity` returns `{"at", "executors": [...]}`, one row per
+  executor of the caller's organization: `executor_id`, `verdict` (`room`, `ok`,
+  `full`, `unknown`, `offline`), `cpu_source` (`headroom`, `load`), `full_causes`,
+  `cores`, `cpu_headroom`, `busy_cores`, `cpu_pressure`, `io_pressure`,
+  `memory_total_bytes`, `memory_available_bytes`, `disk_free_bytes` and
+  `sessions`. Shares are between 0 and 1; a measure the executor did not report is
+  `null`. `GET /api/v1/fleet/events` sends the same body as a `capacity` event
+  when a verdict changes or an executor appears or disappears, except on the
+  tray's stream. Authentication, visibility and `501` are the fleet balance's.
+
 - **Fleet remedies** (☐ proposed with FBAL-M4 of
   `milestones/2026-11-18-Fleet-Balance-Feed.milestones.org`;
   [Remedies.md → REST](../Fleet-Balance/Remedies.md#rest); contract in

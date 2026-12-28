@@ -74,6 +74,18 @@ itself. Room is decided by what the host's resources show. `free_slots` is
 reported only when the executor's owner has configured a cap, and then it bounds
 placement in addition to the verdict.
 
+The owner writes the cap as [`enrollment.max-sessions`](Configuration.md) in the
+host's own configuration. It counts the sessions of every server the executor is
+enrolled with. An executor at its cap gets no new session, whatever its verdict,
+not even when no other executor satisfies the requirements; the launch then fails
+as it does when no executor satisfies them, and says that the matching executors
+are at their session cap. Running sessions are not stopped. The executor refuses a
+launch beyond the cap itself, so a server acting on an old heartbeat cannot exceed
+it. The heartbeat carries the cap in a field of its own. Without that field the
+server treats `free_slots` as not reported, whatever number it holds. (approved by
+policy: design-principles.md § How Principles Are Used Across the Lifecycle
+(07d76dbe), principles council 2026-12-27, q-20261224T181006-1439d7)
+
 **Measures.** The heartbeat carries cumulative counters
 ([Executor-Enrollment.md §6.7](Executor-Enrollment.md#67-scheduling-hook)), and
 the server derives from them, over the **long window** `fleet.capacity.window`
@@ -89,7 +101,7 @@ minutes):
 | `memory`       | Available memory as a share of total, from the latest heartbeat                                                                                     |
 | `disk`         | Free space on the filesystems holding Agent Harbor's working data (workspaces, branch clones, build caches, snapshots)                              |
 
-Headroom and busy cores come from per-mode CPU time, which Linux, macOS and
+Headroom and busy cores come from busy and idle CPU time, which Linux, macOS and
 Windows all report. Pressure exists only on Linux. Elsewhere the pressure terms
 are absent and the verdict uses the other measures.
 
@@ -139,8 +151,26 @@ core count, and otherwise no better than `ok`. The verdict records its source
 Linux it also counts tasks blocked on I/O and tasks throttled by cgroup CPU
 limits, so it reports a host full when its cores are not.
 
+**Reading the counters.** A measure is the sum of a counter's increments over
+consecutive heartbeats inside the window, divided by the wall time those pairs
+span, which is the counter's coverage. A pair in which a counter went down (the
+executor restarted) adds nothing, so a restart costs one heartbeat interval of
+coverage. The disk measure is the least free space among the reported data
+roots. A host that reports no memory or no disk figure is not `full` for that
+reason and is not `room` either. The load fallback has an answer when at least
+one heartbeat of the last hour carries a load average and the host's core count
+is known. Heartbeats are placed in the window by the server's receive time, never
+by the executor's clock. The server keeps the counters in memory: they survive an
+executor's reconnect but not the server's own restart, after which the verdict
+falls back to load until the counters cover half the short window again.
+(approved by policy: design-principles.md § How Principles Are Used Across the
+Lifecycle (07d76dbe), principles council 2026-12-27, q-20261224T150116-05f9e7)
+
 A `full` verdict caused by disk is also raised as **disk pressure** naming the
-executor and the largest Agent Harbor data roots on it
+executor and the largest Agent Harbor data roots on it, by kind and size and
+never by path (approved by policy: design-principles.md § How Principles Are Used
+Across the Lifecycle (07d76dbe), principles council 2026-12-27,
+q-20261224T142716-5415e2)
 ([Task-Resource-Management.md](Task-Resource-Management.md) owns what may be
 reclaimed), because it is the most common fleet-wide problem and its fix is a
 cleanup, not more work elsewhere.
@@ -230,8 +260,18 @@ each capacity pool.
 
 Each signal is **level-triggered** ([Notification-Routing.md → Level-triggered notifications](Notification-Routing.md#level-triggered-condition-mirrored-notifications)):
 one notification per condition, keyed by a stable `correlation_id`
-(`capacity:room:<executor>`, `capacity:surplus:<account>`, `capacity:backlog:<scope>`),
-updated in place while it holds and retracted when it clears.
+(`capacity:room:<executor>`, `capacity:disk:<executor>` for disk pressure,
+`capacity:surplus:<account>`, `capacity:backlog:<scope>`),
+updated in place while it holds and retracted when it clears. The server evaluates
+`room` and disk pressure with each fleet balance sample. An executor that goes
+offline is neither `room` nor `full` any more, so its notifications are retracted.
+Disk pressure has urgency `High`, `room` has `Low`. A disk-pressure notification
+starts when free space falls under the executor's `full` floor and clears only
+above 1.2 times that (60 GiB by default), or above its `room` floor if that is
+less, so that free space moving across one threshold does not alert at every
+crossing. (approved by policy: design-principles.md § How Principles Are Used
+Across the Lifecycle (07d76dbe), principles council 2026-12-27,
+q-20261224T150116-05f9e7)
 
 - The fleet manager is woken by a signal starting or clearing
   ([Manager-Agent.md → Triggers](Manager-Agent.md#triggers)). Signals are not
@@ -262,6 +302,22 @@ OPTIONS
 
 - REST: `GET /api/v1/fleet/capacity`, and a `capacity` SSE event on each verdict
   change.
+
+  The body is `at` and `executors`: one row per executor with the measures above,
+  `full_causes` (why it is `full`) and `offline`, the part of `unknown` that has
+  no heartbeat within the liveness window, as a value of its own. A measure the
+  executor did not report is `null`, and no directory is named. It is computed
+  with each [balance](Fleet-Balance/Balance-Model.md#interfaces) sample, and has
+  that resource's authentication, `403` and `501`. The event is sent on
+  `GET /api/v1/fleet/events` with the same body, when a verdict changes or an
+  executor appears or disappears, not when a measure moves; the tray's stream does
+  not carry it. Until the account and backlog rows are served, `ah fleet capacity`
+  prints the executor rows only, and has no `--accounts` or `--probe`. It picks
+  its server and exits as [`ah fleet balance`](CLI/fleet.md#ah-fleet-balance)
+  does. (approved by policy: design-principles.md § How Principles Are Used Across
+  the Lifecycle (07d76dbe), principles council 2026-12-27,
+  q-20261224T150116-05f9e7)
+
 - WebUI: a Capacity panel on the dashboard beside the [managers strip](WebUI-PRD.md#managers-strip),
   one chip per executor and account coloured by verdict.
 
