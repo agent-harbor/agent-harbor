@@ -161,17 +161,17 @@ path unavailable (the default, unchanged behavior).
 Configuration keys (under the `[manager]` section):
 
 - `manager.auto-answer` (array of enum strings: `questions`|`permissions`|`feedback`|`product-decisions`|`safety-prompts`|`continue`|`all`|`none`) - Which classes of interaction Agent Harbor answers automatically (via the Manager) instead of asking a human. Compiled into the Manager's `ConsentBoundary`, except `safety-prompts`, which maps to no boundary flag.
-  - **CLI**: `--auto-answer <comma-set>` · **Env**: `AH_AUTO_ANSWER` · **REST**: `manager.autoAnswer` on `CreateTaskRequest`
-  - **Default**: engine-derived, applied after merge — `all` for engines `agent-harbor`/`manager-harness`, `none` for `native`. Since `all` excludes `safety-prompts`, no default turns that category on.
+  - **Layers**: the Manager's mandate — not a launch setting (_Approved 2026-12-27 by ZK (Manager mandate)._); its Manager categories are read only from the `configured` trust tier (system and user files, database layers, the workspace file at its enrolled revision; never the managed file). `--auto-answer`, `AH_AUTO_ANSWER` and REST `manager.autoAnswer` set only `safety-prompts`; their Manager categories are ignored with a warning (approval: pending: the layer list and the warning).
+  - **Default**: ☐ open (approval: pending); `none` until settled, applied after merge. Since `all` excludes `safety-prompts`, no default of this key turns that category on.
   - **Sources**: Configuration.md ("[manager] Section"), Agent-Question-Automation.md ("Answering Policy"), Manager-Agent.md ("Manager Decision-Making and Autonomy"), Agent-Safety-Prompts.md ("Auto-accepting safety prompts")
 - `manager.auto-answer-timing` (enum string: `elapsed`|`cache-deadline`|`earliest`) - When the Manager evaluates a waiting item: on the elapsed-time schedule, at the session's prompt-cache deadline minus the fire margin (when that deadline applies), or at whichever comes first.
   - **CLI**: `--auto-answer-timing <mode>` on `ah task` · **Env**: `AH_AUTO_ANSWER_TIMING` · **REST**: `manager.autoAnswerTiming` on `CreateTaskRequest`
   - **Default**: `elapsed`, applied after merge. An invalid value is an error naming its layer.
   - **Sources**: Inbox-Prioritization.md ("Deadline-anchored timing"), Agent-Question-Automation.md ("The answering timeline")
 
-Precedence (both keys): CLI flag > `--config` file > `AH_AUTO_ANSWER` / `AH_AUTO_ANSWER_TIMING` env > config file (repo-user/repo/user/system).
-Declared as `Option<Vec<…>>` in clap (no `default_value`); the engine-derived default is
-applied after configuration is merged and the execution engine resolved.
+Precedence (`auto-answer-timing`): CLI flag > `--config` file > `AH_AUTO_ANSWER_TIMING` env > config file (repo-user/repo/user/system). `auto-answer` resolves over its trusted layers only.
+Declared as `Option<Vec<…>>` in clap (no `default_value`); defaults are applied after
+configuration is merged.
 
 **Subsystem Config Type**: `ManagerConfig`
 

@@ -2243,11 +2243,16 @@ nothing (test `rest_keys_kill_hand_back_and_pty_stream`).
 
   `terminalStatusPersisted` (boolean, this endpoint only): whether the session's durable row already holds the terminal status `status` reports. While a row is not terminal, `status` reports the latest status event, and a session's end reaches its event log about a second before the server has torn the session down and written the row ([Session-Lifecycle.md](../Session-Lifecycle.md)). A client that keeps a record of the finished session (its conversation export) takes it once this is `true`, not at the first terminal status it reads.
 
-  `manager` (this endpoint only; _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._): the session's `manager` block (`autoAnswer`,
-  `autoAnswerTiming`) as the server stores it, the row's copy first; absent
-  when the session has none. An evaluation scheduler on another server reads
-  a session's consent and timing mode from here when it evaluates the
-  session's item, since an inbox item may not carry them
+  `manager` (this endpoint only; _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._): the session's `manager` block (`autoAnswerTiming`
+  and the other timing settings) as the server stores it, the row's copy first,
+  with `workspaceMandate`: what this server's reading of the Manager's mandate covers for
+  the session, `{ "state": "read", "categories": [...] }` or
+  `{ "state": "unreadable", "reason": "..." }` (approval: pending; not a
+  conversation's `mandate`;
+  [Manager-Agent.md → The mandate and the consent rule](../Manager-Agent.md#the-mandate-and-the-consent-rule)).
+  An evaluation scheduler on another server reads the mandate's verdict and the
+  timing mode from here when it evaluates the session's item, since an inbox
+  item may not carry them
   ([Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler),
   "Sessions on other servers").
 
@@ -3561,7 +3566,8 @@ _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)
   on an `unreviewed_note` item, the note's capture time.
 - _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ `requestId` (the feedback
   request the agent parked under, which an answer to the item resolves; not an
-  LLM request id), `manager` (the session's `manager` block) and
+  LLM request id), `manager` (the session's `manager` block, with `workspaceMandate` as
+  `GET /api/v1/sessions/{id}` serves it) and
   `managerRole` (the `ah.manager.role` label of a Manager's own session), each
   present when the session has one. _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._
   `manager` is optional and may be absent although the session
@@ -3580,7 +3586,12 @@ _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)
 - `managerDisposition` (approved 2026-11-27 by ZK (ah-manager-questions q2)): what the Manager did with the item, present once
   a Manager acted on it. Its fields are `kind` (`answered`, `reframed`,
   `passed_on` or `proposed`), `at`, `forkSessionId`, `reason`, `specRefs`,
-  `sources` and, for `reframed`, `reframedRequestId`
+  `sources`, `manager` and, for `reframed`, `reframedRequestId`. `manager`
+  names the Manager (approval: pending: the field and the name it holds), and
+  `forkSessionId` links to the Manager session that acted when it is known
+  (_Approved 2026-12-27 by ZK (record of a Manager act)._ "The Manager's name,
+  plus a link to its session when known";
+  [Manager-Agent.md → The record of a Manager act](../Manager-Agent.md#the-record-of-a-manager-act))
   ([Manager-Agent.md → FM-AREQ55](../Manager-Agent.md#fm-areq55-the-manager-answers-reframes-or-passes-on-a-sub-agents-question-as-the-answering-modes-allow)).
   An item the Manager owns is not listed; its reframed question is, with
   `reframes` naming it. The field is the contract's `InboxManagerDisposition`.
@@ -3589,7 +3600,7 @@ _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)
   product decision: `answered`), reframes it (`reframed`, naming the
   request whose `reframes` names the item, and the Manager session that
   raised it) or passes it on (`passed_on`). A `continue`, and a decision
-  the consent boundary or the held rule did not carry out, records none.
+  the consent rule or the held rule did not carry out, records none.
   The record goes with the item: a session's next wait is a new item, with
   none.
 - `enhancement` (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._ When it is present:
@@ -3792,7 +3803,7 @@ loop's decision point and an agentic campaign manager all claim here.
     (the operator: "Most likely the answer is that the manager can do most
     things a normal session can do"; _Approved 2026-12-06 by ZK (Manager session's own claim)._). A Manager session claims, renews
     and releases an item with its own credential, the Manager token of
-    § A Manager's credential and the session's consent (an owner JWT with the
+    § A Manager's credential and the consent rule (an owner JWT with the
     signed claim naming the Manager session), as a scheduler does with its
     fleet connection's:
     - The claim is recorded under the Manager session's id, which this server
@@ -3802,36 +3813,34 @@ loop's decision point and an agentic campaign manager all claim here.
       is refused with `403`. So a Manager session never takes, renews or
       releases a claim as a scheduler or as another session.
     - The item must be in the inbox the token sees (its tenant, as for any
-      credential), else `404`, and its session must have consented to the act
-      the item asks for: `questions` for a question, `permissions` for a held
-      permission gate, `all` for either (its `manager` block, read as
-      § A Manager's credential and the session's consent reads it). Otherwise
-      the claim is refused with `403`, naming consent, as the scheduler takes
-      no claim on an item outside the session's consent. A release needs no
-      consent. An ended turn asks for a prompt, so its claim needs the
-      consent a prompt needs (`continue`, or any category that implies it),
+      credential), else `404`, and the mandate in force for its session must
+      cover the act the item asks for: `questions` for a question, `permissions` for a held
+      permission gate, `all` for either (read as
+      § A Manager's credential and the consent rule reads it). Otherwise
+      the claim is refused with `403` (`manager_mandate_not_covered`, or
+      `manager_mandate_unreadable`; approval: pending), as the scheduler takes
+      no claim on an item the mandate does not cover. A release needs no
+      check. An ended turn asks for a prompt, so its claim needs what
+      a prompt needs (`continue`, or any category that implies it),
       and an item of any other kind (a login, an approval, a budget, async
       feedback, a sudo or egress gate, an AREQ's approval, an interactive
-      command, a call's verdict, an unreviewed note) is a person's to decide, which no consent covers: a Manager's
+      command, a call's verdict, an unreviewed note) is a person's to decide, which no mandate covers: a Manager's
       claim on it is refused with `403`. _Approved 2026-12-09 by ZK (Manager claim kinds)._
       ☐ Not built. _Approved 2026-12-10 by ZK (q7: Manager auto-answer of async feedback; user default set)._ (ah-manager-questions q7, amending the 2026-12-09 Manager claim kinds ruling; the operator, 2026-12-10: "Yes, when opted in"): async feedback leaves that list. An
-      `async_feedback` item's claim needs its session's consent to `feedback`
-      (or `all`), since the Manager answering the agent's request is that
+      `async_feedback` item's claim needs `feedback` (or `all`) in the mandate
+      in force for its session, since the Manager answering the agent's request is that
       category's act ([Agent-Question-Automation.md → the categories](../Agent-Question-Automation.md));
-      otherwise it is refused with `403`, naming consent, as above. A request
-      that names no session (its item id is `feedback:<requestId>`) has no
-      session's consent; it is opted in by the **default auto-answer set** of
-      the user who created its task (`manager_default_auto_answer`, § User
-      Preferences; the operator chose this 2026-12-10). A Manager's claim on it
-      needs `feedback` (or `all`) in that set, and is otherwise refused with
-      `403`, naming consent. When the set covers it, it is claimed, released
+      otherwise it is refused with `403`, as above. A request
+      that names no session (its item id is `feedback:<requestId>`) is decided
+      under the mandate of its task's workspace (approval: pending). A
+      Manager's claim on it needs `feedback` (or `all`) in that mandate, and is
+      otherwise refused with `403`, as above. When it covers it, it is claimed, released
       and stopped as any item is, and the Manager answers it through
       `POST /api/v1/tasks/{id}/feedback/{fid}/respond`, which applies the same
       check. When it does not, a claim, its release and `stop-manager` by any
-      other caller answer `404`, as for an `unreviewed_note`. A request that
-      names a session is decided by that session's consent alone: the user's
-      default neither widens nor narrows it, so a session launched with no
-      set, or `none`, still gets no Manager act.
+      other caller answer `404`, as for an `unreviewed_note`. Who created the
+      task, and how its session was launched, neither widen nor narrow the
+      mandate.
     - A direct session's item is claimed and released at its origin, as for
       any caller (below).
     - A Manager token never calls § Deliver a Manager decision: the Manager
@@ -3951,7 +3960,9 @@ _Approved 2026-12-18 by ZK (manager ask and the Secretary)._
 - The `refine` comment to the asker is a separate call,
   `POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/comments`
   ([Agent-Feedback.md → Comments and in-place revisions](../Agent-Feedback.md#comments-and-in-place-revisions)),
-  which the server records with author `manager` for a Manager's token.
+  which the server records with author `manager` for a Manager's token, with the
+  Manager's name and a link to the token's Manager session
+  ([Manager-Agent.md → The record of a Manager act](../Manager-Agent.md#the-record-of-a-manager-act)).
 
 <a id="deliver-a-manager-decision"></a>
 
@@ -3977,6 +3988,7 @@ Request:
   "kind": "blocked_question",
   "action": { "action": "answer_blocking_question", "answer": "JWT (Recommended)" },
   "claimant": "evaluation-scheduler:<instance id>",
+  "managerSessionId": "01HVZ7…",
   "operationId": "sdo-01HVZ6…"
 }
 ```
@@ -3984,7 +3996,11 @@ Request:
 - `itemId`, `kind` and `requestId` (when the item has one) name the wait the
   decision was made for, as `GET /api/v1/inbox` listed them. `action` is the
   Manager's decision (`ManagerAction`). `claimant` is the key the decision's
-  claim was taken under. `operationId` is optional. With it, a retry names
+  claim was taken under. `managerSessionId` is optional (approval: pending): the
+  Manager session that made the decision, which the delivered decision's
+  record links to; without it the record names the Manager alone
+  ([Manager-Agent.md → The record of a Manager act](../Manager-Agent.md#the-record-of-a-manager-act)).
+  `operationId` is optional. With it, a retry names
   the same delivery, and the delivery is done at most once.
 - **Who may call** (_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._). Only a server acting as a Manager's scheduler,
   with the credential of its fleet connection, as for a claim
@@ -4018,15 +4034,17 @@ Request:
   2. The session still waits on the item (the same id, kind and `requestId`,
      and a status that does not end the wait). Otherwise the answer is `409`
      `{"code": "no_longer_waiting"}`.
-  3. The session's own `manager` block permits the action. This is checked
-     against the block stored with the session, not the one the caller read.
-     An action outside the block is not delivered. The answer is `200` with
+  3. The [consent rule](../Manager-Agent.md#the-consent-rule) admits the action:
+     the mandate in force for the session, as this server reads it, covers it.
+     This is checked against this server's own reading, not the verdict the
+     caller read. An action outside the mandate, or any action while the
+     mandate cannot be read, is not delivered (approval: pending). The answer is `200` with
      `outcome: "deferred"` and `reason: "not_consented"`.
      _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ A session held on its
      question (a `blocked_question` or `permission_gate` item) receives only
      an answer, since whatever reaches it is taken as its reply
      ([Agent-Question-Automation.md → Delivering to a held question](../Agent-Question-Automation.md#delivering-to-a-held-question)).
-     Any other action the block permits is not delivered to it either; the
+     Any other action the mandate permits is not delivered to it either; the
      answer is `200` with `outcome: "deferred"` and
      `reason: "held_on_question"`.
 - Then it delivers the decision through `Session::deliver`
@@ -4036,7 +4054,8 @@ Request:
   request down the origin's reverse stream (request kind `managerDecision`,
   § Daemon channel) with the caller's `operationId`, or one it generates.
   The origin makes the checks above itself and delivers the decision
-  through the session's recorder. It never relays it further. The server
+  through the session's recorder, recording the Manager as its deliverer and
+  the deciding Manager session when the request names it. It never relays it further. The server
   relays the origin's status and body unchanged. `503`
   `{"code": "origin_unreachable", "operationId"}` and
   `{"code": "origin_no_answer", "operationId"}` mean what they mean for a
@@ -4045,8 +4064,8 @@ Request:
   for a local caller that presents no credential, as it answers a relayed
   prompt: it trusts the reverse stream it holds to this server and the
   `claimant` relayed in the body, and never sees the original caller's
-  credential. Its own checks (the claim, the wait, its stored consent) are
-  what decide the delivery.
+  credential. Its own checks (the claim, the wait, the consent rule under its
+  own reading of the mandate) are what decide the delivery.
 - **Two schedulers, one answer** (_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._). When two schedulers (a daemon's and
   the hub's, say) evaluate one item, only one claim on it succeeds at its
   owner, and the other scheduler is refused the claim and passes over the
@@ -4070,7 +4089,8 @@ Response `200 OK`:
 ```
 
 - `outcome` is `delivered` or `deferred`. A deferred decision carries
-  `reason`: `not_consented` or (_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._)
+  `reason`: `not_consented` (the mandate does not cover the action, or
+  cannot be read; the code keeps its name) or (_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._)
   `held_on_question`.
 - `404` for a session the caller cannot see. `400` for a body without
   `itemId`, `kind`, `action` or `claimant`.
@@ -5633,7 +5653,7 @@ them identically:
 
   `runnerBehind` and `agentUpgradePending` are the session's upgrade state as its daemon judges it ([Live-Upgrades.md § Display](../Live-Upgrades.md#display)): its runner is on an older Agent Harbor build than the one installed on its machine, and a new launch of its agent would run another executable. Both are optional booleans, sent only when true, and a daemon sends them only for a `running` session. A re-registration replaces them like the rest of the registration, so one that omits them clears them. The server shows them as the `Session`'s `runner_behind` and `agent_upgrade_pending` while the session is `running`, as reported rather than judged: it sees neither the origin's installed version nor its runners. A daemon from before them sends neither, and its sessions read unmarked.
 
-  `manager` is optional: the session's consent to the Manager, the block a task carries on `POST /api/v1/tasks` and an interactive session on `POST /api/v1/sessions` (`{"autoAnswer": ["questions"], "autoAnswerTiming": "earliest"}`), as its launch recorded it (`ah <agent> --auto-answer`, [CLI/direct-launchers.md](../CLI/direct-launchers.md)). The server stores it with the session, and its evaluation scheduler enforces it the same way ([Manager-Agent.md](../Manager-Agent.md) FM-AREQ8; operator decision 2026-11-24), so a Manager on this server may answer what the session consented to on its own machine. A launch that grants nothing records no block, and its daemon sends none. A re-registration replaces it like the rest of the registration, so one that omits it withdraws the consent. A daemon from before it sends none, and its sessions get drafts only.
+  `manager` is optional: the session's Manager timing settings, the block a task carries on `POST /api/v1/tasks` and an interactive session on `POST /api/v1/sessions` (`{"autoAnswerTiming": "earliest"}`), as its launch recorded it ([CLI/direct-launchers.md](../CLI/direct-launchers.md)). The server stores it with the session. It grants and withholds nothing: what a Manager may decide for the session is the mandate this server reads for the session's workspace ([Manager-Agent.md](../Manager-Agent.md#the-mandate-and-the-consent-rule) FM-AREQ8; _Approved 2026-12-27 by ZK (Manager mandate)._). An `autoAnswer` in the block, sent by a daemon from before the decision, is accepted and its Manager categories are ignored (approval: pending). A re-registration replaces the block like the rest of the registration.
 
   The server's `SessionView` of a direct session (`GET /api/v1/sessions/{id}`) carries an `origin` object with the same three fields, each absent when the daemon did not report it, and `{}` when it reported none. A session that is not a direct one has no `origin`, and neither has a direct session the server recorded before it kept the daemon, until its daemon registers it again.
 
@@ -7360,25 +7380,10 @@ are updated.
     chip of a task card or list row show the real figure when it is `true` and
     the API-equivalent one when it is `false`
     ([WPAR-AREQ1](../WebUI-PRD.md#wpar-areq1)).
-  - ☐ Not built. _Approved 2026-12-10 by ZK (q7: Manager auto-answer of async feedback; user default set)._ (ah-manager-questions q7, amending the 2026-12-09 Manager claim kinds ruling; the operator, 2026-12-10: "Yes, when opted in", option (b)): `manager_default_auto_answer`
-    (array of auto-answer category strings, the values of
-    [Agent-Question-Automation.md § Category values](../Agent-Question-Automation.md#category-values))
-    is the user's **default auto-answer set**. When it is unset, the set is
-    `questions`, `permissions`, `feedback` and `continue`: `all` without
-    `product-decisions`, so a Manager starts with broad rights that the user
-    narrows or widens by setting it (the operator, 2026-12-10).
-    `safety-prompts` keeps its own on-by-default rule. The set decides
-    which of the user's requests that name no session a Manager may answer: a
-    feedback request with no session (a human-response wait's) is answered by
-    a Manager only when the set holds `feedback` or `all`
-    (§ A Manager session's own claim). It never applies to a request that
-    names a session; that session's own consent decides it. Only the user sets
-    it: the route keeps its rule that a `PUT` writes the caller's own document,
-    a Manager's credential is refused (`403`, the route is not on the Manager
-    token allowlist) and an SDK token is refused. A `PUT` with a value that is
-    not a category is `400`, naming it. A local server reads and writes
-    `[manager] default-auto-answer` in the user's configuration file instead
-    ([Configuration.md → `[manager]`](../Configuration.md#manager-section)).
+  - `manager_default_auto_answer` is not read: a request that names no session is decided
+    under the mandate of its task's workspace
+    ([Manager-Agent.md → The mandate and the consent rule](../Manager-Agent.md#the-mandate-and-the-consent-rule);
+    approval: pending).
   - ☐ `ui_activity` (operator, 2026-11-23) is, on a multi-user server,
     the user's copy of their personal `[ui.activity]` configuration table
     (the saved GUI style, the style rules, each style's overrides and the
@@ -7696,6 +7701,13 @@ Response `200 OK`:
   "online": true,
   "uptime": 3600,
   "version": "0.5.0",
+  "workspaceMandate": {
+    "ws_01JF8M2Q": {
+      "state": "read",
+      "categories": ["questions", "permissions"],
+      "layers": ["db-workspace"]
+    }
+  },
   "evaluation": {
     "running": false,
     "reason": {
@@ -7709,6 +7721,7 @@ Response `200 OK`:
 
 `evaluation` says whether the evaluation scheduler runs
 ([Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler)).
+
 When it does not, `reason` says why, the same reason the server logs
 (operator decision, 2026-11-12): the operator sees it in the status, not
 only in the log. `reason` is absent while `running` is `true`. `code` is one
@@ -7732,6 +7745,20 @@ of:
   resolves reports.
 
 `message` is the human-readable text the log carries.
+
+`workspaceMandate` (approval: pending) says, for each workspace this server
+runs a Manager for, whether it can read the Manager's mandate there
+([Manager-Agent.md → The mandate and the consent rule](../Manager-Agent.md#the-mandate-and-the-consent-rule)).
+It maps the workspace id to
+`{ "state": "read", "categories": ["questions", "permissions"], "layers": ["db-workspace"] }`,
+the categories and the `configured` layers that set them (`[]` when the
+default applies), or to `{ "state": "unreadable", "reason": { "code", "layer",
+"message" } }`. While it is `unreadable` the Manager decides nothing in that
+workspace and every waiting item there goes to a person. `code` is
+`mandate_layer_unreadable` (a layer that holds a part of the mandate does not
+load or parse), `mandate_layer_unreachable` (a database layer cannot be
+fetched), `mandate_enrollment_unverified` or `mandate_behavior_files_unreadable`.
+It is not a conversation's `mandate` (`answer` or `enhance`).
 
 ##### Adopt a Seeded Baseline
 
@@ -8292,7 +8319,9 @@ ledger is one hub-wide ledger that is not tenant-scoped until FM25. (Recorded
 2026-11-26, option 1 of the Manager-marker issue; approved 2026-11-26 by
 operator, relayed by fm-mgr.)
 
-**A Manager's credential and the session's consent** (FM23, B38, decided
+<a id="a-managers-credential-and-the-consent-rule"></a>
+
+**A Manager's credential and the consent rule** (FM23, B38, decided
 2026-11-26; approved 2026-11-26 by operator, relayed by fm-mgr). The credential a
 Manager session gets for the ordinary CLI is an owner Bearer JWT: `sub` is the
 installer, `org_id` the Manager's organization, and one more claim,
@@ -8300,7 +8329,8 @@ installer, `org_id` the Manager's organization, and one more claim,
 it mints the token (executors do not hold the signing key) and it is inside the
 signed token, so a client cannot add or alter it; a token without it is the
 installer's own, and every other reader ignores it. Where a request's validated
-token carries the claim, the server enforces the consent of the session the
+token carries the claim, the server applies the
+[consent rule](../Manager-Agent.md#the-consent-rule) to the session the
 request acts on, on `POST /api/v1/sessions/{id}/prompt`, `POST
 /api/v1/sessions/{id}/input`, `POST /api/v1/sessions/{id}/feedback/{request}/respond`,
 `POST /api/v1/tasks/{id}/feedback/{fid}/respond` and `POST
@@ -8313,17 +8343,22 @@ request acts on, on `POST /api/v1/sessions/{id}/prompt`, `POST
 - the claimed session must be a Manager session (its execution contract's launch
   caller kind is `manager`) of the caller's organization, else `403` (a worker, a
   missing session and another organization's Manager are all refused);
-- the target session, in the caller's organization (`404` otherwise, as for any
-  caller), must have given consent: its stored `manager` block
-  ([`autoAnswer`](../Manager-Agent.md#fm-areq8-drafted-and-automatic-answers-on-a-timeline))
+- the target session is in the caller's organization (`404` otherwise, as for any
+  caller), and the mandate in force for it, as this server reads it for the
+  session's workspace
+  ([Manager-Agent.md → FM-AREQ8](../Manager-Agent.md#fm-areq8-drafted-and-automatic-answers-on-a-timeline)),
   must cover the act, with the categories read as the Manager's own consent
   boundary reads them: answering a question needs `questions` (or `all`), deciding a
   permission needs `permissions` (or `all`), and prompting the session needs
-  `continue` (or any category that implies it). A session with no block, an empty set or `none`
-  takes no Manager act at all, a bare `continue` included. A session whose set is `continue` takes
-  only `continue`: a prompt that urges the session on and decides nothing
+  `continue` (or any category that implies it). Under a mandate whose set is empty or `none`,
+  or one that cannot be read, no Manager act is admitted, a bare `continue` included. Under a set
+  of `continue` alone, only `continue` is: a prompt that urges the session on and decides nothing
   ([Agent-Question-Automation.md § Category values](../Agent-Question-Automation.md#category-values)).
-  The refusal is `403` and names consent.
+  Who the session's operator is, how it was launched, and which session's event
+  started the Manager's fork do not enter the check. The refusal is `403`
+  with `{"code": "manager_mandate_not_covered"}`, or
+  `{"code": "manager_mandate_unreadable"}` while the mandate cannot be read
+  (approval: pending: the mandate, and the refusal's codes).
 
 The token is owner-scoped in its tenant, but a request authenticated by a token that
 carries the claim is **deny by default** (proposed by the driver and told to fm-mgr,
@@ -8345,7 +8380,7 @@ router is refused until it is listed. The allowlist
 - the Manager's own conversation routes (`/manager/conversations` and its `{id}`,
   `turns`, `settle` and `reopen`), and the four AREQ ledger reads, which a multi-tenant hub
   still refuses (`403`) as for a session token until FM25;
-- the seven consent-guarded acts above (enforced by `enforce_manager_consent` after this
+- the seven acts above that the consent rule guards (enforced by `enforce_manager_consent` after this
   gate);
 - briefing: `POST /sessions/{id}/messages` (`ah agent command message`), to any session of
   the Manager's tenant with **no** consent check (approved 2026-11-28 by operator, relayed by
@@ -8353,7 +8388,7 @@ router is refused until it is listed. The allowlist
   which it acts on and which stays consent-guarded. The handler's own tenant check still
   answers `404` for another tenant's session.
 - the Manager session's own claim: `POST` and `DELETE /inbox/items/{itemId}/claim`, under
-  the Manager session's id and only on an item whose session consented to its act
+  the Manager session's id and only on an item whose act the mandate covers
   (_Approved 2026-12-06 by ZK (Manager session's own claim)._;
   [Claim an inbox item → A Manager session's own claim](#a-manager-sessions-own-claim)).
 - _Approved 2026-12-18 by ZK (manager ask and the Secretary)._ The Manager's bundle,

@@ -13,11 +13,11 @@ share one shape and one knob vocabulary: **`new`** creates the artifact (a rigid
 pass), **`refine`** drives an existing artifact to its convergence gate (a first-class
 agentic campaign), and `consolidate` / `status` support them. All expose the same knobs —
 `--loop {rigid|smart|agentic|program}`, `--until-converged` (default) / `--rounds N`,
-`--auto-answer`, the `--deep-research|--deep-think|--instant` modality, reviewers/facets,
+`--auto-answer` (for `safety-prompts`), the `--deep-research|--deep-think|--instant` modality, reviewers/facets,
 and the standard workspace-isolation flags. The **only** legitimate difference between them
 is the artifact and its convergence criterion: features → completeness, spec → soundness,
 plan → milestone-graph coherence, and (for `ah implement`) code → milestone completion.
-`ah task`/`ah implement` share the same `--loop` spectrum and `--auto-answer` boundary.
+`ah task`/`ah implement` share the same `--loop` spectrum and the same Manager mandate.
 
 ### ah bundle
 
@@ -305,8 +305,10 @@ OPTIONS (refine / consolidate)
 
 SHARED
   --task-executor <ENGINE>  native | agent-harbor (ah) | manager-harness (mh).
-                        Default: agent-harbor (so --auto-answer defaults to `all`).
-  --auto-answer <CATEGORIES>  Categories AH may answer automatically.
+                        Default: agent-harbor.
+  --auto-answer <CATEGORIES>  Only `safety-prompts` takes effect (approval:
+                        pending); the Manager's categories are its mandate
+                        (see `ah task`).
 
 OUTPUT FILES
   specs/<Project>/features/*.org       Individual feature files
@@ -598,8 +600,10 @@ OPTIONS (refine)
 
 SHARED
   --task-executor <ENGINE>   native | agent-harbor (ah) | manager-harness (mh).
-                             Default: agent-harbor (so --auto-answer defaults to `all`).
-  --auto-answer <CATEGORIES> Categories AH may answer automatically (all modes; see note).
+                             Default: agent-harbor.
+  --auto-answer <CATEGORIES> Only `safety-prompts` takes effect (approval:
+                             pending); the Manager's categories are its mandate
+                             (see note).
 
 OUTPUT FILES
   plan.milestones.org        Milestone plan with deliverables and verification
@@ -621,12 +625,13 @@ ah plan new --from-spec specs/my-project/ --milestones 8
 ah plan refine --until-converged
 ```
 
-Like `ah task`, `ah plan` defaults its execution engine to `agent-harbor` (`--task-executor`)
-and therefore defaults `--auto-answer` to `all`. The consent boundary applies to **all**
+Like `ah task`, `ah plan` defaults its execution engine to `agent-harbor` (`--task-executor`).
+What the Manager may answer is its mandate, not the launch (_Approved 2026-12-27 by ZK
+(Manager mandate)._), read only from the trusted configuration layers (approval: pending). It applies to **all**
 modes, including the one-shot `ah plan new`: if generation raises a blocking question, the
 Manager's context is assembled on demand at that point and the boundary is applied. See the
 `ah task` notes above, [Configuration.md](../Configuration.md#manager-section), and
-[Agent-Question-Automation.md](../Agent-Question-Automation.md#answering-policy-the---auto-answer-knob).
+[Agent-Question-Automation.md](../Agent-Question-Automation.md#answering-policy-the-mandates-category-set).
 
 > Implementation note: the `ah plan` clap surface currently exposes the single-command form;
 > the `new`/`refine` split above is the target shape shared with `ah spec`/`ah research`.
@@ -804,12 +809,10 @@ OPTIONS
                         `ImplementArgs::effective_engine()` returns the
                         `agent-harbor` engine unconditionally, so `native` and
                         `manager-harness` name shapes this command has no meaning
-                        for. Corrected by M32 against the binary. The
-                        engine-derived `--auto-answer` default below is what the
-                        fixed engine buys you, and it is real.
-  --auto-answer <CATEGORIES>  Categories AH may answer automatically (see `ah task`
-                        and Configuration.md). Engine-derived default: `all` under
-                        the default agent-harbor engine.
+                        for. Corrected by M32 against the binary.
+  --auto-answer <CATEGORIES>  Only `safety-prompts` takes effect (approval:
+                        pending); the Manager's categories are its mandate
+                        (see `ah task` and Configuration.md).
   --allow-unverified-program  Run a `--loop program` artifact this campaign did
                         not author. `--loop program` persists the Manager-authored
                         loop to `.ah/program-authoring/task-loop.mjs` and reuses it on

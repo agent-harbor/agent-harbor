@@ -223,28 +223,30 @@ for `session.observe`. The key is spelled `data_sources`; Sensitive-Data-Sources
 as `data-sources`.
 
 Grants compose with project scope (`projects = [...]` on a role) and
-with the workspace's `--auto-answer` configuration: the effective
-permission for an inbound instruction is the **intersection** of what
-the session's consent boundary allows and what the requesting person's
-role grants.
+with the Manager's mandate, the workspace's `[manager] auto-answer`
+configuration: the effective permission for an inbound instruction is the
+**intersection** of what the mandate allows and what the requesting
+person's role grants. The org chart is itself part of the mandate
+([Manager-Agent.md → The mandate and the consent rule](Manager-Agent.md#the-mandate-and-the-consent-rule);
+_Approved 2026-12-27 by ZK (Manager mandate)._).
 
 #### Consent-boundary mapping
 
 The Manager Agent's `ConsentBoundary`
-([Manager-Agent.md §The consent boundary](Manager-Agent.md#the-consent-boundary-and-the---auto-answer-knob))
+([Manager-Agent.md § The mandate and the consent rule](Manager-Agent.md#the-mandate-and-the-consent-rule))
 has no flag for most categories. How each category relates to it:
 
 | Category                                                                                     | Consent-boundary relation                                                                                                                                                                                                                                                                  |
 | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `feedback.answer`                                                                            | Auto-answerable by the Manager only when `allow_async_feedback` / `allow_answer_blocking` is set (`--auto-answer feedback`, `questions`, `permissions`)                                                                                                                                    |
-| `product.decision`                                                                           | Auto-answerable by the Manager only when `allow_product_decision` is set (`--auto-answer product-decisions`)                                                                                                                                                                               |
+| `feedback.answer`                                                                            | Auto-answerable by the Manager only when `allow_async_feedback` / `allow_answer_blocking` is set (`auto-answer = ["feedback"]`, `questions`, `permissions`)                                                                                                                                |
+| `product.decision`                                                                           | Auto-answerable by the Manager only when `allow_product_decision` is set (`auto-answer = ["product-decisions"]`)                                                                                                                                                                           |
 | `requirements.change`, `publication.approve`, `spend.approve`, `legal.approve`, `org.change` | No boundary flag: the Manager never exercises these on its own authority. An instruction or proposal in the category is honored only when the requesting person (or suggester) holds the grant, and otherwise is recorded as a suggestion and routed along the category's escalation chain |
 | `session.observe`                                                                            | Read-only, so **not** boundary-gated: an agent observes what its principal's grants and its launcher chain already admit, and no `allow_*` flag bounds it                                                                                                                                  |
 | `session.complete`                                                                           | Bounded for agent callers by `allow_session_complete` (`launched`, the default: only sessions the agent launched, transitively; `none`; `any`), intersected with the grants of the person it acts for. A human needs the grant                                                             |
 | `task.create`, `task.steer`, `scheduled_task.read`, `scheduled_task.admin`                   | Not Manager decisions: governed only by the requesting person's grants (the intersection rule above)                                                                                                                                                                                       |
 
 `legal.approve` is in the last group and is deliberately **not** auto-answerable under
-`--auto-answer all`: a contract, MSA/DPA or compliance filing binds the organization to a
+`auto-answer = ["all"]`: a contract, MSA/DPA or compliance filing binds the organization to a
 third party or a regulator, so the Manager defers to a person holding `legal.approve`
 (typically the owner of the legal department, then the founder). Unlike `spend.approve`
 it carries no spend-envelope gate.

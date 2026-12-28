@@ -1411,7 +1411,9 @@ Each decision — in both directions — is appended to
 command the agent proposed, the gate's reason and, on an acceptance, the
 evidence it rested on. A person's answer to a parked prompt is appended there
 too, as `accepted` or `refused`, with `answered_by` naming who gave it (`human`,
-`manager`); the gate's own decisions carry no `answered_by`. A command the
+`manager`, and for `manager` the Manager's name and the Manager session that answered when it is known,
+[Manager-Agent.md → The record of a Manager act](Manager-Agent.md#the-record-of-a-manager-act));
+the gate's own decisions carry no `answered_by`. A command the
 screen no longer carried is recorded as unknown rather than omitted. An acceptance that cannot be written to that log
 is **downgraded to a park**: an acceptance nobody can review is not one this
 spec permits.

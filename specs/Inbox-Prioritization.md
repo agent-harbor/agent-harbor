@@ -64,8 +64,9 @@ manager's **draft answer** is shown on the item once it exists
 
 - Scheduling agent work. Priority orders the user's attention; it does not change
   how executors, queues or rate limits treat a session.
-- Changing which questions may be auto-answered. That remains the `--auto-answer`
-  set; this document only adds a timing mode.
+- Changing which questions may be auto-answered. That remains the Manager's mandate
+  ([Manager-Agent.md → The mandate and the consent rule](Manager-Agent.md#the-mandate-and-the-consent-rule));
+  this document only adds a timing mode.
 - Extending a cache lifetime by provider configuration, such as asking Claude Code
   for a 1-hour cache. That is the agent's launch configuration, not inbox behavior.
 - Showing money on inbox items (operator's decision of 2026-10-13). Provider
@@ -925,8 +926,9 @@ session's waits:
   carries what a scheduler on another server needs to evaluate it:
   - `server`, the item's owning server (above);
   - `requestId`, the request the agent parked under, when it has one;
-  - `manager`, the session's `manager` block (`autoAnswer`,
-    `autoAnswerTiming`), when the session has one. _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._
+  - `manager`, the session's `manager` block (`autoAnswerTiming`, and
+    `workspaceMandate`, the owner's verdict on what the Manager may decide for the
+    session; approval: pending), when the session has one. _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._
     `manager` is optional and may be absent
     although the session has a block, since a polled read does not read the
     sessions for it (Hub Hot-Path Performance HHP-M3). The scheduler reads the
@@ -1206,7 +1208,7 @@ The activity TUI's inbox controls are specified in
 
 ### Today
 
-`--auto-answer` decides **whether** the Manager may answer a category of question
+The Manager's mandate decides **whether** the Manager may answer a category of question
 on the user's behalf. The [autonomy curve](Manager-Agent.md#autonomy-bias) decides
 **when**, as a function of the time elapsed since the question was asked. Neither
 knows about the cache.
@@ -1235,7 +1237,7 @@ The cache deadline is used only when the session is `warm`, the confidence is
 surfaces `cache-deadline` and `earliest` behave as `elapsed`. The recency boost
 plays no part in timing.
 
-What the Manager may do at that moment is still bounded by `--auto-answer` and by
+What the Manager may do at that moment is still bounded by the mandate and by
 the current autonomy bias:
 
 - **Category permitted.** The Manager may answer, as it would at any other

@@ -867,11 +867,13 @@ How these are built (_amendment, M4 P3b, 2026-11-26_):
   resolves from its environment and configuration as well as from a flag is
   not dropped silently either, since the daemon's task sees neither. A
   provider key exported in the environment is carried and held in the vault
-  (§3.1 rule 3, operator decision 2026-12-10). A grant
-  to the Manager from `AH_AUTO_ANSWER` or `[manager] auto-answer` refuses the launch
-  before anything starts, as `--auto-answer` does (the review found it was
-  dropped, so the session ran without the question automation the launch
-  resolved). A priority from `AH_PRIORITY` or `[inbox] default-priority` is
+  (§3.1 rule 3, operator decision 2026-12-10). A Manager category the launch
+  resolves from `--auto-answer` or `AH_AUTO_ANSWER` grants nothing, since the
+  mandate is not a launch setting (_Approved 2026-12-27 by ZK (Manager
+  mandate)._): the daemon reads the Manager's mandate from the workspace's
+  trusted configuration
+  ([Manager-Agent.md → The mandate and the consent rule](Manager-Agent.md#the-mandate-and-the-consent-rule)),
+  and the launch warns that it is ignored (approval: pending). A priority from `AH_PRIORITY` or `[inbox] default-priority` is
   reported by the warning every launch that cannot store its priority prints
   ([Inbox-Prioritization.md](Inbox-Prioritization.md) § Session Priority),
   and the session is created at the default level (pending the operator's
@@ -931,12 +933,11 @@ operator-approved):_
   modes are explicit unmanaged modes: they are never routed, whatever the
   key says.
 - **The Manager.** The task carries the launch's resolved `manager` block
-  (from `--auto-answer`, `AH_AUTO_ANSWER` or `[manager] auto-answer`, with
-  its timing), as `CreateTaskRequest.manager` does on `POST /api/v1/tasks`.
-  The daemon's Manager answers the session's waiting items under it, and the
-  runner-side native TUI auto-answer takes its grant from the task, not from
-  the launching process. Until the request carries the block, a grant
-  refuses the launch, as above.
+  (its timing, and `safety-prompts` when the launch names it), as
+  `CreateTaskRequest.manager` does on `POST /api/v1/tasks`. The daemon's
+  Manager answers the session's waiting items under the mandate it reads
+  from the workspace's trusted configuration, whatever the block says
+  (approval: pending).
 - **Workspace-layer settings.** The task carries every other setting the
   launch resolves from layers the daemon's task does not see (the model and
   the sandbox among them). A launch that resolved a setting the task cannot

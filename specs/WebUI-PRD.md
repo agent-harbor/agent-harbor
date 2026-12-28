@@ -1331,7 +1331,7 @@ A synchronous, blocking `agentQuestion` (the third-party agent asked the user a 
 its own mechanism and **blocked its own turn** until answered — see
 [Agent-Question-Automation.md](Agent-Question-Automation.md)) is distinct from an async feedback
 request: the agent is **not** still working, it is **stopped** waiting for this exact answer.
-When the question's category is **not** in the task's `--auto-answer` set (so the Manager will
+When the question's category is **not** in the Manager's mandate (so the Manager will
 not answer it automatically), the WebUI surfaces it as an **inline, answerable card in the
 activity timeline**:
 

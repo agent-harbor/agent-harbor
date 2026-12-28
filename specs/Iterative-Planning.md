@@ -198,13 +198,14 @@ For **generation**, `ah plan new` builds a `POST /api/v1/tasks` request per
   and follows the embedded Phase A–F instructions itself, using its
   built-in tools)
 - `taskExecutor.engine`: `"agent-harbor"`
-- `manager.autoAnswer`: the resolved `--auto-answer` category set (the
-  Manager consent boundary). `ah plan` defaults its engine to `agent-harbor`
-  and therefore defaults `--auto-answer` to `all`. The boundary applies even
+- `manager.autoAnswer`: only `safety-prompts`, when the launch names it
+  (approval: pending). What the Manager may answer is its mandate, not the
+  launch (_Approved 2026-12-27 by ZK (Manager mandate)._), read only from the
+  trusted configuration layers (approval: pending). It applies even
   to this one-shot generation path: if the agent raises a blocking question,
   the Manager's context is assembled on demand at that point and the boundary
   decides whether it may be answered automatically vs. escalated to a human
-  (see [Agent-Question-Automation.md](Agent-Question-Automation.md#answering-policy-the---auto-answer-knob)).
+  (see [Agent-Question-Automation.md](Agent-Question-Automation.md#answering-policy-the-mandates-category-set)).
 
 The agent orchestrates Discovery → Draft → Review → Fix → FinalReview →
 Report itself, using its built-in Read/Edit/Write/Bash/Task tools. It

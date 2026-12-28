@@ -1,7 +1,7 @@
 ---
 title: Agent Question Automation & Test Design
 status: Draft
-last_updated: 2026-12-03
+last_updated: 2026-12-28
 ---
 
 # Agent Question Automation & Test Design
@@ -29,9 +29,9 @@ defines:
 3. The **test design** for validating question automation across all supported agents and for
    the multi-session Manager-reply integration tests that build on it.
 4. The treatment of a **synchronous blocking `agentQuestion` as a first-class category**
-   (distinct from an async feedback request), the **`--auto-answer`** answering-policy knob
-   that governs whether Agent Harbor answers it automatically (via the Manager) or asks a
-   human, and the **human fallback** (inline activity-feed card + inbox-on-stop) when a
+   (distinct from an async feedback request), the **Manager's mandate** (its
+   `[manager] auto-answer` category set) that governs whether Agent Harbor answers it
+   automatically (via the Manager) or asks a human, and the **human fallback** (inline activity-feed card + inbox-on-stop) when a
    category is not auto-answered.
 
 This is a test-design spec in the spirit of
@@ -181,7 +181,7 @@ question parks the session exactly like any other awaiting-input point:
    continues.
 
 This spec **reuses** that machinery rather than adding a parallel one, but it treats the
-blocking question as its own taxonomy entry so that the answering policy (`--auto-answer`,
+blocking question as its own taxonomy entry so that the answering policy (the mandate,
 below), the human fallback UI, and the analytics can reason about it distinctly from async
 feedback. Earlier drafts folded `agentQuestion` onto the async feedback machinery; that
 conflation is corrected here.
@@ -197,30 +197,38 @@ conflation is corrected here.
 > off this event. Landed in
 > [`Agent-Question-Automation.milestones.org`](../milestones/Agent-Question-Automation.milestones.org) M4.
 
-## Answering Policy: the `--auto-answer` Knob
+<a id="answering-policy-the---auto-answer-knob"></a>
+
+## Answering Policy: the Mandate's Category Set
 
 Whether Agent Harbor **automatically answers** a blocking question (or an approval gate, or an
 async feedback request, or makes a product decision) on the user's behalf — instead of asking a
-human — is controlled by a **single knob**, `--auto-answer`, that takes a **set** of category
-values. The knob is the user-facing surface over the Manager's internal
-[`ConsentBoundary`](Manager-Agent.md#manager-decision-making-and-autonomy)
-(`crates/ah-manager-agent/src/decision/boundary.rs`), which until now was not wired to any
-config / CLI / REST surface.
+human — is the Manager's **mandate**: part of the workspace configuration, whatever the
+session's operator or its launch setting
+([Manager-Agent.md → FM-AREQ8](Manager-Agent.md#fm-areq8-drafted-and-automatic-answers-on-a-timeline),
+_Approved 2026-12-27 by ZK (Manager mandate)._). Its configured policy is the
+`[manager] auto-answer` key, a **set** of category values read only from the trusted
+configuration layers
+([Manager-Agent.md → The mandate and the consent rule](Manager-Agent.md#the-mandate-and-the-consent-rule);
+approval: pending). The set is compiled into the Manager's internal
+[`ConsentBoundary`](Manager-Agent.md#the-mandate-and-the-consent-rule)
+(`crates/ah-manager-agent/src/decision/boundary.rs`). The Manager answers a particular
+question only when the set and its Behavior Files allow it, and asks a person otherwise.
 
 ### Category values
 
 Comma-separated, extensible, with two shortcuts:
 
-| Value               | Meaning                                                                                                                              |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `questions`         | Synchronous `agentQuestion`s the agent asks (free-form / choice).                                                                    |
-| `permissions`       | Tool/approval gates — ACP `request_permission`, policy gates, sudo-style approvals.                                                  |
-| `feedback`          | Async feedback requests (`CreateFeedbackRequest`).                                                                                   |
-| `product-decisions` | The Manager decides an open product question itself rather than waiting.                                                             |
-| `safety-prompts`    | A third-party agent's own destructive-command confirmation (on by default).                                                          |
-| `continue`          | The Manager may urge the session on with a `continue` that decides nothing. Every category above except `safety-prompts` implies it. |
-| `all`               | Shorthand for every category above **except** `safety-prompts`.                                                                      |
-| `none`              | Shorthand for the empty set: no category, not even `continue`.                                                                       |
+| Value               | Meaning                                                                                                                                                                                     |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `questions`         | Synchronous `agentQuestion`s the agent asks (free-form / choice).                                                                                                                           |
+| `permissions`       | Tool/approval gates — ACP `request_permission`, policy gates, sudo-style approvals.                                                                                                         |
+| `feedback`          | Async feedback requests (`CreateFeedbackRequest`).                                                                                                                                          |
+| `product-decisions` | The Manager decides an open product question itself rather than waiting.                                                                                                                    |
+| `safety-prompts`    | A third-party agent's own destructive-command confirmation (on by default).                                                                                                                 |
+| `continue`          | The Manager may urge the session on with a `continue` that decides nothing. Every category above except `safety-prompts` implies it. ☐ Not built: the code does not know this category yet. |
+| `all`               | Shorthand for every category above **except** `safety-prompts`.                                                                                                                             |
+| `none`              | Shorthand for the empty set: no category, not even `continue`.                                                                                                                              |
 
 `safety-prompts` is the odd one out, deliberately. It does not cover a question Agent Harbor
 asks or relays; it covers the confirmation screen a third-party agent raises for itself before a
@@ -233,7 +241,7 @@ reviewable rather than irreversible. The category is therefore **on by default**
 only _permission_ to accept: acceptance is additionally gated on the session being veto-live and
 write-confined. It is still **not** part of `all`, because `all` mirrors the Manager's four own
 actions and this is none of them — so how a default-on `safety-prompts` composes with `all`,
-`none` and the engine-derived default below, and how a session that wants the halts back turns it
+`none` and the default below, and how a session that wants the halts back turns it
 off, is settled by S6 of
 [`milestones/2026-10-17-Agent-Safety-Prompts.milestones.org`](../milestones/2026-10-17-Agent-Safety-Prompts.milestones.org).
 The recognizers, the gate, and the logging are specified in
@@ -252,14 +260,14 @@ The resolved set is compiled into a `ConsentBoundary` and fed into `DecisionFram
 | `safety-prompts`                                          | _(none — see below)_      |
 | `continue`, or any category above except `safety-prompts` | `allow_continue`          |
 
-`all` sets every flag. `none` sets every flag `false`, `allow_continue` included: the Manager
-takes no act on a `none` session, not even `continue`. `--auto-answer continue` sets only
+`all` sets every flag. `none` sets every flag `false`, `allow_continue` included: under a `none`
+mandate the Manager takes no act, not even `continue`. A set of `continue` alone sets only
 `allow_continue`: the Manager may urge the session on, and it answers no question, approves no
 gate, resolves no feedback and makes no product decision.
-The evaluation scheduler follows the same rule: a session whose set names no
-category of the Manager's boundary (no set, `none`, or `safety-prompts` alone)
-is not configured with auto-answering, and the scheduler gives it no
-automated Manager action at all, its items left to the operator
+The evaluation scheduler follows the same rule: under a mandate whose set names no
+category of the Manager's boundary (`none`, or `safety-prompts` alone), or a mandate
+that cannot be read, the scheduler gives an item no automated Manager action at all,
+and it is left to the operator
 (_Approved 2026-11-26 by ZK (B34)._
 [Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler),
 "Which boundary").
@@ -388,86 +396,69 @@ before the mapping, while an untrusted sender's envelope is never read as an ans
 mapping applies to the operator's answer delivered as text, so a "No" typed into the inline card
 denies the gate too.
 
-### Surfaces (standard precedence chain)
+### Layers: trusted configuration only
 
-Documented per [`Configuration.md`](Configuration.md) conventions; the value is a set of enum
-strings across all four surfaces:
+_approval: pending._ The set is the TOML key `[manager] auto-answer = ["questions", "permissions"]`,
+read only from the layers whose `Scope::trust_tier` is `configured`: the system and user files
+(never the managed file, whose tier is the invoking user's), the database org, team, workspace
+and repository layers, and the workspace file at its enrolled revision
+([Configuration.md → Security-critical keys and the monotonic policy floor](Configuration.md#security-critical-keys-and-the-monotonic-policy-floor)).
+A value in a repository's `.agents/config.toml` or `.agents/config.user.toml`, or in the
+workspace file at another revision, is ignored and reported by `ah config --explain-security`;
+so is a launch's: `--auto-answer`, `AH_AUTO_ANSWER` and `--config` do not change the
+Manager's categories, and the launch prints a warning naming the key when they set one. The
+REST `manager.autoAnswer` field of `CreateTaskRequest` and `POST /api/v1/sessions` is accepted
+and its Manager categories are ignored. The trusted-only rule applies to the key's Manager
+categories. `safety-prompts` is not a Manager category: its element of the key keeps S6's
+layers, and its surfaces and its default are S6's
+([`Agent-Safety-Prompts.md`](Agent-Safety-Prompts.md#auto-accepting-safety-prompts)).
 
-- **CLI**: `--auto-answer <comma-set>` (e.g. `--auto-answer questions,permissions`).
-- **Env**: `AH_AUTO_ANSWER` (e.g. `AH_AUTO_ANSWER=all`).
-- **TOML**: `[manager] auto-answer = ["questions", "permissions"]`.
-- **REST**: per-task `{ "manager": { "autoAnswer": ["questions", "permissions"] } }` on
-  `CreateTaskRequest` (serde default).
+Every category value, `safety-prompts` included, is parsed by the one `AutoAnswerCategory` enum,
+so no layer spells one differently or drops it silently. An invalid value in any layer is an
+error naming that layer.
 
-Every category value, `safety-prompts` included, is accepted on all four surfaces — the one
-`AutoAnswerCategory` enum is what each surface parses, so there is no surface on which it is
-spelled differently or silently dropped. `safety-prompts` is on by default rather than reachable
-only by naming it; what that default does to `all`, to `none` and to the engine-derived default
-below (which is `all` or `none`) is S6's, as above.
+### Default
 
-Precedence is the standard chain (CLI flags > `AH_*` env > repo-user > repo > user > system).
-As with every precedence-participating option, the CLI flag is `Option<Vec<…>>` (no clap
-`default_value`) and the **default is applied after the layers merge** — see the
-engine-derived default below.
+☐ Open point (approval: pending): the decision of 2026-12-27 does not settle what the set is
+when no `configured` layer sets it. Until it is settled the unset key is **`none`**, applied
+after the layers merge, as a session with no stored set was before: the Manager decides nothing
+on its own
+([Manager-Agent.md → The mandate and the consent rule](Manager-Agent.md#the-mandate-and-the-consent-rule)).
+The engine a session runs under, and the command that launched it, do not change the default.
+Whether the Manager answers a question in the set is its judgement under the Behavior Files;
+`ah-lib/roles/default-autonomy.md` applies when the workspace has none.
 
-### Engine-derived default
-
-The default set is **derived from the resolved execution engine**, applied **after** engine
-resolution (never as a clap default):
-
-- Engine ∈ {`agent-harbor`, `manager-harness`} → default **`all`** (the orchestrated engines
-  run a Manager, so auto-answering every category is the expected long-horizon behavior).
-- Engine = `native` → default **`none`** (raw agent passthrough; a human answers unless the
-  user opts in).
-
-Because `ah task` / `ah implement` / `ah plan` / `ah research` now default their engine to
-`agent-harbor` (see [`CLI.md`](CLI.md) and [`Configuration.md`](Configuration.md)), those
-commands default to `--auto-answer all`. `ah agent start` and the direct `ah <agent>` launchers
-keep the `native` engine (and therefore `--auto-answer none`) unless `--task-executor` is given.
-
-**All modes carry the boundary; where it fires depends on whether an agent can ask.** The
-resolved `--auto-answer` set is carried on every task-submission command regardless of mode —
-one-shot or long-horizon — so the same boundary governs the whole surface. Whether it is ever
-_consulted_ depends on whether that mode runs an agent that can raise a blocking question:
-
-- **Where it fires — the agent-harbor task path and the agentic `refine` campaigns.** Any run
-  under the `agent-harbor` (or `manager-harness`) engine has a Manager available. There is no
-  standing loop to answer _until_ a question actually arises; when one does, the Manager's
-  [`DecisionContext`](Manager-Agent.md) is **assembled on demand** at that moment (from the
-  task, the raised question, and the authoritative requirements) and the boundary is applied to
-  that single decision. `--auto-answer none` makes even a one-shot task under this engine
-  escalate its first blocking question to a human; the default `all` lets it proceed
-  autonomously — the same boundary, evaluated lazily rather than on a heartbeat.
-- **Where it is carried but latent — provider fan-out generation.** The rigid generation
-  phases (`ah spec new`, `ah research new`, and `ah plan new`) fan a prompt out to browser chat
-  services or non-interactive local completions (`ah ask` / `<agent> --print`). These are
-  single-turn and cannot pause to ask, so no consent decision arises and the carried boundary
-  is simply never consulted there. It remains resolved on the request so that any step which
-  _does_ escalate to the agent-harbor engine (a `refine` hand-off, or generation routed through
-  a Manager-supervised session) honours it without re-resolution.
+**Where the mandate is consulted.** Only where an agent can raise a blocking question. Any run
+with a Manager available consults it on demand: when a question arises, the Manager's
+[`DecisionContext`](Manager-Agent.md) is assembled at that moment (from the task, the raised
+question, and the authoritative requirements) and the boundary is applied to that single
+decision. The rigid generation phases (`ah spec new`, `ah research new`, `ah plan new`) are
+single-turn and cannot pause to ask, so no decision arises there.
 
 ### Interaction with the autonomy curve
 
-`--auto-answer` is the **hard capability gate** — it decides _whether_ a category may be
+The mandate's set is the **hard capability gate** — it decides _whether_ a category may be
 auto-answered at all. The [`AutonomyCurve`](Manager-Agent.md#autonomy-bias)
 (`crates/ah-manager-agent/src/decision/autonomy.rs`) remains the orthogonal **timing
 refinement**: even when a category is enabled, the curve may still **defer early** (answer only
-after a configured elapsed time). A category **not** in `--auto-answer` is never auto-answered
-regardless of the curve. The two compose: `--auto-answer` opens the door; the curve decides
+after a configured elapsed time). A category **not** in the mandate is never auto-answered
+regardless of the curve. The two compose: the mandate opens the door; the curve decides
 _when_ to walk through it. ☐ A proposed timing mode also evaluates the decision shortly before
 the session's prompt cache expires
 ([Inbox Prioritization → Cost-Aware Auto-Answer Timing](Inbox-Prioritization.md#cost-aware-auto-answer-timing)).
 
 ### Question automation mode: who answers
 
-`--auto-answer` decides **whether** a category may be answered without a human.
+The mandate's set decides **whether** a category may be answered without a human.
 `question_automation.mode` decides **who** answers when it may. It is a workspace
-configuration key (`ah workspace init --template zero-human-*` writes it) and a
-per-task REST field (`manager.questionAutomation`), and it has two values:
+configuration key (`ah workspace init --template zero-human-*` writes it), part of the
+mandate and so read from the `configured` layers only; the per-task REST field
+(`manager.questionAutomation`) is ignored, as a launch does not change the mandate
+(approval: pending). It has two values:
 
 | Value              | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `manager`          | The default. The Manager Agent answers when `--auto-answer` allows `questions`; otherwise the question waits in the human Inbox.                                                                                                                                                                                                                                                                                                     |
+| `manager`          | The default. The Manager Agent answers when the mandate allows `questions`; otherwise the question waits in the human Inbox.                                                                                                                                                                                                                                                                                                         |
 | `oracle-consensus` | The zero-human mode. Forks of the Manager session, each seeded with its unified context ([FM-AREQ22](Manager-Agent.md#fm-areq22-unified-three-part-manager-context-workspace-index-manager-behavior-files-manager-journal)), answer from existing textual artifacts on at least `min_review_vendors` independent model families, and they must agree. The human Inbox is not used unless `question_automation.no_quorum` is `human`. |
 
 ☐ Proposed (2026-11-30; not built:
@@ -483,18 +474,14 @@ workspace configuration key beside `question_automation.mode` and a per-task RES
 | `alert` | As `retry`, and the operator is also notified ([Notification Routing](Notification-Routing.md)) that a zero-human question is held.                                                                                                                                                                                                                                                                             |
 | `human` | The forks race the operator. The question enters the human Inbox while the forks keep trying. If they reach a quorum before the operator has seen the item (a [viewing heartbeat](REST-Service/API.md#viewing-heartbeat) for its session received after it entered the Inbox), they answer it and the item is withdrawn from the Inbox. Once the operator has seen it, the forks stop and the operator answers. |
 
-`oracle-consensus` is not subject to the `--auto-answer` set: it compiles
-`questions` into the effective set (`QuestionAutomationMode::apply_to`), so an
-explicit `--auto-answer none` is replaced by `questions` and every other named
-category is kept. The CLI applies this when it builds the task request and the
-server applies it again to `manager.autoAnswer`, so a REST client cannot route a
-question to the human Inbox in a zero-human workspace. An empty `autoAnswer`
-still means "no explicit set", and the engine-derived default (`all`) already
-covers `questions`. `ah-cli` exposes the routing decision as
-`route_blocking_question` (human Inbox, Manager, or oracle consensus). Because replacing an
-explicit operator choice must not be silent, `ah task` logs a warning
-when the mode overrides an explicit `--auto-answer` set that did not cover
-`questions`.
+`oracle-consensus` compiles `questions` into the mandate's set
+(`QuestionAutomationMode::apply_to`), so a configured `none` is replaced by `questions`
+and every other named category is kept.
+Both keys come from the same `configured` layers, so no launch and no REST client can route a
+question to the human Inbox in a zero-human workspace. `ah-cli` exposes the routing decision as
+`route_blocking_question` (human Inbox, Manager, or oracle consensus). Because replacing a
+configured choice must not be silent, `ah config --explain` reports the override when the
+configured set did not cover `questions` (approval: pending).
 
 ### The answering timeline
 
@@ -502,11 +489,11 @@ when the mode overrides an explicit `--auto-answer` set that did not cover
 question, a permission gate, an ended turn, an async feedback request — follows one
 timeline, measured from the moment it entered the inbox:
 
-| Time                    | What happens                                                                                                                               | Gated by                                                    |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------- |
-| 0                       | The item enters the [inbox](Inbox-Prioritization.md) and the operator is notified through [Notification Routing](Notification-Routing.md). | —                                                           |
-| `time-to-prepare-draft` | A manager prepares a **draft answer**, shown on the item with a one-click **Send draft** (editable before sending).                        | the item's category in `auto-draft`                         |
-| `time-to-answer`        | The manager **answers** on the operator's behalf, following its draft when it has one.                                                     | the item's category in `auto-answer`, and the autonomy bias |
+| Time                    | What happens                                                                                                                               | Gated by                                                  |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------- |
+| 0                       | The item enters the [inbox](Inbox-Prioritization.md) and the operator is notified through [Notification Routing](Notification-Routing.md). | —                                                         |
+| `time-to-prepare-draft` | A manager prepares a **draft answer**, shown on the item with a one-click **Send draft** (editable before sending).                        | the item's category in `auto-draft`                       |
+| `time-to-answer`        | The manager **answers** on the operator's behalf, following its draft when it has one.                                                     | the item's category in the mandate, and the autonomy bias |
 
 - **Drafting without answering is a supported configuration**, and the expected one
   for an operator who wants every decision to pass through their hands but not to
@@ -531,9 +518,12 @@ timeline, measured from the moment it entered the inbox:
   fresh agent (approved 2026-11-27 by ZK (ah-manager-questions q2)).
 - **The answer step is the existing decision.** At `time-to-answer` the Manager runs
   [Answer implementer question](Manager-Agent-Invocations.md#answer-implementer-question)
-  with the draft injected as its recommendation; `--auto-answer` remains the hard
-  gate, and a category outside it is never answered, whatever the timer says. The
-  `continue` action stays always allowed, as `ConsentBoundary` already makes it.
+  with the draft injected as its recommendation; the mandate remains the hard
+  gate, and a category outside it is never answered, whatever the timer says. A
+  `continue` is allowed only when the mandate's set covers it (`continue`, or any
+  category that implies it); under `none` not even a `continue` is
+  ([Mapping onto `ConsentBoundary`](#mapping-onto-consentboundary); approval: pending,
+  correcting "The `continue` action stays always allowed").
 - **`auto` answers what the specs settle at once.** With `time-to-answer = auto`, a
   draft whose confidence is `settled-by-spec`
   ([Draft answer](Manager-Agent-Invocations.md#-draft-answer)), in a category `auto-answer` permits, is
@@ -548,9 +538,9 @@ timeline, measured from the moment it entered the inbox:
   ([Inbox Prioritization → Deadline-anchored timing](Inbox-Prioritization.md#deadline-anchored-timing)).
   An explicitly configured autonomy curve overrides `time-to-answer` for the
   categories it covers.
-- **Defaults** follow `--auto-answer`'s engine-derived default: under the
-  `agent-harbor` and `manager-harness` engines `auto-draft` defaults to `all`; under
-  `native`, to `none`. `time-to-prepare-draft` defaults to 1 minute and
+- **Defaults.** `auto-draft` keeps its engine-derived default: under the
+  `agent-harbor` and `manager-harness` engines it defaults to `all`; under `native`, to
+  `none` (approval: pending; drafting grants nothing). `time-to-prepare-draft` defaults to 1 minute and
   `time-to-answer` to 10 minutes.
 
 | Key                             | CLI / env                                                         | Type                           | Default        |
@@ -561,7 +551,7 @@ timeline, measured from the moment it entered the inbox:
 | `manager.notification-hold`     | `--notification-hold <DURATION>` / `AH_NOTIFICATION_HOLD`         | duration                       | `15m`          |
 
 All four are precedence-participating, with defaults applied after the layers merge,
-and are carried per task on `CreateTaskRequest` beside `autoAnswer`
+and are carried per task on `CreateTaskRequest` in the `manager` block
 (`{ "manager": { "autoDraft": [...], "timeToPrepareDraft": "1m", "timeToAnswer": "10m",
 "notificationHold": "15m" } }`).
 
@@ -598,7 +588,7 @@ still does not change when a running session is answered
 
 ## Human Fallback: Inline Card + Inbox-on-Stop
 
-When a blocking question's category is **not** in `--auto-answer` (so Agent Harbor will not
+When a blocking question's category is **not** in the mandate (so Agent Harbor will not
 answer it automatically), the question must reach a human:
 
 - **Inline interactive card in the activity feed/timeline.** The question is rendered as an
@@ -631,7 +621,7 @@ as the agent's own, with the Manager's note and its proposal when it wrote them
 approved 2026-11-27 by ZK (ah-manager-questions q2); not built).
 
 This is the human half of the same mechanism the Manager uses when a category **is** in
-`--auto-answer`: the answer transport (`Session::deliver`) and the originating request's
+the mandate: the answer transport (`Session::deliver`) and the originating request's
 lifecycle (reaching `Answered`) are identical; only the **answerer** (human vs. Manager)
 differs.
 
@@ -944,7 +934,7 @@ bespoke one.
 > question tool. It is **not** the same thing as an ACP `session/request_permission` approval
 > gate: that gate is a **client-mediated tool-approval** the client can auto-approve or ignore by
 > configuration ([`Manager-Agent.md`](Manager-Agent.md) §autonomy, the `permissions`
-> `--auto-answer` category), and the agent did not "decide to ask" it. Earlier drafts of this
+> mandate category), and the agent did not "decide to ask" it. Earlier drafts of this
 > spec mapped `confirmation` onto `request_permission`; that conflation is **corrected** in
 > §"Fixture-Grounded Capability Registry & Validity (no substitution)". Pure approval-gate flows
 > continue to be modeled by `agentPermissionRequest` ([`Scenario-Format.md`](Scenario-Format.md))
@@ -972,7 +962,7 @@ this section corrects:
 
 1. It used the ACP `session/request_permission` **approval gate** as a stand-in for a
    `confirmation` question. `request_permission` is a **client-mediated tool-approval**
-   (auto-approvable or ignorable by config; the `permissions` `--auto-answer` category) — the
+   (auto-approvable or ignorable by config; the `permissions` mandate category) — the
    agent did **not** decide to ask it, so it is **not** an agent-initiated question and must
    never be used as a question stand-in.
 2. It **substituted and degraded** rather than declining: free-form/choice on a policy-gate
@@ -1264,11 +1254,11 @@ scenario file and mocks **only** the LLM API (the LLM API Proxy), while using th
 
 Two modes are run per scenario:
 
-- **(a) auto-answer OFF for the category** (`--auto-answer` excludes the question's category):
+- **(a) auto-answer OFF for the category** (the mandate's set excludes the question's category):
   the test executor **simulates the human's answer** via the human answer path (the inline-card
   submit → `Session::deliver` seam of §Human Fallback) and asserts the real agent unblocks and
   continues. The Manager is **not** consulted.
-- **(b) auto-answer ON for the category** (`--auto-answer` includes it): the test asserts the
+- **(b) auto-answer ON for the category** (the mandate's set includes it): the test asserts the
   **manager-prompt golden matches** AND the real agent continues after the Manager-composed
   answer lands.
 
@@ -1310,7 +1300,7 @@ answer (human path and Manager path with the M8 golden). See
 - [`Scenario-Format.md`](Scenario-Format.md) / [`Scenario-Format.status.md`](../docs/archive/milestone-status/Scenario-Format.md) — where `agentQuestion` is added.
 - [`Agent-Request-Fixtures.md`](Agent-Request-Fixtures.md) — the tool-definition fixture corpus + the M2 schema-drift check (`present_question_tools`/`extract_question_tool`/`TRACKED_QUESTION_TOOLS`) that is the **validation substrate** for the fixture-grounded capability registry (M9), keeping this spec's per-agent capability table honest.
 - [`Manager-Agent.md`](Manager-Agent.md), [`Session-Lifecycle.md`](Session-Lifecycle.md) — the Manager-reply behavior and the delivery path under test.
-- [`Configuration.md`](Configuration.md) — the `[manager] auto-answer` knob (CLI/env/TOML/REST surfaces, precedence, engine-derived default).
+- [`Configuration.md`](Configuration.md) — the `[manager] auto-answer` key (the mandate's category set: its trusted layers and its default).
 - [`WebUI-PRD.md`](WebUI-PRD.md), [`Agent-Activity-TUI-PRD.md`](Agent-Activity-TUI-PRD.md) — the inline blocking-question card and inbox-on-stop human fallback.
 - [`Notification-Routing.md`](Notification-Routing.md) — the `SessionAwaitingInput` → blocked-bucket / `WebUiInbox` inbox-on-stop path reused for stopped blocking questions.
 - [`Prevented-Halts-Metric.md`](Prevented-Halts-Metric.md) — the metric the integration tests assert.

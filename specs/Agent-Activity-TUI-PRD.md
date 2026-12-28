@@ -905,7 +905,7 @@ session's details and what the user opens from the column:
 A synchronous, blocking `agentQuestion` (the third-party agent asked the user
 a question through its own mechanism and **blocked its own turn** until
 answered — see [Agent-Question-Automation.md](Agent-Question-Automation.md)),
-whose category is **not** in the task's `--auto-answer` set, is a question
+whose category is **not** in the Manager's mandate, is a question
 row at the top of the column (AAT-AREQ9), labelled `Question ∙ agent
 stopped`, keyed off the proposed `SessionEvent::AgentQuestion` event. Its
 form offers, per the question kind, a selectable option list (single or

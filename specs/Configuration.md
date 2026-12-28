@@ -657,6 +657,15 @@ Configuration keys are therefore split into two classes:
     subsystems, never turn it on, and its `endpoint`, which would receive the
     installation token, is ignored (see
     [`[breakage-reports]`](#breakage-reports-section)).
+  - the Manager's mandate: `[manager] auto-answer` (its Manager categories; its
+    `safety-prompts` element keeps S6's layers) and `question_automation.mode`
+    (approval: pending) — honoured only from the `configured` tier, so neither an
+    untrusted layer nor the invoking user's input (`--auto-answer`,
+    `AH_AUTO_ANSWER`, `--config`) widens or narrows what the Manager may
+    decide; such a value is ignored and reported, and a configured layer that
+    cannot be read leaves the Manager deciding nothing (see
+    [`[manager]` Section](#manager-section) and
+    [Manager-Agent.md → The mandate and the consent rule](Manager-Agent.md#the-mandate-and-the-consent-rule)).
   - `[credentials.account-limits.fallback-exercise] device-class` and `ratio`
     — a raised exercise ratio means more unattended provider traffic from the
     operator's accounts, so a lower-trust layer may only set the class
@@ -2201,7 +2210,7 @@ overridden by a higher-precedence layer. A developer pin can constrain their own
 agents. The general merge engine and pins are the whole mechanism; Extensions
 have no reconciliation of their own. Per-task
 `--with`/`--without` (and their REST/per-role equivalents) apply **after** the
-config layers merge, exactly as `manager.auto-answer` resolves after merge.
+config layers merge, as the default of `manager.auto-answer` is applied after the merge.
 
 **Disabled state is configuration too.** An Extension's disabled/remediation state is
 also expressed as `extensions` fragment keys — `extensions.<name>.disabled = true` with
@@ -2285,19 +2294,22 @@ prompt = "Review $file for correctness bugs. Focus on: $focus."
 
 ### `[manager]` Section
 
-Configuration for the Manager Agent's autonomy surface. The one knob defined here today is
-`auto-answer`, the user-facing surface over the Manager's internal `ConsentBoundary`
-(`crates/ah-manager-agent/src/decision/boundary.rs`). See
-[Manager-Agent.md](Manager-Agent.md#manager-decision-making-and-autonomy) and
-[Agent-Question-Automation.md](Agent-Question-Automation.md#answering-policy-the---auto-answer-knob)
-for the behavioral spec.
+Configuration for the Manager Agent. Its autonomy is the Manager's **mandate**: part of the
+workspace configuration, whatever the session's operator or its launch setting
+(_Approved 2026-12-27 by ZK (Manager mandate)._;
+[Manager-Agent.md → FM-AREQ8](Manager-Agent.md#fm-areq8-drafted-and-automatic-answers-on-a-timeline)
+quotes the decision, and
+[The mandate and the consent rule](Manager-Agent.md#the-mandate-and-the-consent-rule)
+specifies it). Its configured policy is `auto-answer`, compiled into the Manager's internal
+`ConsentBoundary` (`crates/ah-manager-agent/src/decision/boundary.rs`); the behavioral spec
+is [Agent-Question-Automation.md](Agent-Question-Automation.md#answering-policy-the-mandates-category-set).
 
 ```toml
 [manager]
-auto-answer = ["questions", "permissions"]   # set of categories AH may answer automatically
+auto-answer = ["questions", "permissions"]   # the categories the Manager may act on without a person
 ```
 
-- `manager.auto-answer`: an **array of category strings** controlling which classes of
+- `manager.auto-answer`: an **array of category strings** naming which classes of
   interaction Agent Harbor answers automatically (via the Manager) instead of asking a human.
   The values (`questions`, `permissions`, `feedback`, `product-decisions`, `safety-prompts`,
   `continue`, and the shorthands `all` and `none`) are defined in
@@ -2305,51 +2317,41 @@ auto-answer = ["questions", "permissions"]   # set of categories AH may answer a
   and how the resolved set compiles into the `ConsentBoundary` in
   [§ Mapping onto `ConsentBoundary`](Agent-Question-Automation.md#mapping-onto-consentboundary).
 
-Flag / ENV / REST mapping:
+**Trusted layers only** (approval: pending). The key is read only from the layers whose
+`Scope::trust_tier` is `configured`: the system and user files (never the managed file,
+whose tier is the invoking user's), the database org, team, workspace and repository
+layers, and the workspace file at its enrolled revision
+([Security-critical keys and the monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor)).
+An `untrusted` layer's value (`repo`, `repo-user`, the workspace file at another revision)
+is ignored and reported, and so is the `invoking-user` tier's: `--auto-answer <comma-set>`,
+`AH_AUTO_ANSWER` and `--config` do not change the Manager's categories, and a launch that
+sets one prints a warning naming this key. The REST field `manager.autoAnswer` on
+`CreateTaskRequest` and `POST /api/v1/sessions` is accepted and its Manager categories are
+ignored. The trusted-only rule applies to the key's Manager categories; `safety-prompts`
+is not a Manager category, and its element of the key keeps S6's layers and its own surfaces
+([Agent-Safety-Prompts.md](Agent-Safety-Prompts.md#auto-accepting-safety-prompts)). On a
+multi-user server the key is read from the system file and the database layers of the
+session's workspace, never from a person's own layer. A layer that holds the key and cannot
+be read makes the mandate unreadable, and the Manager then decides nothing
+([Manager-Agent.md → The mandate and the consent rule](Manager-Agent.md#the-mandate-and-the-consent-rule)).
 
-- **Flag**: `--auto-answer <comma-set>` (e.g. `--auto-answer questions,permissions`). It is a
-  precedence-participating option, so it is declared as `Option<Vec<AutoAnswerCategory>>` with
-  **no clap `default_value`**; the default is applied after all layers merge (see below).
-- **ENV**: `AH_AUTO_ANSWER` (e.g. `AH_AUTO_ANSWER=all`).
-- **REST**: per-task `{ "manager": { "autoAnswer": ["questions", "permissions"] } }` on
-  `CreateTaskRequest` (serde default — omitting it falls through to the engine-derived default).
+**Default.** ☐ Open point (approval: pending): the decision of 2026-12-27 does not settle
+the value when no `configured` layer sets the key. Until it is settled the unset key is
+`none`, applied after the layers merge, as a session with no stored set was before: the
+Manager decides nothing on its own. Whether the Manager answers a particular question in
+the set is its judgement under its Behavior Files.
 
-☐ Not built. _Approved 2026-12-10 by ZK (q7: Manager auto-answer of async feedback; user default set)._ (ah-manager-questions q7, amending the 2026-12-09 Manager claim kinds ruling; the operator, 2026-12-10: "Yes, when opted in", option (b)):
-`manager.default-auto-answer` (same category values; user layer only; when unset it is `questions`,
-`permissions`, `feedback` and `continue`, that is `all` without `product-decisions`, and
-`safety-prompts` keeps its own rule; the operator, 2026-12-10) is the
-user's **default auto-answer set** for requests that name no session, such as a human-response
-wait's feedback request. A local server reads it from the user's configuration file; a multi-user
-server keeps it as the user's `manager_default_auto_answer` preference
-([REST-Service/API.md → User Preferences](REST-Service/API.md#user-preferences)). It never applies
-to a session: a session's consent is its own resolved `auto-answer`, and that wins whenever there is
-a session.
+`manager.default-auto-answer` is gone: a request that names no session is decided under
+the mandate of its task's workspace (approval: pending).
 
-**Precedence**: the standard chain — CLI flag > `AH_AUTO_ANSWER` env > repo-user > repo > user
+The set is **carried on every mode** of the task commands, but it is only _consulted_ where an
+agent can raise a blocking question: under the `agent-harbor` engine (the task path and the
+agentic `refine` campaigns) a Manager is available and answers on demand. The rigid provider
+fan-out generation (`ah spec new`, `ah research new`, `ah plan new`) is single-turn and cannot
+pause to ask. See
+[Agent-Question-Automation.md](Agent-Question-Automation.md#answering-policy-the-mandates-category-set).
 
-> system.
-
-**Engine-derived default** (applied after the layers merge, after the execution engine is
-resolved — never a clap default):
-
-- engine ∈ {`agent-harbor`, `manager-harness`} → default **`all`**.
-- engine = `native` → default **`none`**.
-
-Because `ah task` / `ah implement` / `ah plan` / `ah research` default their execution engine to
-`agent-harbor` (see [CLI.md](CLI.md)), those commands default to `auto-answer = all`; the direct
-agent launchers (`ah agent start`, `ah <agent>`) default to `native` and therefore `none`.
-
-The resolved boundary is **carried on every mode** of these commands, but it is only
-_consulted_ where an agent can actually raise a blocking question. Under the `agent-harbor`
-engine (the task path and the agentic `refine` campaigns) a Manager is available and answers on
-demand — its context is assembled the first time a question arises and `auto-answer` decides
-whether to answer or escalate. The rigid provider fan-out generation (`ah spec new`,
-`ah research new`, `ah plan new`) is single-turn and cannot pause to ask, so the carried
-boundary is latent there — never consulted, but retained so a later hand-off to a
-Manager-supervised session honours it. See
-[Agent-Question-Automation.md](Agent-Question-Automation.md#answering-policy-the---auto-answer-knob).
-
-The `manager.auto-answer` knob is the **hard capability gate**; the Manager's autonomy **curve**
+The `manager.auto-answer` key is the **hard capability gate**; the Manager's autonomy **curve**
 (the timing bias in [Manager-Agent.md](Manager-Agent.md#autonomy-bias)) is an orthogonal
 refinement that may still defer an enabled category early.
 
@@ -2366,7 +2368,8 @@ auto-answer-timing = "cache-deadline"   # elapsed (default) | cache-deadline | e
 - **ENV**: `AH_AUTO_ANSWER_TIMING`.
 - **REST**: `manager.autoAnswerTiming` on `CreateTaskRequest`.
 
-**Precedence**: the standard chain, as for `auto-answer`. The default, `elapsed`, is applied
+**Precedence**: the standard chain. Timing is not part of the mandate: it decides when an
+item is evaluated, not what the Manager may decide. The default, `elapsed`, is applied
 after the layers merge. An invalid value in any layer is an error naming that layer, even when a
 higher layer overrides it. The modes, the fire margin and what the Manager may do at the
 deadline are specified in
