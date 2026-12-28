@@ -56,6 +56,15 @@ The `/permissions/{reqId}` route only records the decision in the session's log 
 nothing, so it would approve silently without effect. A sandbox privilege gate or an egress gate has its
 own routes (`/sessions/{id}/sudo-approvals/...`, `/domain-approvals/...`) and is not an inbox item.
 
+- ☐ Not implemented. _Approved 2026-12-27 by the principles council (q-20261225T024409-627735)._ An `async_feedback` item that names no session (its id is
+  `feedback:<requestId>`;
+  [Inbox-Prioritization.md → How the server serves it](../Inbox-Prioritization.md#how-the-server-serves-it))
+  is answered on its task's route, with the same body:
+  `POST /api/v1/tasks/{taskId}/feedback/{requestId}/respond`, `{taskId}` being the item's `taskId`.
+  An item that names neither a session nor a task is refused. Under a Manager's token that route asks
+  for `feedback` in the default auto-answer set of the task's creator
+  ([API.md → User Preferences](../REST-Service/API.md)), since there is no session to consent
+  (as built; the text on Manager mandates, whose approval is pending, replaces this with the mandate of the task's workspace).
 - `{sessionId}` is the item's session and `{requestId}` the request the item's agent parked
   under (the item's `requestId`). An item that names none cannot be answered or approved by the
   command and is refused, as is an unknown item id.

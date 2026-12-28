@@ -1497,7 +1497,9 @@ no server behaviour of its own:
 
 - `ah inbox answer <ITEM> <TEXT>` answers the question behind a `blocked_question` (or
   `async_feedback`) item:
-  `POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond`;
+  `POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond`
+  (☐ not implemented, _approved 2026-12-27 by the principles council (q-20261225T024409-627735):_ for an `async_feedback` item that names no session,
+  `POST /api/v1/tasks/{taskId}/feedback/{requestId}/respond`; see [CLI/inbox.md](CLI/inbox.md));
 - `ah inbox approve <ITEM>` allows the permission gate behind a `permission_gate` item:
   `POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond` with `{"response": {"confirm": true}}`
   (the gate is a held question; `/permissions/{reqId}` only logs and releases nothing, see

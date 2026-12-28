@@ -8336,8 +8336,8 @@ request acts on, on `POST /api/v1/sessions/{id}/prompt`, `POST
 `POST /api/v1/tasks/{id}/feedback/{fid}/respond` and `POST
 /api/v1/sessions/{id}/permissions/{reqId}`, `POST
 /api/v1/sessions/{id}/sudo-approvals/{rid}/decision` and `POST
-/api/v1/sessions/{id}/domain-approvals/{rid}/decision` (`ah inbox answer` uses the session feedback respond route and
-`ah inbox approve` the same route with `confirm`: a request that is a held permission gate needs
+/api/v1/sessions/{id}/domain-approvals/{rid}/decision` (`ah inbox answer` uses the session feedback respond route,
+or the task's for a request that names no session (☐ not implemented), and `ah inbox approve` the session's with `confirm`: a request that is a held permission gate needs
 `permissions`, a question `questions`):
 
 - the claimed session must be a Manager session (its execution contract's launch
@@ -8408,7 +8408,9 @@ that returns a secret or a credential (credentials, vault, LLM proxy tokens, enr
 and bootstrap tokens) or a session's content (files, diffs, logs, recording, LLM traffic,
 shares). `ah inbox answer` and `ah inbox approve` (FM-AREQ54, approved 2026-11-26) add no route: both use
 `POST /sessions/{id}/feedback/{request}/respond`, which is on the allowlist with its consent check
-(`permissions` when the request is a held permission gate, else `questions`). An approval request's decision routes stay
+(`permissions` when the request is a held permission gate, else `questions`). For a request that names no
+session (☐ not implemented; _approved 2026-12-27 by the principles council (q-20261225T024409-627735)_), `ah inbox answer` uses `POST /tasks/{id}/feedback/{fid}/respond`, which is on the allowlist too and
+needs `feedback` in the default auto-answer set of the task's creator (as built; the text on Manager mandates, whose approval is pending, replaces this with the mandate of the task's workspace). An approval request's decision routes stay
 refused to a Manager token (the operator decides them). A token without the claim (the installer's own, an
 API key, a session capability token, the WebUI) is unchanged. General scoped JWTs, for any
 credential, stay the later issue
