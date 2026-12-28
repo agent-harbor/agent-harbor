@@ -1,0 +1,47 @@
+#+TITLE: A killed session-supervision test leaves its runner service running
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: agent-harbor =agents= of late December 2026, Linux, a shared build host
+  :area: =crates/ah-cli/tests/common/supervised_daemon_world.rs= (=Units=), =scripts/run-test-suite.sh=, =scripts/cleanup-test-processes.sh=
+  :END:
+
+* Observed
+
+  After several =ah-cli= test runs, these were still alive on the host:
+
+  - Two user services =ah-runner-<session id>-1.service=, four and seven hours
+    old. Each held =ah agent record= and an =llm-api-proxy=. Their state was in
+    =/tmp/ahrr…=, the directory prefix of =session_supervision_daemon_loss.rs=
+    and =session_supervision_runner_reports_daemon_loss.rs=.
+  - 23 detached =ah= processes from the same test builds, up to 18 hours old:
+    no terminal, the user's systemd as parent, each in a =tmux-spawn-….scope=.
+    Each held about 170 MB. In a sample of six, each had about 80 threads and
+    used 2 to 4 % of a CPU. Which tests started them is not known.
+
+  All of them ended on =SIGTERM= or =systemctl --user stop=.
+
+* Expected
+
+  Whatever a test starts ends with the test, also when the test process is
+  killed, by a time limit for example.
+
+* Evidence
+
+  =Units= stops the services in its =Drop=. A killed process runs no =Drop=,
+  and the =/tmp/ahrr…= directories were still there. How these test processes
+  ended was not recorded.
+
+* Suggested direction
+
+  - Give the runner services of a test a name or a slice of the test suite's,
+    and let the suite's clean-up stop them.
+  - Find the tests that start =ah= inside tmux and leave it running.
+  - Prove both with a test process that is killed.
+
+* Related
+
+  - =issues/2026-11-05-leaked-test-daemons-poll-host-zfs-and-melt-the-host.org=
+  - =issues/2026-11-06-recorder-terminal-input-e2e-launches-leave-daemons-the-test-daemon-guard-reports.org=
