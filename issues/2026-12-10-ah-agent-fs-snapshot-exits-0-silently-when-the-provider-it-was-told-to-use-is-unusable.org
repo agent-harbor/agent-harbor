@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: provisional
+  :status: open
   :recorded: 2026-12-10
   :observed_in: agent-harbor @ 70a2eb2cae
   :area: =crates/ah-cli/src/agent/fs.rs= (=AgentHarborFsCommands::snapshot=, =should_suppress_snapshot_hook_error=, =is_expected_provider_unavailable_error=)
@@ -61,7 +61,11 @@
 
 * Confirmation
 
-  Not yet confirmed.
+  "Confirmed 2026-12-28 on 0.6.25-dev with btrfs: no output, exit 0; the reason
+  appears only with RUST_LOG=debug." (A btrfs + cow-overlay dogfooding run of =ah agent fs snapshot=
+  inside a session.)
+
+  What was expected before that run:
 
   In a Git checkout on ext4: =ah agent fs snapshot --fs-snapshots zfs; echo $?=
   prints nothing and =0=. Expected: a non-zero exit and an error naming ZFS's

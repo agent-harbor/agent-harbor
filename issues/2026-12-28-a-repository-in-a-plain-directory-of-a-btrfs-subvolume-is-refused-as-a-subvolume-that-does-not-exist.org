@@ -1,0 +1,54 @@
+#+TITLE: A repository in a plain directory of a Btrfs subvolume is refused as a subvolume that does not exist
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: agent-harbor 0.6.25-dev (channel release)
+  :area: =crates/ah-fs-snapshots/src/btrfs.rs= (=prepare_writable_workspace=), =crates/ah-fs-snapshots-daemon/src/operations.rs= (=handle_btrfs_clone=)
+  :severity: medium
+  :source: a btrfs + cow-overlay dogfooding run
+  :END:
+
+* Observed
+
+  The repository directory exists, on Btrfs, inside the subvolume =test_subvol=.
+  The launch ends with exit 1 after 1 min 50 s:
+
+  #+begin_example
+  Provider 'btrfs' failed to prepare cow-overlay working-copy mode: Provider error: Btrfs daemon clone failed:
+  Daemon error: Btrfs subvolume <mount>/test_subvol/btrfs-cow does not exist.
+  Use --fs-snapshots=auto only if falling back to another provider is acceptable
+  #+end_example
+
+  No fallback took place, which is correct. A repository at the root of its own
+  subvolume works.
+
+* Expected
+
+  =specs/CLI-FS-Snapshot-Provider-Selection.md= § Error semantics asks for
+  actionable errors for missing subvolumes. Whether a repository below a
+  subvolume root must work is not specified for Btrfs. Proposed: support it by
+  cloning the enclosing subvolume, as the overview describes for a ZFS ancestor
+  dataset.
+
+* Evidence
+
+  Versions: =ah 0.6.25-dev (channel release)=, daemon =0.6.25-dev= (same store
+  path), a NixOS host with btrfs, 2026-12-28. Snapshot daemon: the test daemon for
+  =~/.cache/agent-harbor/btrfs_mount=, started 2026-12-09 from a cargo build;
+  it was selected with =AH_FS_SNAPSHOTS_DAEMON_SOCKET=. Its version was not read.
+
+  Run b. =prepare_writable_workspace= passes the repository path to
+  =clone_btrfs= as if it were a subvolume. =detect_capabilities= gives the path a
+  positive score when =btrfs subvolume show= fails, so nothing earlier objects.
+
+* Suggested direction
+
+  Clone the enclosing subvolume and bind the matching subdirectory; or say that
+  the path is not a subvolume root and name the enclosing one. The hint to use
+  =auto= is unsafe on a host whose home is on ZFS.
+
+* Related
+
+  None found in =agent-harbor/issues=.
