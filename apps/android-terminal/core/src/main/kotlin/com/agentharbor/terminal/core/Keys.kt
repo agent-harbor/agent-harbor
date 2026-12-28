@@ -51,8 +51,8 @@ class EndpointKeys(
     private val sealer: Sealer,
     private val platform: PlatformKeys,
     private val random: SecureRandom = SecureRandom(),
-    /** A signer from a 32-byte seed: the sealed-file path's Ed25519. */
-    private val fromSeed: (ByteArray) -> DeviceSigner = JcaDeviceSigner::fromSeed,
+    /** A signer from a 32-byte seed: the sealed-file path's Ed25519, the same on every phone. */
+    private val fromSeed: (ByteArray) -> DeviceSigner = BcEd25519Signer::fromSeed,
 ) {
     /** The endpoint's signer, making the key at first start. */
     fun load(): DeviceSigner {

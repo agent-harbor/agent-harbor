@@ -1,0 +1,36 @@
+#+TITLE: The Android terminal build verifies only one of its dependencies
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-24
+  :observed_in: =apps/android-terminal=, while pinning its first library dependency (Bouncy Castle)
+  :area: =apps/android-terminal/gradle/verification-metadata.xml=
+  :END:
+
+* Observed
+
+  - The terminal app builds from Maven Central, Google's Maven and the Gradle
+    Plugin Portal: the Android Gradle plugin, the Kotlin plugin and standard
+    library, the Android build tools, and Bouncy Castle.
+  - Only Bouncy Castle is verified. =verification-metadata.xml= pins its jar
+    and POM by SHA-256, and trusts every other group by a regex, as the build
+    did before the file existed.
+  - So a changed plugin or library from those repositories would be used
+    without any check. The Nix dev shell pins Gradle and the SDK, but not
+    what Gradle downloads.
+
+* Expected
+
+  - Every artifact the build downloads is pinned: by SHA-256, or by a trusted
+    PGP key per group. The trust-everything-else rule is removed, so an
+    unpinned artifact fails the build.
+
+* Notes
+
+  - Gradle writes the full file with
+    =gradle --write-verification-metadata sha256,pgp help :app:assembleDebug :core:test=.
+    Its output is only as trustworthy as that download, so the keys and
+    hashes it records have to be checked before they are committed, as
+    =THIRD-PARTY.md= records for Bouncy Castle.
+  - That is a heavy run, which belongs in the build queue, not a light step.

@@ -8,6 +8,8 @@ An always-on voice endpoint for an old Android phone
   given by URL and the signature on its requests, the VAD, the rolling buffer
   and the excerpt behind a spotter interface), in plain Kotlin,
   with JVM unit tests: `nix develop -c gradle :core:test`.
+- Third-party code the app ships, with its pinned hashes and licences:
+  `THIRD-PARTY.md` (the hashes are enforced by `gradle/verification-metadata.xml`).
 - `app/`: the Android layer that applies them: the Device Owner admin, the
   persistent Home activity in Lock Task, the boot receiver (it only launches
   Home) and the microphone foreground service. Build: `nix develop -c gradle
