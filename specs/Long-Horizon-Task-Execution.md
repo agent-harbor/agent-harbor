@@ -65,7 +65,8 @@ The Rust layer provides these primitives through the REST API and persists them 
 > because it would run a tenant's orchestration on the hosted server. Local
 > deployments still accept it — `ah task`'s loop-driver request and
 > `ah plan refine`'s effective engine still select it — and removing it
-> there is a separate decision. The rest of this section describes that engine
+> there is a separate decision. To a hosted server, `ah task` and `ah plan new`
+> send `manager-harness` instead (☐; [CLI/task.md](CLI/task.md#ah-task)). The rest of this section describes that engine
 > as built.
 
 The TypeScript layer is **higher-level execution logic** that orchestrates agent sessions using the Agent Harbor platform. It can be modified freely for each task:
