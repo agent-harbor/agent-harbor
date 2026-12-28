@@ -622,6 +622,16 @@ Agent Harbor session recordings (`events.ahr`, `recording.ahr`, `<session_id>.ah
      - If `magic == "AHRE"`, verifies `version == 1` and opens the inner `AV\x01` ciphertext with `K_ahr_dek` and `aad = "AH/chat-history/ahr-v1|{session_id}"`, returning the original `AHRC` Brotli block stream.
      - If `magic == "AHRC"` (or an empty stream), transparently returns the bytes as-is so legacy unencrypted `.ahr` recordings continue to replay without migration friction.
 
+☐ **Sealed as it is written (`AHRE` version 2).** The steps above seal a finished stream. In version 2 the recorder seals each `AHRC` block as a segment of its own before it writes it, so the file never holds a plain block:
+
+- The header carries the magic, the version `2`, a random 128-bit file id and a random 256-bit data key made for this one file, wrapped by `K_ahr_dek`, or by the history's recipient key where the recorder can't hold a key that opens it ([Lockable history key](#lockable-history-key)), with the session and the file id as the wrapping's associated data.
+- Each segment is a length and an `AV\x01` blob (XChaCha20-Poly1305) with its own random 192-bit nonce, never derived from the index. Its associated data is `AH/chat-history/ahr-v2`, the session, the file id, the segment's index and whether it is the last one.
+- A reader takes segments in order for as long as they authenticate, and stops at the first that doesn't. When the last segment it accepted isn't marked as the last one, it reports the recording as incomplete: after a crash that authenticated prefix is the content. Bytes after a segment marked as the last one are an error, and an incomplete recording is never shown as complete.
+- After a crash, a recorder that can open the file's data key first cuts the file back to the authenticated prefix. One that can't starts a new file.
+- Readers of version 1 and of plain `AHRC` files stay.
+
+A test cuts a sealed recording in the middle of a segment and checks that the reader returns the authenticated prefix and reports it as incomplete, and that swapped, repeated or dropped segments and a segment from another file are refused. _Design choice, 2026-12-27._
+
 ### 3.3 SQLite Relational Schema (Unified Coding + Chat Store)
 
 All tables live in the local SQLite database (`ah-local-db`), using non-sensitive routing columns (`session_kind`, `provider`, `profile_name`, `account_email`, `origin_kind`, `task_id`) for fast filtering while keeping all titles, prompts, responses, and turn metadata inside `zstd`+AEAD blobs:
