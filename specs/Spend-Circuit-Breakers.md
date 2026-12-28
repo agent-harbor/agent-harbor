@@ -636,7 +636,11 @@ _approval: pending_ for the rest:
 5. **Fail closed, on its own scope.** While a level's file is broken, work of
    that level's scope, and no other, is treated as at a reached ceiling: a new
    task is created and waits, and new sub-sessions, asks and prompts are
-   refused. The refusal is `503 spend_policy_unreadable` and names the level and
+   refused.
+   _Approved 2026-12-27 by operator (feedback q-20261226T094137-54a4ce and
+   q-20261224T140944-6fe33a)._ _Approved 2026-12-28 by policy (routine Design,
+   under the operator's ruling of 2026-12-21):_
+   The refusal is `503 spend_policy_unreadable` and names the level and
    the key or line, but no value and no path on the server's disk. To a proxy it
    is an answer, not an absent server: the turn in progress finishes, and the
    next one is refused. A broken repository file thus stops work in that
