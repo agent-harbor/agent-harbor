@@ -3936,6 +3936,13 @@ time without reinstalling. A machine that never ran onboarding has the setting
 off, so nothing starts and nothing enrolls until the user launches the app or
 an `ah` command.
 
+On NixOS, the per-user service's `PATH` **MUST** let the daemon find `git` and
+`ssh`, and **MUST** include the user's and the system's profile directories.
+The daemon starts these tools by name, and the sessions it launches and the
+successor of a hand-over inherit its `PATH`
+([Live-Upgrades.md § OD-18](Live-Upgrades.md#od-18-the-path-part-of-the-daemon-identity)).
+A service manager's minimal default `PATH` does not meet this.
+
 An installer that registers the service records who owns it in the unit's or
 LaunchAgent's environment, as `AH_STARTUP_SERVICE_MANAGER=<installer>` (the Nix
 modules use `home-manager`, `nixos` and `nix-darwin`). `ah server autostart`

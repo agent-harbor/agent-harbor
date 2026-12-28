@@ -1,0 +1,52 @@
+#+TITLE: The daemon PATH fix for NixOS leaves three gaps: the Home Manager and nix-darwin units, the setuid wrappers, and a test that relies on the build sandbox
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: agent-harbor agents, review of the NixOS per-user daemon PATH fix
+  :area: =nix/home-manager-module.nix=, =nix/darwin-modules/ah-user-daemon.nix=, =nix/nixos-modules/ah-user-daemon.nix=, =tests/ah-user-daemon-path-eval-test.nix=
+  :severity: low
+  :source: code review
+  :END:
+
+* Observed
+
+  The NixOS module's per-user daemon service now gets a =PATH= with the user's
+  and the system's profiles, =git= and =openssh=. Three related gaps remain:
+
+  1. The Home Manager unit (=nix/home-manager-module.nix=) sets no =PATH= for
+     the service; only its activation command gets the profile =PATH=. The
+     nix-darwin agent (=nix/darwin-modules/ah-user-daemon.nix=) sets none
+     either, and launchd's default (=/usr/bin:/bin:/usr/sbin:/sbin=) has no
+     =/etc/profiles/per-user= and no =/run/current-system/sw=. On both, the
+     daemon can miss =git= and =ssh= the way it did on NixOS.
+  2. =/run/wrappers/bin= is not on the NixOS service's =PATH=. The daemon runs
+     =fusermount -uz= by name (=crates/agentharborfs/src/modes/fuse.rs=), which
+     now finds the non-setuid copy in =/run/current-system/sw/bin= and fails
+     with a permission error instead of "not found". This is no regression;
+     the enrollment daemon's module already puts =/run/wrappers= first.
+  3. =tests/ah-user-daemon-path-eval-test.nix= checks that =git= and =ssh= are
+     found on the service's =PATH=. On a builder with =sandbox = false=,
+     =/run/current-system/sw/bin= exists, so the test can pass with =pkgs.git=
+     removed. It also does not check that the profiles come first.
+
+* Expected
+
+  Every installer's service can find =git= and =ssh=; the setuid wrappers win
+  over non-setuid copies; the eval test fails without =pkgs.git= on any builder.
+
+* Suggested direction
+
+  1. Give the Home Manager and nix-darwin services a =PATH= with the user's
+     profiles, =git= and =ssh=, then widen the requirement in
+     =specs/Packaging.md= from NixOS to every installer.
+  2. Put =/run/wrappers= first in the NixOS service's =path=, as
+     =nix/nixos-modules/ah-enrollment-daemon.nix= does.
+  3. Make the test inspect the =path= entries the module declares rather than
+     look the tools up on the build host, and assert their order.
+
+* Related
+
+  - =specs/Packaging.md= (the service =PATH= requirement, now NixOS only)
+  - =specs/Live-Upgrades.md= § OD-18 (the =PATH= part of the daemon identity)
