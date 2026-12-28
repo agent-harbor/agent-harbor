@@ -1059,7 +1059,10 @@ whole value of an attribute of an element of the top-level document
 image is read by the host from the `<img>` or `<canvas>` the script names
 (`image_selector`; a script cannot pass an image), and one it cannot read
 (missing, not loaded, cross-origin) goes to the person
-(`image_not_on_page`). The probes run in an isolated world, so no page
+(`image_not_on_page`). The host sends the provider only the image of a
+challenge widget that it recognizes itself, read from that widget's own frame
+and origin, together with the site's host and no path (☐ planned). An image in
+any other element goes to the person (`challenge_not_recognized`). _Design choice, 2026-12-23._ The probes run in an isolated world, so no page
 script, the run's own `browser.evaluate` included, can replace the DOM
 methods they call; the DOM itself is shared, so they bind the request to
 what the page holds, not to who put it there. A token is bound to its site
