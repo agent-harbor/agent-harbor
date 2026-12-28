@@ -154,6 +154,8 @@ pub fn outside_references(
     checkout: &Path,
 ) -> Vec<OutsideReference> {
     let mut found = Vec::new();
+    // Kept apart while `check` holds `found`.
+    let mut set_variables = Vec::new();
     let mut inputs: Vec<PathBuf> = Vec::new();
     let mut check = |stage: Option<&str>, kind: &'static str, written: &str, expand: bool| {
         let (path, resolved_to_nothing) = match resolve(written, recipe_root, expand) {
@@ -201,7 +203,7 @@ pub fn outside_references(
         for secret in &stage.secrets {
             if let Some(variable) = &secret.host_env {
                 if std::env::var_os(variable).is_some() {
-                    found.push(reference(name, "secret host_env", variable, None));
+                    set_variables.push(reference(name, "secret host_env", variable, None));
                 }
             }
             if let Some(file) = &secret.host_file {
@@ -229,6 +231,7 @@ pub fn outside_references(
             );
         }
     }
+    found.extend(set_variables);
     for (link, target) in escaping_links(checkout, recipe_root, &inputs) {
         let written = link.strip_prefix(checkout).unwrap_or(&link).display().to_string();
         found.push(reference(None, "link", &written, Some(target)));

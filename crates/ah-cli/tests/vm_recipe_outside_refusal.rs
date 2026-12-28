@@ -50,7 +50,9 @@ fn layout() -> Layout {
     let base = std::fs::canonicalize(tmp.path()).unwrap();
     let checkout = base.join("checkout");
     let outside = base.join("outside");
-    for dir in [".ah", "stages", "helpers/sub", "work"] {
+    // `.hg` marks the checkout, so it is this folder wherever the
+    // temporary directory lies; `a_recipe_outside_any_checkout_*` drops it.
+    for dir in [".hg", ".ah", "stages", "helpers/sub", "work"] {
         std::fs::create_dir_all(checkout.join(dir)).unwrap();
     }
     std::fs::create_dir_all(&outside).unwrap();
@@ -338,6 +340,28 @@ fn a_tracked_outside_link_is_refused_only_inside_a_build_input() {
         !error.contains("docs/away"),
         "only links in build inputs: {error}"
     );
+}
+
+// Without a checkout the recipe root is the root. Falsifying mutation: let
+// `checkout_root` fall back to `/` (or the filesystem root of the recipe).
+#[test]
+#[serial_test::serial(env)]
+fn a_recipe_outside_any_checkout_is_bounded_by_its_recipe_root() {
+    let _env = env_snapshot::EnvSnapshot::take();
+    let l = layout();
+    isolate(&l);
+    std::fs::remove_dir(l.checkout.join(".hg")).unwrap();
+    let marked = l
+        .checkout
+        .ancestors()
+        .find(|dir| [".git", ".hg", ".jj"].iter().any(|vcs| dir.join(vcs).exists()));
+    assert!(
+        marked.is_none(),
+        "not run here: the temporary folder lies in {marked:?}"
+    );
+    write_recipe(&l, &host_file("../outside/secret"), "");
+    let mock = Arc::new(MockOrchestrator::new());
+    assert_refused("no checkout", &build(&l, mock.clone()), &mock);
 }
 
 // Falsifying mutation: make the gate skip `host_env` secrets.

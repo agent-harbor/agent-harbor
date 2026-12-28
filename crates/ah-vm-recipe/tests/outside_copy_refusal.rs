@@ -50,6 +50,8 @@ fn layout() -> Layout {
     let tmp = tempfile::tempdir().unwrap();
     let base = std::fs::canonicalize(tmp.path()).unwrap();
     let (root, outside) = (base.join("checkout"), base.join("outside"));
+    // `.hg` marks the checkout wherever the temporary directory lies.
+    std::fs::create_dir_all(root.join(".hg")).unwrap();
     std::fs::create_dir_all(root.join("stages")).unwrap();
     std::fs::create_dir_all(root.join("helpers/sub")).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
