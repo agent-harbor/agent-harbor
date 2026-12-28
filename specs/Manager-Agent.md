@@ -1361,6 +1361,10 @@ routes)._); no secret-bearing read, no terminal, no stop or delete. General scop
 JWTs for any credential stay the later issue
 (`issues/2026-11-26-scoped-jwts-an-optional-scope-claim-enforced-deny-by-default.org`); the
 configured sandbox profile (B39) is what keeps other processes from reading the token.
+The ACP gateway (`acp.enabled`), which applies none of these checks, serves no Manager credential: a token
+that carries the claim is refused there (`401` at the connection upgrade when it comes in the `Authorization`
+header, an authentication-required error when it comes in the gateway's `authenticate` request), unless the
+gateway is set to anonymous, where it reads no credential. A Manager acts through the REST API.
 
 **Which sessions are Manager sessions.** A Manager session is one the server recorded as created by the launch it
 admitted for the launch caller `manager`: the session has its own execution contract of that caller, written before
