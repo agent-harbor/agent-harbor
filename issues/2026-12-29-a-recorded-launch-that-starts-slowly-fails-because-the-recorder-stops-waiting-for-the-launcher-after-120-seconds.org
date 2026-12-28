@@ -1,0 +1,51 @@
+#+TITLE: a recorded launch that starts slowly fails: the recorder stops waiting for the launcher after 120 seconds
+
+* Issue
+  :PROPERTIES:
+  :status: open (seen about seven times in eleven minutes; cause from reading the code, not reproduced)
+  :recorded: 2026-12-29
+  :observed_in: Linux, a workstation at a load of 300 to 470 after a restart; the code named below read at 3836549406
+  :area: crates/ah-recorder/src/gate_link.rs (serve, LINK_WAIT), crates/ah-cli/src/agent/sudo.rs (RecorderGateLink::taken)
+  :spec: specs/Sandboxing/Sudo-Broker.md (§ "Approval transport", "The launcher's channel")
+  :severity: medium (the agent does not start; starting it again works once the machine is less busy)
+  :END:
+
+* Observed
+
+  About seven recorded launches, started together on a very busy machine, ended
+  before their agent started:
+
+  #+begin_example
+  Error: the recorder's gate link could not be taken before the agent starts
+  (specs/Sandboxing/Sudo-Broker.md § Approval transport): taking the gate link
+  this launch was handed: Connection refused (os error 111)
+  #+end_example
+
+  At least three of them had waited about 106 seconds for the development
+  environment first.
+
+* Expected
+
+  A slow start is only slow: the launcher gets its link however long the start
+  takes. When a link really cannot be had, the message says what to do (start
+  the launch again), not only which section of the spec applies.
+
+* Cause (from reading)
+
+  =gate_link::serve= starts a thread that gives up =LINK_WAIT= (120 seconds)
+  after the socket was made. The clock starts before the launcher's process
+  exists: the same loop also waits for the PTY child to be spawned. After 120
+  seconds the thread returns and drops the listener without a log line, so a
+  launcher that connects later gets "Connection refused" and, as the spec
+  demands, does not start its agent.
+
+  Not checked: how much of the 120 seconds passed before the child was spawned
+  and how much before the launcher's =main= ran.
+
+* Direction for a fix
+
+  Tie the wait to the launcher instead of a clock: keep the socket open while the
+  PTY child lives, and close it when the child has ended or the link is taken. Who
+  is admitted does not change. A test with a shortened wait and a launcher that
+  connects after it fails today. The recorder should also log that it stopped
+  waiting.
