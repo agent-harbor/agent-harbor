@@ -127,8 +127,11 @@ profile's publisher held, not under a person's.
   `untrusted-layer` refusal above). **Always** writes the profile's own layer, and
   the screen reports the effective result, saying so when another contributor would
   drop the entry. A child's list must be a subset of the **entries its parent was
-  issued** (same capability, scope within, limits no looser); the child's grants are
-  issued again for the child's session, not inherited.
+  issued** (same capability, scope within, limits no looser). An entry without
+  `max_requests` is issued again for the child's session, not inherited. An entry
+  with `max_requests` is issued to a child only as the part of the remaining number
+  that its parent hands over, because the number belongs to one decision and one
+  session ([Negotiated-Access-Standard.md → What `max_requests` counts](Negotiated-Access-Standard.md#what-max_requests-counts)).
 - **Revision.** The list is part of the published revision, sorted by `capability`
   (unique), with each `scope` sorted by the RFC 8785 form of its entries. An unset
   field is omitted, so existing revisions keep their ids, and `[]` is published as
