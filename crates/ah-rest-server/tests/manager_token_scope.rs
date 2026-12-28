@@ -746,3 +746,138 @@ fn the_allowed_reads_do_not_return_a_launch_credential() {
         f.finish();
     });
 }
+
+/// `send`, with the `Authorization` header given whole.
+async fn send_with_authorization(
+    hub: &Hub,
+    authorization: &str,
+    method: &Method,
+    path: &str,
+) -> (u16, String) {
+    let request = hub
+        .client
+        .request(method.clone(), hub.url(path))
+        .header(reqwest::header::AUTHORIZATION, authorization)
+        .timeout(Duration::from_secs(8));
+    let Ok(response) = request.send().await else {
+        return (0, "no answer within 8s".to_string());
+    };
+    let status = response.status().as_u16();
+    (status, response.text().await.unwrap_or_default())
+}
+
+/// A Manager's credential keeps the Manager's limits however its scheme word
+/// is spelled, on a single-user hub with REST authentication and on a
+/// multi-tenant hub. After `Bearer `, `bearer ` or `BEARER ` it is read as
+/// the Manager's: refused with the rule's `403` on a route outside the
+/// allowlist, admitted on a read inside it. After a doubled scheme word, or
+/// two spaces, it is refused `401` on both. The installer's own credential after `bearer `
+/// reaches the same route outside the allowlist (the control).
+///
+/// Mutation: read the Manager claim only after the exact `Bearer ` while the
+/// validators take the scheme word in any case, and the lower-case rows reach
+/// the route outside the allowlist (red); let either tenant path validate the
+/// credential after every leading `Bearer `, and that path's doubled rows are
+/// not refused `401` (red).
+///
+/// @tag ah-rest-server
+/// @tag security
+/// @tag integration
+#[test]
+fn a_manager_credential_keeps_the_managers_limits_in_every_spelling_of_its_scheme() {
+    run_large("manager-scope-scheme-spelling", || async {
+        let mut f = Findings::default();
+        let hubs = [
+            (
+                "single-user",
+                HubSpec {
+                    single_user_jwt: true,
+                    ..HubSpec::new(Shape::SingleUser)
+                },
+                manager_hub::default_org(),
+                ah_rest_server::manager_consent::LOCAL_OWNER_SUBJECT.to_string(),
+            ),
+            (
+                "multi-tenant",
+                HubSpec::new(Shape::MultiTenant),
+                ORG_A,
+                format!("installer-of-{ORG_A}"),
+            ),
+        ];
+        for (label, spec, org, subject) in hubs {
+            let hub = Hub::start(spec).await;
+            hub.start_conversation(org, "a question for the Manager").await;
+            let sessions = hub.manager_sessions_within(org, 1, DUE).await;
+            let manager = sessions.first().expect("a Manager session")["id"]
+                .as_str()
+                .expect("an id")
+                .to_string();
+            let token = mint_manager_jwt_with(
+                &config(),
+                &subject,
+                &TenantContext::new(TenantId::new(org).expect("a tenant id")),
+                &manager,
+                Duration::from_secs(600),
+            )
+            .expect("mint the Manager's credential");
+            let (task, session) = worker_of(&hub, org).await;
+            let outside = format!("/sessions/{session}/shares");
+            let inside = format!("/tasks/{task}");
+            assert!(
+                !manager_token_may_call(&Method::GET, &format!("/api/v1{outside}")),
+                "vacuity: GET {outside} is outside the allowlist"
+            );
+            assert!(
+                manager_token_may_call(&Method::GET, &format!("/api/v1{inside}")),
+                "vacuity: GET {inside} is inside the allowlist"
+            );
+            for scheme in ["Bearer ", "bearer ", "BEARER "] {
+                let authorization = format!("{scheme}{token}");
+                let (status, body) =
+                    send_with_authorization(&hub, &authorization, &Method::GET, &outside).await;
+                f.check(refused_by_the_rule(status, &body), || {
+                    format!(
+                        "{label}: a Manager credential after {scheme:?} reached GET {outside} \
+                         outside the allowlist ({status}): {body}"
+                    )
+                });
+                let (status, body) =
+                    send_with_authorization(&hub, &authorization, &Method::GET, &inside).await;
+                f.check((200..300).contains(&status), || {
+                    format!(
+                        "{label}: a Manager credential after {scheme:?} was refused GET {inside} \
+                         inside the allowlist ({status}): {body}"
+                    )
+                });
+            }
+            for scheme in [
+                "Bearer Bearer ",
+                "bearer Bearer ",
+                "Bearer bearer ",
+                "Bearer  ",
+            ] {
+                let authorization = format!("{scheme}{token}");
+                for path in [&outside, &inside] {
+                    let (status, body) =
+                        send_with_authorization(&hub, &authorization, &Method::GET, path).await;
+                    f.check(status == 401, || {
+                        format!(
+                            "{label}: a Manager credential after {scheme:?} was not refused 401 \
+                             on GET {path} ({status}): {body}"
+                        )
+                    });
+                }
+            }
+            let installer = format!("bearer {}", bearer(org));
+            let (status, body) =
+                send_with_authorization(&hub, &installer, &Method::GET, &outside).await;
+            f.check((200..300).contains(&status), || {
+                format!(
+                    "control, {label}: the installer's credential after \"bearer \" did not \
+                     reach GET {outside} ({status}): {body}"
+                )
+            });
+        }
+        f.finish();
+    });
+}
