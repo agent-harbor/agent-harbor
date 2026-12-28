@@ -2,7 +2,7 @@
 
 ## WebUI — Product Requirements and UI Specification
 
-<!-- cspell:words underutilization PLCS cardless lightbox Autoplay -->
+<!-- cspell:words underutilization PLCS cardless lightbox Autoplay Unpair -->
 
 ### Product Summary
 
@@ -3208,6 +3208,9 @@ when the request came over HTTPS; nginx on 443 is coming
 - _The client address._ The password throttle and the sign-in log
   (WSIGN-AREQ6) key on that client address, so browsers behind one proxy do
   not share a throttle bucket, and a client cannot choose its bucket.
+  _Proposed 2026-12-25, pending approval:_ it is also the "source address" by
+  which the pairings that wait on a hub are limited
+  ([Voice-Apps.md](Voice-Apps.md#pairing-and-signed-requests)).
 - The proxy configuration this expects is nginx's
   `proxy_set_header X-Forwarded-Proto $scheme;` and
   `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`
@@ -4072,6 +4075,41 @@ them, on hover, on a drag or on a double click.
 _WCALL-AREQ9, WCALL-AREQ10 and WCALL-AREQ8's additions: approved 2026-11-30 by ZK
 (call-surfaces q4); ux-home@agent-upgrades agreed 2026-11-30, with changes. ux-home's changes:
 approved 2026-11-30 by ZK (call-surfaces q5)._
+
+### WCALL-AREQ11: Voice endpoints are paired and managed in Settings `[status:proposed]`
+
+☐ _Proposed (2026-12-25, pending approval):_ Settings → **Voice endpoints**, a tab of its own next
+to Calls, is the trusted-device screen of
+[Voice-Apps.md → Pairing and signed requests](Voice-Apps.md#pairing-and-signed-requests), step 4.
+It is shown only where the hub serves the endpoint routes (a self-hosted hub, never a hosted one).
+It has a button and two lists:
+
+- **Add a device** shows the hub link a device needs before it pairs
+  ([Voice-Apps.md → Pairing and signed requests](Voice-Apps.md#pairing-and-signed-requests), "The
+  hub's certificate"; `GET /api/v1/voice/endpoints/hub-link`), as text to copy: one link per address
+  the hub's certificate names, and the person picks the one the device can reach. With one address
+  there is no choice. With none, it says that the hub needs https first.
+
+- **Waiting to pair.** Each pairing the hub has waiting
+  (`GET /api/v1/voice/endpoints/pairings`), with its device name, what its surface has (screen,
+  microphone, speaker) and the minutes left before it expires. The list is read again every 5 s
+  while the tab is open, so a device that has just asked appears without a reload. Each row has a
+  field for the **6-digit code** the device shows or reads out, a **room** field that suggests the
+  rooms already used, **Pair**, and **Cancel** (`DELETE …/pairings/{pairingId}`). The screen never
+  shows a code: the hub does not return one, and the person reads it from the device.
+  - A matching code pairs the device (`POST …/pairings/{pairingId}/confirm`); it leaves the first
+    list and appears in the second.
+  - A wrong code says so and that three wrong codes cancel the pairing; the third says the pairing
+    was cancelled and that the device must ask again.
+  - A pairing that expired or was cancelled meanwhile says that the device must ask again, and
+    leaves the list.
+- **Paired endpoints.** The registry (`GET /api/v1/voice/endpoints`): device name, room, surface,
+  when it was paired and when it was last seen. The room can be changed in place
+  (`PATCH …/endpoints/{endpointId}`). **Unpair** (`DELETE …/endpoints/{endpointId}`) asks first,
+  since the device stops working at once and must be paired again to come back.
+
+Every control works by keyboard (WCALL-AREQ10). An empty first list says to give the device the link
+from **Add a device**, then to start pairing on it.
 
 ### Real-Time Behavior
 

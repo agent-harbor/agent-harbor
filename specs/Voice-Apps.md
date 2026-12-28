@@ -499,7 +499,11 @@ The steps of pairing, and how an endpoint's requests are signed afterwards:
 2. **It asks the hub.** It sends its device name, its public key, its [surface](#voice-endpoints)
    and a random 32-byte nonce. The hub answers with a pairing id, a nonce of its own and an expiry
    5 minutes later. At most 5 pairings from one source address wait on a hub at once; a sixth is
-   refused, as is a key that is already paired.
+   refused. _Proposed 2026-12-25, pending approval:_ the endpoint reaches the hub only as "The hub's
+   certificate" below says, and it signs this request too, with the key it sends. A key that is
+   already paired is answered with its endpoint id, so an endpoint that missed its confirmation
+   goes on as paired. A signature that does not verify is refused in the same way for a paired key
+   and an unknown one, so nobody learns from a public key whether it is paired.
 3. **Both show the code.** The endpoint and the hub derive the same 6-digit code: an HMAC-SHA256
    keyed with the label `AH/voice-endpoint/pairing/code/v1` over the device key, both nonces and
    the pairing id, reduced to 6 decimal digits. The endpoint shows it, or reads it out through its speaker.
@@ -515,6 +519,63 @@ The steps of pairing, and how an endpoint's requests are signed afterwards:
    the path and query, the timestamp, the nonce and the SHA-256 of the body. The hub refuses a
    request from an unknown key or one that was unpaired, with a timestamp more than 60 s from its
    clock, or with a nonce it has seen in that window. A WebSocket is signed at its upgrade.
+
+**The id that signs is the id in the path.** _Proposed 2026-12-25, pending approval._ The request
+of step 2, which has no id yet, signs as the key it sends: its `X-AH-Endpoint` carries that public
+key in base64url, the same value as the `publicKey` in its body, and any other value is
+`bad_signature`. A start is never `not_paired`: the hub holds nothing under a new key, and a new
+device must still be able to start. An endpoint asks about its pairing
+(step 5) as the pairing id, before and after it is confirmed. Every other request it signs as its
+endpoint id, which it learns from that answer.
+
+**The hub's certificate.** _Proposed 2026-12-25, pending approval._ Every endpoint knows how to
+recognise its hub before its first request, so no other server can answer in the hub's place. The
+code of step 3 proves the endpoint to the hub, never the hub to the endpoint, so the code a person
+types is only as safe as this check: an endpoint that accepted another server would pair through it.
+
+- **The hub link.** An endpoint is given its hub as one string: the hub's `https` address and a
+  mark that says how to verify it. "Add a device" on a trusted device shows the link as text to
+  copy. The mark is one of two:
+  - `https://<host>[:<port>]#fp=<sha256>` for a hub with a CA of its own. The fingerprint is that
+    CA's SHA-256 SPKI fingerprint, as in the `ah login` token
+    ([One-Click Cloud Launchers → Mode 2](One-Click-Cloud-Launchers.md#mode-2-raw-ip-or-tailnet-hostname-with-internal-ca-tls_mode--internal-ca)),
+    written as exactly 64 lower-case hex digits. The endpoint verifies every connection as
+    `ah login` verifies a pinned token: against that CA alone, for the address it was given,
+    whatever its system trusts. The CA is trusted by its key, so its own dates are not checked. The
+    certificate the hub serves is checked for its address and its dates, also when it is itself the
+    pinned one. A hub never replaces its own CA while the CA's files exist.
+  - `https://<host>[:<port>]#public` for a hub with a publicly trusted certificate. `<host>` is a
+    DNS name, and the certificate must be valid for exactly that name. The endpoint verifies it
+    against a list of public roots built into the endpoint itself, never against the device's own
+    store, so a root installed on the device does not count. An endpoint without such a list
+    accepts only `#fp=` links, and says so when it is given a `#public` one.
+- **Anything else is refused** before the first request: no mark, both marks, a fingerprint in any
+  other form, `#public` with an IP address, or any other text after `#`. The endpoint says what is
+  missing. There is no trust on first use.
+- An endpoint reaches no hub over plain `http`, except one on its own loopback address. Only that
+  link has no mark: `http://<loopback address>[:<port>]`.
+
+**Why a signed request was refused.** _Proposed 2026-12-25, pending approval._ The `401` names one
+of five reasons, as a `code` the endpoint can read. The hub checks in this order and answers the
+first that fails:
+
+| `code`          | When                                                                                                                                                                                                                                            | What the endpoint does                                 |
+| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| `malformed`     | a signature header is missing or cannot be read                                                                                                                                                                                                 | keeps its endpoint id, shows the refusal, tries again  |
+| `stale`         | the timestamp is more than 60 s from the hub's clock                                                                                                                                                                                            | the same                                               |
+| `not_paired`    | the hub holds no pairing or endpoint with the id that signed: it was never paired, it was unpaired, or the hub forgot a waiting one; never for the start of step 2                                                                              | pairs again, with the same key; the only code for this |
+| `bad_signature` | the signature does not verify with the pinned key, or the id that signed is not the one in the path (checked before `not_paired`); for the start of step 2, the id is not the `publicKey` in its body, or the signature does not verify with it | keeps its endpoint id, shows the refusal, tries again  |
+| `replayed`      | the nonce was seen in the window                                                                                                                                                                                                                | the same                                               |
+
+- **What a stranger learns.** `malformed`, `stale` and an id that is not the path's are answered
+  before the hub looks anything up. `not_paired` is the same answer for every id the hub does not
+  hold, and never says whether it once did. So a caller without the key learns only whether an id it
+  already has is paired now. It cannot search for one: the hub draws each id at random (122 bits)
+  and gives it only to the endpoint and to signed-in users. Only the request of step 2 names a key,
+  and it is refused the same way for a paired key and an unknown one, so a device's public key
+  finds nothing here either.
+- **Not a refusal.** A hub that cannot read its registry, or the key pinned in it, answers `500`,
+  never `not_paired`, so a fault on the hub does not make its endpoints pair again.
 
 **Unpairing** from a trusted device deletes the pinned key at once: the hub closes the endpoint's
 open connections and refuses its next request. The entry in `voice-endpoints.toml` stays, so a
@@ -757,6 +818,18 @@ mute_level_db = -20
 | `local_speaker.device`           | none; `duck` and `local` need it                                  | the endpoint's own audio outputs, offered at pairing                                                                                                                                                 |
 | `duck.ramp_db`, `duck.ramp_secs` | 15 dB over 1.5 s                                                  | fixed                                                                                                                                                                                                |
 | `duck.mute_level_db`             | −20 dB                                                            | fixed; used only with `method = "mute"`                                                                                                                                                              |
+
+**A phone terminal's screen settings** are the hub's own, the same for all its terminals, and are not
+in this file: `screen_off_secs` (default 15) and `stay_on` (default `false`: a phone on its charger
+does not stay lit) under `[voice.terminals]` in the hub's configuration
+([Phone PWA → The Terminal App](Phone-PWA.md#the-terminal-app-android)). The hub sends both in the
+answer to the endpoint's signed `GET /api/v1/voice/endpoints/{endpointId}/config`, as
+`"terminals": { "screen_off_secs", "stay_on" }`, beside the endpoint's entry. `configVersion` covers
+them too. So a terminal reads them at start and whenever a heartbeat's `configVersion` differs from
+the one it holds, and applies them at once. Until it has read them it uses the defaults. An endpoint
+that is not a phone ignores them. Any endpoint ignores a field of this answer that it does not know,
+outside the entry, so a hub and its endpoints need not be updated together.
+_Proposed 2026-12-25, pending approval._
 
 `receiver` and `tv` each hold `control`, the device's network-control protocol, and `host`. A key
 the endpoint cannot honour (`takeover = ["cec"]` with no CEC adapter, `duck` with no
