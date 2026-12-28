@@ -1025,8 +1025,9 @@
 
 *** Deliverables
     - [X] **org→cell directory** as real HA infrastructure: own HA strategy,
-      heavily cached reads, safe-when-unavailable (serve last-known routing;
-      fail closed only for moves), versioned org-move records; holds routing +
+      heavily cached reads, safe-when-unavailable (the edge serves last-known
+      routing; only moves fail closed there; the lease a cell's servers will need
+      is not part of this milestone), versioned org-move records; holds routing +
       identity-discovery metadata ONLY, never tenant execution state.
       Implemented as `OrgCellDirectory` over `org_cell_routes` /
       `org_cell_route_history` / `org_cell_route_cache` in
@@ -1099,7 +1100,7 @@
       file: crates/ah-local-db/tests/durable_execution_m9.rs
       impl: org_routed_to_home_cell in crates/ah-local-db/tests/durable_execution_m9.rs
     - test_name: directory_unavailable_serves_last_known_routing
-      description: with the org→cell directory down, existing orgs keep routing on cached last-known data; only org-move operations fail closed.
+      description: with the org→cell directory down, existing orgs keep routing on cached last-known data; only org-move operations fail closed. The test covers routing through the directory, not whether a cell's server may serve the org.
       status: passing
       file: crates/ah-local-db/tests/durable_execution_m9.rs
       impl: directory_unavailable_serves_last_known_routing in crates/ah-local-db/tests/durable_execution_m9.rs

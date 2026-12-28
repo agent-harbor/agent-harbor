@@ -1843,10 +1843,18 @@ simultaneous cross-region writes for the same org. The progression is:
 
 The **org→cell directory** is then real infrastructure with its own
 requirements: its own HA strategy, heavily **cached reads**, **safe behavior
-when unavailable** (serve last-known routing, fail closed only for moves),
+when unavailable** (the edge serves last-known routing and only moves fail
+closed there; the cell behind it decides for itself, see below),
 and **versioned org-move records**. It holds **routing + identity-discovery
 metadata only** — never tenant execution state — so a directory incident can
-misroute at worst, never corrupt session/lease/billing data. Routing metadata
+misroute or make orgs unavailable at worst, never corrupt session/lease/billing
+data. ☐ Not yet built: once cells are in use, last-known routing is not enough to
+serve an org:
+a server in a cell serves an org only while it holds a short lease from the
+directory for the org's current routing epoch. Without one it refuses with a
+retryable error, so an org that has moved is never served from its old cell. The
+price is that a directory outage longer than the lease stops the orgs.
+_Design choice, 2026-12-27._ Routing metadata
 is still keyed by org: it reveals which orgs exist, where they live and which
 moves are in flight. So the cell-local `org_cell_routes`,
 `org_cell_route_cache` and `org_cell_route_history` take the forced tenant
