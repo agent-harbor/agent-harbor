@@ -1362,8 +1362,16 @@ audit sink is **unreachable** (network partition, storage outage, checkpoint sig
 down), the grant **fails closed** — new grant/relay/connector/tool-invoke actions that
 would emit a security-audit record are **blocked** with a typed
 `security_audit_unavailable` error rather than proceeding without an evidence record.
-A short bounded local durable buffer MAY absorb a transient blip, but once it is
-exhausted or its bound is exceeded the session blocks rather than dropping evidence.
+A protected action is authorized (☐ planned) only once the sink has acknowledged a
+sequenced **intent** record for it; the action's outcome is appended under the same id
+afterwards. A short bounded local durable buffer MAY hold **outcome** and revocation records
+through a transient blip. It never authorizes an intent, because a record that exists only
+there has no server-assigned sequence number, so its loss leaves no detectable gap.
+Once the buffer is exhausted or its bound is exceeded, the session blocks rather than
+dropping evidence. A revocation takes effect when it is decided and never waits for the
+sink; its record waits in the same buffer, which keeps room for it. After a restart,
+the buffer is sent first; an intent that still has no outcome is then recorded as
+"outcome unknown". _Design choice, 2026-12-23._
 Trusted local sessions (no third-party grant) MAY continue with a
 `SecurityAuditDegraded` marker, since AHR remains their observability record; a
 third-party grant MUST NOT.
