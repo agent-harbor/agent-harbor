@@ -2298,8 +2298,8 @@ DESCRIPTION
            the link in the same browser or enters the code on the requesting page, and confirms
            the signed-in page. A human check pauses for you (--step-up-timeout-seconds); Agent
            Harbor never solves one. --attempts (1-3, default 2) bounds the resends;
-           --window-seconds (60-900, default 300) each login's window. --sign-in-url names another
-           https origin. The session stays in the profile; its metadata records the authenticated
+           --window-seconds (60-900, default 300) each login's window. --sign-in-url is being removed
+           (☐ planned). The session stays in the profile; its metadata records the authenticated
            origin. Never prints the address, the link, the code or a cookie; --json prints the
            report (account, outcome, shape, nonce, senderDomain, attempts, stepUps, channel).
 ```

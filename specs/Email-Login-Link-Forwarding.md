@@ -2957,10 +2957,11 @@ imap-read` (the verified `ImapLoginLinkInbox`, scoped to the account's address),
   pending verification is refused (`channel-refused`). An Apple Mail store the process may not
   read is refused with `full-disk-access-missing`.
 - **The sign-in site**: `https://claude.ai` (sign-in page `/login`, signed-in page `/new`).
-  `--sign-in-url <URL>` names another `https` origin, which becomes the only origin the window
-  loads and the only one a mailed link may be on. Loopback is refused there: a loopback mock is a
-  library-level `ClaudeSignInSite::hermetic`, which only tests construct. No test contacts
-  claude.ai.
+  It comes from the provider definition in the binary, and the CLI takes no other: `--sign-in-url`
+  is removed (☐ planned). It is the only origin the window loads and the only one a mailed link may
+  be on. A second real sign-in origin of a provider is added to that definition. Only a test names
+  another site, through the library-level `ClaudeSignInSite::hermetic`, with a loopback mock, a
+  synthetic mailbox and a synthetic account. No test contacts claude.ai. _Design choice, 2026-12-23._
 
 ### Window
 
