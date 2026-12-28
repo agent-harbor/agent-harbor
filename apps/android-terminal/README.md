@@ -9,6 +9,7 @@ An always-on voice endpoint for an old Android phone
 - `app/`: the Android layer that applies them: the Device Owner admin, the
   persistent Home activity in Lock Task, the boot receiver (it only launches
   Home) and the microphone foreground service. Build: `nix develop -c gradle
-:app:assembleDebug` (on high-mem-server).
+:app:assembleDebug`.
 
-Builds go to high-mem-server under its heavy-build lock.
+Gradle and the Android build tools need a lot of memory: run these builds on a
+machine with room for them, not on a small workstation or a shared CI host.

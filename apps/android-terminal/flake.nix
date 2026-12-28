@@ -3,8 +3,9 @@
 #
 # The development shell of the Android terminal app (apps/android-terminal):
 # a JDK, Gradle and the Android SDK (platform 34, build-tools 34.0.0) for the
-# `core` module's JVM tests and the `app` module. Builds run on high-mem-server under the host's
-# heavy-build lock, never on a shared CI host without it.
+# `core` module's JVM tests and the `app` module. The builds need a lot of
+# memory: run them on a machine with room for them, never on a shared CI host
+# without its heavy-build lock.
 {
   description = "Agent Harbor Android terminal app";
 
