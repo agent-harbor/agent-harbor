@@ -15,6 +15,13 @@ pub const INTERVAL_SECS: u64 = 30;
 
 /// The most `powerLog` samples a beat carries: one a minute for 24 h.
 pub const MAX_POWER_LOG: usize = 24 * 60;
+/// At most this many notes in a beat.
+pub const MAX_NOTES: usize = 32;
+/// A note's `key` is at most this many bytes of UTF-8.
+pub const MAX_NOTE_KEY_BYTES: usize = 64;
+/// A note's `reason`, `cannotListen` and `lastSpotterHit` are at most this
+/// many bytes of UTF-8.
+pub const MAX_TEXT_BYTES: usize = 512;
 
 /// `POST /api/v1/voice/endpoints/{endpointId}/heartbeat`.
 pub fn path(endpoint_id: &str) -> String {
@@ -130,12 +137,56 @@ impl Heartbeat {
     }
 
     /// Whether the hub accepts the beat beyond its shape: a `powerLog` of at
-    /// most [`MAX_POWER_LOG`] samples.
+    /// most [`MAX_POWER_LOG`] samples, at most [`MAX_NOTES`] notes, and texts
+    /// within [`MAX_NOTE_KEY_BYTES`] and [`MAX_TEXT_BYTES`].
     pub fn check(&self) -> Result<(), String> {
         if self.power_log.len() > MAX_POWER_LOG {
             return Err(format!("powerLog holds at most {MAX_POWER_LOG} samples"));
         }
+        if self.notes.len() > MAX_NOTES {
+            return Err(format!("notes holds at most {MAX_NOTES} notes"));
+        }
+        if self.notes.iter().any(|n| n.key.len() > MAX_NOTE_KEY_BYTES) {
+            return Err(format!(
+                "a note's key is at most {MAX_NOTE_KEY_BYTES} bytes"
+            ));
+        }
+        let mut texts = self
+            .notes
+            .iter()
+            .map(|n| n.reason.as_str())
+            .chain(self.cannot_listen.as_deref())
+            .chain(self.last_spotter_hit.as_deref());
+        if texts.any(|t| t.len() > MAX_TEXT_BYTES) {
+            return Err(format!(
+                "reason, cannotListen and lastSpotterHit are at most {MAX_TEXT_BYTES} bytes"
+            ));
+        }
         Ok(())
+    }
+
+    /// Shorten the endpoint's own texts to what [`Self::check`] accepts:
+    /// the first [`MAX_NOTES`] notes, each text cut at a character boundary.
+    pub fn bound_texts(&mut self) {
+        self.notes.truncate(MAX_NOTES);
+        for n in &mut self.notes {
+            cut_to(&mut n.key, MAX_NOTE_KEY_BYTES);
+            cut_to(&mut n.reason, MAX_TEXT_BYTES);
+        }
+        for t in [&mut self.cannot_listen, &mut self.last_spotter_hit].into_iter().flatten() {
+            cut_to(t, MAX_TEXT_BYTES);
+        }
+    }
+}
+
+/// Cut `s` to at most `max` bytes, at a character boundary.
+fn cut_to(s: &mut String, max: usize) {
+    if s.len() > max {
+        let mut end = max;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
     }
 }
 
@@ -281,5 +332,38 @@ mod tests {
         assert_eq!(level_percentiles(&mut one), Some((-30.0, -30.0)));
         let mut levels: Vec<f32> = (1..=100).rev().map(|i| -(i as f32)).collect();
         assert_eq!(level_percentiles(&mut levels), Some((-51.0, -6.0)));
+    }
+
+    #[test]
+    fn notes_and_texts_are_bounded_and_an_endpoint_cuts_its_own_to_fit() {
+        let note = |key: &str, reason: &str| RegistryNote {
+            key: key.into(),
+            reason: reason.into(),
+        };
+        let mut beat = Heartbeat::new(1, ListeningState::Off, 0);
+        beat.notes = vec![note("takeover.cec", "no adapter"); MAX_NOTES];
+        beat.cannot_listen = Some("é".repeat(MAX_TEXT_BYTES / 2));
+        assert_eq!(beat.check(), Ok(()), "at the bounds");
+        let over: [fn(&mut Heartbeat); 5] = [
+            |b| b.notes.push(b.notes[0].clone()),
+            |b| b.notes[3].key = "k".repeat(MAX_NOTE_KEY_BYTES + 1),
+            |b| b.notes[3].reason = "r".repeat(MAX_TEXT_BYTES + 1),
+            |b| b.cannot_listen = Some("é".repeat(MAX_TEXT_BYTES / 2) + "x"),
+            |b| b.last_spotter_hit = Some("t".repeat(MAX_TEXT_BYTES + 1)),
+        ];
+        for (i, make_over) in over.iter().enumerate() {
+            let mut b = beat.clone();
+            make_over(&mut b);
+            assert!(b.check().is_err(), "case {i} is over a bound");
+            b.bound_texts();
+            assert_eq!(b.check(), Ok(()), "case {i}, cut to fit");
+        }
+        // A two-byte character at the cut is dropped whole.
+        let mut b = beat.clone();
+        b.cannot_listen = Some(format!("x{}", "é".repeat(MAX_TEXT_BYTES / 2)));
+        b.bound_texts();
+        let cut = b.cannot_listen.unwrap();
+        assert_eq!(cut.len(), MAX_TEXT_BYTES - 1);
+        assert!(cut.starts_with('x') && cut[1..].chars().all(|c| c == 'é'));
     }
 }

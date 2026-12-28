@@ -30,7 +30,7 @@ use ah_voice_board::vad::EnergyVad;
 use ah_voice_endpoint::config::{
     ConfigAnswer, EchoCancel, EndpointEntry, Listening, Takeover, answer_version,
 };
-use ah_voice_endpoint::heartbeat::{Heartbeat, HeartbeatAck, ListeningState};
+use ah_voice_endpoint::heartbeat::{Heartbeat, HeartbeatAck, ListeningState, MAX_TEXT_BYTES};
 use ah_voice_endpoint::segment::{ChunkPlace, MAX_CHUNK_SAMPLES, samples_to_ms};
 
 const RATE: usize = 16_000;
@@ -410,4 +410,21 @@ fn the_same_fixture_gives_the_same_segments_every_run() {
         .map(|(s, a, b)| (s, samples_to_ms(a), samples_to_ms(b)))
         .collect();
     assert_eq!(spans, vec![(0, 100, 1960), (1, 1960, 8160)]);
+}
+
+#[test]
+fn a_long_capture_error_is_cut_to_what_the_hub_accepts() {
+    let mut s = service(vad_forward(), true, HalfDuplex::default());
+    s.set_capture_failure(Some(format!("arecord: {}", "x".repeat(4 * MAX_TEXT_BYTES))));
+    let beat = s.beat_body();
+    assert_eq!(beat.check(), Ok(()));
+    let said = beat.cannot_listen.expect("the failure is reported");
+    assert_eq!(said.len(), MAX_TEXT_BYTES);
+    assert!(said.starts_with("arecord: x"));
+    // Negative control: a short one is sent as it is.
+    s.set_capture_failure(Some("arecord: no such device".into()));
+    assert_eq!(
+        s.beat_body().cannot_listen.as_deref(),
+        Some("arecord: no such device")
+    );
 }

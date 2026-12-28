@@ -48,6 +48,10 @@ fn routes() -> Vec<(Method, String)> {
         (Method::GET, ENDPOINTS_PATH.to_string()),
         (Method::PATCH, format!("{ENDPOINTS_PATH}/ep-1")),
         (Method::DELETE, format!("{ENDPOINTS_PATH}/ep-1")),
+        // A paired endpoint's own routes, exempt from user authentication.
+        (Method::POST, format!("{ENDPOINTS_PATH}/ep-1/heartbeat")),
+        (Method::POST, format!("{ENDPOINTS_PATH}/ep-1/segments")),
+        (Method::GET, format!("{ENDPOINTS_PATH}/ep-1/config")),
     ]
 }
 

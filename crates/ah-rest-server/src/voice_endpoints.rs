@@ -19,10 +19,10 @@
 //! - **`voice-endpoints.toml`** gets the endpoint's entry when it is paired
 //!   ([`write_endpoint_entry`]); unpairing leaves it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use ah_vault_crypto::sign::ProvenanceVerifier;
 use ah_voice_endpoint::code::{code_matches, pairing_code};
@@ -58,6 +58,12 @@ pub const MAX_WRONG_CODES: u8 = 3;
 pub const MAX_NAME_CHARS: usize = 64;
 /// Nonces remembered per endpoint within the clock window.
 const NONCES_PER_ENDPOINT: usize = 1024;
+/// How many unpaired endpoint ids are remembered, so that a request verified
+/// just before its endpoint was unpaired puts nothing back.
+const FORGOTTEN_KEPT: usize = 256;
+/// How often held audio is dropped by the hub's clock, also for endpoints
+/// that fell silent.
+const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The voice-endpoint config file's name in the user's configuration
 /// directory (Voice-Apps.md § Endpoint configuration).
@@ -217,7 +223,13 @@ pub struct VoiceEndpoints {
     /// Each paired endpoint's latest heartbeat and VAD-forward ring, in
     /// memory only (Voice-Apps.md § Health, § "Endpoints too slow for a
     /// spotter").
-    live: Mutex<HashMap<String, LiveEndpoint>>,
+    live: Arc<Mutex<HashMap<String, LiveEndpoint>>>,
+    /// The endpoints unpaired last, newest last; taken after `live`.
+    forgotten: Mutex<VecDeque<String>>,
+    /// Drops held audio 30 s after it arrived, by the hub's clock; started
+    /// with the first ring, and ended when this is dropped.
+    sweeper: OnceLock<()>,
+    sweep_every: std::time::Duration,
     /// Scans VAD-forward chunks. Until VA-P1 picks the hub's spotter this is
     /// [`StubSpotter`], which never hits outside a test.
     spotter: Arc<dyn Spotter>,
@@ -243,7 +255,10 @@ impl Default for VoiceEndpoints {
             pairings: Mutex::new(HashMap::new()),
             nonces: Mutex::new(NonceWindow::new(NONCES_PER_ENDPOINT)),
             config_dir: None,
-            live: Mutex::new(HashMap::new()),
+            live: Arc::new(Mutex::new(HashMap::new())),
+            forgotten: Mutex::new(VecDeque::new()),
+            sweeper: OnceLock::new(),
+            sweep_every: SWEEP_EVERY,
             spotter: Arc::new(StubSpotter::default()),
             excerpts: Arc::new(DiscardExcerpts::default()),
             triggers: Arc::new(NoTriggers),
@@ -438,41 +453,115 @@ impl VoiceEndpoints {
         self.nonces_lock().check_and_record(signer, &request.headers.nonce, at, now)
     }
 
-    /// Forget an unpaired endpoint: its nonces, its beat and its ring.
+    /// Forget an unpaired endpoint: its nonces, its beat and its ring. A
+    /// request of it that was verified before and arrives after puts
+    /// nothing back.
     pub fn forget(&self, endpoint_id: &str) {
         self.nonces_lock().forget(endpoint_id);
-        if let Some(mut live) = self.live_lock().remove(endpoint_id) {
-            live.ring.clear();
+        let mut live = self.live_lock();
+        if let Some(mut l) = live.remove(endpoint_id) {
+            l.ring.clear();
         }
+        let mut forgotten = self.forgotten_lock();
+        if forgotten.len() >= FORGOTTEN_KEPT {
+            forgotten.pop_front();
+        }
+        forgotten.push_back(endpoint_id.to_string());
     }
 
     fn live_lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, LiveEndpoint>> {
         self.live.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Record an endpoint's beat. A beat that says it is not listening
-    /// clears its ring (the rolling buffer is cleared when listening stops).
-    pub fn record_heartbeat(&self, endpoint_id: &str, beat: Heartbeat, now: DateTime<Utc>) {
+    /// Taken after [`Self::live_lock`] where both are held.
+    fn forgotten_lock(&self) -> std::sync::MutexGuard<'_, VecDeque<String>> {
+        self.forgotten.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The endpoint's live state, unless it was just unpaired.
+    fn live_entry<'a>(
+        &self,
+        live: &'a mut HashMap<String, LiveEndpoint>,
+        endpoint_id: &str,
+    ) -> Option<&'a mut LiveEndpoint> {
+        if self.forgotten_lock().iter().any(|id| id == endpoint_id) {
+            return None;
+        }
+        Some(live.entry(endpoint_id.to_string()).or_default())
+    }
+
+    /// Drop held audio by the hub's clock every [`SWEEP_EVERY`], on a thread
+    /// of its own that ends once the hub's state is gone.
+    fn start_sweeper(&self) {
+        self.sweeper.get_or_init(|| {
+            let live: Weak<Mutex<HashMap<String, LiveEndpoint>>> = Arc::downgrade(&self.live);
+            let every = self.sweep_every;
+            let started =
+                std::thread::Builder::new().name("voice-ring-sweep".into()).spawn(move || {
+                    loop {
+                        std::thread::sleep(every);
+                        let Some(live) = live.upgrade() else {
+                            return;
+                        };
+                        let now = Utc::now();
+                        for l in live.lock().unwrap_or_else(|p| p.into_inner()).values_mut() {
+                            l.ring.expire(now);
+                        }
+                    }
+                });
+            if let Err(e) = started {
+                tracing::warn!(
+                    error = %e,
+                    "could not start the voice ring sweeper; rings expire on their next chunk only"
+                );
+            }
+        });
+    }
+
+    /// Sweep every `every` in place of [`SWEEP_EVERY`] (tests).
+    pub fn with_sweep_every(mut self, every: std::time::Duration) -> Self {
+        self.sweep_every = every;
+        self
+    }
+
+    /// Record an endpoint's beat; `false` when the endpoint was just
+    /// unpaired. A beat that says it is not listening clears its ring (the
+    /// rolling buffer is cleared when listening stops).
+    pub fn record_heartbeat(&self, endpoint_id: &str, beat: Heartbeat, now: DateTime<Utc>) -> bool {
         let mut live = self.live_lock();
-        let entry = live.entry(endpoint_id.to_string()).or_default();
+        let Some(entry) = self.live_entry(&mut live, endpoint_id) else {
+            return false;
+        };
         if beat.listening == ListeningState::Off {
             entry.ring.clear();
             entry.cutter.clear();
         }
         entry.heartbeat = Some((now, beat));
+        true
     }
 
-    /// Add a VAD-forward chunk to the endpoint's ring.
+    /// Add a VAD-forward chunk, received at `now`, to the endpoint's ring;
+    /// `Ok(false)` drops it, because the endpoint was just unpaired.
     pub fn push_chunk(
         &self,
         endpoint_id: &str,
         place: &ChunkPlace,
         samples: Vec<i16>,
         triggers: &[ListenTrigger],
-    ) -> Result<(), RingRefusal> {
+        now: DateTime<Utc>,
+    ) -> Result<bool, RingRefusal> {
+        self.start_sweeper();
         let mut live = self.live_lock();
-        let l = live.entry(endpoint_id.to_string()).or_default();
-        let chunk = l.ring.push(place, samples)?;
+        let Some(l) = self.live_entry(&mut live, endpoint_id) else {
+            return Ok(false);
+        };
+        let clears = l.ring.clears();
+        let chunk = l.ring.push(place, samples, now)?;
+        if l.ring.clears() != clears {
+            // The endpoint's clock went back: the watched segment's times no
+            // longer apply.
+            l.cutter.clear();
+        }
         // The stub's scan is a lookup. A real spotter (VA-P1) moves off the
         // request path, onto a worker fed from the ring.
         let hits = self.spotter.scan(endpoint_id, &chunk, triggers);
@@ -483,7 +572,7 @@ impl VoiceEndpoints {
         for e in excerpts {
             self.excerpts.excerpt(e);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Replace the trigger source (tests, and the runtime handler when it
@@ -674,8 +763,17 @@ mod tests {
             start: now() + Duration::seconds(secs),
             last,
         };
+        // The hub's clock: a second after each chunk starts.
+        let at = |secs: i64| now() + Duration::seconds(secs);
         // Segment 0, no hit: nothing leaves the ring.
-        hub.push_chunk("ep-1", &place(0, 0, 0, true), vec![1; 16_000], &listed).unwrap();
+        hub.push_chunk(
+            "ep-1",
+            &place(0, 0, 0, true),
+            vec![1; 16_000],
+            &listed,
+            at(1),
+        )
+        .unwrap();
         // Segment 1, a scripted hit at 3.5 s: one excerpt, the whole segment.
         stub.script(
             "ep-1",
@@ -685,13 +783,26 @@ mod tests {
                 score: 0.8,
             },
         );
-        hub.push_chunk("ep-1", &place(1, 0, 3, false), vec![2; 16_000], &listed)
-            .unwrap();
+        hub.push_chunk(
+            "ep-1",
+            &place(1, 0, 3, false),
+            vec![2; 16_000],
+            &listed,
+            at(4),
+        )
+        .unwrap();
         assert!(
             sink.0.lock().unwrap().is_empty(),
             "the segment is still open"
         );
-        hub.push_chunk("ep-1", &place(1, 1, 4, true), vec![3; 8_000], &listed).unwrap();
+        hub.push_chunk(
+            "ep-1",
+            &place(1, 1, 4, true),
+            vec![3; 8_000],
+            &listed,
+            at(5),
+        )
+        .unwrap();
         let kept = sink.0.lock().unwrap().clone();
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].start, now() + Duration::seconds(3));
@@ -700,7 +811,14 @@ mod tests {
         assert_eq!(kept[0].hits.len(), 1);
         // Another endpoint's script never hits ep-2, and a beat saying "off"
         // forgets ep-1's open segment along with its ring.
-        hub.push_chunk("ep-2", &place(0, 0, 3, true), vec![4; 16_000], &listed).unwrap();
+        hub.push_chunk(
+            "ep-2",
+            &place(0, 0, 3, true),
+            vec![4; 16_000],
+            &listed,
+            at(4),
+        )
+        .unwrap();
         stub.script(
             "ep-1",
             crate::voice_spotter::Hit {
@@ -709,11 +827,23 @@ mod tests {
                 score: 0.8,
             },
         );
-        hub.push_chunk("ep-1", &place(2, 0, 10, false), vec![5; 16_000], &listed)
-            .unwrap();
+        hub.push_chunk(
+            "ep-1",
+            &place(2, 0, 10, false),
+            vec![5; 16_000],
+            &listed,
+            at(11),
+        )
+        .unwrap();
         hub.record_heartbeat("ep-1", Heartbeat::new(60, ListeningState::Off, 0), now());
-        hub.push_chunk("ep-1", &place(3, 0, 20, true), vec![6; 16_000], &listed)
-            .unwrap();
+        hub.push_chunk(
+            "ep-1",
+            &place(3, 0, 20, true),
+            vec![6; 16_000],
+            &listed,
+            at(21),
+        )
+        .unwrap();
         assert_eq!(sink.0.lock().unwrap().len(), 1);
     }
 
@@ -948,5 +1078,104 @@ mod tests {
         let fresh = dir.path().join("sub").join(CONFIG_FILE);
         write_endpoint_entry(&fresh, "b", "hall").unwrap();
         assert!(std::fs::read_to_string(&fresh).unwrap().contains("hall"));
+    }
+
+    /// A chunk of `secs` of audio whose last sample reached the hub at
+    /// `received`.
+    fn chunk_at(segment: u64, received: DateTime<Utc>, secs: i64) -> (ChunkPlace, Vec<i16>) {
+        (
+            ChunkPlace {
+                segment,
+                chunk: 0,
+                start: received - Duration::seconds(secs),
+                last: true,
+            },
+            vec![1; secs as usize * 16_000],
+        )
+    }
+
+    #[test]
+    fn a_silent_endpoints_audio_is_dropped_by_the_hubs_clock() {
+        let hub = VoiceEndpoints::default().with_sweep_every(std::time::Duration::from_millis(10));
+        let held = |id: &str| hub.with_ring(id, |r| r.samples()).unwrap_or(0);
+        // ep-1's chunk arrived 25 s ago and nothing came after it, so its
+        // audio is 30 s old within 5 s from now; ep-2's arrives now.
+        let (p, s) = chunk_at(0, Utc::now() - Duration::seconds(25), 1);
+        assert!(hub.push_chunk("ep-1", &p, s, &[], p.start + Duration::seconds(1)).unwrap());
+        let (p, s) = chunk_at(0, Utc::now(), 1);
+        assert!(hub.push_chunk("ep-2", &p, s, &[], Utc::now()).unwrap());
+        assert_eq!(held("ep-1"), 16_000, "nothing is dropped as it arrives");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while held("ep-1") > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "ep-1 still holds {} samples",
+                held("ep-1")
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // Negative control: the audio that arrived now is held.
+        assert_eq!(held("ep-2"), 16_000);
+        assert_eq!(hub.live_json("ep-1")["ring"]["heldMs"], 0);
+    }
+
+    #[test]
+    fn an_unpaired_endpoints_late_requests_put_nothing_back() {
+        let hub = VoiceEndpoints::default();
+        let (p, s) = chunk_at(0, now(), 1);
+        assert!(hub.push_chunk("ep-1", &p, s, &[], now()).unwrap());
+        hub.forget("ep-1");
+        // Verified before the unpairing, arriving after it.
+        let (p, s) = chunk_at(1, now() + Duration::seconds(2), 1);
+        assert!(!hub.push_chunk("ep-1", &p, s, &[], now() + Duration::seconds(2)).unwrap());
+        assert!(!hub.record_heartbeat("ep-1", Heartbeat::new(60, ListeningState::On, 0), now()));
+        assert!(hub.with_ring("ep-1", |r| r.samples()).is_none());
+        assert_eq!(hub.live_json("ep-1")["heartbeat"], serde_json::Value::Null);
+        // Negative control: another endpoint's chunk is kept.
+        let (p, s) = chunk_at(0, now(), 1);
+        assert!(hub.push_chunk("ep-2", &p, s, &[], now()).unwrap());
+        assert_eq!(hub.with_ring("ep-2", |r| r.samples()), Some(16_000));
+    }
+
+    #[test]
+    fn a_clock_going_back_drops_the_excerpt_being_watched() {
+        let stub = Arc::new(StubSpotter::default());
+        let sink = Arc::new(KeptExcerpts::default());
+        let hub = VoiceEndpoints::default().with_spotter(stub.clone(), sink.clone());
+        let listed = [ListenTrigger::new("app-a/0", "wake", None)];
+        let hit = crate::voice_spotter::Hit {
+            trigger: "app-a/0".into(),
+            at: now() + Duration::milliseconds(3_500),
+            score: 0.8,
+        };
+        let place = |segment, secs: i64, last| ChunkPlace {
+            segment,
+            chunk: 0,
+            start: now() + Duration::seconds(secs),
+            last,
+        };
+        for id in ["ep-1", "ep-2"] {
+            stub.script(id, hit.clone());
+            hub.push_chunk(id, &place(1, 3, false), vec![2; 16_000], &listed, now())
+                .unwrap();
+        }
+        // ep-2 goes on: its watched segment is cut, with its audio.
+        hub.push_chunk("ep-2", &place(2, 5, true), vec![3; 16_000], &listed, now())
+            .unwrap();
+        // ep-1 restarts with its clock a minute back: what it was watching
+        // has no audio left to cut.
+        hub.push_chunk(
+            "ep-1",
+            &place(0, -57, true),
+            vec![4; 16_000],
+            &listed,
+            now(),
+        )
+        .unwrap();
+        let kept = sink.0.lock().unwrap().clone();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(kept[0].endpoint_id, "ep-2");
+        assert_eq!(kept[0].samples.len(), 16_000);
+        assert_eq!(hub.with_ring("ep-1", |r| r.samples()), Some(16_000));
     }
 }

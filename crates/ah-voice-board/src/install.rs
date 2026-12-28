@@ -24,6 +24,8 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
+use ah_voice_endpoint::key::KEY_FILE;
+
 use crate::link::STATE_FILE;
 
 pub const UNIT_NAME: &str = "ah-voice-board.service";
@@ -299,8 +301,45 @@ pub fn limit_warnings(cgroup_root: &Path, uid: u32) -> Vec<String> {
         .collect()
 }
 
-/// Remove the footprint: disable and remove the unit, remove the folder,
-/// and remove the unit directories install created if they are empty.
+/// The files `pair` and `install` write in the folder, relative to it.
+fn own_files() -> [PathBuf; 5] {
+    [
+        PathBuf::from(MARKER),
+        PathBuf::from(STATE_FILE),
+        PathBuf::from(KEY_FILE),
+        PathBuf::from("bin/ah-voice-board"),
+        PathBuf::from("bin/ah-voice-board.new"),
+    ]
+}
+
+/// Remove what this service wrote in the folder, then `bin/` and the folder
+/// if nothing else is left in them: a file the user put there stays, and so
+/// does the folder holding it.
+fn remove_own_files(layout: &Layout, report: &mut Report) -> Result<(), InstallError> {
+    for f in own_files() {
+        let p = layout.folder.join(f);
+        match fs::remove_file(&p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io(&p)(e)),
+        }
+    }
+    for d in [layout.folder.join("bin"), layout.folder.clone()] {
+        match fs::remove_dir(&d) {
+            Ok(()) => report.done.push(format!("removed {}", d.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => report.warnings.push(format!(
+                "{} holds files this service did not write; left as it is",
+                d.display()
+            )),
+        }
+    }
+    Ok(())
+}
+
+/// Remove the footprint: disable and remove the unit, remove what this
+/// service wrote in the folder, and remove the unit directories install
+/// created if they are empty.
 pub fn uninstall(layout: &Layout, systemd: &mut dyn Systemd) -> Result<Report, InstallError> {
     let mut report = Report::default();
     let unit = layout.unit_path();
@@ -339,8 +378,7 @@ pub fn uninstall(layout: &Layout, systemd: &mut dyn Systemd) -> Result<Report, I
                     .lines()
                     .filter_map(|l| l.strip_prefix("created-dir ").map(PathBuf::from))
                     .collect();
-                fs::remove_dir_all(&layout.folder).map_err(io(&layout.folder))?;
-                report.done.push(format!("removed {}", layout.folder.display()));
+                remove_own_files(layout, &mut report)?;
             } else {
                 report.warnings.push(format!(
                     "{} holds no pairing record or install marker; left as it is",
@@ -512,11 +550,24 @@ mod tests {
         assert_eq!(tree(&home), before);
         assert_eq!(report.warnings.len(), 2);
         assert!(sd.calls.is_empty());
-        // Negative control: the same folder with a pairing record is removed.
+        // With a pairing record the folder is the board's, but the user's
+        // file in it stays, and so does the folder; what pair wrote goes.
+        fs::write(layout.folder.join(STATE_FILE), "{}").unwrap();
+        fs::write(layout.folder.join(KEY_FILE), "key").unwrap();
+        let report = uninstall(&layout, &mut sd).unwrap();
+        assert_eq!(
+            fs::read_to_string(layout.folder.join("notes.txt")).unwrap(),
+            "mine"
+        );
+        assert!(!layout.folder.join(STATE_FILE).exists());
+        assert!(!layout.folder.join(KEY_FILE).exists());
+        assert!(report.warnings.iter().any(|w| w.contains("did not write")));
+        assert!(layout.unit_path().exists(), "the foreign unit stays");
+        // Negative control: once the user's file is gone, the folder goes.
+        fs::remove_file(layout.folder.join("notes.txt")).unwrap();
         fs::write(layout.folder.join(STATE_FILE), "{}").unwrap();
         uninstall(&layout, &mut sd).unwrap();
         assert!(!layout.folder.exists());
-        assert!(layout.unit_path().exists(), "the foreign unit stays");
     }
 
     #[test]

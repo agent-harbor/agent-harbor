@@ -321,10 +321,13 @@ async fn voice_board_vad_forward_against_a_real_hub() -> Result<()> {
 
     // Negative controls, each beside the same request done right.
     let segments = format!("/api/v1/voice/endpoints/{endpoint_id}/segments");
+    // The hand-sent chunks are 20 ms each, so each one starts where the one
+    // before it ends: the hub refuses a chunk that goes back.
+    let t0 = chrono::Utc::now();
     let place = |segment: u64, chunk: u32, last: bool| ChunkPlace {
         segment,
         chunk,
-        start: chrono::Utc::now(),
+        start: t0 + chrono::Duration::milliseconds(20 * i64::from(chunk)),
         last,
     };
     let stranger = ProvenanceSigner::generate();

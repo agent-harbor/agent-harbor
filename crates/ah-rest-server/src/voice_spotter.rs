@@ -359,7 +359,9 @@ mod tests {
             let first = (f64::from(k) * len * 16_000.0) as i64;
             let samples: Vec<i16> =
                 (0..(len * 16_000.0) as i64).map(|i| ((first + i) % 30_000) as i16).collect();
-            let chunk = ring.push(&place, samples).unwrap();
+            // Received on time: as its last sample is heard.
+            let received = t(start + f64::from(k + 1) * len);
+            let chunk = ring.push(&place, samples, received).unwrap();
             let hits = spotter.scan(
                 "ep-1",
                 &chunk,

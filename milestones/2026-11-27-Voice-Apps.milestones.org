@@ -535,6 +535,20 @@
       negative_control: Each refused request is answered when signed and formed properly
       falsifying_mutation: Exempting every leaf of /voice/endpoints/{id}/ from authentication; not evicting the ring
       status: pending
+    - test_name: voice_segments
+      file: crates/ah-rest-server/src/voice_segments.rs
+      description: Whatever the endpoint's start times say, the ring holds at most the samples of 30 s, drops audio 30 s after the hub received it, refuses a chunk going back within its segment, and starts again from a segment going back; a board whose clock steps back or forward recovers by itself (Voice-Apps.md § Endpoints too slow for a spotter, "The segment request")
+      vacuity_guard: Asserts the samples held after each step, not only the segment count
+      negative_control: A chunk that moves on is taken beside the refused one; a chunk received now stays while the old one goes
+      falsifying_mutation: No sample bound; no expiry by the hub's clock; a segment going back not clearing the ring; a chunk going back accepted within its segment
+      status: pending
+    - test_name: a_silent_endpoints_audio_is_dropped_by_the_hubs_clock
+      file: crates/ah-rest-server/src/voice_endpoints.rs
+      description: The hub drops a silent endpoint's audio 30 s after it arrived without another request, and a request verified before its endpoint was unpaired puts no audio or beat back (Voice-Apps.md § Endpoints too slow for a spotter, § The rolling buffer)
+      vacuity_guard: Asserts the samples held before the sweep and after it
+      negative_control: Another endpoint's audio received now is still held
+      falsifying_mutation: Not starting the sweeper; ignoring the unpaired ids
+      status: pending
     - test_name: the_start_is_signed_as_the_key_it_sends
       file: crates/ah-voice-board/src/link.rs
       description: The board's pairing start carries the four signature headers; X-AH-Endpoint is the publicKey of its body, and the signature verifies with that key (Voice-Apps.md § Pairing and signed requests, step 2)
@@ -604,6 +618,13 @@
       vacuity_guard: Asserts the board did connect
       negative_control: a_hub_showing_one_self_signed_certificate_is_pinned_by_that_certificate
       falsifying_mutation: Validating the server's own certificate with the CA rules turned off
+      status: pending
+    - test_name: an_expired_ca_still_pins_its_hub
+      file: crates/ah-voice-board/tests/hub_tls.rs
+      description: A #fp= link pairs with a hub whose CA is past its dates while the certificate the hub serves is in its own; the CA is trusted by its key
+      vacuity_guard: Asserts the pairing's endpoint id and exactly one request
+      negative_control: The same CA's server certificate out of its own dates fails at TLS, with a connection and no request
+      falsifying_mutation: Checking the pinned certificate's own dates
       status: pending
 
 *** Outstanding Tasks

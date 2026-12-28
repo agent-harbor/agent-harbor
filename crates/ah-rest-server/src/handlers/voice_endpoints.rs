@@ -540,14 +540,37 @@ async fn paired_endpoint(
     Ok(row)
 }
 
-/// The endpoint's entry, or the `422` that says why the file is refused.
+/// The code of the `422` an endpoint gets when the hub cannot read
+/// `voice-endpoints.toml`. The reason, which quotes the file and names its
+/// path, goes to the hub's log only.
+pub const CONFIG_UNREADABLE: &str = "config_unreadable";
+
+/// The endpoint's entry, or the `422` saying that the file is refused.
 #[allow(clippy::result_large_err)] // The refusal is the response itself, as in `recording.rs`.
 fn endpoint_entry(state: &AppState, device_name: &str) -> Result<EndpointEntry, Response> {
-    let Some(path) = state.voice_endpoints.config_path() else {
+    entry_at(state.voice_endpoints.config_path(), device_name)
+}
+
+/// [`endpoint_entry`] from the file at `path`.
+#[allow(clippy::result_large_err)] // As `endpoint_entry`.
+fn entry_at(
+    path: Option<std::path::PathBuf>,
+    device_name: &str,
+) -> Result<EndpointEntry, Response> {
+    let Some(path) = path else {
         return Ok(EndpointEntry::default());
     };
-    read_endpoint_entry(&path, device_name)
-        .map_err(|e| error(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))
+    read_endpoint_entry(&path, device_name).map_err(|e| {
+        tracing::warn!(error = %e, path = %path.display(), "voice-endpoints.toml is refused");
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "error": "the hub cannot read its voice endpoint configuration",
+                "code": CONFIG_UNREADABLE,
+            })),
+        )
+            .into_response()
+    })
 }
 
 /// `POST /api/v1/voice/endpoints/{endpointId}/heartbeat`: the endpoint's 30 s
@@ -582,9 +605,12 @@ pub async fn endpoint_heartbeat(
             format!("invalid heartbeat: {e}"),
         );
     }
-    state.voice_endpoints.record_heartbeat(&row.endpoint_id, beat, Utc::now());
+    if !state.voice_endpoints.record_heartbeat(&row.endpoint_id, beat, Utc::now()) {
+        // Unpaired while the beat was on its way.
+        return unauthorized(RequestRefusal::Unpaired);
+    }
     // A file the hub cannot parse gets a version no entry has, so the
-    // endpoint asks for its entry and is told why.
+    // endpoint asks for its entry and gets the `422`.
     let config_version = match endpoint_entry(&state, &row.device_name) {
         Ok(entry) => state.voice_endpoints.answer(&row.device_name, entry).config_version,
         Err(_) => "unreadable".to_string(),
@@ -632,11 +658,16 @@ pub async fn endpoint_segment(
         }
         Err(r) => return r,
     };
-    match state
-        .voice_endpoints
-        .push_chunk(&row.endpoint_id, &place, samples, &answer.triggers)
-    {
-        Ok(()) => StatusCode::ACCEPTED.into_response(),
+    match state.voice_endpoints.push_chunk(
+        &row.endpoint_id,
+        &place,
+        samples,
+        &answer.triggers,
+        Utc::now(),
+    ) {
+        Ok(true) => StatusCode::ACCEPTED.into_response(),
+        // Unpaired while the chunk was on its way: nothing is kept.
+        Ok(false) => unauthorized(RequestRefusal::Unpaired),
         Err(e) => error(StatusCode::CONFLICT, e.to_string()),
     }
 }
@@ -806,5 +837,28 @@ mod tests {
             &Method::GET,
             "/api/v1/voice/endpoints/x-1/config"
         ));
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_entry_file_is_a_plain_code_and_its_reason_stays_on_the_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("voice-endpoints.toml");
+        std::fs::write(&path, "[endpoints.board]\nlistening = \"secret-word\"\n").unwrap();
+        let Err(response) = entry_at(Some(path.clone()), "board") else {
+            panic!("the file is refused");
+        };
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], CONFIG_UNREADABLE);
+        let text = String::from_utf8_lossy(&bytes);
+        for leak in ["secret-word", "voice-endpoints.toml", "listening"] {
+            assert!(!text.contains(leak), "the answer names {leak}: {text}");
+        }
+        assert!(!text.contains(&*dir.path().to_string_lossy()), "{text}");
+        // Negative control: a file it can read gives the entry.
+        std::fs::write(&path, "[endpoints.board]\nlistening = \"vad-forward\"\n").unwrap();
+        let entry = entry_at(Some(path), "board").unwrap();
+        assert_eq!(entry.listening(), Listening::VadForward);
     }
 }

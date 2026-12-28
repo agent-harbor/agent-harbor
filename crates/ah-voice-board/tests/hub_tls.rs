@@ -39,11 +39,17 @@ struct Ca {
 
 impl Ca {
     fn new(name: &str) -> Self {
+        Self::with(name, |_| {})
+    }
+
+    /// A CA whose parameters `edit` changes last, such as its dates.
+    fn with(name: &str, edit: impl FnOnce(&mut CertificateParams)) -> Self {
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
         params.distinguished_name.push(DnType::CommonName, name);
         params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        edit(&mut params);
         let cert = params.self_signed(&key).unwrap();
         Self { cert, key }
     }
@@ -60,6 +66,15 @@ impl Ca {
 
     /// A server certificate for `names` and its key.
     fn issue(&self, names: &[&str]) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+        self.issue_with(names, |_| {})
+    }
+
+    /// As [`Ca::issue`], with `edit` changing the certificate's parameters last.
+    fn issue_with(
+        &self,
+        names: &[&str],
+        edit: impl FnOnce(&mut CertificateParams),
+    ) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
         let key = KeyPair::generate().unwrap();
         let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
         let mut params = CertificateParams::new(names).unwrap();
@@ -67,6 +82,7 @@ impl Ca {
         params.is_ca = IsCa::ExplicitNoCa;
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        edit(&mut params);
         let cert = params.signed_by(&key, &self.cert, &self.key).unwrap();
         let der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
         (cert.der().clone(), der)
@@ -423,4 +439,42 @@ fn a_self_signed_ca_certificate_is_refused_as_the_servers_own() {
     assert!(pair_with(&link, dir.path()).is_err());
     assert!(hub.accepted() >= 1, "the board did connect");
     assert!(hub.seen().is_empty(), "and sent no request");
+}
+
+/// Dates long past: 2000 to 2001.
+fn long_past(params: &mut CertificateParams) {
+    params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+    params.not_after = rcgen::date_time_ymd(2001, 1, 1);
+}
+
+#[test]
+fn an_expired_ca_still_pins_its_hub() {
+    // § "The hub's certificate": "The CA is trusted by its key, so its own
+    // dates are not checked." A hub whose CA is long past its dates pairs
+    // while the certificate it serves is in its own.
+    let ca = Ca::with("hub CA", long_past);
+    let (leaf, key) = ca.issue(&["127.0.0.1"]);
+    let hub = FakeHub::start(Some((vec![leaf, ca.der()], key)), already_paired("ep-8"));
+    let link = format!(
+        "https://127.0.0.1:{}#fp={}",
+        hub.addr.port(),
+        ca.fingerprint()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(pair_with(&link, dir.path()).unwrap(), "ep-8");
+    assert_eq!(hub.seen().len(), 1);
+
+    // Negative control: the same CA's certificate out of its own dates fails
+    // at TLS, so the dates that pass above are only the CA's.
+    let (old, old_key) = ca.issue_with(&["127.0.0.1"], long_past);
+    let stale = FakeHub::start(Some((vec![old, ca.der()], old_key)), already_paired("ep-x"));
+    let link = format!(
+        "https://127.0.0.1:{}#fp={}",
+        stale.addr.port(),
+        ca.fingerprint()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    assert!(pair_with(&link, dir.path()).is_err());
+    assert!(stale.accepted() >= 1, "the board did connect");
+    assert!(stale.seen().is_empty(), "and sent no request");
 }

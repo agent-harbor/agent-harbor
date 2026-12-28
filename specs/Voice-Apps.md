@@ -265,6 +265,13 @@ _Approved 2026-12-27 by the principles council (q-20261224T134833-f7c9d9):_
   hub refuses a chunk that is not the next one of its segment, one over 5 s, and any chunk from an
   endpoint whose entry is not `listening = "vad-forward"`. It writes the chunks only into the
   endpoint's ring.
+  _Proposed 2026-12-25, pending approval:_ the ring holds at most the samples of 30 s, whatever the
+  `start` times say, and the hub drops audio 30 s after it received it, by its own clock, also from
+  an endpoint that fell silent. Starts move forward: a chunk that starts more than 10 ms before the
+  end of the audio held is refused within its segment (`409`), and as the first chunk of a segment
+  it means that the endpoint's clock went back, so the hub clears the ring and holds the new segment
+  from there. An endpoint whose clock is corrected needs no reset: it loses at most the audio the
+  hub held for it.
 - **Only over an encrypted link.** An endpoint in this mode sends segments only to a hub it reaches
   over `https` (or on its own loopback address). Given a plain-`http` hub, it does not listen in this
   mode, and its heartbeat says so (`cannotListen`). Signed requests prove which endpoint sent the
@@ -668,6 +675,10 @@ what the beat carries:
 - `notes`: the configuration keys the endpoint cannot honour, each `{ "key", "reason" }`
   ([Endpoint configuration](#endpoint-configuration)).
 
+_Proposed 2026-12-25, pending approval:_ a beat holds at most 32 notes; a note's `key` is at most 64
+bytes of UTF-8, and its `reason`, `cannotListen` and `lastSpotterHit` at most 512. The hub refuses a
+beat beyond these, and an endpoint shortens its own texts to fit, at a character boundary.
+
 The hub keeps the latest beat per endpoint, and the registry shows it, with the notes. The answer
 carries `configVersion`, which changes whenever the endpoint's entry in `voice-endpoints.toml`
 changes, so an endpoint learns within one beat that it should read its entry again. Unknown fields
@@ -842,9 +853,10 @@ the hub, so an endpoint asks for its own entry with a signed
 `configVersion` differs from the one it holds. The answer is `{ "configVersion", "entry" }`, the
 entry under the endpoint's device name with the file's own key names (`{}` when the file has none),
 and never another endpoint's. A file the hub cannot parse, or one with unknown keys, is answered
-with `422` and the reason. The endpoint then keeps the entry it last read, and the registry shows
-the error. The endpoint parses the entry with the same strict rules, keeps it in memory only, and
-reports the keys it cannot honour in its heartbeat's `notes`.
+with `422` and the code `config_unreadable` (_Proposed 2026-12-25_: the reason, which quotes the
+file, goes to the hub's log only, never to the endpoint). The endpoint then keeps the entry it last
+read, and the registry shows the error. The endpoint parses the entry with the same strict rules,
+keeps it in memory only, and reports the keys it cannot honour in its heartbeat's `notes`.
 
 ## Characters
 

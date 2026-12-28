@@ -278,6 +278,8 @@ impl<L: HubLink> Service<L> {
         beat.temperature_c = self.probe.temperature_c();
         beat.rssi_dbm = self.probe.rssi_dbm();
         beat.notes = self.notes();
+        // The hub refuses a beat over its bounds; a capture error can be long.
+        beat.bound_texts();
         beat
     }
 
