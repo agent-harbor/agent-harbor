@@ -512,7 +512,9 @@ try:
     (lock / "owner").write_text(f"reprobuild {os.getpid()} {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n")
     for event in ("pre-commit", "pre-push"):
         slot, d = H / event, H / f"{event}.d"
-        d.mkdir(mode=0o755, exist_ok=True)
+        if not d.exists():
+            d.mkdir()
+            d.chmod(0o755)  # whatever the umask is
         for legacy in [H / f"{event}.legacy", *sorted(H.glob(f"{event}.legacy.[0-9]*"))]:
             if is_k1(legacy) and not (H / f"{event}.reprobuild-v0").exists():
                 os.replace(legacy, H / f"{event}.reprobuild-v0")
