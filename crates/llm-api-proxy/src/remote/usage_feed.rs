@@ -1011,7 +1011,9 @@ fn read_spill(path: &Path, max_bytes: u64) -> SpillRead {
             ));
         }
     };
-    let document = match serde_json::from_str::<SpillDocumentIn>(&text) {
+    // A proxy that did not bound its records' nesting may have written the
+    // file: a value nested too deeply to be read costs no other item.
+    let document = match ah_llm_cost::read_json::<SpillDocumentIn>(text.as_bytes()) {
         Ok(document) if document.format == USAGE_BACKLOG_FORMAT => document,
         Ok(document) => {
             return SpillRead::Unusable(format!(

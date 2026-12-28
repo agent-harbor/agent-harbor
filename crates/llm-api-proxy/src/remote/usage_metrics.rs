@@ -455,7 +455,7 @@ impl UsageObservation {
 /// and it is not a prompt the API blocked (`promptFeedback.blockReason`,
 /// which ends the answer with no candidate).
 fn gemini_answer_cut(body: &[u8]) -> bool {
-    let chunks: Vec<serde_json::Value> = match serde_json::from_slice::<serde_json::Value>(body) {
+    let chunks: Vec<serde_json::Value> = match ah_llm_cost::read_json::<serde_json::Value>(body) {
         Ok(serde_json::Value::Array(items)) => items,
         Ok(document) => vec![document],
         Err(_) => String::from_utf8_lossy(body)
@@ -463,7 +463,7 @@ fn gemini_answer_cut(body: &[u8]) -> bool {
             .filter_map(|line| line.trim_start().strip_prefix("data:"))
             .map(str::trim)
             .filter(|data| !data.is_empty() && *data != "[DONE]")
-            .filter_map(|data| serde_json::from_str(data).ok())
+            .filter_map(|data| ah_llm_cost::read_json(data.as_bytes()).ok())
             .collect(),
     };
     let Some(last) = chunks.last() else {
@@ -1104,6 +1104,22 @@ mod tests {
             allowed_models(UsageProvider::Other),
             vec![OTHER_MODEL.to_string()]
         );
+    }
+
+    /// The last chunk ends the answer also when it holds a value nested past
+    /// the parser's limit.
+    #[test]
+    fn a_deeply_nested_last_chunk_ends_a_gemini_answer() {
+        let deep = format!("{}{}", "[".repeat(300), "]".repeat(300));
+        let first = r#"{"candidates":[{"content":{}}]}"#;
+        let last = format!(r#"{{"candidates":[{{"finishReason":"STOP","deep":{deep}}}]}}"#);
+        assert!(gemini_answer_cut(format!("data: {first}\n\n").as_bytes()));
+        for body in [
+            format!("data: {first}\n\ndata: {last}\n\n"),
+            format!("[{first},{last}]"),
+        ] {
+            assert!(!gemini_answer_cut(body.as_bytes()), "{body}");
+        }
     }
 
     #[test]

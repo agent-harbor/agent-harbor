@@ -21,7 +21,7 @@
 mod bounds;
 
 pub use ah_llm_cost::live_usage::*;
-pub use bounds::bound_usage_event;
+pub use bounds::{bound_usage_event, bound_usage_nesting};
 
 use ah_domain_types::TokenUsage;
 use ah_rest_api_contract::SessionLlmUsageEvent;

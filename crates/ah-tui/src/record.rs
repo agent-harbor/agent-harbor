@@ -2867,7 +2867,17 @@ fn token_usage_from_llm_api_call(
     // read the input and output counts in the dialect its request path
     // names; the raw object fills every other typed field, cache reads and
     // writes included.
-    ah_llm_usage::captured_token_usage(&data.raw_usage_json, data.input_tokens, data.output_tokens)
+    let mut usage = ah_llm_usage::captured_token_usage(
+        &data.raw_usage_json,
+        data.input_tokens,
+        data.output_tokens,
+    )?;
+    // The event is uploaded with the recording, and the hub's answers put it
+    // inside other documents: one nested too deeply makes a whole answer
+    // unreadable.
+    usage.raw_provider_usage_json =
+        usage.raw_provider_usage_json.map(ah_llm_usage::bound_usage_nesting);
+    Some(usage)
 }
 
 /// Outbound Secret Shielding posture for the monitoring capability summary.

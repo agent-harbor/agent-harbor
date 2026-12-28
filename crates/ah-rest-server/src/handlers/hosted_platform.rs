@@ -1851,7 +1851,8 @@ async fn hosted_claims(state: &AppState, headers: &HeaderMap) -> ServerResult<Cl
     if let Some(auth_header) =
         headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok())
     {
-        if let Some(token) = auth_header.strip_prefix("Bearer ") {
+        if crate::auth::is_bearer_scheme(auth_header) {
+            let token = crate::auth::bearer_token(auth_header).unwrap_or_default();
             return crate::auth::AuthConfig::with_jwt_secret(
                 state.config.jwt_secret.clone().ok_or_else(|| {
                     ServerError::Internal("AH_JWT_SECRET is required".to_string())

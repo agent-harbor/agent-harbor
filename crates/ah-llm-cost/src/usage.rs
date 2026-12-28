@@ -124,9 +124,11 @@ pub fn merge_usage(into: &mut Map<String, Value>, from: &Map<String, Value>) {
 }
 
 /// The usage object of a whole response body: a JSON document, or an SSE
-/// stream whose usage pieces are merged with [`merge_usage`].
+/// stream whose usage pieces are merged with [`merge_usage`]. What is nested
+/// past the parser's limit is `null` in it ([`crate::read_json`]); the rest is
+/// read.
 pub fn response_usage(body: &[u8]) -> Option<Value> {
-    if let Ok(document) = serde_json::from_slice::<Value>(body) {
+    if let Ok(document) = crate::read_json::<Value>(body) {
         if let Some(usage) = usage_object(&document) {
             return Some(usage.clone());
         }
@@ -142,7 +144,7 @@ pub fn response_usage(body: &[u8]) -> Option<Value> {
         .filter_map(|line| line.trim_start().strip_prefix("data:"))
         .map(str::trim)
         .filter(|data| !data.is_empty() && *data != "[DONE]")
-        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+        .filter_map(|data| crate::read_json::<Value>(data.as_bytes()).ok())
         .collect::<Vec<_>>();
     merge_usage_values(events.iter())
 }
@@ -591,6 +593,44 @@ impl UsageBreakdown {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A value nested past the parser's limit, in the usage object or beside
+    /// it, costs no counts: neither in a document nor in a stream, whose
+    /// figures are then the provider's and not an estimate.
+    #[test]
+    fn a_response_nested_past_the_parsers_limit_keeps_its_counts() {
+        let deep = format!("{}{}", "[".repeat(300), "]".repeat(300));
+        let usage = format!(r#"{{"input_tokens":5,"output_tokens":9,"deep":{deep}}}"#);
+        let document = format!(r#"{{"content":{deep},"usage":{usage}}}"#);
+        assert!(serde_json::from_str::<Value>(&document).is_err(), "control");
+        let start = format!(
+            r#"{{"type":"message_start","message":{{"usage":{{"input_tokens":5,"output_tokens":1,"deep":{deep}}}}}}}"#
+        );
+        let delta =
+            format!(r#"{{"type":"message_delta","usage":{{"output_tokens":9,"deep":{deep}}}}}"#);
+        let stream = format!("data: {start}\n\ndata: {delta}\n\n");
+        for body in [&document, &stream] {
+            let usage = response_usage(body.as_bytes()).expect("usage");
+            let typed = normalize_usage(
+                UsageDialect::AnthropicMessages,
+                &usage,
+                TokenUsageSource::ProxyResponse,
+            );
+            assert_eq!(
+                (typed.input_tokens, typed.output_tokens),
+                (Some(5), Some(9)),
+                "{body}"
+            );
+        }
+        // Its id is read too.
+        let answer = format!(r#"{{"id":"resp_1","output":{deep}}}"#);
+        assert_eq!(
+            crate::live_usage::provider_request_id(&[], answer.as_bytes()).as_deref(),
+            Some("resp_1")
+        );
+        let (_, estimated) = crate::live_usage::stream_usage(stream.as_bytes()).expect("a stream");
+        assert!(!estimated);
+    }
 
     #[test]
     fn dialect_is_read_from_the_path() {

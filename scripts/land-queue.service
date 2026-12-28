@@ -8,9 +8,13 @@
 #   repro branch ~/ah/land-queue --unstable
 #   git clone -b latest https://github.com/agent-harbor/agent-harbor-manifests.git ~/ah/land-queue/.repro/records
 #   (cd ~/ah/land-queue/agent-harbor && git submodule update --init platform && direnv allow .)
-# and is installed with
+# and its unit file is installed with
 #   cp scripts/land-queue.service ~/.config/systemd/user/agent-harbor-land-queue.service
-#   systemctl --user daemon-reload && systemctl --user enable --now agent-harbor-land-queue
+#   systemctl --user daemon-reload
+#
+# The queue is switched off. Don't enable or start this unit until AGENTS.md,
+# "Landing on `agents`", says that the queue runs again; until then everybody
+# pushes to agents directly.
 #
 # The queue pings the watchdog every second while idle and while a gate runs.
 # The longest step without a ping is a submodule checkout or a lock record

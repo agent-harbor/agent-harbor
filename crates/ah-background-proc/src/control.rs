@@ -948,9 +948,23 @@ fn serve(
 /// ([`ah_ipc::PeerProcess::sandbox_attestation`]). A peer that cannot be
 /// attested is refused on Unix for the same reason the recorder's own
 /// steering socket refuses it: "could not tell" is not "is allowed".
-fn require_unsandboxed_peer(stream: &UnixStream, op: &ControlOp) -> Result<(), String> {
-    use std::os::fd::AsRawFd as _;
-    match ah_ipc::PeerProcess::of_unix_fd(stream.as_raw_fd()).sandbox_attestation() {
+///
+/// `peer` is the account read when the connection was taken; the request
+/// must still come from that process
+/// ([`ah_ipc::PeerProcess::still_the_same_peer_on`]).
+fn require_unsandboxed_peer(
+    peer: &ah_ipc::PeerProcess,
+    stream: &UnixStream,
+    op: &ControlOp,
+) -> Result<(), String> {
+    use std::os::fd::AsFd as _;
+    peer.still_the_same_peer_on(stream.as_fd()).map_err(|reason| {
+        format!(
+            "the request to {} came from another process: {reason}",
+            op.name()
+        )
+    })?;
+    match peer.sandbox_attestation() {
         ah_ipc::SandboxAttestation::Unsandboxed => Ok(()),
         ah_ipc::SandboxAttestation::Sandboxed(reason) => Err(format!(
             "a sandboxed process cannot {} a background process of this session: {reason}",
@@ -973,6 +987,9 @@ fn answer_connection(
     slot: Slot,
     capacity: &Capacity,
 ) {
+    // Read before the request, so that a request another process sends on
+    // the connection is told apart (`require_unsandboxed_peer`).
+    let peer = ah_ipc::PeerProcess::of_unix_fd(stream.as_raw_fd());
     let response = match read_request(&stream) {
         Ok(request) if request.version != PROTOCOL_VERSION => ControlResponse::refused(format!(
             "this recorder speaks background-control protocol {PROTOCOL_VERSION}, the request \
@@ -1008,7 +1025,7 @@ fn answer_connection(
             }
         },
         Ok(request) => match request.op.steers() {
-            true => match require_unsandboxed_peer(&stream, &request.op) {
+            true => match require_unsandboxed_peer(&peer, &stream, &request.op) {
                 Ok(()) => ControlResponse::new(handler.answer(request.op)),
                 Err(refusal) => {
                     tracing::warn!(
@@ -1382,6 +1399,149 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A connection that a process under a Seatbelt profile made and left to
+    /// its child before it exited may not drive a background process: the
+    /// check asks about the process that connected, which is gone. An
+    /// ordinary client is admitted (the control).
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_connection_left_to_a_sandboxed_child_may_not_drive_a_background_process() {
+        let op = ControlOp::Kill {
+            id: "c-1".to_string(),
+        };
+        let (ordinary, _other) = UnixStream::pair().expect("socketpair");
+        let ordinary_peer = ah_ipc::PeerProcess::of_unix_fd(ordinary.as_raw_fd());
+        assert!(
+            require_unsandboxed_peer(&ordinary_peer, &ordinary, &op).is_ok(),
+            "an ordinary client must be admitted"
+        );
+        // Where a Mac puts the endpoint, which the default profile reaches.
+        use std::os::unix::fs::DirBuilderExt as _;
+        let dir = short_control_dir();
+        if let Err(error) = std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists,
+                "create {}",
+                dir.display()
+            );
+        }
+        let path = socket_path_in(&dir, &format!("ses_left_{}", std::process::id()))
+            .expect("a socket path that fits");
+        let _ = std::fs::remove_file(&path);
+        // The folder is the real one: the socket goes when the test ends,
+        // also when an assertion or a panic ends it.
+        struct RemovedOnDrop(PathBuf);
+        impl Drop for RemovedOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _socket = RemovedOnDrop(path.clone());
+        let listener = UnixListener::bind(&path).expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let mut left =
+            ah_ipc::peer::seatbelt_peer::spawn_and_leave_to_child(&path).expect("spawn the peer");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let server = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the peer connects within 30s"
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => panic!("accept: {error}"),
+            }
+        };
+        let peer = ah_ipc::PeerProcess::of_unix_fd(server.as_raw_fd());
+        assert!(left.wait_connector().expect("the connector exits"));
+        server.set_nonblocking(true).expect("nonblocking");
+        let mut byte = [0u8; 1];
+        assert!(
+            matches!((&server).read(&mut byte), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "the child must still hold the connection"
+        );
+        let refused = require_unsandboxed_peer(&peer, &server, &op);
+        assert!(
+            refused.is_err(),
+            "a connection left to a sandboxed child must not drive a background process"
+        );
+    }
+
+    /// A request that another process sent on a connection is refused, even
+    /// when the process that connected runs outside every sandbox: zsh
+    /// connects, and a subshell it starts sends the request a second later.
+    /// The control: the connecting process's own request on another
+    /// connection is admitted. Both scripts end with a builtin, so zsh does
+    /// not replace itself with its last command (an exec would give the
+    /// connecting process a new pid version, and its attestation would
+    /// refuse first). The refusal must be the second read's, and the
+    /// connecting process must still be attested unsandboxed then.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_request_another_process_sent_on_the_connection_is_refused() {
+        let op = ControlOp::Kill {
+            id: "c-1".to_string(),
+        };
+        let dir = tempfile::tempdir().expect("scratch");
+        let path = dir.path().join("bg.sock");
+        let listener = UnixListener::bind(&path).expect("bind");
+        let connect = |script: &str| {
+            std::process::Command::new("/bin/zsh")
+                .arg("-c")
+                .arg(script)
+                .arg("zsh")
+                .arg(&path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn zsh")
+        };
+        let serve = |listener: &UnixListener| {
+            let (server, _) = listener.accept().expect("accept");
+            server.set_read_timeout(Some(Duration::from_secs(10))).expect("timeout");
+            let peer = ah_ipc::PeerProcess::of_unix_fd(server.as_raw_fd());
+            let mut byte = [0u8; 1];
+            (&server).read_exact(&mut byte).expect("the request arrives");
+            let answer = require_unsandboxed_peer(&peer, &server, &op);
+            (answer, peer.sandbox_attestation())
+        };
+        let mut own = connect(
+            "zmodload zsh/net/socket; zsocket -d 3 \"$1\" || exit 1; /bin/sleep 1; print -n r >&3; /bin/sleep 5; :",
+        );
+        let (admitted, _) = serve(&listener);
+        let mut taken = connect(
+            "zmodload zsh/net/socket; zsocket -d 3 \"$1\" || exit 1; { /bin/sleep 1; print -n r >&3; /bin/sleep 5 } & /bin/sleep 10; :",
+        );
+        let (refused, connector_then) = serve(&listener);
+        for child in [&mut own, &mut taken] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert_eq!(
+            admitted,
+            Ok(()),
+            "the connecting process's own request is admitted"
+        );
+        assert_eq!(
+            connector_then,
+            ah_ipc::SandboxAttestation::Unsandboxed,
+            "the connecting process still runs outside every sandbox"
+        );
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|reason| reason.contains("came from another process")),
+            "a request another process sent on the connection must be refused as one: {refused:?}"
+        );
     }
 
     /// A **sandboxed** peer cannot drive this session's background

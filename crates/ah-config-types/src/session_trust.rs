@@ -479,14 +479,32 @@ pub fn resolve_session_trust_class_with_scope(
 
 /// Read [`THIRD_PARTY_GRANT_ENV`] and classify it.
 ///
-/// `unset`, empty, `0`, `false` and `no` (case-insensitively, after trimming)
-/// mean [`ThirdPartyGrantPresence::Absent`]; **everything else** means
-/// `Present`. The asymmetry is deliberate: an unrecognized value must not be
-/// read as "no grant".
+/// `unset`, empty, `0`, `false`, `no` and `off` (case-insensitively, after
+/// trimming) mean [`ThirdPartyGrantPresence::Absent`]; **everything else** means
+/// `Present`, including a value that is not valid Unicode. The asymmetry is
+/// deliberate: an unrecognized value must not be read as "no grant".
+///
+/// The variable is read with [`std::env::var_os`]: a reader that treats every
+/// [`std::env::var`] error as "unset" reads [`std::env::VarError::NotUnicode`]
+/// as no grant, so any non-Unicode byte sequence would switch the grant off.
 pub fn third_party_grant_presence_from_env() -> ThirdPartyGrantPresence {
-    match std::env::var(THIRD_PARTY_GRANT_ENV) {
-        Err(_) => ThirdPartyGrantPresence::Absent,
-        Ok(raw) => third_party_grant_presence_from_marker(&raw),
+    third_party_grant_presence_from_os(std::env::var_os(THIRD_PARTY_GRANT_ENV).as_deref())
+}
+
+/// Classify the marker as the environment holds it: `None` when unset. A value
+/// that is not valid Unicode cannot be one of the recognized "no grant"
+/// spellings, so it is a grant in force (fail closed). Split out from
+/// [`third_party_grant_presence_from_env`] so the decision is testable without
+/// mutating process environment.
+pub fn third_party_grant_presence_from_os(
+    raw: Option<&std::ffi::OsStr>,
+) -> ThirdPartyGrantPresence {
+    match raw {
+        None => ThirdPartyGrantPresence::Absent,
+        Some(value) => match value.to_str() {
+            Some(text) => third_party_grant_presence_from_marker(text),
+            None => ThirdPartyGrantPresence::Present,
+        },
     }
 }
 
@@ -743,7 +761,7 @@ mod tests {
     /// on drop rather than at the end of the body.
     #[test]
     fn t_the_env_reader_actually_reads_the_environment() {
-        struct Guard(Option<String>);
+        struct Guard(Option<std::ffi::OsString>);
         impl Drop for Guard {
             fn drop(&mut self) {
                 match &self.0 {
@@ -752,7 +770,7 @@ mod tests {
                 }
             }
         }
-        let _restore = Guard(std::env::var(THIRD_PARTY_GRANT_ENV).ok());
+        let _restore = Guard(std::env::var_os(THIRD_PARTY_GRANT_ENV));
 
         // Absent: the variable unset must read as no grant.
         unsafe { std::env::remove_var(THIRD_PARTY_GRANT_ENV) };
@@ -788,6 +806,56 @@ mod tests {
                 ThirdPartyGrantPresence::Absent,
                 "{absent:?} must read as no grant"
             );
+        }
+
+        // A set value that is not valid Unicode is a grant in force. A reader
+        // that treats any `env::var` error as unset would read it as no grant.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let not_unicode = std::ffi::OsStr::from_bytes(b"n\xffo");
+            unsafe { std::env::set_var(THIRD_PARTY_GRANT_ENV, not_unicode) };
+            assert!(
+                std::env::var(THIRD_PARTY_GRANT_ENV).is_err(),
+                "the probe value must not be Unicode"
+            );
+            assert_eq!(
+                third_party_grant_presence_from_env(),
+                ThirdPartyGrantPresence::Present,
+                "a non-Unicode marker must read as a grant in force"
+            );
+            assert!(SessionTrustClass::from_env().third_party_no_store().is_some());
+        }
+    }
+
+    /// The OS-string classifier: unset is no grant, a recognized spelling is
+    /// classified as by [`third_party_grant_presence_from_marker`], and a value
+    /// that is not valid Unicode is a grant in force.
+    #[test]
+    fn t_a_marker_that_is_not_unicode_is_a_grant_in_force() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            third_party_grant_presence_from_os(None),
+            ThirdPartyGrantPresence::Absent
+        );
+        assert_eq!(
+            third_party_grant_presence_from_os(Some(OsStr::new("no"))),
+            ThirdPartyGrantPresence::Absent
+        );
+        assert_eq!(
+            third_party_grant_presence_from_os(Some(OsStr::new("1"))),
+            ThirdPartyGrantPresence::Present
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            for bytes in [&b"\xff"[..], &b"n\xffo"[..], &b"0\x80"[..]] {
+                assert_eq!(
+                    third_party_grant_presence_from_os(Some(OsStr::from_bytes(bytes))),
+                    ThirdPartyGrantPresence::Present,
+                    "{bytes:?} is not Unicode and must read as a grant in force"
+                );
+            }
         }
     }
 

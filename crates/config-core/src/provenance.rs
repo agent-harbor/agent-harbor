@@ -528,6 +528,10 @@ pub enum PinRefusal {
     /// every scope's request; a pin would mask a stricter request from a
     /// higher layer before the floor could see it.
     SecurityCritical,
+    /// The pinned value is a setting of `[sandbox]` or of a sandbox profile. An
+    /// untrusted layer may only tighten those, and the sandbox profile resolver
+    /// decides that from every layer's value.
+    SandboxSetting,
     /// The pinned path is, or contains, a daemon-wide key the pinning layer
     /// may not set (`ah_config_types::key_scopes`). A workspace, database or
     /// repository layer cannot set such a key, so it cannot pin it either:
@@ -542,7 +546,7 @@ pub enum PinRefusal {
 pub struct RefusedPin {
     /// The refused dotted path: the declared entry for
     /// [`PinRefusal::SetsNothing`], the set leaf for
-    /// [`PinRefusal::SecurityCritical`].
+    /// [`PinRefusal::SecurityCritical`] and [`PinRefusal::SandboxSetting`].
     pub key: String,
     /// The scope that declared it.
     pub scope: Scope,
@@ -559,6 +563,9 @@ impl PinRefusal {
             }
             PinRefusal::SecurityCritical => {
                 "it is a security-critical key, which an untrusted layer may narrow but not pin"
+            }
+            PinRefusal::SandboxSetting => {
+                "it is a sandbox setting, which an untrusted layer may tighten but not pin"
             }
             PinRefusal::OutOfScope => {
                 "it is a daemon-wide key, which this layer may not set, so it may not pin it"

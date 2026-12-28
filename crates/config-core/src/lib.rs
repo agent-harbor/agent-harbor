@@ -1342,9 +1342,10 @@ fn value_at<'a>(v: &'a J, dotted: &str) -> Option<&'a J> {
 /// table, mask the table's other keys out of the database repository layer, the
 /// environment, `--config` and flags — vetoing their values without stating
 /// any of its own. A narrowed leaf that is, or
-/// lies within, a security-critical key is not pinned either: the monotonic
-/// floor decides those from every scope's request, and a pin would hide a
-/// stricter request from a higher layer before the floor saw it.
+/// lies within, a security-critical key, or any setting of `[sandbox]` or of a
+/// sandbox profile, is not pinned either: the monotonic floor and the sandbox
+/// resolver decide those from every scope's request, and a pin would hide a
+/// stricter request from a higher layer before they saw it.
 ///
 /// **Any** layer, whatever its tier, may not pin a daemon-wide key its scope
 /// does not admit (`ah_config_types::key_scopes`): a workspace or database
@@ -1402,6 +1403,8 @@ fn layer_pins(
             covers_any = true;
             if touches_security_critical_key(leaf) {
                 refuse(leaf, PinRefusal::SecurityCritical);
+            } else if is_sandbox_setting(leaf) {
+                refuse(leaf, PinRefusal::SandboxSetting);
             } else {
                 pins.insert(leaf.clone());
             }
@@ -1424,6 +1427,23 @@ fn touches_security_critical_key(key: &str) -> bool {
     // A templated `agent-config` key (`agent-config.mcp-servers.*.command`)
     // never matches a concrete leaf literally, so the leaf is classified.
     || ah_config_types::policy_floor::agent_config_key(key).is_some()
+}
+
+/// Whether the dotted `key` is a setting of `[sandbox]`, or lies in the sandbox
+/// profile table in either of its forms: the profile resolver compares those across
+/// layers (`specs/Sandboxing/Sandbox-Profile-Catalog.md` § Resolution).
+fn is_sandbox_setting(key: &str) -> bool {
+    use ah_config_types::sandbox_profiles::{
+        LEGACY_PROFILES_KEY, PROFILES_KEY, SANDBOX_SECTION_KEY, sandbox_section_keys,
+    };
+    let mut parts = key.split('.');
+    match parts.next() {
+        Some(PROFILES_KEY | LEGACY_PROFILES_KEY) => true,
+        Some(SANDBOX_SECTION_KEY) => {
+            parts.next().is_none_or(|setting| sandbox_section_keys().contains(setting))
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]

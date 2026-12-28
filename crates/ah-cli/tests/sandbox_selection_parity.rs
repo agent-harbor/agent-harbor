@@ -429,6 +429,30 @@ const ROWS: &[Row] = &[
         repo_config: "[sandbox]\nprofile = \"disabled\"\n",
         refused: Some("sandbox_untrusted_layer_widens"),
     },
+    Row {
+        name: "a repository's tmpfs-size above the user's",
+        flags: &[],
+        env: &[],
+        user_config: "[sandbox]\nprofile = \"local\"\ntmpfs-size = \"64m\"\n",
+        repo_config: "[sandbox]\ntmpfs-size = \"0\"\n",
+        refused: Some("sandbox_untrusted_layer_widens"),
+    },
+    Row {
+        name: "the user's variable over both",
+        flags: &[],
+        env: &[("AH_SANDBOX_TMPFS_SIZE", "128m")],
+        user_config: "[sandbox]\nprofile = \"local\"\ntmpfs-size = \"64m\"\n",
+        repo_config: "[sandbox]\ntmpfs-size = \"0\"\n",
+        refused: None,
+    },
+    Row {
+        name: "a repository selecting another kind",
+        flags: &[],
+        env: &[],
+        user_config: "",
+        repo_config: "[sandbox]\nprofile = \"vm\"\n",
+        refused: Some("sandbox_untrusted_layer_widens"),
+    },
 ];
 
 /// One row's answers: every command's outcome, in `COMMANDS` order, and, for

@@ -290,9 +290,8 @@ pub async fn api_key_session(
     let Some(api_key) = headers
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("ApiKey "))
-        .map(str::trim)
-        .filter(|key| !key.is_empty())
+        .filter(|value| value.starts_with("ApiKey "))
+        .and_then(|value| crate::auth::scheme_credential(value, "ApiKey"))
     else {
         return error(
             StatusCode::UNAUTHORIZED,

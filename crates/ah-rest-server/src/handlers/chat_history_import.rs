@@ -411,12 +411,19 @@ impl ChatImportUploader {
             .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default();
-        // The credential is read exactly as the tenant middleware read it
-        // (`resolve_single_user_tenant_context`: every leading scheme word
-        // stripped, then trimmed), so every credential it admitted resolves
-        // here to the same identity.
+        Self::of_credential(&auth, presented)
+    }
+
+    /// The uploader an `Authorization` header `presented` names, read
+    /// exactly as the tenant middleware read it
+    /// (`resolve_single_user_tenant_context`: an `ApiKey` or a `Bearer`
+    /// credential by [`crate::auth::scheme_credential`]), so every credential
+    /// it admitted
+    /// resolves here to the same identity.
+    fn of_credential(auth: &crate::auth::AuthConfig, presented: &str) -> Result<Self, ServerError> {
         if presented.starts_with("ApiKey ") {
-            let key = presented.trim_start_matches("ApiKey ").trim();
+            let key = crate::auth::scheme_credential(presented, "ApiKey")
+                .ok_or_else(|| ServerError::Auth("Invalid API key".to_string()))?;
             let identity = auth.authenticate_api_key(key)?;
             return Ok(Self::ApiKey {
                 principal: identity.user_id.unwrap_or_else(|| {
@@ -425,8 +432,8 @@ impl ChatImportUploader {
                 key_name: identity.key_name,
             });
         }
-        if presented.starts_with("Bearer ") {
-            let token = presented.trim_start_matches("Bearer ").trim();
+        if crate::auth::is_bearer_scheme(presented) {
+            let token = crate::auth::bearer_token(presented).unwrap_or_default();
             let claims = auth.validate_key_bound_jwt(token)?;
             return Ok(Self::LoginSession {
                 principal: claims.claims.sub,
@@ -728,4 +735,60 @@ async fn read_body(body: Body, length: Option<u64>) -> Result<Vec<u8>, ImportRef
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod bearer_credential_tests {
+    use super::*;
+
+    /// The uploader's bearer credential is read as the tenant middleware
+    /// reads it ([`crate::auth::bearer_token`]): under two scheme words it
+    /// does not resolve; under the scheme word in lower case it does.
+    ///
+    /// Mutation: strip every leading `Bearer ` here and the two-scheme row
+    /// resolves (red).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_uploaders_bearer_credential_follows_one_scheme_word() {
+        let secret = "chat-import-test-secret";
+        let auth = crate::auth::AuthConfig::with_jwt_secret(secret.to_string());
+        let token = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            &crate::auth::KeyBoundClaims {
+                claims: crate::auth::Claims {
+                    sub: "owner".to_string(),
+                    exp: usize::try_from(chrono::Utc::now().timestamp() + 300).unwrap_or(0),
+                    iss: None,
+                    aud: None,
+                    org_id: None,
+                    project_id: None,
+                    roles: vec!["owner".to_string()],
+                    active_team_id: None,
+                },
+                api_key_name: None,
+                api_key_binding: None,
+                manager_session: None,
+            },
+            &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .expect("encode a token");
+        assert!(
+            matches!(
+                ChatImportUploader::of_credential(&auth, &format!("Bearer {token}")),
+                Ok(ChatImportUploader::LoginSession { .. })
+            ),
+            "vacuity: the credential under one scheme word resolves"
+        );
+        assert!(
+            ChatImportUploader::of_credential(&auth, &format!("Bearer Bearer {token}")).is_err(),
+            "the credential under two scheme words resolved"
+        );
+        assert!(
+            matches!(
+                ChatImportUploader::of_credential(&auth, &format!("bearer {token}")),
+                Ok(ChatImportUploader::LoginSession { .. })
+            ),
+            "vacuity: the credential under the scheme word in lower case resolves"
+        );
+    }
 }

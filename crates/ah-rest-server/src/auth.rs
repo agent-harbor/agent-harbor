@@ -452,9 +452,10 @@ impl AuthConfig {
     /// ([`MANAGER_SESSION_CLAIM`]), read from a token that validated: `None`
     /// for every other credential, for a token without the claim, and for one
     /// that does not validate (the claim of a forged or unsigned token is
-    /// never read).
+    /// never read). The token is the one the validators read
+    /// ([`bearer_token`]).
     pub fn manager_session_claim(&self, authorization: Option<&str>) -> Option<String> {
-        let token = authorization?.strip_prefix("Bearer ")?.trim();
+        let token = bearer_token(authorization?)?;
         self.validate_key_bound_jwt(token).ok()?.manager_session
     }
 
@@ -482,17 +483,18 @@ impl AuthConfig {
     /// the shared key, a per-user key, a session minted otherwise. An invalid
     /// credential is an error. The credential is never logged.
     pub fn client_name_of(&self, authorization: &str) -> Result<Option<String>, ServerError> {
-        let (scheme, credential) = authorization
-            .split_once(' ')
-            .ok_or_else(|| ServerError::Auth("malformed Authorization header".to_string()))?;
-        let credential = credential.trim();
-        match scheme {
-            "ApiKey" => Ok(self.authenticate_api_key(credential)?.key_name),
-            "Bearer" => Ok(self.validate_key_bound_jwt(credential)?.api_key_name),
-            _ => Err(ServerError::Auth(
-                "unsupported Authorization scheme".to_string(),
-            )),
+        if is_bearer_scheme(authorization) {
+            let token = bearer_token(authorization).unwrap_or_default();
+            return Ok(self.validate_key_bound_jwt(token)?.api_key_name);
         }
+        if authorization.starts_with("ApiKey ") {
+            let key = scheme_credential(authorization, "ApiKey")
+                .ok_or_else(|| ServerError::Auth("Invalid API key".to_string()))?;
+            return Ok(self.authenticate_api_key(key)?.key_name);
+        }
+        Err(ServerError::Auth(
+            "unsupported Authorization scheme".to_string(),
+        ))
     }
 
     /// Extract authentication headers for HTTP requests
@@ -599,6 +601,45 @@ pub struct ApiKeyIdentity {
     pub key_name: Option<String>,
 }
 
+/// The credential of an authorization header of the scheme `scheme`: the
+/// header is the scheme word (in any case), exactly one space and the
+/// credential, which is not empty and holds no whitespace. Anything else is
+/// `None`: a repeated scheme word, two spaces, a space before or after the
+/// credential, a tab. Every reader of a `Bearer`, `ApiKey` or `AhSdkToken`
+/// credential takes it from here and refuses a header of its scheme that is
+/// not of this form.
+pub fn scheme_credential<'a>(authorization: &'a str, scheme: &str) -> Option<&'a str> {
+    let (word, credential) = authorization.split_once(' ')?;
+    if !word.eq_ignore_ascii_case(scheme)
+        || credential.is_empty()
+        || credential.contains(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(credential)
+}
+
+/// The credential of a `Bearer` authorization header: the header is the
+/// scheme word `Bearer` (in any case), one space and the credential, which
+/// holds no whitespace ([`scheme_credential`]). Anything else is `None`, and a
+/// header of the `Bearer` scheme ([`is_bearer_scheme`]) that is not of this
+/// form is refused. The
+/// validators, [`AuthConfig::manager_session_claim`] and the chat-history
+/// import's attribution take the credential from here, so a request is
+/// validated and attributed from one token.
+pub fn bearer_token(authorization: &str) -> Option<&str> {
+    scheme_credential(authorization, "Bearer")
+}
+
+/// Whether an authorization header is of the `Bearer` scheme: its first
+/// word, before a space, is `Bearer` in any case. Its credential is
+/// [`bearer_token`].
+pub fn is_bearer_scheme(authorization: &str) -> bool {
+    authorization
+        .split_once(' ')
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
+}
+
 /// Authentication middleware
 pub async fn auth_middleware(
     auth_config: AuthConfig,
@@ -621,12 +662,12 @@ pub async fn auth_middleware(
     let auth_header = req.headers().get(header::AUTHORIZATION).and_then(|h| h.to_str().ok());
 
     let auth_result = match auth_header {
-        Some(auth) if auth.starts_with("ApiKey ") => {
-            let api_key = auth.trim_start_matches("ApiKey ");
-            auth_config.validate_api_key(api_key).map(|_| ())
-        }
-        Some(auth) if auth.starts_with("Bearer ") => {
-            let token = auth.trim_start_matches("Bearer ");
+        Some(auth) if auth.starts_with("ApiKey ") => match scheme_credential(auth, "ApiKey") {
+            Some(api_key) => auth_config.validate_api_key(api_key).map(|_| ()),
+            None => Err(ServerError::Auth("Invalid API key".to_string())),
+        },
+        Some(auth) if is_bearer_scheme(auth) => {
+            let token = bearer_token(auth).unwrap_or_default();
             auth_config.validate_jwt(token).map(|_| ())
         }
         _ => {
@@ -1252,5 +1293,116 @@ mod tests {
         .unwrap();
         assert!(unbound.get(API_KEY_NAME_CLAIM).is_none());
         assert!(unbound.get(API_KEY_BINDING_CLAIM).is_none());
+    }
+
+    /// An `ApiKey` or `AhSdkToken` header is read by the same rule as a
+    /// `Bearer` one: one scheme word, exactly one space and a credential that
+    /// holds no whitespace; a repeated scheme word has no credential.
+    ///
+    /// Mutation: strip every leading scheme word, or trim the credential, and
+    /// a row below fails (red).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn every_scheme_carries_one_scheme_word() {
+        for scheme in ["ApiKey", "AhSdkToken", "Bearer"] {
+            assert_eq!(
+                scheme_credential(&format!("{scheme} abc"), scheme),
+                Some("abc"),
+                "vacuity: the credential of {scheme}"
+            );
+            for header in [
+                format!("{scheme} {scheme} abc"),
+                format!("{scheme}  abc"),
+                format!("{scheme} abc "),
+                format!("{scheme} "),
+                format!("{scheme}\tabc"),
+            ] {
+                assert_eq!(
+                    scheme_credential(&header, scheme),
+                    None,
+                    "not one scheme word, one space and a credential: {header:?}"
+                );
+            }
+        }
+        assert_eq!(
+            scheme_credential("ApiKey abc", "AhSdkToken"),
+            None,
+            "another scheme has no credential here"
+        );
+    }
+
+    /// A bearer header is one scheme word (`Bearer`, in any case), one space
+    /// and a credential that holds no whitespace; anything else has no
+    /// credential. The Manager claim is read from that same credential.
+    ///
+    /// Mutation: accept the scheme word in one case only, or a credential
+    /// holding whitespace, or read the claim after every leading `Bearer `,
+    /// and a row below fails (red).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_bearer_header_carries_one_scheme_word() {
+        assert_eq!(
+            bearer_token("Bearer abc"),
+            Some("abc"),
+            "vacuity: the credential"
+        );
+        for scheme in ["bearer", "BEARER", "bEaReR"] {
+            assert_eq!(
+                bearer_token(&format!("{scheme} abc")),
+                Some("abc"),
+                "the scheme word in any case: {scheme}"
+            );
+            assert!(
+                is_bearer_scheme(&format!("{scheme} abc")),
+                "the scheme in any case"
+            );
+        }
+        for header in [
+            "Bearer  abc",
+            "Bearer abc ",
+            "Bearer a bc",
+            "Bearer\tabc",
+            "Bearer Bearer abc",
+            "Bearer ",
+            "Bearer",
+            "Bearerabc",
+            "ApiKey abc",
+        ] {
+            assert_eq!(
+                bearer_token(header),
+                None,
+                "not one scheme word, one space and a credential: {header:?}"
+            );
+        }
+        assert!(
+            is_bearer_scheme("Bearer  abc"),
+            "a malformed Bearer header is of the scheme"
+        );
+        assert!(!is_bearer_scheme("ApiKey abc"), "another scheme");
+        assert!(!is_bearer_scheme("Bearerabc"), "no scheme word");
+        let config = AuthConfig::with_jwt_secret(TEST_SECRET.to_string());
+        let token = encode(
+            &Header::new(Algorithm::HS256),
+            &KeyBoundClaims {
+                claims: valid_claims(),
+                api_key_name: None,
+                api_key_binding: None,
+                manager_session: Some("sess-manager".to_string()),
+            },
+            &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
+        )
+        .expect("encode a Manager token");
+        let once = format!("Bearer {token}");
+        let twice = format!("Bearer Bearer {token}");
+        assert_eq!(
+            config.manager_session_claim(Some(&once)).as_deref(),
+            Some("sess-manager"),
+            "vacuity: the token names its Manager session"
+        );
+        assert_eq!(
+            config.manager_session_claim(Some(&twice)),
+            None,
+            "a malformed header names no session"
+        );
     }
 }

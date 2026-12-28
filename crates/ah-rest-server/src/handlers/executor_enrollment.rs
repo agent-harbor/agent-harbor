@@ -2495,8 +2495,7 @@ pub async fn bootstrap_pickup(
 
 fn extract_bearer(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(AUTHORIZATION)?.to_str().ok()?;
-    let stripped = raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer "))?;
-    Some(stripped.trim().to_string())
+    crate::auth::bearer_token(raw).map(str::to_string)
 }
 
 // =============================================================================

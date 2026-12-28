@@ -576,6 +576,23 @@ async fn acp_connect(
     })
 }
 
+/// A Bearer token the gateway accepts: one that validates and carries no
+/// Manager claim. A Manager acts through the REST API, which checks its
+/// credential (the route allowlist, the mandate for what it acts on:
+/// `specs/Manager-Agent.md`, the Manager token's allowlist); the gateway
+/// applies none of that, so it serves no Manager credential.
+fn gateway_jwt(auth: &AuthConfig, token: &str) -> Result<Claims, ServerError> {
+    let claims = auth.validate_key_bound_jwt(token)?;
+    if claims.manager_session.is_some() {
+        return Err(ServerError::Auth(
+            "a Manager credential is not served on the ACP gateway; a Manager acts through the \
+             REST API"
+                .to_string(),
+        ));
+    }
+    Ok(claims.claims)
+}
+
 fn authenticate(
     auth: &AuthConfig,
     policy: AcpAuthPolicy,
@@ -589,17 +606,23 @@ fn authenticate(
     // Prefer Authorization header
     if let Some(value) = headers.get(axum::http::header::AUTHORIZATION) {
         if let Ok(v) = value.to_str() {
-            if let Some(stripped) = v.strip_prefix("ApiKey ") {
-                return auth.validate_api_key(stripped).map(|_| None);
+            if v.starts_with("ApiKey ") {
+                return match crate::auth::scheme_credential(v, "ApiKey") {
+                    Some(key) => auth.validate_api_key(key).map(|_| None),
+                    None => Err(ServerError::Auth("Invalid API key".to_string())),
+                };
             }
-            if let Some(stripped) = v.strip_prefix("Bearer ") {
-                return auth.validate_jwt(stripped).map(Some);
+            if crate::auth::is_bearer_scheme(v) {
+                return match crate::auth::bearer_token(v) {
+                    Some(token) => gateway_jwt(auth, token).map(Some),
+                    None => Err(ServerError::Auth("Invalid bearer token".to_string())),
+                };
             }
         }
     }
 
     if let Some(token) = &credentials.bearer_token {
-        return auth.validate_jwt(token).map(Some);
+        return gateway_jwt(auth, token).map(Some);
     }
 
     if let Some(key) = &credentials.api_key {
@@ -3357,6 +3380,89 @@ pub async fn ws_echo(url: &str, message: Value) -> ServerResult<Value> {
 mod tests {
     use super::*;
     use ah_core::task_manager_wire::CommandChunkPayload;
+
+    /// The gateway serves no Manager credential: a token carrying the Manager
+    /// claim is refused, in the header and in the request alike; an ordinary
+    /// token signed with the same secret is accepted (the negative control).
+    ///
+    /// Mutation: accept the token without reading its Manager claim and the
+    /// Manager rows go red.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_gateway_refuses_a_manager_credential() {
+        let secret = "acp-gateway-test-secret";
+        let auth = AuthConfig {
+            jwt_secret: Some(secret.to_string()),
+            ..AuthConfig::default()
+        };
+        let config = crate::config::ServerConfig {
+            jwt_secret: Some(secret.to_string()),
+            ..crate::config::ServerConfig::default()
+        };
+        let manager = crate::manager_consent::mint_manager_jwt_with(
+            &config,
+            "owner",
+            &ah_local_db::TenantContext::default(),
+            "sess-manager",
+            std::time::Duration::from_secs(300),
+        )
+        .expect("mint a Manager credential");
+        let ordinary = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            &crate::auth::KeyBoundClaims {
+                claims: Claims {
+                    sub: "owner".to_string(),
+                    exp: usize::try_from(chrono::Utc::now().timestamp() + 300).unwrap_or(0),
+                    iss: None,
+                    aud: None,
+                    org_id: None,
+                    project_id: None,
+                    roles: vec!["owner".to_string()],
+                    active_team_id: None,
+                },
+                api_key_name: None,
+                api_key_binding: None,
+                manager_session: None,
+            },
+            &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .expect("encode an ordinary token");
+        for (what, token, accepted) in [
+            ("a Manager credential", &manager, false),
+            ("an ordinary token", &ordinary, true),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {token}").parse().expect("a header value"),
+            );
+            let none = AcpCredentials {
+                api_key: None,
+                bearer_token: None,
+            };
+            let by_header = authenticate(&auth, AcpAuthPolicy::InheritRestAuth, &none, &headers);
+            assert_eq!(
+                by_header.is_ok(),
+                accepted,
+                "{what} in the header: {by_header:?}"
+            );
+            let in_request = AcpCredentials {
+                api_key: None,
+                bearer_token: Some(token.clone()),
+            };
+            let by_request = authenticate(
+                &auth,
+                AcpAuthPolicy::InheritRestAuth,
+                &in_request,
+                &HeaderMap::new(),
+            );
+            assert_eq!(
+                by_request.is_ok(),
+                accepted,
+                "{what} in the request: {by_request:?}"
+            );
+        }
+    }
 
     /// Verifies terminal update serializes PTY data and resize events correctly.
     #[test]

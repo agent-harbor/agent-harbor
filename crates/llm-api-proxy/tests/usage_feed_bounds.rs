@@ -545,3 +545,51 @@ async fn a_backlog_file_with_an_oversized_record_is_delivered() {
     let drops = forwarder.drops();
     assert_eq!((drops.refused, drops.backlog_file), (0, 0));
 }
+
+/// A backlog file with a usage object nested past the parser's limit, as a
+/// proxy that did not bound the nesting left it, is delivered whole: every
+/// record arrives with its counts.
+#[tokio::test]
+async fn a_backlog_file_nested_past_the_parsers_limit_is_delivered() {
+    let mut log = TestLog::new("deep-backlog");
+    let hub = Hub::start().await;
+    let state = tempfile::tempdir().expect("state dir");
+    let session = format!("ses-backlog-{}", uuid::Uuid::new_v4().simple());
+    let model = "claude-opus-5-5";
+    let usage = json!({"input_tokens": 70_000, "output_tokens": 9_000, "speed": "fast"});
+    let deep = built(&session, "req-deep", model, &usage);
+    let mut nested = usage.clone();
+    nested["deep"] = (0..124).fold(json!(1), |inner, _| json!([inner]));
+    let whole = with_whole_object(deep.clone(), "req-deep", &nested);
+    let other = built(&session, "req-other", model, &usage);
+
+    let file = state.path().join("usage-backlog.json");
+    let document = json!({
+        "format": "ah-usage-backlog/v1",
+        "items": [hub.item(&session, whole), hub.item(&session, other.clone())],
+    })
+    .to_string();
+    assert!(
+        serde_json::from_str::<Value>(&document).is_err(),
+        "vacuous: the parser reads the file"
+    );
+    std::fs::write(&file, document).expect("write the backlog file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))
+            .expect("owner-only");
+    }
+
+    let forwarder = hub.forwarder(state.path());
+    let arrived = hub.records(&session, &["req-deep", "req-other"]).await;
+    log.line(format!("{:?}; {arrived:?}", forwarder.drops()));
+    for (id, sent) in [("req-deep", &deep), ("req-other", &other)] {
+        let record = &arrived[id];
+        assert_eq!(counts(record), counts(sent), "{id}");
+        assert!((dollars(record) - dollars(sent)).abs() < 1e-9, "{id}");
+    }
+    assert!(settle(|| !file.exists()).await, "the file is delivered");
+    let drops = forwarder.drops();
+    assert_eq!((drops.refused, drops.backlog_file), (0, 0));
+}

@@ -405,6 +405,32 @@ mod tests {
 
     use super::*;
 
+    /// A peer that cannot be attested may not launch, not even as a
+    /// sandboxed process: Unknown is not Sandboxed. On macOS a peer that has
+    /// ended is Unknown, and its pid may already be another process's. The
+    /// control: this process, attested unsandboxed, is the user.
+    #[cfg(unix)]
+    #[test]
+    fn a_peer_that_cannot_be_attested_may_not_launch() {
+        use std::os::fd::AsRawFd as _;
+        let (_client, server) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        let this_process = ah_ipc::PeerProcess::of_unix_fd(server.as_raw_fd());
+        assert!(
+            matches!(
+                classify_caller(&this_process, true),
+                Ok(SupervisedLaunchCaller::User)
+            ),
+            "this process is the user"
+        );
+        assert!(
+            matches!(
+                classify_caller(&ah_ipc::PeerProcess::unknown(), true),
+                Err(refusal) if refusal.message.starts_with("the caller could not be attested")
+            ),
+            "a peer that cannot be attested must be refused as such"
+        );
+    }
+
     /// A launcher's request is a task the REST contract accepts, naming one
     /// session of the agent in the launcher's workspace.
     #[test]

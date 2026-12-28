@@ -306,3 +306,121 @@ async fn metrics_subscription_does_not_forward_credentials_on_redirect() {
     );
     log.record("redirect rejected; retry remained on the configured origin");
 }
+
+/// A bearer header is one scheme word (`Bearer`, in any case), one space and
+/// the credential. A credential after more than one scheme word or after two
+/// spaces is refused `401` by the tenant layer (single-user and multi-tenant)
+/// and by the authentication middleware, and the protected handler never
+/// runs; an ordinary credential after `Bearer ` or `bearer ` is admitted (the
+/// controls).
+///
+/// Mutation: let any one of the three readers strip every leading `Bearer `
+/// and its refused rows are admitted (red).
+#[tokio::test]
+async fn a_bearer_credential_follows_exactly_one_scheme_word() {
+    let mut log = TestLog::new("bearer-one-scheme-word");
+    let secret = "one-scheme-word-test-secret";
+    let auth = AuthConfig {
+        jwt_secret: Some(secret.to_string()),
+        ..AuthConfig::default()
+    };
+    let config = ah_rest_server::config::ServerConfig {
+        jwt_secret: Some(secret.to_string()),
+        ..ah_rest_server::config::ServerConfig::default()
+    };
+    let manager = ah_rest_server::manager_consent::mint_manager_jwt_with(
+        &config,
+        "owner",
+        &ah_local_db::TenantContext::default(),
+        "sess-manager",
+        Duration::from_secs(300),
+    )
+    .expect("mint a Manager credential");
+    let ordinary = jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+        &ah_rest_server::auth::Claims {
+            sub: "owner".to_string(),
+            exp: usize::try_from(chrono::Utc::now().timestamp() + 300).unwrap_or(0),
+            iss: None,
+            aud: None,
+            org_id: Some("11111111-1111-4111-8111-111111111111".to_string()),
+            project_id: None,
+            roles: vec!["owner".to_string()],
+            active_team_id: None,
+        },
+        &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .expect("encode an ordinary token");
+    let multi_tenant = |auth: AuthConfig| {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let handler_hits = hits.clone();
+        let app = Router::new()
+            .route(
+                "/api/v1/tasks",
+                get(move || {
+                    handler_hits.fetch_add(1, Ordering::SeqCst);
+                    async { "protected-task-id protected-task-payload" }
+                }),
+            )
+            .layer(middleware::from_fn_with_state(
+                create_tenant_layer(TenantMiddlewareConfig {
+                    deployment_mode: ah_rest_server::config::DeploymentMode::MultiTenant,
+                    auth_config: auth,
+                    ..Default::default()
+                }),
+                tenant_middleware,
+            ));
+        (app, hits)
+    };
+    for layer in [
+        "single-user tenant layer",
+        "multi-tenant tenant layer",
+        "auth middleware",
+    ] {
+        // The lower-case control is last: a mutant that reads one spelling
+        // only fails on a refused row first.
+        for (token, scheme, admitted) in [
+            (&ordinary, "Bearer ", true),
+            (&ordinary, "Bearer  ", false),
+            (&ordinary, "Bearer Bearer ", false),
+            (&manager, "Bearer Bearer ", false),
+            (&manager, "Bearer Bearer Bearer ", false),
+            (&ordinary, "bearer ", true),
+        ] {
+            let what = format!("a credential after {scheme:?}");
+            let authorization = format!("{scheme}{token}");
+            let (app, hits) = match layer {
+                "single-user tenant layer" => protected_router(auth.clone(), true),
+                "multi-tenant tenant layer" => multi_tenant(auth.clone()),
+                _ => protected_router(auth.clone(), false),
+            };
+            let request = Request::builder()
+                .uri("/api/v1/tasks")
+                .header("Authorization", &authorization)
+                .body(Body::empty())
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            log.record(format!("{layer}: {what}: status={status} body={body:?}"));
+            if admitted {
+                assert_ne!(
+                    status,
+                    StatusCode::UNAUTHORIZED,
+                    "vacuity: {layer} refuses {what}: {body:?}"
+                );
+            } else {
+                assert_eq!(
+                    status,
+                    StatusCode::UNAUTHORIZED,
+                    "{layer} admitted {what}: {body:?}"
+                );
+                assert_eq!(
+                    hits.load(Ordering::SeqCst),
+                    0,
+                    "{layer}: the handler ran for {what}"
+                );
+            }
+        }
+    }
+}

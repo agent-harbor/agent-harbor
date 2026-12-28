@@ -63,6 +63,26 @@
   - Not shown: how long this =status= takes in a repository of the size
     above, and so whether it accounts for all of the 8 minutes.
 
+* Seen again
+
+  2026-12-28, version 0.6.29, Linux: =ah claude --no-sandbox --working-copy
+  in-place --fs-snapshots disable --home-isolation host=, started at the top
+  of a repository with about 330 folders in its work tree, on a host with a
+  busy disk.
+
+  - The terminal stayed empty for more than 7 minutes. All that time =ah= had
+    one child, a =git= that walked the folders and wrote nothing. By then it
+    had only reached the first few of them in the alphabet.
+  - When the terminal window was closed, =ah= went on without it. After the
+    first =git= ended it started a second one over the same work tree. While
+    this =ah= ran, a new launch under the same session name was refused.
+  - When =ah= was ended, the second =git= went on without a parent until it
+    was ended by hand.
+  - In a new, empty folder the agent started within a minute.
+  - The arguments of the two =git= calls were not read. That they are the
+    =status= at the launch and the one at the session's end is inferred from
+    the source.
+
 * Related
 
   - [[file:2026-11-23-session-git-end-capture-goes-through-repositories-one-after-another.org]]

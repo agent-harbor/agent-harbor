@@ -7,9 +7,14 @@
 # stays agent-harbor's own unit; this one takes everything that differs
 # between instances from the instance's file,
 #   ~/.config/land-queue/<instance>.env
-# and is installed and started with
+# and its unit file is installed with
 #   cp scripts/land-queue@.service ~/.config/systemd/user/
-#   systemctl --user daemon-reload && systemctl --user enable --now land-queue@<instance>
+#   systemctl --user daemon-reload
+#
+# The landing queue is switched off. Don't enable or start an instance until
+# agent-harbor's AGENTS.md, "Landing on `agents`", says that the queue runs
+# again; until then everybody pushes to the repository's `agents` branch
+# directly.
 #
 # The instance file is a systemd EnvironmentFile (KEY=value lines; `#`
 # comments). Its variables:

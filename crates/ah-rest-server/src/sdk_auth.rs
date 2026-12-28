@@ -740,11 +740,12 @@ pub async fn sdk_auth_middleware(
         return next.run(req).await;
     };
 
-    let Some(token) = auth.strip_prefix("AhSdkToken ") else {
+    if !auth.starts_with("AhSdkToken ") {
         return next.run(req).await;
-    };
+    }
 
-    let claims = match state.sdk_tokens.validate(token.trim()) {
+    let token = crate::auth::scheme_credential(auth, "AhSdkToken").unwrap_or_default();
+    let claims = match state.sdk_tokens.validate(token) {
         Ok(claims) => claims,
         Err(err) => return err.into_response(),
     };

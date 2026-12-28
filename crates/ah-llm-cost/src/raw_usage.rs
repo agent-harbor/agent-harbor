@@ -246,7 +246,7 @@ pub fn reduce_raw_usage(
     max_depth: usize,
     omitted_modality_details: u64,
 ) -> Vec<u8> {
-    let document = serde_json::from_slice::<Value>(raw).unwrap_or(Value::Null);
+    let document = crate::read_json::<Value>(raw).unwrap_or(Value::Null);
     let usage = usage_object(&document).unwrap_or(&document);
 
     let mut kept = Map::new();
