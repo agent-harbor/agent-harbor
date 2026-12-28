@@ -199,6 +199,13 @@
       url = "github:pjd/pjdfstest";
       flake = false;
     };
+    # The RustSec advisory database `just check-cargo-deny` reads offline
+    # (specs/Dependency-Advisories.md, DAD-AREQ6). Pinned at a full sha and
+    # moved only by a commit of its own: `just bump-advisory-db`.
+    rustsec-advisory-db = {
+      url = "github:rustsec/advisory-db/068bac9e95e91bee1954a626d600301380d8cbe2";
+      flake = false;
+    };
     osx-kvm = {
       url = "github:kholia/OSX-KVM";
       flake = false;

@@ -665,6 +665,9 @@ In short:
   the tip of `agents`, **before any other work** (Step 1 of the promotion
   guide). Commit each confirmed fix there and push it. Pushes to it run no CI.
   Never rebase or force-push it.
+  Also run `just check-cargo-deny` there: the check of the Rust dependencies
+  against the pinned advisory database runs nowhere else
+  ([Dependency-Advisories.md](../../specs/Dependency-Advisories.md)).
 - **A fix outside a promotion** lands on `agents` by a fast-forward push, after
   the local gates pass. **No CI runs on `agents`**, by push or by pull request
   (operator decision 2026-09-29, metacraft-dev-guidelines

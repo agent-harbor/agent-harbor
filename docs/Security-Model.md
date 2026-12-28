@@ -583,7 +583,10 @@ CI/CD pipeline (`prek run`) executes:
 
 1. Rust test suite (unit + integration)
 2. Linter checks (clippy with security lints)
-3. Dependency audit (`cargo audit`)
+
+Whoever promotes `agents` to `dev` also runs `just check-cargo-deny`, which
+checks the Rust dependencies against a pinned advisory database
+([specs/Dependency-Advisories.md](../specs/Dependency-Advisories.md)).
 
 ---
 

@@ -970,6 +970,20 @@ check-workspace-dep-alignment:
 check-build-script-rerun:
     python3 "{{root-dir}}/scripts/check_build_script_rerun.py"
 
+# The dependency graph against the pinned RustSec advisory database and
+# deny.toml (specs/Dependency-Advisories.md), offline: the config check's
+# tests, the config check with its review-by dates and the snapshot's age
+# (each warns before it fails), then cargo-deny. Logs the snapshot's commit.
+# Run at the promotion of `agents` to `dev`.
+check-cargo-deny:
+    "{{root-dir}}/scripts/check-cargo-deny.sh"
+
+# Move the pinned advisory database to a commit (default: the tip of its main
+# branch), in flake.nix and flake.lock only, and print the commit message the
+# bump lands with, on its own (specs/Dependency-Advisories.md, DAD-AREQ6).
+bump-advisory-db rev="":
+    "{{root-dir}}/scripts/bump-advisory-db.sh" {{rev}}
+
 # Judge a `repro build --measure=trace --write-report=<file>` report for the
 # cache-substitution CI check: pass iff no build action executed, else name
 # each executed action with the portable cache's reason and say whether the run

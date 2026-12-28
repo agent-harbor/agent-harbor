@@ -2906,6 +2906,8 @@
     "RUSTFLAGS",
     "rustix",
     "rustls",
+    "rustsec",
+    "RUSTSEC",
     "rustup",
     "rustymimi",
     "Ruty",
