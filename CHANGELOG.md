@@ -158,6 +158,10 @@ view of the same history going forward.
   `AH_FS_SNAPSHOTS`) now does opt a launch into continuous snapshots. Until
   now the launcher's own `--fs-snapshots auto` default masked it, so only
   the flag could turn them on.
+- `ah health` names Zellij 0.44 as the minimum version. A newer Zellij, and
+  one whose version has a suffix, is reported without a warning; for one
+  below 0.44 the output says that `zellij action list-panes` is missing and
+  which version to install.
 
 ### Added
 

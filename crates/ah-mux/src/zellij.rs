@@ -409,29 +409,32 @@ fn current_pane_id(pane_env: Option<String>, session_env: Option<String>) -> Opt
 /// Compatibility; operator decision 2026-12-03).
 pub const ZELLIJ_SPLIT_MIN_VERSION: (u64, u64) = (0, 44);
 
-/// Whether a zellij reporting `version` (what [`Multiplexer::version`]
-/// returns for it: `zellij --version` without the leading `zellij `, such
-/// as `0.44.1`) can split a chosen pane
-/// ([`Multiplexer::can_split_a_chosen_pane`]): `true` from
-/// [`ZELLIJ_SPLIT_MIN_VERSION`] on. A version that is missing (detection
-/// failed) or that does not start with `<major>.<minor>` is taken as one that
-/// cannot, so the caller lays its view out without zellij rather than
-/// splitting a pane it cannot find again.
-pub fn zellij_version_can_split_a_chosen_pane(version: Option<&str>) -> bool {
-    let Some(version) = version else {
-        return false;
-    };
+/// The `(major, minor)` of a zellij `version` (what [`Multiplexer::version`]
+/// returns for it: `zellij --version` without the leading `zellij `, such as
+/// `0.44.1`). What follows the two numbers, a patch number or a suffix such as
+/// `-dev`, is not read. `None` when the text does not start with
+/// `<major>.<minor>`.
+pub fn zellij_version_number(version: &str) -> Option<(u64, u64)> {
     let version = version.trim();
     let version = version.strip_prefix("zellij ").unwrap_or(version).trim_start_matches('v');
     let mut parts = version.split('.');
-    let number = |part: Option<&str>| -> Option<u64> {
-        let digits: String = part?.chars().take_while(char::is_ascii_digit).collect();
+    let mut number = || -> Option<u64> {
+        let digits: String = parts.next()?.chars().take_while(char::is_ascii_digit).collect();
         digits.parse().ok()
     };
-    match (number(parts.next()), number(parts.next())) {
-        (Some(major), Some(minor)) => (major, minor) >= ZELLIJ_SPLIT_MIN_VERSION,
-        _ => false,
-    }
+    Some((number()?, number()?))
+}
+
+/// Whether a zellij reporting `version` can split a chosen pane
+/// ([`Multiplexer::can_split_a_chosen_pane`]): `true` from
+/// [`ZELLIJ_SPLIT_MIN_VERSION`] on. A version that is missing (detection
+/// failed) or that [`zellij_version_number`] cannot read is taken as one that
+/// cannot, so the caller lays its view out without zellij rather than
+/// splitting a pane it cannot find again.
+pub fn zellij_version_can_split_a_chosen_pane(version: Option<&str>) -> bool {
+    version
+        .and_then(zellij_version_number)
+        .is_some_and(|number| number >= ZELLIJ_SPLIT_MIN_VERSION)
 }
 
 /// Resolve an isolated Zellij socket directory for test environments.
@@ -2792,6 +2795,8 @@ esac"#
             "zellij 0.44.1",
             "v0.45.0",
             "1.0.0",
+            "0.44.0-rc.1",
+            "0.45-dev",
         ] {
             assert!(
                 zellij_version_can_split_a_chosen_pane(Some(version)),
@@ -2814,6 +2819,25 @@ esac"#
             );
         }
         assert!(!zellij_version_can_split_a_chosen_pane(None));
+    }
+
+    /// The number of a zellij version is its first two parts; a patch number
+    /// or a suffix after them is not read, and a text without both parts has
+    /// no number.
+    #[test]
+    fn zellij_version_number_reads_major_and_minor() {
+        for (version, number) in [
+            ("0.44.1", Some((0, 44))),
+            ("zellij 0.43.1", Some((0, 43))),
+            ("v1.2.3", Some((1, 2))),
+            ("0.45-dev", Some((0, 45))),
+            ("0.44.0-rc.1", Some((0, 44))),
+            ("0", None),
+            ("nightly", None),
+            ("", None),
+        ] {
+            assert_eq!(zellij_version_number(version), number, "{version:?}");
+        }
     }
 
     /// Verifies current_pane() returns None when ZELLIJ_PANE_ID is unset.
