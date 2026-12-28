@@ -22,7 +22,8 @@ pass/fail bar: the operator chooses, and the selection rule below is only a reco
 ## What was measured
 
 Each candidate read the 100 texts, and no synthesis failed. The GPU candidates ran on the speech
-GPU executor's second card. The CPU candidates ran in their own containers on the same host's CPUs.
+GPU executor's second card. Supertonic and BgTTS ran in their own containers on the same host's
+CPUs, and Piper through the call demo's Bulgarian TTS service.
 
 | Model                            | Where                    | Measured     | Host load (1 min) during the run |
 | -------------------------------- | ------------------------ | ------------ | -------------------------------- |
@@ -49,21 +50,21 @@ That set is secondary and is never pooled.
   - Development real-time factor was 9.0-12.6, 24-38 s per short sentence, at host load 130-200.
   - The measured run's first warm-up request was still unanswered after about 1.5 h, so the run
     was stopped and wrote no raw record. The server then went down.
-  - The model's own README reports a Bulgarian CER of 3.6 %, with another STT and corpus. A later
-    window is possible if the operator wants one; the pre-registration covers it unchanged.
+  - A later window is possible if the operator wants one; the pre-registration covers it
+    unchanged.
 
 ## Intelligibility and speed
 
 Round trip: the speech service's Whisper large-v3, language `bg`, with the glossary prompt.
 Intervals are 95 % bootstrap over texts (10,000 draws).
 
-| Model        | CER, 80 non-stress texts | WER, all | Glossary-term recall (`mixed`) | First audio, median  | RTF, median (p10-p90) | Peak GPU (card total)  |
-| ------------ | ------------------------ | -------- | ------------------------------ | -------------------- | --------------------- | ---------------------- |
-| Supertonic   | **0.056** (0.031-0.083)  | 0.098    | 0.53                           | 4.9 s (whole clip)   | 1.34 (0.76-2.22)      | CPU                    |
-| OmniVoice-BG | 0.064 (0.037-0.092)      | 0.110    | 0.53                           | 1.1 s (whole clip)   | 0.42 (0.25-0.76)      | 10.0 GB (≈2.5 GB own)  |
-| BgTTS        | 0.075 (0.051-0.102)      | 0.165    | 0.67                           | 3.3 s (whole clip)   | 1.13 (0.57-3.58)      | CPU                    |
-| Higgs        | 0.076 (0.048-0.106)      | 0.118    | 0.57                           | **0.41 s, streamed** | **0.34** (0.28-0.46)  | 20.7 GB (≈13.2 GB own) |
-| Piper        | 0.112 (0.076-0.148)      | 0.200    | 0.29                           | 1.2 s (whole clip)   | 0.41 (0.31-0.63)      | CPU                    |
+| Model        | CER, 80 non-stress texts | WER, all | Glossary-term recall (`mixed`) | First audio, median  | RTF, median (p10-p90) | Peak GPU memory (card total) |
+| ------------ | ------------------------ | -------- | ------------------------------ | -------------------- | --------------------- | ---------------------------- |
+| Supertonic   | **0.056** (0.031-0.083)  | 0.098    | 0.53                           | 4.9 s (whole clip)   | 1.34 (0.76-2.22)      | CPU                          |
+| OmniVoice-BG | 0.064 (0.037-0.092)      | 0.110    | 0.53                           | 1.1 s (whole clip)   | 0.42 (0.25-0.76)      | 10,033 MiB                   |
+| BgTTS        | 0.075 (0.051-0.102)      | 0.165    | 0.67                           | 3.3 s (whole clip)   | 1.13 (0.57-3.58)      | CPU                          |
+| Higgs        | 0.076 (0.048-0.106)      | 0.118    | 0.57                           | **0.41 s, streamed** | **0.34** (0.28-0.46)  | 20,651 MiB                   |
+| Piper        | 0.112 (0.076-0.148)      | 0.200    | 0.29                           | 1.2 s (whole clip)   | 0.41 (0.31-0.63)      | CPU                          |
 
 **Paired against BgTTS (CER, non-stress texts):**
 
@@ -71,7 +72,7 @@ Intervals are 95 % bootstrap over texts (10,000 draws).
 - The intervals of Supertonic (−0.019), OmniVoice (−0.011) and Higgs (+0.001) include 0.
 
 **The `mixed` set carries most of the error for every candidate.** Its CER is 0.14-0.27, against
-0.04 or less on the Bulgarian-only sets. The English glossary terms come back from STT in Cyrillic
+0.07 or less on the Bulgarian-only sets. The English glossary terms come back from STT in Cyrillic
 as often as not: 9 terms for BgTTS, up to 27 for Piper. So term recall measures the STT as much as
 the voice.
 
@@ -108,9 +109,10 @@ corrects them; until it is approved, this report names them.
 
 1. **The Drama 3 int4 build** (`fishaudio/drama-3-int4`) is not Fish Audio's own quantization.
    Its card calls it unofficial and credits AK: round-to-nearest, stored in GPTQ format.
-2. **Drama 3's licence** (Fish Audio Community License) also forbids two things:
+2. **Drama 3's licence** (Fish Audio Community License) also forbids three things:
    - a hosted TTS or voice-cloning service without a separate licence;
-   - cloning a real person's voice without consent.
+   - cloning a real person's voice without consent;
+   - removing watermarks.
 
    It also forbids using outputs to train any other speech or foundation model, not only TTS
    models. The shared Daria reference is a synthetic voice, so no real voice was cloned.
