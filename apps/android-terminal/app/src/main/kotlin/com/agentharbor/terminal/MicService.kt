@@ -20,11 +20,11 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import com.agentharbor.terminal.core.ChargingState
+import com.agentharbor.terminal.core.EnergyVad
 import com.agentharbor.terminal.core.Heartbeat
-import com.agentharbor.terminal.core.Verdict
-import com.agentharbor.terminal.core.Watchdog
-import com.agentharbor.terminal.core.WatchdogLimits
-import kotlin.math.sqrt
+import com.agentharbor.terminal.core.ListenAction
+import com.agentharbor.terminal.core.ListenerSupervisor
+import com.agentharbor.terminal.core.ListeningReport
 
 /**
  * The microphone foreground service (type `microphone`). Started by Home while
@@ -34,9 +34,12 @@ import kotlin.math.sqrt
  * Capture is local: 16 kHz mono PCM is read into memory, reduced to a level
  * (RMS) and a frame count, and discarded. Nothing is stored or sent; the
  * trigger pipeline that would use the audio (Voice-Apps § The Trigger
- * Pipeline) and pairing come later. The level feeds the watchdog (core), which
- * restarts the recorder when frames stop or the level stays flat, and the
- * heartbeat, logged every 30 s under the tag `ahterm`.
+ * Pipeline) and pairing come later. The level feeds the listener supervisor
+ * (core), whose self-test restarts the recorder when frames stop or the level
+ * stays flat, and which retries a recorder that cannot be opened and reports
+ * that it cannot listen (Phone-PWA.md § The Terminal App, "The self-test";
+ * Voice-Apps.md § Health). The heartbeat is logged every 30 s under the tag
+ * `ahterm`; sending it to the hub comes with pairing and the heartbeat route.
  */
 class MicService : Service() {
     companion object {
@@ -49,14 +52,12 @@ class MicService : Service() {
         private const val FRAME_SAMPLES = 320 // 20 ms
     }
 
-    private val limits = WatchdogLimits.forTerminal()
-    private lateinit var watchdog: Watchdog
+    private val supervisor = ListenerSupervisor()
     private var wakeLock: PowerManager.WakeLock? = null
     private var worker: Thread? = null
     @Volatile private var stop = false
     private val startedAt = SystemClock.elapsedRealtime()
     @Volatile private var frames = 0L
-    private val recentLevels = ArrayDeque<Double>()
 
     override fun onCreate() {
         super.onCreate()
@@ -70,7 +71,6 @@ class MicService : Service() {
             .build()
         startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
         running = true
-        watchdog = Watchdog(limits)
         wakeLock = getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ahterm:listening")
             .apply { setReferenceCounted(false); acquire() }
@@ -92,69 +92,104 @@ class MicService : Service() {
 
     private fun nowSeconds() = (SystemClock.elapsedRealtime() - startedAt) / 1000
 
-    private fun openRecorder(): AudioRecord {
+    /** A recording recorder, or the reason it could not be opened (the microphone held elsewhere, a missing permission). */
+    private fun openRecorder(): Result<AudioRecord> = runCatching {
         val min = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-        return AudioRecord(
+        val r = AudioRecord(
             MediaRecorder.AudioSource.VOICE_RECOGNITION, SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, FRAME_SAMPLES * 2 * 10),
-        ).also { it.startRecording() }
+        )
+        if (r.state != AudioRecord.STATE_INITIALIZED) {
+            r.release()
+            error("the recorder could not be initialised")
+        }
+        r.startRecording()
+        if (r.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+            r.release()
+            error("the recorder did not start: the microphone may be held by another app")
+        }
+        r
     }
+
+    private fun close(r: AudioRecord?) {
+        if (r == null) return
+        runCatching { r.stop() }
+        r.release()
+    }
+
+    /** Opens a recorder and tells the supervisor how it went. */
+    private fun start(now: Long): AudioRecord? = openRecorder().fold(
+        onSuccess = { supervisor.onPipelineStarted(now); it },
+        onFailure = {
+            Log.w(TAG, "listener: ${it.message}")
+            supervisor.onRecorderFailed(now, it.message ?: "the recorder could not be opened")
+            null
+        },
+    )
 
     private fun captureLoop() {
         val buf = ShortArray(FRAME_SAMPLES)
-        var recorder = openRecorder()
-        var restarts = 0
+        var recorder = start(nowSeconds())
+        var nextTick = nowSeconds() + 1
         var nextBeat = nowSeconds() + 30
-        watchdog.onPipelineRestarted(nowSeconds())
         while (!stop) {
-            val n = recorder.read(buf, 0, buf.size)
-            val now = nowSeconds()
-            if (n > 0) {
-                var sum = 0.0
-                for (i in 0 until n) {
-                    val v = buf[i] / 32768.0
-                    sum += v * v
-                }
-                val rms = sqrt(sum / n)
-                frames++
-                watchdog.onFrames(now, rms)
-                synchronized(recentLevels) {
-                    recentLevels.addLast(rms)
-                    if (recentLevels.size > 1500) recentLevels.removeFirst() // the last 30 s
+            val r = recorder
+            if (r == null) {
+                Thread.sleep(200)
+            } else {
+                val n = r.read(buf, 0, buf.size)
+                val now = nowSeconds()
+                if (n > 0) {
+                    frames++
+                    supervisor.onFrame(now, EnergyVad.rms(if (n == buf.size) buf else buf.copyOf(n)))
+                } else if (n < 0) {
+                    // AudioRecord.ERROR_* (a dead or invalid recorder): close it; the supervisor retries.
+                    Log.w(TAG, "listener: read failed ($n)")
+                    close(r)
+                    recorder = null
+                    supervisor.onRecorderFailed(now, "the recorder stopped delivering audio (error $n)")
                 }
             }
-            if (watchdog.check(now) == Verdict.RESTART_PIPELINE) {
-                Log.w(TAG, "watchdog: restarting the audio pipeline (deaf=${watchdog.isDeaf(now)})")
-                recorder.stop(); recorder.release()
-                recorder = openRecorder()
-                restarts++
-                watchdog.onPipelineRestarted(now)
+            val now = nowSeconds()
+            if (now >= nextTick) {
+                nextTick = now + 1
+                if (supervisor.tick(now) == ListenAction.RESTART_PIPELINE) {
+                    Log.w(TAG, "listener: restarting the audio pipeline (${supervisor.state})")
+                    close(recorder)
+                    recorder = start(now)
+                }
             }
             if (now >= nextBeat) {
-                Log.i(TAG, "heartbeat ${heartbeat(now).toJson().dropLast(1)},\"restarts\":$restarts,\"screen_on\":${screenOn()}}")
+                val report = supervisor.report()
+                Log.i(TAG, "heartbeat ${heartbeat(now, report).toJson().dropLast(1)},${listeningJson(report)},\"screen_on\":${screenOn()}}")
                 nextBeat = now + 30
             }
         }
-        recorder.stop()
-        recorder.release()
+        close(recorder)
+    }
+
+    private fun listeningJson(r: ListeningReport): String = buildString {
+        append("\"listening\":").append(r.listening)
+        append(",\"restarts\":").append(r.restartsSinceLast)
+        r.notListeningReason?.let { reason ->
+            append(",\"not_listening\":\"").append(reason.replace("\\", "\\\\").replace("\"", "\\\"")).append('"')
+        }
     }
 
     private fun screenOn() = getSystemService(PowerManager::class.java).isInteractive
 
-    private fun heartbeat(now: Long): Heartbeat {
+    private fun heartbeat(now: Long, report: ListeningReport): Heartbeat {
         val battery = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val level = battery?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
         val status = battery?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
         val plugged = (battery?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
         val temp = (battery?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0) / 10.0
-        val p90 = synchronized(recentLevels) {
-            if (recentLevels.isEmpty()) 0.0 else recentLevels.sorted()[((recentLevels.size - 1) * 9) / 10]
-        }
         @Suppress("DEPRECATION")
         val rssi = runCatching { getSystemService(WifiManager::class.java).connectionInfo.rssi }.getOrNull()
         val charging = ChargingState.from(pluggedIn = plugged, status = status, level = level)
         return Heartbeat(
-            uptimeSeconds = now, appVersion = "0.1.0", framesProcessed = frames, levelP90 = p90,
+            uptimeSeconds = now, appVersion = "0.1.0", framesProcessed = frames, levelP90 = report.levelP90,
+            // No spotter yet (it waits on VA-P1), so there is no hit to report.
             lastWakeEpochSeconds = null, wifiRssi = rssi, batteryPercent = level, batteryTempCelsius = temp,
             charging = charging, capHolding = charging == ChargingState.HELD_BY_CAP,
         )
