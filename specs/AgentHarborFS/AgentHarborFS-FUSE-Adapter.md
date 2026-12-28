@@ -12,6 +12,7 @@ Implement a thin FUSE host that maps `struct fuse_operations` to AgentHarborFS C
 ### Initialization
 
 - Parse mount options; set `fuse_config` cache knobs based on `FsConfig.cache` (entry_timeout, negative_timeout, attr_timeout, direct_io/writeback, use_ino, readdir_ino).
+- Mounts are made `nosuid,nodev`.
 - Provide private_data with pointer to adapter state including `FsCore` instance and branch binding rules.
 
 ### Operation Mapping (struct fuse_operations)

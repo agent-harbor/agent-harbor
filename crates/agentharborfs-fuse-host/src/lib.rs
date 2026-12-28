@@ -45,6 +45,10 @@ pub use adapter::AgentHarborFsFuse;
 #[cfg(target_os = "linux")]
 pub mod fusermount;
 
+/// The options every mount has.
+#[cfg(all(feature = "fuse", any(target_os = "linux", target_os = "macos")))]
+pub mod mount_options;
+
 /// Mounting a core that another transport of the same process also serves.
 #[cfg(all(feature = "fuse", target_os = "linux"))]
 pub mod branch_view;

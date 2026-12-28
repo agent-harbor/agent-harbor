@@ -26,10 +26,7 @@ impl BranchView {
         let filesystem = AgentHarborFsFuse::with_core(core, config)
             .map_err(|e| anyhow::anyhow!("cannot serve the branch view: {e}"))?;
         let notifier = filesystem.notifier_registration();
-        let mut options = vec![
-            fuser::MountOption::FSName("agentharborfs".to_string()),
-            fuser::MountOption::Subtype("agentharborfs".to_string()),
-        ];
+        let mut options = crate::mount_options::base_mount_options();
         if use_default_permissions {
             options.push(fuser::MountOption::DefaultPermissions);
         }
