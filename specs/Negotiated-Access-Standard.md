@@ -190,22 +190,34 @@ the session under that decision, counted across every entry issued under it,
 narrower or not.
 
 - **The decision's id**, the entry's `decision_id`, is set by the source of the
-  grant, from its own record, and never by the session. A gate that does not know
-  the decision counts all limited entries of the same action together. A gate that
-  does not accept the member refuses the entry, so a source sends it only to a gate
-  that accepts it, and otherwise leaves it out.
+  grant, from its own record, and never by the session. An entry of a decision never
+  changes between having an id and having none. When a session moves to a gate that
+  needs the other kind, the entry is issued there with what is left as its number.
+- **Without a `decision_id`** a gate keeps one count for all limited entries together,
+  whatever their actions, and such an entry is used up when that count reaches its
+  number. The count lasts as long as the session, also while no such entry is left.
+  This can only refuse more: a renewal has no effect once the count has reached the
+  new number, and the refusal says so. A gate that does not accept the member refuses
+  the entry, so a source sends it only to a gate that accepts it.
+- **One request counts once.** Where entries of several decisions cover it, it counts
+  for the decision that ends first; one without an end comes last. Equal ends are
+  decided by the smaller remainder, then by the smaller `decision_id`. Entries without a
+  `decision_id` come after all others.
 - **A new count** starts only with a new decision. A renewal or an edit by a person
-  is one. An automatic extension, a re-issue or a narrower copy is not.
+  is one, and ends every entry of the old decision. An automatic extension, a re-issue
+  or a narrower copy is not.
 - **A lost count**, for example after a restart of the gate, counts as used up.
 - **A session started by another session** gets no count of its own. It receives a
-  limited entry only as a part its parent hands over, which lowers the parent's
-  count by the same amount. What the child leaves unused does not flow back. A
-  standing approval does not answer a child's request for a limited entry. A copy
-  of a session that the server starts to handle an event is a child too, whatever
-  the event was.
+  limited entry only as a part its parent hands over. That part is added to the
+  parent's count as if the parent had used it. What the child leaves unused does not
+  flow back. A standing approval does not answer a child's request for a limited
+  entry. A copy of a session that the server starts to handle an event is a child
+  too, whatever the event was.
 - **A session that continues under a new id**, after a resume, a restart or a move
   to another account, takes over the remaining count, and the old id keeps nothing.
   An unknown remainder counts as used up.
+- **A decision with entries for several gates** is divided by the source: each gate gets
+  a part, together no more than was decided. Gates share no count.
 
 ### The risk tag
 
