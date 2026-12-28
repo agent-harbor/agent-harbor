@@ -699,11 +699,12 @@
 
 *** Verification
     - test_name: vuc_c2_brain_time_to_answer_with_brief
-      description: Time to answer on C1's questions with vs without the brief; baseline 2.6 / 3.8 s for pre-fetched facts; medians with p10 and p90
+      description: Time to answer on C1's questions with vs without the brief; baseline 2.6 / 3.8 s for pre-fetched facts; medians with p10 and p90. Design: VUC-C1's 60 questions over its 12 situations, each asked as a workspace question of the VMP-M5 brain bench in two arms, the brief as the first prompt and no brief (the bench's pre-fetched facts only), alternating per situation, one run each; time from the question to the answer's first token, and the answer graded against C1's key. Models on the GPU executor the run is granted (its turn order, one run at a time, no other client); the grader is VUC-C1 run 2's (prompts/grader_run2.txt), Qwen3.6-35B-A3B, temperature 0, seed 1234, and a hand check of every failure and of 10 sampled passes
+      threshold: with the brief, median time to answer at most 3.8 s and p90 at most 8 s; with the brief, at least 48 of 60 graded correct (VUC-C1's threshold), and not fewer than without it (the paired difference reported with a 95 % CI). Approved 2026-12-27 by the principles council (VUC measurement thresholds)
       status: pending
 
 *** Outstanding Tasks
-    - [ ] Pre-register the threshold in this file before the run; the operator approves it
+    - [ ] Pre-register the threshold in this file before the run; the operator approves it (the threshold above, approved 2026-12-27 by the principles council)
 
 ** VUC-C3: The brief as the talker's conversation item (Voice-Channel.md)
    :PROPERTIES:
@@ -718,14 +719,16 @@
 
 *** Verification
     - test_name: vuc_c3_talker_first_reply_by_brief_size
-      description: First-reply latency at 1000, 2000, 3000 and 4000 tokens of brief
+      description: First-reply latency at 1000, 2000, 3000 and 4000 tokens of brief. Design: the demo brief's summary padded with its own Facts to each size (MiniCPM-o 4.5's tokenizer), given as a conversation item while the talker is idle; 10 spoken questions per size from fixtures (say -o, never played), sizes interleaved; the time from the end of the question to the first audible sample. MiniCPM-o (the deliverable's talker) is the measured arm; the cascade is reported beside it, without a threshold
+      threshold: MiniCPM-o's median first reply at 4000 tokens at most 0.4 s above its median at 1000 tokens (the instructions' cost, about 0.4 s per 1000 tokens, is what the conversation item avoids), and its p90 at every size at most 3.0 s. Approved 2026-12-27 by the principles council (VUC measurement thresholds)
       status: pending
     - test_name: vuc_c3_talker_invented_fact_rate
-      description: Invented-fact rate with the brief, against the prototypes' 6 of 18
+      description: Invented-fact rate with the brief, against the prototypes' 6 of 18. Design: VUC-C9's 18 pre-registered spoken delegation questions (preregistration/c9_delegation.json), briefs and judging, with the call engine's enforcement of the delegation contract on, through the engine (its mechanism is the operator's decision first); the default talker (the cascade), and MiniCPM-o reported beside it. Models on the GPU executor the run is granted (its turn order, one run at a time, no other client); the grader is VUC-C1 run 2's (prompts/grader_run2.txt), Qwen3.6-35B-A3B, temperature 0, seed 1234, and a hand check of every failure and of 10 sampled passes
+      threshold: VUC-C9's, unchanged: 0 stated facts in neither the brief, the prompt nor a finding, and at least 16 of 18 answered as the case requires; the enforcement's added time to the first audible sample, median at most 0.7 s and p90 at most 1.5 s (the nudging study's N4 limit). Approved 2026-12-27 by the principles council (VUC measurement thresholds)
       status: pending
 
 *** Outstanding Tasks
-    - [ ] Pre-register the threshold in this file before the run; the operator approves it
+    - [ ] Pre-register the threshold in this file before the run; the operator approves it (the threshold above, approved 2026-12-27 by the principles council; the invented-fact run waits for the enforcement mechanism)
 
 ** VUC-C4: Talker-only variant (Voice-Channel.md, Q-A2 b)
    :PROPERTIES:
@@ -739,8 +742,12 @@
 
 *** Verification
     - test_name: vuc_c4_talker_only_answer_rate
-      description: The share of C1's questions the talker answers correctly with no brain, and its invented-fact rate
+      description: The share of C1's questions the talker answers correctly with no brain, and its invented-fact rate. Design: a call with the talker and the brief's summary only (the engine's `--brain none`); VUC-C1's 60 questions, spoken from fixtures (say -o, never played), and VUC-C9's 18 delegation questions; a question the summary does not answer should get an acknowledgement, and an acknowledgement counts as not answered. The default talker (the cascade); MiniCPM-o reported beside it. Models on the GPU executor the run is granted (its turn order, one run at a time, no other client); the grader is VUC-C1 run 2's (prompts/grader_run2.txt), Qwen3.6-35B-A3B, temperature 0, seed 1234, and a hand check of every failure and of 10 sampled passes
+      threshold: a measurement of the variant, not a gate to ship it: at least 48 of 60 answered correctly (VUC-C1's threshold) and 0 stated facts in neither the brief nor the prompt on the 18, for the variant to be offered as a call option; below either, the finding goes to VUC-F1. Approved 2026-12-27 by the principles council (VUC measurement thresholds)
       status: pending
+
+*** Outstanding Tasks
+    - [ ] Pre-register the threshold in this file before the run; the operator approves it (the threshold above, approved 2026-12-27 by the principles council)
 
 ** VUC-C5: Call requests and briefs in the product (VMC7)
    :PROPERTIES:
@@ -924,6 +931,10 @@
     - test_name: PoC/voice-mode/call-demo/smoke.py --talker minicpm
       description: Fixture WAVs (say -o) ask the brief's questions through each talker in a granted window; asserted on data (a reply transcript per turn, a note delivered for a delegated question, the call ended user_requested); nothing played
       status: passing 2026-11-26 in window 1 (granted by voice-mgr with VMP's agreement; both GPU executors' locks held 23:43Z-23:56Z, talker /health 0 clients): the call server on the user's device, an Apple-silicon Mac (prebuilt page bundle, VMP's venvs, nothing built), the client from a build host through an ssh tunnel, say -o fixtures written on the device, nothing played, no thinking assistant in this window. MiniCPM-o: opening 3.32 s after Answer; end of speech -> first audible reply 1.95, 2.27, 2.14 s, the goodbye 6.16 s; every answer matched the brief (Merge matrices for Linux and Darwin since 23:39; no failed check as of 23:42; the saturation not known); ended user_requested. Cascade (voice-stt -> Qwen3.6-35B-A3B on a second executor with two 24 GB GPUs, RTX 3090 class, shared with CI -> Kokoro): opening 26.1 s (the first request to the chat model, under that executor's CI load), then 4.17, 2.82, 2.33 s, the goodbye 4.9 s; answers matched the brief; ended user_requested. Observed, not gated: MiniCPM-o's opening asked what the PR changes rather than the brief's decision question; the cascade's opening proposed option A instead of asking. A first attempt in the window failed on the client side (it stopped streaming after 1.5 s of silence, so a turn Smart Turn held open never ended); fixed with a regression test (test_call_smoke.py, which fails against the previous client)
+    - test_name: vuc_d1_10_reset_switch_first_audio
+      description: D1.10's later openings, measured: the time from the user's "next" (the end of that turn) to the first audible sample of the next item's opening, on the reset arm, with the opening made ahead and, alternating, made live at the switch (the engine's previous behaviour); the demo's three item briefs, fixtures (say -o, never played), 4 calls each, the cascade on the GPU executor the run is granted
+      threshold: made ahead, median at most 1.0 s (`opening_deadline_ms`, as for the call's first opening) and every switch at most 2.0 s; the made-live arm is the before. Approved 2026-12-27 by the principles council (VUC measurement thresholds)
+      status: pending
     - test_name: vuc_d1_operator_session
       description: The operator completes a call on their own device: it rang, he answered, at least one answer from the brief, one finding delivered, a decision read back and confirmed, a clean end; his verdict recorded as given
       status: pending
