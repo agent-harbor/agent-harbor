@@ -1033,6 +1033,45 @@ ancestor, and the child takes the parent's organization, sandbox, tool
 allow-list and model provider and may widen none of them. Rules 1 to 6
 concern the lifetime and the record of a launch, not its authority.
 
+**Helpers.** ☐ Planned (M4 of the plan). _Principles council decision
+2026-12-28, reversible._ A helper is a session that the agent of a sandboxed
+session asks the daemon for, as a helper, to work for it: a sandboxed caller
+of "Callers" above, which names its parent and runs under the parent's
+authority. It is an orchestrated sub-session, not an independent child
+(rules 1 to 6 do not apply to it):
+
+- **Named at admission.** The request asks for a helper, and the daemon
+  records the session as a helper of its parent when it admits it; the
+  record says so wherever the session is shown.
+- **Inside the parent's task.** A helper belongs to its parent's task and is
+  listed in it; its spend counts on the root task, the task of the session
+  that started the chain.
+- **Bounded.** An agent starts at most 8 helpers in its lifetime; helpers
+  nest at most 3 deep, depth 1 being a helper of the session that started
+  the chain; and at most 32 helpers are started beneath one initiating agent
+  in all, at every depth together. Only the host configuration changes these
+  limits; a narrower limit of the task, its live authority and its spend
+  limits apply as well, and a task without a budget still gets bounded
+  helpers. The daemon counts at admission, in the ledger and in the same
+  transaction that admits the helper, so that parallel requests and a
+  restart of the daemon cannot exceed a limit. A request beyond a limit is
+  refused before anything is allocated, with an error that names the limit:
+  it does not wait, and it is not launched as an independent child instead.
+- **Ended with an explicit cancel.** Cancelling the parent, or its task,
+  ends its helpers. A fault of the daemon does not: the helpers are
+  recovered like any supervised session.
+- **Children before parents.** The parent publishes no terminal status while
+  a helper's work goes on, and frees no resource before the helpers' release
+  is witnessed (§2.2).
+- **Sandboxed parents only.** Only a sandboxed session has this channel; it
+  is offered to an unsandboxed one by no other route. What an unsandboxed
+  session launches is an independent child (rules 1 to 6), and a launch
+  whose sandbox state or required ancestry cannot be established is refused
+  as "Callers" says.
+
+The same agent's ordinary launches through a launch surface (`ah <agent>`,
+`ah task` and the others of rule 1) stay independent children.
+
 **Opting out inside a session.** A session's own supervision mode is not
 inherited: `--unsupervised`, `supervision.launch = false`, `--no-record` and
 the passthrough modes make a launch from inside a session unmanaged as they
