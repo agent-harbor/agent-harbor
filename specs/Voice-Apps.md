@@ -186,6 +186,16 @@ own hub, for transcription and verification. The excerpt starts at the trigger's
 at most `context_before` before the hit (default 10 s; an app may raise it to 30 s when its verifier
 needs the context), and ends at the utterance's VAD end, at most 8 s after the hit.
 
+_Proposed 2026-12-24, pending approval._
+
+- **The excerpt never reaches past the buffer:** it starts no earlier than the oldest audio the
+  buffer still holds, so it is at most 30 s long. A `context_before` near 30 s and an utterance that
+  runs on after the hit would otherwise ask for audio the buffer has already overwritten.
+- **One excerpt per segment:** a VAD segment with hits gives one excerpt, carrying every hit inside
+  it in the order of their times; the hub arbitrates them ([Arbitration](#arbitration)).
+- **A long segment is cut:** a segment still open 8 s after its first hit ends its excerpt there,
+  and the speech after the cut is a new segment, which a later hit can start an excerpt from.
+
 - **A `not` verdict:** the hub discards the excerpt and its transcript at once. It keeps a counter
   row (app, endpoint, time, verdict, verifier id) with no audio and no text.
 - **A `real` verdict:** the excerpt becomes the session's first input, under the voice artifact
@@ -201,7 +211,10 @@ verdict.
 An endpoint that cannot run the keyword spotter in real time beside its other work may run only
 the VAD, in **VAD-forward mode**. Each speech segment it detects goes over the same paired,
 encrypted link to the hub. The hub runs the spotter on it, and on a hit cuts the excerpt from the
-segments it holds, exactly as the endpoint would have.
+segments it holds, exactly as the endpoint would have, under the same three rules of
+[the rolling buffer](#the-rolling-buffer) (_proposed 2026-12-24, pending approval_): no earlier than
+the oldest audio its ring holds, one excerpt per segment, and a long segment cut 8 s after its first
+hit.
 
 - **The privacy cost:** speech in that room leaves the endpoint without any trigger. It stays in
   the home, on the user's own hub, but this is the baseline the on-device spotter exists to avoid.
