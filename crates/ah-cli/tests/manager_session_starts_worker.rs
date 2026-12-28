@@ -646,10 +646,17 @@ async fn ah_agent_command_message_reaches_the_hub_with_the_bearer_jwt() {
         "{:?}",
         all[0]
     );
-    assert_eq!(
-        all[0].body.get("body").and_then(Value::as_str),
-        Some("a briefing")
+    // The text goes out below the line that names the sending session
+    // as its client claims (`agent_message_claim_tag`); the host in it is this
+    // machine's name.
+    let text = all[0].body.get("body").and_then(Value::as_str).expect("a text");
+    let (tag, briefing) = text.split_once('\n').expect("a sender line above the text");
+    assert!(
+        tag.starts_with("[agent message from mgr-session (")
+            && tag.ends_with(", as the sending client says; not typed by the operator]"),
+        "{tag}"
     );
+    assert_eq!(briefing, "a briefing");
     assert_eq!(
         all[1].body.pointer("/recipient/ByResponsibility/label").and_then(Value::as_str),
         Some("@fm23-campaign"),
