@@ -14,18 +14,23 @@ Companions: [Provisional-Issues](./Provisional-Issues.md) (the confirmation life
 
 1. **Cluster.** Group specs into units one expert can judge whole (a subsystem, not a directory), each with a
    persona, a primer and named neighbouring clusters. Keep a table: cluster, repositories, files, persona, size.
+   The primer counts toward the size: keep it short, and omit it rather than borrow another cluster's.
 2. **Pack.** Read every file from the latest spec text: the integration branch (`agents` or equivalent) when
    the repository has one, else the mainline. Pin the commit; record per-file blob ids in a report. A review
    of stale text wastes a submission. Pack from refs (`git show <commit>:<path>`), never from a working tree.
+   Send each cluster as one text file that opens with its commit and file list.
 3. **Review.** One strongest-tier review per cluster (`ah ask --deep-think`; weaker modes produce findings that
    do not survive confirmation). Use the same neutral prompt every round. Log every attempt.
 4. **Extract.** Parse each saved answer into findings (severity, documents, title, problem, trigger, fix).
-   Layouts vary between answers: parse tolerantly and report what did not parse.
+   Layouts vary between answers: parse tolerantly. An answer that yields no findings blocks its batch until
+   someone has read it: a parser miss looks the same as a clean review.
 5. **Confirm.** Independent checkers read the cited text at the head of the branch the specs live on; the
    verdicts are `holds`, `holds in part`, `does not hold`, `already specified`. A finding a comparison settles
    is demonstrated and becomes `open`; otherwise it stays `provisional` with a confirmation plan. **Nothing
-   edits a spec before its finding is confirmed.** Bound the unconfirmed backlog per project; the rest wait in
-   a ledger.
+   edits a spec before its finding is confirmed**, and the edit covers only the part that held. Check every
+   finding, most severe first; the reviewer's severity is a claim to check too. The backlog limit in
+   [Provisional-Issues](./Provisional-Issues.md) ("Keep filing behind confirmation") delays the next review of a
+   cluster, not the checks.
 6. **Improve the spec.** The spec describes only the ideal design: no history, no "previously", no mention of
    the review. Three cases justify an edit: the finding is confirmed; the same rule is stated twice (DRY: a
    duplicate trips a reviewer; keep one owner and point to it); the spec lags code that has already moved on.
@@ -34,8 +39,10 @@ Companions: [Provisional-Issues](./Provisional-Issues.md) (the confirmation life
 7. **Record the gap.** Every spec fix names an issue record or a milestones file describing how to get from
    today's implementation to the described design, or the evidence that none is needed (code already matches;
    an existing milestone item plans it). A spec commit with neither is unfinished. Do not implement here. Where the gap is observable behaviour a test can exercise, also add a strict expected-failure test in the owning repository ([Provisional-Issues](./Provisional-Issues.md), "Where the failing test lives"), so CI notices the day it passes. A fix that only edits a document needs none.
-8. **Review again, clean.** Re-pack the improved clusters from the latest text and review with the same
-   prompt, mentioning no earlier round or finding. Repeat until a round finds nothing critical.
+8. **Review again, clean.** Re-pack a cluster when its text has changed and none of its findings still waits
+   for a check, a decision or an edit. Use the same prompt, mentioning no earlier round or finding. Reviewers
+   always return something, so count only confirmed findings that no record already holds. Stop when a round
+   adds none that is critical or high; what remains goes to the owner as backlog.
 
 ## Roles
 
@@ -55,9 +62,10 @@ Companions: [Provisional-Issues](./Provisional-Issues.md) (the confirmation life
 - **Profiles.** Check each with one cheap review before a round. Browser profiles imported from another
   browser can stall on an OS keychain prompt; the operator approves it once. Two concurrent reviews on one
   profile are acceptable. Never extract credentials from a store by hand.
-- **Size.** Bundles grow with the specs. Compare size with what each service accepts before launching; an
-  oversize bundle fails in seconds on a page dialog, not on a timeout. Split by file group, not mid-file.
-- **Primer matches contents.** Check that every file the primer names is in the attachment.
+- **Size.** Bundles grow with the specs. Measure the packed file, primer included, before launching. Start with
+  a limit of about 1 MB of text and adjust it from the submission log; an oversize bundle can hang until the
+  timeout instead of failing. Split by file group, not mid-file.
+- **Prompt matches contents.** Check that every file the prompt or the primer names is in the attachment.
 - **Durable directories.** Keep bundles, prompts, answers, logs and mirrors in one run directory outside any
   temp path; a reboot clears temp paths.
 - **Mirrors, not checkouts.** Read current refs from partial bare mirrors; never fetch into, switch or
