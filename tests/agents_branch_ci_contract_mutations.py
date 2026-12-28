@@ -66,6 +66,7 @@ FIXTURE_FILES = (
     JUSTFILE, WRAPPER, PREREQS, DOC,
     "tests/agents-branch-ci-contract-test",
     *(f"crates/ah-cli/tests/{suite}.rs" for suite in dict.fromkeys(contract.HOSTED_SUITES + contract.SANDBOXED_SUITES)),
+    contract.CAPTURE_SUITE,
 )
 
 # The `Rust tests` gate's lines above its condition.
@@ -248,6 +249,16 @@ MUTATIONS: dict[str, tuple[str, str, str]] = {
         "      - name: Run sandboxed session suites\n        run: just test-sandboxed-session-suites-linux --locked --retries 0\n",
         "",
     ),
+    "sandboxed-capture-step-dropped": (
+        CI,
+        "      - name: Run sandboxed request capture test\n        run: just test-sandboxed-capture-linux --locked --retries 0\n",
+        "",
+    ),
+    "sandboxed-capture-logs-not-uploaded": (
+        CI,
+        "            crates/ah-command-trace-e2e-tests/target/test-logs/\n",
+        "",
+    ),
     "isolation-skips-allowed": (CI, "      AH_RUN_CI_SKIPPED_TESTS: '1'\n", ""),
     "zfs-list-without-pipefail": (
         CI,
@@ -285,7 +296,22 @@ MUTATIONS: dict[str, tuple[str, str, str]] = {
         "test-sandboxed-session-suites-linux *args:\n",
         "test-sandboxed-session-suites-linux *args: clean-ci-skipped-tests\n",
     ),
+    "sandboxed-capture-wipes-the-isolation-skips": (
+        JUSTFILE,
+        "test-sandboxed-capture-linux *args:\n",
+        "test-sandboxed-capture-linux *args: clean-ci-skipped-tests\n",
+    ),
     # -- recipes and the ZFS list --
+    "sandboxed-capture-may-run-nothing": (
+        JUSTFILE,
+        "-p ah-command-trace-e2e-tests --profile single --no-tests=fail --test transparent_capture_ahr",
+        "-p ah-command-trace-e2e-tests --profile single --no-tests=pass --test transparent_capture_ahr",
+    ),
+    "sandboxed-capture-test-renamed": (
+        contract.CAPTURE_SUITE,
+        f"async fn {contract.CAPTURE_TEST}()",
+        "async fn a_sandboxed_capture()",
+    ),
     "zfs-recipe-without-the-cgroup-wrapper": (
         JUSTFILE,
         'test-sandbox-repository-boundary-zfs *args: clean-ci-skipped-tests\n    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/in-delegated-cgroup.sh" bash -c',

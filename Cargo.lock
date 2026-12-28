@@ -3304,6 +3304,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-key-revocation"
+version = "0.6.29"
+dependencies = [
+ "ah-process-output",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "toml 0.8.2",
+ "ureq 2.12.1",
+]
+
+[[package]]
 name = "ah-l10n"
 version = "0.6.29"
 dependencies = [

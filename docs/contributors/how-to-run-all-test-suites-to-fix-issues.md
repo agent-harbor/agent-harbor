@@ -612,8 +612,9 @@ regressions**. Do not "fix" such a failure by changing the product — reproduce
 on a host that actually has the capability first. The integration suites that
 do run in `ci.yml` are named one by one, next to the capability their runner
 provides: `just test-ah-cli-integration-linux` on the Linux shard (the `ah`
-binary and nothing else), `just test-sandboxed-session-suites-linux` on the
-sandbox-isolation guest (user namespaces, user bus, delegated cgroup), and the
+binary and nothing else), `just test-sandboxed-session-suites-linux` and
+`just test-sandboxed-capture-linux` on the sandbox-isolation guest (user
+namespaces, user bus, delegated cgroup), and the
 ZFS-only tests are listed as not run rather than skipped
 (`tests/agents_branch_ci_contract.py`). Note also that
 `platform_submodule_api_surface_stays_in_sync` can never pass inside platform CI,
