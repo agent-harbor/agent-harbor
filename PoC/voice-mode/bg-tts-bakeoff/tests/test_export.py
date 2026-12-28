@@ -172,6 +172,16 @@ def test_checker_accepts_the_export(setup):
     assert checker.check(setup["doc"], git=False, draws_required=DRAWS, pins_bytes=setup["pins_bytes"]) == []
 
 
+def test_checker_checks_the_frozen_files_at_the_runs_recorded_heads(setup, monkeypatch):
+    """With git, the checker hands the export's runs to bench.recorded_prereg_problems (tested on a
+    real repository in test_bench.py), so the frozen files are compared at each run's recorded head."""
+    seen = []
+    monkeypatch.setattr(bench, "recorded_prereg_problems", lambda runs, sha: seen.append((runs, sha)) or [])
+    monkeypatch.setattr(checker, "pins_problems", lambda export, git, pins_bytes=None: [])
+    assert checker.check(setup["doc"], git=True, draws_required=DRAWS) == []
+    assert seen == [(setup["doc"]["raw"]["runs"], setup["doc"]["prereg"]["commit"])]
+
+
 def test_checker_requires_the_preregistered_draws(setup):
     probs = checker.check(setup["doc"], git=False, pins_bytes=setup["pins_bytes"])
     assert probs == [f"intervals use {DRAWS} draws, pre-registered 10000"]
