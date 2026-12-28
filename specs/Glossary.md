@@ -644,7 +644,7 @@ agentic` sits inside.
 
 **Checkout Id**
 
-- **Definition**: A compile-time constant of every `dev`-channel AH binary: the first 12 hex digits of the SHA-256 of the canonical path of the Cargo workspace root it was built from, or, for a Nix build, of the flake revision. It keeps the dev state of different worktrees apart. A `release` build has none.
+- **Definition**: An identifier of every `dev`-channel AH binary: the first 12 hex digits of the SHA-256 of the canonical path of the Cargo workspace root it was built from, or, for a Nix build, of the worktree the binary is started for (resolved at run time, never a build input; ☐ not yet built, today it is the flake revision). It keeps the dev state of different worktrees apart. A `release` build has none.
 - **Not**: the git commit (`GIT_SHA`) or the `AH_DEV_MODE` worktree suffix, which is chosen at run time from the working directory.
 - **Notes**: Code: `ah_domain_types::CHECKOUT_ID`. See [Local-State-Channels.md § Build channels](Local-State-Channels.md#build-channels).
 
