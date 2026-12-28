@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use tracing::warn;
 
+use ah_config_types::policy_floor::ConfigScopeTier;
 use config_core::provenance::{Provenance, Scope};
 
 use crate::layered_setting::LayeredSetting;
@@ -183,15 +184,22 @@ pub fn configured_areq_ledger() -> ah_rest_server::areq_ledger::AreqLedgerSettin
 
 /// The configuration scopes the approval policy is read from
 /// (`specs/Configuration.md` § `[areq-ledger]`, "Who may set the approval
-/// policy"): system, managed, user and the workspace root's own file, plus
-/// the documented environment variable for the top-level key. Never a
-/// repository's layer, so an agent working in a repository cannot raise its
-/// own approval level (`FM-AREQ50`).
-fn is_trusted(scope: Scope, env_allowed: bool) -> bool {
-    matches!(
-        scope,
-        Scope::System | Scope::Managed | Scope::User | Scope::WorkspaceFile
-    ) || (env_allowed && scope == Scope::Env)
+/// policy"): system, managed, user and the workspace root's own file at its
+/// enrolled revision, plus the documented environment variable for the
+/// top-level key. Never a repository's layer, so an agent working in a
+/// repository cannot raise its own approval level (`FM-AREQ50`).
+///
+/// The workspace file counts by the tier of the layer `provenance` loaded
+/// ([`Provenance::trust_tier`]), as the loader decides it for pins: a
+/// revision nobody enrolled is untrusted, and so is a workspace file whose
+/// tier was not recorded.
+fn is_trusted(provenance: &Provenance, scope: Scope, env_allowed: bool) -> bool {
+    match scope {
+        Scope::System | Scope::Managed | Scope::User => true,
+        Scope::WorkspaceFile => provenance.trust_tier(scope) != ConfigScopeTier::Untrusted,
+        Scope::Env => env_allowed,
+        _ => false,
+    }
 }
 
 /// The dotted key of the override tables.
@@ -248,7 +256,7 @@ impl Override {
 fn approval_for(provenance: &Provenance, repo: &str, spec: &str) -> String {
     let mut chosen: Option<(u8, String)> = None;
     for (scope, value) in provenance.changes.get(APPROVAL_OVERRIDE_KEY).into_iter().flatten() {
-        if !is_trusted(*scope, false) {
+        if !is_trusted(provenance, *scope, false) {
             warn!(
                 ?scope,
                 "an [[areq-ledger.approval-override]] from an untrusted scope is ignored"
@@ -281,7 +289,7 @@ fn approval_for(provenance: &Provenance, repo: &str, spec: &str) -> String {
             if env && *scope != Scope::Env {
                 continue;
             }
-            if !is_trusted(*scope, env) {
+            if !is_trusted(provenance, *scope, env) {
                 warn!(
                     ?scope,
                     "[areq-ledger] approval from an untrusted scope is ignored"
@@ -439,5 +447,52 @@ mod tests {
             ]),
         )]);
         assert_eq!(approval_for(&later, "r", "specs/S.md"), "automatic");
+    }
+
+    /// The workspace root's own file counts at its enrolled revision only:
+    /// the tier the loader recorded for the layer it loaded decides, as for
+    /// pins, not the scope.
+    #[test]
+    fn a_workspace_file_sets_the_approval_policy_only_at_its_enrolled_revision() {
+        use serde_json::json;
+        let raising = |tier: Option<ConfigScopeTier>| {
+            let mut p = provenance(&[
+                ("areq-ledger.approval", Scope::System, json!("manual")),
+                (
+                    "areq-ledger.approval",
+                    Scope::WorkspaceFile,
+                    json!("automatic"),
+                ),
+            ]);
+            if let Some(tier) = tier {
+                p.layer_tiers.insert(Scope::WorkspaceFile, tier);
+            }
+            p
+        };
+        let overriding = |tier: ConfigScopeTier| {
+            let mut p = provenance(&[
+                ("areq-ledger.approval", Scope::User, json!("manual")),
+                (
+                    APPROVAL_OVERRIDE_KEY,
+                    Scope::WorkspaceFile,
+                    json!([{ "repo": "r", "approval": "automatic" }]),
+                ),
+            ]);
+            p.layer_tiers.insert(Scope::WorkspaceFile, tier);
+            p
+        };
+        // At a revision nobody enrolled: neither the key nor an override
+        // counts, and the system's `manual` stands.
+        let unvouched = raising(Some(ConfigScopeTier::Untrusted));
+        assert_eq!(approval_for(&unvouched, "r", "specs/S.md"), "manual");
+        let unvouched = overriding(ConfigScopeTier::Untrusted);
+        assert_eq!(approval_for(&unvouched, "r", "specs/S.md"), "manual");
+        // No tier recorded: the scope's own tier, which is untrusted.
+        assert_eq!(approval_for(&raising(None), "r", "specs/S.md"), "manual");
+        // At its enrolled revision it is the workspace root's own file.
+        let enrolled = raising(Some(ConfigScopeTier::Configured));
+        assert_eq!(approval_for(&enrolled, "r", "specs/S.md"), "automatic");
+        let enrolled = overriding(ConfigScopeTier::Configured);
+        assert_eq!(approval_for(&enrolled, "r", "specs/S.md"), "automatic");
     }
 }

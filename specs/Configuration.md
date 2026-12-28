@@ -2750,9 +2750,9 @@ approval = "manual"
   malformed value is logged naming its layer and the default applies.
 - **Who may set the approval policy.** `approval` and every
   `approval-override` are honoured only from the trusted scopes (system,
-  managed, user, and the workspace root's own configuration), never from a
-  repository's layer, so an agent working in a repository cannot raise its own
-  approval level (FM-AREQ50). An untrusted value is ignored and reported by
+  managed, user, and the workspace root's own configuration file at its
+  enrolled revision), never from a repository's layer, so an agent working in
+  a repository cannot raise its own approval level (FM-AREQ50). An untrusted value is ignored and reported by
   `ah config --explain-security`; a malformed one is logged and `judgement`
   applies.
 
