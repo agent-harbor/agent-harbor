@@ -1634,8 +1634,14 @@ Hard exclusions remove a candidate from consideration entirely:
 - for a local launch, an account its organization refuses for the agent's subscription login
   ([§ Accounts their organization refuses](#accounts-their-organization-refuses))
 - `concurrent_sessions >= max_concurrent_per_account` (default 2)
+
+Two conditions keep an account out of the scored ranking only. The most-recently-used fallback
+below may still choose it, as the last resort:
+
 - inside the health-probe back-off window (`telemetry.next_verify_after > now`)
 - past `telemetry.expires_at`
+
+_Design choice, 2026-12-27._
 
 Soft scoring components combine additively:
 
@@ -1647,7 +1653,7 @@ W_PRESSURE`. The pressure ratio asymptotes high as a window nears reset with quo
 - **`five_hour_risk`** — quadratic in inverse headroom times the current concurrent load.
   Penalizes low-headroom accounts under load. Drives the rolling-cap-risk goal.
 - **`failure_backoff`** — quadratic in `consecutive_failures` from the health probe. Soft
-  back-off outside the hard back-off window.
+  back-off outside the back-off window.
 - **`rotation_jitter`** — tiny ε-weight bonus for the `RotationState`-preferred index, so tied
   candidates rotate deterministically across runs.
 
@@ -6723,8 +6729,8 @@ Tests: AL52's verification (`test_al52_*` in `crates/ah-credentials`), among the
   latest held window with the account-wide `rolling_5h` row left out
   (`LimitSnapshotSource::exhausted_window_beyond_five_hour`).
 - **Order and never re-admits (clauses 2 and 3).** `score_account` reads the 5-hour state only
-  after its hard exclusions (registry status, the per-account cap, back-off, an expired
-  credential), and `select_assignments_biased` applies the held-limit rule to what it scored. A
+  after its exclusions (the hard ones, such as registry status and the per-account cap, and the
+  scoring ones, back-off and an expired credential), and `select_assignments_biased` applies the held-limit rule to what it scored. A
   reset-backed depleted account stays held by its weekly window until a fresh reading shows the
   window restored. Rule 0 (`MAS-AREQ6`) and the banked-reset candidate rule have no code in
   `crates/ah-credentials`; when they are built they run before this point, and their leg of
