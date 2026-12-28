@@ -30,6 +30,9 @@ data class ListeningReport(
     val framesSinceLast: Long,
     /** The 90th percentile of those frames' RMS levels; 0 with no frames. */
     val levelP90: Double,
+    /** The median and 95th percentile of their levels in dBFS (nearest rank); null with no frames. */
+    val levelP50Dbfs: Double?,
+    val levelP95Dbfs: Double?,
     /** The spotter's last hit, seconds since listening started; null before the first. */
     val lastHitAt: Long?,
     val listening: Boolean,
@@ -130,10 +133,15 @@ class ListenerSupervisor(
     fun report(): ListeningReport {
         val sorted = levels.sorted()
         val p90 = if (sorted.isEmpty()) 0.0 else sorted[((sorted.size - 1) * 9) / 10]
+        // Nearest rank, as the hub reads them: the value at ceil(n * p / 100).
+        fun rankDbfs(pct: Int): Double? =
+            if (sorted.isEmpty()) null else dbfs(sorted[maxOf(0, (sorted.size * pct + 99) / 100 - 1)])
         val s = state
         val r = ListeningReport(
             framesSinceLast = frames,
             levelP90 = p90,
+            levelP50Dbfs = rankDbfs(50),
+            levelP95Dbfs = rankDbfs(95),
             lastHitAt = lastHit,
             listening = s == ListenState.Listening && failures == 0,
             notListeningReason = when {
@@ -152,5 +160,11 @@ class ListenerSupervisor(
 
     companion object {
         const val MAX_LEVELS = 1500
+
+        /** The floor a level in dBFS is clamped to: digital silence has no finite level. */
+        const val SILENCE_DBFS = -120.0
+
+        /** An RMS level (full scale = 1.0) in dBFS, no lower than [SILENCE_DBFS]. */
+        fun dbfs(rms: Double): Double = if (rms <= 0.0) SILENCE_DBFS else maxOf(SILENCE_DBFS, 20 * kotlin.math.log10(rms))
     }
 }
