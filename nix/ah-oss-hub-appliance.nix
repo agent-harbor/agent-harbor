@@ -189,8 +189,7 @@ in
     # formats the volume). Two races it used to lose are gone with it: a
     # staging mount of the device refused while the fsck held it ("Can't open
     # blockdev"), and the payload hidden by systemd's mount between the
-    # script's check and its copy
-    # (issues/2026-11-24-ah-hub-volume-mount-races-the-cloud-init-write-of-bootstrap-json.org).
+    # script's check and its copy.
     after = [
       "cloud-init.service"
       "cloud-config.service"

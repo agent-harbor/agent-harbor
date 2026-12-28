@@ -1437,8 +1437,7 @@ pkgs.testers.runNixOSTest {
           """ah-hub-volume-mount.service runs on every boot of every hub machine
           here (each has a data volume), refused boots included, and must succeed
           whichever of it and systemd's own fsck and mount of the label gets to
-          the volume first
-          (issues/2026-11-24-ah-hub-volume-mount-races-the-cloud-init-write-of-bootstrap-json.org).
+          the volume first.
           Checked on every machine: a failure that no later check happened to
           notice went unreported before."""
           expect(machine, "ah-hub-volume-mount.service finished", poll_cmd("test \"$(systemctl show -p ActiveState --value ah-hub-volume-mount.service)\" != activating", tries=150), timeout=320)
