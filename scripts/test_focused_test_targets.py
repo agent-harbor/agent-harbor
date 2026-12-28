@@ -130,9 +130,6 @@ class UnboundedFilters(unittest.TestCase):
         self.assert_unbounded("-E", "none()")  # selects nothing: no bound to give
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 HEAVY = Targets(
     lib="ah_cli",
@@ -416,3 +413,7 @@ class ValueTakingOptions(unittest.TestCase):
         self.assertEqual(decide("nextest", "run", "-p", "ah-cli", "--hide-progress-bar", "--lib", "-E", "test(x)")[0], PASS)
         self.assertEqual(options("--hide-progress-bar", "-E", "binary(=team_cli)"), ["--test=team_cli"])
         self.assertEqual(decide("nextest", "run", "-p", "ah-cli", "--hide-progress-bar", "some_test_name")[0], REFUSED)
+
+
+if __name__ == "__main__":
+    unittest.main()
