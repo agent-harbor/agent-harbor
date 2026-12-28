@@ -628,10 +628,11 @@ disk. The lag alerts fire well before that limit.
 (1) A service-wide bound on where the server may create or open a
 workspace, against accidental damage to the host. It names no tenant,
 so it does not separate one tenant's workspaces from another's: every
-tenant may name any path under any prefix. Tenants that must not reach
-each other's workspaces run on their own executors, and the server
-never opens its own filesystem for them
+tenant may name any path under any prefix. So in `multi-tenant` mode the
+server runs no task on its own filesystem, tenants' work runs on their
+executors, and the list bounds single-user deployments only (☐ planned)
 ([Hosted-Tenant-Isolation.md](../../specs/Hosted-Tenant-Isolation.md#the-servers-own-filesystem)).
+_Design choice, 2026-12-23._
 
 ### ACP Gateway Settings
 
@@ -873,6 +874,8 @@ error-rate rule over one `5xx` response in 1000 and asserts 0.001.
 - Requires JWT authentication for all endpoints
 - Tenant ID extracted from JWT claims
 - Must configure `secretsFile` with `AH_JWT_SECRET`
+- Runs tenants' work on their executors, never on the server's own
+  filesystem (☐ planned; see note (1) under the execution settings)
 - Recommended for production deployments
 
 ### Hardening
