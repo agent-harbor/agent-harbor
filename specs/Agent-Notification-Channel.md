@@ -1575,6 +1575,25 @@ ah agent notifications [--session <id>] [--database <path>] [--since <event-id>]
   launcher that starts the monitor for the agent (the M9 bootstrap) names it
   explicitly. The session and database are resolved as a pair, exactly as for the
   notification hook (§ "Hook-mediated delivery").
+- **One route in every posture (☐ planned).** An agent's own monitor reads through
+  the session-scoped endpoint that its launch bound, else through the daemon's
+  session-queue route with the session's capability token, inside a sandbox or not.
+  That token opens only this session's queue, to read it and acknowledge delivery, and
+  nothing else. The daemon mints it per launch, keeps only its hash, and revokes it when
+  the session ends. It never appears on a command line, in the bootstrap command, the
+  allow rule, hook bindings or a log, and reaches the monitor through its environment or
+  a file only the session's user can read.
+  It never opens a database that it located itself. `--database` reads a named
+  daemon database directly and is for an operator or supervisor outside the session.
+  `ah agent start` gives every launch the session listener and the token that this
+  route needs; while the daemon restarts, the monitor retries and resumes after the last event it
+  delivered; when no daemon serves the route within a bounded time, it says so and
+  exits with an error, and never falls back to the database. A launch without a daemon
+  says at its start that notifications are off. The notification hook's fallback follows the same rule, but a
+  hook without a route delivers nothing and never fails the tool call. The
+  bootstrap's command, its allow rule and the hook bindings then stop naming a
+  database.
+  _Design choice, 2026-12-23._
 - `--since` replays from a known event id, so a reader that restarts does not
   miss the gap. Events carry monotonic ids per session for exactly this. Without
   it, a reader starts at the beginning of the queue, except a session's **own**
@@ -3049,7 +3068,8 @@ rather than delivering it twice.
 nothing was drained. A refusal, a failed exchange, or no answer within 10
 seconds delivers nothing in that run and is logged, so a tool call is never
 stalled on a wedged endpoint and an endpoint fault is never masked by a second
-route. Outside an agent's sandbox the fallback is the database. Inside one
+route. Outside an agent's sandbox the fallback is the database (☐ planned: the
+session-queue route there too). Inside one
 (`AH_AGENT_SANDBOX=1`) the hook never opens the database, which may be
 encrypted under a key a sandbox never holds: its fallback is the daemon's
 session-queue route, `POST /api/v1/session-queue/native-hook` on the daemon's
@@ -3167,7 +3187,8 @@ write transaction) and withdrawal on the trusted side:
   nested `ah agent start` sets it on the agent the same way;
 - the monitor uses it only when it is the session's own and the endpoint is
   scoped to exactly that session, and falls back only when the endpoint is
-  unreachable: to the database outside an agent's sandbox, and inside one to
+  unreachable: to the database outside an agent's sandbox (☐ planned: to the
+  route below there too), and inside one to
   the daemon's session-queue route (`POST /api/v1/session-queue/monitor`, the
   same requests and answers, scoped by the session's capability token), never
   to the database (Encrypted-Chat-History-Database.md § "Who loads the daemon
