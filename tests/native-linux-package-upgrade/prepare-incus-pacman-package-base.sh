@@ -276,14 +276,14 @@ delete_network_with_evidence() {
       deleted=true
     fi
   else
-    incus_cmd network list --format=json >"$out_dir/$key-before-delete-network-list.stdout.log" 2>"$out_dir/$key-before-delete-network-list.stderr.log" || true
+    incus_cmd network show "$network_name" >"$out_dir/$key-before-delete-network.stdout.log" 2>"$out_dir/$key-before-delete-network.stderr.log" || true
   fi
 
   if network_exists "$network_name"; then
     exists_after=true
     incus_cmd network show "$network_name" >"$out_dir/$key-after-delete-network.stdout.log" 2>"$out_dir/$key-after-delete-network.stderr.log" || true
   else
-    incus_cmd network list --format=json >"$out_dir/$key-after-delete-network-list.stdout.log" 2>"$out_dir/$key-after-delete-network-list.stderr.log" || true
+    incus_cmd network show "$network_name" >"$out_dir/$key-after-delete-network.stdout.log" 2>"$out_dir/$key-after-delete-network.stderr.log" || true
   fi
 
   python3 - "$out_dir/$key-network-cleanup.json" "$network_name" "$existed_before" "$deleted" "$exists_after" <<'PY'
@@ -311,17 +311,18 @@ PY
   fi
 }
 
+# --keep hands a finished base to a workload runner. A failed preparation has
+# nothing to hand over, and its caller never learns the names, so everything
+# goes, whatever --keep says.
 cleanup_on_failure() {
-  if [ "$KEEP_RESOURCES" = true ]; then
-    log "keeping generated Incus base after failure because --keep was requested"
+  # Only what this run created: a name that was taken belongs to somebody else.
+  if [ "$CREATED_VALIDATION_CLONE" -eq 1 ]; then
     delete_instance_with_evidence "$VALIDATION_CLONE" "$CLEANUP_DIR/failure" "validation-clone" || true
-    return
   fi
-  delete_instance_with_evidence "$VALIDATION_CLONE" "$CLEANUP_DIR/failure" "validation-clone" || true
-  if [ "$CREATED_BASE" -eq 1 ] || instance_exists "$BASE_INSTANCE"; then
+  if [ "$CREATED_BASE" -eq 1 ]; then
     delete_instance_with_evidence "$BASE_INSTANCE" "$CLEANUP_DIR/failure" "base" || true
   fi
-  if [ "$CREATED_NETWORK" -eq 1 ] || network_exists "$NETWORK_NAME"; then
+  if [ "$CREATED_NETWORK" -eq 1 ]; then
     delete_network_with_evidence "$NETWORK_NAME" "$CLEANUP_DIR/failure" "network" || true
   fi
 }
@@ -349,15 +350,15 @@ probe_incus_daemon() {
   fi
 
   set +e
-  run_capture "$PROBE_DIR" "incus-project-list" incus project list --format=json
+  # Reachability only: on a shared host the server's settings and its projects
+  # describe other people's machines, so they stay out of the evidence.
+  incus info >/dev/null 2>"$PROBE_DIR/incus-info.stderr.log"
   status=$?
   set -e
   if [ "$status" -ne 0 ]; then
     printf '%s: Incus daemon is not reachable\n' "$SCRIPT_NAME" >&2
     exit 1
   fi
-
-  run_capture "$PROBE_DIR" "incus-info" incus info
 }
 
 select_project() {
@@ -458,8 +459,8 @@ stop_instance() {
 
 create_network() {
   assert_network_absent "$NETWORK_NAME"
-  run_incus_capture "$PREPARE_DIR" "network-create" network create "$NETWORK_NAME" ipv4.address=auto ipv4.nat=true ipv6.address=none
   CREATED_NETWORK=1
+  run_incus_capture "$PREPARE_DIR" "network-create" network create "$NETWORK_NAME" ipv4.address=auto ipv4.nat=true ipv6.address=none
   run_incus_capture "$PREPARE_DIR" "network-show-after-create" network show "$NETWORK_NAME"
   NETWORK_ADDRESS=$(incus_cmd network get "$NETWORK_NAME" ipv4.address)
   NETWORK_GATEWAY=${NETWORK_ADDRESS%%/*}
@@ -877,8 +878,8 @@ main() {
   } >"$EVIDENCE_DIR/host-environment.txt"
 
   log "initializing base instance $BASE_INSTANCE from $IMAGE_REF"
-  run_incus_capture "$PREPARE_DIR" "base-init" init "$IMAGE_REF" "$BASE_INSTANCE" --no-profiles --network "$NETWORK_NAME" --storage default
   CREATED_BASE=1
+  run_incus_capture "$PREPARE_DIR" "base-init" init "$IMAGE_REF" "$BASE_INSTANCE" --no-profiles --network "$NETWORK_NAME" --storage default
   run_incus_capture "$PREPARE_DIR" "base-config-after-init" config show "$BASE_INSTANCE"
 
   log "starting base instance and installing Pacman prerequisites"
@@ -901,8 +902,8 @@ main() {
   run_incus_capture "$PREPARE_DIR" "base-info-after-snapshot" info "$BASE_INSTANCE"
 
   log "validating disposable clone $VALIDATION_CLONE"
-  run_incus_capture "$VALIDATE_DIR" "clone-copy-from-snapshot" copy "$BASE_INSTANCE/$SNAPSHOT_NAME" "$VALIDATION_CLONE"
   CREATED_VALIDATION_CLONE=1
+  run_incus_capture "$VALIDATE_DIR" "clone-copy-from-snapshot" copy "$BASE_INSTANCE/$SNAPSHOT_NAME" "$VALIDATION_CLONE"
   run_incus_capture "$VALIDATE_DIR" "clone-start" start "$VALIDATION_CLONE"
   wait_exec_ready "$VALIDATION_CLONE" "$VALIDATE_DIR" "clone"
   run_incus_capture "$VALIDATE_DIR" "clone-prereq-validation" exec "$VALIDATION_CLONE" -- sh -lc 'set -eu; . /etc/os-release; case "${ID:-}" in arch) ;; *) echo "expected Arch Linux, got ID=${ID:-unknown}" >&2; exit 20;; esac; command -v pacman; command -v jq; command -v ps; command -v tar; command -v bash; command -v fusermount3 || pacman -Q fuse3; command -v tmux; test -f /opt/agent-harbor-pacman-prereq-repo/agent-harbor-local-prereqs.db; grep -q "^Server = file:///opt/agent-harbor-pacman-prereq-repo" /etc/pacman.conf; pacman -Sy --noconfirm --needed jq procps-ng ca-certificates bash fuse3 tmux; test -f /var/lib/agent-harbor/incus-pacman-package-base-marker.json'

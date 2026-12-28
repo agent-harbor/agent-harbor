@@ -32,7 +32,9 @@ test is the harness wiring and the expanded configs, which are real.
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -57,7 +59,19 @@ DRIVERS = sorted(HARNESS_DIR.glob("guest-*-driver.sh"))
 # agent-harbor-fs or agent-harbor-ai-tools.
 FILE_GLOB = {"deb": "agent-harbor_*.deb", "rpm": "agent-harbor-[0-9]*.rpm",
              "pacman": "agent-harbor-[0-9]*.pkg.tar.zst", "apk": "agent-harbor_*.apk"}
+PACKAGERS_INCUS = ("deb", "rpm", "apk", "pacman")
 SETUP = ("expand", "0.0.100")
+
+
+def call_function(script: Path, names: list[str], command: str, prelude: str = "",
+                  **env: str) -> subprocess.CompletedProcess[str]:
+    """Run `command` with the named functions of `script`, and nothing else of it."""
+    text = script.read_text()
+    # A here-document may have a closing brace of its own at the start of a line;
+    # only the function's is followed by an empty line, a command or the end.
+    body = "\n".join(re.search(rf"(?ms)^{name}\(\) \{{\n.*?^\}}$(?=\n\n|\ntrap |\n?\Z)", text)[0] for name in names)
+    return subprocess.run(["bash", "-euo", "pipefail", "-c", f"{body}\n{prelude}\n{command}"],
+                          capture_output=True, text=True, timeout=60, env={**os.environ, **env})
 
 
 class HarnessWiringTest(unittest.TestCase):
@@ -157,6 +171,163 @@ def relations(package: Path, packager: str) -> tuple[list[str], list[str]]:
         return depends, run("rpm", "-qp", "--recommends", str(package)).split()
     info = pkginfo(package)
     return [value for key, value in info if key == "depend"], [value for key, value in info if key == "optdepend"]
+
+
+# A stand-in Incus client: its instances and bridges are files under
+# $FAKE_INCUS. Its host also has a machine and a bridge the harness does not
+# own, and `incus info` prints server settings; none of that may be recorded.
+FAKE_INCUS = r"""#!/usr/bin/env bash
+set -eu
+[ "${1:-}" != --project ] || shift 2
+# $FAKE_TAKEN, a pattern: the first name asked for that matches it exists already.
+kind=instance; [ "$1" != network ] || kind=network
+for name in "$@"; do
+  # shellcheck disable=SC2254 # a pattern on purpose
+  case "$kind/$name" in ${FAKE_TAKEN:-none})
+    [ -e "$FAKE_INCUS/taken" ] || { echo "$name" >"$FAKE_INCUS/taken"; touch "$FAKE_INCUS/$kind/$name"; } ;;
+  esac
+done
+have() { [ -e "$FAKE_INCUS/$1/$2" ] || { echo "Error: $2 not found" >&2; exit 1; }; }
+case "$1 ${2:-}" in
+"version ") echo "Server version: 6.0" ;;
+"info ") echo "config: OTHER-MACHINE server settings" ;;
+"project list") echo '[{"name":"default","description":"OTHER-MACHINE"}]' ;;
+"project get-current") echo default ;;
+"network create") touch "$FAKE_INCUS/network/$3"; [ "${FAKE_HALF:-}" != network ] || exit 1 ;;
+"network list") echo '[{"name":"OTHER-MACHINE-bridge"}]' ;;
+"network get") have network "$3"; echo 10.9.8.1/24 ;;
+"network show") have network "$3"; echo "name: $3" ;;
+"network delete") have network "$3"; rm "$FAKE_INCUS/network/$3" ;;
+"config show" | "snapshot "*) have instance "$3" ;;
+"list "*) python3 -c '
+import json, os, sys
+names = os.listdir(sys.argv[1]) + ["OTHER-MACHINE"]
+wanted = [a for a in sys.argv[2:] if not a.startswith("--")]
+print(json.dumps([{"name": n} for n in names if not wanted or any(n.startswith(w) for w in wanted)]))' \
+  "$FAKE_INCUS/instance" "${@:2}" ;;
+"init "*) touch "$FAKE_INCUS/instance/$3"; [ "${FAKE_HALF:-}" != instance ] || exit 1 ;;
+"start "*) have instance "$2"; echo "Error: the instance failed to start" >&2; exit 1 ;;
+"delete "*) have instance "$2"; rm "$FAKE_INCUS/instance/$2" ;;
+"info "*) have instance "$2" ;;
+*) echo "fake incus: unexpected: $*" >&2; exit 9 ;;
+esac
+"""
+
+
+class FailedIncusPreparationTest(unittest.TestCase):
+    """A preparation that fails removes what it created, also under --keep.
+
+    Every run-incus-* script calls its prepare-incus-*-package-base.sh with
+    --keep and exits with its status when it fails, before it learns the names
+    of the base and the bridge, so nobody else can remove them. The evidence
+    describes only the harness's own machines: on a shared host an unfiltered
+    listing is other people's configuration.
+
+    Mock justification: an Incus server is not available in CI, and a real one
+    cannot be told to fail at a chosen step. The scripts under test are the
+    real ones, in a copy of their directory so that their evidence lands in a
+    temporary tree. The host package tools only have to exist, and `curl`
+    fails: the DEB preparation, which downloads nothing, fails when its base
+    starts, and the other three fail downloading, with their bridge created.
+    """
+
+    def run_prepare(self, fmt: str, *args: str, taken: str = "", half: str = "") -> tuple[subprocess.CompletedProcess[str], Path, Path]:
+        work = Path(tempfile.mkdtemp(prefix=f"incus-{fmt}-"))
+        self.addCleanup(shutil.rmtree, work, ignore_errors=True)
+        scripts = work / "tests/native-linux-package-upgrade"
+        shutil.copytree(HARNESS_DIR, scripts)
+        state, tools = work / "incus", work / "tools"
+        for directory in (state / "instance", state / "network", tools):
+            directory.mkdir(parents=True)
+        for name, body in {"incus": FAKE_INCUS, "curl": "#!/bin/sh\nexit 22\n",
+                           **dict.fromkeys(("apk", "createrepo_c", "pacman", "repo-add", "rpm"),
+                                           "#!/bin/sh\nexit 0\n")}.items():
+            (tools / name).write_text(body)
+            (tools / name).chmod(0o755)
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("AH_INCUS_", "INCUS_"))}
+        env.update(PATH=f"{tools}:{env['PATH']}", FAKE_INCUS=str(state), FAKE_TAKEN=taken, FAKE_HALF=half)
+        result = subprocess.run([str(scripts / f"prepare-incus-{fmt}-package-base.sh"), *args],
+                                capture_output=True, text=True, env=env, timeout=60)
+        return result, state, work / "target/test-logs"
+
+    def test_a_failed_preparation_leaves_nothing_behind(self) -> None:
+        for fmt in PACKAGERS_INCUS:
+            for args in ((), ("--keep",)):
+                with self.subTest(fmt=fmt, args=args):
+                    result, state, evidence = self.run_prepare(fmt, *args)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    # Vacuity guard: the bridge was created and then looked at.
+                    created = list(evidence.rglob("network-show-after-create.stdout.log"))
+                    self.assertTrue(created and created[0].read_text().startswith("name: "), result.stderr)
+                    self.assertEqual([p.name for p in state.rglob("*") if p.is_file()], [])
+
+    def test_a_half_finished_creation_is_removed(self) -> None:
+        # The client reports a failure after the server made the resource. Only
+        # the DEB preparation gets as far as its base here.
+        for fmt, half in [*((fmt, "network") for fmt in PACKAGERS_INCUS), ("deb", "instance")]:
+            with self.subTest(fmt=fmt, half=half):
+                result, state, evidence = self.run_prepare(fmt, "--keep", half=half)
+                self.assertNotEqual(result.returncode, 0)
+                failed = "network-create" if half == "network" else "base-init"
+                self.assertTrue(list(evidence.rglob(f"{failed}.stdout.log")), result.stderr)
+                self.assertEqual([p.name for p in state.rglob("*") if p.is_file()], [])
+
+    def test_what_existed_before_is_never_removed(self) -> None:
+        # Another run, or its owner, holds the name: the preparation refuses it
+        # and must leave it alone.
+        for fmt in PACKAGERS_INCUS:
+            for taken in ("instance/ah-incus-*-base-*", "instance/ah-incus-*-clone-*", "network/ah*"):
+                for args in ((), ("--keep",)):
+                    with self.subTest(fmt=fmt, taken=taken, args=args):
+                        result, state, _ = self.run_prepare(fmt, *args, taken=taken)
+                        self.assertIn("refusing to reuse existing", result.stdout + result.stderr)
+                        self.assertNotEqual(result.returncode, 0)
+                        name = (state / "taken").read_text().strip()
+                        left = [p.name for p in state.rglob("*") if p.is_file() and p.name != "taken"]
+                        self.assertEqual(left, [name])
+
+    def test_a_runner_removes_only_the_clone_it_created(self) -> None:
+        # The runners need portable binaries before they reach their clone, so
+        # their cleanup runs here by itself.
+        runners = sorted(HARNESS_DIR.glob("run-incus-*.sh"))
+        self.assertEqual(len(runners), 8)
+        for runner in runners:
+            text = runner.read_text()
+            with self.subTest(runner=runner.name):
+                self.assertRegex(text, r'(?m)^CREATED_CLONE=0$')
+                self.assertRegex(text, r'\n  CREATED_CLONE=1\n  run_incus_capture "\$INCUS_DIR" "clone-copy-from-snapshot" copy ')
+            for created in ("0", "1"):
+                with self.subTest(runner=runner.name, created=created):
+                    result = call_function(
+                        runner, ["capture_failure_evidence", "cleanup_on_exit"],
+                        "capture_failure_evidence; cleanup_on_exit",
+                        prelude='mkdir() { :; }\nincus_cmd() { echo "incus $*" >&2; }\ninstance_exists() { :; }\n'
+                                'pull_guest_evidence() { :; }\n'
+                                'delete_instance_with_evidence() { echo "DELETED $1"; }',
+                        CREATED_CLONE=created, INCUS_PROJECT="p", CLONE_INSTANCE="the-clone", INCUS_DIR="/nonexistent",
+                        PREPARED_BASE_CREATED="0", BASE_INSTANCE="", NETWORK_NAME="", BASE_ARTIFACT_ID="")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.split(), ["DELETED", "the-clone"] if created == "1" else [])
+
+    def test_the_evidence_names_no_other_machine(self) -> None:
+        for fmt in PACKAGERS_INCUS:
+            with self.subTest(fmt=fmt):
+                _, _, evidence = self.run_prepare(fmt)
+                files = [p for p in evidence.rglob("*") if p.is_file()]
+                self.assertTrue(files)
+                self.assertEqual([p.name for p in files if "OTHER-MACHINE" in p.read_text(errors="replace")], [])
+
+    def test_no_incus_script_records_a_host_wide_listing(self) -> None:
+        # The workload scripts need portable binaries, so their calls are read.
+        listing = re.compile(r"\bincus(?:_cmd)? (?:(?:network |project )?list --format|info(?! >/dev/null| \"\$))")
+        scripts = sorted(HARNESS_DIR.glob("*incus*.sh"))
+        self.assertEqual(len(scripts), 12)
+        for script in scripts:
+            with self.subTest(script=script.name):
+                calls = [line.strip() for line in script.read_text().splitlines()
+                         if not line.lstrip().startswith("#") and listing.search(line)]
+                self.assertEqual(calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

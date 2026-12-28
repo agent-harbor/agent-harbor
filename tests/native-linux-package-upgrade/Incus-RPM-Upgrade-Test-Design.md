@@ -2,7 +2,7 @@
 Copyright 2026 Schelling Point Labs Inc
 SPDX-License-Identifier: AGPL-3.0-only
 
-cspell:words ahrpm prereq procps
+cspell:words ahrpm checksig prereq procps rpmkeys
 -->
 
 # Incus RPM Upgrade Test Design
@@ -69,6 +69,7 @@ AH_INCUS_RPM_NETWORK_NAME
 By default the recipe validates and cleans all generated Incus resources before
 returning success. `--keep` preserves the generated base snapshot and network
 for a workload runner while still deleting the disposable validation clone.
+A preparation that fails removes its instance and network even in keep mode.
 Failures are fail-closed: missing Incus, an unreachable Incus daemon, missing
 host `curl`, `rpm`, or `createrepo_c`, missing Rocky/RHEL-family RPM
 prerequisites, guest local-repo validation failure, or cleanup failure returns

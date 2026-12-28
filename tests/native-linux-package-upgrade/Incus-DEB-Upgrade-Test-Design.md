@@ -65,6 +65,7 @@ AH_INCUS_DEB_NETWORK_NAME
 By default the recipe validates and cleans all generated Incus resources before
 returning success. An explicit keep flag preserves the generated base snapshot
 for a workload runner, while still deleting the disposable validation clone.
+A preparation that fails removes its instance and network even in keep mode.
 Failures are fail-closed: missing Incus, an unreachable Incus daemon, missing
 Ubuntu/apt prerequisites, guest network/DNS failure, or cleanup failure returns
 nonzero and prints compact `evidence:` plus log path/size summaries.

@@ -95,7 +95,8 @@ AH_INCUS_PACMAN_NETWORK_NAME
 By default the recipe validates and cleans all generated Incus resources
 before returning success. `--keep` preserves the generated base snapshot
 and network for a workload runner while still deleting the disposable
-validation clone. Failures are fail-closed: missing Incus, an unreachable
+validation clone. A preparation that fails removes its instance and network
+even in keep mode. Failures are fail-closed: missing Incus, an unreachable
 Incus daemon, missing host `pacman`, `repo-add`, or `curl`, missing Arch
 prerequisites, guest local-repo validation failure, or cleanup failure
 returns nonzero and prints compact `evidence:` plus log path/size
