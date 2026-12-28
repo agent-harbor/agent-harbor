@@ -1960,8 +1960,8 @@ ended, and prints that turn's outcome (`turn`,
 [REST-Service/API.md](../REST-Service/API.md#send-prompt-to-existing-session)). It exits 0 for
 `completed`, 1 for `failed` and 130 for `cancelled`. It also exits 1, naming the
 `--operation-id` and the reason, when the prompt is not delivered, starts no turn of its
-own, the session cannot report the end of a turn, or `--wait-timeout` runs out (no limit
-without it). `--json` prints the prompt response; only an ended turn has a final
+own, the session cannot report the end of a turn, the outcome is `unknown`, or
+`--wait-timeout` runs out (no limit without it). `--json` prints the prompt response; only an ended turn has a final
 `turn.state`. It excludes `--wait`, which already means waiting for the delivery (details
 added here). _Design choice, 2026-12-21._
 

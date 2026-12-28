@@ -4938,12 +4938,14 @@ Responses:
   `ah session prompt` prints it on success (`accepted` when the server predates the field).
 
 - `turn` is present once the operation started an agent turn: `{state, endedAt?, failureReason?}`,
-  where `state` is `running`, `completed`, `failed` or `cancelled`. It is the outcome of that turn
+  where `state` is `running`, `completed`, `failed`, `cancelled` or `unknown`. It is the outcome of that turn
   and of no other, so a caller reads the result of its own prompt by its `operationId`, also when
   several clients prompt one session. [Read One Delivery](#read-one-delivery) carries it too. It
   needs the session's recorder or structured consumer to report the end of a turn against the
-  operation; where none can, `turn` is absent (a detail added here). How a server says that no
-  outcome will come is still open. _Design choice, 2026-12-21._ ☐ Not yet built.
+  operation; where none can, `turn` is absent (a detail added here). `unknown` is final: the turn
+  started, and its outcome can no longer be determined, for example because the recorder was lost
+  while it ran. `failureReason` then says why, and a caller treats it neither as `completed` nor as
+  `failed`. _Design choice, 2026-12-21._ ☐ Not yet built.
 
 - When `accepted` is `false` the body carries a `stopReason`, one of
   `structured_prompt_unavailable` (no transport could reach the session),
