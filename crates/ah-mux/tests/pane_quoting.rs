@@ -403,7 +403,7 @@ impl Screen {
             .reliable_output()
             .expect("screen is required: run this test in the development shell");
         assert!(started.status.success(), "screen: {}", started.status);
-        let screen = Self { session };
+        let mut screen = Self { session };
         let deadline = Instant::now() + TIMEOUT;
         while !screen.command(&["-Q", "windows"]).status.success() {
             assert!(
@@ -412,6 +412,15 @@ impl Screen {
             );
             std::thread::sleep(Duration::from_millis(100));
         }
+        // In a window `$STY` is `<pid>.<name>`. Screen finds the session by it
+        // only in that form when no `-S` names one.
+        let listed = screen.command(&["-ls"]);
+        let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+        screen.session = listed
+            .split_whitespace()
+            .find(|word| word.ends_with(&format!(".{}", screen.session)))
+            .unwrap_or_else(|| panic!("the session is not listed: {listed}"))
+            .to_string();
         unsafe { std::env::set_var("STY", &screen.session) };
         screen
     }
