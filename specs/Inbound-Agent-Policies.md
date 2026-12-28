@@ -343,9 +343,11 @@ _Approved 2026-12-17 by ZK (Inbound-Agent-Policies M0)._
 3. **Executor enforcement:** the executor validates the sandbox
    profile as usual ([Sandbox-Profiles.md](Sandbox-Profiles.md));
    for inbound-triggered sessions it additionally refuses profile
-   downgrades at runtime and applies the egress policy at the proxy
-   layer. Credential injection honors `credential_scope` — an empty
-   scope means the broker declines all fetches.
+   downgrades at runtime and applies the egress policy in the
+   sandbox's egress enforcement. Credential injection honors
+   `credential_scope` — an empty scope means the broker declines all
+   fetches except the model credential
+   ([The clamp in detail](#the-clamp-in-detail)).
 4. **Delivery enforcement:** `delivery_rights` gates the outbound
    side — `reply_only` sessions get channel-reply tools but no git
    push, no PR creation, no cross-channel sends
@@ -354,6 +356,70 @@ _Approved 2026-12-17 by ZK (Inbound-Agent-Policies M0)._
 5. **Caps** are enforced by the session scheduler (wall-clock,
    concurrency per source address, budget) with over-cap events
    logged to `inbound_session_audit`.
+
+### The clamp in detail
+
+- **Admission.** A session an inbound event starts, directly or through the Manager after
+  `triage`, is admitted through the one admission path
+  ([Execution-Profiles.md § Admission](Execution-Profiles.md#admission)). The policy's template,
+  filled from `quarantine`, is one more contributor under
+  [the merge and narrowing rules](Execution-Profiles.md#merge-and-narrowing-rules): it can narrow
+  what the channel registration or the Manager asks for, never widen it. A launch parameter wider
+  than the template is refused, not lowered: `422 admission_refused` with an
+  `inbound-policy-exceeded` diagnostic that names the template field. `"workspace_default"`
+  values resolve at admission from the bound workspace's own configuration and are frozen into
+  the sealed contract. The contract record carries the policy's id and version as caller-owned
+  facts beside its binding, outside the contract's digest.
+- **No workspace.** `workspace: "none"` admits a session with no repository: nothing is cloned or
+  mounted, no repository credential is released, and the session's working directory is an
+  empty directory of its own.
+- **The clamp is the sealed contract.** Every route that can change a running session's
+  posture checks the session's contract before it acts: `PATCH /sessions/{id}`, an account
+  switch, domain and sudo approvals, branching, continuations, sub-sessions and relaunch
+  ([REST-Service/API.md](REST-Service/API.md)). A child is narrowed from it as any child is. For an
+  inbound-triggered session, a domain approval is refused for a host outside the template's
+  `egress_policy.hosts`, and a sudo approval is refused.
+- **Follow-ups.** A message delivered into a running session never changes its contract. A
+  follow-up is resolved like any event. When its own policy is weaker than the session's
+  contract in any field, by the strengthening rule, it is not delivered into that session.
+  Instead it starts its own session under its own policy, so a less trusted sender cannot steer
+  a more trusted session.
+- **The sandbox.** The template's `sandbox_profile` is pinned at admission. Inbound-triggered
+  sessions refuse a branch, continuation, relaunch or migration onto a profile lower on the
+  ladder `vm`, `devcontainer`, `local`, and they refuse `allow_escape`. When the pinned profile
+  cannot run on any executor the session may use, the launch is refused, with no fallback down
+  the ladder. Its audit row is `declined`, naming the profile.
+- **Egress.** `egress_policy` sets the session's network allowlist in the sandbox's own egress
+  enforcement ([Egress-Broker.md](Sandboxing/Egress-Broker.md)). `model_provider: true` is the
+  base allowlist's model endpoint; `hosts` are added to it; and dynamic domain grants are off
+  unless the host is already in `hosts`. `"workspace_default"` takes the workspace profile's
+  `network`.
+- **Credentials.** `credential_scope` intersects the contract's `credential-refs`. `[]` releases none,
+  and the broker declines every other fetch with `credential-not-released`. The model
+  credential that the LLM proxy injects is not a credential-store entry, and no scope withholds
+  it.
+- **Delivery rights.** Each rung is a set of contract capabilities, enforced by the forge and
+  channel clients when the tool is called, not only by an agent's tool list:
+
+  | Rung         | Capabilities                                                                                                          |
+  | ------------ | --------------------------------------------------------------------------------------------------------------------- |
+  | `reply_only` | `messages.send` to the origin conversation only; delivery `notify-only`; no `branches.write`, `pulls.*`               |
+  | `report`     | `reply_only`, plus `messages.send` to the workspace's report destinations and `attention.request`; still no git write |
+  | `push`       | `report`, plus `branches.write` and `pulls.create`; delivery `branch`, `pr` or `patch`                                |
+  | `merge`      | `push`, plus `pulls.merge`                                                                                            |
+
+  A send to any conversation other than the origin is a cross-channel send.
+
+- **Caps.** The source is the resolved sender: the bound identity, an unbound sender's
+  normalized address, or a voice event's endpoint.
+  - `max_concurrent_per_source`: a launch at the limit is refused.
+  - `max_wall_clock_minutes`: the session is cancelled at the limit, as a scheduled task's
+    timeout cancels it.
+  - `max_budget_usd`: metered by the spend gate per session; the session pauses at the limit
+    (`PausedByBudget`).
+  - `max_ahr_mb`: measured on the session's recording; the session pauses at the limit.
+
+_Approved 2026-12-27 by the principles council (Inbound-Agent-Policies M2 enforcement)._
 
 ## WebUI Configuration Surfaces
 
