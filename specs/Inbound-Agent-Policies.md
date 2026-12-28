@@ -356,6 +356,14 @@ _Approved 2026-12-17 by ZK (Inbound-Agent-Policies M0)._
 5. **Caps** are enforced by the session scheduler (wall-clock,
    concurrency per source address, budget) with over-cap events
    logged to `inbound_session_audit`.
+6. ☐ **Revocation.** A session records the sender that started it. Revoking that
+   sender's membership, grant or binding pauses the session and withdraws the
+   credentials released to it, and an `inbound_session_audit` row names the reason. The
+   workspace's own people can read the paused session, end it, or resume it as theirs under
+   the same contract. A follow-up is resolved against the sender's current grants and
+   refused when they no longer admit it. An edit to a policy applies to the sessions
+   created after it. (Revoking a whole install is a different case:
+   [External-Conversation-Routing.md](External-Conversation-Routing.md).) _Design choice, 2026-12-27._
 
 ### The clamp in detail
 
