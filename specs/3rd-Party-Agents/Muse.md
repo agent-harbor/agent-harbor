@@ -617,7 +617,13 @@ start` writes the entry as `<launch home>/.config/muse/auth.json` (mode
    after a mint is re-imported into the account at the next launch (the
    managed-home freshness rules). Without an account the adapter passes only
    `META_API_KEY`; the operator's own login is never read, copied or
-   refreshed.
+   refreshed. ☐ A launch without a stored account is refused
+   (`muse_env_key_untrusted`) under
+   a third-party grant or in a repository that the operator hasn't trusted. The
+   message asks for a stored account (`ah credentials add muse NAME`), which such a launch
+   can use. All code that runs in a session can read the key that the session uses, so
+   the page of that command recommends a key with a narrow scope that can be revoked, or
+   a placeholder that the proxy replaces. _Design choice, 2026-12-27._
 4. `ah credentials mint --provider muse` is refused with pointers to `add
 muse` and `import muse`.
 
