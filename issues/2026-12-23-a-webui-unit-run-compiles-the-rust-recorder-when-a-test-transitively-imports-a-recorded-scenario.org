@@ -1,0 +1,91 @@
+#+TITLE: A WebUI unit run compiles the Rust recorder when a test transitively imports a recorded scenario
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-23
+  :observed_in: agent-harbor @ 68f915d97b
+  :area: webui/app/vite/ah-recording-plugin.ts, webui/app/src/stand-ins/inbox.tsx, webui/app/src/stand-ins/task-details.ts, scripts/record-webui-fixtures.sh
+  :END:
+
+* Observed
+
+  A focused unit run, with the recording global setup removed (the workaround
+  the 2026-11-28 issue describes), still started =scripts/record-webui-fixtures.sh
+  codex_all_events=. The recorder's first step compiled about 260 Rust crates
+  for its interactive driver, and then Vitest's 60 s worker RPC timeout failed
+  the test file:
+
+  #+begin_example
+  Error: [vitest-worker]: Timeout calling "fetch" with "["\u0000ah-recording:codex_all_events","web"]"
+  #+end_example
+
+  The test covers the shell's rings and uses no recorded data. It reaches a
+  recording through its stand-ins:
+
+  =app-shell-rings.test.tsx= → =stand-ins/inbox.tsx= → =stand-ins/task-details.ts=
+  → =stories/fixtures/recorded= → =ah-recording:codex_all_events=
+
+  The =ah-recording= Vite plugin resolves that import by recording the
+  scenario when it is not cached. So any unit test that imports a stand-in
+  module which imports a recorded fixture anywhere below it builds Rust and
+  drives a real agent TUI, and nothing in the test or the command says so.
+
+* Expected
+
+  [[file:../specs/WebUI-Testing-Architecture.md::#### WTA-AREQ13: The stand-ins of the GUI, TUI and LLM views replay real recordings][WTA-AREQ13]]
+  makes regenerating the recordings "one recipe (=just record-webui-fixtures
+  <name>=)", and its amendment converts recordings "when the fixtures are
+  regenerated, never when a story renders, so moving between stories runs
+  nothing expensive". From that:
+
+  - a unit run never records. An import of =ah-recording:<scenario>= that is
+    not cached fails at once, naming the scenario and the recipe that records
+    it (=just record-webui-fixtures <scenario>=);
+  - recording happens only in that explicit step.
+
+* Evidence
+
+  Reproduce on a checkout with no recordings cached. From =webui/app=, run
+  Vitest with a config equal to =vitest.config.ts= minus =test.globalSetup=,
+  on the one file:
+
+  #+begin_example
+  npx vitest run --config <that config> --testTimeout 30000 \
+    src/components/layout/__tests__/app-shell-rings.test.tsx
+  #+end_example
+
+  - The recorder's build log, written by =scripts/record-webui-fixtures.sh=
+    while the test file was loading, held 468 compiled-artifact lines (about
+    260 crates) when the timeout fired. That was measured.
+  - The import chain above was read from the source: each module's import
+    lines at the observed commit.
+  - Not measured: whether the recorder's processes stop when the test file
+    times out.
+
+  With the =ah-recording= plugin also removed from the config, unit files
+  that do not reach a recording run without starting the recorder.
+
+* Suggested direction
+
+  Make the plugin's resolve step fail when the scenario is not cached unless
+  an explicit recording step is running (the recipe would set a variable the
+  plugin checks), so recording moves out of import time. Separately, the
+  inbox stand-in could stop importing the recorded task-details stand-in for
+  tests that only need the inbox. The trade-off: a story or test that needs a
+  recording now fails until someone runs the recipe once, which is the
+  behaviour WTA-AREQ13 describes.
+
+* Related
+
+  - [[file:2026-11-28-every-webui-vitest-run-records-cargo-built-fixtures-even-for-one-unrelated-unit-test.org][2026-11-28]]:
+    the global setup records for every run. This issue is the import path,
+    which remains after the global setup is removed.
+  - [[file:2026-12-01-the-webui-vitest-global-setup-builds-ah-and-records-agent-scenarios-outside-the-heavy-lock-for-any-test-run.org][2026-12-01]]:
+    the global setup's build runs outside the heavy-build lock.
+
+* What closes it
+
+  A unit test showing that an uncached =ah-recording:= import fails within a
+  second, naming the scenario and the recipe, and starts no process; and
+  =app-shell-rings.test.tsx= passing on a checkout with no recordings.
