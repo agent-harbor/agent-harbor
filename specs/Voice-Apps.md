@@ -467,8 +467,11 @@ _D9 decided 2026-11-27 by ZK (mobile-pwa q2, Decision 1)._
 The steps of pairing, and how an endpoint's requests are signed afterwards:
 
 1. **The endpoint makes its key.** On first start, the endpoint creates an Ed25519 device key,
-   in the platform's key store where the device has one (Android Keystore, a TPM) and otherwise in
-   a file only the endpoint's user can read. The key never leaves the device.
+   in the platform's key store where that store holds Ed25519 keys (Android Keystore, a TPM).
+   Otherwise the key is kept in a file only the endpoint's user can read, encrypted with a key that
+   the platform's key store holds where the device has one, and it is decrypted only in the
+   endpoint's memory to sign. _Approved 2026-12-27 by the principles council (key storage on
+   phones)._ The key never leaves the device.
 2. **It asks the hub.** It sends its device name, its public key, its [surface](#voice-endpoints)
    and a random 32-byte nonce. The hub answers with a pairing id, a nonce of its own and an expiry
    5 minutes later. At most 5 pairings from one source address wait on a hub at once; a sixth is
