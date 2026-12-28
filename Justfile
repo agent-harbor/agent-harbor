@@ -8761,7 +8761,8 @@ run-loop-driver *args:
 # Generate distributable Linux packages in two variants:
 #
 # 1. Lightweight packages (default): `bundle-deb`, `bundle-rpm`
-#    - Built with nfpm from portable binaries (~15-20MB)
+#    - Built with nfpm from portable binaries (no fixed size: see
+#      specs/Packaging.md, Distribution Formats)
 #    - Use system dynamic linker (no Nix dependency)
 #    - Declare proper system package dependencies (fuse3)
 #    - Recommended for standard distribution
