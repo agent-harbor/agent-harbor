@@ -32,10 +32,10 @@
   later message is resolved by the =account= tag it carries, never by the
   nickname alone"; "User bindings belong to one install".
 
-  Whether a network that offers no =account-tag= may still bind by nickname is
-  an open question for the operator (batch d018 questions); the plan's text
-  (=milestones/IRC-Channel.milestones.org=, "the binding is nick-based and the
-  user is warned") allows it.
+  A network that offers no =account-tag= doesn't bind by nickname either (☐ planned): § 6.1
+  says when =/bind= is refused and which other account signal counts. It replaces
+  the plan's text (=milestones/IRC-Channel.milestones.org=, "the binding is
+  nick-based and the user is warned").
 
 * Evidence
 
