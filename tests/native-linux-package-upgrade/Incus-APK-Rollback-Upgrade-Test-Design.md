@@ -13,9 +13,9 @@ This test is the next Linux-verifiable M6 Incus package-manager workload
 proof. It is scoped to the Alpine APK/apk rollback path and proves two
 Linux-verifiable fault points:
 
-- `stale-runner-live-reference`, where the N+1 package post-upgrade
-  activation fails before the successor daemon takes over because a stale
-  dead-pid runner live reference blocks adoption.
+- `unsupported-runner-protocol`, where the N+1 package post-upgrade
+  activation fails before the successor daemon takes over because a live
+  runner declares a protocol version the successor does not support.
 - `after-successor-before-publication`, where the successor N+1 daemon has
   already taken over and then fails before the activation-store `current`
   pointer is published, so the daemon is rolled back to a new N process.
@@ -43,10 +43,10 @@ driver still sets `AH_DAEMON_UPGRADE_FAULT` / `AH_DAEMON_ACTIVATION_FAULT`
 on the failing `apk add` command line, records that apk strips them, and
 uses an activation-state-level fault instead:
 
-- In `stale-runner-live-reference` mode the driver pre-creates a stale
-  dead-pid runner live reference under
-  `/var/lib/agent-harbor/live-references/`, which makes apk's pre-publish
-  adoption check refuse to swing the activation-store `current` pointer.
+- In `unsupported-runner-protocol` mode the driver starts a live
+  runner that declares runner protocol version 0. Its live reference under
+  `/var/lib/agent-harbor/live-references/` makes the successor refuse the
+  hand-over before the activation-store `current` pointer moves.
 - In `after-successor-before-publication` mode the driver injects a real
   activation-store `current` pointer publication fault: it pre-creates a
   blocking directory at the `current` pointer pathname itself (it removes the
@@ -57,7 +57,7 @@ uses an activation-state-level fault instead:
 
 The Incus APK rollback proof therefore uses the same
 `guest-apk-rollback-upgrade-driver.sh` as the Docker APK proof without
-modification and accepts both `stale-runner-live-reference` and
+modification and accepts both `unsupported-runner-protocol` and
 `after-successor-before-publication` fault modes through
 `AH_INCUS_APK_ROLLBACK_UPGRADE_FAULT_MODE`. Other modes are rejected.
 
@@ -103,12 +103,12 @@ archive plus `guest-apk-rollback-upgrade-driver.sh`, and runs that driver
 through `incus exec`.
 
 The host passes the rollback environment expected by the guest driver.
-The default Just target keeps the stale-runner-live-reference fault mode:
+The default Just target uses the unsupported-runner-protocol fault mode:
 
 ```text
 AH_APK_ROLLBACK_UPGRADE_VERSION_N
 AH_APK_ROLLBACK_UPGRADE_VERSION_N_PLUS_ONE
-AH_APK_ROLLBACK_UPGRADE_FAULT_MODE=stale-runner-live-reference
+AH_APK_ROLLBACK_UPGRADE_FAULT_MODE=unsupported-runner-protocol
 ```
 
 The post-takeover publication-failure Just target reuses the same prepared
@@ -131,15 +131,16 @@ records apk's stripping of `AH_DAEMON_UPGRADE_FAULT` and
 `AH_DAEMON_ACTIVATION_FAULT` from maintainer scripts via the probe
 package, and then takes the fault-mode-specific path.
 
-In `stale-runner-live-reference` mode the driver creates a stale dead-pid
-runner live reference from a real killed N runner, attempts the N+1
-`apk add --allow-untrusted` upgrade and requires it to fail because the
-successor activation step refuses to adopt while the stale reference
-exists, verifies current metadata remains on N, verifies the old runner
+In `unsupported-runner-protocol` mode the driver starts an N runner that
+declares an unsupported protocol version and kills another N runner, which
+leaves its live reference behind. It attempts the N+1
+`apk add --allow-untrusted` upgrade and requires it to fail with the
+successor's message about the live runner's reference, verifies that neither
+reference was removed and the live runner was not ended, verifies current metadata remains on N, verifies the old runner
 is still on N (daemon PID unchanged), starts a post-failure runner that
-still resolves to N, clears only the induced stale reference, repairs
+still resolves to N, ends only the unsupported runner, repairs
 with `apk fix --reinstall` against a local N+1 repair repository,
-verifies N+1 is activated, verifies a new runner resolves to N+1, and
+verifies N+1 is activated and the killed runner's reference is gone, verifies a new runner resolves to N+1, and
 proves cleanup refuses live old runners before succeeding after they
 exit.
 
@@ -169,7 +170,7 @@ failures return nonzero.
 
 ## Evidence
 
-The before-adoption (stale runner) workload run creates:
+The before-adoption (unsupported runner) workload run creates:
 
 ```text
 target/test-logs/incus-native-linux-apk-rollback-upgrade/<run-id>/
@@ -185,7 +186,7 @@ The evidence includes host logs, package build logs, package inventory,
 Incus command logs, pulled guest evidence, and host assertions. The host
 `assertions.json` confirms `status=passed`, `package_manager_apk=true`,
 the selected `rollback_fault_mode`, including
-`rollback_fault_mode=stale-runner-live-reference` for the before-adoption
+`rollback_fault_mode=unsupported-runner-protocol` for the before-adoption
 target and `rollback_fault_mode=after-successor-before-publication` for
 the post-takeover target, `old_runner_survived=true`,
 `daemon_remains_on_n=true`,
@@ -200,8 +201,12 @@ the post-takeover target, `old_runner_survived=true`,
 `generated_base_deleted_or_external=true`, and
 `generated_network_deleted_or_external=true`. In before-adoption mode the
 host also confirms `daemon_pid_unchanged_after_fault=true`,
-`stale_runner_live_reference_created=true`, and
-`stale_runner_live_reference_cleared_before_repair=true`. In
+`unsupported_runner_live_reference_created=true`,
+`unsupported_runner_refusal_reported=true`,
+`unsupported_runner_ended_before_repair=true`,
+`stale_runner_live_reference_created=true`,
+`stale_runner_live_reference_kept_by_refused_upgrade=true`, and
+`stale_runner_live_reference_removed_by_repair=true`. In
 post-takeover mode the host confirms
 `post_takeover_fault_restored_daemon_from_new_n_process=true` and
 `post_takeover_fault_logs_reported_takeover_and_rollback_success=true`.
@@ -210,8 +215,10 @@ status, the `apk-upgrade-fault.expected-error-lines.log` scriptlet
 error-line evidence, the apk scriptlet environment probe outputs
 (`apk-scriptlet-env-probe.env`, `apk-scriptlet-env-probe.fault`,
 `apk-env-probe.status`), the
+`unsupported-runner-live-reference-before-fault.json`,
+`unsupported-runner-refusal.log`,
 `stale-runner-live-reference-before-fault.json` and
-`stale-runner-live-reference-cleared.json` evidence when that mode is
+`stale-runner-live-reference-removed.path` evidence when that mode is
 selected, post-takeover daemon-rollback evidence when the
 `after-successor-before-publication` mode is selected, the
 `apk-repair-repository.txt` and `apk-fix-after-fault.*.log` repair

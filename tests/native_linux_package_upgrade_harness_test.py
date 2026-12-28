@@ -163,6 +163,89 @@ class DriverDaemonTest(unittest.TestCase):
                 snapshot = driver.read_text().split("copy_evidence_snapshot() {", 1)[1].split("\n}\n", 1)[0]
                 self.assertIn("copy_daemon_logs", snapshot)
 
+    def test_the_apk_drivers_keep_the_log_of_a_daemon_started_by_a_package_script(self) -> None:
+        # apk runs package scripts without AH_HOME, so that daemon logs in its
+        # standard place, which is not beside its PID file.
+        drivers = [driver for driver in DRIVERS if driver.name.startswith("guest-apk-")]
+        self.assertEqual(len(drivers), 4)
+        for driver in drivers:
+            with self.subTest(driver=driver.name), tempfile.TemporaryDirectory(prefix="driver-logs-") as tmp:
+                standard, evidence = Path(tmp) / "standard", Path(tmp) / "evidence"
+                standard.mkdir()
+                evidence.mkdir()
+                (standard / "daemon.log").write_text("from the package script")
+                call_function(driver, ["copy_daemon_logs"], "copy_daemon_logs", AH_HOME=f"{tmp}/none",
+                              PID_FILE=f"{tmp}/none/server.pid", SCRIPTLET_LOG_DIR=str(standard),
+                              EVIDENCE_DIR=str(evidence))
+                self.assertEqual((evidence / "daemon-logs/scriptlet/daemon.log.txt").read_text(),
+                                 "from the package script")
+                self.assertIn('SCRIPTLET_LOG_DIR=/root/.local/share/agent-harbor\n', driver.read_text())
+
+    def test_the_apk_rollback_drivers_accept_only_the_failure_they_induce(self) -> None:
+        def refusal(reference: str) -> str:
+            return (f"Error: live runner reference {reference} declares unsupported protocol version 0; "
+                    "supported range is 1..=2\n")
+
+        cases = {
+            "the refusal of this runner": (refusal("runner-ours-1"), True, 0, ""),
+            "the live runner ended": (refusal("runner-ours-1"), True, 1, "ended unsupported runner"),
+            "another cause": ("Error: address in use\n", True, 1, "was not refused because of runner"),
+            "another runner": (refusal("runner-other-2"), True, 1, "was not refused because of runner"),
+            "the live runner's reference removed": (refusal("runner-ours-1"), False, 1,
+                                                    "removed a live runner's reference"),
+        }
+        drivers = [driver for driver in DRIVERS if driver.name.startswith("guest-apk-") and
+                   driver.name.endswith("rollback-upgrade-driver.sh")]
+        self.assertEqual(len(drivers), 2)
+        for driver in drivers:
+            for name, (log, keep, status, message) in cases.items():
+                with self.subTest(driver=driver.name, case=name), tempfile.TemporaryDirectory() as tmp:
+                    evidence, reference = Path(tmp) / "evidence", Path(tmp) / "runner-ours-1.json"
+                    (evidence / "daemon-logs/pid-file-dir").mkdir(parents=True)
+                    (evidence / "daemon-logs/pid-file-dir/server.pid.handover.txt").write_text(log)
+                    for stream in ("stdout", "stderr"):
+                        (evidence / f"apk-upgrade-fault.{stream}.log").write_text("script exited with error 1\n")
+                    text = json.dumps({"reference_id": "runner-ours-1"})
+                    (evidence / "unsupported-runner-live-reference-before-fault.json").write_text(text)
+                    if keep:
+                        reference.write_text(text)
+                    pid = os.getpid()
+                    if name == "the live runner ended":
+                        ended = subprocess.Popen(["true"])
+                        ended.wait()
+                        pid = ended.pid
+                    result = call_function(
+                        driver, ["fail", "assert_unsupported_runner_refusal"], "assert_unsupported_runner_refusal",
+                        EVIDENCE_DIR=str(evidence), UNSUPPORTED_RUNNER_PROTOCOL_VERSION="0",
+                        unsupported_reference_path=str(reference), unsupported_runner_pid=str(pid))
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertIn(message, result.stderr)
+
+    def test_the_apk_rollback_drivers_see_that_the_blocking_runner_has_ended(self) -> None:
+        drivers = [driver for driver in DRIVERS if driver.name.startswith("guest-apk-") and
+                   driver.name.endswith("rollback-upgrade-driver.sh")]
+        self.assertEqual(len(drivers), 2)
+        for driver in drivers:
+            for state, status in (("ended, not yet collected", 0), ("still running", 1)):
+                with self.subTest(driver=driver.name, state=state), tempfile.TemporaryDirectory() as tmp:
+                    # A zombie until this test collects it: its status file still exists.
+                    runner = subprocess.Popen(["true"] if status == 0 else ["sleep", "30"])
+                    try:
+                        if status == 0:
+                            os.waitid(os.P_PID, runner.pid, os.WEXITED | os.WNOWAIT)
+                        result = call_function(
+                            driver, ["fail", "end_unsupported_runner"], "end_unsupported_runner",
+                            prelude="sleep() { :; }", EVIDENCE_DIR=tmp, UNSUPPORTED_STOP=f"{tmp}/stop",
+                            unsupported_reference_path=f"{tmp}/removed.json",
+                            unsupported_runner_pid=str(runner.pid),
+                            unsupported_runner_launcher_pid=str(runner.pid))
+                    finally:
+                        runner.kill()
+                        runner.wait()
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    if status:
+                        self.assertIn("still runs 60s after", result.stderr)
+
 
 class ExpandedConfigTest(unittest.TestCase):
     """nfpm-package-set.py's configs build in every format from the runners' staging."""

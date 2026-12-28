@@ -22,8 +22,8 @@ APK scriptlets.
 
 There are two APK rollback targets:
 
-- `just test-native-linux-apk-rollback-upgrade` uses the original stale-runner
-  live-reference fault mode and writes
+- `just test-native-linux-apk-rollback-upgrade` uses a live
+  runner of an unsupported protocol version and writes
   `target/test-logs/native-linux-apk-rollback-upgrade/<run-id>/`.
 - `just test-native-linux-apk-post-takeover-rollback-upgrade` uses a real
   activation-store publication failure after successor takeover and writes
@@ -66,16 +66,24 @@ The evidence directory records:
 ## Fault Modes
 
 `AH_APK_ROLLBACK_UPGRADE_FAULT_MODE` selects the fault mode. It defaults to
-`stale-runner-live-reference` to preserve the original
-`just test-native-linux-apk-rollback-upgrade` behavior.
+`unsupported-runner-protocol`, which fails the upgrade before the successor
+takes over.
 
-### Stale Runner Live Reference
+### Unsupported Runner Protocol
 
 Because APK strips `AH_DAEMON_UPGRADE_FAULT`, the default proof uses a
-production-realistic activation-state fault instead of a test-only environment
-fault. The guest starts a real packaged N `ah agent record` runner, waits for
-its runner live reference, kills and reaps that runner with `SIGKILL`, and
-keeps the resulting dead-pid live-reference file in the activation store.
+production-realistic fault instead of a test-only environment fault. The guest
+starts a real packaged N `ah agent record` runner that declares runner protocol
+version 0, below the oldest version a daemon accepts. The N daemon refuses its
+registration without ending it, and the runner's live reference stays in the
+activation store while it lives.
+
+The guest also kills a second N runner with `SIGKILL`, which leaves its
+reference behind. That reference is not a fault: a reference whose process is
+gone does not block a hand-over (`specs/Live-Upgrades.md`, "Stale runner
+references"). It is there to check two rules of that section: a refused
+hand-over leaves the store as it found it, and a successful one removes the
+dead runner's reference.
 
 The N+1 APK upgrade then runs:
 
@@ -84,12 +92,14 @@ env AH_DAEMON_UPGRADE_FAULT=before-adoption apk add --allow-untrusted ...
 ```
 
 The environment variable is intentionally recorded as stripped by APK. The
-actual failure route is the stale runner live reference: the N+1 package
-post-upgrade script invokes the production `ah daemon activate-installed-version`
-command, the successor daemon validates existing runner live references before
-draining the old daemon, and the stale dead-pid reference causes the successor
-to exit before taking over the daemon PID file. The package scriptlet fails and
-`apk add` exits nonzero.
+actual failure route is the live runner: the N+1 package post-upgrade script
+invokes the production `ah daemon activate-installed-version` command, and the
+successor daemon validates the runner live references before it asks the old
+daemon to drain. It exits with "declares unsupported protocol version 0" before
+taking over the daemon PID file. The package scriptlet fails and `apk add`
+exits nonzero. The proof requires that message, with the runner's reference id,
+in the hand-over record, the successor's log or apk's output, so an upgrade
+that fails for another reason does not pass.
 
 This is still a package-manager proof: the N+1 activation is reached only
 through the real APK post-upgrade script from the real N+1 package. The proof
@@ -125,7 +135,7 @@ post-takeover publication failure, and exits nonzero through the APK scriptlet.
 The proof records APK's actual scriptlet-failure semantics. On Alpine 3.20,
 when an N to N+1 post-upgrade script fails, `apk add --allow-untrusted` exits
 nonzero and the APK database records both upgraded packages at N+1. Agent
-Harbor activation state is separate. In stale-reference mode, `current.json`,
+Harbor activation state is separate. In unsupported-runner mode, `current.json`,
 the daemon PID file, and new stable-launcher invocations remain on N because
 the successor never takes over and the activation command never publishes N+1
 current metadata. In post-takeover mode, the successor does take over,
@@ -138,7 +148,7 @@ The proof asserts both layers explicitly:
 - APK package database records `agent-harbor-fs`, `agent-harbor-ai-tools` and `agent-harbor` at
   N+1 after the failed scriptlet.
 - Activation-store current metadata remains on N.
-- The stale-reference mode keeps the old daemon PID and executable on N.
+- The unsupported-runner mode keeps the old daemon PID and executable on N.
 - The post-takeover mode restores the daemon PID file to a new live N daemon
   process whose executable is under `/var/lib/agent-harbor/versions/N`.
 - The old live runner remains on N.
@@ -147,8 +157,8 @@ The proof asserts both layers explicitly:
 ## Repair Path
 
 After the fault is observed, the test clears only the induced fault. In
-stale-reference mode it removes the dead runner live-reference file that it
-created. In post-takeover mode it removes only the `current` directory
+unsupported-runner mode it ends the runner that blocks the upgrade, and the
+runner removes its own reference; the test never edits the store. In post-takeover mode it removes only the `current` directory
 publication fault, leaving `current.json` untouched and still pointing at N. It
 then builds a local APK repository from the same N+1 package files and retries
 through APK:
@@ -177,8 +187,11 @@ The proof records and verifies:
 - A long-running real packaged `ah agent record` runner runs from N.
 - APK strips `AH_DAEMON_UPGRADE_FAULT` from maintainer scripts.
 - APK strips `AH_DAEMON_ACTIVATION_FAULT` from maintainer scripts.
-- A killed real N runner leaves a stale runner live reference, and the N+1 APK
-  post-upgrade activation fails before daemon takeover.
+- A live N runner that declares an unsupported protocol version makes the N+1
+  APK post-upgrade activation fail before daemon takeover, with a message that
+  names its reference. The runner is not ended.
+- A killed N runner's reference is kept by that refused activation and removed
+  by the repaired one.
 - In post-takeover mode, the induced `current` directory makes the production
   activation-store current-pointer publication fail after successor daemon
   takeover, activation logs mention the post-takeover failure and daemon
@@ -212,7 +225,7 @@ database snapshots before install, after install, after fault, and after
 repair, current metadata snapshots before failure, after failure, and after
 repair, `readlink` captures of the `current` pointer after install and after
 repair, daemon PID snapshots, runner manifests, `/proc/<pid>/exe` captures,
-the stale runner live-reference evidence, repair repository index and
+the unsupported and the killed runner's live-reference evidence, repair repository index and
 `apk fix --reinstall` logs, live-reference snapshots, cleanup refusal/success
 logs, and `assertions.json` naming the rollback facts. Post-takeover runs also
 record the `current` directory fault path, the pre-fault `current.json`, the

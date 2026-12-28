@@ -78,8 +78,9 @@ For every proof, the gate requires package-family-aware rollback evidence:
     `dpkg-audit-after-repair.txt`.
   - RPM: `dnf-upgrade-fault.*`, RPM scriptlet failure evidence, package query
     snapshots, and `rpm -Uvh --replacepkgs` repair logs.
-  - APK: `apk-upgrade-fault.*`, scriptlet environment probe evidence, stale
-    dead-pid runner live-reference evidence, repository index evidence, and
+  - APK: `apk-upgrade-fault.*`, scriptlet environment probe evidence, the
+    unsupported runner's live reference and the refusal that names it, the
+    killed runner's live reference and its removal, repository index evidence, and
     `apk fix --reinstall` repair logs.
   - Pacman: `pacman-upgrade-fault.*`, scriptlet environment probe evidence,
     generated `.INSTALL` hook inspections, package query snapshots, and

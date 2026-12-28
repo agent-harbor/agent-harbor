@@ -11,7 +11,7 @@ GUEST_DRIVER="$SCRIPT_DIR/guest-apk-rollback-upgrade-driver.sh"
 
 VERSION_N=${AH_INCUS_APK_ROLLBACK_UPGRADE_VERSION_N:-${AH_APK_ROLLBACK_UPGRADE_VERSION_N:-0.0.100}}
 VERSION_N_PLUS_ONE=${AH_INCUS_APK_ROLLBACK_UPGRADE_VERSION_N_PLUS_ONE:-${AH_APK_ROLLBACK_UPGRADE_VERSION_N_PLUS_ONE:-0.0.101}}
-FAULT_MODE=${AH_INCUS_APK_ROLLBACK_UPGRADE_FAULT_MODE:-${AH_APK_ROLLBACK_UPGRADE_FAULT_MODE:-stale-runner-live-reference}}
+FAULT_MODE=${AH_INCUS_APK_ROLLBACK_UPGRADE_FAULT_MODE:-${AH_APK_ROLLBACK_UPGRADE_FAULT_MODE:-unsupported-runner-protocol}}
 DEFAULT_EVIDENCE_NAMESPACE=incus-native-linux-apk-rollback-upgrade
 EVIDENCE_NAMESPACE=${AH_INCUS_APK_ROLLBACK_UPGRADE_EVIDENCE_NAMESPACE:-$DEFAULT_EVIDENCE_NAMESPACE}
 
@@ -81,7 +81,7 @@ print_log_summary() {
 
 proof_label() {
   case "$FAULT_MODE" in
-  stale-runner-live-reference)
+  unsupported-runner-protocol)
     printf 'incus_native_linux_apk_rollback_upgrade_preserves_old_generation\n'
     ;;
   after-successor-before-publication)
@@ -577,12 +577,16 @@ real_nfpm_packages_built = (
     and f"agent-harbor-fs_{version_n_plus_one}" in packages_txt
     and f"agent-harbor_{version_n_plus_one}" in packages_txt
 )
-fault_mode_stale_runner = (
-    fault_mode == "stale-runner-live-reference"
-    and guest.get("fault_mode") == "stale-runner-live-reference"
+fault_mode_unsupported_runner = (
+    fault_mode == "unsupported-runner-protocol"
+    and guest.get("fault_mode") == "unsupported-runner-protocol"
     and guest.get("daemon_pid_unchanged_after_fault") is True
     and guest.get("stale_runner_live_reference_created") is True
-    and guest.get("stale_runner_live_reference_cleared_before_repair") is True
+    and guest.get("stale_runner_live_reference_kept_by_refused_upgrade") is True
+    and guest.get("stale_runner_live_reference_removed_by_repair") is True
+    and guest.get("unsupported_runner_live_reference_created") is True
+    and guest.get("unsupported_runner_refusal_reported") is True
+    and guest.get("unsupported_runner_ended_before_repair") is True
 )
 fault_mode_after_successor_before_publication = (
     fault_mode == "after-successor-before-publication"
@@ -606,9 +610,9 @@ checks = {
     and guest.get("apk_rollback_upgrade_used_apk_fix_reinstall_for_repair") is True,
     "fault_mode_supported_by_guest": guest.get("fault_mode") == fault_mode,
     "rollback_fault_mode": fault_mode,
-    "fault_mode_stale_runner_live_reference": (
-        fault_mode_stale_runner
-        if fault_mode == "stale-runner-live-reference"
+    "fault_mode_unsupported_runner_protocol": (
+        fault_mode_unsupported_runner
+        if fault_mode == "unsupported-runner-protocol"
         else True
     ),
     "fault_mode_after_successor_before_publication": (
@@ -638,7 +642,7 @@ checks = {
     "daemon_remains_on_n": guest.get("daemon_version_n_after_fault") is True
     and (
         guest.get("daemon_pid_unchanged_after_fault") is True
-        if fault_mode == "stale-runner-live-reference"
+        if fault_mode == "unsupported-runner-protocol"
         else guest.get("post_takeover_fault_restored_daemon_from_new_n_process") is True
     ),
     "post_failure_runner_on_n": guest.get("post_failure_runner_payload_root") == post_failure_root,
@@ -687,7 +691,7 @@ payload = {
     "daemon_remains_on_n": guest.get("daemon_version_n_after_fault") is True
     and (
         guest.get("daemon_pid_unchanged_after_fault") is True
-        if fault_mode == "stale-runner-live-reference"
+        if fault_mode == "unsupported-runner-protocol"
         else guest.get("post_takeover_fault_restored_daemon_from_new_n_process") is True
     ),
     "daemon_pid_unchanged_after_fault": guest.get("daemon_pid_unchanged_after_fault") is True,
@@ -700,8 +704,24 @@ payload = {
     )
     is True,
     "stale_runner_live_reference_created": guest.get("stale_runner_live_reference_created") is True,
-    "stale_runner_live_reference_cleared_before_repair": guest.get(
-        "stale_runner_live_reference_cleared_before_repair"
+    "stale_runner_live_reference_kept_by_refused_upgrade": guest.get(
+        "stale_runner_live_reference_kept_by_refused_upgrade"
+    )
+    is True,
+    "stale_runner_live_reference_removed_by_repair": guest.get(
+        "stale_runner_live_reference_removed_by_repair"
+    )
+    is True,
+    "unsupported_runner_live_reference_created": guest.get(
+        "unsupported_runner_live_reference_created"
+    )
+    is True,
+    "unsupported_runner_refusal_reported": guest.get(
+        "unsupported_runner_refusal_reported"
+    )
+    is True,
+    "unsupported_runner_ended_before_repair": guest.get(
+        "unsupported_runner_ended_before_repair"
     )
     is True,
     "apk_scriptlet_preserved_ah_daemon_upgrade_fault": guest.get(
@@ -737,7 +757,7 @@ PY
 
 main() {
   case "$FAULT_MODE" in
-  stale-runner-live-reference | after-successor-before-publication) ;;
+  unsupported-runner-protocol | after-successor-before-publication) ;;
   *)
     printf 'unsupported Incus APK rollback fault mode: %s\n' "$FAULT_MODE" >&2
     exit 1

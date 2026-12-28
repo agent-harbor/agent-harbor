@@ -73,16 +73,22 @@ daemon_runtime_version() {
     '.runtime_root // empty | ltrimstr($versions)' "$PID_FILE" 2>/dev/null || true
 }
 
-# A hand-over's successor explains itself only in the daemon log. The apk
-# scriptlets run without AH_HOME, so theirs is beside the PID file.
+# A hand-over's successor explains itself in the daemon log and the hand-over
+# record. The apk scriptlets run without AH_HOME, so their daemon logs in its
+# standard place; the hand-over record is beside the PID file.
+SCRIPTLET_LOG_DIR=/root/.local/share/agent-harbor
 copy_daemon_logs() {
   local log
-  mkdir -p "$EVIDENCE_DIR/daemon-logs/home" "$EVIDENCE_DIR/daemon-logs/pid-file-dir"
+  mkdir -p "$EVIDENCE_DIR/daemon-logs/home" "$EVIDENCE_DIR/daemon-logs/pid-file-dir" \
+    "$EVIDENCE_DIR/daemon-logs/scriptlet"
   for log in "$AH_HOME"/*.log* "$AH_HOME"/*.handover; do
     cp "$log" "$EVIDENCE_DIR/daemon-logs/home/$(basename "$log").txt" 2>/dev/null || true
   done
   for log in "$(dirname "$PID_FILE")"/*.log* "$PID_FILE".handover; do
     cp "$log" "$EVIDENCE_DIR/daemon-logs/pid-file-dir/$(basename "$log").txt" 2>/dev/null || true
+  done
+  for log in "$SCRIPTLET_LOG_DIR"/*.log*; do
+    cp "$log" "$EVIDENCE_DIR/daemon-logs/scriptlet/$(basename "$log").txt" 2>/dev/null || true
   done
 }
 
