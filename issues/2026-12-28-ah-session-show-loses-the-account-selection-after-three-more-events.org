@@ -1,0 +1,48 @@
+#+TITLE: ah session show loses the account selection as soon as three more events are recorded
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: agent-harbor @ 8e990ea38206 (Linux)
+  :area: crates/ah-rest-server/src/handlers/sessions.rs, crates/ah-cli/tests/launch_with_every_account_at_its_limit.rs
+  :END:
+
+* Observed
+
+  A launch records which accounts it considered and which it picked as a log
+  event that begins =account_selection:=. The doc comment of
+  =record_account_notice= (=crates/ah-cli/src/agent/session_affinity.rs=) says
+  that =ah session show= reads it there. =ah session show= prints the session's
+  =recent_events=, which keep only the last three events (=observe_event= in
+  =handlers/sessions.rs=). The selection is recorded before the agent starts;
+  the activity state, the agent-config launch report and an orchestration
+  event follow. Once all three are recorded, the selection is gone from the
+  output.
+
+  =a_resume_never_starts_on_a_full_or_signed_out_account_and_says_what_it_considered=
+  therefore races with the third later event, and fails when that event is first, with
+  "ah session show does not carry the selection". In the failing run
+  =recent_events= held exactly those three later events.
+
+* Expected
+
+  =ah session show= says which account was chosen and why for as long as the
+  session exists, whatever was recorded later. The selection needs a place of
+  its own in the session detail, or a read of the durable event log, instead
+  of the three-event window (=specs/REST-Service/API.md=, =recent_events=).
+  The test then holds at any speed.
+
+* Evidence
+
+  Measured on 2026-12-28 at the commit above: the test ran ten times while
+  the durable log was followed from outside. The log held the selection in all
+  ten runs. In nine of them the test got as far as reading
+  =ah session show=, and two of those failed at =:710= with
+  =recent_events= holding the activity state, the launch report and the
+  traffic sources. The entry is recorded every time; only the three-event list
+  loses it. A quicker launch makes the failure more likely.
+
+* Related
+
+  - issues/2026-11-30-task-details-rebuilds-a-completed-sessions-activity-from-labels-and-three-recent-events-instead-of-the-event-history.org

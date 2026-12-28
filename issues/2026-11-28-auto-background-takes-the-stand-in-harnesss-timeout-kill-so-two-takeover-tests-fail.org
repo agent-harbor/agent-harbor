@@ -204,6 +204,15 @@
   version inside the verified range so these shapes test the path they were
   written for.
 
+* Reproduced on 2026-12-28: it depends on timing
+
+  On a busy Linux host the test passes in some runs and fails in others with
+  unchanged code, at the same assertion (now =:2800=) and with the same
+  =killed: false= and exit code =119=. In a failing run the relay log shows the
+  command started at 0 ms, detached at 1302 ms and its relay released at
+  1426 ms; the stand-in harness kills at 1500 ms. The takeover and the
+  harness's kill race, and the host's load decides which one comes first.
+
 * Related
 
   - =issues/2026-11-26-the-stand-in-agent-harness-spawns-bin-bash-so-three-of-the-four-takeover-shapes-cannot-run-on-nixos.org=
