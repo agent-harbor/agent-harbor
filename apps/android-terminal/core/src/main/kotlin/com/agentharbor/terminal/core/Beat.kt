@@ -190,12 +190,8 @@ class HeartbeatSender(
                 BeatResult.Refused(PairingFailure.PROTOCOL, r.status)
             }
         }
-        val failure = when (r.status) {
-            401 -> PairingFailure.UNAUTHORIZED
-            422 -> PairingFailure.INVALID
-            404 -> PairingFailure.NOT_SERVED
-            else -> PairingFailure.PROTOCOL
-        }
+        val failure = refusalOf(r.status, r.body).takeUnless { it == PairingFailure.ALREADY_PAIRED || it == PairingFailure.TOO_MANY_WAITING }
+            ?: PairingFailure.PROTOCOL
         // A hub that answered is reachable: nothing goes into the log.
         return BeatResult.Refused(failure, r.status)
     }

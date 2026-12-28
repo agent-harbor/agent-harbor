@@ -15,18 +15,22 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
+import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import com.agentharbor.terminal.core.ChargingState
 import com.agentharbor.terminal.core.EndpointBeat
+import com.agentharbor.terminal.core.EndpointSurface
 import com.agentharbor.terminal.core.EnergyVad
 import com.agentharbor.terminal.core.ListenAction
 import com.agentharbor.terminal.core.ListenGate
 import com.agentharbor.terminal.core.ListenState
 import com.agentharbor.terminal.core.ListenerSupervisor
+import com.agentharbor.terminal.core.LinkState
 import com.agentharbor.terminal.core.ListeningReport
+import com.agentharbor.terminal.core.TerminalLink
 
 /**
  * The microphone foreground service (type `microphone`). Started by Home while
@@ -34,22 +38,30 @@ import com.agentharbor.terminal.core.ListeningReport
  * wake lock so the CPU keeps running.
  *
  * Capture is local: 16 kHz mono PCM is read into memory, reduced to a level
- * (RMS) and a frame count, and discarded. Nothing is stored or sent; the
- * trigger pipeline that would use the audio (Voice-Apps § The Trigger
- * Pipeline) and pairing come later. The level feeds the listener supervisor
+ * (RMS) and a frame count, and discarded. No audio is stored or sent; the
+ * trigger pipeline that would use it (Voice-Apps § The Trigger Pipeline)
+ * comes later. The level feeds the listener supervisor
  * (core), whose self-test restarts the recorder when frames stop or the level
  * stays flat, and which retries a recorder that cannot be opened and reports
  * that it cannot listen (Phone-PWA.md § The Terminal App, "The self-test";
- * Voice-Apps.md § Health). Every 30 s it builds the heartbeat body
- * (EndpointBeat) and logs it under the tag `ahterm`; sending it needs the
- * endpoint id and key that pairing will store, which the app does not hold yet.
- * A stored hub that [ListenGate] refuses (plain http) keeps the microphone
- * closed, and the beat says `off` and why.
+ * Voice-Apps.md § Health).
+ *
+ * The link to the hub ([TerminalLink], core) runs on its own thread, so a slow
+ * or unreachable hub never stalls capture: it pairs when the terminal holds no
+ * endpoint id, brings Home up to show the code, and once paired sends the
+ * heartbeat every 30 s. Every beat is also logged under the tag `ahterm`. A
+ * stored hub that [ListenGate] refuses (plain http) keeps the microphone
+ * closed and is never asked; the beat says `off` and why, in the log only.
  */
 class MicService : Service() {
     companion object {
         @Volatile
         var running = false
+            private set
+
+        /** The link's state, for Home: the pairing code to show, or what is wrong. */
+        @Volatile
+        var linkState: LinkState? = null
             private set
         private const val CHANNEL = "listening"
         private const val TAG = "ahterm"
@@ -61,6 +73,7 @@ class MicService : Service() {
     private var refusedBy: String? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var worker: Thread? = null
+    private var linkWorker: Thread? = null
     @Volatile private var stop = false
     private val startedAt = SystemClock.elapsedRealtime()
 
@@ -82,6 +95,7 @@ class MicService : Service() {
             .apply { setReferenceCounted(false); acquire() }
         stop = false
         worker = Thread(::captureLoop, "ahterm-capture").apply { start() }
+        linkWorker = Thread(::linkLoop, "ahterm-link").apply { start() }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
@@ -89,6 +103,8 @@ class MicService : Service() {
     override fun onDestroy() {
         stop = true
         worker?.join(2_000)
+        linkWorker?.interrupt()
+        linkWorker?.join(2_000)
         wakeLock?.release()
         running = false
         super.onDestroy()
@@ -136,13 +152,12 @@ class MicService : Service() {
     private fun captureLoop() {
         val buf = ShortArray(FRAME_SAMPLES)
         refusedBy?.let { reason ->
+            // No microphone; the link's thread still beats, to the log only.
             Log.w(TAG, "listener: not listening: $reason")
-            beatOnly()
             return
         }
         var recorder = start(nowSeconds())
         var nextTick = nowSeconds() + 1
-        var nextBeat = nowSeconds() + 30
         while (!stop) {
             val r = recorder
             if (r == null) {
@@ -169,28 +184,56 @@ class MicService : Service() {
                     recorder = start(now)
                 }
             }
-            if (now >= nextBeat) {
-                logBeat(supervisor.report())
-                nextBeat = now + 30
-            }
         }
         close(recorder)
     }
 
-    /** The refused-hub loop: no microphone, a beat every 30 s saying why. */
-    private fun beatOnly() {
-        var nextBeat = nowSeconds()
+    /**
+     * The link's loop: one step a second. A step does at most one hub request
+     * (each with the transport's timeout), and builds the beat when one is due.
+     */
+    private fun linkLoop() {
+        val prefs = TerminalPrefs(this)
+        val link = TerminalLink(
+            hub = prefs.hub,
+            hubRefusal = refusedBy,
+            signer = { AndroidKeys.endpointKeys(this).load() },
+            store = prefs,
+            deviceName = "${Build.MANUFACTURER} ${Build.MODEL}",
+            surface = EndpointSurface.phone(shared = true),
+        )
+        var shownCode: String? = null
         while (!stop) {
-            if (nowSeconds() >= nextBeat) {
-                logBeat(supervisor.report())
-                nextBeat = nowSeconds() + 30
+            val step = runCatching { link.tick { beat(supervisor.report()) } }
+                .onFailure { Log.w(TAG, "link: ${it.message}") }
+                .getOrNull()
+            if (step != null) {
+                linkState = step.state
+                step.beat?.let {
+                    Log.i(TAG, "heartbeat ${it.toJson()} screen_on=${screenOn()} link=${step.state.javaClass.simpleName}")
+                }
+                // A new code wakes Home to show it; paired, Home turns the screen off again.
+                val code = (step.state as? LinkState.Pairing)?.code
+                if (code != shownCode) {
+                    shownCode = code
+                    showHome(wake = code != null)
+                }
             }
-            Thread.sleep(500)
+            try {
+                Thread.sleep(1_000)
+            } catch (e: InterruptedException) {
+                return
+            }
         }
     }
 
-    private fun logBeat(report: ListeningReport) {
-        Log.i(TAG, "heartbeat ${beat(report).toJson()} screen_on=${screenOn()}")
+    /** Home, brought to the front. As the Device Owner the app may start it from the background. */
+    private fun showHome(wake: Boolean) {
+        startActivity(
+            Intent(this, HomeActivity::class.java)
+                .putExtra(HomeActivity.EXTRA_WAKE, wake)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT),
+        )
     }
 
     private fun screenOn() = getSystemService(PowerManager::class.java).isInteractive
@@ -217,7 +260,7 @@ class MicService : Service() {
             batteryPct = level.takeIf { it in 0..100 },
             temperatureC = temp,
             charging = charging.takeIf { battery != null },
-            // Sent from the sender's log once a sender exists (see the class comment).
+            // The link's sender adds its power log when it sends the beat.
             powerLog = emptyList(),
             refusedBy = refusedBy,
         )

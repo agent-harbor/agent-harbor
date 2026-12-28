@@ -225,7 +225,31 @@ sealed class PairingOutcome {
 }
 
 /** Why a pairing call failed, from the hub's status (specs/REST-Service/API.md "Voice endpoints"). */
-enum class PairingFailure { ALREADY_PAIRED, TOO_MANY_WAITING, INVALID, UNAUTHORIZED, NOT_SERVED, UNREACHABLE, PROTOCOL }
+/**
+ * Why the hub refused. [UNPAIRED] is the one refusal that makes the terminal
+ * pair again: a 401 whose `code` is `not_paired` (Voice-Apps § Pairing and
+ * signed requests, "Why a signed request was refused", Proposed). Every other
+ * 401 (`malformed`, `stale`, `bad_signature`, `replayed`, or a hub that gives
+ * no code) is [UNAUTHORIZED]: refused, and the terminal keeps its endpoint id.
+ * A 500 (a hub that cannot read its registry) is never a reason to pair again.
+ */
+enum class PairingFailure { ALREADY_PAIRED, TOO_MANY_WAITING, INVALID, UNAUTHORIZED, UNPAIRED, NOT_SERVED, UNREACHABLE, PROTOCOL }
+
+/** The refusal a hub's answer of [status] with [body] means. */
+internal fun refusalOf(status: Int, body: String): PairingFailure = when (status) {
+    409 -> PairingFailure.ALREADY_PAIRED
+    429 -> PairingFailure.TOO_MANY_WAITING
+    422 -> PairingFailure.INVALID
+    401 -> if (answerField(body, "code") == NOT_PAIRED_CODE) PairingFailure.UNPAIRED else PairingFailure.UNAUTHORIZED
+    404 -> PairingFailure.NOT_SERVED
+    else -> PairingFailure.PROTOCOL
+}
+
+/** The `code` of the one 401 that means the id that signed is not paired. */
+const val NOT_PAIRED_CODE = "not_paired"
+
+internal fun answerField(body: String, name: String): String? =
+    (runCatching { MiniJson.parse(body) }.getOrNull() as? Map<*, *>)?.get(name) as? String
 
 class PairingException(val failure: PairingFailure, message: String, cause: Throwable? = null) : Exception(message, cause)
 
@@ -326,15 +350,8 @@ class PairingClient(
         }
 
     private fun failure(r: HubHttp.Response): PairingException {
-        val kind = when (r.status) {
-            409 -> PairingFailure.ALREADY_PAIRED
-            429 -> PairingFailure.TOO_MANY_WAITING
-            422 -> PairingFailure.INVALID
-            401 -> PairingFailure.UNAUTHORIZED
-            404 -> PairingFailure.NOT_SERVED
-            else -> PairingFailure.PROTOCOL
-        }
-        val message = (runCatching { MiniJson.parse(r.body) }.getOrNull() as? Map<*, *>)?.get("error") as? String
+        val kind = refusalOf(r.status, r.body)
+        val message = answerField(r.body, "error")
         return PairingException(kind, "hub answered ${r.status}: ${message ?: "no reason given"}")
     }
 

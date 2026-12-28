@@ -45,7 +45,8 @@ data class ListeningReport(
  * Supervises the microphone. Times are seconds on the service's monotonic
  * clock. The self-test is [Watchdog]'s; this adds the session hand-over, the
  * re-arm after it, and a terminal that keeps retrying but reports that it
- * cannot listen instead of going quiet (§ Health, "Recovery").
+ * cannot listen instead of going quiet (§ Health, "Recovery"). It is shared by
+ * the capture thread and the link's thread, so every call is synchronized.
  */
 class ListenerSupervisor(
     limits: WatchdogLimits = WatchdogLimits.forTerminal(),
@@ -64,16 +65,19 @@ class ListenerSupervisor(
     private var lastFailureReason = ""
     private var lastHit: Long? = null
 
+    @Volatile
     var state: ListenState = ListenState.Listening
         private set
 
     /** The pipeline (re)started and its recorder is open. */
+    @Synchronized
     fun onPipelineStarted(now: Long) {
         failures = 0
         state = ListenState.Listening
         watchdog.onPipelineRestarted(now)
     }
 
+    @Synchronized
     fun onFrame(now: Long, rms: Double) {
         if (state != ListenState.Listening) return
         frames++
@@ -82,11 +86,13 @@ class ListenerSupervisor(
         watchdog.onFrames(now, rms)
     }
 
+    @Synchronized
     fun onSpotterHit(at: Long) {
         lastHit = at
     }
 
     /** The recorder could not be opened or stopped delivering with an error. */
+    @Synchronized
     fun onRecorderFailed(now: Long, reason: String) {
         failures++
         lastFailureAt = now
@@ -95,12 +101,14 @@ class ListenerSupervisor(
     }
 
     /** A session takes the microphone: capture stops, and nothing restarts it meanwhile. */
+    @Synchronized
     fun onSessionStarted(): ListenAction {
         state = ListenState.HandedToSession
         return ListenAction.STOP_CAPTURE
     }
 
     /** The session ended: re-arm the microphone, every time. */
+    @Synchronized
     fun onSessionEnded(): ListenAction {
         if (state != ListenState.HandedToSession) return ListenAction.NONE
         state = ListenState.Listening
@@ -108,6 +116,7 @@ class ListenerSupervisor(
     }
 
     /** Called about once a second: whether the pipeline must restart. */
+    @Synchronized
     fun tick(now: Long): ListenAction {
         return when (val s = state) {
             ListenState.HandedToSession -> ListenAction.NONE
@@ -130,6 +139,7 @@ class ListenerSupervisor(
     }
 
     /** The listening part of the next heartbeat; starts a new beat window. */
+    @Synchronized
     fun report(): ListeningReport {
         val sorted = levels.sorted()
         val p90 = if (sorted.isEmpty()) 0.0 else sorted[((sorted.size - 1) * 9) / 10]

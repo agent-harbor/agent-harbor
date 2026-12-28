@@ -133,7 +133,8 @@ class PairingVectorTest {
  * and the signed `GET .../pairings/{id}`, plus [confirm], which stands for the
  * user typing the code on a trusted device.
  */
-private class FixtureHub(var now: () -> Instant = Instant::now) : AutoCloseable {
+/** A hub on loopback with the pairing routes and the heartbeat route, for the client and link tests. */
+internal class FixtureHub(var now: () -> Instant = Instant::now) : AutoCloseable {
     private class Waiting(
         val publicKey: ByteArray,
         val code: String,
@@ -149,6 +150,17 @@ private class FixtureHub(var now: () -> Instant = Instant::now) : AutoCloseable 
     private var next = 0
     val requests = mutableListOf<String>()
     var lastStartBody: Map<*, *>? = null
+
+    /** The heartbeat bodies the hub accepted, by endpoint id. */
+    val beats = mutableListOf<Pair<String, Map<*, *>>>()
+
+    /** While set, a heartbeat is refused as `not_paired` although its key is still pinned (a restored database, a forged answer). */
+    @Volatile
+    var claimNotPaired = false
+
+    /** While set, the hub cannot read its registry: a heartbeat gets 500. */
+    @Volatile
+    var registryFault = false
 
     val origin: String get() = "http://127.0.0.1:${server.address.port}"
 
@@ -178,6 +190,12 @@ private class FixtureHub(var now: () -> Instant = Instant::now) : AutoCloseable 
         return 201
     }
 
+    /** The hub forgets every waiting pairing (a restart that kept only the paired keys). */
+    @Synchronized
+    fun forgetWaiting() {
+        pairings.entries.removeIf { it.value.state == "pending" }
+    }
+
     @Synchronized
     fun unpair(endpointId: String) {
         paired.remove(endpointId)
@@ -188,9 +206,11 @@ private class FixtureHub(var now: () -> Instant = Instant::now) : AutoCloseable 
         requests += "${ex.requestMethod} $path"
         val body = ex.requestBody.readBytes()
         val base = "/api/v1/voice/endpoints/pairings"
+        val beat = Regex("/api/v1/voice/endpoints/(ep-[0-9]+)/heartbeat")
         val (status, answer) = when {
             ex.requestMethod == "POST" && path == base -> start(body)
             ex.requestMethod == "GET" && path.startsWith("$base/") -> status(ex, path, path.removePrefix("$base/"), body)
+            ex.requestMethod == "POST" && beat.matches(path) -> heartbeat(ex, path, beat.matchEntire(path)!!.groupValues[1], body)
             else -> 404 to "{\"error\":\"no such route\"}"
         }
         val bytes = answer.toByteArray()
@@ -219,19 +239,43 @@ private class FixtureHub(var now: () -> Instant = Instant::now) : AutoCloseable 
         return 201 to "{\"pairingId\":\"$id\",\"hubNonce\":\"${B64.encode(hubNonce)}\",\"expiresAt\":\"$expires\"}"
     }
 
-    private fun status(ex: HttpExchange, path: String, pairingId: String, body: ByteArray): Pair<Int, String> {
+    private fun heartbeat(ex: HttpExchange, path: String, endpointId: String, body: ByteArray): Pair<Int, String> {
+        if (registryFault) return 500 to "{\"error\":\"the registry cannot be read\"}"
+        authorize(ex, path, endpointId, paired[endpointId], body)?.let { return it }
+        if (claimNotPaired) return 401 to "{\"error\":\"the key is not paired\",\"code\":\"not_paired\"}"
+        val o = runCatching { MiniJson.parse(body.toString(Charsets.UTF_8)) as Map<*, *> }.getOrNull()
+            ?: return 422 to "{\"error\":\"invalid body\"}"
+        beats += endpointId to o
+        return 200 to "{\"configVersion\":\"v1\"}"
+    }
+
+    /**
+     * The checks of a signed request, in the spec's order (Voice-Apps § Pairing
+     * and signed requests, "Why a signed request was refused"); null when it
+     * passes. [pathId] is the id the path names, when it names the signer.
+     */
+    private fun authorize(ex: HttpExchange, path: String, pathId: String?, key: ByteArray?, body: ByteArray): Pair<Int, String>? {
         val h = { name: String -> ex.requestHeaders.getFirst(name) }
         val endpoint = h("X-AH-Endpoint")
         val ts = h("X-AH-Timestamp")
         val nonce = h("X-AH-Nonce")
         val sig = h("X-AH-Signature")?.let { B64.decode(it, 64) }
-        if (endpoint == null || ts == null || nonce == null || sig == null) return 401 to "{\"error\":\"malformed\"}"
+        if (endpoint == null || ts == null || nonce == null || sig == null) return 401 to "{\"error\":\"malformed\",\"code\":\"malformed\"}"
+        val at = runCatching { Instant.parse(ts) }.getOrNull() ?: return 401 to "{\"error\":\"malformed\",\"code\":\"malformed\"}"
+        if (Duration.between(at, now()).abs() > Duration.ofSeconds(60)) return 401 to "{\"error\":\"stale\",\"code\":\"stale\"}"
+        if (pathId != null && endpoint != pathId) return 401 to "{\"error\":\"the id that signed is not the path's\",\"code\":\"bad_signature\"}"
+        key ?: return 401 to "{\"error\":\"the key is not paired\",\"code\":\"not_paired\"}"
+        if (!fixtureVerify(key, endpoint, ex.requestMethod, path, ts, nonce, body, sig)) return 401 to "{\"error\":\"bad signature\",\"code\":\"bad_signature\"}"
+        if (!seenNonces.getOrPut(endpoint) { mutableSetOf() }.add(nonce)) return 401 to "{\"error\":\"replayed\",\"code\":\"replayed\"}"
+        return null
+    }
+
+    private fun status(ex: HttpExchange, path: String, pairingId: String, body: ByteArray): Pair<Int, String> {
+        // The pairing route lets the terminal sign as its pairing id or, once paired, as its endpoint id,
+        // so the path does not name the signer here.
+        val endpoint = ex.requestHeaders.getFirst("X-AH-Endpoint") ?: ""
         val key = if (endpoint.startsWith("ep-")) paired[endpoint] else pairings[pairingId]?.takeIf { endpoint == pairingId }?.publicKey
-        key ?: return 401 to "{\"error\":\"the key is not paired\"}"
-        val at = runCatching { Instant.parse(ts) }.getOrNull() ?: return 401 to "{\"error\":\"malformed\"}"
-        if (Duration.between(at, now()).abs() > Duration.ofSeconds(60)) return 401 to "{\"error\":\"stale\"}"
-        if (!fixtureVerify(key, endpoint, ex.requestMethod, path, ts, nonce, body, sig)) return 401 to "{\"error\":\"bad signature\"}"
-        if (!seenNonces.getOrPut(endpoint) { mutableSetOf() }.add(nonce)) return 401 to "{\"error\":\"replayed\"}"
+        authorize(ex, path, null, key, body)?.let { return it }
         if (endpoint.startsWith("ep-")) return 200 to "{\"state\":\"paired\",\"endpointId\":\"$endpoint\"}"
         val p = pairings.getValue(pairingId)
         return 200 to (p.endpointId?.let { "{\"state\":\"${p.state}\",\"endpointId\":\"$it\"}" } ?: "{\"state\":\"${p.state}\"}")
@@ -349,7 +393,7 @@ class PairingClientTest {
         val id = (c.status(p.pairingId) as PairingOutcome.Paired).endpointId
         h.unpair(id)
         val e = assertFailsWith<PairingException> { c.status(p.pairingId, id) }
-        assertEquals(PairingFailure.UNAUTHORIZED, e.failure)
+        assertEquals(PairingFailure.UNPAIRED, e.failure)
     }
 
     @Test

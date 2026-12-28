@@ -119,15 +119,24 @@ object BootPolicy {
     fun onBootCompleted(): BootAction = BootAction.LAUNCH_HOME
 
     /**
-     * What Home does when it becomes visible. With capture enabled it starts
-     * the microphone service while visible (the only moment Android 14+ allows
-     * it), then turns the screen off; the service keeps capturing with the
-     * screen off. Without capture it shows pairing when no hub is set.
+     * What Home does when it becomes visible. With a hub set, or capture
+     * enabled for local listening, it starts the microphone service while
+     * visible (the only moment Android 14+ allows it), then turns the screen
+     * off; the service keeps capturing with the screen off, and its link pairs
+     * and beats (Phone-PWA.md § The Terminal App, "Pairing on the phone",
+     * Proposed). While a pairing code waits, the screen stays on and shows it.
+     * With neither a hub nor capture, it shows that no hub is set.
      */
-    fun onHomeResumed(micServiceRunning: Boolean, hubPaired: Boolean, captureEnabled: Boolean): HomeAction = when {
-        captureEnabled && !micServiceRunning -> HomeAction.START_MIC_SERVICE_THEN_SCREEN_OFF
-        captureEnabled -> HomeAction.SCREEN_OFF
-        !hubPaired -> HomeAction.SHOW_PAIRING
+    fun onHomeResumed(
+        micServiceRunning: Boolean,
+        hubSet: Boolean,
+        captureEnabled: Boolean,
+        pairingCode: String? = null,
+    ): HomeAction = when {
+        (hubSet || captureEnabled) && !micServiceRunning -> HomeAction.START_MIC_SERVICE_THEN_SCREEN_OFF
+        pairingCode != null -> HomeAction.SHOW_PAIRING
+        micServiceRunning -> HomeAction.SCREEN_OFF
+        !hubSet -> HomeAction.SHOW_PAIRING
         else -> HomeAction.NONE
     }
 }

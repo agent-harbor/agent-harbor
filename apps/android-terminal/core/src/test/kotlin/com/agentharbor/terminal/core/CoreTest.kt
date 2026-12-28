@@ -69,22 +69,37 @@ class BootPolicyTest {
     fun `the visible home activity starts the microphone service and then turns the screen off`() {
         assertEquals(
             HomeAction.START_MIC_SERVICE_THEN_SCREEN_OFF,
-            BootPolicy.onHomeResumed(micServiceRunning = false, hubPaired = true, captureEnabled = true),
+            BootPolicy.onHomeResumed(micServiceRunning = false, hubSet = true, captureEnabled = true),
         )
         // Local listening (no hub yet) is allowed when capture is enabled.
         assertEquals(
             HomeAction.START_MIC_SERVICE_THEN_SCREEN_OFF,
-            BootPolicy.onHomeResumed(micServiceRunning = false, hubPaired = false, captureEnabled = true),
+            BootPolicy.onHomeResumed(micServiceRunning = false, hubSet = false, captureEnabled = true),
         )
         // Already listening: the screen goes off again after a wake.
-        assertEquals(HomeAction.SCREEN_OFF, BootPolicy.onHomeResumed(micServiceRunning = true, hubPaired = true, captureEnabled = true))
+        assertEquals(HomeAction.SCREEN_OFF, BootPolicy.onHomeResumed(micServiceRunning = true, hubSet = true, captureEnabled = true))
     }
 
     @Test
     fun `without capture the screen shows what is needed`() {
         // Not paired and capture off: the pairing screen stays on.
-        assertEquals(HomeAction.SHOW_PAIRING, BootPolicy.onHomeResumed(micServiceRunning = false, hubPaired = false, captureEnabled = false))
-        assertEquals(HomeAction.NONE, BootPolicy.onHomeResumed(micServiceRunning = false, hubPaired = true, captureEnabled = false))
+        assertEquals(HomeAction.SHOW_PAIRING, BootPolicy.onHomeResumed(micServiceRunning = false, hubSet = false, captureEnabled = false))
+    }
+
+    @Test
+    fun `a terminal with a hub runs its service, and keeps the screen on while a code waits`() {
+        // A hub is set: the service starts while Home is visible, so its link can pair and beat.
+        assertEquals(
+            HomeAction.START_MIC_SERVICE_THEN_SCREEN_OFF,
+            BootPolicy.onHomeResumed(micServiceRunning = false, hubSet = true, captureEnabled = false),
+        )
+        // The link shows a code: the screen stays on with it.
+        assertEquals(
+            HomeAction.SHOW_PAIRING,
+            BootPolicy.onHomeResumed(micServiceRunning = true, hubSet = true, captureEnabled = false, pairingCode = "042817"),
+        )
+        // Paired: the screen goes off again.
+        assertEquals(HomeAction.SCREEN_OFF, BootPolicy.onHomeResumed(micServiceRunning = true, hubSet = true, captureEnabled = false))
     }
 }
 
