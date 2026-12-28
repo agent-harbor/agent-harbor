@@ -24,7 +24,9 @@ refer to the canonical term and include the legacy name in parentheses.
 
 - **Definition**: A session status meaning no further events of the session's
   current execution will arrive. `completed`, `failed`, `cancelled`,
-  `finished` and `reclaimed` also end the session's work. `stopped` and
+  `finished` and `reclaimed` also end the session's work; a `completed`,
+  `failed` or `finished` session that ended while it waited on someone is the exception
+  ([Session Lifecycle](Session-Lifecycle.md) § Session State). `stopped` and
   `interrupted` end only the execution: the session is `Dormant`, keeps its
   resources and can be resumed under the same id, and a resumed execution
   produces events again

@@ -110,6 +110,11 @@ recorder's own `waiting_on_operator` names another source) through:
   and answering a stopped session restores it
   ([Agent-Question-Automation.md § Human Fallback](Agent-Question-Automation.md#human-fallback-inline-card--inbox-on-stop)).
 
+A sub-session's current `outcome: blocked` report
+([Sub-Session-Reporting.md](Sub-Session-Reporting.md)) also lets its parent resume the
+ended sub-session with an answer. It is not a wait of kind (a): the state and the inbox do
+not change. `resumable` stays `true` for `stopped` and `interrupted` only. _Design choice, 2026-12-27._
+
 It is **answered** by a resume (`SessionResumed`, the delivery of an
 answer), or by a published state other than `waiting_on_operator` and
 `ended` (the restored agent working, idle or waiting on background work),
