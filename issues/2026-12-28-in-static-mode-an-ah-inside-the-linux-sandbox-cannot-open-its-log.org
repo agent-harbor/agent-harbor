@@ -1,0 +1,107 @@
+#+TITLE: In static mode an ah inside the Linux sandbox cannot open its log, and the launch stops
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: the installed ah 0.6.28-dev (channel release) on one Linux host; the code read on agents e35ab78a45, see Evidence
+  :area: crates/ah-cli/src/agent/start.rs (the Linux local sandbox arm); crates/ah-cli/src/main.rs (logging start); crates/ah-logging (the default log location)
+  :spec: specs/Logging-Guidelines.md (Platform-Specific Log Locations); specs/Sandboxing/Local-Sandboxing-on-Linux.md §5.4.1 and the hidden state roots
+  :kind: defect
+  :severity: high for static mode (every static-mode start of an agent whose workload is an ah process stops before the agent runs); seen with one agent kind on one host
+  :END:
+
+* Observed
+
+  #+begin_example
+  ah agent start --agent acp --acp-agent-cmd "sh -c 'sleep 3'" \
+    --sandbox --mode static --working-copy in-place --non-interactive --prompt probe
+  #+end_example
+
+  run in an empty git repository, ends before the agent, with status 1:
+
+  #+begin_example
+  Error: opening log lock $HOME/.local/share/agent-harbor/agent-harbor.log.lock
+
+  Caused by:
+      Read-only file system (os error 30)
+  Error: Failed to execute agent in sandbox
+
+  Caused by:
+      Process execution failed: Child process exited with code 1
+  #+end_example
+
+  The same start with =TMPDIR=/tmp= and with =TMPDIR= below the home
+  directory fails the same way. The stand-in agent uses no model and no
+  account.
+
+* Cause (read on agents e35ab78a45)
+
+  - The workload of an ACP launch is an =ah= of its own: the adapter starts
+    =ah tui acp-client= inside the sandbox (=crates/ah-agents/src/acp.rs:386-390=).
+  - That command logs to a file (=crates/ah-cli/src/main.rs:705-707=,
+    =Commands::Tui=). The logger is started with =?=
+    (=main.rs:836-837=, =init_with_default_level=), so a log that cannot be
+    opened ends the process. The refusal is =ManagedLog::new=
+    (=crates/ah-logging/src/file_logging.rs:265-268=, "opening log lock").
+  - Its log goes to the standard Linux place, =~/.local/share/agent-harbor/=
+    (=specs/Logging-Guidelines.md=, Platform-Specific Log Locations), or to
+    =AH_LOG_FILE=. The launcher hands its own log on as =AH_LOG_FILE=
+    (=crates/ah-cli/src/agent/start.rs:6059=, :6724), and that log is in the
+    same folder.
+  - On Linux that folder is a state root the sandbox hides whole behind an
+    empty tmpfs (=$XDG_DATA_HOME/agent-harbor=,
+    =specs/Sandboxing/Local-Sandboxing-on-Linux.md=, "Agent Harbor's own
+    sensitive state is hidden"). Static mode is default-deny for writes,
+    =$HOME= included (§5.4.1). So the =ah= inside finds the folder read-only,
+    cannot make its lock, and stops. The launcher's own process, outside the
+    sandbox, is not affected; the failure is in the process started inside.
+  - The macOS arm already handles the same case: it removes =AH_LOG_FILE=
+    before the workload starts (=start.rs:11630-11641=, since =fb2a60d066=),
+    and =~/Library/Logs= stays writable under its profile
+    (=specs/Sandboxing/Local-Sandboxing-on-macOS.md=, MACSB-AREQ3). No such
+    step was found in the Linux arm.
+  - A test works around it: =crates/ah-cli/tests/sandbox_repository_boundary.rs:2964-2985=
+    points =AH_LOG_FILE= inside the workspace, because "the static posture
+    seals =$HOME= read-only by design" and the inherited path failed with
+    this same error.
+  - The capture wrapper is not stopped by it: =llm-api-proxy= goes on
+    without a log when its log file cannot be opened
+    (=crates/llm-api-proxy/src/main.rs:3128-3145=).
+
+  Who is affected, as read: every static-mode =ah agent start= whose
+  workload is an =ah= process (the ACP agents through =ah tui acp-client=),
+  and every =ah= command a static-mode agent runs inside the sandbox. Seen:
+  one agent kind (=acp=), one host.
+
+* Expected
+
+  =specs/Logging-Guidelines.md= says that Agent Harbor's logs are not
+  sensitive and that "a sandboxed workload may read and write them". So an
+  =ah= inside a static-mode Linux sandbox starts and keeps a log in a place
+  the sandbox lets it write: a log folder the launch makes writable for it, or
+  its private runtime folder. The other way is to go on without a file log
+  and say so, as the capture wrapper does. The launch must not end because of
+  where the log would go. The Linux spec should then say where a nested
+  =ah= logs, as the macOS spec does.
+
+* Evidence
+
+  - The start above, run once on 2026-12-28 with the installed
+    =ah 0.6.28-dev= (channel release) on one Linux host, with the control
+    described. A build newer than 0.6.28-dev was not run; the cause above
+    was read on agents =e35ab78a45=, not run there.
+  - On that host =acp= is listed in =llm-proxy.direct-agents=, so this
+    launch was not capture-wrapped.
+
+* Related
+
+  - =issues/2026-12-24-the-hourly-sqlite-snapshot-fails-because-its-sandbox-cannot-write-the-log-lock.org=:
+    the same refusal under the hub's systemd sandbox (fixed for that unit).
+  - =issues/2026-12-01-session-import-dry-run-writes-the-ah-log-and-opens-agent-sqlite-stores-read-write.org=:
+    where an =ah= command writes its log.
+  - =issues/2026-10-29-the-promotion-pr-is-the-first-ci-these-126-commits-have-seen.org=:
+    the "Sandbox isolation" job that failed on the log lock, the case the
+    workaround in =sandbox_repository_boundary.rs= answers.
+  - =issues/2026-10-23-a-sandboxed-capture-launch-fails-under-a-nix-shell-tmpdir.org=:
+    the real start recorded there stopped at this refusal.
