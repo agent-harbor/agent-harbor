@@ -606,6 +606,8 @@
     - [X] LRC-AREQ1 states both rules.
     - [ ] A member of the provider's usage object that is nested too deeply for a usage post is left out, and is counted and named in =ah_reduced= like one that is too large. The record keeps its counts and its price, and the other records of its batch arrive.
     - [ ] A provider's own member named =ah_reduced= is kept under another name, so a reader never takes it for the marker.
+    - [ ] A response, or a backlog file of an older proxy, that is nested past the proxy's own parser keeps its counts and its other records: only what is nested too deeply is lost (=ah_llm_cost::read_json=).
+    - [ ] The provider's object in the recording's =LlmRequest= event is bounded in its nesting too, so a session's event page that holds it can be read.
 
 *** Verification
     - test_name: a_usage_object_nested_too_deep_costs_no_record_of_its_batch
@@ -622,6 +624,27 @@
       allowed_mocks: none
       falsifying_mutation: the member is not renamed.
       vacuity_guard: the member is shaped so that it would be read as a marker.
+    - test_name: a_response_nested_past_the_parsers_limit_keeps_its_counts
+      file: crates/ah-llm-cost/src/usage.rs
+      description: A response document and an event stream with values nested 300 levels deep, in the usage object and beside it, yield the provider's counts, and the stream's are not marked estimated.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: the response is read with the parser alone.
+      vacuity_guard: the parser alone refuses the document.
+    - test_name: an_llm_request_event_with_a_deeply_nested_usage_is_readable_in_a_page
+      file: crates/ah-tui/src/record/request_capture_record_tests.rs
+      description: The recorder's event of a response with a usage member 300 levels deep is read back inside a page of events, with its counts and its other members, a 20,000-byte one included.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: the event keeps the object as it was read.
+      vacuity_guard: the page with that object is refused by the parser.
+    - test_name: a_backlog_file_nested_past_the_parsers_limit_is_delivered
+      file: crates/llm-api-proxy/tests/usage_feed_bounds.rs
+      description: The real forwarder starts with a backlog file of two records, one with a usage object nested past the parser's limit, and posts to the real hub. Both records arrive with their counts and price, and the file is removed.
+      status: pending
+      allowed_mocks: none; the test writes the file as an older proxy did.
+      falsifying_mutation: the file is read with the parser alone.
+      vacuity_guard: the parser alone refuses the file.
 
 ** M3: True and clickable N% ctx, context breakdown overlay (LRC-AREQ3, SVSB-AREQ3)
    :PROPERTIES:

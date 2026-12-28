@@ -2982,7 +2982,11 @@ compaction delivers each record once, live.
     top-level member that makes it so is left out, whatever its size and even
     if its name is one pricing reads (pricing reads only a text or a number).
     The members left out are counted and named like the ones that are too
-    large.
+    large. The proxy's own parser has the same limit: in a provider's response
+    and in a backlog file, an array or object nested deeper than 127 levels is
+    read as `null` and everything else is read, so neither the response's counts
+    nor the file's other records are lost with it. An object that is sent as a
+    JSON text is reduced like the object in the text.
   - **A reduced object says so.** It has the member `ah_reduced`, which an
     object as the provider sent it does not have (an object that kept every
     member has it when the record gave up `modalityDetails`): `original_bytes`
@@ -3015,8 +3019,10 @@ compaction delivers each record once, live.
     price row and no account. An over-long `requestId` is replaced by
     `ah-sha256:` and its SHA-256 in hexadecimal, so it still identifies the
     request.
-  - The recording's `LlmRequest` event is not posted to the hub and keeps the
-    provider's object whole.
+  - **The recording's `LlmRequest` event** is uploaded with the recording, not
+    in a usage post, and the hub returns it inside a session's event pages. The
+    provider's object in it is bounded in its nesting like a record's, and not
+    in its size.
 - **Reconnecting to the hub's stream**: the hub decides that it does not
   serve a session with at most one database read, so the refusals a
   recorder's retries draw cost the hub little (M2f of the Status Row plan:
