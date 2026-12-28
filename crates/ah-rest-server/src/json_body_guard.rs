@@ -30,7 +30,7 @@ use axum::response::{IntoResponse, Response};
 
 /// The routes whose handler parses a raw body as JSON (`*`: one path
 /// segment).
-pub const JSON_BODY_ROUTES: [&str; 35] = [
+pub const JSON_BODY_ROUTES: [&str; 36] = [
     "/api/v1/tasks",
     "/api/v1/sandbox-jobs",
     "/api/v1/sandbox-jobs/cleanup",
@@ -55,6 +55,8 @@ pub const JSON_BODY_ROUTES: [&str; 35] = [
     "/api/v1/voice/endpoints/pairings/*/confirm",
     // `PATCH`: an endpoint's room.
     "/api/v1/voice/endpoints/*",
+    // A paired endpoint's heartbeat (its segments are audio, not JSON).
+    "/api/v1/voice/endpoints/*/heartbeat",
     "/api/v1/session-queue/*",
     "/api/v1/session-snapshot-intents",
     "/api/v1/session-snapshot-intents/*/*",

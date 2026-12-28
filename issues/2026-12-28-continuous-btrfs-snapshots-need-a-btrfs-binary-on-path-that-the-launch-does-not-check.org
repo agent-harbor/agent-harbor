@@ -1,0 +1,56 @@
+#+TITLE: Continuous Btrfs snapshots need a btrfs binary on PATH, which the launch does not check, so a session records them as on and takes none
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: agent-harbor 0.6.25-dev (channel release)
+  :area: =crates/ah-fs-snapshots/src/btrfs.rs= (=btrfs_available=, =detect_capabilities=), =crates/ah-cli/src/agent/fs.rs=
+  :severity: high
+  :source: a btrfs + cow-overlay dogfooding run
+  :END:
+
+* Observed
+
+  On a host without =btrfs= on the user's =PATH=, the launch prepares its Btrfs
+  workspace (through the daemon) and =ah session show= records
+  =continuousSnapshots: on=. No snapshot is ever taken. Polling the parent
+  directory every 0.3 s showed the workspace subvolume and no
+  =ah_session_snapshot_*=; =ah session snapshots <id>= is empty. The hook command
+  prints nothing and exits 0. With =RUST_LOG=debug= it says:
+
+  #+begin_example
+  Snapshot skipped (provider unavailable): select snapshot provider: Provider error:
+  Requested provider Btrfs is not available for <repo>: Btrfs command not available
+  #+end_example
+
+* Expected
+
+  =specs/CLI-FS-Snapshot-Provider-Selection.md= § Error semantics: an explicitly
+  requested provider that scores 0 MUST fail with its capability notes.
+  Snapshot creation goes through the daemon, which has its own =btrfs=.
+
+* Evidence
+
+  Versions: =ah 0.6.25-dev (channel release)=, daemon =0.6.25-dev= (same store
+  path), a NixOS host with btrfs, 2026-12-28. Snapshot daemon: the test daemon for
+  =~/.cache/agent-harbor/btrfs_mount=, started 2026-12-09 from a cargo build;
+  it was selected with =AH_FS_SNAPSHOTS_DAEMON_SOCKET=. Its version was not read.
+
+  A repository at the root of its own Btrfs subvolume, then
+  =ah claude --non-interactive --output-format json --fs-snapshots btrfs --working-copy cow-overlay=.
+  Runs e and g (no =btrfs= on =PATH=). In run h, with btrfs-progs on =PATH=, the
+  error changed to the socket error of the related issue, which confirms the
+  cause.
+
+* Suggested direction
+
+  Do not require the client-side binary for operations the daemon performs, or
+  ship btrfs-progs with the package. Either way the launch should probe what the
+  hook will need before it records continuous snapshots as on.
+
+* Related
+
+  - =2026-12-10-ah-agent-fs-snapshot-exits-0-silently-when-the-provider-it-was-told-to-use-is-unusable=
+    (why it is silent; that record was from code reading, this run confirms it).
+  - =2026-12-28-the-snapshot-daemon-socket-override-does-not-reach-the-snapshot-hook-in-the-sandbox=

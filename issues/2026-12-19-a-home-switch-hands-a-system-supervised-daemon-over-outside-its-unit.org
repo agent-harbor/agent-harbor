@@ -1,0 +1,87 @@
+#+TITLE: A home switch hands a system-supervised daemon over outside the supervising unit
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-19
+  :observed_in: agent-harbor @ ad7f46c390 (the module read at this revision; the step is unchanged at 07ce2ad5fc); observed on a Linux host whose per-user daemon is supervised by a systemd user unit that the system configuration provides, with the Home Manager module's =enableDaemon = false=
+  :area: nix/home-manager-module.nix, specs/Daemon-Hot-Upgrades.md
+  :spec: specs/Daemon-Hot-Upgrades.md; specs/Auto-Daemonization.md § The mode matrix
+  :kind: gap
+  :severity: medium
+  :source: nix/home-manager-module.nix read at ad7f46c390, with the unit and profile versions seen on one Linux host, 2026-12-19
+  :END:
+
+* Observed
+
+  The module's activation runs =ah server activate-installed-version= on every switch, on
+  every platform, whether or not =enableDaemon= is set. That is deliberate for hosts where
+  =ah= auto-spawns the daemon: without it, a pin rollout once left every Mac on its old
+  daemon.
+
+  Read from the module, not watched: on a host where the SYSTEM configuration provides the
+  user unit that supervises the daemon (its own package, its own pin, its own resource
+  limits), the same step hands the running daemon over to the HOME profile's package. The
+  successor then:
+  - runs a different version from the one the supervising unit pins;
+  - runs outside the unit's limits (=MemoryMax= and the rest) when the running daemon was
+    not the unit's own, e.g. one auto-spawned by a client (see Related);
+  - is replaced again at the unit's next start, by the unit's version.
+
+  So with =enableDaemon = false= the module still decides which daemon a system-supervised
+  host runs.
+
+* Expected
+
+  Not specified. Proposed: when another supervisor owns the daemon (a
+  system-provided unit for this user), the activation does not hand over on
+  its own. It either skips with a notice naming the supervisor, or asks that
+  supervisor to restart the unit. A host with no supervisor keeps today's
+  hand-over.
+
+  =specs/Daemon-Hot-Upgrades.md= says Agent Harbor integrates with systemd or
+  launchd where they are available (§ Non-goals: "Replacing OS service
+  managers"), and that on a managed Linux install, which prefers systemd
+  user socket activation, the service manager owns the daemon's sockets
+  (§ Phase 3: Listener Handoff, the "Linux managed install" item). It does
+  not say what a home profile's hand-over does on a host where the system
+  provides that unit.
+
+* Evidence
+
+  - Read, not run: this record comes from reading the module and the unit
+    file; no home switch was run to watch the hand-over.
+  - nix/home-manager-module.nix: the activation block calls
+    =ah server activate-installed-version --installed-version-dir <package> --storage-mode external-immutable --runtime-channel nix …=
+    (further flags omitted) unconditionally; =enableDaemon= only adds the unit.
+  - On the observed host, the unit's ExecStart named one package version and the home
+    profile's =ah= another, newer one.
+  - Independent check: a second reader re-read the module's activation block
+    and the quoted spec sections at the current =agents= head on 2026-12-25
+    and found them as quoted.
+  - The module's own comment gives the reason the step runs everywhere: a pin rollout handed
+    over on every Linux host and on no Mac while the step was Linux-only
+    (=tests/nix-home-manager-module/activation-hands-over-on-every-platform.sh=).
+
+* Related
+
+  - issues/2026-12-19-an-auto-spawned-daemon-escapes-the-supervising-units-limits-and-stop.org:
+    the same family. A client's auto-spawn bypasses the supervising unit too, and that's how
+    the running daemon came to be outside the unit.
+  - issues/2026-12-19-a-host-that-installs-agent-harbor-twice-runs-sessions-and-their-daemon-on-different-builds.org:
+    the same double install (a system unit plus a home profile); a decision there about one
+    install per host applies here too.
+
+* Confirmation
+
+  Not yet confirmed. What was observed on the host is only that the unit's ExecStart and the
+  home profile's =ah= name different versions. To demonstrate the finding: on a host whose
+  system configuration provides the supervising user unit, with the module's
+  =enableDaemon = false=, run a home switch that installs a different =ah= version than the
+  unit pins. Record the daemon's version and cgroup before and after the switch, and the
+  activation's output. The finding holds if the daemon after the switch is the home
+  profile's version, outside the unit, and the unit's next start replaces it again. The
+  hand-over in
+  =issues/2026-12-19-a-hot-upgrade-successor-started-inside-the-predecessors-own-unit-is-killed-when-the-predecessor-exits.org=
+  ran through =ah server activate-installed-version= on such a host, but what started that
+  activation was not recorded, so it does not count as the demonstration.

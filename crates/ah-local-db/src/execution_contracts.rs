@@ -122,6 +122,19 @@ pub enum ContractInsertOutcome {
     SubjectTaken(StoredContract),
 }
 
+/// The session a task was started with, and the times the database recorded of
+/// it ([`ExecutionContracts::first_session_of_task`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirstTaskSession {
+    /// The session.
+    pub session_id: String,
+    /// When the database first recorded the session: its first event, and its
+    /// placement when it was placed on an executor. Each is the database's own
+    /// clock at a moment the session already existed, and none is ever
+    /// rewritten. Empty when neither was recorded.
+    pub recorded_at: Vec<String>,
+}
+
 /// The admitted contracts of one organization.
 pub struct ExecutionContracts;
 
@@ -273,6 +286,37 @@ impl ExecutionContracts {
         key: &str,
     ) -> crate::Result<Option<StoredContract>> {
         Self::one(conn, "idempotency_key = ?", org_id, key).await
+    }
+
+    /// The first session of `task_id` that still exists, in the order the
+    /// database numbered the sessions' launch parameters: a number it assigns
+    /// as it writes the row and no request carries.
+    pub async fn first_session_of_task(
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        task_id: &str,
+    ) -> crate::Result<Option<FirstTaskSession>> {
+        let sql = portable_conn(
+            conn,
+            "SELECT s.id AS session_id, \
+                    COALESCE((SELECT MIN(e.created_at) FROM session_events e \
+                               WHERE e.session_id = s.id), '') AS first_event_at, \
+                    COALESCE((SELECT MIN(a.assigned_at) FROM hosted_executor_assignments a \
+                               WHERE a.session_id = s.id), '') AS placed_at \
+             FROM sessions s \
+             JOIN task_launch_params p ON p.session_id = s.id \
+             WHERE CAST(s.org_id AS TEXT) = ? AND s.task_id = ? \
+             ORDER BY p.id LIMIT 1",
+        );
+        let row = sqlx::query(&sql).bind(org_id).bind(task_id).fetch_optional(&mut *conn).await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let times: [String; 2] = [row.try_get("first_event_at")?, row.try_get("placed_at")?];
+        Ok(Some(FirstTaskSession {
+            session_id: row.try_get("session_id")?,
+            recorded_at: times.into_iter().filter(|time| !time.is_empty()).collect(),
+        }))
     }
 
     /// Every contract of `task_id` — its own and its children's — oldest

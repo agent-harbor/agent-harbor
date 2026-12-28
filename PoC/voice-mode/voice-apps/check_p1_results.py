@@ -4,6 +4,7 @@
 """VA-P1's figures, recomputed from the stored rows (preregistration.md).
 
     check_p1_results.py RUN.json [RUN.json ...] [--align ALIGN.json] [--cost COST.json ...] [--md OUT.md]
+    check_p1_results.py RUN.json ... --align ALIGN.json --match M1     # VA-P1a (p1a-preregistration.md)
 
 Every figure comes from the per-item rows that p1_bench.py (c1–c3) and
 p1_hub.py (c4, and the forced alignment) wrote; nothing is taken from a
@@ -21,6 +22,18 @@ Measures (preregistration.md § Measures):
   recogniser's hit time is its segment's end plus its compute time;
 - cost: from the cost records (share of one core, peak memory).
 Medians come with p10 and p90; rates with 95 % Wilson intervals.
+
+VA-P1a (p1a-preregistration.md): with --match M0..M3 the hits are not read
+from the rows but recomputed from the transcripts with that text match
+(p1a_match.py):
+- a segment with only its final transcript is a hit at its end, and its
+  latency adds its compute time, as VA-P1 scored it;
+- a segment with `transcriptions` (arm R: partials, then the final, in
+  order) is a hit at the finish time of the first transcription that
+  matches; that time already holds the compute and any wait for the worker.
+One hit per segment. Rows from arm R carry no stored hits, so they are
+refused without --match. The corpus items the 2026-12-12 revision
+re-rendered are also counted on their own under false_alarms_u.
 """
 
 from __future__ import annotations
@@ -33,6 +46,9 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import p1a_match  # noqa: E402
+
 MANIFEST_REL = "PoC/voice-mode/voice-apps/corpora/va-p1-manifest.json"
 THRESHOLDS = {"recall_clean": 0.90, "recall_snr5": 0.80, "false_accepts_s_max": 2,
               "false_alarms_per_hour_max": 2.0, "latency_p90_max_s": 1.5, "cpu_pct_max": 25.0}
@@ -65,7 +81,24 @@ def frozen_corpus_sha(prereg_commit: str) -> str:
     return json.loads(blob)["corpus_sha256"]
 
 
-def score(rows: list[dict], align: dict | None, u_secs: float) -> dict:
+def matched_hits(row: dict, match: str) -> list[tuple[float, float]]:
+    """(hit time, time the hit is known) per segment whose transcript matches."""
+    out = []
+    for s in row.get("segments", []):
+        ts = s.get("transcriptions")
+        if ts is not None:
+            first = next((t for t in ts if p1a_match.matches(match, t["text"])), None)
+            if first is not None:
+                out.append((first["finish"], first["finish"]))
+        elif p1a_match.matches(match, s["text"]):
+            out.append((s["end"], s["end"] + s["compute_s"]))
+    return out
+
+
+def score(rows: list[dict], align: dict | None, u_secs: float, match: str | None = None,
+          revised_u: tuple[str, ...] = ()) -> dict:
+    if match is None and any(r.get("hits_by") == "match" for r in rows):
+        raise ValueError("rows with partial transcripts carry no stored hits: score them with --match")
     out: dict = {}
     for cand in sorted({r["candidate"] for r in rows}):
         rs = [r for r in rows if r["candidate"] == cand]
@@ -76,13 +109,20 @@ def score(rows: list[dict], align: dict | None, u_secs: float) -> dict:
             if pos:
                 k = 0
                 for r in pos:
-                    hits = r["hits"]
+                    if match is not None:
+                        pairs = matched_hits(r, match)
+                        hits = [h for h, _ in pairs]
+                    else:
+                        hits = r["hits"]
                     if align is not None and r["id"] in align:
                         ws, we = align[r["id"]]
                         ok = [h for h in hits if ws - WINDOW_S <= h <= we + WINDOW_S]
                         if ok and cond == "clean":
-                            t = ([s["end"] + s["compute_s"] for s in r["segments"] if s["end"] in ok]
-                                 if "segments" in r else ok)
+                            if match is not None:
+                                t = [known for h, known in pairs if h in ok]
+                            else:
+                                t = ([s["end"] + s["compute_s"] for s in r["segments"] if s["end"] in ok]
+                                     if "segments" in r else ok)
                             lat.append(min(t) - we)
                     else:
                         ok = hits
@@ -90,15 +130,25 @@ def score(rows: list[dict], align: dict | None, u_secs: float) -> dict:
                 res["recall"][cond] = {"k": k, "n": len(pos), "rate": round(k / len(pos), 3), "ci95": wilson(k, len(pos))}
             s_rows = [r for r in rs if r["condition"] == cond and r["set"] == "S"]
             if s_rows:
-                res["false_accepts_s"][cond] = sum(bool(r["hits"]) for r in s_rows)
+                res["false_accepts_s"][cond] = sum(bool(row_hits(r, match)) for r in s_rows)
         u = [r for r in rs if r["condition"] == "clean" and r["set"] == "U"]
         if u:
-            n_hits = sum(len(r["hits"]) for r in u)
+            n_hits = sum(len(row_hits(r, match)) for r in u)
             res["false_alarms_u"] = {"hits": n_hits, "hours": round(u_secs / 3600, 3),
                                      "per_hour": round(n_hits / (u_secs / 3600), 2)}
+            if revised_u:
+                res["false_alarms_u"]["revised_items"] = list(revised_u)
+                res["false_alarms_u"]["revised_items_hits"] = sum(
+                    len(row_hits(r, match)) for r in u if r["id"] in revised_u)
+        if match is not None:
+            res["match"] = match
         res["latency_s"] = quantiles(lat) if align is not None else {"n": 0, "note": "needs the alignment"}
         out[cand] = res
     return out
+
+
+def row_hits(row: dict, match: str | None) -> list[float]:
+    return row["hits"] if match is None else [h for h, _ in matched_hits(row, match)]
 
 
 def verdict(cand: str, res: dict, cost: dict | None) -> dict:
@@ -116,12 +166,23 @@ def verdict(cand: str, res: dict, cost: dict | None) -> dict:
     return {"judged": True, "checks": checks, "viable": all(checks.values())}
 
 
+def cost_for(cand: str, rows: list[dict], costs: list[dict]) -> dict | None:
+    """The cost of the configuration the candidate's rows were made with. VA-P1a's
+    arm R marks its rows `hits_by: match`; every other run is arm F, and VA-P1's
+    cost records, written before there were arms, name none."""
+    arms = {"R" if r.get("hits_by") == "match" else "F" for r in rows if r["candidate"] == cand}
+    found = [c for c in costs if c["candidate"] == cand and {c.get("arm", "F")} == arms]
+    return found[-1] if found else None
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("runs", nargs="+", type=Path)
     ap.add_argument("--align", type=Path)
     ap.add_argument("--cost", type=Path, nargs="*", default=[])
     ap.add_argument("--manifest", type=Path, default=HERE / "corpora" / "va-p1-manifest.json")
+    ap.add_argument("--match", choices=sorted(p1a_match.MATCHES),
+                    help="VA-P1a: recompute hits from the transcripts with this match")
     a = ap.parse_args(argv)
 
     manifest = json.loads(a.manifest.read_text())
@@ -139,15 +200,17 @@ def main(argv: list[str] | None = None) -> int:
     align = None
     if a.align:
         align = {k: tuple(v) for k, v in json.loads(a.align.read_text())["words"].items()}
-    costs = {}
+    costs = []
     for c in a.cost:
         for line in c.read_text().splitlines():
             if line.strip():
-                rec = json.loads(line)
-                costs[rec["candidate"]] = rec
-    scored = score(rows, align, u_secs)
-    report = {cand: {**res, "cost": costs.get(cand), "verdict": verdict(cand, res, costs.get(cand))}
-              for cand, res in scored.items()}
+                costs.append(json.loads(line))
+    revised = tuple(i for rev in manifest.get("revisions", []) for i in rev.get("ids", []))
+    scored = score(rows, align, u_secs, match=a.match, revised_u=revised)
+    report = {}
+    for cand, res in scored.items():
+        cost = cost_for(cand, rows, costs)
+        report[cand] = {**res, "cost": cost, "verdict": verdict(cand, res, cost)}
     print(json.dumps({"thresholds": THRESHOLDS, "u_hours": round(u_secs / 3600, 3), "candidates": report},
                      ensure_ascii=False, indent=1))
     return 0

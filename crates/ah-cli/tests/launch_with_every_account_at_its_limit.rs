@@ -55,7 +55,8 @@ use ah_account_limits::{
     WindowStatus, WindowValues,
 };
 use ah_credentials::{Account, AgentSoftware, CredentialsConfig, types::AccountRegistry};
-use ah_local_db::{AccountLimitStore, DEFAULT_TENANT_ID, Database, PoolConfig};
+use ah_local_db::{AccountLimitStore, DEFAULT_TENANT_ID, Database, PoolConfig, SessionEventStore};
+use ah_rest_api_contract::SessionEvent;
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -638,22 +639,48 @@ fn tail(path: &Path, max: usize) -> String {
     text.get(start..).unwrap_or(&text).to_string()
 }
 
-/// The account session show is asked about, with the isolated environment.
-fn session_show(outcome: &Outcome, session_id: &str) -> String {
-    // The launch's own isolation: no variable of the test runner's (its
-    // daemon paths, its `AH_LOG_FILE`) may reach this `ah`.
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ah"));
-    command.args(["session", "show", session_id, "--json"]);
-    for name in ambient_names() {
-        command.env_remove(name);
-    }
-    command.envs(outcome.isolated_env.iter().map(|(name, value)| (name, value)));
-    let show = command.reliable_output().expect("run ah session show");
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&show.stdout),
-        String::from_utf8_lossy(&show.stderr)
+/// How long the launch's account selection may take to reach the session's
+/// durable log once the agent runs. It is recorded before the agent starts, so
+/// this only covers a busy host.
+const SELECTION_BUDGET: Duration = Duration::from_secs(10);
+
+/// The account selection the launch recorded on the session's durable log
+/// (FC10, rule 5), or `None` when it recorded none within
+/// [`SELECTION_BUDGET`].
+///
+/// The log itself is read, not `ah session show`: that prints only the
+/// session's last three events, so whether the selection is still among them
+/// depends on how many later events have arrived.
+async fn recorded_selection(outcome: &Outcome, session_id: &str) -> Option<String> {
+    let ah_home = outcome
+        .isolated_env
+        .iter()
+        .find_map(|(name, value)| (name == "AH_HOME").then(|| PathBuf::from(value)))
+        .expect("the launch has its own AH_HOME");
+    let database = Database::open(
+        &format!("sqlite:{}", ah_home.join("daemon.sqlite").display()),
+        &PoolConfig::default(),
     )
+    .await
+    .expect("open the daemon database");
+    let log = SessionEventStore::new(database.pool());
+    let started = Instant::now();
+    loop {
+        let events = log.read_after(session_id, 0).await.expect("read the durable log");
+        let selection = events
+            .iter()
+            .filter_map(|event| serde_json::from_str(event.payload.as_deref()?).ok())
+            .find_map(|event| match event {
+                SessionEvent::Log(entry) => String::from_utf8(entry.message)
+                    .ok()
+                    .filter(|message| message.starts_with("account_selection:")),
+                _ => None,
+            });
+        if selection.is_some() || started.elapsed() >= SELECTION_BUDGET {
+            return selection;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 /// The fleet's mix: the launch starts on the stale account or the one with
@@ -706,10 +733,12 @@ async fn a_resume_never_starts_on_a_full_or_signed_out_account_and_says_what_it_
         .session_id
         .clone()
         .unwrap_or_else(|| panic!("the agent ran without a session id (see {path})"));
-    let shown = session_show(&outcome, &session_id);
+    let selection = recorded_selection(&outcome, &session_id).await;
     assert!(
-        shown.contains("account_selection:") && shown.contains(&format!("starting on '{account}'")),
-        "ah session show does not carry the selection: {shown} (see {path})"
+        selection
+            .as_deref()
+            .is_some_and(|text| text.contains(&format!("starting on '{account}'"))),
+        "the session's log does not carry the selection: {selection:?} (see {path})"
     );
 }
 
@@ -760,9 +789,11 @@ async fn a_launch_with_every_usable_account_full_says_so_within_seconds() {
         .session_id
         .clone()
         .unwrap_or_else(|| panic!("the agent ran without a session id (see {path})"));
-    let shown = session_show(&outcome, &session_id);
+    let selection = recorded_selection(&outcome, &session_id).await;
     assert!(
-        shown.contains("every_account_at_limit") && shown.contains("full-soon"),
-        "ah session show does not carry the selection's reason: {shown} (see {path})"
+        selection.as_deref().is_some_and(|text| {
+            text.contains("every_account_at_limit") && text.contains("full-soon")
+        }),
+        "the session's log does not carry the selection's reason: {selection:?} (see {path})"
     );
 }

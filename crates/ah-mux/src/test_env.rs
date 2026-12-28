@@ -26,6 +26,11 @@
 //!   environment, so tests that start tmux servers do not stop each
 //!   other's servers.
 
+/// Shared with the integration tests.
+#[cfg(unix)]
+#[path = "../tests/common/basic_environment.rs"]
+pub(crate) mod basic_environment;
+
 use std::ffi::OsString;
 use std::path::PathBuf;
 

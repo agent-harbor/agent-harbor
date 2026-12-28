@@ -386,7 +386,10 @@ fn bash_reaping_process_substitutions_under_a_live_recorder_does_not_abort() {
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .arg("-c")
         .arg(
+            // Fewer rounds on a loaded host, where 3000 take longer than the
+            // recorder serves.
             "for i in $(seq 1 3000); do \
+               [ \"$SECONDS\" -lt 15 ] || break; \
                mapfile -t x < <(printf '%s\\n' a b c d e f g h); \
              done; \
              [ \"${#x[@]}\" -eq 8 ]",

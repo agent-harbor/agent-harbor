@@ -1,0 +1,104 @@
+#+TITLE: The TUI settings dialog writes its network switch and five other agent settings under keys that no launch reads
+
+* Issue
+  :PROPERTIES:
+  :status: open (read in the code, not demonstrated; see Confirmation)
+  :recorded: 2026-12-28
+  :observed_in: agent-harbor =d0b2d6711d=
+  :area: =crates/ah-tui/src/view_model/settings_dialog.rs= (=owned_edits=, =apply_changes=), =crates/ah-tui/src/settings.rs= (=Settings::from_config=), =crates/ah-tui/src/view_model/agents_selector_model.rs= (=AdvancedLaunchOptions::from_settings=)
+  :spec: specs/TUI-PRD.md § Settings Dialog, "Agent Settings Tab"
+  :kind: bug
+  :severity: medium
+  :END:
+
+* Observed
+
+  The Agent tab of the settings dialog has a network switch
+  (=settings_dialog.rs:1284=). A save writes it as =agent.allow-network=
+  (=:1681=). A launch from the TUI takes its network option from
+  =[sandbox] allow-network=: =AdvancedLaunchOptions::from_settings= reads
+  =Settings::allow_network()= (=agents_selector_model.rs:4799=), which
+  =Settings::from_config= fills from =sandbox.allow-network= only
+  (=settings.rs:3079-3086=). =[agent] allow-network= goes to another field,
+  =agent_allow_network= (=:3051=), which only the dialog reads.
+
+  So the switch changes nothing at a launch, in either direction:
+
+  - Switched on, sessions still start without network, unless =[sandbox]
+    allow-network= or the task's own launch options allow it. The file holds
+    =[agent] allow-network = true= without effect.
+  - Switched off while =[sandbox] allow-network = true= is configured,
+    sessions still start with network.
+
+  After a save the dialog shows the =[agent]= value, which is wrong whenever it
+  differs from the =[sandbox]= one: it starts from =[sandbox] allow-network=
+  (=settings_dialog.rs:395=) and then lets the =[agent]= value replace it
+  (=:862=, =:958=). Nothing reports the unused key,
+  because the configuration schema leaves unknown top-level tables open.
+
+  The other keys the tab writes, by what reads them:
+
+  | Key the dialog writes         | Read by a launch | What counts instead                                    |
+  |-------------------------------+------------------+--------------------------------------------------------|
+  | =agent.allow-network=         | no               | =sandbox.allow-network=                                |
+  | =agent.record-sessions=       | no               | =record-output=                                        |
+  | =agent.output-format=         | no               | =output-format=                                        |
+  | =agent.agent-ui-style=        | no               | =agent-ui-style=; the choice holds until the TUI ends  |
+  | =agent.sandbox-profile=       | no               | =sandbox.profile=, read by the command that is started |
+  | =agent.mcp-config-path=       | no               | a save hands the path to the running daemon, see below |
+  | =agent.working-copy-mode=     | yes              |                                                        |
+  | =agent.fs-snapshots-provider= | yes              |                                                        |
+  | =agent.arena-non-interactive= | yes              |                                                        |
+
+* Expected
+
+  specs/TUI-PRD.md § Settings Dialog: "Changes are written to the user-home
+  configuration file and take effect immediately."
+
+  Each setting has one key. The dialog writes the key the launch reads, and
+  shows the value a launch would use. An =[agent] allow-network= left by an
+  earlier save is named to the person, with the key that counts. It is not
+  silently taken over, because it would then grant network access that no
+  launch had until now.
+
+* Evidence
+
+  Found by reading the code at =d0b2d6711d=; nothing was run.
+
+  - The keys: =SettingsDialogState::owned_edits=
+    (=settings_dialog.rs:1611-1696=).
+  - The readers: a search of =crates/= for each =Settings= field. Outside
+    =settings_dialog.rs=, =agent_allow_network=, =agent_record_sessions=,
+    =agent_output_format= and =agent_sandbox_profile= occur only in
+    =settings.rs= and in tests.
+  - The agent UI style: a save puts it into the running TUI's settings
+    (=apply_changes=). The next start takes it from the top-level key only.
+  - The MCP path: a save gives it to the task manager
+    (=agents_selector_model.rs:7766=), which in local mode passes it to the
+    daemon (=crates/ah-server/src/rpc/client.rs:244=). The daemon uses it until
+    it stops or a later save changes it. No code in =settings.rs= reads the key
+    from the file, so after a restart of the daemon the path is gone, and the
+    next TUI has none to send (=crates/ah-cli/src/tui.rs:2906=, =:3045=).
+  - The open schema: the comment on =RETIRED_TABLE= in
+    =crates/config-core/src/loader.rs=.
+
+* Suggested direction
+
+  Write =sandbox.allow-network=, =record-output=, =output-format=,
+  =agent-ui-style= and =sandbox.profile=, and drop the separate =agent_*=
+  fields. For the MCP path, read the key at the start or remove the row. Report
+  the unused =[agent]= keys the way a retired key is reported, but as a warning,
+  so that the file still loads.
+
+* Related
+
+  - =issues/2026-12-11-the-launch-policy-keys-tui-prd-lists-are-not-read-and-its-example-makes-the-configuration-file-fail-to-load.org= (keys the spec lists and the launch options do not read)
+
+* Confirmation
+
+  Not yet demonstrated. What would show it: an =ah-tui= test that turns the
+  switch on in the dialog, saves to a file, loads =Settings::from_config= from
+  that file and asserts =AdvancedLaunchOptions::from_settings(..).allow_egress=.
+  By reading, it is =false= today. The reverse, with =[sandbox] allow-network =
+  true= in the file and the switch turned off, gives =true=. Control: the same
+  round trip with the working copy mode keeps the chosen mode.

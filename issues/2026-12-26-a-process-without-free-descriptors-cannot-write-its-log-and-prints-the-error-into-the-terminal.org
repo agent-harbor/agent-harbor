@@ -1,0 +1,75 @@
+#+TITLE: A process without free descriptors cannot write its log, and prints the error into the terminal
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-26
+  :observed_in: several =ah= processes; code read at agent-harbor @ c3910f5c06
+  :area: crates/ah-logging/src/file_logging.rs (ManagedLog::write_record_bounded, ManagedDirectory::validate_directory_identity), crates/ah-logging/src/lib.rs (report_stderr)
+  :kind: defect
+  :severity: medium
+  :source: the message in the terminals of running sessions, and reading
+  :END:
+
+* Observed
+
+  Several =ah= processes wrote this line into the terminal of their session:
+
+  : ah-logging: file logging failed for <path>: Too many open files
+
+  The host was far from its own limit, so it was the limit of the process. There
+  are two effects:
+
+  - The log line is lost, and so is every later one until a descriptor is free.
+    The log is then missing for just the time in which it is needed.
+  - The error goes to stderr. In a session that is the terminal in which the
+    agent runs, so the text lands in the middle of its screen.
+
+* Expected
+
+  - A process whose stdio is a terminal another program draws on writes nothing
+    there while that program runs (=specs/Logging-Guidelines.md= § "A terminal
+    another program draws on").
+  - A shortage of descriptors does not silence the log. The spec does not say
+    this yet.
+
+* Evidence
+
+  By reading:
+
+  - On Unix, each log line opens files. =with_exclusive_lock= walks the log
+    directory from its anchor (=validate_directory_identity=), which opens one
+    component after the other, two descriptors at a time, and
+    =write_record_bounded= then opens the active file, writes the line and closes
+    it. So a line needs two free descriptors. Only the lock file, the log
+    directory and the directory where the walk starts are held open.
+  - =report_result= reports the first failure of a row through =report_stderr=.
+    That text is held back only while stderr is reserved (=reserve_stderr=), and
+    only the capture proxy reserves it. The recorder does not.
+
+  What used up the descriptors of those processes is not proven. Two causes in
+  the recorder are known: a pidfd kept for each process it had seen in the
+  agent's group, and one connection for each reporting thread.
+
+* Suggested direction
+
+  - Keep the log writable: hold the active file open and open it again only when
+    the path no longer names it (another process may rotate it). The check needs
+    no descriptor (=validate_file_identity=), but the new open and the walk of the
+    directory do, so holding the file open is not enough alone. A few descriptors
+    in reserve, given up for the write, would cover them, but another thread may
+    take a descriptor that was just given up. The spec asks for the walk and the
+    open on every write, so it changes with this.
+  - Reserve stderr in the recorder while it draws the terminal, as the capture
+    proxy does, and send the held-back notices to the log file once there is a
+    descriptor: that write opens the log again and ignores a failure
+    (=write_record_now=), so a notice sent during the shortage is lost.
+  - Raising the recorder's own limit and closing its pidfds makes the state
+    rare in the recorder.
+    It does not change the two effects, and most other =ah= processes keep the
+    limit they inherit (the daemon and the remote relay raise theirs).
+
+* Related
+
+  - =specs/Logging-Guidelines.md= § "A terminal another program draws on" and
+    § "File Security and Retention"

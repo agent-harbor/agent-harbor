@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 pub const PAIRINGS_PATH: &str = "/api/v1/voice/endpoints/pairings";
 
 /// `POST /api/v1/voice/endpoints/pairings`: an unpaired endpoint starts
-/// pairing.
+/// pairing, signed with the key it sends.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StartPairing {
@@ -24,7 +24,15 @@ pub struct StartPairing {
     pub nonce: String,
 }
 
-/// The hub's answer to [`StartPairing`].
+/// The hub's `200` to [`StartPairing`] from a key that is already paired: the
+/// endpoint missed its confirmation, and goes on as this id.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AlreadyPaired {
+    pub endpoint_id: String,
+}
+
+/// The hub's `201` to [`StartPairing`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PairingStarted {

@@ -77,6 +77,8 @@ CREATED_BASE=0
 CREATED_VALIDATION_CLONE=0
 CREATED_NETWORK=0
 
+# The name under which the guest trusts the key that signs the local index.
+PREREQ_KEY_NAME="agent-harbor-local-prereqs-$run_tag_component.rsa.pub"
 PREREQ_PACKAGES=(jq procps procps-ng ca-certificates tar bash busybox-extras fuse3 tmux)
 ALPINE_MIRROR_URL="https://dl-cdn.alpinelinux.org/alpine/edge/main"
 
@@ -260,14 +262,14 @@ delete_network_with_evidence() {
       deleted=true
     fi
   else
-    incus_cmd network list --format=json >"$out_dir/$key-before-delete-network-list.stdout.log" 2>"$out_dir/$key-before-delete-network-list.stderr.log" || true
+    incus_cmd network show "$network_name" >"$out_dir/$key-before-delete-network.stdout.log" 2>"$out_dir/$key-before-delete-network.stderr.log" || true
   fi
 
   if network_exists "$network_name"; then
     exists_after=true
     incus_cmd network show "$network_name" >"$out_dir/$key-after-delete-network.stdout.log" 2>"$out_dir/$key-after-delete-network.stderr.log" || true
   else
-    incus_cmd network list --format=json >"$out_dir/$key-after-delete-network-list.stdout.log" 2>"$out_dir/$key-after-delete-network-list.stderr.log" || true
+    incus_cmd network show "$network_name" >"$out_dir/$key-after-delete-network.stdout.log" 2>"$out_dir/$key-after-delete-network.stderr.log" || true
   fi
 
   python3 - "$out_dir/$key-network-cleanup.json" "$network_name" "$existed_before" "$deleted" "$exists_after" <<'PY'
@@ -295,17 +297,18 @@ PY
   fi
 }
 
+# --keep hands a finished base to a workload runner. A failed preparation has
+# nothing to hand over, and its caller never learns the names, so everything
+# goes, whatever --keep says.
 cleanup_on_failure() {
-  if [ "$KEEP_RESOURCES" = true ]; then
-    log "keeping generated Incus base after failure because --keep was requested"
+  # Only what this run created: a name that was taken belongs to somebody else.
+  if [ "$CREATED_VALIDATION_CLONE" -eq 1 ]; then
     delete_instance_with_evidence "$VALIDATION_CLONE" "$CLEANUP_DIR/failure" "validation-clone" || true
-    return
   fi
-  delete_instance_with_evidence "$VALIDATION_CLONE" "$CLEANUP_DIR/failure" "validation-clone" || true
-  if [ "$CREATED_BASE" -eq 1 ] || instance_exists "$BASE_INSTANCE"; then
+  if [ "$CREATED_BASE" -eq 1 ]; then
     delete_instance_with_evidence "$BASE_INSTANCE" "$CLEANUP_DIR/failure" "base" || true
   fi
-  if [ "$CREATED_NETWORK" -eq 1 ] || network_exists "$NETWORK_NAME"; then
+  if [ "$CREATED_NETWORK" -eq 1 ]; then
     delete_network_with_evidence "$NETWORK_NAME" "$CLEANUP_DIR/failure" "network" || true
   fi
 }
@@ -333,15 +336,15 @@ probe_incus_daemon() {
   fi
 
   set +e
-  run_capture "$PROBE_DIR" "incus-project-list" incus project list --format=json
+  # Reachability only: on a shared host the server's settings and its projects
+  # describe other people's machines, so they stay out of the evidence.
+  incus info >/dev/null 2>"$PROBE_DIR/incus-info.stderr.log"
   status=$?
   set -e
   if [ "$status" -ne 0 ]; then
     printf '%s: Incus daemon is not reachable\n' "$SCRIPT_NAME" >&2
     exit 1
   fi
-
-  run_capture "$PROBE_DIR" "incus-info" incus info
 }
 
 select_project() {
@@ -431,19 +434,30 @@ wait_exec_ready() {
   return 1
 }
 
+instance_is_stopped() {
+  incus_cmd list "$1" --format=json | python3 -c '
+import json, sys
+found = [i for i in json.load(sys.stdin) if i.get("name") == sys.argv[1]]
+sys.exit(0 if found and found[0].get("status") == "Stopped" else 1)
+' "$1"
+}
+
 stop_instance() {
   local instance_name=$1
   local out_dir=$2
   local key=$3
   if ! run_incus_capture "$out_dir" "$key-stop" stop "$instance_name" --timeout=30; then
-    run_incus_capture "$out_dir" "$key-stop-force" stop "$instance_name" --force
+    # A slow guest can finish its own shutdown just after the timeout. The
+    # forced stop then fails because nothing runs any more, which is no failure.
+    run_incus_capture "$out_dir" "$key-stop-force" stop "$instance_name" --force ||
+      instance_is_stopped "$instance_name"
   fi
 }
 
 create_network() {
   assert_network_absent "$NETWORK_NAME"
-  run_incus_capture "$PREPARE_DIR" "network-create" network create "$NETWORK_NAME" ipv4.address=auto ipv4.nat=true ipv6.address=none
   CREATED_NETWORK=1
+  run_incus_capture "$PREPARE_DIR" "network-create" network create "$NETWORK_NAME" ipv4.address=auto ipv4.nat=true ipv6.address=none
   run_incus_capture "$PREPARE_DIR" "network-show-after-create" network show "$NETWORK_NAME"
   NETWORK_ADDRESS=$(incus_cmd network get "$NETWORK_NAME" ipv4.address)
   NETWORK_GATEWAY=${NETWORK_ADDRESS%%/*}
@@ -488,6 +502,43 @@ fetch_prereq_apks() {
   find "$PREREQ_APK_DIR" -name '*.apk' -type f -printf '%p %s bytes\n' | sort >"$EVIDENCE_DIR/prereq-apks.txt"
 }
 
+# Sign the local index with a key made for this run; push_prereq_repo installs
+# the public half in the guest, so the drivers' plain `apk add` trusts the
+# repository without --allow-untrusted. The packages in it keep Alpine's own
+# signatures. Format: a gzipped tar segment without end-of-archive blocks,
+# holding .SIGN.RSA256.<key name>, put before the index
+# (https://wiki.alpinelinux.org/wiki/Apk_spec, "Signature").
+sign_prereq_index() {
+  local index=$1
+  local key_dir
+  key_dir=$(mktemp -d)
+  (
+    # The key signs this one index and must not outlive the step, also when it fails.
+    trap 'rm -rf -- "${key_dir:?}"' EXIT
+    openssl genrsa -out "$key_dir/key.pem" 4096 2>/dev/null
+    openssl rsa -in "$key_dir/key.pem" -pubout -out "$PREREQ_REPO_DIR/$PREREQ_KEY_NAME" 2>/dev/null
+    openssl dgst -sha256 -sign "$key_dir/key.pem" -out "$key_dir/signature" "$index"
+    python3 -I - "$index" "$key_dir/signature" ".SIGN.RSA256.$PREREQ_KEY_NAME" <<'PY'
+import gzip
+import sys
+import tarfile
+
+index_path, signature_path, member = sys.argv[1:]
+with open(index_path, "rb") as f:
+    index = f.read()
+with open(signature_path, "rb") as f:
+    signature = f.read()
+info = tarfile.TarInfo(member)
+info.size = len(signature)
+info.mode = 0o644
+segment = info.tobuf(format=tarfile.USTAR_FORMAT) + signature
+segment += b"\0" * (-len(segment) % tarfile.BLOCKSIZE)
+with open(index_path, "wb") as f:
+    f.write(gzip.compress(segment, mtime=0) + index)
+PY
+  )
+}
+
 build_prereq_repo() {
   # apk 3.x resolves <repo>/<arch>/APKINDEX.tar.gz when the repository entry
   # is a directory path. The upstream Alpine mirror co-locates noarch .apk
@@ -508,6 +559,7 @@ build_prereq_repo() {
       *.apk
   ) >"$EVIDENCE_DIR/prereq-repo-apk-index.stdout.log" 2>"$EVIDENCE_DIR/prereq-repo-apk-index.stderr.log"
   test -f "$arch_dir/APKINDEX.tar.gz"
+  sign_prereq_index "$arch_dir/APKINDEX.tar.gz"
   find "$PREREQ_REPO_DIR" -type f -printf '%p %s bytes\n' | sort >"$EVIDENCE_DIR/prereq-repo.txt"
 }
 
@@ -523,6 +575,8 @@ push_prereq_repo() {
 mkdir -p /etc/apk
 cp -f /etc/apk/repositories /etc/apk/repositories.orig 2>/dev/null || true
 printf "%s\n" "/opt/agent-harbor-apk-prereq-repo" >/etc/apk/repositories
+mkdir -p /etc/apk/keys
+cp /opt/agent-harbor-apk-prereq-repo/*.rsa.pub /etc/apk/keys/
 cat /etc/apk/repositories'
 }
 
@@ -764,6 +818,7 @@ PY
 main() {
   trap on_exit EXIT
   need apk
+  need openssl
   need curl
   need incus
   need python3
@@ -805,8 +860,8 @@ main() {
   } >"$EVIDENCE_DIR/host-environment.txt"
 
   log "initializing base instance $BASE_INSTANCE from $IMAGE_REF"
-  run_incus_capture "$PREPARE_DIR" "base-init" init "$IMAGE_REF" "$BASE_INSTANCE" --no-profiles --network "$NETWORK_NAME" --storage default
   CREATED_BASE=1
+  run_incus_capture "$PREPARE_DIR" "base-init" init "$IMAGE_REF" "$BASE_INSTANCE" --no-profiles --network "$NETWORK_NAME" --storage default
   run_incus_capture "$PREPARE_DIR" "base-config-after-init" config show "$BASE_INSTANCE"
 
   log "starting base instance and installing APK prerequisites"
@@ -829,8 +884,8 @@ main() {
   run_incus_capture "$PREPARE_DIR" "base-info-after-snapshot" info "$BASE_INSTANCE"
 
   log "validating disposable clone $VALIDATION_CLONE"
-  run_incus_capture "$VALIDATE_DIR" "clone-copy-from-snapshot" copy "$BASE_INSTANCE/$SNAPSHOT_NAME" "$VALIDATION_CLONE"
   CREATED_VALIDATION_CLONE=1
+  run_incus_capture "$VALIDATE_DIR" "clone-copy-from-snapshot" copy "$BASE_INSTANCE/$SNAPSHOT_NAME" "$VALIDATION_CLONE"
   run_incus_capture "$VALIDATE_DIR" "clone-start" start "$VALIDATION_CLONE"
   wait_exec_ready "$VALIDATION_CLONE" "$VALIDATE_DIR" "clone"
   run_incus_capture "$VALIDATE_DIR" "clone-prereq-validation" exec "$VALIDATION_CLONE" -- sh -lc 'set -eu; . /etc/os-release; case "${ID:-}" in alpine) ;; *) echo "expected Alpine Linux, got ID=${ID:-unknown}" >&2; exit 20;; esac; command -v apk; command -v jq; command -v ps; command -v tar; command -v bash; command -v fusermount3 || apk info -e fuse3; test -f /opt/agent-harbor-apk-prereq-repo/x86_64/APKINDEX.tar.gz; grep -q "^/opt/agent-harbor-apk-prereq-repo" /etc/apk/repositories; apk add --allow-untrusted --no-cache --quiet jq procps-ng ca-certificates fuse3 tmux; test -f /var/lib/agent-harbor/incus-apk-package-base-marker.json'

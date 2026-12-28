@@ -1,0 +1,4 @@
+# The installer only. SGLang-Omni is installed from its repository at the commit the
+# Dockerfile checks out; it has no lock file of its own, so its resolved packages are
+# written to /opt/sglang-omni/installed.lock in the image (copy that out with the run).
+uv==0.13.10

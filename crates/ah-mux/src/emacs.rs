@@ -13,6 +13,12 @@ use ah_mux_core::{
 };
 use tracing::{debug, info, instrument, warn};
 
+/// `value` as an Emacs Lisp string, by the rules of `prin1-to-string`.
+fn elisp_string(value: &str) -> String {
+    let escaped = value.replace('\\', r"\\").replace('"', r#"\""#);
+    format!("\"{escaped}\"")
+}
+
 /// Emacs multiplexer implementation
 #[derive(Debug)]
 pub struct EmacsMultiplexer;
@@ -114,11 +120,11 @@ impl Multiplexer for EmacsMultiplexer {
         let elisp = format!(
             r#"
 (progn
-  (select-frame (make-frame '((name . "{}"))))
-  (rename-buffer "{}")
+  (select-frame (make-frame '((name . {title}))))
+  (rename-buffer {title})
   (delete-other-windows))
 "#,
-            title, title
+            title = elisp_string(title)
         );
 
         self.execute_elisp(&elisp)?;
@@ -158,10 +164,10 @@ impl Multiplexer for EmacsMultiplexer {
 (progn
   (other-window 1)
   (vterm)
-  (vterm-send-string "{}")
+  (vterm-send-string {})
   (vterm-send-return))
 "#,
-            cmd
+            elisp_string(cmd)
         );
 
         self.execute_elisp(&elisp)?;
@@ -173,10 +179,10 @@ impl Multiplexer for EmacsMultiplexer {
         let elisp = format!(
             r#"
 (progn
-  (vterm-send-string "{}")
+  (vterm-send-string {})
   (vterm-send-return))
 "#,
-            text
+            elisp_string(text)
         );
 
         self.execute_elisp(&elisp)?;
@@ -186,13 +192,16 @@ impl Multiplexer for EmacsMultiplexer {
     fn focus_window(&self, window_id: &WindowId) -> Result<(), MuxError> {
         // Focus the frame by name
         let frame_name = window_id.strip_prefix("emacs:").unwrap_or(window_id);
+        // The value is nil: the server cannot print a frame whose name has a
+        // quote.
         let elisp = format!(
             r#"
-(let ((frame (car (seq-filter (lambda (f) (string= "{}" (frame-parameter f 'name))) (frame-list)))))
+(let ((frame (car (seq-filter (lambda (f) (string= {} (frame-parameter f 'name))) (frame-list)))))
   (when frame
-    (select-frame frame)))
+    (select-frame frame))
+  nil)
 "#,
-            frame_name
+            elisp_string(frame_name)
         );
 
         self.execute_elisp(&elisp)?;
@@ -209,8 +218,8 @@ impl Multiplexer for EmacsMultiplexer {
     fn list_windows(&self, title_substr: Option<&str>) -> Result<Vec<WindowId>, MuxError> {
         let filter_elisp = if let Some(substr) = title_substr {
             format!(
-                r#"(lambda (f) (string-match-p "{}" (frame-parameter f 'name)))"#,
-                substr
+                r#"(lambda (f) (string-match-p (regexp-quote {}) (frame-parameter f 'name)))"#,
+                elisp_string(substr)
             )
         } else {
             "(lambda (f) t)".to_string()

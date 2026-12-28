@@ -110,5 +110,3 @@
 
   - =specs/Credentials-Management.md= § Data contract questions for account-limits, questions 1 and 32; =OD-5=.
   - Milestone EWS9b (account-wide short windows in the gate's inputs).
-  - =issues/2026-12-06-the-scored-policy-calls-back-off-and-expiry-hard-exclusions-and-its-fallback-chooses-them.org=
-    (same review cluster).

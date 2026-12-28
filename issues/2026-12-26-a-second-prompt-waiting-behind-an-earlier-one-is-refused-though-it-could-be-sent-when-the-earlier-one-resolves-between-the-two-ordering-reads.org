@@ -1,0 +1,110 @@
+#+TITLE: A second prompt waiting behind an earlier one is refused, though it could be sent, when the earlier one resolves between the two ordering reads (the interleaving inferred from the code)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-26
+  :observed_in: agent-harbor @ 884200ca67 (=agents=) with unrelated uncommitted changes, Linux, full =ah-rest-server --lib= runs (=cargo nextest run --profile single=); the code read at the same commit
+  :area: =crates/ah-rest-server/src/session_delivery.rs= (live delivery order), =crates/ah-local-db/src/session_delivery_operations.rs= (=mark_in_flight_if_ordered=, =next_unresolved_for_session=), =crates/ah-rest-server/src/handlers/sessions.rs= (the prompt route's answer)
+  :kind: race
+  :END:
+
+* Observed
+
+  Seen. =session_delivery::tests::a_second_prompt_waits_while_the_first_is_held_for_the_boundary=
+  failed in 1 of 3 full =ah-rest-server --lib= runs, at =session_delivery.rs:4118=
+  (=assert!(second.is_ok(), ...)=), with this Rust result of =deliver_to_session=
+  (the operation id redacted as =<id>=):
+
+  #+begin_example
+  Err(Internal("failed to deliver message: transport error: delivery operation <id> retained its claim but could not enter transport"))
+  #+end_example
+
+  The red run ran one test at a time (the =single= profile's =test-threads = 1=,
+  no thread count exported, no RunQuota lease). The two green runs passed
+  =--test-threads=4=. The uncommitted changes of the three runs touch neither
+  =session_delivery.rs= nor the delivery store.
+
+* Expected
+
+  Not specified. Proposed: a prompt that is the oldest unresolved one of its
+  session while it waits enters transport, as the ordering loop's comment in
+  =send_via= ("only the ordered head may cross the transport boundary") and the
+  test ("both reach the recorder, in order") intend. It is not refused.
+
+* Evidence
+
+** What the error shows (the error seen, the rest deduced from the code)
+
+  The error is raised only where the ordering loop finds the operation itself
+  as the oldest unresolved one of its session (=session_delivery.rs:939= to
+  =947=). It has no suffix "failed to close the pre-transport claim", so
+  =reject_before_transport= (=session_delivery.rs:628= to =642=), which calls
+  the store's =reject_claim_before_transport=, succeeded: the operation was
+  still =claimed= by this caller and is now =rejected=
+  (=session_delivery_operations.rs:1393= to =1406=).
+
+  Each pass of the loop (=session_delivery.rs:890= to =1001=) first asks
+  =mark_in_flight_if_ordered= to move the operation to =in_flight=. That
+  =UPDATE= moves it only if it is =claimed= by this owner and no earlier
+  operation of the session is unresolved (=session_delivery_operations.rs:1516=
+  to =1539=). Only when it moves nothing does the pass read the head with
+  =next_unresolved_for_session=, in separate transactions
+  (=session_delivery_operations.rs:1873= to =1898=). With the claim intact,
+  the move failed because an earlier operation was unresolved, and by the head
+  read that operation had resolved. So the second prompt was refused at a read
+  where nothing was ahead of it.
+
+** The interleaving (inferred, not seen)
+
+  In the test the earlier operation is the first prompt, held by the recorder
+  (=in_flight=). The recorder's answer makes it =acknowledged=
+  (=session_delivery.rs:702= to =720=), which still blocks the move. Its
+  finalization to =delivered= clears it. That runs in
+  =deliver_to_session_as_inner= after a delivery that was not queued
+  (=session_delivery.rs:2925= to =2927=, =1171= to =1187=;
+  =session_delivery_operations.rs:2519=). The inferred order is: the move sees
+  the first prompt unresolved, the first prompt's task finalizes it, and then
+  the head read finds the second prompt. No trace of the run shows the first
+  prompt's state at either read.
+
+** What callers get (read)
+
+  - Every live delivery that reaches this loop with a valid claim is exposed:
+    =deliver_to_session= and its variants, and =deliver_prompt_operation=.
+    One that is not preclaimed calls =claim= first
+    (=session_delivery.rs:813= to =845=), which can answer
+    =BlockedByEarlierOperation= or =Busy= as =NotRunning= before the loop.
+  - The operation is =rejected=, "a known-not-delivered terminal state"; only
+    an explicit retry of the same source operation re-arms it.
+  - The Rust result, as above, is =ServerError::Internal= (from
+    =RunningAgentError::Transport=, =session_delivery.rs:2396= to =2407=). Callers
+    other than the prompt route get that.
+  - The prompt route's handler (=handlers/sessions.rs=, after
+    =deliver_prompt_operation=) reads the row. A =rejected= row with an error
+    other than =Conflict= is reportable (=prompt_delivery_error_has_reportable_operation=,
+    =:12112= to =:12135=), so the sender gets a normal answer:
+    =accepted=false=, =delivery_state=rejected=, and for a generated operation
+    id =stop_reason=delivery_rejected= (the stored error carries the id, and an
+    id containing =resume_unsupported= reads as that reason), with the stored
+    error as =stop_detail= (=:12052= to =:12102=, =:12659= to
+    =:12683=). The sender is told; the prompt is refused although it could have
+    been sent.
+
+* Suggested direction
+
+  After a failed move, treat "the head is this operation" as a reason to pass
+  again (=continue=) rather than a rejection, with a bound in case the move
+  keeps failing for another reason, such as a lost claim. Making the move and
+  the head read one transaction is not enough by itself under PostgreSQL's
+  =READ COMMITTED=; it would need a consistent view or a lock. A regression test
+  can hold the earlier operation's finalization between the two reads, as the
+  ordering tests hold the recorder.
+
+* Related
+
+  - [[file:2026-12-08-a-prompt-typed-at-the-boundary-blocks-the-next-prompt-loses-its-acknowledgement-and-stays-in-the-composer-when-not-delivered.org][A prompt typed at the boundary blocks the next prompt]]:
+    the 35 s refusal this test was written for; this is a different refusal on
+    the same path.
+  - [[file:2026-12-19-an-uncertain-delivery-blocks-every-later-delivery-to-its-session-with-no-expiry-or-status.org][An uncertain delivery blocks every later delivery]]:
+    the same ordering loop.

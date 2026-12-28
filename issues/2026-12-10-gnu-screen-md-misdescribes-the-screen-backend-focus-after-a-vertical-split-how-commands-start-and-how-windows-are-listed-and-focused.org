@@ -65,6 +65,14 @@
     =sed -n 217,264p ...=; =sed -n 362,386p ...=
   - =sed -n 108,124p crates/ah-mux/src/screen.rs=; =sed -n 491,547p ...=; =sed -n 559,656p ...=
 
+* Update 2026-12-24
+  =escape_screen_shell_command= and =test_screen_stuff_shell_command_escapes_initial_cmd= (point 3)
+  are gone: a split's line is quoted for the shell first and then escaped for screen as a whole
+  (=build_screen_stuff_shell_command=,
+  =issues/2026-12-24-a-pane-command-breaks-when-a-value-or-directory-contains-a-space-or-a-quote-so-no-workspace-tool-runs-in-a-wezterm-split.org=).
+  =run_command= and =start_session= escape their line in the same way, without =bash -lc= (point 2).
+  The page's rules still disagree with each other, and the other points stand.
+
 * Related
   - =issues/2026-12-10-gnu-screen-open-window-returns-any-window-whose-title-contains-the-requested-title-instead-of-opening-one-so-open-another-never-opens-a-second.org=
     (the page's "reuse if present" step, :354-355)

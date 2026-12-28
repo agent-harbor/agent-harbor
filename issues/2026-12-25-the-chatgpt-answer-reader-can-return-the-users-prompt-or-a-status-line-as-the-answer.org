@@ -1,0 +1,78 @@
+#+TITLE: The ChatGPT answer reader can return the user's own prompt or a status line as the answer
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 715daf468d
+  :area: electron-app/src/main/browser-automation/adapters/chatgpt/answer-dom.ts (findCopyButton, findRoot, inline, chooseChatGptAnswer)
+  :kind: divergence
+  :severity: medium
+  :source: ah spec refine field test 2026-10-20, re-tested 2026-12-25
+  :END:
+
+* Observed
+
+  =readChatGptAnswer= and =chooseChatGptAnswer=, run in headless Chromium on
+  synthetic pages:
+
+  | Page                                                                  | Text chosen as the answer       |
+  |-----------------------------------------------------------------------+---------------------------------|
+  | control: the answer turn has its own Copy button                      | =The real answer.=              |
+  | the answer turn has no Copy button yet; the user turn's bar has one   | the user's prompt (=USER PROMPT ...=) |
+  | control: the answer unit holds a Markdown root                        | =Answer=                        |
+  | the answer unit holds only a status line, no Markdown root            | =Reading documents=             |
+  | the answer unit holds pre-wrapped plain text on three lines           | =F1: a F2: b F3: c= (one line)  |
+
+  1. *The user's prompt.* =findCopyButton= climbs up to eight levels until it
+     finds a Copy button. It excludes buttons inside an element marked as the
+     user's message, but not a button in an action bar beside that element.
+     =chooseChatGptAnswer= rejects copied text only when it is much shorter than
+     the answer on the page, so a long prompt passes.
+  2. *A status line.* With no Markdown root and no =.result-thinking= block,
+     =findRoot= returns the whole turn. This is deliberate for plain-text replies; its
+     comment says "A turn without a recognizable Markdown root (e.g. plain text): use
+     it whole." The cost is that a status line is accepted too.
+  3. *Lost line breaks.* =inline= collapses every whitespace run in a text node
+     to one space, including newlines that a =white-space: pre-wrap= element
+     displays.
+
+* Expected
+
+  specs/CLI/ai-workflow.md § "ah ask", "Answer format": the answer is "the
+  service's reply as GitHub-flavoured Markdown, keeping headings, lists, tables,
+  code fences and formulas", and for ChatGPT "what ChatGPT's own Copy action
+  produces for the answer turn". The user's prompt and a status line are neither.
+
+  For lost line breaks: Not specified. Proposed: line breaks that the page displays
+  are kept.
+
+* Evidence
+
+  - Run on Linux on 2026-12-25: =answer-dom.ts= at 715daf468d, compiled with
+    esbuild and evaluated through Playwright in Chromium 155, offline.
+  - Reproduce it by loading a page with =page.setContent= and calling
+    =page.evaluate(readChatGptAnswer, { copy: true })=. For the first defect, give a
+    user article and an assistant article a common parent, and put a Copy button that
+    writes the user's text in the user article, beside its message element.
+  - The pages are synthetic. The first defect needs an action bar outside the
+    element marked ~data-message-author-role="user"~ and a Copy button carrying
+    ~data-testid="copy-turn-action-button"~ or ~aria-label="Copy"~. The file's
+    header says that current pages label the user's button "Copy message". That
+    chatgpt.com serves the failing layout today was not checked.
+  - The October field test had live answers that were a status line or a fragment,
+    and a triage reply whose newlines were gone. They were not traced to these
+    functions one by one.
+
+* Suggested direction
+
+  Stop the climb at the first ancestor that also holds a user turn. While a turn
+  has no Markdown root, treat it as unfinished until streaming has ended, then
+  report that it was not recognised rather than return it as an answer; the cost is that a genuine
+  plain-text reply needs its own positive signal. Keep newlines in text whose
+  computed =white-space= preserves them.
+
+* Related
+
+  - =issues/2026-11-26-the-chatgpt-and-gemini-adapters-report-a-timed-out-submit-as-a-completed-answer.org=
+  - =issues/2026-12-25-ah-ask-sends-a-long-files-first-paragraph-as-the-message-and-drops-it-from-the-attachment.org=

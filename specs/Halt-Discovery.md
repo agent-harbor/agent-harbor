@@ -1193,7 +1193,12 @@ That last sentence is **enforced, not asserted**, in three independent places:
   is therefore the **first** thing in the daemon's connection loop, ahead of
   every handler, and its classification is exhaustive over the request union
   — a request type added later does not compile until somebody states
-  whether it can reach a session;
+  whether it can reach a session.
+
+  ☐ Planned: a sandbox profile may allow its agent to start and steer sessions
+  ([SBP-REQ8](Sandbox-Profiles.md#sbp-req8-whether-a-sandboxed-agent-may-start-or-steer-sessions-is-a-permission-of-its-profile)).
+  The investigation's launch sets both permissions to `refused`, whatever its
+  profile says, so the sentence above holds unchanged;
 
 - the sandbox runs in static mode, which seals the mount tree read-only and
   re-opens only the investigation's own scratch directory and the issue

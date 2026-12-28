@@ -19,7 +19,7 @@ ACTIVATION_STORE=/var/lib/agent-harbor
 # Alpine apk maintainer scripts run with a sanitized environment, so the
 # production activation hook discovers a live daemon through the default root
 # daemon PID location instead of the test-only AH_NFPM_DAEMON_PID_FILE override.
-PID_FILE=/root/.local/state/agent-harbor/daemon.pid
+PID_FILE=/root/.local/state/agent-harbor/server.pid
 CONTROL_SOCK="$RUNTIME_DIR/agentharbor/daemon.sock"
 TASK_MANAGER_SOCK="$RUNTIME_DIR/agentharbor/task-manager.sock"
 OLD_SESSION_SOCK="$RUNTIME_DIR/old-ai-tool-runner.session.sock"
@@ -42,6 +42,11 @@ export XDG_STATE_HOME="$STATE_DIR"
 export XDG_RUNTIME_DIR="$RUNTIME_DIR"
 export AH_HOME
 export AH_ACTIVATION_STORE="$ACTIVATION_STORE"
+# The recorder (`ah agent record`) finds the daemon by these, not by the socket
+# it is given. Without them it looks at the default place, finds none and starts
+# a daemon of its own beside the one under test.
+export AH_DAEMON_PID_FILE="$PID_FILE"
+export AH_DAEMON_CONTROL_SOCK="$CONTROL_SOCK"
 export USER=root
 export LOGNAME=root
 
@@ -60,7 +65,35 @@ run_logged() {
   "$@" >"$EVIDENCE_DIR/${label}.stdout.log" 2>"$EVIDENCE_DIR/${label}.stderr.log"
 }
 
+# The version directory of the runtime root the daemon publishes. Its `version`
+# field is a payload identity, which names the version only when the launcher
+# started the daemon, not when a hand-over did.
+daemon_runtime_version() {
+  jq -r --arg versions "$ACTIVATION_STORE/versions/" \
+    '.runtime_root // empty | ltrimstr($versions)' "$PID_FILE" 2>/dev/null || true
+}
+
+# A hand-over's successor explains itself in the daemon log and the hand-over
+# record. The apk scriptlets run without AH_HOME, so their daemon logs in its
+# standard place; the hand-over record is beside the PID file.
+SCRIPTLET_LOG_DIR=/root/.local/share/agent-harbor
+copy_daemon_logs() {
+  local log
+  mkdir -p "$EVIDENCE_DIR/daemon-logs/home" "$EVIDENCE_DIR/daemon-logs/pid-file-dir" \
+    "$EVIDENCE_DIR/daemon-logs/scriptlet"
+  for log in "$AH_HOME"/*.log* "$AH_HOME"/*.handover; do
+    cp "$log" "$EVIDENCE_DIR/daemon-logs/home/$(basename "$log").txt" 2>/dev/null || true
+  done
+  for log in "$(dirname "$PID_FILE")"/*.log* "$PID_FILE".handover; do
+    cp "$log" "$EVIDENCE_DIR/daemon-logs/pid-file-dir/$(basename "$log").txt" 2>/dev/null || true
+  done
+  for log in "$SCRIPTLET_LOG_DIR"/*.log*; do
+    cp "$log" "$EVIDENCE_DIR/daemon-logs/scriptlet/$(basename "$log").txt" 2>/dev/null || true
+  done
+}
+
 copy_evidence_snapshot() {
+  copy_daemon_logs
   cp "$ACTIVATION_STORE/current.json" "$EVIDENCE_DIR/current.json" 2>/dev/null || true
   cp "$PID_FILE" "$EVIDENCE_DIR/daemon.pid.json" 2>/dev/null || true
   run_logged apk-query apk info -vv agent-harbor-fs agent-harbor-ai-tools agent-harbor || true
@@ -160,7 +193,7 @@ wait_for_daemon_version() {
     if [ -f "$PID_FILE" ]; then
       local pid pid_version
       pid=$(jq -r '.pid // empty' "$PID_FILE" 2>/dev/null || true)
-      pid_version=$(jq -r '.version // empty' "$PID_FILE" 2>/dev/null || true)
+      pid_version=$(daemon_runtime_version)
       if [ -n "$pid" ] &&
         [ "$pid_version" = "$version" ] &&
         { [ -z "$previous_pid" ] || [ "$pid" != "$previous_pid" ]; } &&

@@ -1,0 +1,145 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# cargo-deny configuration: `just check-cargo-deny` checks the
+# dependency graph against the RustSec advisory database.
+# specs/Dependency-Advisories.md states the rules.
+#
+# Every ignored advisory carries its own reason ending in "review by
+# YYYY-MM-DD". scripts/check_cargo_deny_config.py fails:
+# - on an entry without a reason or without a review-by date;
+# - once a review-by date has passed (renew the entry with a fresh reason);
+# - on a baseline entry (the "pre-existing" reason) that is not in the
+#   baseline frozen there, or the reverse: the baseline only shrinks;
+# - on any other setting that could leave crates or advisories out.
+
+[graph]
+all-features = true
+
+[advisories]
+# The pinned snapshot from the dev shell, never fetched:
+# scripts/check-cargo-deny.sh sets AH_CARGO_DENY_DB_PATH and runs `cargo deny
+# check --disable-fetch` (specs/Dependency-Advisories.md, DAD-AREQ6).
+db-path = "$AH_CARGO_DENY_DB_PATH"
+db-urls = ["https://github.com/RustSec/advisory-db"]
+# Everywhere in the graph, not only direct dependencies.
+unmaintained = "all"
+unsound = "all"
+ignore = [
+  # rsa: revisit when rsa 0.10 ships a fix, or once jsonwebtoken no longer
+  # signs with rsa.
+  { id = "RUSTSEC-2023-0071", reason = "production code uses an RSA private key of this crate only for blinded RS256 signatures on outgoing tokens, never to decrypt; review by 2027-02-15" },
+  # The baseline: advisories present when this gate was introduced.
+  { id = "RUSTSEC-2017-0008", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2018-0017", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2021-0119", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2021-0145", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2022-0008", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2023-0018", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2023-0089", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2024-0363", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2024-0370", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2024-0375", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2024-0384", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2024-0388", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2024-0421", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2024-0429", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2024-0436", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2024-0449", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2025-0012", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2025-0017", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2025-0052", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2025-0134", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2025-0167", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0002", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0098", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0099", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0104", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0173", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0185", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0186", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0190", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0192", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0194", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0195", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0204", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0206", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0220", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0221", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0247", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0253", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0258", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0285", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0292", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0338", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0339", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0340", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0342", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0346", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0348", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0349", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0367", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0368", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0369", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0370", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0371", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0372", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0374", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0381", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0382", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0383", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0387", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0391", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0395", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0396", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0397", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0398", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0399", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0400", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0401", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0402", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0403", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0404", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0405", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0406", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0410", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0429", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0441", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0459", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0486", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0523", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0524", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0538", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0543", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0545", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0548", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0555", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0560", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0561", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0562", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0563", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0564", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0565", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0574", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0575", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0576", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0577", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0578", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0579", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0580", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0581", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0582", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0592", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0620", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0649", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0650", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0659", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0665", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0666", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0667", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0668", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+  { id = "RUSTSEC-2026-0669", reason = "pre-existing, triage tracked privately; review by 2027-02-15" },
+]
+
+[bans]
+multiple-versions = "allow"

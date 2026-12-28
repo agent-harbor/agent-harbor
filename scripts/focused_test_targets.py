@@ -82,7 +82,12 @@ TARGET_OPTIONS = {
     "--benches", "--bench", "--all-targets", "--doc",
 }
 # nextest/cargo options that take a separate value, so the value is not a
-# positional name filter. An unlisted one only makes this skip the bound.
+# positional name filter. An unlisted one makes this read its value as a
+# name filter, which refuses the run on a heavy package. The list follows
+# `cargo nextest run --help` of the cargo-nextest the dev shell pins
+# (0.9.143): every option shown there as `--name <VALUE>`. An option whose
+# value is optional (`--timings[=<FMTS>]`) takes it only after `=`, and a
+# flag (`--hide-progress-bar`) takes none, so neither is listed.
 VALUE_OPTIONS = {
     "-E", "--filterset", "--filter-expr", "-P", "--profile", "-j", "--test-threads",
     "-F", "--features", "--target", "--partition", "--retries", "--run-ignored",
@@ -90,7 +95,12 @@ VALUE_OPTIONS = {
     "--cargo-profile", "--manifest-path", "--config", "--target-dir", "--status-level",
     "--final-status-level", "--failure-output", "--success-output", "--color",
     "--archive-file", "--workspace-remap", "--tool-config-file", "--max-fail",
-    "--threads", "--build-jobs", "--cargo-message-format", "--hide-progress-bar",
+    "--threads", "--build-jobs", "--cargo-message-format",
+    "--config-file", "--user-config-file", "--archive-format", "--binaries-metadata",
+    "--build-dir-remap", "--target-dir-remap", "--cargo-metadata", "--extract-to",
+    "--flaky-result", "--max-progress-running", "--no-tests", "--platform-filter",
+    "-R", "--rerun", "--show-progress", "--stress-count", "--stress-duration",
+    "--debugger", "--tracer",
 }
 
 

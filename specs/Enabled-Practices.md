@@ -435,7 +435,8 @@ defaults to `agents`, a product repository's agent landing branch; a repository
 of another class sets it to its mainline (a fork, to its product-named branch).
 `feature-branches` gives `landing-branch` no default, because the branch its
 reviews merge into differs between repositories, so a dispatch with no
-designation requests one. Both default `publish-landing-branch-on-start` to
+designation takes the repository's branch roles when present, else requests one.
+Both default `publish-landing-branch-on-start` to
 `false`. Both contribute their rules to the `implementation` and `reviewer`
 roles. Its landing-branch rules
 follow the branch rules listed below: `product` allows `agents` and the PR-gated
@@ -444,8 +445,8 @@ follow the branch rules listed below: `product` allows `agents` and the PR-gated
 class denies `stable`, which changes only by promotion, and the
 `agents-to-dev-*` branches the promotion workflow owns. Every class but
 `product` also denies `agents`, which the policy forbids there, so the
-`agents` default of `landing-branch` is refused, not accepted, in a repository
-of another class that has not set the option (a `third-party-fork` rule allows
+`agents` default of `landing-branch` does not count as set
+([source 2](#finding-a-repositorys-landing-branch)) in a repository of another class that has not set the option (a `third-party-fork` rule allows
 the option's value, which would otherwise be that default). Its rules restate the
 Metacraft
 [branching policy](https://github.com/metacraft-labs/metacraft-dev-guidelines/blob/latest/policies/branching-policy.md)
@@ -557,8 +558,9 @@ told about properties the tooling does not yet honour.
 At the first actual implementation dispatch (for example through `ah implement`):
 
 1. Reuse an existing designation. Otherwise take it from explicit task input,
-   else from the active `branching-model` provider's `landing-branch` option. Do
-   not guess from the forge default branch, and do not confuse an execution or
+   else from the active `branching-model` provider's `landing-branch` option,
+   else from the repository's branch roles when present
+   ([sources 2 and 3](#finding-a-repositorys-landing-branch)). Do not guess from the forge default branch, and do not confuse an execution or
    sandbox branch with the landing branch. If still unresolved, request a
    designation before dispatch.
 2. Validate the name, then set `:landing_branch:` and `:last_updated:`. The name
@@ -595,6 +597,64 @@ subset assigns nothing to unrelated pages.
 Every writer of milestone files must preserve Document properties it does not
 model. The TypeScript whole-file writer currently re-emits only three properties
 and must be fixed before any file carries `:landing_branch:`.
+
+### Finding a repository's landing branch
+
+☐ Not implemented. Decided by the operator, 2026-12-27: "The use of agents
+branch, a dev branch, etc is optional. Having that said, agent harbor can be
+configured to be aware of these branches. Right now, we have a notion of a
+target landing branch of milestone campaigns. Agent harbor also has the system
+of practices (a special kind of extensions) where we aim to have our branching
+model based on the agents branch, described as a practice. Another adjacent spec
+is the branch roles in reprobuild. Agent harbor can know about reprobuild, but
+it cannot require it." Source 4 below was decided 2026-12-27 by the principles
+council.
+
+Core has no built-in branch names: no command, view or server read assumes that
+a branch called `agents`, `dev`, `latest`, `main` or `master` exists or has a
+meaning. One exception stands until a practice can declare which branches take
+changes only through a pull request: `ah cloud land` refuses `dev`, `stable` and
+`live` by name. Whatever needs a repository's landing branch takes the first of
+these that is set:
+
+1. **The milestone file**: the `:landing_branch:` of the milestones file the work
+   runs, where a file is in play. It holds for the repository that owns the file
+   and for each other repository of the workspace that has a branch of that
+   name; in another repository without one, this source is not set.
+2. **The practice**: the `landing-branch` option of the active `branching-model`
+   provider, as configured for the repository. The Extension's own default counts
+   only where the provider's landing-branch rules accept it for the repository;
+   otherwise this source is not set. A configured value the rules refuse is
+   reported, not skipped.
+3. **The branch roles** reprobuild declares for the repository
+   (`repro ws branch-roles`), when the workspace has them: its `unstable` role
+   branch, else its `mainline` role branch. A workspace without reprobuild skips
+   this source, with no warning.
+4. **The repository's default branch**, for labels and comparisons only: the
+   branch the remote's `HEAD` names, as the clone records it
+   (`refs/remotes/<remote>/HEAD`). `<remote>` is the remote the checked-out
+   branch tracks, else `origin`. Nothing is fetched to learn it.
+
+The first source that is set decides. A branch it names that the repository does
+not have is reported as missing; a later source does not replace it. The branch
+is read as its remote-tracking ref when one exists, else as the local branch.
+
+Output that depends on the landing branch names it and where it came from:
+`landing branch: <name> (milestone file)`, `(practice <extension>)`,
+`(branch roles)` or `(the repository's default)`, followed by `, missing` when
+the repository does not have it. When no source gives one, it prints
+`landing branch: unknown (the clone records no default branch)`. In both cases
+nothing counts as landed.
+
+**Pushing is never guessed.** A command that pushes, commits to or opens a pull
+request into a landing branch uses an explicit argument or sources 1 to 3. With
+none of them set it refuses and asks for the branch; the repository's default
+branch is never a push target by default.
+
+A repository's **mainline** is its `mainline` role branch where branch roles are
+known, else its default branch (source 4), for labels only in the same way. A
+practice that knows better, such as one declaring the repository's class, does not
+change it.
 
 ## Repository Initialization
 

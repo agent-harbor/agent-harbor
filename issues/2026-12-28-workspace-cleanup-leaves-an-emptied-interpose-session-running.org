@@ -1,0 +1,44 @@
+#+TITLE: ah agent workspace cleanup deletes an interpose branch but leaves its emptied session and mount running
+
+* Issue
+  :PROPERTIES:
+  :status: open (observed once; cause from reading the code)
+  :recorded: 2026-12-28
+  :observed_in: ah 0.6.25, Linux, AgentHarborFS interpose; the code named below read at 4c8229213d
+  :area: crates/ah-fs-snapshots/src/agentharborfs.rs (session close by cleanup token), crates/ah-cli workspace cleanup
+  :spec: specs/CLI/snapshot.md (§ "ah branch exec", "The binding belongs to the branch")
+  :severity: medium (a root-owned host process and a mount stay; the user has no command that ends them)
+  :related: issues/2026-12-28-a-daemon-start-writes-off-live-agentharborfs-branches.org
+  :END:
+
+* Observed
+
+  An interpose branch had been marked reclaimed by mistake (see the related
+  issue), so =ah branch rm= found nothing to remove. =ah agent workspace cleanup=
+  with the branch's cleanup token and =AGENTHARBORFS_INTERPOSE_SOCKET= then
+  exited 0. The branch was gone from the session's store, which held only the
+  default branch and no snapshots. The session's host process, its runtime
+  directory and its mount were still there more than ten minutes later.
+
+  Without =AGENTHARBORFS_INTERPOSE_SOCKET= the command refuses, naming the
+  variable. Nothing tells the user which socket belongs to the branch.
+
+* Expected
+
+  Deleting a session's last object ends the session, as =ah branch delete= does
+  through =release_interpose_session_if_empty=.
+
+* Cause (from reading)
+
+  The cleanup path sends =CloseSession= and does not call
+  =release_interpose_session_if_empty= afterwards.
+
+* Consequences
+
+  - A live interpose session counts as live work, so the snapshots daemon never
+    becomes idle and never moves to an upgraded version by idle exit.
+  - No command was found that ends one named session. =ah-fs-snapshots-daemonctl=
+    ends every session, and it is not in the installed package.
+  - Also by reading: when the daemon cannot end an emptied session,
+    =release_interpose_session_if_empty= logs a warning and the command still
+    reports success.

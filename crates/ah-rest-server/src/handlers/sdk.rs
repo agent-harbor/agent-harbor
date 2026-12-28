@@ -1134,20 +1134,32 @@ async fn admit_sub_session(
                 .map(|session| session.agent.clone())
                 .unwrap_or_else(|| configured_default_agent(&state.config.execution));
             agent.display_name = Some(format!("{role} execution (runs no agent)"));
-            agent
-                .settings
-                .remove(ah_domain_types::manager_feed_launch::SETTING_MANAGER_FEED);
+            ah_domain_types::manager_feed_launch::remove_manager_launch_settings(
+                &mut agent.settings,
+            );
             AgentResolution { agent, tier: None }
         }
-        None => resolve_envelope_agent(
-            &state,
-            &task_id,
-            request.agent.as_ref(),
-            request.tier.as_deref(),
-            envelope_template.first().map(|session| &session.agent),
-            "sub-session",
-            "spawnSession",
-        )?,
+        None => {
+            let mut resolved = resolve_envelope_agent(
+                &state,
+                &task_id,
+                request.agent.as_ref(),
+                request.tier.as_deref(),
+                envelope_template.first().map(|session| &session.agent),
+                "sub-session",
+                "spawnSession",
+            )?;
+            // An agent taken from the task's own (inherited or a tier's entry)
+            // never carries the Manager's own launch settings: a sub-session is
+            // not a process of its baseline conversation
+            // (`specs/Manager-Agent.md` § "the proxy-fed baseline host") and
+            // starts as an ordinary session. The launch ignores them too, for a
+            // session stored with them (`executor::ignore_manager_settings`).
+            ah_domain_types::manager_feed_launch::remove_manager_launch_settings(
+                &mut resolved.agent.settings,
+            );
+            resolved
+        }
     };
     let admitted = match request.execution_role {
         // An execution session runs a script or a registered command, never a
@@ -3744,6 +3756,7 @@ async fn record_ask_session(
     let mut agent = template
         .map(|session| session.agent.clone())
         .unwrap_or_else(|| configured_default_agent(&state.config.execution));
+    ah_domain_types::manager_feed_launch::remove_manager_launch_settings(&mut agent.settings);
     if let Some(first) = results.first() {
         if let Ok(software) = first.provider.parse::<AgentSoftware>() {
             agent.agent = AgentSoftwareBuild {
@@ -4654,6 +4667,11 @@ pub(crate) struct AgentResolution {
 ///   a loop whose `--agent` differed from its task's would silently review as
 ///   the TASK's agent, with nothing in any assertion able to see it.
 ///
+/// The agent is answered with the settings it was named or stored with. An
+/// agent taken from a Manager's task can carry the Manager's own launch
+/// settings, which the caller takes out: `spawnSession` drops them, a branch
+/// refuses to lose a variable they configure.
+///
 /// When nothing names an agent and nothing may be inherited, the DEPLOYMENT's
 /// `execution.default-agent` answers if an operator configured one (that is a
 /// name someone wrote down, not a silent default) and otherwise this REFUSES.
@@ -4747,15 +4765,6 @@ pub(crate) fn resolve_envelope_agent(
             },
         },
     };
-    // An agent taken from the task's own (inherited or a tier's entry) never
-    // carries the Manager's baseline conversation: a sub-session is not a
-    // process of it (`specs/Manager-Agent.md` § "the proxy-fed baseline
-    // host"), and the launch would refuse it anyway
-    // (`executor::manager_feed_cli_args`).
-    let mut agent = agent;
-    agent
-        .settings
-        .remove(ah_domain_types::manager_feed_launch::SETTING_MANAGER_FEED);
     Ok(AgentResolution { agent, tier })
 }
 

@@ -9,8 +9,96 @@ view of the same history going forward.
 
 ## Unreleased
 
+### Breaking changes since 0.6.17
+
+- **Linux packages have a new signing key.** An APT or DNF/YUM host set up
+  with 0.6.19 or earlier does not trust it and stops receiving updates, with
+  a signature warning or error. Run the install script once more: it sets up
+  the new keyring and upgrades Agent Harbor.
+- **The cloud setup scripts are gone** from the root of the Agent Harbor
+  repository: `claude-code-setup`, `claude-code-session-start`,
+  `codex-setup`, `copilot-setup`, `goose-setup`, `jules-setup`,
+  `open-hands-setup` and the helpers only they used. This concerns you if a
+  cloud environment of yours clones the repository and runs one of them.
+  There is no drop-in replacement. To keep them for now, clone the last tag
+  that has them: `git clone --branch v0.6.19 ...`. The new way is an
+  environment declared in `.agents/cloud-environments.toml`, which needs a
+  published Reprobuild bundle;
+  `ah cloud env render <environment> --service <service>` prints what one
+  service needs (`claude`, `codex`, `cursor`, `copilot` or `antigravity`). See
+  [Cloud Environments](specs/Cloud-Environments.md).
+- **Google Jules is no longer supported**; Google shuts it down on
+  2026-12-31. The `cloud-jules` agent type is gone and `--cloud` is refused
+  for Gemini. A configuration that still lists `cloud-jules` in
+  `llm-proxy.direct-agents` keeps loading.
+- **`ah enroll` is now `ah login`**, also for an unattended host
+  (`ah login --bootstrap-token-file`).
+- **`ah extras` is now `ah extensions`**, and the REST routes under
+  `/api/v1/extras` are under `/api/v1/extensions`. A task request that sends
+  `extras` is refused; send `extensions`.
+- **`AH_INSECURE_TLS` is ignored.** For a server with an internal or
+  self-signed certificate, set `ca_cert_file` to the path of the CA's PEM
+  file under `[servers.<name>]` in your configuration.
+- **Telemetry export settings in a repository's `.agents/config.toml` are
+  ignored.** Set them in your own configuration.
+- **The install script has one route per host.** `--nix` is refused; on NixOS
+  the script prints the module configuration to use. `--variant` accepts only
+  `agent-harbor`.
+- **Debian 11 is no longer supported.** Use Debian 12 or later.
+- **Unsupported Linux sandbox settings are refused** with exit code 2, for
+  example `debug = false` or `vm = false` under `[sandbox]`. Remove the
+  setting; the session then runs without that restriction.
+- **Cursor asks before it starts an MCP server.** To approve them all for a
+  session, pass `--approve-mcps` to the agent after `--`.
+- **The server refuses requests from web pages of other origins** that change
+  something or open a live connection. List the origins you use in
+  `AH_DAEMON_ALLOWED_ORIGINS`, separated by commas.
+- **A workspace with a spending ceiling needs somebody who can approve
+  spending**; without one it is refused. In its configuration, add a person
+  under `[[org.people]]` with an account in `ah-user-ids`, and give them a
+  role that `"spend.approve"` or `default` names under `[org.escalation]`.
+- **`llm-api-proxy proxy` serves other machines only with client
+  authentication.** With a `--host` other than a loopback address
+  (`127.0.0.0/8` or `::1`), for example `0.0.0.0`, `::` or a LAN address, it
+  no longer starts without a token file and stops with an error that says
+  `is not a loopback address: without client authentication`. If you run it
+  that way, make a token for each client and store its hash:
+
+  ```bash
+  (umask 077; openssl rand -hex 32 > laptop.token)
+  echo "$(tr -d '\n' < laptop.token | openssl sha256 -r | cut -d' ' -f1) laptop" >> client-tokens
+  ```
+
+  Then start the proxy with `--client-auth token-hashes:client-tokens`, with
+  the full path in a service, and restart it after you add a token. For one
+  shared token, `--client-auth token-file:laptop.token` reads it from the
+  file itself, which only its owner may read. Each client sends its token as
+  its API key (`Authorization: Bearer` or `x-api-key`), or in
+  `Proxy-Authorization: Bearer` when it sends a provider key of its own. The
+  connection is plain HTTP, so use it on a network you trust. On a loopback
+  address, the default, no token is needed unless you set `--client-auth`. See
+  [Remote LLM Proxy](specs/Remote-LLM-Proxy.md#client-authentication-of-the-forwarding-proxy).
+
+- **The LLM proxy's admin surface needs a loopback address.** `--admin-listen`
+  must be a loopback address, and `--admin-auth none` needs one.
+  `llm-api-proxy proxy` with an admin token also needs a loopback `--host`.
+  Otherwise the proxy stops with an error that says
+  `is not a loopback address` or
+  `--admin-auth none serves the admin surface on the --admin-listen socket only`.
+  Use `--admin-listen 127.0.0.1:<port>` and collect the metrics on that
+  machine. If `llm-api-proxy proxy` keeps a `--host` that is not loopback, also
+  replace the admin token with `--admin-auth none`: every local user can then
+  read the metrics. `serve-remote` can still serve the admin routes with a
+  token on its TLS listener.
+
 ### Changed
 
+- **A voice endpoint recognises its hub by the hub link it is given.** The
+  link says how the hub's certificate is checked (`#fp=` or `#public`), and
+  an endpoint reaches its hub only that way; the pairing start is signed. An
+  `ah voice endpoint` of an earlier version cannot pair with a hub of this
+  version, and an endpoint paired before must be given the hub's new link
+  once: its key and endpoint id stay. See [Voice Apps](specs/Voice-Apps.md).
 - **A session placed on an enrolled executor is refused when its sandbox
   asks for a restriction that launch does not carry.** A task, session,
   sub-session, branch or continuation placed on an enrolled executor is
@@ -76,6 +164,10 @@ view of the same history going forward.
   `AH_FS_SNAPSHOTS`) now does opt a launch into continuous snapshots. Until
   now the launcher's own `--fs-snapshots auto` default masked it, so only
   the flag could turn them on.
+- `ah health` names Zellij 0.44 as the minimum version. A newer Zellij, and
+  one whose version has a suffix, is reported without a warning; for one
+  below 0.44 the output says that `zellij action list-panes` is missing and
+  which version to install.
 
 ### Added
 

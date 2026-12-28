@@ -1,0 +1,81 @@
+#+TITLE: The seccomp image test's cases need a quiet machine
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: a tree based on agents, Linux, debug build, =cargo nextest run -p ah-command-trace-shim --test seccomp_sandboxed_image --test exec_check=; on NixOS, and on a distribution that has =/bin/rm=
+  :area: crates/ah-command-trace-shim/tests/seccomp_sandboxed_image.rs (CASE_LIMIT, run_as, run_removal)
+  :END:
+
+* Observed
+
+  1. On a very busy machine (load above four times its cores), two cases of
+     the file failed at =CASE_LIMIT= ("did not finish in 30s").
+  2. Once, on NixOS at high load on agents, the =prctl-no-memory:large-write=
+     case of =an_image_is_left_alone_once_prctl_installed_its_filter= exited
+     94 (=EXIT_ACTION_FAILED=: one of the case's own checks failed) after
+     6 s, well inside =CASE_LIMIT=. Cause unknown; seen once.
+
+* Cause (checked against agents @ 5002b7c6f4)
+
+  1. =CASE_LIMIT= is a fixed 30 s of wall time, used in three roles:
+     - as each case's deadline (=run_as=, =run_removal=);
+     - as the bound on a =ReportsEnd= timestamp's age;
+     - as the bound on the run of the helper without a recorder.
+
+     On a loaded machine, a case that is only slow fails the same way as
+     one that hangs.
+
+* Expected
+
+  - A time limit catches a case that is stuck, not one that is slow
+    (=specs/Agent-Safety-Prompts.md= § Testing, item 7, bounds each case by
+    a wall-clock limit to reap it, not to measure it).
+
+* Proposed fix (not implemented)
+
+  1. **Make the deadline a hang guard that does not measure the load.**
+     - Fail a case only when its process has neither ended nor used any CPU
+       over a quiet window (for example 10 s, read from
+       =/proc/<pid>/stat= =utime= + =stime=). Keep a generous outer ceiling
+       for a process that spins without end.
+     - A process waiting for a CPU on a busy machine keeps its case alive; a
+       stuck one is still killed and reported.
+     - Replace the =ReportsEnd= age bound with the case's own interval: the
+       timestamp must lie between a clock reading taken before the spawn and
+       one taken after the wait. This is stricter than 30 s, and does not
+       depend on the load.
+     - Run the helper without a recorder (=.status()=, then
+       =started.elapsed() < CASE_LIMIT=) under the same guard.
+  2. **Check the fix** on a machine loaded well past its cores: no case
+     fails for being slow, and a case made to hang is still reported.
+
+* Resolved: the exec-veto case needed a /bin/rm
+
+  On NixOS =a_filter_never_lifts_the_exec_veto= failed at "an allowed
+  removal must run" (=exec-errno=2=): =exec_removal= ran
+  =execve("/bin/rm", …)=, and the safety harness binds its =rm= stub only
+  over absolute paths that exist (=tests/safety-harness/src/stubs.rs=,
+  =absolute_command_paths=), so on NixOS the exec found nothing.
+
+  Fixed by ddafdfd4e6 ("a forked child reports over a connection opened for
+  it"): the case execs the harness's own stub, =<stubs>/rm=, by its absolute
+  path. That proves what the case is for:
+  - the veto classifies an exec by its image's base name, so =<stubs>/rm= is
+    judged as =rm= exactly as =/bin/rm= is;
+  - the path is absolute, so =PATH= is never consulted
+    (=specs/Agent-Safety-Prompts.md= § Testing, item 4, asks for an
+    absolute path, not a particular one);
+  - the stub cannot be missing unnoticed: the harness's layer 4 preflight
+    runs every stub before the first case and stops the test with its
+    reason when one does not answer.
+
+  No case through =/bin/rm= is kept: =exec_check.rs= already runs
+  =/bin/rm -rf /= cases, and those are refused before any exec.
+
+* Related
+
+  - crates/ah-command-trace-shim/tests/exec_check.rs runs its allowed cases
+    through =PATH=, so it is not affected; its =/bin/rm -rf /= cases are
+    refused before any exec.

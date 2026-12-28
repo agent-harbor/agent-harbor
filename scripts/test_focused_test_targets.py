@@ -130,9 +130,6 @@ class UnboundedFilters(unittest.TestCase):
         self.assert_unbounded("-E", "none()")  # selects nothing: no bound to give
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 HEAVY = Targets(
     lib="ah_cli",
@@ -359,3 +356,64 @@ class DevBinCargo(unittest.TestCase):
                 self.assertEqual(code, 0, err)
                 if arguments[0] != "metadata":
                     self.assertEqual(calls, [list(arguments)])
+
+
+# The options of `cargo nextest run --help` (cargo-nextest 0.9.143, as the
+# dev shell pins it) that take a value and that the list lacked until
+# 2026-12-26: each one's value was read as a test-name filter.
+ADDED_VALUE_OPTIONS = (
+    "--config-file", "--user-config-file", "--archive-format", "--binaries-metadata",
+    "--build-dir-remap", "--target-dir-remap", "--cargo-metadata", "--extract-to",
+    "--flaky-result", "--max-progress-running", "--no-tests", "--platform-filter",
+    "-R", "--rerun", "--show-progress", "--stress-count", "--stress-duration",
+    "--debugger", "--tracer",
+)
+
+
+class ValueTakingOptions(unittest.TestCase):
+    """An option's value is not a name filter, in either spelling.
+
+    The two-word cells and the flag cell are the ones the old list failed;
+    the `=` cells and the refused name filters passed before too and guard
+    against a regression.
+    """
+
+    def test_every_listed_option_is_in_the_scripts_list(self) -> None:
+        # The list above restates the script's by hand: keep the two together.
+        from focused_test_targets import VALUE_OPTIONS
+        self.assertEqual(sorted(set(ADDED_VALUE_OPTIONS) - VALUE_OPTIONS), [])
+        self.assertFalse("--hide-progress-bar" in VALUE_OPTIONS, "--hide-progress-bar is a flag")
+
+    def test_each_value_option_is_skipped_with_its_value(self) -> None:
+        for option in ADDED_VALUE_OPTIONS:
+            for spelled in ((option, "some-value"), (f"{option}=some-value",)):
+                with self.subTest(spelled=spelled):
+                    self.assertEqual(options(*spelled, "-E", "binary(=team_cli)"), ["--test=team_cli"])
+
+    def test_the_callers_target_bound_after_the_option_is_kept(self) -> None:
+        # The case that refused real runs: `--config-file <path>` before the
+        # caller's own --lib or --test on a heavy package.
+        for option in ADDED_VALUE_OPTIONS:
+            for spelled in ((option, "some-value"), (f"{option}=some-value",)):
+                for bound in (("--lib",), ("--test", "team_cli"), ("--test=team_cli",)):
+                    with self.subTest(spelled=spelled, bound=bound):
+                        cargo = ("nextest", "run", "-p", "ah-cli", *spelled, *bound, "-E", "test(x)")
+                        self.assertEqual(decide(*cargo)[0], PASS)
+
+    def test_a_real_name_filter_after_the_option_is_still_refused(self) -> None:
+        for option in ADDED_VALUE_OPTIONS:
+            for spelled in ((option, "some-value"), (f"{option}=some-value",)):
+                with self.subTest(spelled=spelled):
+                    cargo = ("nextest", "run", "-p", "ah-cli", *spelled, "some_test_name")
+                    self.assertEqual(decide(*cargo)[0], REFUSED)
+
+    def test_a_flag_takes_no_value(self) -> None:
+        # --hide-progress-bar is a flag: read as value-taking, it swallowed
+        # the argument after it, here the caller's --lib bound or the filter.
+        self.assertEqual(decide("nextest", "run", "-p", "ah-cli", "--hide-progress-bar", "--lib", "-E", "test(x)")[0], PASS)
+        self.assertEqual(options("--hide-progress-bar", "-E", "binary(=team_cli)"), ["--test=team_cli"])
+        self.assertEqual(decide("nextest", "run", "-p", "ah-cli", "--hide-progress-bar", "some_test_name")[0], REFUSED)
+
+
+if __name__ == "__main__":
+    unittest.main()

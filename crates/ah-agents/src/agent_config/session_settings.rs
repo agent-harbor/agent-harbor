@@ -52,7 +52,7 @@ use serde_json::{Map, Value};
 use super::delivery::{
     AgentHome, DeliveryPlanner, LaunchSite, NO_SESSION_PRIVATE_LOCATION, NativeSites,
 };
-use super::keyed_files::{KeyedFile, KeyedFormat, LAUNCHER_SETTINGS_FLAG};
+use super::keyed_files::{KeyedFile, KeyedFormat, KeyedMerge, LAUNCHER_SETTINGS_FLAG};
 use super::report::{LaunchReport, ReportLine, ReportResult};
 use super::{AgentConfigInputs, ConceptEmitter, TargetAgent, applies_to};
 
@@ -525,6 +525,7 @@ impl Outputs {
                         format: *format,
                         values: document.clone(),
                         write: !launcher_rewrites,
+                        merge: KeyedMerge::Keys,
                     };
                     match delivery.merge_into_managed_file(home, keyed) {
                         // The launcher merges the values into its own rewrite

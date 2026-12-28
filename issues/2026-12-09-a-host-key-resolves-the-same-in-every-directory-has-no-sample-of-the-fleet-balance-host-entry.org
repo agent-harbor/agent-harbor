@@ -27,9 +27,10 @@
   entry and requires a row in its =SAMPLES= table, or the prefix in
   =UNSAMPLED=; =fleet-balance= is in neither.
 
-  The open issue
-  =2026-11-27-the-fleet-balance-and-fleet-capacity-config-keys-cannot-be-written-under-the-fleet-array.org=
-  is about the keys' place in the schema, not this test.
+  Two more host entries are in neither table (2026-12-26): =active-proxy= and
+  =inbound_policy=. The test stops at the first entry it misses, in the order
+  of =KEY_SCOPES=, so it now names =active-proxy=. It passes this check only
+  when all three entries have a sample or a reason.
 
 * Expected
 
@@ -40,7 +41,18 @@
   =specs/Fleet-Balance/Balance-Model.md=), or lists it in =UNSAMPLED= with the
   reason no file can carry it.
 
-* Not fixed here
+* Evidence
 
-  The SAC-M14 round does not touch the key scopes or =[fleet-balance]=; its
-  owner adds the sample.
+  - The run quoted above, at =e51759d9ca9=.
+  - The two further entries: read at =agents= @ b2afeb3367, not run.
+    =KEY_SCOPES= in =crates/ah-config-types/src/key_scopes.rs=, compared with
+    =SAMPLES= and =UNSAMPLED= in =crates/ah-cli/src/config_commands.rs=.
+
+* Suggested direction
+
+  The owner of each host entry adds its sample.
+
+* Related
+
+  - [[file:2026-11-27-the-fleet-balance-and-fleet-capacity-config-keys-cannot-be-written-under-the-fleet-array.org]]:
+    about the keys' place in the schema, not this test.

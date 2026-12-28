@@ -13,6 +13,8 @@ use std::collections::{HashMap, HashSet};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
@@ -294,8 +296,10 @@ target_session_arg() {
 log_launcher_script() {
   local pane_cmd="$1"
   case "$pane_cmd" in
-    sh\ */ah-env-*.sh)
-      local script="${pane_cmd#sh }"
+    sh\ *ah-env-*)
+      # The script's path is quoted: read the line as the pane's shell does.
+      eval "set -- $pane_cmd"
+      local script="$2"
       if [[ -f "$script" ]]; then
         printf 'launcher-script: %s\n' "$script" >> "$agent_log"
         sed -n 's/^exec /launcher-exec: exec /p' "$script" >> "$agent_log"
@@ -359,6 +363,12 @@ case "$cmd" in
       printf 'capture-only: %s\n' "$pane_cmd" >> "$agent_log"
     else
       (
+        # The test notes this process's start time while it waits here, so
+        # its pid cannot name another process yet (`BackgroundAgentRecorder`).
+        tries=0
+        until [[ -e "$state/agent-recorded-$BASHPID" ]] || (( tries++ >= 500 )); do
+          sleep 0.02
+        done
         if [[ -n "$cwd" ]]; then
           cd "$cwd"
         fi
@@ -482,18 +492,76 @@ fn repo_init_tmux_socket_name(test_name: &str) -> String {
     format!("ah-repo-init-{sanitized}-{}", std::process::id())
 }
 
+/// Note `pid` and its start time, which together name one process, as the
+/// background agent to stop at cleanup.
+#[cfg(unix)]
+fn record_background_agent(state_dir: &Path, pid: i32) {
+    if let Some(start) = ah_proc_contain::walk::start_time(pid) {
+        std::fs::write(state_dir.join("agent-identity"), format!("{pid} {start}"))
+            .expect("record the background agent");
+    }
+}
+
+/// Records every agent the stand-in tmux starts. The stand-in writes the
+/// agent's pid and holds the agent until `agent-recorded-<pid>` exists.
+#[cfg(unix)]
+struct BackgroundAgentRecorder {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl BackgroundAgentRecorder {
+    fn start(state_dir: PathBuf) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            let mut recorded = None;
+            while !stopped.load(Ordering::Relaxed) {
+                let pid = std::fs::read_to_string(state_dir.join("last-agent-pid"))
+                    .ok()
+                    .and_then(|pid| pid.trim().parse::<i32>().ok());
+                if let Some(pid) = pid.filter(|pid| recorded != Some(*pid)) {
+                    record_background_agent(&state_dir, pid);
+                    std::fs::write(state_dir.join(format!("agent-recorded-{pid}")), "")
+                        .expect("release the background agent");
+                    recorded = Some(pid);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        Self {
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for BackgroundAgentRecorder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 #[cfg(unix)]
 struct RepoInitCleanupGuard {
     state_dir: PathBuf,
     tmux_socket: String,
+    recorder: Option<BackgroundAgentRecorder>,
 }
 
 #[cfg(unix)]
 impl RepoInitCleanupGuard {
     fn new(state_dir: PathBuf, tmux_socket: String) -> Self {
+        let recorder = BackgroundAgentRecorder::start(state_dir.clone());
         Self {
             state_dir,
             tmux_socket,
+            recorder: Some(recorder),
         }
     }
 }
@@ -501,6 +569,7 @@ impl RepoInitCleanupGuard {
 #[cfg(unix)]
 impl Drop for RepoInitCleanupGuard {
     fn drop(&mut self) {
+        drop(self.recorder.take());
         terminate_recorded_background_agent(&self.state_dir);
         reap_tmux_socket(&self.tmux_socket);
     }
@@ -508,53 +577,25 @@ impl Drop for RepoInitCleanupGuard {
 
 #[cfg(unix)]
 fn terminate_recorded_background_agent(state_dir: &Path) {
-    let pid_path = state_dir.join("last-agent-pid");
-    let Ok(raw_pid) = std::fs::read_to_string(&pid_path) else {
+    let Ok(identity) = std::fs::read_to_string(state_dir.join("agent-identity")) else {
         return;
     };
-    let Ok(pid) = raw_pid.trim().parse::<i32>() else {
+    let Some((Ok(pid), Ok(start))) = identity
+        .split_once(' ')
+        .map(|(pid, start)| (pid.parse::<i32>(), start.parse::<u64>()))
+    else {
         return;
     };
     if pid <= 1 || pid == std::process::id() as i32 {
         return;
     }
-
-    if !recorded_pid_belongs_to_state_with_retry(pid, state_dir, Duration::from_secs(1)) {
+    // A process that started at another time is not the agent: the agent has
+    // exited and its pid was given to another process.
+    if ah_proc_contain::walk::start_time(pid) != Some(start) {
         return;
     }
 
     terminate_process_tree(pid);
-}
-
-#[cfg(unix)]
-fn recorded_pid_belongs_to_state_with_retry(pid: i32, state_dir: &Path, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if recorded_pid_belongs_to_state(pid, state_dir) {
-            return true;
-        }
-        if !process_exists(pid) || Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-#[cfg(all(unix, target_os = "linux"))]
-fn recorded_pid_belongs_to_state(pid: i32, state_dir: &Path) -> bool {
-    let environ = PathBuf::from(format!("/proc/{pid}/environ"));
-    let Ok(bytes) = std::fs::read(environ) else {
-        return false;
-    };
-    let needle = state_dir.to_string_lossy();
-    bytes
-        .split(|byte| *byte == 0)
-        .any(|entry| String::from_utf8_lossy(entry).contains(needle.as_ref()))
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn recorded_pid_belongs_to_state(_pid: i32, _state_dir: &Path) -> bool {
-    true
 }
 
 #[cfg(unix)]
@@ -663,17 +704,6 @@ fn collect_descendants(root_pid: i32) -> Vec<i32> {
         }
     }
     out
-}
-
-#[cfg(unix)]
-fn process_exists(pid: i32) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
 }
 
 #[cfg(unix)]
@@ -1231,6 +1261,34 @@ fn repo_init_stalled_launch_retry_preserves_absolute_headroom() {
 }
 
 #[test]
+fn repo_init_cleanup_leaves_a_process_with_another_start_time_running() {
+    let state = TempDir::new().expect("temp fake tmux state");
+    let mut child = Command::new("sleep").arg("60").spawn().expect("start a process");
+    let pid = child.id() as i32;
+    let start = ah_proc_contain::walk::start_time(pid).expect("the process's start time");
+
+    // What is left of an agent whose pid now names another process, and of
+    // one whose start time was not recorded.
+    let mut stopped = Vec::new();
+    for identity in [format!("{pid} {}", start + 1), pid.to_string()] {
+        std::fs::write(state.path().join("agent-identity"), &identity).expect("write a record");
+        terminate_recorded_background_agent(state.path());
+        // A signalled process may take a moment to exit.
+        std::thread::sleep(Duration::from_millis(200));
+        if child.try_wait().expect("poll the process").is_some() {
+            stopped.push(identity);
+        }
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(
+        stopped.is_empty(),
+        "cleanup stopped process {pid}, started at {start}, for the records {stopped:?}"
+    );
+}
+
+#[test]
 fn repo_init_cleanup_reaps_recorded_background_agent() {
     let state = TempDir::new().expect("temp fake tmux state");
     let log_dir = persistent_log_dir("repo-init-cleanup-reaps-recorded-background-agent");
@@ -1252,8 +1310,7 @@ done
         .process_group(0);
     let mut child = command.spawn().expect("spawn background agent fixture");
     let pid = child.id() as i32;
-    std::fs::write(state.path().join("last-agent-pid"), pid.to_string())
-        .expect("write recorded pid");
+    record_background_agent(state.path(), pid);
 
     let spawn_deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < spawn_deadline {

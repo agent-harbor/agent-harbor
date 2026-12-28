@@ -1,0 +1,36 @@
+#+TITLE: The OSS hub test harness leaves the hub's XDG dirs at the user's own
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-24
+  :observed_in: =origin/agents= 884200ca6, by reading the code
+  :area: =crates/ah-cli/tests/common/oss_hub_harness.rs= (=Hub::start_with_env=), and every test that starts a hub through it
+  :END:
+
+* Observed
+
+  - =Hub::start_with_env= gives the hub its own =HOME= and =AH_HOME= (the
+    test's scratch directory), and points its daemon socket, PID file,
+    database and socket directory inside it.
+  - It sets no =XDG_CONFIG_HOME=, =XDG_STATE_HOME=, =XDG_DATA_HOME=,
+    =XDG_CACHE_HOME= or =XDG_RUNTIME_DIR=. A hub started from a shell that
+    exports them inherits the user's own. Configuration, the per-user log
+    directory (=$XDG_DATA_HOME/agent-harbor= on Linux) and runtime sockets
+    then resolve to the user's real directories, not the test's.
+  - Before it starts, nothing checks whether a daemon socket already
+    exists in the hub's home.
+  - =scratch_home.rs= (=isolate_home=) already sets the four XDG base
+    directories for an =ah= a test runs. The hub harness does not use it.
+
+* Expected
+
+  - Every hub the harness starts gets the XDG base directories, and a
+    runtime directory, inside its own scratch root.
+  - It refuses to start when a daemon socket is already there.
+
+* Notes
+
+  - =crates/ah-cli/tests/voice_board_vad_forward.rs= passes the five
+    variables through =extra_env= and makes the socket check itself
+    (=scratch_env=). A fix in the harness would let that go.

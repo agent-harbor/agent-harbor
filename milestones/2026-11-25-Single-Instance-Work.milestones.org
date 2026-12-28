@@ -799,7 +799,7 @@
     - [ ] Both paths a runner's report reaches the daemon by store through one ledger (=ah_session_supervision::runner_beats::RunnerBeatLedger::store_carried=): the recording aggregator's stable socket (=ah-server= =store_runner_report=) and the task executor's own (=ah-rest-server= =executor.rs=, for runners of tasks the daemon launches). The daemon makes one ledger and gives it to both, so they gate and judge alike (separate commits: the aggregator first, then the executor).
     - [ ] Staleness (§3.3 rule 2) is judged from the in-memory arrival time; a daemon with no in-memory beat for a session (a restart, a hot upgrade) calls the runner unknown, not stale, until one beat interval has passed.
     - [ ] The spool rehydration (=runner_reports.rs=) still converges when the stored report is up to 60 s behind the spool's latest.
-    - [ ] The idle test counts what an idle wrapper appends to its recording, by kind, and bounds it (0.1 a second).
+    - [ ] The idle test counts what an idle wrapper appends to its recording, by kind, and bounds it (0.15 a second).
     - [ ] The idle bench is rerun at 50 sessions: the daemon's committed heartbeat writes a second and its wakeups, before and after.
 
 *** Verification

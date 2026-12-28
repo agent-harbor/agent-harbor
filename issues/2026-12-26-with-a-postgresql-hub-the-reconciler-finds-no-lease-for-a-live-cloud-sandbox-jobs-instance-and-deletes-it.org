@@ -1,0 +1,55 @@
+#+TITLE: With a PostgreSQL hub the reconciler finds no lease for a live cloud sandbox job's instance and deletes it
+
+* Issue
+  :PROPERTIES:
+  :status: filed
+  :recorded: 2026-12-26
+  :observed_in: agent-harbor @ b2afeb3367ee
+  :area: crates/ah-cli/src/sandbox_jobs.rs, crates/ah-cli/src/daemon/runtime.rs, crates/ah-cli/src/agent/reconciler.rs
+  :kind: divergence
+  :severity: high
+  :source: found by reading during the work on the substrate fence of Agent Session Supervision, 2026-12-26
+  :END:
+
+* Observed
+
+  Found by reading, not reproduced. Code places are at the commit above.
+
+  With =AH_HUB_POSTGRES_URL= set, the =cloud-vm= substrate of the sandbox jobs and the lease reconciler use two databases:
+
+  - =cloud_vm_backend= (=crates/ah-cli/src/sandbox_jobs.rs:333-355=) opens =sqlite:= with =default_daemon_db_path()=, whatever the hub's database is. The lease of each job is recorded there.
+  - The daemon (=crates/ah-cli/src/daemon/runtime.rs:3339-3360=, step "cloud-lease reconciler startup pass") gives =spawn_reconciler= the pool of =hub_database.open()=, which is the PostgreSQL database.
+
+  The reconciler lists the instances by =ah-owner=, and a job's instance carries that tag. It finds no lease for it, so the instance goes to =handle_unknown= (=crates/ah-cli/src/agent/reconciler.rs:1729=). Whether the job is still running is asked only for a lease, so it is not asked here. The instance is quarantined with an alert, and deleted once it was seen in =quarantine_min_scans= scans (2) and is older than =quarantine_min_age= (3600 s, =AH_RECONCILE_QUARANTINE_MIN_AGE_SECS=), counted from the first scan that saw it (the limits: =reconciler.rs:233-234=). The reconciler runs every 60 s by default. A job without =ttlSeconds= may run for 6 hours (=default_ttl_seconds=), so a job that runs for more than about an hour loses its instance.
+
+  The other half: a lease that a job leaves open with =desired=terminated=, because its instance was not confirmed gone, is in the SQLite database. No reconciler reads it, so it stays open.
+
+* Expected
+
+  =specs/REST-Service/Direct-Sandbox-Launch.md=, § "The =cloud-vm= substrate", "Reconcile (R5)":
+
+  #+begin_quote
+  a sandbox-job lease is *live* exactly while its job is non-terminal in the
+  ledger.
+  #+end_quote
+
+  The same list quarantines an instance only when it has "*no lease* (the lease database was lost or restored)". A running job's instance has a lease, so it is not to be quarantined or deleted, on either hub database.
+
+  The module documentation of =crates/ah-cli/src/daemon/hub_database.rs= says that every store the daemon opens on its own database goes through =HubDatabase::open=.
+
+* Evidence
+
+  Read at the commit above: the functions named under Observed, =ReconcileConfig::new= (the two quarantine limits), =SandboxJobConfig::new= (the default lifetime) and =SandboxJobLiveness= in =crates/ah-cli/src/sandbox_jobs_cloud_vm.rs= (it answers for leases only). Nothing was run. A hub on SQLite is not affected: both sides open the same file.
+
+* Suggested direction
+
+  Let the backend use the hub's database: hand the =HubDatabase= that the daemon has resolved to =open_daemon_manager= and =cloud_vm_backend=. To check with it: that every statement the backend uses runs on PostgreSQL, and what happens to leases that are already in the SQLite file.
+
+* Related
+
+  - Owner: milestone FHA-M8 of =milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org=, by row 5 of the table of the remaining =daemon.sqlite= uses in FHA-M4: the leases of cloud VMs move to the hub's database. Row 7 keeps the local sandbox jobs local; the lease of a =cloud-vm= job falls under row 5.
+  - =issues/2026-12-01-hub-ha-g6-the-server-keeps-state-in-local-files-in-postgresql-mode.org= lists other state that stays local; it does not name these leases.
+
+* Confirmation
+
+  A test with a single-owner PostgreSQL hub database: start a =cloud-vm= job on a simulated cloud through =open_daemon_manager=, set the minimum quarantine age to 0, and run two passes of the reconciler as the daemon builds it. The defect is shown when the job is still running and its instance was deleted as an unknown one.

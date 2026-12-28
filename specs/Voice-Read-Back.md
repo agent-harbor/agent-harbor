@@ -263,7 +263,8 @@ _Proposed, 2026-12-10, revised 2026-12-12 (security fix); awaiting operator appr
 
 While a read-back is pending, an utterance is parsed as an answer, not as new content:
 
-- OK, or a configured synonym ("yes", "correct", "go ahead"): commit.
+- OK, or a configured synonym ("yes", "correct", "go ahead", "confirm"): commit.
+  _Approved 2026-12-27 by the principles council ("confirm" as a confirm word)._
 - A replacement: "not X, Y"; "change X to Y"; "it's Y" for the last marked word.
 - A spelling: "spell it: B M two five".
 - An item operation (feedback): "drop the second one", "the last one is about line 140".
@@ -372,7 +373,7 @@ The bars a build must meet before it ships, as starting points that evidence may
 ```toml
 [voice.readback]
 spoken = "auto"                # "auto" (spoken when no screen) | "always" | "never"
-confirm_words = ["ok", "yes", "correct", "go ahead"]   # answers to a pending read-back
+confirm_words = ["ok", "yes", "correct", "go ahead", "confirm"]   # answers to a pending read-back
 low_confidence_asks = true
 end_silence_ms = 1500          # calls and short inputs only (VUC-R2); no silence ends a dictation
 end_commands = ["go", "go ahead", "done", "that's it"]
@@ -383,6 +384,10 @@ end_command_hold_ms = 1200     # VUC-R6 (an Apple M1 Pro laptop, synthetic speec
 auto_submit = false            # dictation: false waits for OK on the read-back, true goes ahead at once
 override_phrases = true        # whether "go ahead right away" / "ask for confirmation before sending" may override auto_submit
 ```
+
+"confirm" in `confirm_words`: a verdict read-back asks "Confirm, change, or discard?", so the
+word it asks for is an answer.
+_Approved 2026-12-27 by the principles council ("confirm" as a confirm word)._
 
 ## Acceptance Gates
 

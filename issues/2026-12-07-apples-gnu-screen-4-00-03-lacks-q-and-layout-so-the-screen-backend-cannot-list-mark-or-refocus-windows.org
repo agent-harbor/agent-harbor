@@ -78,5 +78,3 @@
     (Verification, macOS 26.5 run)
   - =specs/Terminal-Multiplexers/GNU-Screen.md= § Detection and Version
     Compatibility, § Cross-Platform Notes
-  - =issues/2026-12-04-ah-health-recommends-zellij-0-43-1-or-older-though-the-minimum-is-now-0-44.org=
-    (the same kind of gap for zellij)

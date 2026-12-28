@@ -1205,7 +1205,8 @@ record is the next-request convergence outcome. A turn the ledger cannot record
 is not delivered. The response carries `x-agent-harbor-synthesized`, and no
 synthesized turn is reported as provider output, as an LLM API call, or as model
 tool use. The ledger holds only what Agent Harbor wrote, never request content,
-so it is kept under every session trust class.
+so it is kept under every session trust class. (☐ Planned: under a
+`third_party_no_store` grant, an [injected note](#injected-notes) is recorded without its bytes.)
 
 ### Journal-feed turns (Manager proxy-fed baseline)
 
@@ -1661,7 +1662,11 @@ non-goal.
   back exactly what the provider sent, and the trusted capture stores those
   bytes as received. The record holds the note as delivered, including the
   event text it quotes from the session's own queue; like the rest of the ledger it
-  holds no request or response content. A note the ledger cannot record is not
+  holds no request or response content. ☐ Under a `third_party_no_store` grant the
+  record keeps the ids, the kinds, the offset and the SHA-256 of the inserted bytes, and
+  not the bytes themselves; the trusted capture is refused under such a grant anyway,
+  so nothing restores the provider's bytes from them. After a restart the proxy no longer
+  folds or carries such a note. _Design choice, 2026-12-27._ A note the ledger cannot record is not
   delivered. A proxy path that holds the whole response (the managed proxy)
   checks that the noted body is still one its agent can read **before** it
   claims the note's events and records the note, so a body that would fail

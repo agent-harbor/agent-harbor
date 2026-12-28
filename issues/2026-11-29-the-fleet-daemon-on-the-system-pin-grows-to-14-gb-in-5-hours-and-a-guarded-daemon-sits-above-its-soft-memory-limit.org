@@ -1,0 +1,188 @@
+#+TITLE: The fleet daemon on the system pin grows to 14 GB in 5 hours on a high-memory fleet server, and a workstation's guarded daemon crosses its soft memory limit every 8 to 10 minutes with a flat footprint
+
+* Issue
+  :PROPERTIES:
+  :status: open (fix is a pin: 25.3 and its infra PR, see Finding 1)
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 0949f7841e (origin/agents); daemons measured: the system-pin fleet-server (a high-memory fleet server, CI hosts 1 to 4), agent-harbor-cli 0.6.17 (a laptop, and a home workstation before 09:37Z), a guarded build on that workstation since 09:37Z
+  :area: crates/ah-memory-guard, crates/ah-rest-server/src/cache_warmth.rs, specs/Process-Memory-Bounds.md, infra pin of the system fleet-server
+  :kind: defect (Finding 1), design (Finding 2)
+  :severity: high (Finding 1), medium (Finding 2)
+  :source: read-only measurements by a fleet manager on 2026-11-29 13:30Z, requested by the fleet's upgrade manager after a promotions report of a 15.7 GB daemon on the workstation
+  :END:
+
+* Observed
+
+  Nothing was restarted or signalled; every number is =ps=, =/proc/<pid>/status= or
+  =daemon.log= at 2026-11-29 13:30Z.
+
+  | host                     | daemon build                            | uptime | RSS     | peak (VmHWM) | memory guard in daemon.log               |
+  |--------------------------+-----------------------------------------+--------+---------+--------------+------------------------------------------|
+  | workstation (old daemon) | nix-profile 0.6.17                      | 3d21h  | 15.7 GB | not read     | none (the process was gone by 13:25Z)    |
+  | workstation (now)        | guarded build                           | 3.8 h  | 3.9 GB  | 4.8 GB       | started 09:37:15Z, cap 5 GiB, soft 4 GiB |
+  | high-memory server       | system-pin fleet-server                 | 5.1 h  | 14.0 GB | 15.8 GB      | none                                     |
+  | laptop                   | agent-harbor-cli 0.6.17, =server start= | 3.3 d  | 3.6 GB  | 5.2 GB       | none                                     |
+  | CI host 4                | system-pin fleet-server                 | 5.2 h  | 1.9 GB  | not read     | not read                                 |
+  | CI host 1                | system-pin fleet-server                 | 6 min  | 0.9 GB  | not read     | not read                                 |
+  | CI host 2                | system-pin fleet-server                 | 6 min  | 3.6 GB  | not read     | not read                                 |
+  | CI host 3                | system-pin fleet-server                 | 5 min  | 2.7 GB  | not read     | not read                                 |
+
+  *Finding 1: the system-pin fleet-server leaks about 2.7 GB per hour.*
+  The high-memory server's daemon reached 14.0 GB (peak 15.8 GB) in 5.1 hours: 14.0 GB
+  less a start-up baseline of 2.6 to 3.6 GB (CI hosts 2 and 3 right after a
+  start), over 5.1 hours, is about 2.2 to 2.7 GB per hour. Its log has no
+  "memory guard started" line, so nothing caps it. The same build
+  runs the daemon on CI hosts 1 to 4; CI host 4's is at 1.9 GB after
+  5.2 hours only because that host runs few sessions. The build lacks the
+  three fixes of the leak found on CI host 1 earlier in this campaign:
+  =bc62c9d533= (the cache_warmth single-flight, the root cause), MEM5
+  (=9d81e39cf4b=, the in-process guard on the daemon) and MEM6
+  (=b392d95da0e=, the footprint measure and the unit limit). The 15.7 GB
+  workstation daemon was the same family: an old build with no guard. A restart
+  frees the memory and the growth starts again.
+
+  *Finding 2 (separate): the soft limit on the workstation sits below the daemon's
+  working set.* The guarded daemon on the workstation (cap 5368709100 bytes, soft
+  4294967280) crossed its soft limit 22 times in 6 hours (09:42Z to 13:21Z
+  alone: every 8 to 10 minutes) and logged "the process crossed its soft
+  memory limit; shedding caches" with a footprint of 4.31 to 4.53 GB each
+  time. The footprint stays at about 4.4 GB over 3 hours: it does not grow
+  and shedding does not bring it below the soft limit. So the daemon is not
+  leaking there; its baseline is above the soft limit and 0.2 GB under the
+  cap (peak 4.8 GB of 5 GiB), and the guard's shed-and-warn cycle runs for
+  nothing. One unmeasured candidate for the baseline: =lifecycle_sync= on
+  that host logged "resuming the session-list resync where it stopped
+  server=<a macOS fleet host> read=18110 sessions=18092".
+
+* Expected
+
+  1. No daemon on a fleet host runs without the guard, and none grows without
+     bound (=PMB-AREQ1= to =PMB-AREQ4= in =specs/Process-Memory-Bounds.md=).
+  2. The soft limit is above the daemon's steady working set on the busiest
+     host, so the shed-and-warn cycle fires on growth only; the cap leaves
+     room for that working set plus the growth limit.
+
+* Evidence
+
+  The readings are in the table and the two findings under "Observed", each with
+  its source (=ps=, =/proc/<pid>/status= or =daemon.log=). Later readings are in
+  the two addenda.
+
+* Related
+
+  - =specs/Process-Memory-Bounds.md=
+
+* Fix
+
+  1. *Finding 1, causes now known (the fleet's upgrade manager, 2026-12-02/03):* the earlier
+     reading ("the pin with =bc62c9d533= + MEM5/6/8 is the fix") is superseded.
+     (a) The per-event =spawn_update= storm: fixed by RA-M1a =fe5e577700=
+     (in pin 25.4's base =6077dc1a1cbd=). (b) A redundancy audit's find:
+     =session_index='s =IndexAccumulator= pushes an entry per event past its
+     16 MB text cap, so one giant finished recording (11.6 GB, on CI host 4)
+     loops every daemon that indexes it; the fix is on branch
+     =session-index-bounded-rebuild=, and the stopgap is giant finished
+     recordings parked under =~/.local/share/agent-harbor/recordings-parked/=.
+     =bc62c9d533= + MEM5/6/8 remain correct bounds (the guard and the
+     cache_warmth single-flight) but do not remove these two causes. Until (a)
+     is deployed and (b) lands, a restarted daemon regrows.
+  2. *Finding 2:* measure the daemon's heap on the workstation (what the 4.4 GB is;
+     start with the session-list resync of the macOS host's 18,000 sessions),
+     then either shrink the baseline or raise the soft limit to the measured
+     working set plus headroom. Not decided here.
+
+* Observation (how to check it is fixed)
+
+  =ps -o rss,etimes= of each fleet host's daemon after 6 hours under the usual
+  load stays under the cap, every daemon's log has a "memory guard started"
+  line, and the workstation's daemon logs no "crossed its soft memory limit" while
+  its footprint is flat.
+
+* Addendum 2026-12-01: two more data points (from the fleet's managers) and the wrapper
+
+  *Finding 1, more data:* CI host 1's system-pin daemon is at
+  10.3 GB RSS after 10 h 24 min. Its fix (=bc62c9d533= + MEM5, MEM6, MEM8, all in 25.3)
+  cannot roll to the system-pin hosts until the session-archive work's SDS30 first deliverable
+  lands (Linux release builds encrypt =daemon.sqlite= at start; no implicit conversion).
+
+  *Finding 3: one =ah claude= wrapper holds 5.5 GB after 15 h.* Read-only
+  (=/proc/<pid>=, CI host 1, 2026-12-01 01:00Z), one fleet session,
+  =agent-harbor-cli-0.6.17=, up 15.2 h:
+  - RSS 5.49 GB, peak 7.32 GB; =RssAnon= 5.46 GB, =RssFile= 29 MB: all heap, no file mapping.
+  - 62 resident glibc arena heaps of exactly 64 MiB each (about 4 GB of the 5.5 GB):
+    the memory is spread over per-thread arenas, not one large allocation. 56 threads
+    (8 =sqlx-sqlite-wor=, 3 =ah-main=, =ah-worker-*=); it holds =daemon.sqlite= (+wal/shm)
+    open through the =sqlx= pool.
+  - Its Claude transcript is only 19 MB, so it is not a transcript-sized cache.
+  - No =AH_MEMORY_CAP*= in its environment and no guard line in its logs: it has no cap.
+  - The other wrappers on that host are at 0.45 to 0.69 GB after 10 to 15 h, so this
+    is one session's outlier, not the wrapper baseline. Not measured: what the
+    heap holds (needs a heap profile; the process was not touched).
+
+  Does 25.3 fix it? Unknown, said plainly. What is in =origin/agents= (0949f7841e,
+  re-read 2026-12-01): =8fee636c8b= bounds the /daemon's/ malloc arenas
+  (=crates/ah-rest-server/src/allocator.rs=, =mallopt=), and =ah-memory-guard= calls
+  =malloc_trim(0)= when it sheds, but there is no =mallopt= / =M_ARENA_MAX= in the
+  wrapper's startup, so a wrapper without the guard's shed (the 0.6.17 build has
+  none) keeps every arena it grew. A wrapper with the guard would shed and trim at
+  its soft limit; whether the arena count itself is bounded in a wrapper is not
+  verified. To decide: run a 25.3 wrapper on a heavy session for 15 h, or start one
+  with =MALLOC_ARENA_MAX=2= and compare its RSS.
+
+* Addendum 2026-12-25: a guarded fleet daemon hit its cap 199 times in five days, then stopped growing on the same build
+
+  Read-only, from a fleet session on a busy Linux fleet host. Nothing was
+  restarted or signalled. The numbers come from =ps=, =/proc/<pid>/status=,
+  =ss -xp= and =~/.local/share/agent-harbor/daemon.log= with its four rotations,
+  which cover 2026-12-19T09:56Z to 2026-12-25T18:46Z.
+
+  *2026-12-18 23:32Z: 4.4 GB with 63 clients.* The process was
+  =agent-harbor-fleet-server= (reports =0.6.25-dev=), run as
+  =ah daemon serve --daemon-child=. An =ah claude= wrapper had spawned it
+  19 minutes earlier. RSS was 4.40 GB, peak (=VmHWM=) 4.67 GB, with 63
+  unix-socket connections. Its log showed slow =UPDATE
+  agent_session_events= statements and "control socket write failed: Broken
+  pipe". The host was short of memory (about 9 GB free, three panics that
+  day), but the fleet's manager judged a restart worse, because 63 sessions
+  use the daemon. The log rotations no longer reach that process. Every
+  daemon start they do record (229 =daemon_started= lines) is one
+  =agent-harbor-cli-0.6.25= build, a different one from that process's, so it
+  had been replaced by 09:56Z.
+
+  *2026-12-19 to 2026-12-23: the guard caught it, again and again.* That
+  0.6.25 build has the guard (Finding 1's missing piece), with a 6 GiB cap and
+  a 4.8 GiB soft limit (=cap_bytes=6442450944 soft_limit_bytes=5153960720=;
+  five starts used 8 GiB / 6.4 GiB).
+
+  | day (UTC)  | guard starts | soft-limit crossings | stopped over cap | stopped over growth limit |
+  |------------+--------------+----------------------+------------------+---------------------------|
+  | 2026-12-19 |           40 |                   32 |               32 |                         0 |
+  | 2026-12-20 |           72 |                   63 |               61 |                         1 |
+  | 2026-12-21 |           34 |                   33 |               31 |                         3 |
+  | 2026-12-22 |           57 |                   47 |               47 |                         0 |
+  | 2026-12-23 |           28 |                   28 |               28 |                         0 |
+
+  The 2026-12-19 log starts at 09:56Z, so that day is incomplete. Each cycle
+  went the same way: "crossed its soft memory limit; shedding caches"
+  (footprint 5.15 to 5.73 GB, median 5.22 GB), then "over its memory cap
+  after shedding; stopping it cleanly (SIGTERM)", then a relaunch. Shedding
+  never brought the footprint back under the soft limit, so the daemon
+  reached its cap from a fresh start, typically every 15 to 30 minutes
+  (median 23, minimum 13). The guard kept the host up but cost the sessions a
+  daemon restart each time. The last cap stop was 2026-12-23T08:38:35Z.
+
+  *Since 2026-12-23 08:38Z: flat, on the same build.* The daemon that started
+  then ran until 2026-12-24 13:29Z without crossing its soft limit. A second
+  daemon ran for one minute, and the current one started at 13:31Z: the same
+  build with the same guard. After 29.3 h it has 61 clients, RSS 1.04 GB
+  (=RssAnon= 0.99 GB), peak 1.80 GB and 104 threads, and its log has no
+  soft-limit crossing. No build change explains why the growth stopped. What
+  changed on 2026-12-23 (the load, or a recording the daemon stopped
+  indexing) is unknown and was not measured.
+
+  *What this adds to Finding 1:* a guarded daemon that grows to its cap is
+  stopped and relaunched, so on a busy host the guard bounds the host's memory
+  but not the daemon's. With 60 or more sessions on that host the growth came
+  back within the hour of each restart, for five days. The 6-hour observation
+  above now holds there, but the growth went away without a fix. The trigger
+  is unknown, so it could return.

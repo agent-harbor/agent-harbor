@@ -1383,6 +1383,14 @@ jobs:
       - name: Run sandboxed session suites
         run: just test-sandboxed-session-suites-linux --locked --retries 0
 
+      # Request capture from inside the default sandbox (a real `ah claude`
+      # launch with a stand-in agent and provider). The launch asks the systemd
+      # user manager for its scope, which only this job's guest has, and the test
+      # fails, never skips, without it. The recipe above selects only `ah-cli`
+      # tests, so this one has a recipe of its own.
+      - name: Run sandboxed request capture test
+        run: just test-sandboxed-capture-linux --locked --retries 0
+
       # `ah-delegated-agent-session`'s native sandbox tests. They were in the
       # unit shard, where `provision` succeeds and the first `run` fails with
       # "Failed to establish the sandbox's private mount tree: Failed to mount
@@ -1427,6 +1435,7 @@ jobs:
           name: sandbox-isolation-logs
           path: |
             target/test-logs/
+            crates/ah-command-trace-e2e-tests/target/test-logs/
             target/ah-w6f/
             target/ah-report/
             target/sandbox-core-tests/

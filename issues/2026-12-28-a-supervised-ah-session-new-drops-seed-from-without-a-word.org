@@ -1,0 +1,32 @@
+#+TITLE: A supervised ah session new drops --seed-from without a word
+
+* Issue
+  :PROPERTIES:
+  :status: open (from reading the code)
+  :recorded: 2026-12-28
+  :observed_in: the code named below, read at 8ef846ef5e
+  :area: crates/ah-cli/src/supervised_cli_launch.rs (uncarried_option, the request it builds), crates/ah-cli/src/session_cmd.rs (=ah session new=)
+  :spec: specs/Agent-Session-Supervision.md (§3.2, "Conflicting requests"); specs/CLI/session.md (=--seed-from=)
+  :severity: medium (the new session starts without the context it was asked to start from)
+  :END:
+
+* Observed
+
+  =ah session new --seed-from <id>= builds an =AgentLaunch= with =seed_from=
+  set. When the launch is supervised (=--supervised=, or =supervision.launch =
+  true=), =AgentLaunch::run= hands it to =supervised_cli_launch::run=, whose
+  request carries no seed. =uncarried_option= compares only
+  =CommonAgentFlags= with their defaults, and =seed_from= is not one of them,
+  so the launch is not refused: the daemon starts a session without the seed,
+  and nothing says so.
+
+* Expected
+
+  Either the request carries the seed, or =--seed-from= on a supervised launch
+  is refused before anything starts, naming the option, as every other option
+  that cannot be carried is.
+
+* Test
+
+  A unit test: a supervised launch with =seed_from= set ends in that refusal
+  (or, once carried, the request names the seed); one without it is routed.

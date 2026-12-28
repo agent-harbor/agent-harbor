@@ -16,17 +16,19 @@ import {
   createBrowserAnsweredCallServices,
   type AnsweredCallServices,
 } from '../../lib/voice/calls/answered';
-import type { Accessor } from 'solid-js';
 
 import { createBrowserCallsServices } from '../../lib/voice/calls/api-services';
-import { startBrowserRingAlert } from '../../lib/voice/calls/ring-alert-browser';
-import type { CallsServices, Ring } from '../../lib/voice/calls/rings';
+import {
+  startBrowserRingAlert,
+  type RingAlertStart,
+} from '../../lib/voice/calls/ring-alert-browser';
+import type { CallsServices } from '../../lib/voice/calls/rings';
 
 /** This tab's ring and answered-call services, as `AppShellView` takes them. */
 export function createLiveCallsServices(): {
   calls: CallsServices;
   answeredCalls: AnsweredCallServices;
-  ringAlert: (rings: Accessor<Ring[]>) => void;
+  ringAlert: RingAlertStart;
 } {
   const calls = createBrowserCallsServices(apiClient);
   return {

@@ -5,10 +5,11 @@
 # specs/Packaging.md, "Public Release Channels"; PKG-AREQ1): downloads the
 # tarballs the release published to downloads.agent-harbor.com, hashes them,
 # opens a pull request in agent-harbor/nixpkgs (base branch `agent-harbor`)
-# that updates `version` and the two hashes, waits for its checks and merges
-# it. The work is scripts/publish-nixpkgs-package-bump.sh, which is idempotent:
-# for a version the package already serves it reports `already <version>` and
-# opens nothing.
+# that updates `version` and the two hashes, waits for its checks, merges it,
+# starts the fork's channel sync and waits until every channel branch serves the
+# package. The work is scripts/publish-nixpkgs-package-bump.sh, which is
+# idempotent: for a version the package already has it opens nothing, and starts
+# a sync only when a channel branch does not serve it.
 #
 # One definition serves
 #   - release.yml, as a job after `publish` (workflow_call, with
@@ -22,8 +23,11 @@
 #
 # Token: the CI Token Provider GitHub App, narrowed to the one repository and
 # to the two permissions the script uses. `contents: write` creates the bump
-# branch, commits the file and merges; `pull_requests: write` opens the pull
-# request (https://docs.github.com/en/rest/pulls/pulls#create-a-pull-request,
+# branch, commits the file, merges, and starts the fork's sync with a
+# repository_dispatch event, which needs no `actions: write`
+# (https://docs.github.com/en/rest/repos/repos#create-a-repository-dispatch-event);
+# `pull_requests: write` opens the pull request
+# (https://docs.github.com/en/rest/pulls/pulls#create-a-pull-request,
 # https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request). The job's
 # own GITHUB_TOKEN stays read-only: it cannot write to another repository.
 # Inputs of create-github-app-token:
@@ -41,11 +45,11 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag already published to downloads.agent-harbor.com (for example v0.6.17). A version the package already serves is a no-op.'
+        description: 'Release tag already published to downloads.agent-harbor.com (for example v0.6.17). For a version the package already serves it only checks the channel branches, and starts a sync of the fork when one is behind.'
         required: true
         type: string
       access_check:
-        description: 'Only prove the token can do what a bump needs (read the package and the checks, create and delete a throwaway branch in the fork); no pull request, nothing outlives the run. The tag is then not used.'
+        description: 'Only prove the token can do what a bump needs (read the package and the checks, create and delete a throwaway branch in the fork); no pull request, no sync, nothing outlives the run. The tag is then not used.'
         type: boolean
         default: false
 
@@ -58,9 +62,10 @@ jobs:
     # Policy switch (ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode
     # switch"). The job needs only curl, gh, gzip and coreutils.
     runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
-    # The script waits up to 25 minutes for the pull request's checks; this is
-    # the backstop above that and the downloads.
-    timeout-minutes: 40
+    # The script waits up to 25 minutes for the pull request's checks and up to
+    # 25 for the channel branches; this is the backstop above both and the
+    # downloads.
+    timeout-minutes: 60
     # The job token only reads this repository. Writing to the fork is done with
     # the App token below.
     permissions:
@@ -99,6 +104,7 @@ jobs:
           BUMP_ACCESS_CHECK: ${{ inputs.access_check }}
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           BUMP_CHECKS_TIMEOUT: '1500'
+          BUMP_SYNC_TIMEOUT: '1500'
         run: |
           if [[ ! "${BUMP_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::tag must look like v1.2.3, got '${BUMP_TAG}'"

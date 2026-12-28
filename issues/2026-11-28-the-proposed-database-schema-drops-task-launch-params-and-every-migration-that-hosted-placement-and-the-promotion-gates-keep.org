@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: open (decided 2026-12-27: the document describes the built schema; its table sections are still to be compared with the migrations)
   :recorded: 2026-11-28
   :observed_in: agent-harbor @ 63b049eee
   :area: specs/Proposed-Database-Schema.md, specs/Hosted-Tenant-Isolation.md, specs/Database-Promotion-Gates.md, specs/Superseded-Models.md

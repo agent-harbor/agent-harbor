@@ -1,0 +1,68 @@
+#+TITLE: The launch options dialog's environment choices never reach the task request
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-26
+  :observed_in: agent-harbor @ 45edf6e70f
+  :area: webui/shared/src/components/task-feed/draft/LaunchOptionsModal.tsx, webui/app/src/contexts/DraftContext.tsx, webui/app/src/pages/home/home-page-vm.ts, crates/ah-rest-server/src/models.rs
+  :kind: divergence
+  :severity: medium
+  :source: reading of the web and desktop app's task launch path, 2026-12-26
+  :END:
+
+* Observed
+
+  Read at 45edf6e70f; nothing was run, so this is a finding by reading:
+
+  1. The launch options dialog (=LaunchOptionsModal.tsx=) offers "Working
+     Copy Mode" (Isolated Copy or In-Place), "Sandbox Profile", "FS
+     Snapshots" and "Interactive Mode", with the defaults =copy=, =docker=,
+     on and on (=DEFAULT_OPTIONS=), among other choices such as a desktop.
+  2. On the draft card, its "Apply" hands the options to
+     =applyLaunchOptions= in =DraftContext.tsx=. That passes them to
+     =stashLaunchOptions=, which keeps only the extensions, the account
+     choices and the fleet choices, and then submits. The draft card's
+     Schedule button (=scheduleLaunch=) keeps the same three. The home
+     page's copy of the dialog (=home-page-vm.ts=) also uses its Send to
+     choices, but builds its request, scheduled or not, from the same three.
+  3. No code in =webui/= or =electron-app/= outside the dialog reads
+     =workingCopyMode=, =sandboxProfile=, =fsSnapshots= or
+     =interactiveMode= from the dialog's options. The task request the app
+     sends names no working copy mode.
+  4. For a task that names a repository and runs on this server, the server
+     then fills in =isolated= (=DatabaseSessionStore=, =models.rs=),
+     whatever the person picked. A task with no repository runs in place in
+     a scratch workspace, and a task placed on a hosted executor defaults to
+     in place.
+
+* Expected
+
+  Not specified. Proposed: a choice the dialog offers is either sent with
+  the task or not offered. Picking "In-Place" runs the task in place; the
+  other three choices take effect too, or the dialog does not show them.
+
+* Evidence
+
+  Inferred by reading, at 45edf6e70f, the files named in =:area:=, the
+  request builder =buildDraftTaskRequest= in
+  =webui/shared/src/components/task-feed/draft/draftCardUtils.ts=, and the
+  scratch-workspace and hosted-executor cases in
+  =crates/ah-rest-server/src/handlers/tasks.rs=; and by a search of =webui/=
+  and =electron-app/= for every reader of the four option names. No launch
+  was watched.
+
+  The VS Code entry builds its own request (=draft-card-vm.ts=) and sends
+  =in_place= unless its launch defaults say otherwise. It is not affected.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not demonstrated yet. Pick "In-Place" in the launch options dialog, launch
+  a task on a repository, and read the request the app sends: it would carry
+  no =working_copy_mode=, and the session's workspace would be an isolated
+  copy. A web UI test that applies the dialog with "In-Place" and asserts on
+  the =CreateTaskRequest= would show it, and would fail today.

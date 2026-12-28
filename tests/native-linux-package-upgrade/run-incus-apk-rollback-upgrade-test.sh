@@ -11,7 +11,7 @@ GUEST_DRIVER="$SCRIPT_DIR/guest-apk-rollback-upgrade-driver.sh"
 
 VERSION_N=${AH_INCUS_APK_ROLLBACK_UPGRADE_VERSION_N:-${AH_APK_ROLLBACK_UPGRADE_VERSION_N:-0.0.100}}
 VERSION_N_PLUS_ONE=${AH_INCUS_APK_ROLLBACK_UPGRADE_VERSION_N_PLUS_ONE:-${AH_APK_ROLLBACK_UPGRADE_VERSION_N_PLUS_ONE:-0.0.101}}
-FAULT_MODE=${AH_INCUS_APK_ROLLBACK_UPGRADE_FAULT_MODE:-${AH_APK_ROLLBACK_UPGRADE_FAULT_MODE:-stale-runner-live-reference}}
+FAULT_MODE=${AH_INCUS_APK_ROLLBACK_UPGRADE_FAULT_MODE:-${AH_APK_ROLLBACK_UPGRADE_FAULT_MODE:-unsupported-runner-protocol}}
 DEFAULT_EVIDENCE_NAMESPACE=incus-native-linux-apk-rollback-upgrade
 EVIDENCE_NAMESPACE=${AH_INCUS_APK_ROLLBACK_UPGRADE_EVIDENCE_NAMESPACE:-$DEFAULT_EVIDENCE_NAMESPACE}
 
@@ -37,6 +37,7 @@ PACKAGES_TAR="$EVIDENCE_DIR/packages.tar"
 BASE_ENV_FILE="${AH_INCUS_APK_ROLLBACK_BASE_ENV_FILE:-${AH_INCUS_APK_BASE_ENV_FILE:-}}"
 BASE_ENV_SOURCE=external
 PREPARED_BASE_CREATED=0
+CREATED_CLONE=0
 
 INCUS_PROJECT=""
 BASE_INSTANCE=""
@@ -80,7 +81,7 @@ print_log_summary() {
 
 proof_label() {
   case "$FAULT_MODE" in
-  stale-runner-live-reference)
+  unsupported-runner-protocol)
     printf 'incus_native_linux_apk_rollback_upgrade_preserves_old_generation\n'
     ;;
   after-successor-before-publication)
@@ -339,14 +340,14 @@ delete_network_with_evidence() {
       deleted=true
     fi
   else
-    incus_cmd network list --format=json >"$out_dir/$key-before-delete-network-list.stdout.log" 2>"$out_dir/$key-before-delete-network-list.stderr.log" || true
+    incus_cmd network show "$network_name" >"$out_dir/$key-before-delete-network.stdout.log" 2>"$out_dir/$key-before-delete-network.stderr.log" || true
   fi
 
   if network_exists "$network_name"; then
     exists_after=true
     incus_cmd network show "$network_name" >"$out_dir/$key-after-delete-network.stdout.log" 2>"$out_dir/$key-after-delete-network.stderr.log" || true
   else
-    incus_cmd network list --format=json >"$out_dir/$key-after-delete-network-list.stdout.log" 2>"$out_dir/$key-after-delete-network-list.stderr.log" || true
+    incus_cmd network show "$network_name" >"$out_dir/$key-after-delete-network.stdout.log" 2>"$out_dir/$key-after-delete-network.stderr.log" || true
   fi
 
   python3 - "$out_dir/$key-network-cleanup.json" "$network_name" "$existed_before" "$deleted" "$exists_after" <<'PY'
@@ -415,8 +416,8 @@ pull_guest_evidence() {
 capture_failure_evidence() {
   mkdir -p "$INCUS_DIR/failure"
   if [ -n "$INCUS_PROJECT" ]; then
-    incus_cmd list --format=json >"$INCUS_DIR/failure/incus-list.stdout.log" 2>"$INCUS_DIR/failure/incus-list.stderr.log" || true
-    if [ -n "$CLONE_INSTANCE" ] && instance_exists "$CLONE_INSTANCE"; then
+    incus_cmd list "$CLONE_INSTANCE" --format=json >"$INCUS_DIR/failure/incus-list.stdout.log" 2>"$INCUS_DIR/failure/incus-list.stderr.log" || true
+    if [ "$CREATED_CLONE" -eq 1 ] && instance_exists "$CLONE_INSTANCE"; then
       incus_cmd config show "$CLONE_INSTANCE" >"$INCUS_DIR/failure/clone-config.stdout.log" 2>"$INCUS_DIR/failure/clone-config.stderr.log" || true
       incus_cmd info "$CLONE_INSTANCE" --show-log >"$INCUS_DIR/failure/clone-info.stdout.log" 2>"$INCUS_DIR/failure/clone-info.stderr.log" || true
       pull_guest_evidence failure || true
@@ -426,7 +427,7 @@ capture_failure_evidence() {
 
 cleanup_on_exit() {
   if [ -n "$INCUS_PROJECT" ]; then
-    if [ -n "$CLONE_INSTANCE" ] && instance_exists "$CLONE_INSTANCE"; then
+    if [ "$CREATED_CLONE" -eq 1 ] && instance_exists "$CLONE_INSTANCE"; then
       if [ "${AH_INCUS_APK_ROLLBACK_KEEP_FAILED_CLONE:-${AH_INCUS_APK_KEEP_FAILED_CLONE:-}}" = "1" ]; then
         python3 - "$INCUS_DIR/failure/clone-quarantine.json" "$CLONE_INSTANCE" "$BASE_ARTIFACT_ID" <<'PY' || true
 import datetime as dt
@@ -576,12 +577,16 @@ real_nfpm_packages_built = (
     and f"agent-harbor-fs_{version_n_plus_one}" in packages_txt
     and f"agent-harbor_{version_n_plus_one}" in packages_txt
 )
-fault_mode_stale_runner = (
-    fault_mode == "stale-runner-live-reference"
-    and guest.get("fault_mode") == "stale-runner-live-reference"
+fault_mode_unsupported_runner = (
+    fault_mode == "unsupported-runner-protocol"
+    and guest.get("fault_mode") == "unsupported-runner-protocol"
     and guest.get("daemon_pid_unchanged_after_fault") is True
     and guest.get("stale_runner_live_reference_created") is True
-    and guest.get("stale_runner_live_reference_cleared_before_repair") is True
+    and guest.get("stale_runner_live_reference_kept_by_refused_upgrade") is True
+    and guest.get("stale_runner_live_reference_removed_by_repair") is True
+    and guest.get("unsupported_runner_live_reference_created") is True
+    and guest.get("unsupported_runner_refusal_reported") is True
+    and guest.get("unsupported_runner_ended_before_repair") is True
 )
 fault_mode_after_successor_before_publication = (
     fault_mode == "after-successor-before-publication"
@@ -605,9 +610,9 @@ checks = {
     and guest.get("apk_rollback_upgrade_used_apk_fix_reinstall_for_repair") is True,
     "fault_mode_supported_by_guest": guest.get("fault_mode") == fault_mode,
     "rollback_fault_mode": fault_mode,
-    "fault_mode_stale_runner_live_reference": (
-        fault_mode_stale_runner
-        if fault_mode == "stale-runner-live-reference"
+    "fault_mode_unsupported_runner_protocol": (
+        fault_mode_unsupported_runner
+        if fault_mode == "unsupported-runner-protocol"
         else True
     ),
     "fault_mode_after_successor_before_publication": (
@@ -637,7 +642,7 @@ checks = {
     "daemon_remains_on_n": guest.get("daemon_version_n_after_fault") is True
     and (
         guest.get("daemon_pid_unchanged_after_fault") is True
-        if fault_mode == "stale-runner-live-reference"
+        if fault_mode == "unsupported-runner-protocol"
         else guest.get("post_takeover_fault_restored_daemon_from_new_n_process") is True
     ),
     "post_failure_runner_on_n": guest.get("post_failure_runner_payload_root") == post_failure_root,
@@ -686,7 +691,7 @@ payload = {
     "daemon_remains_on_n": guest.get("daemon_version_n_after_fault") is True
     and (
         guest.get("daemon_pid_unchanged_after_fault") is True
-        if fault_mode == "stale-runner-live-reference"
+        if fault_mode == "unsupported-runner-protocol"
         else guest.get("post_takeover_fault_restored_daemon_from_new_n_process") is True
     ),
     "daemon_pid_unchanged_after_fault": guest.get("daemon_pid_unchanged_after_fault") is True,
@@ -699,8 +704,24 @@ payload = {
     )
     is True,
     "stale_runner_live_reference_created": guest.get("stale_runner_live_reference_created") is True,
-    "stale_runner_live_reference_cleared_before_repair": guest.get(
-        "stale_runner_live_reference_cleared_before_repair"
+    "stale_runner_live_reference_kept_by_refused_upgrade": guest.get(
+        "stale_runner_live_reference_kept_by_refused_upgrade"
+    )
+    is True,
+    "stale_runner_live_reference_removed_by_repair": guest.get(
+        "stale_runner_live_reference_removed_by_repair"
+    )
+    is True,
+    "unsupported_runner_live_reference_created": guest.get(
+        "unsupported_runner_live_reference_created"
+    )
+    is True,
+    "unsupported_runner_refusal_reported": guest.get(
+        "unsupported_runner_refusal_reported"
+    )
+    is True,
+    "unsupported_runner_ended_before_repair": guest.get(
+        "unsupported_runner_ended_before_repair"
     )
     is True,
     "apk_scriptlet_preserved_ah_daemon_upgrade_fault": guest.get(
@@ -736,7 +757,7 @@ PY
 
 main() {
   case "$FAULT_MODE" in
-  stale-runner-live-reference | after-successor-before-publication) ;;
+  unsupported-runner-protocol | after-successor-before-publication) ;;
   *)
     printf 'unsupported Incus APK rollback fault mode: %s\n' "$FAULT_MODE" >&2
     exit 1
@@ -760,7 +781,8 @@ main() {
   need tar
   need tr
 
-  if ! incus info >"$EVIDENCE_DIR/incus-info.stdout.log" 2>"$EVIDENCE_DIR/incus-info.stderr.log"; then
+  # Reachability only: `incus info` prints the server's settings.
+  if ! incus info >/dev/null 2>"$EVIDENCE_DIR/incus-info.stderr.log"; then
     printf 'Incus is required for this target and is not available or not running.\n' >&2
     exit 1
   fi
@@ -791,6 +813,7 @@ main() {
   acquire_base_snapshot
 
   log "copying Incus base snapshot to disposable clone"
+  CREATED_CLONE=1
   run_incus_capture "$INCUS_DIR" "clone-copy-from-snapshot" copy "$BASE_INSTANCE/$SNAPSHOT_NAME" "$CLONE_INSTANCE"
   run_incus_capture "$INCUS_DIR" "clone-start" start "$CLONE_INSTANCE"
   wait_exec_ready "$CLONE_INSTANCE" "$INCUS_DIR" "clone"

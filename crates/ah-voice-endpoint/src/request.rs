@@ -4,9 +4,9 @@
 //! Signed endpoint requests (`specs/Voice-Apps.md` § "Pairing and signed
 //! requests", step 6; `specs/REST-Service/API.md` "Voice endpoints").
 //!
-//! After pairing, every request an endpoint makes carries four headers:
-//! [`HEADER_ENDPOINT`] (its endpoint id, or its pairing id while it asks about
-//! its pairing), [`HEADER_TIMESTAMP`] (RFC 3339), [`HEADER_NONCE`] and
+//! Every request an endpoint makes carries four headers: [`HEADER_ENDPOINT`]
+//! (its public key while it asks to pair, its pairing id while it asks about
+//! its pairing, else its endpoint id), [`HEADER_TIMESTAMP`] (RFC 3339), [`HEADER_NONCE`] and
 //! [`HEADER_SIGNATURE`] (base64url Ed25519). The signature is
 //! [`ah_vault_crypto::sign::ProvenanceSigner::sign_context`] under [`LABEL`]
 //! over the method, the path and query, the timestamp, the nonce and the
@@ -64,9 +64,28 @@ impl SignedHeaders {
             (HEADER_SIGNATURE, &self.signature),
         ]
     }
+
+    /// What can be refused without knowing the signer's key: headers that
+    /// cannot be read ([`RequestRefusal::Malformed`]), then a timestamp out of
+    /// the window ([`RequestRefusal::Stale`]). The hub checks this before it
+    /// looks anything up. Returns the request's timestamp and signature.
+    pub fn check(&self, now: DateTime<Utc>) -> Result<(DateTime<Utc>, [u8; 64]), RequestRefusal> {
+        if self.nonce.is_empty() || self.nonce.len() > MAX_NONCE_LEN || self.endpoint.is_empty() {
+            return Err(RequestRefusal::Malformed);
+        }
+        let at = DateTime::parse_from_rfc3339(&self.timestamp)
+            .map_err(|_| RequestRefusal::Malformed)?
+            .with_timezone(&Utc);
+        let signature = b64_fixed::<64>(&self.signature).ok_or(RequestRefusal::Malformed)?;
+        if (now - at).abs() > MAX_SKEW {
+            return Err(RequestRefusal::Stale);
+        }
+        Ok((at, signature))
+    }
 }
 
-/// Why a signed request is refused. The hub answers each with `401`.
+/// Why a signed request is refused. The hub answers each with `401` and its
+/// [`code`](Self::code).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RequestRefusal {
     #[error("a signature header is missing or malformed")]
@@ -77,8 +96,23 @@ pub enum RequestRefusal {
     BadSignature,
     #[error("the nonce was already used")]
     Replayed,
-    #[error("the key is not paired")]
+    #[error("this endpoint is not paired with the hub")]
     Unpaired,
+}
+
+impl RequestRefusal {
+    /// The reason as the endpoint reads it (Voice-Apps.md § "Pairing and
+    /// signed requests", "Why a signed request was refused"). Only
+    /// `not_paired` tells an endpoint to pair again.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Malformed => "malformed",
+            Self::Stale => "stale",
+            Self::BadSignature => "bad_signature",
+            Self::Replayed => "replayed",
+            Self::Unpaired => "not_paired",
+        }
+    }
 }
 
 /// The signed bytes of a request: every field length-prefixed, so no two
@@ -140,19 +174,7 @@ pub fn verify(
     body: &[u8],
     now: DateTime<Utc>,
 ) -> Result<DateTime<Utc>, RequestRefusal> {
-    if headers.nonce.is_empty()
-        || headers.nonce.len() > MAX_NONCE_LEN
-        || headers.endpoint.is_empty()
-    {
-        return Err(RequestRefusal::Malformed);
-    }
-    let at = DateTime::parse_from_rfc3339(&headers.timestamp)
-        .map_err(|_| RequestRefusal::Malformed)?
-        .with_timezone(&Utc);
-    if (now - at).abs() > MAX_SKEW {
-        return Err(RequestRefusal::Stale);
-    }
-    let signature = b64_fixed::<64>(&headers.signature).ok_or(RequestRefusal::Malformed)?;
+    let (at, signature) = headers.check(now)?;
     let signed = context(
         &headers.endpoint,
         method,
@@ -202,6 +224,13 @@ impl NonceWindow {
         }
         entries.push_back((at, nonce.to_string()));
         Ok(())
+    }
+
+    /// Whether `endpoint` used `nonce` within the window.
+    pub fn holds(&self, endpoint: &str, nonce: &str) -> bool {
+        self.seen
+            .get(endpoint)
+            .is_some_and(|entries| entries.iter().any(|(_, n)| n == nonce))
     }
 
     /// Forget an endpoint (when it is unpaired).

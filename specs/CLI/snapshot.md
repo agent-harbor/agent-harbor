@@ -1,5 +1,7 @@
 # AH CLI: Snapshots, Branches, and Feedback
 
+<!-- cspell:words usedbydataset -->
+
 [← Back to CLI Overview](README.md)
 
 ---
@@ -250,6 +252,7 @@ provisioning records its obligations:
   stays a flat list, parents before children, and each entry gains
   `parent_branch_id` (`null` for a root). `show` adds `parent_branch_id` and
   `children`.
+  Both also report the [space the branch holds](#held-space).
 - **`show`** resolves a branch id **or a live `--name`** against the same ledger
   and record, and reports the same facts for that one branch. A handle neither
   holds is an error naming `ah branch list`, not an empty success.
@@ -292,6 +295,70 @@ provisioning records its obligations:
   — including a prompt answered by a closed stdin — removes nothing and **exits
   non-zero** naming `--yes`; reporting it as success would be indistinguishable
   from a removal to any caller not reading the prompt.
+
+#### Held space
+
+☐ _Planned in [Task-Resource-Management M23](../../milestones/Task-Resource-Management.milestones.org); not implemented yet._
+
+`list` and `show` report how much disk space deleting a ZFS branch would free
+at least. For each dataset the branch was made from (its workspace, and each
+build cache of it, see
+[What a ZFS Branch Keeps on Disk](../FS-Snapshots/FS-Snapshots-Overview.md#what-a-zfs-branch-keeps-on-disk))
+there are two figures, from ZFS's own accounting
+([zfsprops(7)](https://openzfs.github.io/openzfs-docs/man/master/7/zfsprops.7.html)):
+
+- **the branch's own data**: `usedbydataset` of the clone, and `used` of each
+  snapshot taken in it that nothing depends on;
+- **old versions**: `used` of the origin snapshot, that is, files the source has
+  changed or deleted since. ZFS leaves out blocks that another snapshot shares.
+
+Both are lower bounds, and the text says "at least". An origin snapshot that
+outlives the branch, because a child or another branch needs it, is shown but
+not counted. A dataset that holds both the workspace and a cache is listed
+once.
+
+`list` prints one line for each branch, and `show` adds one for each dataset:
+
+```text
+holds at least 14.2 GiB: 1.1 GiB of its own, 13.1 GiB of old versions
+holds: unknown (old versions of tank/home/ws: permission denied); 1.1 GiB of its own
+holds: not measured (btrfs)
+```
+
+A figure that cannot be read is shown as unknown with the reason, never as
+zero, and then no total is printed. Zero means that ZFS reported zero. A branch
+of another provider is "not measured". ZFS updates the figures within a few
+seconds of a write, so they can lag behind.
+
+`--json` adds `held_space` to each branch. It is `null` for a provider that is
+not measured:
+
+```json
+{
+  "held_space": {
+    "at_least_bytes": 15247300198,
+    "datasets": [
+      {
+        "source": "tank/home/ws",
+        "role": "workspace",
+        "clone": "tank/home/ws-ah_branch_br_9f3a",
+        "clone_bytes": 1181116006,
+        "origin_snapshot": "tank/home/ws@ah_snapshot_br_9f3a",
+        "origin_bytes": 14066184192,
+        "origin_outlives_branch": false,
+        "error": null
+      }
+    ]
+  }
+}
+```
+
+`role` is `workspace` or `cache`, and `workspace` when a dataset is both. A figure that could not be read is `null`,
+`error` gives the reason, and `at_least_bytes` is then `null` too. The figures
+of all branches are read with one `zfs get`. It exits non-zero when one object
+is missing, and the rows it still prints are used: only the missing figures are
+unknown. The branches are always listed, and the exit status stays that of the
+listing.
 
 #### ah branch exec
 
@@ -353,7 +420,10 @@ Two kinds of path keep their host content across the bind:
 
 - **Mounts below the dataset root.** A loop-mounted filesystem under
   `~/.cache`, a ZFS _child_ dataset (a clone never includes its children) and a
-  sandbox's tmpfs masks are carried over the bind. A mount _inside the
+  sandbox's tmpfs masks are carried over the bind. A build-cache dataset is the
+  exception: the branch has its own clone of it or an empty directory, never the live one
+  ([The datasets of a workspace](../FS-Snapshots/FS-Snapshots-Overview.md#the-datasets-of-a-workspace);
+  ☐ _planned, not implemented yet_). A mount _inside the
   repository_ is refused with its name, because the branch does not contain it
   and carrying it would send writes there to the host.
 - **Agent Harbor's own state, and agent credentials.** Several paths stay live:

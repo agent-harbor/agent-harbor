@@ -1,0 +1,99 @@
+#+TITLE: A taken-over command is ended by its background timeout while it only waits for a resource grant, and with no warning
+
+* Issue
+  :PROPERTIES:
+  :status: filed (investigated by reading, not reproduced; provisional once the linter admits it)
+  :recorded: 2026-12-26
+  :observed_in: agent-harbor @ 02e00a4ba2
+  :area: =crates/ah-background-proc/src/process.rs= (=is_expired=, =elapsed_toward_timeout=), =crates/ah-background-proc/src/manager.rs= (registration, =send_keys=, =cleanup_expired=, =route_to_a_person=), =crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs= (the watchdog tick), =crates/ah-background-proc/src/block.rs= (the =NOTE:= line)
+  :spec: =specs/Agent-Anti-Halting.md= (§ "Interactive Process Background Management" item 4; § "Cleanup Safety Guarantees" item 4; AAH-AREQ5)
+  :END:
+
+* Observed
+
+  Reported by an agent session on 2026-12-26, not watched here: commands that
+  waited for a RunQuota grant were ended, with their whole process tree,
+  about 4 hours after they started, before their grant came. The session's
+  queue waits were up to 7 hours. Its configuration set
+  =[anti_halting.interactive_background] timeout = "4h"= and
+  =[anti_halting.process_timeouts] initial_timeout = "15m"=, and it ran
+  Claude Code 2.1.358.
+
+* Expected
+
+  Not specified. Proposed: the spec terminates a taken-over command "if the
+  agent doesn't engage within a configurable timeout" (§ "Interactive
+  Process Background Management" item 4) and says nothing about time spent
+  waiting for a grant, a warning before the end, or a way to extend.
+
+  1. Before the timer ends a command, the session is warned in good time
+     through =ah agent notifications=, naming the command id, the time left
+     and the command that extends it.
+  2. A command extends the deadline: =ah agent extend <COMMAND_ID>
+     [--by <DURATION>]=.
+  3. Time a command spends waiting for a RunQuota grant does not count,
+     once a reliable signal exists. Today the only one is RunQuota's lease
+     state, and as far as its documentation shows, =runquota leases= does not
+     name the waiting client's process.
+
+  Items 1 and 2 need no knowledge of RunQuota and close the loss on their
+  own: an agent that is warned can extend a wait it knows is legitimate.
+  They complement the 2026-11-06 record's proposed marker for an
+  intentional long wait.
+
+* Evidence
+
+  Inferred from reading the code at =02e00a4ba2=; not reproduced in a test.
+
+  - A command that waits for a grant prints nothing and uses no CPU, so as
+    a foreground command it is concluded stalled after =initial_timeout= and
+    taken over (=[AH-ANTI-HALT]=).
+  - The timer's anchor is the takeover (=BackgroundProcess::with_command_id=,
+    registered in =manager.rs= at 480 with =default_timeout=). The command expires when
+    the time since the anchor, wall clock or monotonic, whichever is larger,
+    exceeds the timeout (=process.rs= 277, 296).
+  - Only =ah agent send-keys= restarts the timer (=manager.rs= 1066), and a
+    hand-back from a person (=resume_deadline=); =ah agent ask-user=
+    suspends it while the command is with a person (=manager.rs= 1283).
+    =pty-snapshot= does not touch it. No command extends the deadline as
+    such, and =send-keys= is no safe way to keep a waiting command alive: on
+    a command without a terminal, text keys fail with a broken pipe before
+    the timer restarts (=pty_screen.rs= 283), and Ctrl-C interrupts the command.
+  - The watchdog ends every expired command at its next tick
+    (=live_anti_halting.rs= 2494, =cleanup_expired=). AAH-AREQ5's fallback
+    hands an expired command to a person instead, but only one on a
+    pseudo-terminal (=route_to_a_person=, =manager.rs= 1665). A Claude Code
+    Bash command has no terminal, so it is terminated.
+  - Nothing warns the session before the end. The only notice is the
+    takeover block's "NOTE: This process will be automatically terminated in
+    4 hours if not interacted with." (=block.rs= 230), printed once.
+  - The anti-halting watchdog knows nothing of RunQuota leases, so a command
+    that only waits looks like a stuck one.
+  - Why a backgrounded command is taken over at all: a command the agent
+    puts in the background never is (=process_timeouts.rs= 531), but Claude
+    Code's background reports are trusted only for versions 2.1.140 to
+    2.1.312 (=CLAUDE_CODE_BACKGROUND_REPORTS=, =live_anti_halting.rs= 1181),
+    so with 2.1.358 every =run_in_background= command counts as a
+    foreground one. That cause belongs to the 2026-11-06 record below. This
+    record is about the timer, which ends any taken-over command this way.
+
+  With the configuration above, a command waiting silently is taken over
+  after about 15 minutes and ended about 4 hours later.
+
+* Related
+
+  - issues/2026-11-06-anti-halt-detaches-a-claude-code-run-in-background-command-the-agent-already-backgrounded.org
+    (why a backgrounded command is taken over; its amendment of 2026-11-06
+    also notes the 4-hour end).
+  - issues/2026-11-03-anti-halt-treats-long-silent-builds-and-recordings-as-hung-and-kills-them.org
+    (why the timeout was raised from 5 minutes).
+
+* Confirmation
+
+  A test that runs a command through the real command relay, lets it be
+  taken over with a short =[anti_halting.interactive_background] timeout=,
+  keeps it waiting without output, and checks that it is ended at the
+  deadline with no warning on the session's queue before. A pending change
+  carries this test. Once it has failed for this reason, the record moves to
+  =open= (through =provisional= if the linter admits it by then), with the
+  test's location, commit, command, platform and failing output.

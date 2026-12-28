@@ -1,0 +1,56 @@
+#+TITLE: The isolated-server test can end with an interrupted session, and reports a timeout that did not happen
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: agent-harbor =agents= of late December 2026, Linux, a loaded build host
+  :area: =crates/ah-cli/tests/isolated_server_drives_scripted_agent.rs=
+  :END:
+
+* Observed
+
+  =a_private_test_server_runs_a_scripted_agent_through_its_questions= failed
+  after 45 seconds:
+
+  #+begin_example
+  no new question within 120s (status interrupted)
+  --- session events ---
+  status status=queued
+  workspace status=ready
+  status status=running
+  user_input
+  session_account_handoff
+  orchestration
+  status status=running
+  orchestration
+  session_repo_inventory_sample
+  status status=interrupted
+  #+end_example
+
+  Two defects:
+
+  1. The session became =interrupted= before its first question. The cause is
+     not known.
+  2. The message names a time limit of 120 seconds, but =next_question= gave up
+     because the session had ended. It uses one message for both cases.
+
+* Expected
+
+  The scripted agent asks its first question. When the session ends first, the
+  test says so, and says why the session was interrupted.
+
+* Evidence
+
+  The output above, from a run on 2026-12-28 at 04:06 UTC. When the test was
+  repeated later that day on the same host, it failed again, also on a tree
+  without the change that was being tested.
+
+* Suggested direction
+
+  Separate the two messages in =next_question=, and put the reason of the
+  =interrupted= status into the evidence. Then look for the cause.
+
+* Related
+
+  - =issues/2026-11-17-140-ah-cli-tests-fail-on-a-clean-agents-tree-on-nixos-ci-bare-002.org=

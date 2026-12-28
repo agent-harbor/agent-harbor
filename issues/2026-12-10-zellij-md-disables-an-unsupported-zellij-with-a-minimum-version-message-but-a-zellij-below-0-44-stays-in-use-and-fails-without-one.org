@@ -26,8 +26,7 @@
     tab"), so a =new-window= workspace tool, attachment or task window fails with the error
     zellij prints for an unexpected argument. Marker lookups need =list-panes= (:750-752), so
     "press the key again" cannot find an open tool there either.
-  - No code tells the user that 0.44 is required. =ah health= recommends 0.43.1 or older (tracked
-    in Related).
+  - =ah health= says that 0.44 is the minimum; no code says so where the zellij is used.
 
   Impact: Under zellij 0.43 a workspace tool or attachment in a new window fails with zellij's own
   usage error, a split one silently opens in the viewer, and nothing names 0.44 as the requirement.
@@ -53,7 +52,6 @@
   - =sed -n 480,508p crates/ah-mux/src/zellij.rs=; =sed -n 851,962p ...=; =sed -n 1503,1520p ...=
 
 * Related
-  - =issues/2026-12-04-ah-health-recommends-zellij-0-43-1-or-older-though-the-minimum-is-now-0-44.org=
   - =issues/2026-12-03-zellij-0-44-run-ignores-focus-pane-id-so-the-split-routine-halves-the-newest-side-pane.org=
 
 * Confirmation

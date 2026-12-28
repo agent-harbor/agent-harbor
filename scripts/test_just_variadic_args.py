@@ -123,6 +123,7 @@ BASH_C = [
     ("test-plugin-host-namespaces", [], "cargo", "all"),
     ("test-ah-cli-integration-linux", [], "cargo", "all"),
     ("test-sandboxed-session-suites-linux", [], "cargo", "all"),
+    ("test-sandboxed-capture-linux", [], "cargo", "all"),
     ("test-sandbox-repository-boundary-zfs", [], "cargo", "all"),
     ("test-gosti-binding", [], "cargo", "all"),
     ("test-tpwi-m18-credential-isolation", [], "cargo", "all"),

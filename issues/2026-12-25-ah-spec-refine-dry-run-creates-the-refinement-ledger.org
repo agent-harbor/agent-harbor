@@ -1,0 +1,52 @@
+#+TITLE: =ah spec refine --dry-run= creates the refinement ledger
+
+* Issue
+  :PROPERTIES:
+  :status: open (awaiting decision)
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 715daf468d
+  :area: crates/ah-cli/src/spec.rs (SpecRefineArgs::run, bootstrap_refinement)
+  :kind: gap
+  :severity: low
+  :source: ah spec refine field test 2026-10-20, re-tested 2026-12-25
+  :END:
+
+* Observed
+
+  In a new git repository holding only =proj/A.md=:
+
+  #+begin_example
+  $ ah spec refine --project-name proj --output-dir . --loop rigid --dry-run
+    Created: ./.spec-refinement/proj.milestones.org
+    Entered refinement campaign for project `proj`
+  ...
+  === End of dry run (no reviewers were dispatched) ===
+  #+end_example
+
+  The exit code is 0 and =.spec-refinement/proj.milestones.org= is a new file in
+  the work tree.
+
+* Expected
+
+  Not specified. Proposed: a dry run writes nothing; it prints the ledger path and
+  whether a real run would create or reuse it. The option's help says only "Render
+  the agentic driver prompt and exit without launching a supervisor". For the
+  sibling command, specs/Iterative-Planning.md § "Flags" says that =--dry-run=
+  infers the output path and exits.
+
+* Evidence
+
+  Run on Linux on 2026-12-25 with the installed =ah 0.6.28-dev= and an empty HOME.
+  The files were listed before and after; the ledger was the only new one.
+  Read at 715daf468d, not run: =SpecRefineArgs::run= calls =bootstrap_refinement=
+  before anything checks =dry_run=, and =--loop agentic= reaches the same call.
+
+* Suggested direction
+
+  Split =bootstrap_refinement= into resolving the path and creating the file, and
+  let the dry run do only the first.
+
+* Related
+
+  - =issues/2026-12-10-ah-plan-dry-run-force-moves-an-existing-milestone-file-to-bak.org=:
+    the same class of side effect in =ah plan=.

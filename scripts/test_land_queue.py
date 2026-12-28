@@ -1704,12 +1704,12 @@ class QueueTests(Harness, unittest.TestCase):
         gate_push = q.gate_push
         pushed: list[str] = []
 
-        def push_during_the_first_gate(base: str, tip: str):
+        def push_during_the_first_gate(base: str, tip: str, *rest):
             if not pushed:
                 pushed.append(self.push(late, ("late.rs", "fn late\n")))
                 time.sleep(1.1)  # a later arrival
                 pushed.append(self.push(later, ("later.rs", "fn later\n")))
-            return gate_push(base, tip)
+            return gate_push(base, tip, *rest)
 
         q.gate_push = push_during_the_first_gate
         self.assertTrue(q.step())
@@ -3286,6 +3286,60 @@ class GateLeaseTests(Harness, unittest.TestCase):
         self.assertEqual(self.jobserver_log()[0][1], "-", "the second run is the push alone")
         self.assertEqual(q.metrics["landing_gate_lease_refused_total"], 1)
         self.assertEqual(q.metrics["landing_gate_unleased_total"], 1)
+
+    def step_ended_after_the_wait(self, q: lq.Queue, during_the_wait: Callable[[], None]) -> None:
+        """A round that ends at the read after the wait for the lease; ``during_the_wait`` runs once, after the read before it."""
+
+        run_gate = q._run_gate
+
+        def spy(*args, **kwargs):
+            q._run_gate = run_gate
+            during_the_wait()
+            return run_gate(*args, **kwargs)
+
+        q._run_gate = spy
+        started = time.monotonic()
+        with self.assertRaisesRegex(lq.LandQueueError, "is not started after the wait for its lease"):
+            q.step()
+        self.assertLess(time.monotonic() - started, 60, "the waiting push is ended, not left to its own deadline")
+        self.assertEqual(self.jobserver_log(), [], "the push never started")
+        self.assertEqual(self.agents(), self.base, "nothing lands")
+
+    def test_a_registration_closed_during_the_wait_for_the_lease_is_not_pushed(self) -> None:
+        # Mutation: the read at the grant removed from ``_run_gate``.
+        env = self.start_daemon(memory_gib=4)
+        gone = self.push(self.session("gone"), ("gone.rs", "x\n"))
+        keep = self.push(self.session("keep"), ("keep.rs", "x\n"))
+        # More than half of the budget: the next round's gate gets its lease
+        # only if this one gave its own back.
+        q = self.make_queue(gate_lease=self.lease("3GiB"), env=env)
+        self.step_ended_after_the_wait(q, lambda: lq.close(self.manager_store, "gone"))
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [keep], "the next round lands the other")
+        self.assertEqual([inside for _, inside in self.jobserver_log()], ["fifo"])
+        self.assertIsNone(self.bounce("gone", gone))
+        self.assertNotIn("queue_error", q.state)
+
+    def test_a_registration_closed_before_a_refused_lease_is_not_pushed(self) -> None:
+        # Mutation: the read before the run without a lease removed from ``_run_gate``.
+        env = self.start_daemon(memory_gib=4)
+        gone = self.push(self.session("gone"), ("gone.rs", "x\n"))
+        q = self.make_queue(gate_lease=self.lease("6GiB"), env=env)
+        self.step_ended_after_the_wait(q, lambda: lq.close(self.manager_store, "gone"))
+        self.assertIsNone(self.bounce("gone", gone))
+
+    def test_a_store_that_cannot_be_read_at_the_grant_ends_the_round_without_a_verdict(self) -> None:
+        # Mutation: the read's error not caught at the grant, or the push made anyway.
+        env = self.start_daemon(memory_gib=4)
+        sha = self.push(self.session("feat"), ("f.rs", "x\n"))
+        q = self.make_queue(gate_lease=self.lease("3GiB"), env=env)
+        refresh = q.store.refresh
+        unreadable = mock.Mock(side_effect=lq.LandQueueError("the store does not answer"))
+        self.step_ended_after_the_wait(q, lambda: setattr(q.store, "refresh", unreadable))
+        self.assertIsNone(self.bounce("feat", sha))
+        q.store.refresh = refresh
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [sha], "the next round lands it")
 
     def test_with_no_daemon_the_gate_runs_and_is_counted_unleased(self) -> None:
         rundir = Path(tempfile.mkdtemp(prefix="rqlq-", dir="/tmp"))

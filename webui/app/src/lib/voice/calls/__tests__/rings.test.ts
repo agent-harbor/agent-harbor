@@ -225,6 +225,41 @@ describe('createRingsVM', () => {
     });
   });
 
+  it('a failed answer releases the microphone, and the ring keeps ringing', async () => {
+    const f = fake();
+    f.services.respond = async (ring, response) => {
+      f.calls.push(`respond ${ring.ringId} ${response}`);
+      throw new Error('The hub could not be reached');
+    };
+    await withVM(f, async (vm, onAnswered) => {
+      f.emit({ event: 'ring_started', ring: urgent });
+      await vm.answer('ring-u');
+      expect(f.calls).toEqual(['microphone', 'respond ring-u answer', 'release']);
+      expect(f.released()).toBe(1);
+      expect(onAnswered).not.toHaveBeenCalled();
+      expect(vm.shown()[0]?.notice).toEqual({
+        kind: 'failed',
+        message: 'The hub could not be reached',
+      });
+      expect(vm.ringing()).toBe(true);
+    });
+  });
+
+  it('an answer that opens no call releases the microphone', async () => {
+    const f = fake();
+    // The ring ran out while the microphone was being asked for.
+    f.respondWith({ won: false, outcome: 'unanswered' });
+    f.services.wait = () => new Promise(() => {}); // the notice stays
+    await withVM(f, async (vm, onAnswered) => {
+      f.emit({ event: 'ring_started', ring: urgent });
+      await vm.answer('ring-u');
+      expect(f.calls).toEqual(['microphone', 'respond ring-u answer', 'release']);
+      expect(f.released()).toBe(1);
+      expect(onAnswered).not.toHaveBeenCalled();
+      expect(vm.shown()[0]?.notice).toEqual({ kind: 'missed' });
+    });
+  });
+
   it('another surface answering shows "Answered on", a timeout shows "Missed call"', async () => {
     const f = fake();
     await withVM(f, async vm => {

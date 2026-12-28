@@ -1458,9 +1458,9 @@ async fn dispatch_request(
     Ok(request)
 }
 
-/// The execution contract of `session_id` when its launch was admitted for the
-/// launch caller `manager`: the contract of a Manager session, `None` for any
-/// other session.
+/// The execution contract of `session_id` when it is a Manager session
+/// ([`crate::admission::manager_session_contract`]), `None` for any other
+/// session, one added to the Manager's task included.
 async fn manager_launch_contract(
     state: &AppState,
     tenant: &TenantContext,
@@ -1471,14 +1471,15 @@ async fn manager_launch_contract(
         .get(session_id)
         .await?
         .and_then(|session| session.task_id);
-    let contract =
-        crate::admission::contract_for_launch(&state.db, org_id, session_id, task_id.as_deref())
-            .await
-            .map_err(anyhow::Error::msg)?;
-    Ok(contract.filter(|contract| {
-        contract.stored.caller_kind
-            == ah_rest_api_contract::execution_profiles::LaunchCallerKind::Manager.as_str()
-    }))
+    crate::admission::manager_session_contract(
+        &state.db,
+        state.config.deployment_mode,
+        org_id,
+        session_id,
+        task_id.as_deref(),
+    )
+    .await
+    .map_err(anyhow::Error::msg)
 }
 
 /// FM23 step 4b (approved 2026-11-28 by operator, relayed by fm-mgr): the
@@ -1487,9 +1488,9 @@ async fn manager_launch_contract(
 /// (`TaskExecutor::push_manager_credential_env`): `AH_JWT` (the owner JWT of
 /// the Manager's installer carrying the server-set `ah_manager_session` claim
 /// naming this session) and `AH_API_BASE_URL` (the origin the executor
-/// reaches this deployment at, [`executor_api_origin`]). Only a session whose
-/// execution contract was admitted for the launch caller `manager` gets them;
-/// any other session's `credential_env` is left as it is.
+/// reaches this deployment at, [`executor_api_origin`]). Only a Manager
+/// session ([`manager_launch_contract`]) gets them; any other session's
+/// `credential_env` is left as it is.
 ///
 /// FM23 step 5 (Q3, Q4; approved 2026-11-29 by operator, relayed by fm-mgr):
 /// the token expires at `deadline`, the session's lifetime (its placement's
@@ -1547,10 +1548,10 @@ async fn push_dispatched_manager_credential(
 /// router behind the command's single-use credential reference exactly as an
 /// `ExecuteAgent`'s.
 ///
-/// * Only the continuation of an archived session whose execution contract
-///   was admitted for the launch caller `manager` gets them. The token names
-///   that resumed Manager session (the continuation has no contract of its
-///   own, and the routes recognize a Manager session by its contract), its
+/// * Only the continuation of an archived Manager session
+///   ([`manager_launch_contract`] of the source) gets them. The token names
+///   that resumed Manager session (the continuation has no record of its
+///   own, so it is not a Manager session itself), its
 ///   `sub` is that session's installer, and it expires at the continuation's
 ///   lifetime (its placement's deadline). A native resume, and the
 ///   continuation of any other session, gets none.

@@ -1,0 +1,53 @@
+#+TITLE: The snapshot daemon socket override does not reach the snapshot hook in the sandbox
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: agent-harbor 0.6.25-dev (channel release)
+  :area: =crates/ah-cli/src/agent/start.rs= (sandbox environment), =crates/ah-cli/src/agent/fs.rs=
+  :severity: medium
+  :source: a btrfs + cow-overlay dogfooding run
+  :END:
+
+* Observed
+
+  =ah claude= started with =AH_FS_SNAPSHOTS_DAEMON_SOCKET= set prepares its
+  workspace through that daemon and carries the socket's directory into the
+  sandbox. The variable itself is not in the agent's environment, so
+  =ah agent fs snapshot= looks elsewhere:
+
+  #+begin_example
+  Provider error: Btrfs daemon snapshot failed: Failed to connect to daemon: daemon socket
+  "/run/user/<uid>/agentharborfsd/ah-fs-snapshots-daemon" cannot be inspected: No such file or directory (os error 2)
+  #+end_example
+
+  The same command with the variable set by hand reached the daemon (=ok=).
+
+* Expected
+
+  =specs/FS-Snapshots/FS-Snapshots-Overview.md= documents the variable as
+  "Override daemon socket path". =ah sandbox= already forwards it
+  (=crates/ah-cli/src/sandbox.rs=), and
+  =specs/Sandboxing/Local-Sandboxing-on-Linux.md= says the socket is carried so
+  that the snapshot hooks work.
+
+* Evidence
+
+  Versions: =ah 0.6.25-dev (channel release)=, daemon =0.6.25-dev= (same store
+  path), a NixOS host with btrfs, 2026-12-28. Snapshot daemon: the test daemon for
+  =~/.cache/agent-harbor/btrfs_mount=, started 2026-12-09 from a cargo build;
+  it was selected with =AH_FS_SNAPSHOTS_DAEMON_SOCKET=. Its version was not read.
+
+  A repository at the root of its own Btrfs subvolume, then
+  =ah claude --non-interactive --output-format json --fs-snapshots btrfs --working-copy cow-overlay=.
+  Run f printed the =AH_*= snapshot variables of the agent: only
+  =AH_CONTINUOUS_SNAPSHOTS=on=. Run h (btrfs-progs on =PATH=) made both calls.
+
+* Suggested direction
+
+  Forward the variable in the direct launch as =ah sandbox= does.
+
+* Related
+
+  - =2026-12-10-ah-agent-fs-snapshot-does-not-discover-its-provider-from-the-specified-context-files=

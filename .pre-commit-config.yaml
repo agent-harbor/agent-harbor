@@ -544,6 +544,20 @@ repos:
         files: ^(?:\.pre-commit-config\.yaml|(?:.*/)?build\.rs|(?:.*/)?Cargo\.toml|crates/ah-db-migrations/src/build_script\.rs|scripts/(?:check|test_check)_build_script_rerun\.py)$
         pass_filenames: false
 
+      - id: verify-cargo-deny-config
+        name: verify deny.toml leaves nothing out and gives reasons
+        # Offline, well under a second. Every ignored advisory has a reason of
+        # its own with a review-by date, the baseline only shrinks, and no
+        # setting narrows the check or reads another database. The dates, the snapshot's age
+        # and cargo-deny itself are checked at promotion by
+        # `just check-cargo-deny`. See specs/Dependency-Advisories.md.
+        entry: >-
+          bash -c 'python3 -m unittest -q scripts/test_check_cargo_deny_config.py scripts/test_bump_advisory_db.py &&
+          exec python3 scripts/check_cargo_deny_config.py'
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|deny\.toml|scripts/(?:check|test_check)_cargo_deny_config\.py|scripts/(?:test_)?bump[-_]advisory[-_]db\.(?:sh|py)|scripts/check-cargo-deny\.sh)$
+        pass_filenames: false
+
       - id: verify-test-recipes-use-runner
         name: verify Justfile test recipes run through run-test-suite.sh
         # A bare `cargo nextest run` in a recipe is refused by the nextest

@@ -131,12 +131,24 @@ facet composition's "What an installer does" says:
   `H/<event>.d` is created, with the per-event checks below, before anything is
   moved into it.
 
-The canonical text is facet-dispatcher v1 revision 4, sha256
-`ecd7f422af26466bcbb34e69eaa2bedd769602821235f3c05c91ef3122b6d62c`. ✓ It also
+The canonical text is facet-dispatcher v1 revision 5, sha256
+`03169c54b3308cef3f9c6189505e795a05f2af1e6f7a073316df3f6c05e6a81a`. ✓ It also
 serves its event under the names `H/<event>.legacy` and `H/<event>.repro-local`,
-where another tool's installer moves it and runs it. Revision 3
-(`26bb75665553b4654f23cb2a707a0f1df51ef93b422122c1d3ee5051ba92cc62`) is
-the one older listed revision: it refuses under `.repro-local`. ✓ It is
+where another tool's installer moves it and runs it. ✓ Its own commands (`git`,
+`find`, `id` and the like) come only from `PATH` entries that resolve outside
+this work tree and the hooks directory; each facet gets the `PATH` the hook was
+called with. Where git names another work tree than the folder the hook was
+started in (`core.worktree`), an entry inside it is found only after `id`,
+`find` and `git` have run; the hook then runs no facet. Two cases are not
+covered: an entry in another work tree of the same repository, and an outside
+folder that holds a link to a file of this one. ✓ While an installer's journal
+(`H/.facets.journal`) is open, it runs nothing: a blocking event is refused and
+a `post-*` event reports, both naming the journal's writer and its resume
+command. The older listed revisions are 4
+(`ecd7f422af26466bcbb34e69eaa2bedd769602821235f3c05c91ef3122b6d62c`), which has
+neither rule, and 3
+(`26bb75665553b4654f23cb2a707a0f1df51ef93b422122c1d3ee5051ba92cc62`), which also
+refuses under `.repro-local`. ✓ It is
 vendored as `scripts/hooks/facet-dispatcher-v1.sh`. The bridge (facet-bridge v1 revision 2) and the superseded stub are
 vendored beside it the same way, each checked against its listed sha256 before
 it is written.
@@ -371,11 +383,12 @@ dispatcher holds the slot and runs the facet-dispatcher from
 as it does in the slot, and writes `50-agent-harbor` the same, so each check
 runs once.
 
-- ✓ An older listed revision there refuses its new name, so every commit or push
-  is refused. The report fails and names it, and an install replaces it with the
-  current revision. That holds too for an event the configuration does not
-  install, and in a shared hooks directory where no launcher can be written: it
-  is the one change made there.
+- ✓ Revision 3 there refuses its new name, so every commit or push is refused.
+  The report fails and names it, and an install replaces it with the current
+  revision. Revision 4 runs there: the report names it without failing, and an
+  install replaces it the same way. That holds too for an event the
+  configuration does not install, and in a shared hooks directory where no
+  launcher can be written: it is the one change made there.
 - ✓ An unlisted one is moved to `H/<event>.d/.unlisted-dispatcher`, as from the
   slot. In a shared hooks directory where no launcher can be written, it is a
   failure, named and left; so is a symbolic link to a dispatcher anywhere.

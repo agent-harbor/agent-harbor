@@ -42,7 +42,7 @@ pub fn read_tokens_estimate(bytes: usize, lines: usize) -> usize {
 }
 
 /// The variables S and its forks always inherit from the launch.
-pub const ALWAYS_INHERITED_ENV: &[&str] = &["PATH", "SSH_AUTH_SOCK"];
+pub const ALWAYS_INHERITED_ENV: &[&str] = ah_domain_types::manager_seed::ALWAYS_INHERITED_ENV;
 
 /// The workspace's repository configuration file, the layer the seeded
 /// launch reads `[manager_agent]` from.

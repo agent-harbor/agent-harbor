@@ -191,6 +191,9 @@ export default defineConfig({
         '**/fixed-height-cards.spec.ts',
         '**/mock-api-example.spec.ts',
         '**/model-selection-task-payload.spec.ts',
+        // Voice-Apps.md § Pairing and signed requests: the pairing
+        // screen's calls against a hub of the spec's own, with a private home.
+        '**/voice-endpoint-pairing.spec.ts',
         // start-servers.sh gives the mock hub a home of the run's own.
         '**/harness-private-home.spec.ts',
         // Status-Row-And-Cost-Meter M12d (WPAR-AREQ4): the launch dialog's Account

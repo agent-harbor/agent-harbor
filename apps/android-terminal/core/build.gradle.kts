@@ -10,6 +10,9 @@ kotlin {
 }
 
 dependencies {
+    // Ed25519 for the sealed endpoint key on every Android version (BcEd25519.kt).
+    // Pinned by hash in gradle/verification-metadata.xml; licence in THIRD-PARTY.md.
+    implementation("org.bouncycastle:bcprov-jdk18on:1.87")
     testImplementation(kotlin("test"))
 }
 

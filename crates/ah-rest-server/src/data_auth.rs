@@ -2205,18 +2205,18 @@ pub(crate) struct ManagerSession {
     pub team: Option<ah_local_db::TeamId>,
 }
 
-/// The Manager scope of session `session_id`: `Some` when its execution
-/// contract's caller kind is `manager`, which only the server's own Manager
-/// launch writes (`FreshSpawnHost`, through `TaskLaunchOrigin`); `None` for
-/// every other session, including a worker whose task carries the
-/// `ah.manager.role` label (any task launch can set a label) and a session
-/// with no contract. Operator decision 2026-11-26 (option 1 of
+/// The Manager scope of session `session_id`: `Some` when the server recorded
+/// it as one its Manager launch created
+/// ([`crate::admission::manager_session_contract`]; `FreshSpawnHost`, through
+/// `TaskLaunchOrigin`); `None` for every other session, including a worker
+/// whose task carries the `ah.manager.role` label (any task launch can set a
+/// label), a session added to the Manager's task and a session with no
+/// contract. Operator decision 2026-11-26 (option 1 of
 /// `issues/2026-11-26-a-manager-fork-cannot-reply-on-a-hosted-hub-and-the-manager-marker-is-spoofable.org`).
 ///
 /// The tenant and team are the session's own, read from its row (the
 /// tenant-global read of the background login on a hosted hub, since the
-/// token names no tenant); the contract is then read under that tenant, as
-/// the execution-contract route reads it.
+/// token names no tenant); the record is then read under that tenant.
 pub(crate) async fn manager_session(
     state: &AppState,
     session_id: &str,
@@ -2255,19 +2255,16 @@ pub(crate) async fn manager_session(
         .await
         .map_err(|error| internal("read the row", &error))?
         .and_then(|record| record.task_id);
-    let contract = crate::admission::contract_for_launch(
+    let record = crate::admission::manager_session_contract(
         state.db.as_ref(),
+        state.config.deployment_mode,
         tenant.org_id().as_str(),
         session_id,
         task_id.as_deref(),
     )
     .await
     .map_err(ServerError::Internal)?;
-    let launched_by_manager = contract.is_some_and(|contract| {
-        contract.stored.caller_kind
-            == ah_rest_api_contract::execution_profiles::LaunchCallerKind::Manager.as_str()
-    });
-    Ok(launched_by_manager.then_some(ManagerSession { tenant, team }))
+    Ok(record.map(|_| ManagerSession { tenant, team }))
 }
 
 /// Admit a session capability token of a live session to a Manager route

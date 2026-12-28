@@ -1,0 +1,72 @@
+#+TITLE: The Cursor CLI registry entry cites a resume source that refuses Cursor
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ b2afeb33
+  :area: crates/ah-recovery-capability/src/registry.rs
+  :spec: specs/3rd-Party-Agents/Cursor-CLI.md § Live-upgrade declaration (row =resume=)
+  :END:
+
+* Observed
+
+  The first source of the =cursor-cli/native_cli= entry reads:
+
+  #+begin_example
+  ah-core session_forker.rs agent_restore_support (`cursor-agent --resume <id>`)
+  #+end_example
+
+  =session_forker.rs= is not where that recipe comes from. Its fork path
+  refuses Cursor (=ForkError::UnsupportedAgent(AgentType::Cursor)=), it
+  refuses a seeded resume for Cursor, and its =agent_restore_support=, which
+  the source names, returns no recipe: it asks the registry and answers that
+  Cursor cannot be restored by resume. The native recipe that
+  =session_forker.rs= renders for Cursor (=resume_recipe=) it reads from this
+  registry entry. So the source the entry names is circular: the code it
+  cites reads the recipe from the entry itself.
+
+* Expected
+
+  The spec's declaration table says of =resume=: "=cursor-agent --resume
+  <chatId>= (§ Session continuation); not in =session_forker.rs="
+  (=specs/3rd-Party-Agents/Cursor-CLI.md=, the =resume= row). An entry's
+  sources name where its recipe comes from, so neither Cursor entry names
+  =session_forker.rs= as one.
+
+* Evidence
+
+  Read at =b2afeb33=:
+
+  - =crates/ah-recovery-capability/src/registry.rs:1787=: the first source of
+    =cursor_cli_native=, quoted above. The 2026.9.28 entry is built from it by
+    =native_id_version_entry= (=:114-123=), which replaces only the matrix
+    source that =version_entry= added (=:97=), so it carries the same first
+    source.
+  - =crates/ah-core/src/session_forker.rs:1848-1849=: the fork path returns
+    =ForkError::UnsupportedAgent(AgentType::Cursor)=.
+  - =crates/ah-core/src/session_forker.rs:612-618=: a seeded resume is refused
+    for an agent with a native resume and no session writer, Cursor among them.
+  - =crates/ah-core/src/session_forker.rs:1038-1057=: =agent_restore_support=
+    returns a support level from the registry, not a recipe. That it is
+    =Stateless= for Cursor is read from the code (the registry refuses Cursor a
+    seeded resume), not measured.
+  - =crates/ah-core/src/session_forker.rs:632-651=: =resume_recipe= reads the
+    native recipe from the registry (=registry().native_resume=).
+  - =specs/3rd-Party-Agents/Cursor-CLI.md:613=: the =resume= row quoted above.
+
+* Suggested direction
+
+  Drop the first source from =cursor_cli_native=. The entry's other sources,
+  the CLI's resume option and the Cursor CLI spec, already cover the resume.
+  The 2026.9.28 entry keeps those sources, so dropping the first source there
+  too is the whole fix. The sources are part of each entry's digest, so both
+  Cursor entries get new revisions and a migration pair from each recorded
+  one, as any change to an entry does.
+
+* Related
+
+  - =specs/3rd-Party-Agents/Cursor-CLI.md= § Live-upgrade declaration, the
+    =resume= row.
+  - The change that added both Cursor entries' live-upgrade declaration kept
+    this out, to stay with what the failing registry coverage test asked for.

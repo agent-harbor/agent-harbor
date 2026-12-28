@@ -1,0 +1,42 @@
+#+TITLE: ah claude --output-format stream-json fails because Claude Code also needs --verbose
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: agent-harbor 0.6.25-dev (channel release)
+  :area: =crates/ah-agents/src/claude.rs= (output format arguments)
+  :severity: medium
+  :source: a btrfs + cow-overlay dogfooding run
+  :END:
+
+* Observed
+
+  =ah claude --non-interactive --output-format stream-json= ends with exit 1:
+
+  #+begin_example
+  Error: When using --print, --output-format=stream-json requires --verbose
+  #+end_example
+
+* Expected
+
+  =ah claude --help= offers =stream-json= as "Newline-delimited JSON events
+  streamed in real-time".
+
+* Evidence
+
+  Versions: =ah 0.6.25-dev (channel release)=, daemon =0.6.25-dev= (same store
+  path), a NixOS host with btrfs, 2026-12-28. Snapshot daemon: the test daemon for
+  =~/.cache/agent-harbor/btrfs_mount=, started 2026-12-09 from a cargo build;
+  it was selected with =AH_FS_SNAPSHOTS_DAEMON_SOCKET=. Its version was not read.
+
+  Run d, Claude Code 2.1.358. =claude.rs= on =agents= @ 7883ae117f adds
+  =--output-format stream-json= and no =--verbose= at that place.
+
+* Suggested direction
+
+  Add =--verbose= when the format is =stream-json= in print mode.
+
+* Related
+
+  None found in =agent-harbor/issues=.

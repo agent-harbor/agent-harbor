@@ -169,18 +169,55 @@ A scope entry is the NAS form of an authorization detail:
 }
 ```
 
-| Member      | Rule                                                                                                                                                                                                                                                                                                                                                   |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `service`   | The service the credential is for.                                                                                                                                                                                                                                                                                                                     |
-| `actions`   | One or more of the service's **own action names** (`refunds.create`, `repos.contents.write`); a trailing `.*` matches a family. There is no shared verb set. Instead every action carries one **risk tag** (next table), which the service declares, and which an entry may name in `risks` to cover every action of that tag on the listed resources. |
-| `risks`     | Optional: risk tags (the next section) instead of, or besides, `actions`: every action of those tags on the listed resources.                                                                                                                                                                                                                          |
-| `resources` | `type:id` patterns over immutable identifiers; `*` matches one whole identifier of the type and never a `/` or `:`; no pattern crosses a tenant or an account. Entries are combined by union, and where an `allow` and a `hold` entry both match a request, **`hold` wins**.                                                                           |
-| `limits`    | Optional: `max_amount` (per request; a cumulative cap is the capability model's limit), `max_requests`, `expires`.                                                                                                                                                                                                                                     |
-| `mode`      | `allow` (an in-scope request runs) or `hold` (each in-scope request is held for approval on demand: [the core exchange](#the-hold-approve-and-resume-exchange)). Default `allow`.                                                                                                                                                                      |
+| Member      | Rule                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `service`   | The service the credential is for.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `actions`   | One or more of the service's **own action names** (`refunds.create`, `repos.contents.write`); a trailing `.*` matches a family. There is no shared verb set. Instead every action carries one **risk tag** (next table), which the service declares, and which an entry may name in `risks` to cover every action of that tag on the listed resources.                                                                                                                                                                                                                                                                                                                                                           |
+| `risks`     | Optional: risk tags (the next section) instead of, or besides, `actions`: every action of those tags on the listed resources.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `resources` | `type:id` patterns over immutable identifiers; `*` matches one whole identifier of the type and never a `/` or `:`; no pattern crosses a tenant or an account. Entries are combined by union, and where an `allow` and a `hold` entry both match a request, **`hold` wins**. An `allow` entry matches a request whose every resource it names; a `hold` entry matches a request that names, for each resource type the hold names, a resource of that type the hold names, whatever else the request names. So a hold on one branch holds a push that also names its repository, a hold on one base holds a pull request moved to or from that base, and a hold that names a base holds no read that names none. |
+| `limits`    | Optional: `max_amount` (per request; a cumulative cap is the capability model's limit), `max_requests` ([what it counts](#what-max_requests-counts)), `expires`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `mode`      | `allow` (an in-scope request runs) or `hold` (each in-scope request is held for approval on demand: [the core exchange](#the-hold-approve-and-resume-exchange)). Default `allow`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 
 A grant is a list of scope entries. The effective authority of a credential is
 **always a subset** of the full credential's, of the organization's ceiling, and of
 what the operator approved.
+
+#### What `max_requests` counts
+
+The limit belongs to the decision that granted it: the launch grant, one answer of
+a person or a manager, or one standing approval. It is the most calls let through in
+the session under that decision, counted across every entry issued under it,
+narrower or not.
+
+- **The decision's id**, the entry's `decision_id`, is set by the source of the
+  grant, from its own record, and never by the session. An entry of a decision never
+  changes between having an id and having none. When a session moves to a gate that
+  needs the other kind, the entry is issued there with what is left as its number.
+- **Without a `decision_id`** a gate keeps one count for all limited entries together,
+  whatever their actions, and such an entry is used up when that count reaches its
+  number. The count lasts as long as the session, also while no such entry is left.
+  This can only refuse more: a renewal has no effect once the count has reached the
+  new number, and the refusal says so. A gate that does not accept the member refuses
+  the entry, so a source sends it only to a gate that accepts it.
+- **One request counts once.** Where entries of several decisions cover it, it counts
+  for the decision that ends first; one without an end comes last. Equal ends are
+  decided by the smaller remainder, then by the smaller `decision_id`. Entries without a
+  `decision_id` come after all others.
+- **A new count** starts only with a new decision. A renewal or an edit by a person
+  is one, and ends every entry of the old decision. An automatic extension, a re-issue
+  or a narrower copy is not.
+- **A lost count**, for example after a restart of the gate, counts as used up.
+- **A session started by another session** gets no count of its own. It receives a
+  limited entry only as a part its parent hands over. That part is added to the
+  parent's count as if the parent had used it. What the child leaves unused does not
+  flow back. A standing approval does not answer a child's request for a limited
+  entry. A copy of a session that the server starts to handle an event is a child
+  too, whatever the event was.
+- **A session that continues under a new id**, after a resume, a restart or a move
+  to another account, takes over the remaining count, and the old id keeps nothing.
+  An unknown remainder counts as used up.
+- **A decision with entries for several gates** is divided by the source: each gate gets
+  a part, together no more than was decided. Gates share no count.
 
 ### The risk tag
 

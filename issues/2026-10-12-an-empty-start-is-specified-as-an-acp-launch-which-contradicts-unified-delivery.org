@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: open (decided 2026-12-27: an empty start launches the native agent; not built)
   :recorded: 2026-10-12
   :observed_in: agent-harbor @ 65cd9e60a (spec and code); behaviour measured with the installed ah 0.6.7 (/nix/store/ss7hbc2j4amc7x7gm7cdlhqs2qhb1w18-agent-harbor-0.6.7)
   :area: specs/CLI/direct-launchers.md (§ "Starting empty"); ah-lib/skills/agentic-development/Sessions.md (§ "Launching a session"); crates/ah-cli/src/common_agent_flags.rs (EmptyStart, empty_start_refusal, LaunchingCommand::agent_launcher_empty_start)

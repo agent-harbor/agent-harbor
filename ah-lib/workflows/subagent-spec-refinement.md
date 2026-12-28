@@ -112,7 +112,9 @@ decide when the work is done. In this campaign the `ah` CLI provides review
 dispatch and state; YOU provide the judgment and the edits. The mapping is:
 
 - The `--review-only` command given under _Campaign parameters_ at the end of
-  this prompt (add `--guidance "<brief>"` to steer one round)
+  this prompt (add `--guidance "<brief>"` to steer one round; a brief sets the
+  lens or the scope and never mentions earlier rounds, their findings or the
+  result you expect)
   ≈ dispatching this round's INDEPENDENT reviewers. It packs the subsystem
   bundle from the files as they are on disk, runs the reviewers and the UNPRIMED
   triage, and writes the typed-org findings to the path it prints
@@ -192,6 +194,9 @@ reviewing them. Never end your turn while a review process is alive.
 1. READ ALL SPECS (see above) so every judgment is made under full cross-spec
    understanding. Then inspect state: `ah spec status --project-name
 ${project_name}` to see the tracked subsystems and their review history.
+   Check that the working copy holds the latest integrated spec text: a review of
+   stale text is wasted. If it is behind and you may not update it, say so in
+   your report.
 
 2. For the next subsystem worth reviewing, DECIDE this round's review lenses and
    modality (open-ended: which personas/framings expose the most risk right now;
@@ -209,9 +214,12 @@ ${project_name}` to see the tracked subsystems and their review history.
    never count it as a clean review.
 
 4. JUDGE every finding under your full cross-spec understanding. For each one,
-   decide ACCEPT / REJECT / DEFER and re-grade its severity. REJECT findings that
+   find the text it cites in the current document and test the claim against it,
+   then decide ACCEPT / REJECT / DEFER and re-grade its severity. When only part
+   of a finding holds, accept only that part. REJECT findings that
    are wrong, out of scope for this subsystem, or ALREADY COVERED in a sibling
-   spec; DEFER ones that depend on an unresolved decision. A finding that would
+   spec, and add no explanation where the text was already clear; DEFER ones that
+   depend on an unresolved decision. A finding that would
    change an owner requirement (anything the spec records as confirmed by its
    owner or as a requirement) is an OWNER DECISION: DEFER it and
    list it in your report — never apply it. Check a reviewer's factual claim
@@ -246,8 +254,10 @@ ${project_name}` to see the tracked subsystems and their review history.
    that gives, per subsystem: one line per round (reviewers that answered,
    findings, accepted / rejected / deferred counts, the commit), the evidence for
    stopping (the last round's accepted severities and which earlier decisions its
-   findings repeat), the owner decisions you deferred, and any reviewer that gave
-   no usable answer. Then STOP. You are not forced to continue until a mechanical
+   findings repeat), the owner decisions you deferred, any reviewer that gave
+   no usable answer, and, for each accepted change, the issue or milestone that
+   plans the implementation work it creates, `none needed` with the evidence, or
+   `unrecorded`. Then STOP. You are not forced to continue until a mechanical
    gate flips — but your stop must rest on that evidence, stated in the report.
 
 # WHEN A ROUND NEEDS A HUMAN

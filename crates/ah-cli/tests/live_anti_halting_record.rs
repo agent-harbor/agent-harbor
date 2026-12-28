@@ -430,9 +430,9 @@ fn node_agent_body(unblock: &Path, shell: &str, mcp: Option<&Path>) -> String {
     )
 }
 
-/// Fast monitor tuning: a 1 s deadline with no extensions (and no minimum
-/// runtime before it), a 2 s diagnosis, checks every 100 ms, evidence under
-/// `evidence`.
+/// Fast monitor tuning: a 1 s deadline with no room for extensions (each
+/// deadline runs the full ladder) and no minimum runtime before it, a 2 s
+/// diagnosis, checks every 100 ms, evidence under `evidence`.
 fn write_config(dir: &Path, evidence: &Path) -> PathBuf {
     let path = dir.join("config.toml");
     std::fs::write(

@@ -574,6 +574,17 @@ The prompt must contain:
   prompt. Why: in the voice prototypes' studies, no talker prompt, decoding setting or
   constrained-answer form met the contract reliably, with either kind of talker. _Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
 
+  **How the engine checks it.** Before a sentence is spoken, a deterministic check holds it back
+  when it states a literal figure, name or date that is in neither the brief, the rest of the
+  prompt nor a finding. The check takes milliseconds. It does not catch a paraphrased claim yet,
+  such as an invented cause or consequence: over 573 recorded sentences from both kinds of talker
+  it held back nothing wrongly, and caught 1 of 10 invented claims. A speech-to-speech talker's
+  text arrives after its audio, so the check cannot run before that talker speaks. The next step,
+  aimed at the paraphrased claims, is to measure routing before the reply: when the brief does not
+  cover the question, the engine itself says "Let me check". Its added time and its accuracy are
+  measured first, and adopting it is a decision of its own.
+  _Approved 2026-12-27 by the principles council (spoken facts check)._
+
   The tests check what the responder states, not whether it mentions the brief.
   _(A finding standing in place of the brief's fact it contradicts: Proposed.)_
 
@@ -649,6 +660,14 @@ nothing is cut off (decided 2026-11-17 by ZK). In the
 prototypes, with pre-fetched facts, findings were ready 2.3-3.9 s after the
 end of speech and heard 4.7-19.9 s after it, because they waited for the
 talker's own reply to end.
+
+☐ A finding belongs to the call, the responder's conversation and the question it
+answers, and it is delivered only into that conversation. When the conversation
+ends, its page navigates away or its provider account changes while a finding
+waits, the finding is dropped and shown on the call's page as not delivered. A
+finding for a question that the user has moved past is offered once and isn't
+spoken over the new question. Workspace facts reach a third-party responder only
+when the workspace's policy allows prompts to that provider. _Design choice, 2026-12-23._
 
 A finding is heard, not read. The assistant phrases it in plain words, saying what it means for the
 decision and why it matters rather than the identifiers behind it. It names a pull request or issue

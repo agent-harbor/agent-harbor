@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: open (narrowed 2026-12-27: a session that ended while it waited on someone is resumed under its own id; the record stays for a session that ended without a wait)
   :recorded: 2026-11-29
   :observed_in: agent-harbor @ 8b3c12e15
   :area: specs/Session-Lifecycle.md § Session State, § Unified Delivery, § Resume / Continuation and Account Affinity; crates/ah-rest-api-contract/src/types.rs (SessionStatus::liveness); crates/ah-running-agent/src/session.rs (Session::end, Session::deliver)

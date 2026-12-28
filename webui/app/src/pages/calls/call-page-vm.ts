@@ -13,12 +13,26 @@
  * - afterwards: its record (`ended`), whose verdict to confirm is answered
  *   here through the call it names, as long as the hub keeps that call.
  *
+ * Opened from a ring's system notification (WCALL-AREQ3; the route reads the
+ * mark from the history state, never the URL: lib/voice/calls/answer-on-open.ts),
+ * the page counts as the Answer: the click is the user's action, so it answers
+ * the ring once, through the shell's rings, which ask for the microphone first
+ * and answer only once it is granted. A denied microphone leaves the ring
+ * ringing with its blocked notice. A ring that no longer rings here is left as
+ * it is, and so is one another device answers while this answer is on its way;
+ * either way the page says why ({@link AnswerOnOpenNote}).
+ *
+ * The route keeps one page as `{id}` changes, so everything the page knows
+ * about a call (its record, whether the answer-on-open was acted on, its note and
+ * a verdict's error) belongs to that id: it starts over when the id changes,
+ * and a read that returns for an earlier id is dropped.
+ *
  * The page never opens a ring stream or a call's event stream of its own: it
  * reads the shell's ({@link ShellCalls}), so an answer from here is the
  * shell's answer, and the shell's call bar and panel take the call.
  */
 
-import { createSignal, onCleanup, type Accessor } from 'solid-js';
+import { createComputed, createEffect, createSignal, on, onCleanup, type Accessor } from 'solid-js';
 
 import type { VoiceCallRecord } from '@agent-harbor/rest-client';
 import { format, t } from '@agent-harbor/webui-shared/l10n';
@@ -43,7 +57,21 @@ export interface CallPageOptions {
   id: Accessor<string>;
   /** `?display=`: `large` shows the call in large-screen mode. */
   display: Accessor<string | undefined>;
+  /** The page was opened to answer (WCALL-AREQ3). Default: no. */
+  answerOnOpen?: Accessor<boolean> | undefined;
+  /**
+   * Called once the page has acted on `answerOnOpen`, answering or not, so
+   * the route can clear the mark and a later visit does not answer again.
+   */
+  onAnswerOnOpenDone?: (() => void) | undefined;
 }
+
+/**
+ * Why a page opened to answer did not: the call was answered on another
+ * device (before the page opened, or while its answer was on its way), or it
+ * is over. (A ring that is missing shows the page's own notice.)
+ */
+export type AnswerOnOpenNote = 'answered_elsewhere' | 'ended';
 
 export type CallPageState =
   | 'loading'
@@ -58,17 +86,41 @@ export function createCallPageVM(services: CallPageServices, opts: CallPageOptio
   const [record, setRecord] = createSignal<VoiceCallRecord | undefined>();
   const [loaded, setLoaded] = createSignal(false);
   const [failed, setFailed] = createSignal(false);
+  const [answerNote, setAnswerNote] = createSignal<AnswerOnOpenNote | undefined>();
+  const [verdictBusy, setVerdictBusy] = createSignal<number | undefined>();
+  const [verdictError, setVerdictError] = createSignal<string | undefined>();
+  /** The id whose answer-on-open the page has acted on, until its mark is cleared. */
+  let answerOnOpenFor: string | undefined;
 
-  const read = () =>
-    services.records.list().then(
+  /** Reads the records for the current id; a result for an earlier id is dropped. */
+  const read = () => {
+    const id = opts.id();
+    return services.records.list().then(
       list => {
-        setRecord(list.find(r => r.recordId === opts.id()));
+        if (id !== opts.id()) return;
+        setRecord(list.find(r => r.recordId === id));
         setLoaded(true);
         setFailed(false);
       },
-      () => setFailed(true),
+      () => {
+        if (id === opts.id()) setFailed(true);
+      },
     );
-  void read();
+  };
+  // Per-call state starts over for each id, before anything renders it, and
+  // the new call's record is read. This also makes the first read.
+  createComputed(
+    on(opts.id, () => {
+      setRecord(undefined);
+      setLoaded(false);
+      setFailed(false);
+      setAnswerNote(undefined);
+      setVerdictBusy(undefined);
+      setVerdictError(undefined);
+      answerOnOpenFor = undefined;
+      void read();
+    }),
+  );
   // A call that is not over changes: its record is read again until it ends.
   const timer = setInterval(() => {
     if (!record()?.endedAt) void read();
@@ -91,8 +143,48 @@ export function createCallPageVM(services: CallPageServices, opts: CallPageOptio
     return loaded() ? 'missing' : 'loading';
   };
 
-  const [verdictBusy, setVerdictBusy] = createSignal<number | undefined>();
-  const [verdictError, setVerdictError] = createSignal<string | undefined>();
+  // Answer-on-open: answer once per mark, as soon as the page knows whether the
+  // ring still rings here. The rings come from the shell at once; the record
+  // needs a read, so a ring that is gone is judged only once the record is
+  // loaded. Acting on it, answered or not, consumes it: the route clears the mark.
+  createEffect(() => {
+    const id = opts.id();
+    if (!opts.answerOnOpen?.()) {
+      // The mark is cleared: a later one, from another click, is acted on again.
+      answerOnOpenFor = undefined;
+      return;
+    }
+    if (answerOnOpenFor === id) return;
+    const current = state();
+    if (current === 'loading') return;
+    answerOnOpenFor = id;
+    if (current === 'ringing') void answerOnOpen(id);
+    else if (current === 'elsewhere') setAnswerNote('answered_elsewhere');
+    else if (current === 'ended') setAnswerNote('ended');
+    opts.onAnswerOnOpenDone?.();
+  });
+
+  /**
+   * Answers ring `id` for the answer-on-open. When another device wins the
+   * race, the shell's rings leave the ring with its notice (rings.ts
+   * `settle`), which the page names too, as for a ring gone before it opened.
+   * The ring no longer rings here then, so the page shows the call's record:
+   * it reads it again at once rather than at the next poll, since the one it
+   * read on opening was written while the ring still rang (no outcome yet).
+   */
+  const answerOnOpen = async (id: string) => {
+    const rings = services.shell?.rings;
+    if (!rings) return;
+    await rings.answer(id);
+    if (id !== opts.id()) return;
+    const left = rings.shown().find(shown => shown.ring.ringId === id);
+    const notice = left?.notice;
+    if (notice?.kind === 'answered_elsewhere') setAnswerNote('answered_elsewhere');
+    else if (notice?.kind === 'missed') setAnswerNote('ended');
+    // Gone with no notice: declined on another device, which the record says.
+    if (notice || !left) await read();
+  };
+
   /** Answers the record's verdict `n`, then reads the record again for its new state. */
   const answerVerdict = async (n: number, action: CallVerdictAction, text?: string) => {
     const callId = record()?.callId;
@@ -124,6 +216,7 @@ export function createCallPageVM(services: CallPageServices, opts: CallPageOptio
     later: (choice: LaterChoice) => void rings()?.later(opts.id(), choice),
     textMe: () => void rings()?.textMe(opts.id()),
     retry: () => void read(),
+    answerNote,
     answerVerdict,
     verdictBusy,
     verdictError,

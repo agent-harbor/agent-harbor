@@ -1,0 +1,90 @@
+#+TITLE: A recorder holds one descriptor for each reporting thread, with no bound
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-26
+  :observed_in: code read at agent-harbor @ c3910f5c06
+  :area: crates/ah-command-trace-shim/src/posix.rs (CLIENT), crates/ah-command-trace-server/src/lib.rs (CommandTraceServer::run)
+  :kind: defect
+  :severity: medium
+  :source: reading, after sessions logged "Too many open files"
+  :END:
+
+* Observed
+
+  The command-trace shim keeps one connection to the recorder for each thread
+  that has reported something (a command's start or end, or output), until the
+  thread ends, its process ends or execs, or the program closes the descriptor.
+  The recorder accepts every connection and holds a descriptor for it as long as
+  it stays open. Neither side has a limit.
+
+  So the number of descriptors depends on what the agent runs: a wide parallel
+  build, or a program that starts commands from many long-lived threads, can
+  hold as many as it likes. At the limit the recorder can open nothing else:
+  no transcript, no recording file, no other client. At this commit one failed
+  accept also ends the command-trace server for the rest of the session
+  (=CommandTraceServer::run= returns, =command_trace_bridge.rs= logs it).
+
+* Expected
+
+  What the agent runs cannot use up the recorder's descriptors. Reporting
+  stays fail-open and never makes a command wait for the recorder
+  (=specs/Command-Execution-Tracing.md= § "2. Fail-Open Connection Strategy").
+
+* Evidence
+
+  By reading, not by a reproduction. The sessions that logged the message are
+  not proof of this cause: on Linux, the recorder also kept one pidfd for each process it
+  had seen in the agent's process group
+  (=crates/ah-recorder/src/pty_utils.rs=), which is a separate defect.
+
+* Suggested direction
+
+  A simple limit is not enough:
+
+  - A limit in the server on accepted connections would leave a later one in the
+    listen queue. The client waits for the answer to its handshake before it
+    sends anything, and the per-thread connection has no timeout, so every new
+    reporting thread or process would wait until another connection ends. The
+    exec-time check opens a connection of its own, with a timeout, and refuses
+    the command when no answer comes.
+  - Closing the connection that has been idle longest is not safe with today's
+    shim: the thread's next message is a plain write to a closed socket, which
+    raises =SIGPIPE= and by default ends the traced program. If the program
+    ignores =SIGPIPE=, that message and the later ones of the thread are lost,
+    because the shim does not connect again after a failed write.
+
+  Two directions:
+
+  1. The shim closes its connection after each message or command. This lowers
+     the number and does not bound it: threads that report at the same time
+     still hold one each. It costs a connect and a handshake every time, and the
+     hooks that may run in a signal handler never connect, so they would have no
+     connection to use.
+  2. The server turns a new client away when it has no place for it: it accepts
+     the connection, waits until the client has sent its handshake (a write to a
+     closed socket would raise =SIGPIPE=) and closes it unanswered. Today's shim
+     then goes on without tracing and tries again at the next report. An
+     exec-time check turned away this way refuses its command. This bounds the
+     number without changing the protocol; what the client would have reported
+     is missing from the recording.
+
+  Until then, a workaround on Linux: the soft limit of a running recorder can be
+  raised without a restart, up to its hard limit:
+
+  : prlimit --pid <pid> --nofile=8192:
+
+  This gives room; it does not stop the growth. Agents and commands that the
+  recorder starts afterwards inherit the raised limit.
+
+  A session can also start with a higher limit. =ah= sets none for the recorder
+  at this commit: every =ah= process of a session has the limit of the shell,
+  terminal multiplexer, service or daemon that started the first one (the daemon
+  raises its own). So sessions of one user can differ.
+
+* Related
+
+  - =specs/Command-Execution-Tracing.md= § "2. Fail-Open Connection Strategy"
+  - =specs/Auto-Daemonization.md= § "Descriptor limit at startup"
+  - =issues/2026-12-26-a-traced-program-that-outlives-its-recorder-can-be-ended-by-sigpipe-at-its-next-report.org=

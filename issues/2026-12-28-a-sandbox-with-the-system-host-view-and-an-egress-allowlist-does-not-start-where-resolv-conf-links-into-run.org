@@ -1,0 +1,76 @@
+#+TITLE: A sandbox with the system host view and an egress allowlist does not start where /etc/resolv.conf links into /run
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: agent-harbor agents @ ec8eb16fe (by reading); measured with a debug build of ah 0.6.29 on Linux
+  :area: crates/sandbox-core/src/process/mod.rs (wire_guest_resolv_conf)
+  :END:
+
+* Observed
+
+  A local sandbox on Linux whose profile combines =host-view = "system"= with
+  =network = "allowlist"= does not start on a host where =/etc/resolv.conf= is a
+  symbolic link that ends in =/run=, as is common with systemd-resolved and
+  NetworkManager. The command is not run, and =ah= exits with 1:
+
+  #+begin_example
+  agent-harbor sandbox: Failed to install per-host egress allowlist firewall: Process execution failed: Failed to bind-mount the filtering resolver's resolv.conf over /etc/resolv.conf: ENOENT: No such file or directory — refusing to run with the guest resolving via an unfiltered upstream — aborting session rather than running with unrestricted network
+  #+end_example
+
+  To reproduce, on such a host, add this profile to the user configuration and
+  run =ah sandbox --sandbox-profile narrow-filtered -- true=:
+
+  #+begin_src toml
+  [sandbox-profiles.narrow-filtered]
+  host-view = "system"
+  mode = "static"
+  network = "allowlist"
+  egress-allowlist = ["example.com"]
+  #+end_src
+
+  By reading, =ah agent start --sandbox= stops in the same way with
+  =host-view = "system"= and =network = "none"= when the agent's model endpoint
+  is a host name, because the agent reaches it through the same filter. That
+  launch was not run for this record.
+
+  Workaround: =host-view = "full"=, where the wider view of the host is
+  acceptable.
+
+* Expected
+
+  =specs/Sandboxing/Sandbox-Profile-Catalog.md= lists =host-view= and =network=
+  as separate fields, and no rule there excludes this pair.
+  =specs/Extensions.md= says that with an egress allowlist "the guest's
+  =/etc/resolv.conf= is pointed at" the filtering resolver. So the sandbox
+  starts, and names resolve through that resolver.
+
+* Evidence
+
+  Linux x86_64, 2026-12-28, =/etc/resolv.conf= ending at
+  =/run/systemd/resolve/stub-resolv.conf=. Each row is one
+  =ah sandbox --fs-snapshots disable= launch with =mode = "static"=:
+
+  | host-view | network   | Command ran | Exit status |
+  |-----------+-----------+-------------+-------------|
+  | system    | allowlist | no          | 1           |
+  | system    | none      | yes         | 0           |
+  | full      | allowlist | yes         | 0           |
+
+  Likely cause, by reading: the =system= view
+  (=sandbox_core::DEFAULT_SESSION_READABLE_PATHS=) has =/etc= but, of =/run=,
+  only =/run/current-system= and =/run/wrappers=. =wire_guest_resolv_conf= mounts
+  its file over =/etc/resolv.conf=. The mount follows the link, whose target
+  is not in the sandbox.
+
+* Suggested direction
+
+  Provide the link's target inside the sandbox so that the mount has a place to
+  land, or put the resolver's file in place of the link itself. The launch must
+  still be refused whenever the filter cannot be put in place. A test covers
+  the pair with =/etc/resolv.conf= as a link into =/run=.
+
+* Related
+
+  None.

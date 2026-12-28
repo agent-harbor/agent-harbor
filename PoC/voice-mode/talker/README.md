@@ -13,10 +13,10 @@ stops a reply at once (barge-in).
 Both deployments are true speech-to-speech models (audio in, interleaved
 text + audio out, no separate STT/TTS), running the same `server.py`:
 
-| Target                            | Model                                                                                                  | Why                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| --------------------------------- | ------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| local (M1 Pro)                    | **LFM2.5-Audio-1.5B**, 8-bit MLX (`mlx-community/LFM2.5-Audio-1.5B-8bit`, mlx-audio 0.6.0)             | 1.5 GB of weights, about 1.2 GB RSS; text system prompt, text turns and an interleaved text+audio reply (6 text tokens, then 12 × 80 ms audio frames), so the side channel comes free. English only, and limited at following instructions (see below).                                                                                                                                                              |
-| gpu (gpu-server-002, RTX 3090 #0) | **MiniCPM-o 4.5** (Qwen3-8B thinker + streaming CosyVoice2-style speech decoder), bf16, HF remote code | Best English conversational quality that fits one 24 GB card and streams: system prompt + voice reference, text turns, and a session KV cache that prefills each 1 s of user audio. It follows the "let me check" rule and speaks findings naturally. Qwen3-Omni-30B-A3B needs about 20 GB even at int4 and still has to run its talker and code2wav, too tight. Qwen2.5-Omni's transformers talker does not stream. |
+| Target                          | Model                                                                                                  | Why                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| local (M1 Pro)                  | **LFM2.5-Audio-1.5B**, 8-bit MLX (`mlx-community/LFM2.5-Audio-1.5B-8bit`, mlx-audio 0.6.0)             | 1.5 GB of weights, about 1.2 GB RSS; text system prompt, text turns and an interleaved text+audio reply (6 text tokens, then 12 × 80 ms audio frames), so the side channel comes free. English only, and limited at following instructions (see below).                                                                                                                                                              |
+| gpu (GPU server 2, RTX 3090 #0) | **MiniCPM-o 4.5** (Qwen3-8B thinker + streaming CosyVoice2-style speech decoder), bf16, HF remote code | Best English conversational quality that fits one 24 GB card and streams: system prompt + voice reference, text turns, and a session KV cache that prefills each 1 s of user audio. It follows the "let me check" rule and speaks findings naturally. Qwen3-Omni-30B-A3B needs about 20 GB even at int4 and still has to run its talker and code2wav, too tight. Qwen2.5-Omni's transformers talker does not stream. |
 
 Other candidates checked (October 2026): Moshi and PersonaPlex can't take
 text inserted mid-conversation; Kimi-Audio, GLM-4-Voice and Step-Audio 2 mini
@@ -33,7 +33,7 @@ Local (Mac):
 ./run.sh test           # silent end-to-end check against it (add --whisper)
 ```
 
-gpu-server-002 (container `voice-talker`, `--restart unless-stopped`, GPU 0
+GPU server 2 (container `voice-talker`, `--restart unless-stopped`, GPU 0
 only, port 8770 on 0.0.0.0, models in `~/voice-poc/hf` on the host):
 
 ```sh
@@ -310,7 +310,7 @@ replace-the-previous-connection logic and is gone.
 
 ## Measured: incremental vs commit prefill (2026-11-02)
 
-`test_client.py --bench 7` against gpu-server-002 (MiniCPM-o 4.5, host load
+`test_client.py --bench 7` against GPU server 2 (MiniCPM-o 4.5, host load
 5). Each utterance is macOS `say` speech, streamed in real time in 20 ms
 appends. One connection per mode is used alternately, and each reply is
 cancelled at its first audio. The table shows medians. "Prefill after
@@ -349,7 +349,7 @@ of it.
 ## Leading silence (VMP-M3, 2026-11-02)
 
 Every MiniCPM-o reply started with about 0.3 s of silence: 30 replies on
-gpu-server-002 had 0.26–0.56 s (median 0.32 s) before their first 20 ms
+GPU server 2 had 0.26–0.56 s (median 0.32 s) before their first 20 ms
 window above RMS 300, the conductor's "audible". It is made in two places.
 The token2wav vocoder pads the first chunk with 160 ms of digital zeros
 (`stepaudio2/token2wav.py`, `Token2wav.stream`). `streaming_generate` puts
@@ -401,14 +401,14 @@ when the model yields it, wherever the sound starts in it. Through the real
 server, the first audio delta is on the wire while the model is still busy
 with the next chunk.
 
-On m1-mini, the operator's desktop, under its everyday load (everyday-use
-figures, not comparable in absolute terms with the m4 VMP-M2 baseline;
+On Mac mini M1, the operator's desktop, under its everyday load (everyday-use
+figures, not comparable in absolute terms with the Mac M4 VMP-M2 baseline;
 2026-11-06), 180 bench runs on this talker against 200 on the VMP-M2
 talker, alternated repeat by repeat: the leading silence the conductor
 measures fell from a median 0.31 s to 0.15 s over 36 cases (shorter in 35),
 and end of speech → first audible reply from 1.78 to 1.45 s.
 [../latency/results/2026-11-05-m1-mini-gpu-server-002-m3.md](../latency/results/2026-11-05-m1-mini-gpu-server-002-m3.md),
-and ../latency/README.md "Talker reply on m1-mini (VMP-M3)".
+and ../latency/README.md "Talker reply on Mac mini M1 (VMP-M3)".
 
 ## The first delta after the trim (VUC, 2026-11-26)
 
@@ -498,7 +498,7 @@ refuses to start if the source no longer matches).
 That patch is written against one model revision, so the backend runs only
 that one: `snapshot_download` fetches `MODEL_REVISION`
 (`d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4`, the snapshot cached on
-gpu-server-002; `gpu/deploy.sh download` pins it too), and
+GPU server 2; `gpu/deploy.sh download` pins it too), and
 `chunked_generate` refuses to patch unless the loaded
 `modeling_minicpmo.py` has that revision's sha256 (`MODELING_SHA256`,
 `check_source`). The three edits alone are exact-count checks on single
@@ -511,9 +511,9 @@ The sweep, one deploy per setting, 20 or 30 replies each with the same
 prompts (`../latency/first_audio.py`; every result, with its deploy, its
 settings and the load of both hosts, in
 [`../latency/results/2026-11-02-gpu-server-002-first-audio-sweep.json`](../latency/results/2026-11-02-gpu-server-002-first-audio-sweep.json)).
-The first five rows ran while m4's load average was 27–42, and the next
+The first five rows ran while Mac M4's load average was 27–42, and the next
 three at 5.7–9.3; the client received the first delta 4–20 ms after the talker
-sent it at every load, so m4's load did not move these numbers.
+sent it at every load, so Mac M4's load did not move these numbers.
 Medians in seconds from `response.create`. "First audible" is the first 20 ms
 window above RMS 300. "2nd chunk late" is the worst arrival of the second
 chunk after the first had played (positive: a stall). WER is voice-stt's
@@ -620,7 +620,7 @@ The fix (`server.py`, `minicpm.py`):
   conversation in the model".
 - `GET /health` reports `gpu_memory` and `conversations`.
 
-Measured on gpu-server-002 (deploy 2026-11-03T04:44:32Z): idle allocated
+Measured on GPU server 2 (deploy 2026-11-03T04:44:32Z): idle allocated
 21 923 878 912 bytes (20 908 MiB) after start, after every one of 15
 context-limit trials' sessions and after every follow-up, exactly;
 before the fix it moved by about 804 MiB between sessions. After each OOM

@@ -10,7 +10,7 @@ REPO_ROOT=$(cd "$SCRIPT_DIR/../.." && pwd)
 VERSION_N=${AH_APK_AI_TOOLS_ROLLBACK_UPGRADE_VERSION_N:-0.0.240}
 VERSION_N_PLUS_ONE=${AH_APK_AI_TOOLS_ROLLBACK_UPGRADE_VERSION_N_PLUS_ONE:-0.0.241}
 DISTRO=${AH_APK_AI_TOOLS_ROLLBACK_UPGRADE_DISTRO:-alpine:3.20}
-FAULT_MODE=${AH_APK_AI_TOOLS_ROLLBACK_UPGRADE_FAULT_MODE:-stale-runner-live-reference}
+FAULT_MODE=${AH_APK_AI_TOOLS_ROLLBACK_UPGRADE_FAULT_MODE:-unsupported-runner-protocol}
 DEFAULT_EVIDENCE_NAMESPACE=native-linux-apk-ai-tools-rollback-upgrade
 EVIDENCE_NAMESPACE=${AH_APK_AI_TOOLS_ROLLBACK_UPGRADE_EVIDENCE_NAMESPACE:-$DEFAULT_EVIDENCE_NAMESPACE}
 
@@ -25,7 +25,7 @@ DOCKER_LOG="$EVIDENCE_DIR/docker.log"
 
 proof_label() {
   case "$FAULT_MODE" in
-  stale-runner-live-reference)
+  unsupported-runner-protocol)
     printf 'container_native_linux_apk_ai_tools_rollback_upgrade_preserves_installed_version\n'
     ;;
   after-successor-before-publication)
@@ -229,7 +229,7 @@ create_ai_tools_payloads() {
 
 main() {
   case "$FAULT_MODE" in
-  stale-runner-live-reference | after-successor-before-publication) ;;
+  unsupported-runner-protocol | after-successor-before-publication) ;;
   *)
     printf 'unsupported APK AI-tools rollback fault mode: %s\n' "$FAULT_MODE" >&2
     exit 1

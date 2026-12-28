@@ -1,0 +1,83 @@
+#+TITLE: Stopping a session paused by freezing waits out its runner unit's stop timeout, and the agent never gets its graceful end
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: the code read on agents 8ef846ef5e; not reproduced on a host
+  :area: crates/ah-core/src/agent_executor/process/user_unit.rs (the runner's unit: =TimeoutStopSec=, =stop_unit=); crates/ah-session-supervision/src/runner_stop.rs (stopping a runner's unit); crates/ah-rest-server/src/executor/session_freeze.rs (pause by freezing)
+  :spec: specs/Agent-Session-Supervision.md §4 ("Pausing and resuming a daemon-launched session"); §5 "Implementation" (the session cgroup in the runner's unit)
+  :kind: defect
+  :severity: low today (a stop of a frozen session takes the unit's whole stop timeout, 2 s, more and ends the agent with SIGKILL); grows with the stop timeout
+  :END:
+
+* Observed
+
+  A supervised session whose runner runs in a user unit of its own is
+  paused by freezing its session cgroup (=cgroup.freeze=), which lies below
+  the unit's cgroup (=Delegate=yes=). Stopping that session stops the
+  runner's unit with =systemctl --user stop=. Read in the code, not timed on
+  a host:
+
+  - systemd sends the unit's processes =SIGTERM= (and =SIGCONT=). A process
+    in a frozen cgroup does not run, so one that handles =SIGTERM= (the
+    agent's command supervisor, which leads its tree, does) cannot run its
+    handler; =SIGCONT= continues a process stopped by a signal, but does not
+    thaw a frozen cgroup. The runner itself is not frozen, but it waits on
+    that supervisor, with a grace of 5 s, so it does not end first.
+  - The frozen members stay until =TimeoutStopSec= has passed. Then systemd
+    sends =SIGKILL=, which does end a frozen process (cgroup v2: a fatal
+    signal kills a task in a frozen cgroup).
+
+  So the person who presses Stop on such a session waits the unit's whole
+  stop timeout (and up to twice it, should the runner exit first: systemd
+  then signals what is left again and waits the timeout again before
+  =SIGKILL=), and the agent is killed without the graceful end a stop
+  gives a running session (it cannot save or report anything on its way
+  out).
+
+* How long it waits today
+
+  =TimeoutStopSec= of the runner's unit is =AGENT_PROCESS_OUTPUT_DRAIN_TIMEOUT=
+  (=crates/ah-core/src/agent_executor.rs=), which is 2 s
+  (=user_unit.rs=, =--property=TimeoutStopSec=2000ms=). So today the
+  extra wait is the whole 2 s (up to 4 s); it grows with any later rise of
+  that timeout. When the supervision side retires a runner's unit
+  (=retire_recorded_runner=, =runner_stop.rs=), =systemctl --user stop=
+  blocks for the whole stop job; only then does =confirm_timeout= (10 s)
+  bound the check that the unit and the runner are gone, so a frozen
+  session lengthens the stop, not that check. A pause by signals
+  (=SIGSTOP=) is not affected: systemd's =SIGCONT= after the =SIGTERM= lets
+  those processes act on it.
+
+* Expected
+
+  A stop of a paused session ends as promptly as a stop of a running one,
+  and the agent gets the same graceful end.
+
+* Likely repair
+
+  Make a frozen session's processes able to act on the stop, or end them
+  at once:
+
+  - thaw the session cgroup right after the =SIGTERM= is sent (for example:
+    =systemctl --user kill --signal=SIGTERM= on the unit, then write =0= to
+    the session cgroup's =cgroup.freeze=, then =systemctl --user stop=), so
+    the agent gets its graceful end within the usual grace; or
+  - when no graceful end is wanted, write =1= to the session cgroup's
+    =cgroup.kill= (Linux 5.14) before stopping the unit, which ends frozen
+    members at once.
+
+  Thawing before the =SIGTERM= would let a paused agent run a moment before
+  it is asked to stop, so the thaw comes after it. A test: freeze a
+  session's cgroup under a real user unit, stop the session, and assert that
+  the stop ends within well under =TimeoutStopSec= and that the agent saw
+  its =SIGTERM= (for the thaw repair).
+
+* References
+
+  - cgroup v2 freezer and =cgroup.kill=:
+    https://docs.kernel.org/admin-guide/cgroup-v2.html#core-interface-files
+  - systemd's stop and its signals: =systemd.kill(5)= (=KillMode=,
+    =SendSIGKILL=) and =systemd.service(5)= (=TimeoutStopSec=):
+    https://www.freedesktop.org/software/systemd/man/latest/systemd.kill.html

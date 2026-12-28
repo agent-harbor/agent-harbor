@@ -4,7 +4,7 @@
   :PROPERTIES:
   :status: in_progress -- repeated terminal status fixed; ordering against the transition's other events and the completeness signal still open
   :recorded: 2026-11-29
-  :observed_in: a private =ah server= 0.6.17 (fresh state directory, loopback) on home-pc; measured by ctf-live, relayed by the ctf-proto manager (Notes 615 and 616)
+  :observed_in: agent-harbor 0.6.17 (a private =ah server=, fresh state directory, loopback) on a NixOS workstation; measured by a client project's real-server tests
   :area: crates/ah-rest-server (the session's status writers: REST updates, the recorder's published status, the teardown that writes the row), crates/ah-rest-server/src/session_lifecycle.rs
   :spec: specs/Session-Lifecycle.md (the session lifecycle journal; =terminalStatusPersisted=)
   :END:
@@ -64,7 +64,7 @@
 
 * Evidence
 
-  - Measured 2026-11-29 by ctf-live on home-pc against a private =ah
+  - Measured 2026-11-29 on a NixOS workstation against a private =ah
     server= (nim-agent-harbor's =testing/real_server_cli=, fresh state
     directory, loopback).
   - Repro: start =ah server= with a fresh state directory; create a probe
@@ -81,7 +81,7 @@
   the teardown that writes the row (=terminalStatusPersisted=). The journal
   de-duplicates by status for the lifecycle feed, but the event log does not.
 
-* Fix (FES-M2 driver, 2026-11-29; manager Note 616)
+* Fix (FES-M2, 2026-11-29)
 
   - =DatabaseSessionStore= drops a =Status= event that is terminal and
     equals the last status event the session's history already holds
@@ -98,3 +98,45 @@
     =workspace error= after the first =failed=), and a signal that the
     history is complete.
 
+* Related
+
+  - =issues/2026-11-27-a-sessions-event-stream-numbers-and-resumes-its-events-differently-on-the-daemon-than-on-a-fresh-server.org=
+  - =specs/Session-Lifecycle.md=
+
+* 2026-12-18: the ordering part, seen from a client on macOS
+
+  Observed with agent-harbor @ ad7f46c390 (ah 0.6.28, macOS arm64, local
+  server). A local server (=ah server start --acp-uds <root>/acp.sock
+  --task-manager-sock <root>/tm.sock --acp-agent-cmd true=, HOME and every
+  XDG base directory under a fresh temporary root, =AH_REST_HOST=127.0.0.1=,
+  a free =AH_REST_PORT=, a test API key) runs a task whose ACP agent command
+  is =true=. The session fails at workspace preparation. Polling
+  =GET /api/v1/sessions/{id}= and
+  =GET /api/v1/sessions/{id}/events/history?limit=200= every second for
+  60 s, the report says =failed= from the first poll and the history stays
+  at 5 events, served newest first, the same in three runs:
+
+  #+begin_example
+  workspace (status error)  <- newest
+  status    (status failed)
+  workspace (status provisioning)
+  status    (status queued)
+  session_repo_inventory_sample
+  #+end_example
+
+  The final status is written once, as the fix above intends, but the
+  =workspace= event with status =error= ("Workspace prepare failed: …") still
+  comes after it. A client that waits through REST alone for "the newest
+  event is a final status" never returns. A Nim client's real-server suites
+  (=tests/test_node_follower_sessions.nim= and =tests/test_node_follower.nim=,
+  paths in that client's own repository, not in this one) stop at that wait:
+
+  #+begin_example
+  Check failed: server.waitForEnd(id)
+  session 7c762d0a-… did not end within 60 s: its report says failed, its history holds 5 events, the newest {"type":"workspace","status":"error",…}
+  #+end_example
+
+  These suites first ran against a macOS server that day. Linux was not
+  measured in this run. A server test for the open part: fail a session at
+  workspace preparation and require the newest history event to be the
+  final =status=, or, once a completeness signal is specified, require it.

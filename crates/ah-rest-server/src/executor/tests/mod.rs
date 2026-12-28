@@ -17823,6 +17823,488 @@ async fn only_a_recorded_narrowing_or_parent_makes_a_sub_session_for_preparation
     Ok(())
 }
 
+/// The Manager's launch settings, each as the Manager's launch stores it: a
+/// feed turn of a baseline conversation with a launch configuration, and
+/// `manager.model-fallback = false`.
+fn managers_launch_settings() -> [(&'static str, serde_json::Value); 2] {
+    [
+        (
+            "managerFeed",
+            serde_json::json!({ "managerFeed": {
+                "conversation": MANAGERS_CONVERSATION,
+                "launch": "resume",
+                "stateDir": "/var/lib/ah/manager-feed",
+                "launchConfig": { "env": { "AH_MANAGER_FORK_ROLE": "event" } },
+            }}),
+        ),
+        (
+            "modelFallback",
+            serde_json::json!({ "modelFallback": false }),
+        ),
+    ]
+}
+
+/// The baseline conversation [`managers_launch_settings`] names.
+const MANAGERS_CONVERSATION: &str = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
+
+/// Create `task` as the Manager's launch leaves it: its row, and its contract,
+/// admitted for the launch caller `manager` with nothing else in it.
+async fn create_managers_task(db: &Database, task: &str) -> anyhow::Result<()> {
+    let sealed =
+        ah_execution_profiles::admission::canonicalize(ah_rest_api_contract::ExecutionContract {
+            schema_version: ah_execution_profiles::admission::CONTRACT_SCHEMA_VERSION,
+            profile: None,
+            profile_revision: None,
+            fields: Default::default(),
+            workspace: None,
+            sandbox: None,
+            closure: None,
+            grants: Default::default(),
+            launch_slot: None,
+            llm_policy: None,
+            contraction: None,
+            policy_revision: ah_execution_profiles::admission::policy_revision([]),
+        })
+        .map_err(|diagnostic| anyhow::anyhow!("{diagnostic}"))?;
+    let contract_id = format!("ctr_{}", uuid::Uuid::new_v4().simple());
+    let mut tx = db.begin_tenant_tx(ah_local_db::DEFAULT_TENANT_ID).await?;
+    let outcome = ah_local_db::ExecutionContracts::insert(
+        tx.as_mut(),
+        ah_local_db::DEFAULT_TENANT_ID,
+        &ah_local_db::NewContract {
+            contract_id: &contract_id,
+            team_key: "",
+            digest: &sealed.digest,
+            document: &sealed.canonical_json,
+            origins: "{}",
+            caller_kind: "manager",
+            caller_ref: Some("evaluation"),
+            task_id: Some(task),
+            session_id: None,
+            parent_contract_id: None,
+            idempotency_key: None,
+            request_digest: None,
+            principal: None,
+            scope_workspace: None,
+            binding: None,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    anyhow::ensure!(
+        matches!(outcome, ah_local_db::ContractInsertOutcome::Inserted(_)),
+        "the Manager's contract was not stored: {outcome:?}"
+    );
+    TaskStore::for_database(db, &TenantContext::default())
+        .create(&ah_local_db::CreateTaskParams {
+            id: Some(TaskId(task.to_string())),
+            prompt: "the Manager's task".to_string(),
+            workspace_path: None,
+            created_by_user_id: None,
+        })
+        .await?;
+    Ok(())
+}
+
+/// A session of `task` created by `request` after the task's launch.
+async fn add_session_to_task(
+    db: &Database,
+    store: &DatabaseSessionStore,
+    request: &CreateTaskRequest,
+    task: &str,
+) -> anyhow::Result<String> {
+    let session = store.create_session(request).await?.pop().expect("a session");
+    store.associate_session_with_task(&session, task).await?;
+    // The binding a restarted server reads.
+    sqlx::query("UPDATE sessions SET task_id = ? WHERE id = ?")
+        .bind(task)
+        .bind(&session)
+        .execute(db.pool())
+        .await?;
+    Ok(session)
+}
+
+/// The Manager's launch settings (`settings.managerFeed`,
+/// `settings.modelFallback`) are honoured on the session the Manager's launch
+/// created. A session of the Manager's task that carries them because its
+/// agent was copied from the Manager's, as a branch stored by an earlier
+/// server does, or a sub-session with a contract of its own, launches as an
+/// ordinary session: neither setting is left on it, and neither adds anything
+/// to its environment or arguments. A session outside the Manager's task that
+/// names one is still refused.
+///
+/// Falsifying mutations: leave the settings on the added sessions, or only
+/// `modelFallback`, and their launch is refused; ask only the contract a
+/// session launches under, and the sub-session's is; decide the options by
+/// that contract, and a setting left on is honoured on the added session.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_session_of_the_managers_task_launches_without_the_managers_settings()
+-> anyhow::Result<()> {
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    for (name, settings) in managers_launch_settings() {
+        let task = format!("the-managers-task-{name}");
+        create_managers_task(db.as_ref(), &task).await?;
+        let mut request = make_request();
+        request.agents[0].agent.software = AgentSoftware::Claude;
+        request.agents[0].settings = serde_json::from_value(settings)?;
+        request.agents[0]
+            .settings
+            .insert("account".to_string(), serde_json::json!("work"));
+        // As the Manager's launch leaves its session: with its record.
+        let manager = add_session_to_task(&db, &store, &request, &task).await?;
+        crate::admission::record_manager_sessions(
+            &db,
+            ah_local_db::DEFAULT_TENANT_ID,
+            &task,
+            std::slice::from_ref(&manager),
+        )
+        .await
+        .map_err(anyhow::Error::msg)?;
+        let added = add_session_to_task(&db, &store, &request, &task).await?;
+        // As the spawn of a sub-session leaves it: a contract of its own.
+        let sub_session = add_session_to_task(&db, &store, &request, &task).await?;
+        store_closure_contract(
+            db.as_ref(),
+            ClosureContractRow {
+                task: &task,
+                caller_kind: "sub-session",
+                caller_ref: Some("implementation"),
+                session_id: Some(&sub_session),
+                parent_contract_id: None,
+                unreadable: false,
+            },
+        )
+        .await?;
+
+        let mut session = store.get_session(&manager).await?.expect("session").session;
+        let context = executor.context_for_launch(&mut session, None).await?;
+        let (env, args) = manager_launch_options(&session, &context, false)?;
+        assert!(
+            !env.is_empty() || !args.is_empty(),
+            "{name} adds something to the Manager's own launch"
+        );
+
+        for (other, contract_of) in [(added, "manager"), (sub_session, "sub-session")] {
+            let mut session = store.get_session(&other).await?.expect("session").session;
+            assert!(
+                session.agent.settings.contains_key(name),
+                "vacuity: the session is stored with {name}"
+            );
+            let stored = session.clone();
+            let context = executor.context_for_launch(&mut session, None).await?;
+            let refusal = manager_launch_options(&stored, &context, false)
+                .expect_err("with the setting left on, the launch is refused");
+            assert!(
+                format!("{refusal:#}").contains("honoured only on the Manager's own launches"),
+                "{name}, {contract_of}: {refusal:#}"
+            );
+            assert_eq!(
+                context.contract.as_ref().map(|contract| contract.stored.caller_kind.as_str()),
+                Some(contract_of),
+                "vacuity: the contract the session launches under"
+            );
+            assert!(
+                context.manager.is_none(),
+                "{contract_of}: not a Manager session"
+            );
+            let (env, args) = manager_launch_options(&session, &context, false)
+                .with_context(|| format!("{name}, {contract_of}: the session starts"))?;
+            assert_eq!(
+                (env, args),
+                (Vec::new(), Vec::new()),
+                "{name}, {contract_of}"
+            );
+            assert_eq!(
+                manager_feed_launch_env(&session)?,
+                Vec::new(),
+                "{name}, {contract_of}"
+            );
+            assert_eq!(
+                session.agent.settings,
+                HashMap::from([("account".to_string(), serde_json::json!("work"))]),
+                "{name}, {contract_of}: only the Manager's settings are taken off"
+            );
+        }
+
+        let unrelated = store.create_session(&request).await?.pop().expect("a session");
+        let mut session = store.get_session(&unrelated).await?.expect("session").session;
+        let context = executor.context_for_launch(&mut session, None).await?;
+        let refusal = manager_launch_options(&session, &context, false)
+            .expect_err("a session outside the Manager's task may not name the setting");
+        assert!(
+            format!("{refusal:#}").contains("honoured only on the Manager's own launches"),
+            "{name}: {refusal:#}"
+        );
+    }
+    Ok(())
+}
+
+/// A relaunch of a session that carries the Manager's settings by copy, by a
+/// server started since the session was stored, resumes that session's own
+/// conversation and nothing of the Manager's. When the
+/// conversation it would resume is the one its `managerFeed` names, the
+/// session ran the Manager's own conversation: the relaunch is refused, naming
+/// the setting, rather than resume it by its id as an ordinary session.
+///
+/// Falsifying mutations: read the context without taking the settings off and
+/// the first relaunch is refused; drop the comparison and the second resumes
+/// the Manager's conversation.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_relaunch_in_the_managers_task_never_resumes_the_managers_conversation()
+-> anyhow::Result<()> {
+    const OWN: &str = "0b5f2c61-7a3d-4e8b-b1c4-5d6e7f8091a2";
+    const FORK: &str = "9e1d2c3b-4a59-4687-96a5-b4c3d2e1f001";
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    let task = "the-managers-task-relaunch";
+    create_managers_task(db.as_ref(), task).await?;
+    let mut request = make_request();
+    request.agents[0].agent.software = AgentSoftware::Claude;
+    request.agents[0].settings = serde_json::from_value(serde_json::json!({
+        "managerFeed": {
+            "conversation": MANAGERS_CONVERSATION,
+            "launch": "fork",
+            "forkConversation": FORK,
+            "stateDir": "/var/lib/ah/manager-feed",
+        },
+        "modelFallback": false,
+    }))?;
+    let added = add_session_to_task(&db, &store, &request, task).await?;
+    // The server restarts: another store and executor over the same rows, which
+    // still hold the settings.
+    drop((executor, store));
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    let stored = store.get_session(&added).await?.expect("session").session;
+    assert!(
+        stored.agent.settings.contains_key("managerFeed"),
+        "vacuity: the stored session carries the setting"
+    );
+    let resuming = |id: &str| {
+        ah_core::AgentLaunchConfig::new_for_fork(
+            AgentType::ClaudeCode,
+            "/workspace/resumed".into(),
+            "/workspace/resumed/.claude/session.jsonl".into(),
+        )
+        .with_resume_identifier(id)
+    };
+    let inputs = executor
+        .resumed_launch_inputs(&added, &resuming(OWN))
+        .await
+        .context("a session's own conversation is resumed as any other's")?;
+    assert!(
+        !inputs.extra_cli_args.iter().any(|arg| arg == "--manager-feed"
+            || arg.contains(MANAGERS_CONVERSATION)
+            || arg.contains(FORK)),
+        "{:?}",
+        inputs.extra_cli_args
+    );
+    for managers in [MANAGERS_CONVERSATION, FORK] {
+        let refusal = executor
+            .resumed_launch_inputs(&added, &resuming(&managers.to_ascii_uppercase()))
+            .await
+            .expect_err("the Manager's conversation is not resumed by an ordinary session");
+        assert!(
+            format!("{refusal:#}")
+                .contains("settings.managerFeed names the conversation this session would resume"),
+            "{managers}: {refusal:#}"
+        );
+    }
+    Ok(())
+}
+
+/// A session of the Manager's task whose copied launch configuration sets a
+/// variable the workspace's configuration named is not started without it
+/// unsaid: the launch and the relaunch are refused, naming the variable and
+/// not its value.
+///
+/// Falsifying mutation: drop every variable and both start.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_configured_variable_of_the_manager_refuses_the_launch_by_its_name() -> anyhow::Result<()>
+{
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    let task = "the-managers-task-variable";
+    create_managers_task(db.as_ref(), task).await?;
+    let mut request = make_request();
+    request.agents[0].agent.software = AgentSoftware::Claude;
+    request.agents[0].settings = serde_json::from_value(serde_json::json!({
+        "managerFeed": {
+            "conversation": MANAGERS_CONVERSATION,
+            "launch": "resume",
+            "stateDir": "/var/lib/ah/manager-feed",
+            "launchConfig": { "env": { "HTTPS_PROXY": "http://the-proxy.test:8080" } },
+        },
+    }))?;
+    let added = add_session_to_task(&db, &store, &request, task).await?;
+    let mut session = store.get_session(&added).await?.expect("session").session;
+    let resume = ah_core::AgentLaunchConfig::new_for_fork(
+        AgentType::ClaudeCode,
+        "/workspace/resumed".into(),
+        "/workspace/resumed/.claude/session.jsonl".into(),
+    )
+    .with_resume_identifier("0b5f2c61-7a3d-4e8b-b1c4-5d6e7f8091a2");
+    let first = executor.context_for_launch(&mut session, None).await.map(|_| ());
+    let relaunch = executor.resumed_launch_inputs(&added, &resume).await.map(|_| ());
+    for (what, outcome) in [("the launch", first), ("the relaunch", relaunch)] {
+        let refusal = format!("{:#}", outcome.expect_err(what));
+        assert!(refusal.contains("'HTTPS_PROXY'"), "{what}: {refusal}");
+        assert!(!refusal.contains("the-proxy.test"), "{what}: {refusal}");
+    }
+    Ok(())
+}
+
+/// The first launch of a session (`start_task`) takes the Manager's settings
+/// off before anything reads them. The session belongs to the Manager's task
+/// and carries both by copy; its work is handed to another server, so what
+/// that server is sent shows what the launch kept, and no agent runs here.
+///
+/// The remote side is the fake launcher and dispatcher of the hand-off tests
+/// above: they record the request and start nothing.
+///
+/// Falsifying mutation: let `start_task` read its context without taking the
+/// settings off and the other server is sent both.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_started_session_of_the_managers_task_carries_none_of_its_settings() -> anyhow::Result<()>
+{
+    const REPO: &str = "https://example.test/managers-task-start.git";
+    const COMMIT: &str = "abc123managers";
+    let source = tempfile::tempdir()?;
+    let db = Arc::new(Database::open_in_memory().await?);
+    StartingPointStore::new(db.pool(), &TenantContext::default())
+        .record_layer4_branch_starting_point_artifact(&layer4_params_created_at_for_environment(
+            REPO,
+            COMMIT,
+            Some("refs/heads/main"),
+            "clean",
+            "mock/layer4:managers-task-start",
+            StartingPointExecutionEnvironment {
+                kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                name: "devcontainer".to_string(),
+            },
+            chrono::Utc::now(),
+        ))
+        .await?;
+    let dispatcher =
+        M64FakeRemoteRestTaskDispatcher::success("remote-task-start", vec!["remote-session-start"]);
+    dispatcher
+        .set_session_status("remote-session-start", SessionStatus::Completed)
+        .await;
+    let launcher = M64FakeImageLauncher::remote_rest_access_point(
+        "http://127.0.0.1:65533/managers-task-start".to_string(),
+        "remote-workspace://managers-task-start".to_string(),
+    );
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None)
+        .with_provider_native_image_launcher(launcher)
+        .with_remote_rest_task_dispatcher(dispatcher.clone())
+        .with_remote_rest_handoff_cleanup_poll_interval(Duration::from_millis(25));
+
+    let task = "the-managers-task-start";
+    create_managers_task(db.as_ref(), task).await?;
+    let mut request = m64_request_with_runtime(
+        REPO,
+        "main",
+        COMMIT,
+        Some("clean".to_string()),
+        RuntimeType::Devcontainer,
+    );
+    request.workspace_path = Some(source.path().to_string_lossy().to_string());
+    for (_, settings) in managers_launch_settings() {
+        let settings: HashMap<String, serde_json::Value> = serde_json::from_value(settings)?;
+        request.agents[0].settings.extend(settings);
+    }
+    let added = add_session_to_task(&db, &store, &request, task).await?;
+    executor.start_task(&added).await?;
+
+    let sent = dispatcher.requests().await;
+    assert_eq!(sent.len(), 1, "the session starts once");
+    assert_eq!(
+        sent[0].request.agents[0].settings,
+        HashMap::new(),
+        "the settings the other server is sent"
+    );
+    Ok(())
+}
+
+/// The Manager's launch records its session beside another writer. A second
+/// connection holds SQLite's write lock with a write staged while the task's
+/// contract is read, and commits between that read and the insert of the
+/// record. The launch does not fail with "database is locked", and the record
+/// is there. The moment of the commit is fixed by the call, not by a delay.
+///
+/// Falsifying mutation: read the contract and insert the record in one
+/// transaction. SQLite then refuses the insert at once, because the
+/// transaction's snapshot is older than the commit
+/// (<https://sqlite.org/isolation.html>, `SQLITE_BUSY_SNAPSHOT`).
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn the_managers_session_is_recorded_beside_another_writers_commit() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let url = format!("sqlite:{}", directory.path().join("state.db").display());
+    let db = Database::open(
+        &url,
+        &ah_local_db::PoolConfig {
+            min_connections: 1,
+            max_connections: 3,
+            ..ah_local_db::PoolConfig::default()
+        },
+    )
+    .await?;
+    let org = ah_local_db::DEFAULT_TENANT_ID;
+    let task = "the-managers-task-two-writers";
+    let session = "the-managers-session".to_string();
+    create_managers_task(&db, task).await?;
+
+    let mut writer = db.pool().acquire().await?;
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut *writer).await?;
+    let staged = sqlx::query("UPDATE tasks SET prompt = 'renamed' WHERE id = ?")
+        .bind(task)
+        .execute(&mut *writer)
+        .await?
+        .rows_affected();
+    assert_eq!(staged, 1, "vacuity: the other writer changes a row");
+    let commit = async {
+        sqlx::query("COMMIT")
+            .execute(&mut *writer)
+            .await
+            .expect("commit the other writer");
+    };
+    crate::admission::record_manager_sessions_after(
+        &db,
+        org,
+        task,
+        std::slice::from_ref(&session),
+        commit,
+    )
+    .await
+    .map_err(anyhow::Error::msg)?;
+
+    let renamed: String = sqlx::query_scalar("SELECT prompt FROM tasks WHERE id = ?")
+        .bind(task)
+        .fetch_one(db.pool())
+        .await?;
+    assert_eq!(renamed, "renamed", "vacuity: the other writer committed");
+    let mut tx = db.begin_tenant_tx(org).await?;
+    let record = ah_local_db::ExecutionContracts::for_session(tx.as_mut(), org, &session)
+        .await?
+        .context("the session's record was written")?;
+    tx.commit().await?;
+    assert_eq!(
+        (record.caller_kind.as_str(), record.task_id.as_deref()),
+        ("manager", Some(task))
+    );
+    Ok(())
+}
+
 /// A relaunch of a Manager baseline conversation's session is refused: the
 /// relaunch builds a plain native `--resume` with no `--manager-feed`, so the
 /// proxy would run no feed stage and the journal's feed turns would reach the

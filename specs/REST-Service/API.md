@@ -993,6 +993,14 @@ path), with or without WebUI assets. A file the WebUI build itself ships
 under `.well-known/` is still served. A prefix matches whole path segments
 only: `/apiary` is a client-side route.
 
+The directories the WebUI build writes its own files to (`/assets/`,
+`/_build/`, and `/legacy/` for the display-only page's legacy bundle,
+WebUI-PRD.md WCALL-REQ9, "Older TV browsers") are not client-side routes
+either: a path under one that names no file is a `404`, and so is a missing
+service worker or web app manifest. A browser loading a script or stylesheet
+from there would otherwise get the SPA's page and fail on it as a file that
+does not parse. ☐ The `/legacy/` part is not built yet. _Approved 2026-12-27 by the principles council (q-20261219T064333-ad2f83)._
+
 _Rationale._ Machine clients request these paths. A `200 text/html` page in
 place of a missing document reads to them as a document that exists and
 does not parse: the fleet hub answered
@@ -2583,6 +2591,14 @@ the caller `manager` is refused when it starts. This also covers
 `POST /api/v1/sessions`, which has no contract, and an SDK sub-session, which never
 inherits the setting.
 
+A session that joined the Manager's task, or was branched from a Manager session, is
+not refused for a `managerFeed` or `modelFallback` it carries by copy. It starts
+without them
+([Manager-Agent.md FM-REQ36](../Manager-Agent.md#fm-req36-claude-codes-manager-sessions-are-made-by-the-proxy-fed-baseline)).
+`POST /api/v1/sessions/{id}/branch` answers `400` when the Manager's launch
+configuration sets a variable the branch would lose, and names the variable and not its
+value. That holds for a person's request and for one with the task's SDK token.
+
 #### Context Breakdown
 
 Approved by the operator on 2026-11-11
@@ -3606,8 +3622,10 @@ _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)
   a Manager acted on it. Its fields are `kind` (`answered`, `reframed`,
   `passed_on` or `proposed`), `at`, `forkSessionId`, `reason`, `specRefs`,
   `sources`, `manager` and, for `reframed`, `reframedRequestId`. `manager`
-  names the Manager (approval: pending: the field and the name it holds), and
-  `forkSessionId` links to the Manager session that acted when it is known
+  names the Manager by the name it had when it acted (_Approved 2026-12-28
+  (routine Design, under the operator's rulings of 2026-12-21 and
+  2026-12-27): the field and the name it holds._), and `forkSessionId` links to the Manager session that
+  acted, present only when the server knows it
   (_Approved 2026-12-27 by ZK (record of a Manager act)._ "The Manager's name,
   plus a link to its session when known";
   [Manager-Agent.md → The record of a Manager act](../Manager-Agent.md#the-record-of-a-manager-act))
@@ -3654,15 +3672,22 @@ _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)
   (_Approved 2026-11-26 by ZK (B35)._ The user sees
   that the Manager is composing, and it never stops the user from answering;
   [Inbox-Prioritization.md → Manager composing](../Inbox-Prioritization.md#manager-composing)).
-  _Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, stop-manager)._ The field is
-  `{"claimant", "since", "expiresAt"}`, the live claim a Manager holds on the
-  item in this server's claims (§ Claim an inbox item): its claimant (a
-  scheduler's `evaluation-scheduler:<instance id>`, or a Manager session's
-  id), when the claimant took it (a renewal keeps it) and when it lapses
-  unless renewed. It is absent while no Manager holds the item, while the
-  operator holds it (the user's send or the stop action), and for a
-  Manager session's hold of its own session, which composes no answer. It
-  is read from the claims in memory, so the polled read costs nothing more.
+  _Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, stop-manager)._
+  _Approved 2026-12-28 (routine Design, under the operator's ruling of
+  2026-12-21)_ for the field's shape: it is
+  `{"manager", "since", "expiresAt"}`, from the live claim a Manager holds on the item in this
+  server's claims (§ Claim an inbox item): the name of the Manager composing,
+  as a record of its act would name it
+  ([Manager-Agent.md → The record of a Manager act](../Manager-Agent.md#the-record-of-a-manager-act)),
+  when it took the claim (a renewal keeps it) and when the claim lapses
+  unless renewed. The claim's key (a scheduler's
+  `evaluation-scheduler:<instance id>`, or a Manager session's id) stays
+  inside the server, since a client can do nothing with it. It is absent
+  while no Manager holds the item, while the operator holds it (the user's
+  send or the stop action), and for a Manager session's hold of its own
+  session, which composes no answer. The name is resolved when the claim is
+  taken and kept with it, so the polled read costs nothing more (approval:
+  pending).
   On a daemon's merged inbox a fleet item carries its owning server's
   value; a direct session's item on the hub carries none, since its claims
   are held at its origin, whose own inbox shows it.
@@ -7868,6 +7893,143 @@ launch configuration chooses what the Manager's forks run. It refuses:
   directory on this host, or `launchConfig` is unusable, names no `workdir`,
   or pins an executor.
 
+##### Ask the Manager for a Loop Decision
+
+The routes by which a `--loop smart` decision point reaches the server's
+Manager (FM4; design decided 2026-12-21 under
+Shared Design Principle 14, _Single Contract Ownership, Pragmatic Spec–Implementation Co-Evolution, and Familiar Conventions_ (`metacraft-dev-guidelines/policies/design-principles.md`): this section owns the contract, and the SDK and both loops link to it;
+the transport is the long-running-operation shape described below; the
+stateless fallback is the honest interim state for a server with no Manager)
+([Long-Horizon-Task-Execution.md → Axis A](../Long-Horizon-Task-Execution.md#axis-a--the-rigiddynamic-spectrum-the-outer-loop);
+[Manager-Agent.md](../Manager-Agent.md) FM-REQ25).
+
+- `POST /api/v1/manager/loop-decisions`
+- `GET /api/v1/manager/loop-decisions/{id}[?wait=<seconds, 0..30>]`
+
+The loop sends the decision point and the prompt it rendered from the
+situation's template. The server processes it as an event: an event fork of
+its Manager, seeded from the journal and chosen as
+[Manager-Agent.md → Event forks and their lifetime](../Manager-Agent.md#event-forks-and-their-lifetime-fm-req25)
+says, with the journal duty after the prompt. The fork runs for
+minutes, so the `POST` does not wait for it: it answers `202 Accepted` with
+the decision's id at once, and the loop reads the outcome with the `GET`
+(the long-running-operation shape of
+[Google AIP-151](https://google.aip.dev/151) and
+[RFC 9110 § 15.3.3](https://www.rfc-editor.org/rfc/rfc9110#section-15.3.3)). A
+request held open for the whole fork would be cut by the proxies on a hub's
+path, and a retry of it would start a second fork.
+
+Request:
+
+```json
+{
+  "situation": "heartbeat-decision",
+  "prompt": "<the rendered Heartbeat-Decision.md>",
+  "loop": { "plan": "milestones/<plan>.milestones.org", "milestone": "FM4", "iteration": 2 }
+}
+```
+
+`situation` is `heartbeat-decision` or `answer-implementer-question`. `loop`
+names the decision point and is required. `milestone` is any string that, with
+the iteration, names one question: a loop that asks about several sessions in
+one heartbeat extends it (the native driver sends
+`<milestone>/<session>[/<request>]`), so each session is its own point.
+
+**One decision per decision point.** The id is derived from the caller's
+scope (below) and the decision point (`plan`, `milestone`, `iteration`,
+`situation`), so the same point always gets the same id, as an
+[`Idempotency-Key`](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/)
+would give it. A repeated `POST` with the same prompt (a retry after a lost
+response, or a loop restarted at the same iteration that renders the same
+prompt) answers `202` with the decision already running or made and starts no second fork. A
+repeat that names a running or made decision's point with another prompt is
+`422` with `code: "decision_point_mismatch"`: a decision point is decided once,
+and a different prompt for it is a different question. Only an attempt that
+`failed` is replaced: a `POST` for its point starts a new one, whatever its
+prompt, since a retry renders its prompt again.
+
+A decision, in the `POST`'s `202` and the `GET`'s `200`:
+
+```json
+{ "id": "ld-<32 hex>", "status": "running" | "decided" | "failed",
+  "reply": "<the fork's reply text, once decided>",
+  "code": "manager_failed", "detail": "<why, once failed>" }
+```
+
+The decision carries no session id: the decision id is the loop's handle, and
+the Manager's fork session is internal to it (Manager decision, 2026-12-21).
+
+The `GET` waits up to `wait` seconds (`0` to `30`, default `0`; a larger value
+counts as `30`) while the
+decision is `running`, and answers with its state when it changes or the wait
+ends, as the other long-poll routes do. Both loops use their client's default
+timeout: after 30 minutes without an outcome the client gives up, and the loop
+treats that as a failed decision (below). A finished decision is kept for at
+most an hour; the server keeps them in memory, since a restart ends the fork that
+would make one. An unknown, expired or another scope's id is `404`.
+
+**Who may ask.** The fork acts with the organization's consent, so a decision
+is handed to the Manager only by a person whose organization role is owner,
+admin or operator, with either of the two credentials a loop runs with:
+
+- that person's REST credential (a single-user server's local caller is its
+  owner);
+- a TaskOrchestrationSDK token of an orchestrating role (`manager`,
+  `supervisor`) whose signed role claim names that person's role
+  ([Task-Orchestration-SDK.md → The role claim](../Task-Orchestration-SDK.md#authentication-and-scope)):
+  the token `POST /tasks/{id}/sdk-token` mints for its caller (what `ah exec`
+  gives its loop), or the one a task launch is given for the task's creator.
+
+A plain member, a viewer, and a token whose role claim is another role or that
+carries none (a token minted before the claim existed, or by a launch with no
+person's role in hand) are answered `403 Forbidden` with
+`code: "manager_not_permitted"`. A member reaches the Manager by no
+credential: not its own, not a token minted for it, not its task's launch
+token. That refusal is the loop's cue to decide with its stateless supervisor,
+as for `no_manager` below, and the loop says once why (this account's role may
+not use the server's Manager): a member's loop runs as it did before the
+Manager handled loop decisions. Every other refusal stays a failure, and a
+loop never falls back on a generic `401` or `403`: an SDK token of another
+role, a token issued to an operation's execution (which may not steer
+sessions; [Graph-Workflows.md](../Graph-Workflows.md) § Workflow runs), and an
+agent's session token are `403 Forbidden` without that code.
+
+The role is the signed claim's, never the request's: a role named in the body
+is not read, and a token whose claim is edited fails its signature (`401`).
+
+The caller's scope is the token's task, or the REST principal; a decision is
+read only by the scope that asked for it, in the tenant that asked for it.
+
+The `POST` also refuses:
+
+- `409 Conflict` with `code: "no_manager"`: the server runs no Manager
+  (`AH_MANAGER_WORKSPACE_ROOT` is unset), or could not start it (`detail`
+  carries the reason `GET /api/v1/manager/status` reports). The loop then
+  decides with its stateless supervisor, as it does with no server Manager at
+  all, and says so once in its log;
+- `400 Bad Request`: an unknown `situation`, an empty `prompt`, or no `loop`;
+- `422 Unprocessable Entity` without a `code`: a body that lacks `situation` or
+  `prompt`, or whose `loop` lacks one of its three fields;
+- `413 Payload Too Large`: a body over 256 KiB;
+- `429 Too Many Requests` with `code: "tenant_decisions_full"`: the caller's
+  organization already runs 128 decisions. Each new decision point is a new
+  Manager fork, so one organization's decisions are bounded on their own; an
+  organization at its bound refuses only its own new decisions, and a repeat
+  of a running decision is still answered. The loop treats it as a failed
+  decision (below);
+- `503 Service Unavailable`: the server keeps 4096 decisions and every one of
+  them is running.
+
+A decision whose fork fails or makes no decision is `failed` with
+`code: "manager_failed"`, and so is one whose fork has not finished within an
+hour or ended without a decision, so a decision never holds its
+organization's running place for good. A failed decision takes each
+loop's existing failure path: the native driver logs it and goes on without
+the rest of that heartbeat, and the `ah-lib` loop ends its run with the error. It is never a
+fallback to the stateless supervisor: the
+fallback is only for a server with no Manager (`409 no_manager`) and for a
+caller who may not use it (`403 manager_not_permitted`).
+
 ##### List Channels
 
 - `GET /api/v1/manager/channels`
@@ -8115,6 +8277,7 @@ _Approved 2026-11-27 by ZK (the phone proposal, rough notes)._
 - `POST /api/v1/manager/urgent-call-proposals` — a session proposes an urgent call; the Manager decides ([Voice-Channel.md → Urgent Calls](../Voice-Channel.md#urgent-calls)).
 - `POST /api/v1/manager/urgent-calls` — the Manager places an urgent call with its reason, urgency and brief, and optionally the talker's `summary`, the `identifiers` and the `origin`, as for a call request; refused over budget.
 - `POST /api/v1/manager/urgent-calls/{callId}/respond` — `answer`, `decline`, `later` or `text_me`, naming the surface; the first response wins, as for a call request.
+- ☐ On a hub with users a member has at most 4 answered calls open at a time in an organization, over all their devices and teams. An organization has at most 32, and on a single-user hub only that limit holds, since its one user may be a whole household. With no room left, answering another ring is `429` with the reason, and the ring goes on: it can be declined, answered once a call has ended, or answered by somebody who has room. A call is open until its conversation ends, so one whose verdict is still being written or confirmed does not count. The inbox voice mode's call counts, but starting the mode is never refused for these limits. Credentials that name no user count as one member. _Approved 2026-12-27 by the principles council (q-20261226T013713-13c590)._
 - The response routes of call requests and urgent calls accept the user's session cookie from a service worker's same-origin `fetch`, so a notification's Decline, Later and Text me instead need no window. An answer needs the page, which opens the microphone ([WebUI-PRD.md → WCALL-REQ3](../WebUI-PRD.md#wcall-req3-the-microphone-is-asked-on-answer-notifications-from-the-settings-statusproposed)).
 - `GET /api/v1/voice/rings` — the user's call requests and urgent calls that are ringing now, each with its kind, title, situation, reason and Why now (urgent), first question, `ringEndsAt`, whether the call engine is ready (`engineReady`) and whether the call's opening is prepared (`openingReady`: its words and audio are made, and play the instant the call is answered; false while it is made, when it failed, and for a talker that opens live) ([WebUI-PRD.md → Incoming Calls](../WebUI-PRD.md#incoming-calls)).
 - `GET /api/v1/voice/rings/events` — Server-Sent Events: `ring_started` (the ring, as listed above), `ring_updated` (the engine's preparing/ready state, and the opening's) and `ring_ended` (`outcome`: `answered`, `declined`, `later`, `text_me` or `unanswered`, and the surface that gave it), and ✓ `display` (`callId`, `title`, `surface`: a call to show on that surface, see `POST /api/v1/voice/calls/{callId}/display`). On connect it first sends `ring_started` for every ring still ringing. A keep-alive comment every 15 s. `?surface=<id>` names the subscribing surface, declared before with `PUT /api/v1/voice/surfaces/{surfaceId}`, and refreshes when it was last seen. A ring ends on every subscriber within 1 s of its first response. The `display` event: _approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 5)._
@@ -8124,25 +8287,31 @@ _Approved 2026-11-27 by ZK (the phone proposal, rough notes)._
 - ☐ `POST /api/v1/voice/calls/{callId}/microphone` — `{ "muted": true | false }`: mute or unmute the microphone of the surface that carries the call's audio, from that surface or from a companion display. The hub keeps the state and sends it as a `microphone` event (`muted`) on the call's event stream, which replays it on connect. The audio surface applies it to its microphone, and every page shows it. The audio surface sends its own mute and unmute this way too, so all of them agree. Refused: `404` for an unknown call or one that is over, `422` for a body without a boolean `muted`. The response is `202`, since the hub cannot know that the audio surface applied it. _Approved 2026-12-17 by ZK (large-screen Mute and Hang up; large-screen call controls, [WebUI-PRD.md → WCALL-REQ9](../WebUI-PRD.md#wcall-req9-a-large-screen-mode-readable-across-the-room-statusproposed))._
 - `GET /api/v1/voice/calls/{callId}/verdicts` — the call's verdicts (one, or one per item of an inbox voice mode call), each with its number `n` (the item's; 1 for a call's one verdict), its text and its state (`to_confirm`, `confirmed`, `discarded`, `delegated`, or `failed` when the call engine could not write it, with its `error`; a failed verdict has nothing to confirm). The call's `verdict` event carries the same, again on each change.
 - `POST /api/v1/voice/calls/{callId}/verdicts/{n}` — `{ "action": "confirm" | "discard", "text"?: "..." }`; `confirm` with `text` confirms the edited verdict. The Manager relays a confirmed verdict ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)): to the call's `origin`, as a Manager turn in an origin conversation, or to an origin session's owning manager; with no origin it stays in the call's record. A second confirm, or a second discard, is a no-op; deciding a verdict the other way, or answering a failed one, is `409`; an unknown call or number is `404`. Each change reaches the call engine (`verdict_answer`), which keeps it in the call's record.
+- ☐ The hub ends a call itself when its call engine does not. A call hung up before its audio connected is over at once. After any other hang-up the hub waits 10 seconds for the engine to end the call, and then ends it with the hang-up's reason. A call has ended once its `ended` event is sent, and so has the inbox voice mode of an inbox call: its member can start the mode again at once. The event stream stays open for verdicts until the engine has no more to say, and at most 5 minutes after `ended` or the last verdict. A call engine that takes no frame for 10 seconds counts as lost, and its call ends then. A verdict can still be confirmed or discarded after the stream has closed, as long as the hub keeps the call; the change then no longer reaches the call engine. _Approved 2026-12-27 by the principles council (q-20261226T013713-13c590)._
 - `POST /api/v1/voice/inbox-mode` — start the inbox voice mode, naming the surface; returns the call's `callId`. `DELETE /api/v1/voice/inbox-mode` ends it at once ([Voice-Channel.md → The Inbox Voice Mode](../Voice-Channel.md#the-inbox-voice-mode)). Starting the mode raises the Manager event `inbox_item_brief_needed` for the first item, and each item becoming current raises it for the next ([Manager-Agent.md → FM-REQ25](../Manager-Agent.md#fm-req25-events-are-processed-by-short-lived-event-forks-seeded-from-the-journal-how-long-a-fork-lives-is-a-knob---loop-smart)); the hub asks the Manager by that event, not by a REST call (_Approved 2026-12-17 by ZK (inbox voice brief event and toggle)._).
 - `GET /api/v1/manager/inbox-items/{itemId}/brief` — the brief the Manager wrote for an inbox item, as a context resource in the call brief's template, as `GET /api/v1/manager/call-requests/{requestId}/brief` is for a call request. It carries the `item_revision` it describes and when it was written. `404` while no brief is written (_Approved 2026-12-17 by ZK (inbox voice brief event and toggle)._).
+- ☐ The hub keeps an item's brief for a day at most, and at most 64 briefs of one member, the newest ones. After that the answer is `404` again, until a later call of the inbox voice mode comes to the item and asks the Manager for a new one. _Approved 2026-12-27 by the principles council (q-20261226T013713-13c590)._
 - `POST /api/v1/voice/inbox-mode/next`, `/back` and `/skip` — the inbox voice mode's commands ([Voice-Channel.md → Moving between items](../Voice-Channel.md#moving-between-items)), from any of the call's surfaces, naming it.
 - `POST /api/v1/voice/calls/{callId}/display` — `{ "surface": "<id>" }`: show the call on that surface as its companion display; the surface's page opens `/calls/{callId}?display=large` ([Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities)). ✓ The hub tells the surface with a `display` event on the user's ring stream (`callId`, `title`, `surface`). A page subscribed as that surface (`?surface=<id>`) opens the call; every other page ignores it, and a surface that is not subscribed when it is sent does not get it later. Refused: `404` for an unknown call or one that is over; `422` for a surface the hub does not know, one declared with `screen: "none"`, or the surface that carries the call's audio. The response is `202`, since the hub cannot know that the page opened. _Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 5)._
 - `PUT /api/v1/voice/surfaces/{surfaceId}` — declare or correct a surface (`label`, capabilities); a capability left out keeps the one declared before, and a body `id` other than the path's is `422`, as is a `kind`, `screen` or input outside the lists of [Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities). `GET /api/v1/voice/surfaces` lists the user's, the one seen last first, each with `lastSeenAt` and ✓ `online` (a page is subscribed to the ring stream as that surface now, [Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities); _Approved 2026-12-12 by ZK (online surfaces)_). A response to a ring declares its surface the same way.
 - ☐ `GET /api/v1/voice/surfaces/{surfaceId}/display` — for a page that polls instead of subscribing to the ring stream ([WebUI-PRD.md → WCALL-REQ9](../WebUI-PRD.md#wcall-req9-a-large-screen-mode-readable-across-the-room-statusproposed), the display-only page): the call shown on that surface now, `{ "callId", "title" }`, or `204` when there is none. The hub keeps the latest `POST /voice/calls/{callId}/display` for each surface until that call is over. A poll counts the surface online for 10 s after it ([Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities)). `404` for a surface the hub does not know. _Approved 2026-12-17 by ZK (old-TV display page)._
 - ☐ `GET /api/v1/voice/calls/{callId}/events` with `Accept: application/json` — the same events as the stream, for a page that polls: `{ "events": [...], "next": <n> }`, every event so far, or with `?after=<n>` only those after the `next` an earlier poll returned. _Approved 2026-12-17 by ZK (old-TV display page)._
 - Voice endpoints ([Voice-Apps.md → Pairing and signed requests](../Voice-Apps.md#pairing-and-signed-requests)). _Approved 2026-12-12 by ZK (VA-I1 pairing and signed requests)._
-  - `POST /api/v1/voice/endpoints/pairings` — an unpaired endpoint starts pairing: `{ "deviceName", "publicKey", "surface", "nonce" }` (the key and nonce base64url); returns `201 { "pairingId", "hubNonce", "expiresAt" }`. No user session: it is limited per source address, and refused (`409`) for a key already paired or (`429`) beyond 5 waiting from that address.
+  - A server not configured for a single user answers `404 { "error", "code": "voice_endpoints_not_served" }` on every one of these routes ([Voice-Apps.md → Pairing and signed requests](../Voice-Apps.md#pairing-and-signed-requests), "Which hubs"). _Proposed 2026-12-25, pending approval._
+  - ☐ _Approved 2026-12-27 by ZK (tui answer)._ A refused signed request is `401 { "error", "code" }`: `code` is `malformed`, `stale`, `not_paired`, `bad_signature` or `replayed` ([Voice-Apps.md → Pairing and signed requests](../Voice-Apps.md#pairing-and-signed-requests)), and `error` is text for a person. Only `not_paired` means the endpoint should pair again. An unreadable registry is `500`. The id that signs is the one in the path: the pairing id for `GET .../pairings/{pairingId}`, the endpoint id on every other route. `POST .../pairings` has no id in its path: it signs as the key it sends, `X-AH-Endpoint` equal to the `publicKey` in its body, else `bad_signature`; it is never `not_paired`. `GET /api/v1/voice/endpoints/{endpointId}/config` also returns `"terminals": { "screen_off_secs", "stay_on" }`, which its `configVersion` covers ([Voice-Apps.md → Endpoint configuration](../Voice-Apps.md#endpoint-configuration)).
+  - `POST /api/v1/voice/endpoints/pairings` — an unpaired endpoint starts pairing: `{ "deviceName", "publicKey", "surface", "nonce" }` (the key and nonce base64url); returns `201 { "pairingId", "hubNonce", "expiresAt" }`. No user session: it is limited per source address, and refused (`429`) beyond 5 waiting from that address. ☐ _Approved 2026-12-27 by ZK (tui answer):_ it is signed with the key it sends, `X-AH-Endpoint` carrying that public key in base64url, the same value as `publicKey`; for a key already paired it returns `200 { "endpointId" }` in place of the `409`; a signature that does not verify is `401` `bad_signature`, for a paired key and an unknown one alike.
   - `GET /api/v1/voice/endpoints/pairings/{pairingId}` — the endpoint asks about its pairing, signed with the key it named: `{ "state": "pending" | "paired" | "cancelled", "endpointId"? }`.
   - `GET /api/v1/voice/endpoints/pairings` — the hub's waiting pairings, for any user allowed to pair endpoints, on a trusted device: id, device name, surface, expiry. The code is never returned.
   - `POST /api/v1/voice/endpoints/pairings/{pairingId}/confirm` — `{ "code", "room" }`; `201` with the endpoint, `422` for a wrong code (the third cancels the pairing), `410` once it has expired or been cancelled.
   - `DELETE /api/v1/voice/endpoints/pairings/{pairingId}` — cancel a waiting pairing.
   - `GET /api/v1/voice/endpoints` — the registry: `endpointId`, device name, room, surface, `pairedAt`, `lastSeenAt`. `PATCH /api/v1/voice/endpoints/{endpointId}` changes the `room`; `DELETE` revokes its key.
+  - ☐ _Approved 2026-12-27 by ZK (tui answer)._ `GET /api/v1/voice/endpoints/hub-link` — for "Add a device", to the same users as the waiting pairings: `{ "links": ["https://<host>[:<port>]#fp=<sha256>" | "https://<host>[:<port>]#public", ...], "caFingerprint": "<hex>" | null }`. One link per DNS name and IP address of the certificate the hub serves, on the port it serves TLS on (the port is omitted when it is 443). Loopback names and addresses are left out. Each link ends with `#fp=<sha256>` or `#public` ([Voice-Apps.md → The hub's certificate](../Voice-Apps.md#pairing-and-signed-requests)): `#fp=` with the fingerprint of the hub's own CA for `tls_mode = "internal-ca"`; `#public` for an ACME certificate; for a certificate the operator supplied, `#fp=` with the fingerprint of the last certificate in the chain the hub serves when that certificate is self-signed, and `#public` otherwise. A `#public` link is given only for a DNS name, never for an IP address. `caFingerprint` is that fingerprint (SHA-256 SPKI, 64 lower-case hex digits), or `null` for `#public`. `links` is empty when the hub serves no https, and the page then says that no device can pair with it ([Voice-Apps.md → The hub's certificate](../Voice-Apps.md#pairing-and-signed-requests)). `404 voice_endpoints_not_served` as on the other routes.
   - An endpoint's own requests carry `X-AH-Endpoint`, `X-AH-Timestamp` (RFC 3339), `X-AH-Nonce` and `X-AH-Signature` (base64url); a missing, wrong, stale or repeated signature, or an unpaired key, is `401`.
   - ☐ _Approved 2026-12-27 by the principles council (q-20261224T134833-f7c9d9)._ The endpoint's own routes after pairing, each signed as the path's `endpointId` (any other signer is `401`), and exempt from user authentication like the pairing status request:
-    - `POST /api/v1/voice/endpoints/{endpointId}/heartbeat` — the 30 s beat of [Voice-Apps.md → Health](../Voice-Apps.md#health), with the body named there (camelCase JSON; unknown fields, and a `powerLog` of more than 1440 samples, are `422`). Returns `200 { "configVersion" }`. The registry (`GET /api/v1/voice/endpoints`) shows each endpoint's latest beat as `heartbeat` and its notes as `notes`.
-    - `POST /api/v1/voice/endpoints/{endpointId}/segments?segment=&chunk=&start=&final=` — one chunk of a VAD-forward speech segment ([Voice-Apps.md → Endpoints too slow for a spotter](../Voice-Apps.md#endpoints-too-slow-for-a-spotter)), `Content-Type: application/octet-stream`, 16-bit little-endian PCM at 16 kHz mono, at most 5 s. Returns `202`. Refused: `409` for a chunk that is not the next of its segment, or an endpoint not in `vad-forward`; `413` over 5 s; `422` for a malformed query or an odd byte count. The registry shows each endpoint's ring as `ring: { "segments", "heldMs" }`, never its audio.
-    - `GET /api/v1/voice/endpoints/{endpointId}/config` — `{ "configVersion", "entry" }`, the endpoint's own entry in `voice-endpoints.toml` ([Voice-Apps.md → Endpoint configuration](../Voice-Apps.md#endpoint-configuration)); `422` with the reason when the file cannot be parsed.
+    - `POST /api/v1/voice/endpoints/{endpointId}/heartbeat` — the 30 s beat of [Voice-Apps.md → Health](../Voice-Apps.md#health), with the body named there (camelCase JSON; unknown fields, a `powerLog` of more than 1440 samples, and texts beyond the bounds named there, are `422`). Returns `200 { "configVersion" }`. The registry (`GET /api/v1/voice/endpoints`) shows each endpoint's latest beat as `heartbeat` and its notes as `notes`.
+    - `POST /api/v1/voice/endpoints/{endpointId}/segments?segment=&chunk=&start=&final=` — one chunk of a VAD-forward speech segment ([Voice-Apps.md → Endpoints too slow for a spotter](../Voice-Apps.md#endpoints-too-slow-for-a-spotter)), `Content-Type: application/octet-stream`, 16-bit little-endian PCM at 16 kHz mono, at most 5 s. Returns `202`. Refused: `409` for a chunk that is not the next of its segment, or an endpoint not in `vad-forward`; `413` over 5 s; `422` for a malformed query or an odd byte count. A chunk that starts before the audio held of its segment is `409`; the ring keeps at most 30 s of samples, each for at most 30 s after the hub received it. The registry shows each endpoint's ring as `ring: { "segments", "heldMs" }`, never its audio.
+    - `POST /api/v1/voice/endpoints/{endpointId}/excerpts?segment=&start=&level=&hit=` — one excerpt after the endpoint's own spotter's hit ([Voice-Apps.md → The rolling buffer](../Voice-Apps.md#the-rolling-buffer)), `Content-Type: application/octet-stream`, 16-bit little-endian PCM at 16 kHz mono, at most 30 s (960000 bytes). `hit` is given 1 to 16 times, each `<offsetMs>:<score>:<trigger>`. Returns `202 { "excerptId" }` before any verdict. Refused: `409` for a `segment` and `start` the hub already holds, or an endpoint in `vad-forward`; `413` over 30 s; `422` for an unknown, missing or malformed parameter, an empty body or an odd byte count, or a hit outside the audio; `429` while 4 excerpts of the endpoint are undecided.
+    - `GET /api/v1/voice/endpoints/{endpointId}/config` — `{ "configVersion", "entry" }`, the endpoint's own entry in `voice-endpoints.toml` ([Voice-Apps.md → Endpoint configuration](../Voice-Apps.md#endpoint-configuration)); `422` `{ "code": "config_unreadable" }` when the file cannot be parsed; the reason goes to the hub's log only.
 - `GET /api/v1/voice/call-records?since=…` — the user's calls, call requests and urgent calls alike, with their outcomes, durations, decisions and verdict states, from the records the hub keeps across restarts. ✓ `{ "records": [...] }`, newest first, at most 500, each with `recordId` (the call request's or urgent call's id), `kind` (`call_request` or `urgent_call`), `title`, `callId` (the call an answer opened), `outcome` (as `ring_ended`'s; null while it rings), `answeredOn` (the label of the surface that gave it), `endReason` (why the answered call ended), `origin`, `decisions` (as the call's `decision` events), `verdicts` (`n`, `state`, `text`, `confidence`), `transcript` (each spoken turn's `role`, `turn` and `text`, at most 2000), `brief`, `rangAt`, `answeredAt` and `endedAt` (RFC 3339; a duration is the difference), `situation`, and an urgent call's `reason`, `urgency`, `whyNow` and `urgentMark` (`yes`, `no` or null). `since` (RFC 3339) keeps the records that rang at or after it. A verdict answered after the hub forgot its call is not recorded.
 - `POST /api/v1/manager/urgent-calls/{callId}/mark` — the user's "was this urgent?" mark, yes or no. ✓ `{ "mark": "yes" | "no" }`; the response gives the record's `recordId` and `urgentMark`. A later mark replaces it. `404` for an unknown call or a call request, `422` for any other value.
 - `GET /api/v1/manager/urgent-calls?since=…` — the urgent-call records. ✓ As `GET /api/v1/voice/call-records`, urgent calls only.
@@ -8294,8 +8463,8 @@ then prepares the spec edit at once: one commit that flips the card in place fro
 (with the edited text, if any), on a branch `areq/approve-<id>` on top of the branch
 that holds the card, built without touching any checkout (`landing.state: "pending"`, `branch` set, `message` says how it
 lands). `ah agent areq land <KEY> --session <handle>`, run in the repo's dev shell,
-registers it with the landing queue and pushes it (`queued`), or for a spec repo pushes
-it and opens a PR to `latest` (`pr_open`, `url`). Once the card is on the integration
+registers it with the landing queue and pushes it (`queued`), or, when the repository has
+no landing queue serving the branch that holds the card, pushes it and opens a PR into that branch (`pr_open`, `url`). Once the card is on the integration
 branch the ledger reports `landed`. A failure at any step is `failed` with its reason;
 the approval stands. The server never commits to a mainline.
 
@@ -8338,7 +8507,7 @@ Body: `{ "title"?: string, "text"?: string }` (at least one).
 stage (its `detail` names the stage), except that an agent-added requirement
 (`provenance: "agent"`) may be edited too. The edited text is a spec edit of the
 card and lands the way approval's does, through the landing queue or a pull
-request to `latest`
+request into the branch that holds it
 ([Manager-Agent.md → Approving, rewording and rejecting](../Manager-Agent.md#approving-rewording-and-rejecting)).
 ☐ TODO (ux-ledger): the in-place card edit replaces the proposal-record path,
 which the operator struck on 2026-11-19.
@@ -8407,8 +8576,8 @@ request acts on, on `POST /api/v1/sessions/{id}/prompt`, `POST
 `POST /api/v1/tasks/{id}/feedback/{fid}/respond` and `POST
 /api/v1/sessions/{id}/permissions/{reqId}`, `POST
 /api/v1/sessions/{id}/sudo-approvals/{rid}/decision` and `POST
-/api/v1/sessions/{id}/domain-approvals/{rid}/decision` (`ah inbox answer` uses the session feedback respond route and
-`ah inbox approve` the same route with `confirm`: a request that is a held permission gate needs
+/api/v1/sessions/{id}/domain-approvals/{rid}/decision` (`ah inbox answer` uses the session feedback respond route,
+or the task's for a request that names no session (☐ not implemented), and `ah inbox approve` the session's with `confirm`: a request that is a held permission gate needs
 `permissions`, a question `questions`):
 
 - the claimed session must be a Manager session (its execution contract's launch
@@ -8479,7 +8648,9 @@ that returns a secret or a credential (credentials, vault, LLM proxy tokens, enr
 and bootstrap tokens) or a session's content (files, diffs, logs, recording, LLM traffic,
 shares). `ah inbox answer` and `ah inbox approve` (FM-REQ54, approved 2026-11-26) add no route: both use
 `POST /sessions/{id}/feedback/{request}/respond`, which is on the allowlist with its consent check
-(`permissions` when the request is a held permission gate, else `questions`). An approval request's decision routes stay
+(`permissions` when the request is a held permission gate, else `questions`). For a request that names no
+session (☐ not implemented; _approved 2026-12-27 by the principles council (q-20261225T024409-627735)_), `ah inbox answer` uses `POST /tasks/{id}/feedback/{fid}/respond`, which is on the allowlist too and
+needs `feedback` in the default auto-answer set of the task's creator (as built; the text on Manager mandates, whose approval is pending, replaces this with the mandate of the task's workspace). An approval request's decision routes stay
 refused to a Manager token (the operator decides them). A token without the claim (the installer's own, an
 API key, a session capability token, the WebUI) is unchanged. General scoped JWTs, for any
 credential, stay the later issue
@@ -12739,6 +12910,8 @@ claims that an endpoint exists.
 | implemented | PUT /api/v1/tasks/{id}/feedback/{fid}/content/{path}         | ah feedback content put <FEEDBACK_ID> <PATH> --task <TASK_ID> --file <FILE> | -                                                                                          |
 | implemented | DELETE /api/v1/tasks/{id}/feedback/{fid}/content/{path}      | ah feedback content delete <FEEDBACK_ID> <PATH> --task <TASK_ID>            | -                                                                                          |
 | implemented | GET /api/v1/manager/status                                   | ah manager status                                                           | -                                                                                          |
+| planned     | POST /api/v1/manager/loop-decisions                          | none                                                                        | `--loop smart` decision point (FM4)                                                        |
+| planned     | GET /api/v1/manager/loop-decisions/{id}                      | none                                                                        | Long-poll a loop decision (FM4)                                                            |
 | implemented | GET /api/v1/manager/channels                                 | ah manager channels list                                                    | -                                                                                          |
 | implemented | POST /api/v1/manager/channels                                | ah manager channels create --type <TYPE>                                    | -                                                                                          |
 | implemented | GET /api/v1/manager/channels/{id}                            | ah manager channels show <CHANNEL_ID>                                       | -                                                                                          |

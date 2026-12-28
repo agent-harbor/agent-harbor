@@ -102,14 +102,14 @@ impl RestHarness {
             acp: acp_cfg,
             ..ServerConfig::default()
         };
-        Self::start_inner(controller, config, Some(backend), None, None, None).await
+        Self::start_inner(controller, config, Some(backend), None, None, None, false).await
     }
 
     pub async fn start_with_config(
         controller: Arc<dyn TaskController>,
         config: ServerConfig,
     ) -> Self {
-        Self::start_inner(controller, config, None, None, None, None).await
+        Self::start_inner(controller, config, None, None, None, None, false).await
     }
 
     /// [`Self::start_with_config`] over a caller-supplied database instead of
@@ -121,7 +121,20 @@ impl RestHarness {
         config: ServerConfig,
         database: Arc<ah_local_db::Database>,
     ) -> Self {
-        Self::start_inner(controller, config, None, None, None, Some(database)).await
+        Self::start_inner(controller, config, None, None, None, Some(database), false).await
+    }
+
+    /// [`Self::start_with_config`] with the grantee resolver production
+    /// installs ([`crate::grantee_resolver::DefaultGranteeResolver`]), over
+    /// `database` or a fresh in-memory one. The other constructors install a
+    /// stub that resolves every caller as an owner, so a test of what a role
+    /// may not do proves nothing on them.
+    pub async fn start_with_resolved_roles(
+        controller: Arc<dyn TaskController>,
+        config: ServerConfig,
+        database: Option<Arc<ah_local_db::Database>>,
+    ) -> Self {
+        Self::start_inner(controller, config, None, None, None, database, true).await
     }
 
     /// Start a server whose local credentials REST API (Credential-Automation
@@ -143,7 +156,16 @@ impl RestHarness {
             acp: acp_cfg,
             ..ServerConfig::default()
         };
-        Self::start_inner(controller, config, None, Some(credentials), None, None).await
+        Self::start_inner(
+            controller,
+            config,
+            None,
+            Some(credentials),
+            None,
+            None,
+            false,
+        )
+        .await
     }
 
     /// Start a server whose session-leadership-migration route
@@ -170,7 +192,7 @@ impl RestHarness {
             acp: acp_cfg,
             ..ServerConfig::default()
         };
-        Self::start_inner(controller, config, None, None, Some(switch_os), None).await
+        Self::start_inner(controller, config, None, None, Some(switch_os), None, false).await
     }
 
     /// Every `start_*` constructor funnels through here.
@@ -190,6 +212,7 @@ impl RestHarness {
         credentials: Option<Arc<dyn crate::credentials_provider::CredentialsProvider>>,
         switch_os: Option<Arc<crate::switch_os_wiring::SwitchOsWiring>>,
         database: Option<Arc<ah_local_db::Database>>,
+        resolved_roles: bool,
     ) -> Self {
         Box::pin(Self::start_inner_unboxed(
             controller,
@@ -198,6 +221,7 @@ impl RestHarness {
             credentials,
             switch_os,
             database,
+            resolved_roles,
         ))
         .await
     }
@@ -209,6 +233,7 @@ impl RestHarness {
         credentials: Option<Arc<dyn crate::credentials_provider::CredentialsProvider>>,
         switch_os: Option<Arc<crate::switch_os_wiring::SwitchOsWiring>>,
         database: Option<Arc<ah_local_db::Database>>,
+        resolved_roles: bool,
     ) -> Self {
         let executor_presence = Arc::new(crate::executor_presence::ExecutorPresenceRegistry::new(
             crate::executor_presence::PresenceConfig::tight_for_tests(),
@@ -486,9 +511,13 @@ impl RestHarness {
             safety_controller: None,
             sudo_approvals: crate::sudo_approvals::SudoApprovalBridge::new(),
             domain_approvals: crate::domain_approvals::DomainApprovalBridge::new(),
-            grantee_resolver: std::sync::Arc::new(
-                crate::grantee_resolver::StubGranteeResolver::owner(),
-            ),
+            grantee_resolver: if resolved_roles {
+                std::sync::Arc::new(crate::grantee_resolver::DefaultGranteeResolver::new(
+                    Arc::clone(&db),
+                ))
+            } else {
+                std::sync::Arc::new(crate::grantee_resolver::StubGranteeResolver::owner())
+            },
             capability_registry: std::sync::Arc::new(capability_registry),
             suggestion_notifier: None,
             share_meter: None,

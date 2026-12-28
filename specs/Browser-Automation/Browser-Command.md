@@ -1715,7 +1715,9 @@ profile's pages; they do not restrict the person's own use of the profile
   | `ah browser-profiles login` (a system Chromium the person drives), the person's own browsing of the profile                                           | person    | none                                                                                                                                                                                                                             |
 
   In the forwarding-setup window the person also signs in; pages the person
-  reaches there are the person's and are not restricted.
+  reaches there are the person's and are not restricted. ☐ Planned: the
+  `email-forwarding-setup` entry of an earlier setup counts as `agent`, in memory,
+  for the forwarding-setup window only.
 
 - **Where.** One choke point: every Electron window the automation host opens
   on an Agent Browser Profile is opened by one function

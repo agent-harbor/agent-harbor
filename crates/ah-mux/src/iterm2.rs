@@ -6,7 +6,7 @@
 //! Implements the Multiplexer trait for iTerm2 using its AppleScript interface.
 //! Based on the iTerm2 integration guide in specs/Terminal-Multiplexers/iTerm2.md
 
-use crate::utils::{TimedCommandError, command_output_with_timeout};
+use crate::utils::{TimedCommandError, cd_prefix, command_output_with_timeout, shell_single_quote};
 use ah_mux_core::*;
 use std::ffi::OsStr;
 use std::process::Command;
@@ -16,6 +16,17 @@ use tracing::{debug, error, info, instrument, warn};
 const DEFAULT_APPLESCRIPT_TIMEOUT_SECS: u64 = 15;
 const PROCESS_TIMEOUT_GRACE_SECS: u64 = 5;
 const AVAILABILITY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `text` between the quotes of an AppleScript string, in which `\` and `"`
+/// are special.
+fn applescript_string_text(text: &str) -> String {
+    text.replace('\\', r"\\").replace('"', r#"\""#)
+}
+
+/// `cmd` started in `cwd`, as the text of the `write text` that types it.
+fn typed_command_text(cwd: Option<&std::path::Path>, cmd: &str) -> String {
+    applescript_string_text(&format!("{}{cmd}", cd_prefix(cwd)))
+}
 
 fn env_timeout_secs(name: &str, default: u64) -> u64 {
     std::env::var(name)
@@ -312,11 +323,14 @@ impl Multiplexer for ITerm2Multiplexer {
                 r#"
                 tell application "iTerm2"
                     tell current session of current tab of current window
-                        write text "cd {}"
+                        write text "{}"
                     end tell
                 end tell
             "#,
-                cwd.display()
+                applescript_string_text(&format!(
+                    "cd -- {}",
+                    shell_single_quote(&cwd.to_string_lossy())
+                ))
             );
 
             self.run_applescript(&cd_script)?;
@@ -358,20 +372,13 @@ impl Multiplexer for ITerm2Multiplexer {
 
         if let Some(cmd) = initial_cmd {
             debug!("Running initial command in new pane: {}", cmd);
-            // Build the command with working directory if specified
-            let full_cmd = if let Some(cwd) = &opts.cwd {
-                format!("cd {} && {}", cwd.display(), cmd)
-            } else {
-                cmd.to_string()
-            };
-
             script.push_str(&format!(
                 r#"
                 tell second session of current tab of current window
                     write text "{}"
                 end tell
             "#,
-                full_cmd.replace("\"", "\\\"")
+                typed_command_text(opts.cwd, cmd)
             ));
         }
 
@@ -401,13 +408,6 @@ impl Multiplexer for ITerm2Multiplexer {
             "second session"
         };
 
-        // Build the command with working directory if specified
-        let full_cmd = if let Some(cwd) = &opts.cwd {
-            format!("cd {} && {}", cwd.display(), cmd)
-        } else {
-            cmd.to_string()
-        };
-
         let script = format!(
             r#"
             tell application "iTerm2"
@@ -417,7 +417,7 @@ impl Multiplexer for ITerm2Multiplexer {
             end tell
         "#,
             session_target,
-            full_cmd.replace("\"", "\\\"")
+            typed_command_text(opts.cwd, cmd)
         );
 
         self.run_applescript(&script)?;
@@ -446,7 +446,7 @@ impl Multiplexer for ITerm2Multiplexer {
             end tell
         "#,
             session_target,
-            text.replace("\"", "\\\"")
+            applescript_string_text(text)
         );
 
         self.run_applescript(&script)?;
@@ -957,6 +957,41 @@ end extractUUID
 
         *iterm_guard = None;
         tracing::info!("iTerm2 test instance cleaned up");
+    }
+
+    /// The command typed for a directory starts in it, whatever its name, and
+    /// keeps its own backslashes: AppleScript reads the string first, then the
+    /// shell reads the line.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn typed_commands_start_in_odd_directories() {
+        use crate::utils::odd_names::{ODD_NAMES, OddNames};
+
+        let _env = crate::test_env::EnvSnapshot::take();
+        let names = OddNames::new();
+        std::env::set_var("PATH", names.search_path());
+        for (about, name) in ODD_NAMES {
+            let directory = names.directory(name);
+            let text = typed_command_text(Some(&directory), r#"printf '%s\0' "$PWD" 'a\nb'"#);
+
+            // What AppleScript makes of the text.
+            let mut line = String::new();
+            let mut characters = text.chars();
+            while let Some(character) = characters.next() {
+                match character {
+                    '\\' => line.extend(characters.next()),
+                    '"' => panic!("{about}: the string ends early: {text}"),
+                    other => line.push(other),
+                }
+            }
+            assert_eq!(
+                crate::utils::words_printed_by(&line),
+                [&*directory.to_string_lossy(), r"a\nb"],
+                "{about}: {text}"
+            );
+        }
+        assert!(names.marks().is_empty(), "{:?}", names.marks());
     }
 
     /// Verifies that id() returns "iterm2" for the multiplexer.

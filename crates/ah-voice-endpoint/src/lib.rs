@@ -13,14 +13,29 @@
 //!   window that refuses a replay (step 6).
 //! - [`key`]: the endpoint's Ed25519 device key, made on first start and kept
 //!   in a file only the endpoint's user can read (step 1).
+//! - [`hub_tls`] (feature `tls`): the TLS an endpoint's client uses for the
+//!   hub, as the link decides.
+//! - [`hub_link`]: the string an endpoint is given to find its hub and to
+//!   recognise it ("The hub's certificate").
 //! - [`wire`]: the bodies of the pairing routes.
+//! - [`heartbeat`]: the 30 s beat every endpoint sends (§ Health).
+//! - [`segment`]: VAD-forward speech segments on the wire (§ Endpoints too
+//!   slow for a spotter).
+//! - [`config`]: an endpoint's entry in `voice-endpoints.toml`, parsed by the
+//!   hub and the endpoint alike (§ Endpoint configuration).
 //!
 //! The crate does no I/O beyond the key file: the hub and the endpoint bring
 //! their own HTTP.
 
 pub mod code;
+pub mod config;
+pub mod heartbeat;
+pub mod hub_link;
+#[cfg(feature = "tls")]
+pub mod hub_tls;
 pub mod key;
 pub mod request;
+pub mod segment;
 pub mod wire;
 
 use base64::Engine as _;

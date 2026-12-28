@@ -466,6 +466,11 @@ impl ManagerCredentials {
         Self::new(config, issuer.session_capability_ttl())
     }
 
+    /// The deployment mode of the server these are minted for.
+    pub(crate) fn deployment_mode(&self) -> crate::config::DeploymentMode {
+        self.config.deployment_mode
+    }
+
     /// Name the URL a Manager session reaches this server by.
     pub fn with_api_base_url(mut self, url: impl Into<String>) -> Self {
         self.api_base_url = Some(url.into().trim_end_matches('/').to_string());

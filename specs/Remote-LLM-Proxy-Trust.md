@@ -77,7 +77,8 @@ start` its system or user configuration file; see
 [Configuration.md § `[llm-proxy]` Section (server)](Configuration.md#llm-proxy-section-server)). The proxy's own
 introspection client keeps its stricter rule (`https://`, or `http://` to a
 loopback host, with no override), because it sends the service token and a
-device token in every request.
+device token in every request. ☐ The device-token rule, with a setting for a trusted network, is planned for every credential that a
+client sends to a server ([Remote-Mode.md § 3.1](Remote-Mode.md)).
 
 ## Certificate distribution
 

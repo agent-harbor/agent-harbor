@@ -52,13 +52,13 @@ Code anchors: [program driver](../ah-lib/loops/program/implement.ts),
 
 ### Loop modes and shipped graphs
 
-| Mode      | Control flow and visualization                                                                                                   |
-| --------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `rigid`   | Shipped graph with deterministic transitions, gates, and loop limits.                                                            |
-| `smart`   | Shipped graph with explicit Manager decision/heartbeat nodes that **fork the canonical Manager session to decide** (`FM-REQ25`). |
-| `custom`  | Manager authors a graph the WebUI can render using the SDK and prepared workspace.                                               |
-| `program` | Manager authors general orchestration code using the same operation API; unstructured portions appear as opaque program nodes.   |
-| `agentic` | A live agent drives orchestration; show its session and observed operations without inventing a static control graph.            |
+| Mode      | Control flow and visualization                                                                                                                                   |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `rigid`   | Shipped graph with deterministic transitions, gates, and loop limits.                                                                                            |
+| `smart`   | Shipped graph with explicit decision/heartbeat nodes. Each is today's decision session; a later template version decides in a Manager fork instead (`FM-REQ25`). |
+| `custom`  | Manager authors a graph the WebUI can render using the SDK and prepared workspace.                                                                               |
+| `program` | Manager authors general orchestration code using the same operation API; unstructured portions appear as opaque program nodes.                                   |
+| `agentic` | A live agent drives orchestration; show its session and observed operations without inventing a static control graph.                                            |
 
 Represent existing rigid/smart phase order, default review strategy, consent,
 completion gates, and isolation behavior as versioned shipped graph templates.
@@ -66,6 +66,60 @@ A rigid run launches no authoring agent or additional decision agent. Smart
 judgment occurs only at its existing decision points. Choice of representation
 must not change default behavior or add LLM cost. Expose both high-level graph
 and materialized round/instance state in the WebUI.
+
+#### The shipped loop graphs
+
+- **Scope.** GW5 ships the loops of `ah implement`, its first integration
+  ([Commands and compatibility](#commands-and-compatibility)): `rigid` and `smart`. The other
+  commands' rigid loops (plan, research, spec, design) and the smart conflict resolver of
+  `ah review merge` follow the same pattern after it.
+- **Where they live.** Each template is a builder program under `ah-lib/workflows/graphs/`, named
+  `<mode>-<command>` (for example `rigid-implement`). Its emitted `workflow.graph.json` and
+  `workflow.layout.json` are committed beside it and shipped in the embedded `ah-lib`. A template's
+  id carries its version, `ah/rigid-implement@1`, and a test pins each version's canonical digest,
+  so a change to a template is a new version. A run is started with the definition inline
+  ([Workflow runs](#workflow-runs)), so no registry is needed. When the registry exists (GW7), it
+  lists the shipped versions as read-only revisions.
+- **Prompts.** A Session node's `prompt` may be an expression. The vocabulary gains `format`: a
+  template string, with `{{name}}` placeholders, and a map from each name to an expression; it
+  yields the string with each placeholder replaced. It is a pure operator, like the others, and
+  adding it bumps the operator vocabulary's version, so a server that does not read `format`
+  refuses the graph at negotiation. The shipped templates use the prompt files the loops use
+  today, so each session's prompt text is the same byte for byte.
+- **Control flow.**
+  - Milestone selection is a script node that reads the milestone file, followed by a serial
+    `forEach`.
+  - The iterations of one milestone are a `repeatUntil`, at most `maxIterations` (default 5). Its
+    body runs the implementation session, the Auditor session and the review rounds, then the
+    supervisor session, whose output schema carries its action. After that comes the closure check
+    of `ah review milestone`: a `workflow` node that invokes the registered `milestone-integrity`
+    command inside the loop, because a refused closure continues the loop.
+  - The review rounds are a `repeatUntil` of at most 3. Each round is one `workflow` node that
+    invokes a registered `review-round` command, which runs today's reviewer strategy (the
+    snapshot, a branch per reviewer, merging their fixes) as an opaque node.
+- **Smart's decision points.** `smart` adds a decision node at each point where today's smart loop
+  decides. That node is a Session with the role and the heartbeat prompt the loop uses today, so
+  `smart` keeps its present behavior and cost.
+- **Roles.** The Auditor's sessions keep the `coordinator` label until the rename of
+  [Coordinator-Agent.md](Coordinator-Agent.md) is made in the legacy loop and in the graph
+  together.
+- **Choosing the engine.** `ah implement --loop rigid|smart` is unchanged. A configuration key,
+  `implement.loop-engine` (`legacy` or `graph`, default `legacy`), chooses between the legacy loop
+  and the shipped graph. A small `ah-lib` adapter starts the graph as a workflow run of the
+  command's own task, under the supervisor role. The default becomes `graph` in a separate change
+  once `e2e_gw_rigid_smart_behavioral_parity` passes. The legacy loops stay until then.
+- **Parity.** Both engines run the same fixtures. The parity test compares these per milestone:
+  - the ordered session launches, with their role, phase and prompt text;
+  - the gate and closure decisions;
+  - the milestone file and status they leave;
+  - the number of decision sessions.
+
+  Console wording and timing are not compared.
+
+- **What "visual" means here.** GW5 ships each template's layout, and its test checks that the
+  stored definition and layout render every node. The WebUI views are GW10's.
+
+_Approved 2026-12-27 by the principles council (GW5 shipped loop graphs)._
 
 ### Shared operation API
 
@@ -419,6 +473,21 @@ capabilities to both SDKs.
 A restarted program reconstructs control flow from durable state and reuses
 stable operation keys. Graph execution reconstructs its position from node
 instances. Neither an OS process exit nor an LLM assertion proves completion.
+
+#### Registry revisions
+
+- **Numbering.** The server numbers a definition's revisions 1, 2, 3 and so on. A publish names
+  the current head as its parent, or is refused with `412`. Publishing an identical graph again
+  returns the existing revision. Names starting with `ah/` are reserved for the shipped templates.
+- **Script assets.** A revision carries its script assets inside it, checked against their
+  digests, so it is self-contained. This bumps the registry contract's version.
+- **One name space.** A name cannot be both a configured command and a registry graph. A
+  `sha256:` revision is always a command. A graph revision runs as a nested run with its own
+  budget and cancellation.
+- **What a publish checks.** A publish checks graph references fully. It refuses a command
+  reference only when no executor advertises the command. Run admission checks everything again.
+
+_Approved 2026-12-27 by the principles council (GW7 registry revisions)._
 
 ### Operation executions on an organization's executor
 
@@ -1015,6 +1084,19 @@ completion gates. Preserve same-campaign edited-artifact behavior and record
 what ran. An invalid graph is returned to the authoring session for bounded
 repair, not executed or silently downgraded to another loop mode.
 
+For `ah implement --loop=custom`, the command's adapter enforces these rules:
+
+- **Gates.** The adapter fixes the graph's inputs and always adds the `milestone-integrity` gate.
+  It refuses a graph that declares a conflicting policy.
+- **Construction.** The adapter negotiates the validation context once, with its own token. It
+  then runs `author.mjs` in `ah sandbox` with no network, no credentials and a timeout, and with
+  only the authoring directory writable.
+- **Repair.** Repair is bounded by a configurable count of attempts, 3 by default. Each attempt
+  resumes the same authoring session. When the attempts run out, the task fails with the last
+  validation errors.
+
+_Approved 2026-12-27 by the principles council (GW6 authoring safety)._
+
 Campaign artifacts remain untracked under `.ah/`. Reusable definitions may be
 exported to `.agents/workflows/<name>/` with their assets, then explicitly
 registered as immutable revisions. Registration/activation uses ordinary
@@ -1037,6 +1119,11 @@ Publish a capability matrix from the command descriptors; CLI, completion, SDK,
 and WebUI must agree. A script-backed workflow can be invoked as a node even
 when it has no custom-authoring adapter. `--loop=program` keeps its existing
 interface; shared operations are additive before any compatibility migration.
+
+The matrix is one table in a shared crate. It gives each command's loop modes, its default mode
+and its authoring-contract version, and it drives the CLI's parsing and completion. The server
+advertises it under `GET /sdk` for the SDK and the WebUI. An unsupported combination is refused
+before launch. _Approved 2026-12-27 by the principles council (GW7 command capabilities)._
 
 Proposed definition commands:
 

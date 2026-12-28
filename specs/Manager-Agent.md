@@ -875,13 +875,24 @@ The ledger reads the cards in the spec files (`specs/**/*.md`,
 `Authoritative-Requirements.md`, and the requirement blocks of `*.milestones.org`
 files) of **every repository of the workspace**, on these branches:
 
-1. **The agentic mainline** of each repository: its `unstable` role branch
-   where it has one (`agents` in a product repository), else its mainline
-   (`latest` in a spec repository);
+1. **The agentic mainline** of each repository: its landing branch as sources 2
+   to 4 of [Finding a repository's landing branch](Enabled-Practices.md#finding-a-repositorys-landing-branch)
+   give it. No branch name is built in, and reprobuild's branch roles are read
+   when present, never required. A repository for which no source gives a branch
+   is listed in the ledger's `errors`, and its cards are not read;
 2. **the active branches** ([Glossary → Active branch](Glossary.md), FM-REQ43):
    the landing targets the workspace's milestones files declare;
-3. for the later lifecycle stages only, its `mainline` (`dev`) and its release
-   tags (FM-REQ42).
+3. for the later lifecycle stages only, its mainline (the same section) and its
+   release tags (FM-REQ42).
+
+A card is written to the agentic mainline without `--branch` only when a practice
+or the branch roles name it. Where it is only the repository's default branch,
+`ah agent areq propose` asks for `--branch`: pushing is never guessed. A write on
+an existing card targets the branch that holds the card, which is no guess.
+☐ Not implemented: today, without branch roles, the ledger takes the first of
+`latest`, `dev`, `main` and `master` as the mainline and `agents` as the agentic
+mainline when it exists, reads no practice option, and `propose` without
+`--branch` writes there.
 
 The operator, 2026-11-19: "The agentic mainline branches plus the active
 branches". Unapproved requirements are tracked globally, and shown from every session,
@@ -908,8 +919,8 @@ A requirement is in exactly one stage at a time:
 | `planned`            | A milestones file plans its delivery                                                | a milestone whose `*** Spec Changes` or requirement list cites the id                  |
 | `implemented`        | Every milestone citing it is complete                                               | those milestones' `:status: completed`                                                 |
 | `reviewed`           | Their review passed                                                                 | those milestones' `:review: passed <date> by <who>` property (see below)               |
-| `merged into agents` | The completing commits reached the integration branch                               | reachability from the repo's `unstable` role branch                                    |
-| `landed on mainline` | They reached the mainline (`dev`)                                                   | reachability from the `mainline` role branch                                           |
+| `merged into agents` | The completing commits reached the integration branch                               | reachability from the repo's agentic mainline (FM-REQ41)                               |
+| `landed on mainline` | They reached the mainline                                                           | reachability from the mainline (FM-REQ41)                                              |
 | `shipped`            | They are in a release                                                               | reachability from a release tag                                                        |
 | `rejected`           | The operator rejected it                                                            | `[status:rejected]`                                                                    |
 | `superseded`         | Another requirement replaced it                                                     | `[status:superseded by <ID>]`                                                          |
@@ -919,8 +930,11 @@ The stages from `proposed` to `shipped` are the operator's ("These requirements 
 proposed to approved to planned to implemented, reivewed, merged into agents,
 shipped into a release, etc."); `landed on mainline`, `rejected`, `superseded`
 and `withdrawn` are the "etc." (all kept, operator, 2026-11-19). A repository
-with no `unstable` branch skips `merged into agents`; one with no releases ends
-at `landed on mainline`.
+whose agentic mainline is its mainline skips `merged into agents`; one with no
+releases ends at `landed on mainline`. `merged into agents` is the stage's name,
+not a branch: views show it as `merged into <the repository's agentic mainline>`,
+and the REST value stays `merged_into_agents`. ☐ Not implemented: today the
+changes sidebar prints `merged into agents` in every repository.
 
 `implemented` and `reviewed` are told apart by two properties of the citing
 milestones (operator decision, 2026-11-24): `:status: completed`, which the
@@ -1347,6 +1361,25 @@ JWTs for any credential stay the later issue
 (`issues/2026-11-26-scoped-jwts-an-optional-scope-claim-enforced-deny-by-default.org`); the
 configured sandbox profile (B39) is what keeps other processes from reading the token.
 
+**Which sessions are Manager sessions.** A Manager session is one the server recorded as created by the launch it
+admitted for the launch caller `manager`: the session has its own execution contract of that caller, written before
+the session can be seen or started and never changed afterwards. That record alone decides whether a session gets the
+Manager's credential and launch settings, whether its own session token opens the Manager's routes, whether a signed
+token that names it is a Manager's, and whether its continuation is sent the credential. A session that joins the
+Manager's task in any other way (by task id, with the Manager as its parent, as a branch, through the task's SDK, or
+as a continuation) runs under the task's execution contract or its own and is not a Manager session. It starts as an
+ordinary session, without the credential and without the settings only the Manager's launches use, even when its agent
+was copied from the Manager's. No label, request field or other value a caller sends makes a session one. The
+continuation of a resumed Manager session gets the credential that _Resume_ below describes and is not a Manager
+session itself.
+
+**A Manager launched before the server kept these records.** On a single-user server, the task's first session is a
+Manager session when the task's contract names the launch caller `manager`, shows that its launch kept no record, and
+the database first recorded the session within one minute of that contract. A session the database cannot place there,
+such as one on a server that keeps session events only in recording files, is an ordinary session. On a multi-tenant
+server a session without its own record is never a Manager session. In both cases the Manager gets its credential back
+at its next launch.
+
 **How the credential reaches the session** (FM23 step 2, B38; approved 2026-11-26 by operator, relayed
 by fm-mgr). When the executor launches a session whose execution contract was admitted for the launch caller
 `manager`, the server has minted it a Bearer JWT and the executor puts it in the session's
@@ -1482,7 +1515,9 @@ no server behaviour of its own:
 
 - `ah inbox answer <ITEM> <TEXT>` answers the question behind a `blocked_question` (or
   `async_feedback`) item:
-  `POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond`;
+  `POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond`
+  (☐ not implemented, _approved 2026-12-27 by the principles council (q-20261225T024409-627735):_ for an `async_feedback` item that names no session,
+  `POST /api/v1/tasks/{taskId}/feedback/{requestId}/respond`; see [CLI/inbox.md](CLI/inbox.md));
 - `ah inbox approve <ITEM>` allows the permission gate behind a `permission_gate` item:
   `POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond` with `{"response": {"confirm": true}}`
   (the gate is a held question; `/permissions/{reqId}` only logs and releases nothing, see
@@ -2225,6 +2260,17 @@ refuses it unless the session's execution contract was admitted for the caller
 (`POST /api/v1/sessions`). A sub-session never inherits the setting: the SDK
 removes it from an agent it copies.
 
+**A session that goes on from a Manager session** starts without the Manager's launch settings. A person's branch is
+created without `managerFeed` and `modelFallback`, and keeps the account, the model, the sandbox and the tool
+allow-list. A branch made through the task's SDK runs the agent it names, without these two settings. A branch never
+continues the Manager's own conversation. A branch on this server starts a new conversation from the turns the branched
+session recorded. A branch on an executor starts with those turns replayed in its prompt. A session of the Manager's
+task that still carries the settings starts and restarts without them. The variables a seeded launch always sets go
+with the settings. If the launch configuration sets any other variable, a branch is refused with a message that names
+the variable and not its value: a person's branch and one made through the task's SDK alike, whatever agent it names.
+The start of a session that still carries the settings is refused in the same way. A restart is also refused when the
+conversation it would resume is one its `managerFeed` names.
+
 **A baseline launched from the command line** (`FM-REQ4`, `FM-REQ33`, approved
 by the operator 2026-11-24) names a launch configuration in its `managerFeed`
 setting, `launchConfig`, and every start, feed and fork of it carries the same one.
@@ -2963,7 +3009,7 @@ news (commits, journal entries, other deltas, etc)."
   poll of its own. So:
   - **which branches** are the branches the workspace tracks (its repository
     membership's `track`). _Manager decision 2026-12-19, open to the operator's veto._ For the Manager's purpose these are each
-    repository's `mainline` and `unstable` branches. Work branches, `-wip`
+    repository's mainline and agentic mainline (FM-REQ41). Work branches, `-wip`
     branches, cache refs and tags are never tracked;
   - **which commits** are the feed's newly reachable commits. Each is recorded
     once per workspace, a merge as a merge. _Manager decision 2026-12-19, open to the operator's veto._ So a promotion that brings
@@ -3269,6 +3315,35 @@ which is the `manager-event-forking-ttl = 0` case. With a TTL above zero:
 - **The journal duty is per event.** Each event's prompt repeats the duty to
   record the event's outcome in the journal before ending the turn (FM-REQ26),
   so a fork retired after any event, or lost, leaves nothing only in its history.
+- **The exit contract: Gate-Then-Nudge, for what no commit records** (FM4,
+  approved by policy, 2026-12-27; under Shared Design Principle 14,
+  _Single Contract Ownership, Pragmatic Spec–Implementation Co-Evolution, and
+  Familiar Conventions_, of `metacraft-dev-guidelines/policies/design-principles.md`,
+  with the operator's journal rulings of 2026-12-20 and 2026-12-21: no journal
+  entry for what a commit records, and distillation amends specs rather than
+  writing entries). A commit already reaches every later fork as a delta in its
+  baseline, so the contract covers only the state changes no commit records. It enforces
+  that part of the wider journal duty in
+  [Manager-Agent-Invocations.md](Manager-Agent-Invocations.md), which is unchanged:
+  - **Which changes count.** An inbox answer or an approval made with the
+    fork's token (FM-REQ54; the token names the fork's session), and a worker
+    session the fork starts (its parent is the fork). A fork that made none of
+    them, such as a read-only status query, or that only committed, ends its
+    turn with no check.
+  - **The gate.** When such a fork ends its turn, the server looks for a
+    lint-valid journal entry that names this fork: `session:<fork session id>`
+    and `event:<event id>` in its `:REFS:`. An entry another fork wrote, even
+    in the same second under the same slug, does not pass, and two forks never
+    share a journal path: when the timestamp and slug collide, the path carries
+    the event id.
+  - **The nudge.** A fork that fails the gate gets a follow-up turn telling it
+    to write that entry, up to a retry budget of two nudges. A nudge that finds
+    the entry already written writes nothing.
+  - **The substrate entry.** When the budget is spent, the server writes the
+    entry itself from what it recorded (the item answered or approved, the
+    worker started), with `provenance:substrate` beside the fork's session and
+    event in `:REFS:`. The journal schema is unchanged: `:REFS:` already takes
+    any comma-separated coordinates.
 - **What the knobs trade.** A longer-lived fork pays no seed read per event and
   keeps what it read for the previous event; it risks acting on its own memory
   instead of the journal and grows its context. The comparison is measured as
@@ -3599,10 +3674,12 @@ it is a conflict the operator sees), and tells the session's agent through
 `ah agent notifications`; the card lands with the session's branch. An unreachable
 session refuses the action, and nothing is recorded. When no live session holds
 the card, the server prepares the edit itself, and it lands the way any change
-to that repository lands: through the landing queue for a repository with an
-`agents` branch, or as a pull request to `latest` for a spec repository
-(decided, operator, 2026-11-19). The server never commits to a mainline
-directly. The approval is recorded when the edit is applied or prepared.
+to that repository lands: through the landing queue when the repository has one
+that serves the branch holding the card, else as a pull request into that branch
+(decided, operator, 2026-11-19; without fixed branch names, operator,
+2026-12-27). ☐ Not implemented: today the queue is chosen whenever the card's
+branch is the `unstable` branch, and a repository without a queue script is
+refused. The server never commits to a mainline directly. The approval is recorded when the edit is applied or prepared.
 
 Each action appends a journal entry (FM-REQ22), so the Manager's next fork
 knows. The Manager may not approve an AREQ: approval is the operator's.
@@ -4002,7 +4079,7 @@ A workspace may enable **derived representations** of the long-term layers and o
 
 When a Manager session is spawned for a new conversation or for an event, an enabled recall backend is queried with the cue (the event, the conversation's first message, the pending question) and returns **pointers**, each with a path, a date, and one line on why it matches: older journal entries, specs, knowledge pages and agent notes. The Manager reads the sources behind the pointers as [FM-REQ26](#fm-req26-mandatory-speclog-reading-before-deciding-and-pointer-rich-manager-journal-entries) requires. A pointer whose source a later entry supersedes names the superseding entry.
 
-- **The cached prefix is untouched.** Recall output is delivered after the seed, as a tool result or an appended block, never inside it ([FM-REQ25](#fm-req25-events-are-processed-by-short-lived-event-forks-seeded-from-the-journal-how-long-a-fork-lives-is-a-knob---loop-smart)).
+- **The cached prefix is untouched.** Recall output is delivered after the seed, as an appended block, never inside it ([FM-REQ25](#fm-req25-events-are-processed-by-short-lived-event-forks-seeded-from-the-journal-how-long-a-fork-lives-is-a-knob---loop-smart)).
 - **Default backend.** The [Semantic Index](Semantic-Index.md) over journal, specs, knowledge pages and memory, with the cross-reference graph of `ah-doc-index`. A practice may replace it.
 - **Sources stay authoritative.** A derived representation is rebuildable from the files and never holds a fact that exists nowhere else. Extraction that sends documents to a model API follows the workspace's repository LLM policy ([Workspace Repository Reduction and LLM Account Routing](#workspace-repository-reduction-and-llm-account-routing-)).
 
@@ -4018,7 +4095,11 @@ A recall backend may be a **study fork**: a Manager session spawned from the sam
 
 It may use the other backends as tools (the Semantic Index, a graph, a third-party index) and adds the judgement they lack, such as whether a later entry reversed an earlier decision.
 
-> **Decision Needed:** whether the server queries the backend and appends the result when it spawns a session, or the Manager calls it as a tool (which requires the tool in the Manager's fixed MCP set, [FM-REQ38](#fm-req38-every-manager-session-starts-with-its-mcp-servers-fixed)); a study fork is spawned by the server, so it takes the first route. Also open: whether a study's output is kept as a short journal entry for reuse by later events of the same class and target, with a time limit on its reuse, or discarded after the decision fork; and which backend ships first.
+**How recall output reaches a session.** The server queries the enabled backend when it spawns the session and appends the pointers after the seed. The Manager gets no recall tool, so its fixed set of MCP servers ([FM-REQ38](#fm-req38-every-manager-session-starts-with-its-mcp-servers-fixed)) is the same whichever backend is enabled, and a study fork, which the server spawns, takes the same route.
+
+**A study's output is used once.** It is discarded after the decision fork it was made for. Keeping it for later events of the same class would save forks but risks a stale judgement; measured cost is what would justify that.
+
+**Order.** The [Semantic Index](Semantic-Index.md) ships first; the study fork follows.
 
 ## Relationship to the Start-Up Agent
 
@@ -4925,16 +5006,43 @@ enabled category early.
 "The Manager's name, plus a link to its session when known". Every record of an answer,
 an approval, a prompt or a decision the Manager made therefore names the Manager as its
 author, and links to the Manager session that made it when that session is known.
-The name (approval: pending) is the one the Manager is addressed by: `manager` for the
-point-of-contact Manager, as `ah manager ask --agent` names it, and for a campaign
-manager its session's `ah.manager.role` label; each record carries it in a field
-`manager`, beside the author. The records that carry it (approval: pending): the item's
+_Approved 2026-12-28 (routine Design, under the operator's rulings of 2026-12-21
+and 2026-12-27)._ One function resolves the name at the moment of the act, and the
+record stores it as text in a field `manager`, beside the author:
+
+- For the workspace's Manager, the name is `voice.desktop.leader` resolved for the
+  session's workspace as the voice listener resolves it, so a record shows the name
+  the user gave and the listener answers to
+  ([Voice-Activation.md → How the listener learns every name](Voice-Activation.md#how-the-listener-learns-every-name)).
+  The user, repo and repo-user scopes are read only by the server the session lives
+  on, the user's own daemon, at the session's workspace root. A shared server reads
+  only its stored layers (organization, team and workspace), never its own process's
+  files for a tenant, and otherwise takes the name a daemon sent with the record (approval:
+  pending: no request carries one yet).
+- For a campaign manager, the name is its session's `ah.manager.role` label, until
+  Managers carry names of their own.
+- A repository may set the name, so it is untrusted text: control and bidirectional
+  formatting characters are removed, it is cut to 64 characters, and a name left empty
+  is no name.
+- The field holds the text a client shows: `Manager <name>`, or with no name
+  `Manager of <workspace>`, the workspace's catalog name (`Manager` alone when the
+  session has no catalog workspace; approval: pending). The word `Manager` before it
+  keeps a repository from making a record read as a person's decision.
+- The name is a label: no decision and no permission depends on it, and authority
+  stays with the verified claim. When a Manager gains a name of its own, only the
+  function changes.
+- A later rename leaves a stored record as it is, and a record stored before records
+  carried the field shows `Manager of <workspace>`, never the current name.
+
+The records that carry the name: the item's
 `managerDisposition` (`manager`, and its `forkSessionId`), the `SessionResumed` event of
 a session the Manager unblocked (§ How a decision is delivered), a comment or answer
 posted with a Manager's token (author `manager`, the `manager` name, and the token's
-Manager session), and the evaluation scheduler's record of a decision (the claimant, the
-`manager` name and the evaluation's session). A decision whose
-Manager session is not known, such as one relayed by a server that did not report it,
+Manager session), and the evaluation scheduler's record of a decision (the `manager`
+name and the evaluation's session). None of them names the scheduler instance or its
+claim key; the key names claims only. A decision whose Manager session is not known,
+such as a delivery without `managerSessionId`
+([REST-Service/API.md → Deliver a Manager decision](REST-Service/API.md#deliver-a-manager-decision)),
 still names the Manager.
 
 A fifth flag outside the four decision cases, `allow_session_complete`, bounds an agent caller of

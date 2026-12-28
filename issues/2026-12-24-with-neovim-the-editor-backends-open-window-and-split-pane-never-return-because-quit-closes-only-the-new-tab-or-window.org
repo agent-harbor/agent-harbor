@@ -1,0 +1,36 @@
+#+TITLE: With Neovim, the editor backends' =open_window= and =split_pane= never return, because =quit= closes only the new tab or window
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-24
+  :observed_in: agent-harbor @ 884200ca67, Neovim 0.12.2 on Linux
+  :area: crates/ah-mux/src/neovim.rs, crates/ah-mux/src/vim.rs (=open_window=, =split_pane=)
+  :kind: defect
+  :severity: medium
+  :source: seen while testing the quoting of the editor backends
+  :END:
+
+* Observed
+  Both backends run each action in an =nvim --headless= of its own and end it with =-c quit=
+  (=neovim.rs:78=, =vim.rs:120=; the Vim backend prefers =nvim= when it is installed).
+  =open_window= runs =tabnew= first and =split_pane= runs =split= or =vsplit=. =quit= then closes
+  the new tab page or window, the first one is left, and the process goes on without a terminal.
+  The call waits for it and has no time limit.
+
+* Evidence
+  Neovim 0.12.2 was run without the backends, with =timeout= set to 5 seconds:
+  - =nvim --headless -S <script> -c quit= with a script of =tabnew= and =file <title>=: still
+    running when =timeout= stopped it (status 124).
+  - =nvim --headless -c 'lua vim.cmd("split")' -c quit=: the same.
+  - A script that opens a terminal in the only window: ended with status 0.
+
+  The tests in =crates/ah-mux/tests/editor_quoting.rs= end the editor from an autocommand of their
+  own configuration, so they do not wait.
+
+* Expected
+  =open_window= and =split_pane= return.
+
+* Related
+  - =issues/2026-12-10-inside-a-vim-or-neovim-terminal-or-emacs-vterm-ah-task-picks-an-editor-backend-that-never-starts-the-agent-and-reports-success.org=
+    (the backends act on an editor of their own, not on the user's)

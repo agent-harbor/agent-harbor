@@ -1,7 +1,7 @@
 ---
 title: Remote Mode Architecture
 status: Implemented
-last_updated: 2026-11-18
+last_updated: 2026-12-26
 ---
 
 # Remote Mode Architecture
@@ -192,6 +192,9 @@ The **local resident daemon** (`ah-server`) owns all network transport between t
 
 - **Transport.** One `RestClient` per enabled entry, built for a single long-lived connection: HTTP/2 negotiated through ALPN over `https://`, HTTP/2 with prior knowledge (h2c, which every `ah server` accepts) over `http://`. A plaintext server that answers in HTTP/1.1 only gets HTTP/1.1 keep-alive for that connection attempt (the stream then holds one connection and requests share one more). Redirects are never followed, so the credential stays on the configured URL. Requests and the stream are multiplexed on the one HTTP/2 connection; callers take the pooled client per operation (`ServerConnectionPool::client`).
 - **Credential.** Resolved with the `--server <name>` resolution (`server_access::resolve_server_access`): the stored `ah login` session, renewed through the client's `CredentialRenewal` hook, else the catalog's API key; plus `user_id` attribution. Resolved again after the server refuses it.
+
+  ☐ A credential is to cross a network only inside TLS. Every client of `ah` that sends an API key or a login session (REST, renewal, event streams, WebSocket) refuses a plain `http://` server URL whose host isn't a loopback host, before it sends anything, unless `allow_plain_http = true` is set for that server entry, for a network that the operator trusts to protect the traffic. It counts only when the user's or the system's configuration file sets it, never a workspace or repository file, the environment or a flag. Stricter rules, such as that for bootstrap tokens, stay. This is the rule of [Remote-LLM-Proxy-Trust.md § Device authentication](Remote-LLM-Proxy-Trust.md#device-authentication) (Q29) for every credential. The setting ships one release before the refusal, and until the refusal the client only warns, so that a fleet can set it first. _Design choice, 2026-12-27._
+
 - **Stream and liveness.** The one long-lived stream is the server's tray feed (`GET /api/v1/metrics/tokens?scope=fleet`), read over the pooled connection; its frames feed the desktop tray's multi-server roll-up (§3.4 tray aggregation), which therefore no longer opens a subscription of its own. A server is offline when the stream ends or stays silent for 45 s, when the 15-second health probe (`GET /api/v1/healthz`) fails or takes over 10 s, or when an HTTP/2 PING goes unanswered. A server that does not serve the stream is kept online by the probe alone.
 - **Reconnect.** Exponential backoff from 1 s, doubling, jittered ±20 %, capped at 30 s. Connecting does not reset it: a connection resets the backoff only once it has proved stable, i.e. it delivered a stream frame or a successful health probe at least **10 s** after it came online (the _stability window_: five tray frames, and shorter than the probe interval, so a healthy server is recognized at its first frame after 10 s and a stream-less one at its first probe). A connection that drops sooner — a server that accepts and closes at once, or crashes on every connect — counts as one more failure, so the delay keeps doubling up to the cap instead of retrying about once a second forever. `consecutive_failures` in the status rows follows the same rule.
 - **Presence and status.** Online/offline changes are published to the pool's subscribers and observers (the tray marks the server offline). The control socket answers `GetServerConnections` with one row per server — state, negotiated protocol, whether the stream is up, last-seen and probe round-trip time, consecutive failures, pending retry delay, failure kind and a credential-free error — which `ah servers status` prints.
@@ -386,7 +389,7 @@ ah --api-base-url https://harbor.internal.corp session attach <session-id>
 1. **Authentication Options**:
    - **OSS Edition**: Token authentication via `ApiKey <key>` headers or pre-shared JWT secrets (`Bearer <token>`). Optional cooperative identity via `X-User-Id`.
    - **Commercial Platform**: Mutual TLS, OIDC, and asymmetric JWT bearer tokens.
-2. **Local Sandboxing**: Enrolled executors execute untrusted code in localized sandboxes with strictly defined filesystem boundaries and egress broker policies ([`Sandboxing/`](Sandboxing/)).
+2. **Isolation**: An enrolled executor runs each session in a guest VM of its own when it is set to `session-runtime = guest`; a session gets the isolation its executor provides ([Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains)).
 3. **Workstation Sovereignty**:
    - Users control remote task acceptance via `ah server remote-tasks [enable|disable]`.
    - When disabled, the local daemon runs only locally initiated tasks and ignores remote dispatch requests.

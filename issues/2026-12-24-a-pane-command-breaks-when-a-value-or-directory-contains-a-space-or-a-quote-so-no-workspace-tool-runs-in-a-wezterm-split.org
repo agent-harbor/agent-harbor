@@ -1,0 +1,77 @@
+#+TITLE: A pane's command breaks when a value or directory contains a space or a quote, so no workspace tool runs in a WezTerm split
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-12-24
+  :resolved: 2026-12-25
+  :observed_in: agent-harbor @ 884200ca67
+  :area: crates/ah-mux/src/utils.rs (=build_env_wrapped_command=), crates/ah-mux/src/{wezterm,tilix,screen,kitty,iterm2,tmux,zellij}.rs
+  :spec: =specs/TUI-PRD.md= § Task Window and Workspace Tools
+  :kind: defect
+  :severity: high
+  :source: real-WezTerm tests written for =2026-12-10-kitty-and-wezterm-keep-a-workspace-tools-pane-open-after-the-tool-exits-with-status-0=
+  :END:
+
+* Observed
+  Under WezTerm a workspace tool opened with =placement = split= never runs: its pane closes at
+  once and nothing says why. =split_pane= succeeds, because WezTerm did open a pane.
+
+  The adapters write shell command lines as text, each with quoting of its own. A value, a
+  directory or a command with a space or a quote in it does not arrive as it was given. This
+  concerns =build_env_wrapped_command= (WezTerm and Tilix), WezTerm's =export= lines, the line GNU
+  screen types into a split, the =cd= that kitty and iTerm2 type, zellij's =sh -lc= line, and the
+  path of tmux's launcher script.
+
+* Expected
+  A pane runs the command it was given, with the variables and in the directory it was given,
+  whatever characters they contain. =specs/TUI-PRD.md= § Task Window and Workspace Tools has the
+  terminal, the changes viewer and the editor open in a split of the outer multiplexer.
+
+* Evidence
+  - Under a real =wezterm-mux-server= on a private socket, a split that ran a tool's command line had
+    no pane left when the panes were listed right after it, for a tool that was still meant to run
+    and for one meant to fail and wait for a key.
+  - The composed lines typed into real terminals (WezTerm 0-unstable-2026-03-31, GNU screen 5.0.1):
+    a split for a directory and a value with a space, or with a quote, never ran its command.
+  - The =cd= that kitty has typed was run in a real kitty 0.46.2.
+  - Tilix and iTerm2 were not run, and the lines for zellij and tmux were not run in the real
+    programs. Their composed lines were run through a shell only.
+  - The same kitty changes what =launch= is given: in a value of =--env= it replaces =$NAME= and
+    =${NAME}=, turns =$$= into =$= and drops spaces at both ends; in =--cwd= it replaces a variable
+    that is set.
+
+* Resolution
+
+  Every value, path and command that an adapter puts into a shell command line goes through one
+  =shell_single_quote= (=utils.rs=), and every =cd= through one =cd_prefix=. What a terminal does to
+  the line before the shell sees it is escaped separately, after the quoting: GNU screen's =\=, =$=
+  and =^=, the backslashes in all that =run_command= types through kitty's =send-text=, the =$= of
+  kitty's =--env= values, and AppleScript's =\= and ="=.
+
+  A variable's name stands in front of its value without quotes. One function, =check_variable_name=
+  (=utils.rs=), accepts =[A-Za-z_][A-Za-z0-9_]*=; opening a pane with another name in a shell
+  command line is an error that shows the name.
+
+  Tests:
+  - =crates/ah-mux/tests/pane_quoting.rs=, on a real WezTerm, kitty and GNU screen: values and
+    directory names with a space, a quote, a semicolon and a command substitution arrive unchanged,
+    and through kitty also values with =$HOME= and =$$=.
+    A split runs a nested =/bin/sh -c '...'= of two lines with quotes in it.
+    A command that is typed into kitty (=run_command=) and GNU screen (=run_command=,
+    =start_session=) arrives with its backslashes, =$= and =^=.
+  - =crates/ah-mux/tests/variables_are_logged_by_name.rs=: Tilix, WezTerm and tmux open no pane for a
+    name that is not accepted. Unit tests check which names are.
+  - Unit tests of the lines for Tilix, iTerm2, tmux and zellij run them through a real shell. Some
+    of them compared the composed text before.
+
+* Related
+  - =issues/2026-12-24-kitty-launch-drops-spaces-at-the-ends-of-a-value-and-replaces-a-variables-name-in-a-directory.org=:
+    what kitty itself does to a value and a directory, not fixed here.
+  - =issues/2026-12-10-kitty-and-wezterm-keep-a-workspace-tools-pane-open-after-the-tool-exits-with-status-0.org=
+  - =issues/2026-12-10-kitty-send-text-and-run-command-are-not-literal-escapes-are-interpreted-and-a-leading-dash-is-parsed-as-an-option.org=
+    and =issues/2026-12-10-zellij-run-command-types-sh-lc-and-the-command-unquoted-into-whichever-pane-has-focus.org=:
+    the quoting parts are fixed here, the rest is open.
+  - =issues/2026-12-10-iterm2-window-and-pane-ids-are-counters-that-name-no-iterm2-object-so-split-run-send-and-focus-act-on-the-current-or-second-session.org=:
+    =send_text= now doubles backslashes for AppleScript; the added newline and the rest are open.
+  - =issues/2026-12-10-tilix-open-window-drops-the-environment-it-is-given-so-an-agent-in-a-new-tilix-tab-runs-without-the-prepared-variables.org=

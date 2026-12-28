@@ -185,6 +185,18 @@ const SECCOMP_DATA_ARCH: u32 = 4;
 // Classic-BPF opcodes.
 const BPF_LD_W_ABS: u16 = 0x20;
 const BPF_JEQ_K: u16 = 0x15;
+/// `BPF_JMP | BPF_JGE | BPF_K`.
+#[cfg(target_arch = "x86_64")]
+const BPF_JGE_K: u16 = 0x35;
+/// The bit that marks an x32 syscall number on x86_64 (`__X32_SYSCALL_BIT`).
+#[cfg(target_arch = "x86_64")]
+const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+/// The instructions before the first comparison: the arch pin (3), the number
+/// load (1) and, on x86_64, the x32 refusal (2).
+#[cfg(target_arch = "x86_64")]
+const SECCOMP_PREAMBLE_LEN: usize = 6;
+#[cfg(not(target_arch = "x86_64"))]
+const SECCOMP_PREAMBLE_LEN: usize = 4;
 /// Only ever referenced by `the_seccomp_program_jumps_land_on_the_eperm_return`, which
 /// asserts the program contains NO unconditional jump -- a stray `ja` would skip part of
 /// the comparison chain. Declared rather than inlined into the test so the opcode lives
@@ -231,7 +243,7 @@ const BPF_RET_K: u16 = 0x06;
 /// **denied** one returns `EPERM`. That is the check that models what it checks, and it is
 /// the one this function needed from the start.
 fn build_seccomp_program(denied: &[(&str, i64)]) -> Vec<SockFilter> {
-    let mut program: Vec<SockFilter> = Vec::with_capacity(denied.len() + 6);
+    let mut program: Vec<SockFilter> = Vec::with_capacity(SECCOMP_PREAMBLE_LEN + denied.len() + 2);
     // Pin the architecture first. A mismatch is a KILL, not an errno: a process issuing
     // foreign-arch syscalls under this profile is not something to negotiate with.
     program.push(SockFilter {
@@ -259,13 +271,29 @@ fn build_seccomp_program(denied: &[(&str, i64)]) -> Vec<SockFilter> {
         jf: 0,
         k: SECCOMP_DATA_NR,
     });
+    // Refuse x32 syscall numbers; a kill, like the arch pin.
+    #[cfg(target_arch = "x86_64")]
+    {
+        program.push(SockFilter {
+            code: BPF_JGE_K,
+            jt: 0,
+            jf: 1,
+            k: X32_SYSCALL_BIT,
+        });
+        program.push(SockFilter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_KILL_PROCESS,
+        });
+    }
     // One comparison per denied syscall. A match jumps forward to the EPERM return, which
     // is the LAST instruction; not matching falls through, and the fall-through destination
     // after the final comparison is the ALLOW return.
     //
-    // The offset is derived rather than maintained. With the comparisons at indices
-    // `4 .. 4 + n`, `allow` at `4 + n` and `eperm` at `4 + n + 1`, a comparison at
-    // `4 + k` must jump `(4 + n + 1) - (4 + k + 1) = n - k` instructions. So `n - k`, and
+    // The offset is derived rather than maintained. With `p` = SECCOMP_PREAMBLE_LEN, the
+    // comparisons at indices `p .. p + n`, `allow` at `p + n` and `eperm` at `p + n + 1`, a
+    // comparison at `p + k` must jump `(p + n + 1) - (p + k + 1) = n - k` instructions. So `n - k`, and
     // the last comparison's jump of 1 is what steps over the ALLOW return.
     let total = denied.len();
     for (index, (_, nr)) in denied.iter().enumerate() {
@@ -1300,8 +1328,8 @@ mod tests {
     fn the_seccomp_program_jumps_land_on_the_eperm_return() {
         let denied = SECCOMP_DENIED_SYSCALLS;
         let program = build_seccomp_program(denied);
-        // 4 preamble instructions + one jeq per denied syscall + 2 returns.
-        assert_eq!(program.len(), 4 + denied.len() + 2);
+        // The preamble + one jeq per denied syscall + 2 returns.
+        assert_eq!(program.len(), SECCOMP_PREAMBLE_LEN + denied.len() + 2);
 
         // ALLOW is second-to-last and EPERM is last. THIS ORDER IS THE BUG THE FIRST
         // VERSION HAD: with EPERM second-to-last, the fall-through path — every syscall
@@ -1326,11 +1354,24 @@ mod tests {
         );
         assert_eq!(program[3].code, BPF_LD_W_ABS);
         assert_eq!(program[3].k, SECCOMP_DATA_NR);
+        // On x86_64, an x32 number is refused before any comparison, with a kill.
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(program[4].code, BPF_JGE_K);
+            assert_eq!(program[4].k, X32_SYSCALL_BIT);
+            assert_eq!(
+                (program[4].jt, program[4].jf),
+                (0, 1),
+                "an x32 number must reach the kill"
+            );
+            assert_eq!(program[5].code, BPF_RET_K);
+            assert_eq!(program[5].k, SECCOMP_RET_KILL_PROCESS);
+        }
 
         // THE JUMP ARITHMETIC, checked per instruction: from comparison at index i, a
         // taken branch must land exactly on the EPERM return.
         for (offset, (name, nr)) in denied.iter().enumerate() {
-            let index = 4 + offset;
+            let index = SECCOMP_PREAMBLE_LEN + offset;
             let instruction = program[index];
             assert_eq!(instruction.code, BPF_JEQ_K, "{name} is not a comparison");
             assert_eq!(instruction.k, u32::try_from(*nr).unwrap(), "{name}");
@@ -1351,7 +1392,7 @@ mod tests {
         // THE FALL-THROUGH DESTINATION, which is the assertion the first version of this
         // test did not make and which is exactly where the defect was. A syscall matching
         // none of the comparisons walks off the end of the chain and must arrive at ALLOW.
-        let last_comparison = 4 + denied.len() - 1;
+        let last_comparison = SECCOMP_PREAMBLE_LEN + denied.len() - 1;
         let fall_through = last_comparison + 1;
         assert_eq!(
             fall_through, allow_index,
@@ -1419,6 +1460,62 @@ mod tests {
             "the child reported failure {code}: 1=filter install failed, \
              2=a NON-denied syscall was refused (the fall-through bug), \
              3=a DENIED syscall was permitted, 4=the denial had the wrong errno"
+        );
+    }
+
+    /// An x32 syscall number is refused with a kill, by the real filter in a real child.
+    /// The control child, without the filter, is not killed: the kernel answers the same
+    /// number itself (`ENOSYS` where x32 is not built in), so the two outcomes differ.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_filter_kills_an_x32_syscall() {
+        // SAFETY: as in `the_filter_denies_only_the_listed_syscalls`: the children make only
+        // raw syscalls and then `_exit`.
+        let run = |filtered: bool| -> libc::c_int {
+            // SAFETY: see above; the child neither allocates nor locks before `_exit`,
+            // except inside `install_seccomp_filter`, as in that test.
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0, "fork failed: {}", std::io::Error::last_os_error());
+            if pid == 0 {
+                if filtered && install_seccomp_filter().is_err() {
+                    // SAFETY: `_exit` performs no cleanup, which is what a forked child must do.
+                    unsafe { libc::_exit(1) };
+                }
+                let x32_getpid = libc::SYS_getpid | libc::c_long::from(X32_SYSCALL_BIT);
+                // SAFETY: getpid takes no arguments.
+                let rc = unsafe { libc::syscall(x32_getpid) };
+                let code = match rc {
+                    // SAFETY: reading the thread-local errno after a failed syscall.
+                    -1 if unsafe { *libc::__errno_location() } == libc::ENOSYS => 10,
+                    -1 => 11,
+                    _ => 12,
+                };
+                // SAFETY: as above.
+                unsafe { libc::_exit(code) };
+            }
+            let mut status: libc::c_int = 0;
+            // SAFETY: `waitpid` writes into a local we own.
+            assert_eq!(
+                unsafe { libc::waitpid(pid, &mut status, 0) },
+                pid,
+                "waitpid failed"
+            );
+            status
+        };
+
+        let control = run(false);
+        assert!(
+            libc::WIFEXITED(control) && libc::WEXITSTATUS(control) >= 10,
+            "without the filter the x32 call must return (10=ENOSYS, 11=another errno, \
+             12=it ran); status {control:#x}"
+        );
+        let filtered = run(true);
+        assert!(
+            libc::WIFSIGNALED(filtered) && libc::WTERMSIG(filtered) == libc::SIGSYS,
+            "the filter must kill an x32 syscall with SIGSYS; exited={} code={} (10=ENOSYS: \
+             the call reached the kernel)",
+            libc::WIFEXITED(filtered),
+            libc::WEXITSTATUS(filtered)
         );
     }
 

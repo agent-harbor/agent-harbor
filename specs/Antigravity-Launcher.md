@@ -164,7 +164,14 @@ depends on it: `crates/ah-agents/src/antigravity_gui.rs`
   ([README § Delivery](Shared-Agent-Configuration/README.md#delivery-where-translated-artifacts-go)).
   A private home or profile starts the app signed out, so the launcher keeps
   the user's application (the operator's decision of 2026-12-18, "Keep the
-  user's app; rule 3 (recommended for SAC-M9)").
+  user's app; rule 3 (recommended for SAC-M9)"). With the managed home
+  switched on
+  ([README § An opt-in managed home for the GUI applications](Shared-Agent-Configuration/README.md#an-opt-in-managed-home-for-the-gui-applications)),
+  the launcher starts its own instance on that home, with the system
+  keychain, delivers by rule 2, and stops the instance when the session
+  ends; it runs only while the user's own instance is quit. A folder with no project may get one created in the
+  managed home's own registry, never in the user's `~/.gemini`.
+  [status:proposed] (SAC-M17)
 - **Session lifetime.** `ah antigravity` stays in the foreground after it
   creates the conversation, until the application's language server exits
   or the launch is stopped; the session, and delivery's teardown, follow
@@ -237,6 +244,9 @@ delivered: each is reported `unsupported` with
 `no-session-private-location`, so a `required` one fails the launch, and
 MCP servers given to the launch itself refuse it
 ([Shared-Agent-Configuration/README.md § Delivery](Shared-Agent-Configuration/README.md#delivery-where-translated-artifacts-go)).
+With the managed home switched on, what the instance reads from that home
+is delivered there by rule 2, and each such piece stays `unverified` until a
+release is measured on a managed home ([status:proposed], SAC-M17).
 
 ### Headless mode
 
@@ -372,7 +382,7 @@ must therefore:
     how do multiple concurrent AH sessions share it, and is the CSRF
     token stable across the app's lifetime only?
 11. **Programmatic fresh window.** (CLOSED - Verified) The Electron main app listens on the `antigravity://` custom deep link scheme, which allows opening a window/routing to the correct project or conversation. If a new window is required, the dock menu / desktop automation via `ah desktop` is the reliable fallback.
-12. **A project for a new folder.** (OPEN - operator decision) The launcher writes nothing in the user's own `~/.gemini`, so it uses only a project the application already has for the workspace folder. Every other route found makes the application write its own registry under `~/.gemini`: the language server's `CreateProject`, opening the folder in the application, or the user adding it. A conversation can also be created without a project (`projectId` is optional in `ConversationService.CreateConversation`), but it then has no workspace folder, so the workspace's delivered skills and rules would not apply. Until this is decided, a folder without a project is refused. Option (b) is prepared but off: a launcher policy chooses between refusing (the default) and asking the application to create the project, and nothing selects the second yet. Under (b) the launcher sends `CreateProject` to the application's own language server, on the discovered port with its CSRF token; the project in the request has one resource, the launch's workspace folder as a `file://` URL, and no other field is set (no id, name, settings, backend or files). The launcher then reads the new project from the registry and applies only when no project names the folder at all, and refuses the launch unless exactly one project whose one folder is the workspace folder appears. The application, not Agent Harbor, writes its registry. Not yet measured: whether `CreateProject` needs an id or a name, and whether the project file exists before the server answers. A project created this way stays in the application after the session ends.
+12. **A project for a new folder.** (OPEN - operator decision) The launcher writes nothing in the user's own `~/.gemini`, so it uses only a project the application already has for the workspace folder. Every other route found makes the application write its own registry under `~/.gemini`: the language server's `CreateProject`, opening the folder in the application, or the user adding it. A conversation can also be created without a project (`projectId` is optional in `ConversationService.CreateConversation`), but it then has no workspace folder, so the workspace's delivered skills and rules would not apply. Until this is decided, a folder without a project is refused. Option (b) is prepared but off: a launcher policy chooses between refusing (the default) and asking the application to create the project, and nothing selects the second for the user's own application. A launch on the managed home may select it for that home's own registry ([status:proposed], SAC-M17). Under (b) the launcher sends `CreateProject` to the application's own language server, on the discovered port with its CSRF token; the project in the request has one resource, the launch's workspace folder as a `file://` URL, and no other field is set (no id, name, settings, backend or files). The launcher then reads the new project from the registry and applies only when no project names the folder at all, and refuses the launch unless exactly one project whose one folder is the workspace folder appears. The application, not Agent Harbor, writes its registry. Not yet measured: whether `CreateProject` needs an id or a name, and whether the project file exists before the server answers. A project created this way stays in the application after the session ends.
 
 ## References
 

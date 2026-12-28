@@ -15,18 +15,25 @@
 //! - `GET  /vault/objects/{id}` — fetch the object's ciphertext + version.
 //! - `GET  /vault/objects`      — list the caller's object ids + versions.
 //!
-//! Objects are scoped to the caller's authenticated tenant (`org_id`) and stored
-//! on the local filesystem (`$AH_HOME/vault-objects/{owner}/{id}.json`); no DB
-//! migration, no `AppState` change. Only ciphertext ever touches disk.
+//! Objects belong to the request's owner (`RelayOwner`,
+//! `specs/Credential-Minting-and-Sync.md` § "The owner of a relay request"):
+//! on a single-user server its one user, stored under
+//! `$AH_HOME/vault-objects/{org}/{id}.json`; on a multi-tenant server the
+//! caller's account in its organization, stored under
+//! `$AH_HOME/vault-objects/{org}/users/{account}/{id}.json`. No DB migration,
+//! no `AppState` change. Only ciphertext ever touches disk.
 
 use axum::{
     Extension, Json,
     extract::{Path, State},
 };
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use sha2::{Digest as _, Sha256};
+use std::path::{Path as FsPath, PathBuf};
 
+use crate::config::DeploymentMode;
 use crate::error::{ServerError, ServerResult};
+use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
 use ah_local_db::TenantContext;
 
@@ -99,15 +106,78 @@ pub(crate) fn safe_segment(s: &str) -> bool {
             .any(|c| c == '/' || c == '\\' || c == std::path::MAIN_SEPARATOR || c == '\0')
 }
 
-/// On-disk path for `(owner, object_id)`, or `None` if either would escape.
-fn object_path(owner: &str, id: &str) -> Option<PathBuf> {
-    if !safe_segment(owner) || !safe_segment(id) {
-        return None;
+/// The folder below an organization's that holds its accounts' stores on a
+/// multi-tenant server.
+const ACCOUNTS_DIR: &str = "users";
+
+/// Whose store a vault relay request reads and writes: the objects here and
+/// the device enrollment entries (`super::vault_enrollments`) alike
+/// (`specs/Credential-Minting-and-Sync.md` § "The owner of a relay request").
+///
+/// - On a single-user server, the server's one user: the request's
+///   organization (the default one) alone, whatever `X-User-Id` or API key the
+///   request carries. Its store stays where it has always been,
+///   `{org}`.
+/// - On a multi-tenant server, the caller's account in the caller's
+///   organization: `{org}/users/{account}`, where `{account}` is the SHA-256
+///   of the authenticated user id in hex, so any user id an identity provider
+///   issues is one safe path segment and no two accounts share one. Roles and
+///   teams play no part: an owner or operator of the organization reaches only
+///   their own store too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RelayOwner(PathBuf);
+
+impl RelayOwner {
+    /// The owner of a request on a server in `mode`, from the organization
+    /// the tenant middleware resolved and the authenticated principal.
+    ///
+    /// # Errors
+    ///
+    /// `401` on a multi-tenant server when the request carries no
+    /// authenticated user id (none, or an empty one): it names no account.
+    /// `400` when the organization id is not one path segment, which a
+    /// resolved organization never is.
+    pub(crate) fn of_request(
+        mode: DeploymentMode,
+        tenant: &TenantContext,
+        principal: &AuthenticatedTenantPrincipal,
+    ) -> ServerResult<Self> {
+        let org = tenant.org_id().as_str();
+        if !safe_segment(org) {
+            return Err(ServerError::BadRequest(
+                "invalid organization for the vault relay".to_string(),
+            ));
+        }
+        match mode {
+            DeploymentMode::SingleUser => Ok(Self(PathBuf::from(org))),
+            DeploymentMode::MultiTenant => {
+                let Some(user) = principal.user_id.as_deref().filter(|user| !user.is_empty())
+                else {
+                    return Err(ServerError::Auth(
+                        "the vault relay needs an authenticated account".to_string(),
+                    ));
+                };
+                let account = hex::encode(Sha256::digest(user.as_bytes()));
+                Ok(Self(PathBuf::from(org).join(ACCOUNTS_DIR).join(account)))
+            }
+        }
     }
-    Some(vault_objects_dir().join(owner).join(format!("{id}.json")))
+
+    /// The owner's store below the relay's base folder `root`.
+    pub(crate) fn store(&self, root: &FsPath) -> PathBuf {
+        root.join(&self.0)
+    }
 }
 
-fn read_stored(owner: &str, id: &str) -> Option<StoredObject> {
+/// On-disk path of `owner`'s object `id`, or `None` if the id would escape.
+fn object_path(owner: &RelayOwner, id: &str) -> Option<PathBuf> {
+    if !safe_segment(id) {
+        return None;
+    }
+    Some(owner.store(&vault_objects_dir()).join(format!("{id}.json")))
+}
+
+fn read_stored(owner: &RelayOwner, id: &str) -> Option<StoredObject> {
     let path = object_path(owner, id)?;
     let data = std::fs::read_to_string(&path).ok()?;
     serde_json::from_str(&data).ok()
@@ -258,11 +328,12 @@ fn create_private_temp(
 /// PUT /api/v1/vault/objects/{id}
 pub async fn put_object(
     Extension(tenant_ctx): Extension<TenantContext>,
-    State(_state): State<AppState>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    State(state): State<AppState>,
     Path(object_id): Path<String>,
     Json(req): Json<PutObjectRequest>,
 ) -> ServerResult<Json<PutObjectResponse>> {
-    let owner = tenant_ctx.org_id().as_str().to_string();
+    let owner = RelayOwner::of_request(state.config.deployment_mode, &tenant_ctx, &principal)?;
     if req.ciphertext.is_empty() {
         return Err(ServerError::BadRequest(
             "ciphertext cannot be empty".to_string(),
@@ -295,10 +366,11 @@ pub async fn put_object(
 /// GET /api/v1/vault/objects/{id}
 pub async fn get_object(
     Extension(tenant_ctx): Extension<TenantContext>,
-    State(_state): State<AppState>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    State(state): State<AppState>,
     Path(object_id): Path<String>,
 ) -> ServerResult<Json<GetObjectResponse>> {
-    let owner = tenant_ctx.org_id().as_str().to_string();
+    let owner = RelayOwner::of_request(state.config.deployment_mode, &tenant_ctx, &principal)?;
     match read_stored(&owner, &object_id) {
         Some(s) => Ok(Json(GetObjectResponse {
             object_id,
@@ -314,25 +386,23 @@ pub async fn get_object(
 /// GET /api/v1/vault/objects
 pub async fn list_objects(
     Extension(tenant_ctx): Extension<TenantContext>,
-    State(_state): State<AppState>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    State(state): State<AppState>,
 ) -> ServerResult<Json<ListObjectsResponse>> {
-    let owner = tenant_ctx.org_id().as_str().to_string();
+    let owner = RelayOwner::of_request(state.config.deployment_mode, &tenant_ctx, &principal)?;
     let mut objects = Vec::new();
-    if safe_segment(&owner) {
-        let dir = vault_objects_dir().join(&owner);
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else { continue };
-                let Some(id) = name.strip_suffix(".json") else {
-                    continue;
-                };
-                if let Some(s) = read_stored(&owner, id) {
-                    objects.push(ObjectSummary {
-                        object_id: id.to_string(),
-                        version: s.version,
-                    });
-                }
+    if let Ok(entries) = std::fs::read_dir(owner.store(&vault_objects_dir())) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(id) = name.strip_suffix(".json") else {
+                continue;
+            };
+            if let Some(s) = read_stored(&owner, id) {
+                objects.push(ObjectSummary {
+                    object_id: id.to_string(),
+                    version: s.version,
+                });
             }
         }
     }
@@ -361,12 +431,96 @@ mod tests {
         assert!(check_version(Some(3), 3, None).is_err()); // not advancing
     }
 
+    const ORG: &str = "77777777-7777-7777-7777-777777777777";
+
+    fn tenant() -> TenantContext {
+        TenantContext::new(ah_local_db::TenantId::new(ORG).expect("org id"))
+    }
+
+    fn person(user: Option<&str>, role: &str) -> AuthenticatedTenantPrincipal {
+        AuthenticatedTenantPrincipal {
+            user_id: user.map(str::to_string),
+            role: Some(role.to_string()),
+        }
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn path_escape_is_rejected() {
-        assert!(object_path("org", "..").is_none());
-        assert!(object_path("org", "a/b").is_none());
-        assert!(object_path("..", "obj").is_none());
-        assert!(object_path("org", "obj").is_some());
+        let owner = RelayOwner(PathBuf::from("org"));
+        assert!(object_path(&owner, "..").is_none());
+        assert!(object_path(&owner, "a/b").is_none());
+        assert!(object_path(&owner, "obj").is_some());
+    }
+
+    /// A single-user server has one owner, the organization, whoever the
+    /// request names; its store is the organization's folder, as it always
+    /// was.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_single_user_server_has_one_owner() {
+        let owners: Vec<RelayOwner> = [None, Some("laptop"), Some("someone-else"), Some("")]
+            .into_iter()
+            .map(|user| {
+                RelayOwner::of_request(
+                    DeploymentMode::SingleUser,
+                    &tenant(),
+                    &person(user, "owner"),
+                )
+                .expect("a single-user owner")
+            })
+            .collect();
+        assert!(owners.iter().all(|owner| owner == &RelayOwner(PathBuf::from(ORG))));
+    }
+
+    /// On a multi-tenant server the owner is the account: one per user id,
+    /// whatever the role, never the organization alone, and every user id is
+    /// one segment below `{org}/users`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_multi_tenant_owner_is_the_account() {
+        let of = |user: &str, role: &str| {
+            RelayOwner::of_request(
+                DeploymentMode::MultiTenant,
+                &tenant(),
+                &person(Some(user), role),
+            )
+            .expect("a multi-tenant owner")
+        };
+        let alice = of("idp|alice", "user");
+        assert_eq!(alice, of("idp|alice", "owner"), "the role plays no part");
+        assert_ne!(alice, of("idp|bob", "user"));
+        assert_ne!(alice, of("idp|carol", "owner"));
+        assert_ne!(alice, RelayOwner(PathBuf::from(ORG)));
+        for user in ["idp|alice", "..", "a/b", "https://idp.example.test/u/7"] {
+            let store = of(user, "user").store(FsPath::new("/root"));
+            let below = store.strip_prefix(format!("/root/{ORG}/{ACCOUNTS_DIR}")).expect("below");
+            assert_eq!(
+                below.components().count(),
+                1,
+                "{user:?} is one segment: {store:?}"
+            );
+            assert!(
+                safe_segment(&below.to_string_lossy()),
+                "{user:?}: {store:?}"
+            );
+        }
+    }
+
+    /// A multi-tenant request without a user id names no account.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_multi_tenant_request_without_a_user_has_no_owner() {
+        for user in [None, Some("")] {
+            let refused = RelayOwner::of_request(
+                DeploymentMode::MultiTenant,
+                &tenant(),
+                &person(user, "owner"),
+            );
+            assert!(
+                matches!(refused, Err(ServerError::Auth(_))),
+                "{user:?}: {refused:?}"
+            );
+        }
     }
 }

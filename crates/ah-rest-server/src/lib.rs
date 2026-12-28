@@ -318,6 +318,8 @@ pub mod voice_engine;
 pub mod voice_inbox_mode;
 pub mod voice_notes;
 pub mod voice_rings;
+pub mod voice_segments;
+pub mod voice_spotter;
 pub mod voice_surfaces;
 pub(crate) mod wait_facts_watch;
 pub mod wait_state;

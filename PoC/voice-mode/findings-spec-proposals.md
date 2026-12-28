@@ -56,7 +56,7 @@ measured path, while an agent session took 16-94 s to its first answer to a
 workspace question without pre-fetched facts.
 ```
 
-**Finding behind it:** finding 1 (m1-mini everyday; m3, Gemini Live, Grok,
+**Finding behind it:** finding 1 (Mac mini M1 everyday; m3, Gemini Live, Grok,
 ChatGPT and brain exports).
 
 ---
@@ -100,12 +100,12 @@ Status: **Approved 2026-11-17 by Zahary Karadjov; applied in `55a9c00141`.**
 
 **Finding behind it:** finding 6. The prototype's veto ends the turn at the
 VAD pause; Smart Turn's retractions landed at most 0.19 s after it on
-m1-mini (everyday) and 32-37 ms after it on m4 (diagnostic: m4 was not
+Mac mini M1 (everyday) and 32-37 ms after it on Mac M4 (diagnostic: Mac M4 was not
 idle), always before the talker's first audible
 audio (0.61 s after `response.create`). The setting chosen for the prototype,
 VAD stop 0.6 s with the veto (final since the operator's ruling of
 2026-11-07, Zahary Karadjov), ends a turn 0.62 s after the end of speech
-(median, m1-mini everyday). Step 5 as written assumes a text reply; finding 1
+(median, Mac mini M1 everyday). Step 5 as written assumes a text reply; finding 1
 and SP1 introduce a live responder that answers in audio.
 
 The stop window is left out of the spec text on purpose: the evidence
@@ -155,8 +155,8 @@ Status: **Approved 2026-11-17 by Zahary Karadjov; applied in `50508acc82`.**
   implementation must test it on spoken workspace questions.
 ```
 
-**Findings behind it:** finding 7 (context limit; context cost, m4 idle) and
-finding 4: in 6 of 18 VMP-M5 runs (m1-mini everyday) the talker answered a
+**Findings behind it:** finding 7 (context limit; context cost, Mac M4 idle) and
+finding 4: in 6 of 18 VMP-M5 runs (Mac mini M1 everyday) the talker answered a
 workspace question itself, wrongly, although its instructions said "Never
 guess facts about the user's work, files, repositories …".
 
@@ -218,7 +218,7 @@ with pre-fetched facts 29.3 / 51.2 / 2.6 s and 33.7 / 87.8 / 3.8 s, because
 the agent's own search varies far more; pre-fetched facts did help), finding 3
 (the delivery wait, 1.81-13.73 s in five of six runs, from the brain export's
 per-run records) and finding 9 (the route through `ah acp` added 0.02-0.11 s).
-All m1-mini everyday, 2026-11-14.
+All Mac mini M1 everyday, 2026-11-14.
 
 Early partials are left out of the applied text: the evidence does not
 decide them (finding 2; no late-with-facts variant was run).
@@ -248,8 +248,8 @@ the prompt, 0.262 s with it); identifiers from another screen changed
 nothing. Recall of the identifiers was still 0.27, so Stage 2 remains needed.
 ```
 
-**Finding behind it:** finding 8 (WER: the m4 and m1-mini exports give the
-same transcripts; latency: m1-mini everyday, 2026-11-06). The section
+**Finding behind it:** finding 8 (WER: the Mac M4 and Mac mini M1 exports give the
+same transcripts; latency: Mac mini M1 everyday, 2026-11-06). The section
 "The name in the correction and intent pass" already says the names SHOULD go
 in the prompt and cites VMP-M6; this states the general rule.
 
@@ -338,7 +338,7 @@ The existing Gemini adapter docs cover text chat, file upload, model/mode contro
 ```
 
 **Finding behind it:** the Grok and ChatGPT exports of 2026-11-17 and plan
-VMP-M7 ("Grok rerun and ChatGPT on m1-mini (2026-11-17)"); for Gemini, plan
+VMP-M7 ("Grok rerun and ChatGPT on Mac mini M1 (2026-11-17)"); for Gemini, plan
 VMP-M7 ("Gemini O1: a same-browser sign-in (2026-11-17)"): under option O1,
 chosen 2026-11-17 by Zahary Karadjov, the operator signed a managed profile
 in, and on a per-run copy the voice browser found the page signed in with no
@@ -381,9 +381,9 @@ a stated everyday load, or diagnostic). Figures taken under different
 conditions are not compared without saying so.
 ```
 
-**Finding behind it:** the whole VMP campaign. The m4-idle runs could rarely
-be taken (m4 was never idle for VMP-M5, nor for VMP-M3's rerun), and the
-operator moved the benches to m1-mini as everyday-use figures (decided
+**Finding behind it:** the whole VMP campaign. The Mac M4 idle runs could rarely
+be taken (Mac M4 was never idle for VMP-M5, nor for VMP-M3's rerun), and the
+operator moved the benches to Mac mini M1 as everyday-use figures (decided
 2026-11-04 by Zahary Karadjov). The two latency measures are the ones
 VMP-M11's table needs; the second was available only from the brain
 bench's per-run records.
@@ -414,8 +414,8 @@ a host that can hold the model.
 ```
 
 **Finding behind it:** the table's "local" row. The local preset was run
-once on m1-mini (Q-local, 2026-11-17; latency/README.md, "Local talker on
-m1-mini (Q-local)"): one turn, end of speech to first audible reply 1.46 s
+once on Mac mini M1 (Q-local, 2026-11-17; latency/README.md, "Local talker on
+Mac mini M1 (Q-local)"): one turn, end of speech to first audible reply 1.46 s
 (n = 1), then the run stopped under the operator's terms because macOS added
 a swap file. The operator accepted "not measured" as the findings table's
 local row (decided 2026-11-17 by Zahary Karadjov). That decision settles the

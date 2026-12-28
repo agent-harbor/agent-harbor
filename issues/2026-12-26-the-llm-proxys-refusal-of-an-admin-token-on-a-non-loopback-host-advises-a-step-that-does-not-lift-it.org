@@ -1,0 +1,91 @@
+#+TITLE: The LLM proxy's refusal of an admin token on a non-loopback --host advises a step that does not lift it
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-26
+  :observed_in: agent-harbor @ 3ceca69180
+  :area: crates/llm-api-proxy/src/admin.rs (=AdminListenError=)
+  :kind: divergence
+  :severity: medium
+  :source: a reading of the start checks for the 0.6.29 changelog, 2026-12-26
+  :END:
+
+* Observed
+
+  =llm-api-proxy proxy= with an admin token and a =--host= that is not a
+  loopback address does not start. The error is =TokenOnPlainMainListener= of
+  =AdminListenError= in =crates/llm-api-proxy/src/admin.rs=:
+
+  #+begin_quote
+  --host {0} is not a loopback address: the proxy's own listener is plain HTTP,
+  so a token mode would carry the admin token in clear; bind a loopback --host,
+  serve the admin surface on a loopback --admin-listen, or disable it
+  #+end_quote
+
+  The second of the three ways out does not lift the refusal. With
+  =--admin-listen 127.0.0.1:<port>= added and the token kept, the proxy stops
+  with the same error. The check, =validate_plain_main_listener=, gets the admin
+  mode and the address of =--host=, not =--admin-listen=.
+
+* Expected
+
+  The refusal is right and stays. =specs/Remote-LLM-Proxy.md=, "Observability:
+  the admin surface":
+
+  #+begin_quote
+  Under a token mode the routes are served on the main listener too; under
+  =none= they are served on the =--admin-listen= socket only
+  #+end_quote
+
+  #+begin_quote
+  The =proxy= subcommand's own listener is plain HTTP, so there a token mode
+  refuses a non-loopback =--host= at start, and =none= is served on its loopback
+  =--admin-listen= only
+  #+end_quote
+
+  So a loopback =--admin-listen= is a way out only together with
+  =--admin-auth none=, and the error has to say so.
+
+* Evidence
+
+  Inferred from reading at 3ceca69180; nothing was run. A second reader traced
+  the same checks.
+
+  - =crates/llm-api-proxy/src/admin.rs:706-711=: the error.
+  - =crates/llm-api-proxy/src/admin.rs:719-727=: the check.
+  - =crates/llm-api-proxy/src/main.rs:6301=: the proxy calls it on every start.
+  - =crates/llm-api-proxy/src/main.rs:6676-6679= and
+    =crates/llm-api-proxy/src/admin.rs:560-565=: the proxy's own listener serves
+    the admin routes in every enabled mode but =none=.
+  - =proxy_token_mode_refuses_a_non_loopback_host= in
+    =crates/llm-api-proxy/tests/admin_surface.rs= starts the proxy without
+    =--admin-listen= and asserts the reason of the refusal, not the ways out.
+
+* Suggested direction
+
+  1. The error says "serve the admin surface on a loopback --admin-listen with
+     --admin-auth none".
+  2. =proxy_token_mode_refuses_a_non_loopback_host= also asserts that text.
+
+* Related
+
+  - [[file:../specs/Remote-LLM-Proxy.md]]
+
+* Confirmation
+
+  Not yet confirmed. The test belongs in this repository, in
+  =crates/llm-api-proxy/tests/admin_surface.rs=, beside the one named above, and
+  drives the real =llm-api-proxy proxy= binary. One platform is enough: the
+  checks do not depend on it. Each start has =--host 0.0.0.0 --port 0=, a client
+  token file with mode =0600=, so that the client check does not stop it, and
+  =--admin-listen 127.0.0.1:0=.
+
+  - With an admin token the proxy exits with an error, and its output contains
+    "would carry the admin token in clear". This shows that the advice does not
+    help.
+  - The same output contains "--admin-listen with --admin-auth none". This one
+    fails today and passes with the repair; the other two hold before and after.
+  - With =--admin-auth none= it starts, =/metrics= answers =200= on the admin
+    address and =404= =admin_surface_disabled= on the proxy's port. This shows
+    what the error has to add.

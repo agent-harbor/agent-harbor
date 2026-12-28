@@ -1,0 +1,61 @@
+#+TITLE: A Btrfs snapshot taken inside a cow-overlay session captures the source repository, not the agent's working copy
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: agent-harbor 0.6.25-dev (channel release)
+  :area: =crates/ah-cli/src/agent/fs.rs= (snapshot path), =crates/ah-cli/src/branch_context.rs=, =crates/ah-fs-snapshots/src/btrfs.rs= (=snapshot_now=)
+  :severity: high
+  :source: a btrfs + cow-overlay dogfooding run
+  :END:
+
+* Observed
+
+  In a direct =cow-overlay= launch the agent wrote =note-1.txt=, then ran
+  =ah agent fs snapshot --fs-snapshots btrfs=. The command reported
+  =snapshot:btrfs_snapshot_ah_89_1798451510821109921= and the daemon answered
+  =ok=. The snapshot subvolume holds =.git= and =README.md= only. =note-1.txt=
+  is missing: the snapshot is of the untouched source subvolume.
+
+  Nothing reports this. A restore from such a snapshot would silently lose the
+  agent's work.
+
+* Expected
+
+  The comment in =fs.rs= states the rule: snapshot "the path the PROVIDER
+  created the working copy at, not the path we happen to be standing in",
+  because the working directory is the source path that the clone is bound over.
+  =specs/FS-Snapshots/FS-Snapshots-Overview.md= (Continuous snapshots) describes
+  a snapshot after each file-changing tool call, so it must hold that change.
+
+* Evidence
+
+  Versions: =ah 0.6.25-dev (channel release)=, daemon =0.6.25-dev= (same store
+  path), a NixOS host with btrfs, 2026-12-28. Snapshot daemon: the test daemon for
+  =~/.cache/agent-harbor/btrfs_mount=, started 2026-12-09 from a cargo build;
+  it was selected with =AH_FS_SNAPSHOTS_DAEMON_SOCKET=. Its version was not read.
+
+  A repository at the root of its own Btrfs subvolume, then
+  =ah claude --non-interactive --output-format json --fs-snapshots btrfs --working-copy cow-overlay=.
+  Inside the sandbox =findmnt= shows the source path backed by
+  =/test_subvol/ah_workspace_ah_<n>_0=. Seen once (run h), with =btrfs= added to
+  =PATH= and the daemon socket passed by hand; without both no snapshot is taken
+  at all (see Related).
+
+  Inferred, not measured: =AH_BRANCH_EXEC_PATH= is unset in a direct launch, or
+  names a clone path not visible in the sandbox, so the =is_dir()= filter drops
+  it and the code falls back to the working directory. The root daemon then
+  resolves that path in the host's mount namespace. The guard string is present
+  in the 0.6.25 binary. ZFS was not tested.
+
+* Suggested direction
+
+  Pass the clone path to the hook for direct launches, and refuse the snapshot
+  when the session is bound over its source and the clone path is unknown,
+  rather than falling back to the working directory.
+
+* Related
+
+  - =2026-12-03-the-git-inspection-of-a-session-bound-over-its-source-path-reads-the-source-checkout-so-the-agents-work-is-never-recorded=
+    (same confusion of paths, in the Git inspection).

@@ -729,4 +729,135 @@ mod tests {
         let not_supported = KeySendError::NotSupported;
         assert!(not_supported.to_string().contains("not supported"));
     }
+
+    /// What the key-sending functions write is exactly what the process at
+    /// the other end reads: the text's bytes, a special key's control byte,
+    /// a response followed by Enter, and a key sequence in order. A test
+    /// that sends only to an invalid or closed descriptor cannot tell a
+    /// successful write reported as a failure from a real failure.
+    #[cfg(unix)]
+    #[test]
+    fn sent_input_arrives_byte_for_byte() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+
+        // std's pipe is close-on-exec, so no child that a test running
+        // alongside this one spawns can inherit the write end and hold the
+        // pipe open after `drop(write_end)`.
+        let (mut read_end, write_end) = std::io::pipe().expect("pipe");
+        let fd = write_end.as_raw_fd();
+        send_keys(fd, "yes").expect("text is written");
+        send_special_key(fd, SpecialKey::CtrlC).expect("a special key is written");
+        send_response(fd, "hunter2").expect("a response is written");
+        send_key_sequence(fd, &[SpecialKey::Tab, SpecialKey::Escape])
+            .expect("a key sequence is written");
+        drop(write_end);
+
+        let mut received = Vec::new();
+        read_end.read_to_end(&mut received).expect("read the pipe");
+        assert_eq!(received, b"yes\x03hunter2\r\t\x1b");
+    }
+
+    /// Only a negative descriptor is refused as invalid: descriptor 0 is an
+    /// open descriptor like any other (empty input writes nothing to it).
+    #[cfg(unix)]
+    #[test]
+    fn descriptor_zero_is_not_refused_as_invalid() {
+        assert!(send_keys(0, "").is_ok());
+    }
+
+    /// Each key's description starts with the key's display name and differs
+    /// from every other key's, so the list an agent is shown
+    /// ([`crate::available_special_keys`]) tells the keys apart.
+    #[test]
+    fn each_key_description_names_its_key_and_differs_from_the_others() {
+        let mut seen = std::collections::HashSet::new();
+        for key in SpecialKey::all() {
+            let description = key.description();
+            assert!(
+                description.starts_with(key.display_name()),
+                "{key:?}: {description:?}"
+            );
+            assert!(
+                seen.insert(description),
+                "{key:?} shares its description {description:?}"
+            );
+        }
+        assert_eq!(seen.len(), 6, "one description per key");
+    }
+
+    /// A key sequence is empty exactly when it would send nothing: a new
+    /// one, or one of only empty text. A lone key, or any text, is input.
+    #[test]
+    fn a_key_sequence_is_empty_only_when_it_sends_nothing() {
+        assert!(KeySequence::new().is_empty());
+        assert!(KeySequence::from_text("").text("").is_empty());
+        assert!(!KeySequence::new().enter().is_empty());
+        assert!(!KeySequence::new().key(SpecialKey::CtrlC).is_empty());
+        assert!(!KeySequence::from_text("y").is_empty());
+    }
+
+    /// A person's keys are empty only when they carry no bytes (the REST
+    /// layer refuses an empty request).
+    #[test]
+    fn person_keys_are_empty_only_without_bytes() {
+        assert!(PersonKeys::new(Vec::new()).is_empty());
+        assert!(!PersonKeys::new(b"\r".to_vec()).is_empty());
+    }
+
+    /// The most a person may type in one request is the 16384 bytes
+    /// `specs/REST-Service/API.md` (`POST …/commands/{commandId}/keys`, "1 to
+    /// 16384 of them") promises; the REST layer enforces this constant.
+    #[test]
+    fn a_person_may_send_up_to_16384_bytes_at_once() {
+        assert_eq!(MAX_PERSON_KEYS_BYTES, 16_384);
+    }
+
+    /// The environment variable that turns
+    /// [`a_special_key_sent_to_descriptor_zero_is_written`] into the child
+    /// process that sends the key.
+    #[cfg(unix)]
+    const SEND_TO_DESCRIPTOR_ZERO: &str = "AH_BACKGROUND_PROC_TEST_SEND_TO_DESCRIPTOR_ZERO";
+
+    /// Only a negative descriptor is refused as invalid: a special key sent to
+    /// descriptor 0 is written there. A test must not write into the test
+    /// harness's own stdin, so the key is sent by a child process (this test
+    /// binary, re-run as this test) whose descriptor 0 is the write end of a
+    /// pipe that the test reads.
+    #[cfg(unix)]
+    #[test]
+    fn a_special_key_sent_to_descriptor_zero_is_written() {
+        use ah_process_output::ReliableOutput;
+        use std::io::Read;
+
+        if std::env::var_os(SEND_TO_DESCRIPTOR_ZERO).is_some() {
+            send_special_key(0, SpecialKey::CtrlC).expect("Ctrl-C is written to descriptor 0");
+            return;
+        }
+        // std's pipe is close-on-exec: only the child below, which receives
+        // the write end as its stdin, holds it once the test's copy is
+        // dropped with the command.
+        let (mut read_end, write_end) = std::io::pipe().expect("pipe");
+        let child =
+            std::process::Command::new(std::env::current_exe().expect("the test binary's path"))
+                .args([
+                    "keys::tests::a_special_key_sent_to_descriptor_zero_is_written",
+                    "--exact",
+                    "--test-threads=1",
+                ])
+                .env(SEND_TO_DESCRIPTOR_ZERO, "1")
+                .stdin(write_end)
+                .reliable_output()
+                .expect("run the child");
+        assert!(
+            child.status.success(),
+            "the child sent the key ({}): {}{}",
+            child.status,
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        let mut received = Vec::new();
+        read_end.read_to_end(&mut received).expect("read the pipe");
+        assert_eq!(received, b"\x03");
+    }
 }

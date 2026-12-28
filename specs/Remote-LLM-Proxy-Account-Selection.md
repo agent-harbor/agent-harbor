@@ -323,7 +323,10 @@ A named session (step 1) is never moved: its refusal stays
 a session over any other refusal of its account (locked, unsupported, a
 held login's own failure): those keep their codes. A tunnel already open
 keeps the credential it was opened with until it closes; the next `CONNECT`
-moves the session. The device's relay needs no new session for any of
+moves the session. ☐ Planned instead: the proxy closes such a tunnel, an open
+WebSocket included, as soon as it learns that the account was removed or handed over. A turn
+that is running on it is cut once. The agent reconnects, and that `CONNECT`
+moves an unnamed session or refuses a named one, as above. _Design choice, 2026-12-27._ The device's relay needs no new session for any of
 this, so relays built before Q118 recover as soon as the proxy runs it.
 
 ## Selection strategies
@@ -991,7 +994,7 @@ healthy ----------> suspect -- or the second channel confirms -----> unhealthy
   the operator removed from the pool, or that is not active, is given to no
   new `CONNECT`; an unnamed session bound to it is moved when its next
   `CONNECT` resolves it, before anything reaches the provider, and a tunnel
-  already open keeps its credential until it closes
+  already open keeps its credential until it closes (☐ planned: the proxy closes it)
   ([§ A session whose account leaves the pool](#a-session-whose-account-leaves-the-pool)).
   An unhealthy account's `CONNECT` is still answered, and its session moves
   at its first request, as above.
@@ -1332,6 +1335,9 @@ the switch whenever the request arrives and does not itself ask for it.
 
 Serves: RAR-REQ4.
 
+Here "auxiliary LLM call" is the wider term: it also covers reviewers, ask-expert agents, compaction
+and title generation, not only the calls that [Auxiliary LLM Calls](Auxiliary-LLM-Calls.md) specifies.
+
 An auxiliary LLM call on repository content (an `ah review` reviewer, an
 ask-expert agent) in remote mode runs through `ah agent start`, so it opens
 its own capture session with its own portable policy and is held to it by
@@ -1655,6 +1661,7 @@ The index of every decision is in
   re-registration covers relays already deployed, guest relays, held-login
   sessions (whose relay would refuse a new session bound to a login of
   another shape) and the in-tunnel and auth-host paths the relay cannot see.
+  ☐ Planned: an open tunnel is closed as well. _Design choice, 2026-12-27._
 - **Q119. A launch that continues a native conversation keeps its
   account.** _Resolved (2026-11-13, for RAR-REQ6; from the issue
   `issues/2026-11-13-a-launch-that-resumes-a-native-agent-session-gets-a-fresh-account-and-loses-its-prompt-cache.org`,

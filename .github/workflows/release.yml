@@ -167,7 +167,8 @@ jobs:
   # Linux Packages (.deb, .rpm, .apk, Arch)
   #
   # M18: Two package variants are built:
-  #   1. Lightweight packages (~15-20MB): Built with nfpm from portable binaries
+  #   1. Native packages: built with nfpm from portable binaries (sizes vary by
+  #      package and release: specs/Packaging.md, Distribution Formats)
   #      - Named: agent-harbor_*.deb, agent-harbor_*.rpm
   #      - Use system dynamic linker, declare fuse3 dependency
   #      - Recommended for standard distribution
@@ -299,7 +300,7 @@ jobs:
 
       # =======================================================================
       # Lightweight packages (M17/M18) - Built with nfpm from portable binaries
-      # These are smaller (~15-20MB) and use system dynamic linker.
+      # They use the system dynamic linker.
       # Dependencies: agent-harbor -> agent-harbor-fs (-> fuse3) and
       # agent-harbor-ai-tools, both at its own version. The CLI-only
       # agent-harbor-cli is retired (BPP-M2p, specs/Packaging.md PKG-AREQ10).

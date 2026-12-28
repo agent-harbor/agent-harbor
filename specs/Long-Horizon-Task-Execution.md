@@ -1102,6 +1102,21 @@ workflow orchestration exposes the same choices for the phase loop
    `ah-lib/agents/manager/` (`Heartbeat-Decision.md`,
    `Answer-Implementer-Question.md`).
 
+   **How the decision point reaches the Manager** (FM4, decided 2026-12-21
+   under Shared Design Principle 14, _Single Contract Ownership, Pragmatic
+   Spec–Implementation Co-Evolution, and Familiar Conventions_). The loop sends it to the server's Manager with
+   [`POST /api/v1/manager/loop-decisions`](REST-Service/API.md#ask-the-manager-for-a-loop-decision)
+   and reads the decision back with its `GET`; the server processes it as an
+   event fork, so the loop's decisions and the
+   evaluation scheduler's are one Manager's and share its journal. When the
+   server runs no Manager (`409 no_manager`), or the loop acts for a person
+   whose organization role may not use it (`403 manager_not_permitted`: a
+   plain member, or a launch that carries no person's role), the loop decides
+   with the stateless supervisor session it ran before, and logs once why its
+   decisions are not seeded from the journal. Any other refusal fails the
+   decision, as a failed Manager does. Both `ah implement` paths do this:
+   the native loop driver's `SMART` strategy and `ah-lib/loops/smart/implement.ts`.
+
 3. **`agentic` — live agent-driven** — a capable agent **session drives the whole
    process with no fixed loop**, deciding each step live and using `ah` commands
    as its tools (`ah implement <milestone>`, `ah review`, `ah milestone complete`,

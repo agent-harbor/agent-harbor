@@ -251,8 +251,8 @@ as `ah sandbox` documents them.
 
 - `--mode <dynamic|static>`:
   Selects the sandbox access mode:
-  - `dynamic` (default): Interactive read allow-list where unapproved filesystem accesses block until approved via the supervisor prompt.
-  - `static`: Non-interactive read-only access to host tools and dependencies, blocking access to sensitive credential locations via blacklist.
+  - `dynamic` (default): Meant for the interactive read allow-list, where unapproved filesystem accesses block until approved via the supervisor prompt. That supervisor is not implemented on Linux and Windows, so nothing asks today. On Linux the host stays writable wherever the caller's permissions allow, except the read-only system directories: this mode is not a write boundary ([Local-Sandboxing-on-Linux § 5.4.1](../Sandboxing/Local-Sandboxing-on-Linux.md#541-staticmode-write-policy-defaultdeny)).
+  - `static`: Non-interactive read-only access to host tools and dependencies, blocking access to sensitive credential locations via blacklist. On Linux, writes outside the workspace and the configured writable paths fail.
 - `--allow-network <BOOL>`:
   Allow network egress (default: `no` / `false`). On Linux, unprivileged NAT egress is provided via `slirp4netns` or network namespaces.
 - `--allow-containers <BOOL>`:
@@ -420,7 +420,7 @@ failed command and reports the command's own status on stderr and through
 
 ## Examples
 
-Run a test suite with default dynamic read supervision and disabled network:
+Run a test suite in the default dynamic mode and with the network disabled:
 
 ```shell
 ah sandbox -- cargo test

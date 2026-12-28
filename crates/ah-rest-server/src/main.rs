@@ -112,6 +112,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    config = config
+        .settle_deployment_mode()
+        .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
+
     config = config.with_auth_env_fallbacks(
         ah_proc_contain::server_secrets::var("AH_JWT_SECRET").ok(),
         ah_proc_contain::server_secrets::var("AH_API_KEY").ok(),
@@ -250,6 +254,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     tracing::info!(
         bind_addr = %config.bind_addr,
+        deployment_mode = ?config.deployment_mode,
         acp_enabled = config.acp.enabled,
         sandbox_enabled = config.execution.sandbox_enabled,
         "Server configuration loaded"

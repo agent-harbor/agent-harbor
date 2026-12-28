@@ -44,6 +44,28 @@ data class HubConfig(val origin: String) {
     }
 }
 
+/**
+ * Whether the terminal may listen for the hub stored as [storedOrigin]: the
+ * one gate (Voice-Apps.md § The Trigger Pipeline: an excerpt leaves only over
+ * the paired, encrypted link; plain http only on the phone's own loopback).
+ * Null means it may listen. Otherwise the result is why it does not, which
+ * the heartbeat carries as `cannotListen` and Home shows. No hub stored at
+ * all is the local pilot: it listens, and nothing leaves the phone.
+ */
+object ListenGate {
+    const val NEEDS_HTTPS = "the hub is set over plain http: an excerpt goes only over an encrypted link, so the terminal needs an https hub"
+
+    fun cannotListen(storedOrigin: String?): String? {
+        if (storedOrigin == null) return null
+        val refused = runCatching { HubConfig.parse(storedOrigin) }.exceptionOrNull() ?: return null
+        // Refused only for being plain http: the same origin over https would do.
+        val text = storedOrigin.trim()
+        val overHttps = text.length > 7 && text.substring(0, 7).equals("http://", ignoreCase = true) &&
+            runCatching { HubConfig.parse("https://" + text.substring(7)) }.isSuccess
+        return if (overHttps) NEEDS_HTTPS else "the stored hub URL is not valid: ${refused.message}"
+    }
+}
+
 /** A daily window, in minutes after local midnight, when system updates may install. */
 data class UpdateWindow(val startMinute: Int, val endMinute: Int)
 
@@ -97,15 +119,24 @@ object BootPolicy {
     fun onBootCompleted(): BootAction = BootAction.LAUNCH_HOME
 
     /**
-     * What Home does when it becomes visible. With capture enabled it starts
-     * the microphone service while visible (the only moment Android 14+ allows
-     * it), then turns the screen off; the service keeps capturing with the
-     * screen off. Without capture it shows pairing when no hub is set.
+     * What Home does when it becomes visible. With a hub set, or capture
+     * enabled for local listening, it starts the microphone service while
+     * visible (the only moment Android 14+ allows it), then turns the screen
+     * off; the service keeps capturing with the screen off, and its link pairs
+     * and beats (Phone-PWA.md § The Terminal App, "Pairing on the phone",
+     * Proposed). While a pairing code waits, the screen stays on and shows it.
+     * With neither a hub nor capture, it shows that no hub is set.
      */
-    fun onHomeResumed(micServiceRunning: Boolean, hubPaired: Boolean, captureEnabled: Boolean): HomeAction = when {
-        captureEnabled && !micServiceRunning -> HomeAction.START_MIC_SERVICE_THEN_SCREEN_OFF
-        captureEnabled -> HomeAction.SCREEN_OFF
-        !hubPaired -> HomeAction.SHOW_PAIRING
+    fun onHomeResumed(
+        micServiceRunning: Boolean,
+        hubSet: Boolean,
+        captureEnabled: Boolean,
+        pairingCode: String? = null,
+    ): HomeAction = when {
+        (hubSet || captureEnabled) && !micServiceRunning -> HomeAction.START_MIC_SERVICE_THEN_SCREEN_OFF
+        pairingCode != null -> HomeAction.SHOW_PAIRING
+        micServiceRunning -> HomeAction.SCREEN_OFF
+        !hubSet -> HomeAction.SHOW_PAIRING
         else -> HomeAction.NONE
     }
 }

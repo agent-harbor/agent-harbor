@@ -282,7 +282,9 @@ the migration is idempotent.
 
 `siteModes` says, per site, what an agent driving this profile may do there.
 It is written by the operator (by editing `metadata.json`). Agent Harbor reads
-it and changes it in one case only: enabling an Extension that declares site
+it and changes it in one case only (☐ a second is planned: the entry that
+[the forwarding setup](../Email-Login-Link-Forwarding.md#profile) writes for the web-mail host,
+with the source `email-forwarding-setup`): enabling an Extension that declares site
 packs adds a rule for each of a pack's declared domains that no entry covers,
 carrying the pack as its `source`, and disabling the Extension removes exactly
 the entries carrying that source ([Extensions.md § Bundled packs (SP4)](../Extensions.md#bundled-packs-sp4),
@@ -411,7 +413,11 @@ sequence:
    it holds a valid, unexpired session for the target provider that AH can import; if one
    imports cleanly and `verifyLogin` then passes as the expected account, done — no
    interactive login. A candidate signed in as any other account is not used: its import is
-   rolled back and the next candidate is tried. Import is
+   rolled back and the next candidate is tried. ☐ When the profile has no expected account
+   yet and more than one candidate holds a session for the provider, none is imported
+   on Agent Harbor's own choice: the interactive login request lists each candidate's
+   browser, profile and signed-in account, and the person picks one or signs in. The
+   pick becomes the profile's expected account. _Design choice, 2026-12-27._ Import is
    **best-effort** and subject to the encryption/robustness limits in the strategy doc and
    the OSCrypt/re-encoding rules below (it fails closed for App-Bound-Encrypted Chrome,
    Device-Bound sessions, or sandboxed Safari stores).

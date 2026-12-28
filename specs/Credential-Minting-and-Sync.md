@@ -947,6 +947,37 @@ The server stores and returns hex ciphertext verbatim without ever holding the u
 authenticate via an `ah login` session JWT (OAuth device grant or API-key session exchange) or a
 configured `[servers.<name>]` API key ([Self-Hosted-Fleet.md](Self-Hosted-Fleet.md)).
 
+#### The owner of a relay request
+
+The open server's relay keeps one store per owner, for the objects above and for the device
+enrollment entries (`/api/v1/vault/enrollments`,
+[Self-Hosted-Fleet.md § 3.6.1](Self-Hosted-Fleet.md)). Every route reads, lists, writes and
+deletes only in the caller's own store:
+
+| Server       | The owner of a request                                                                                                        | Who else reaches it |
+| ------------ | ----------------------------------------------------------------------------------------------------------------------------- | ------------------- |
+| Single-user  | the server's one user (the default organization), whatever `X-User-Id` or API key the request carries                         | nobody else exists  |
+| Multi-tenant | the caller's account in the caller's organization: the authenticated user id and the organization of the request's credential | nobody              |
+
+- On a multi-tenant server the owner is a person, as for the hosted vault's objects and devices
+  ([Platform-Login-and-Credential-Sync.md § Hosted vault storage](Platform-Login-and-Credential-Sync.md#hosted-vault-storage)).
+  The organization's owners and operators, members of the caller's teams and members of
+  other organizations hold stores of their own and reach no other one.
+- An id held in another owner's store answers `404`, the same answer as an id that does not
+  exist. A write of that id creates or replaces the caller's own object, which is a separate
+  object and starts at version `1`; a delete removes the caller's own entry only. Lists hold
+  the caller's own objects and enrollment requests only, and the cap of held enrollment
+  requests (granted ones included) counts each owner's requests apart.
+- A multi-tenant request with no authenticated user id is refused with `401`. Agent SDK tokens,
+  Manager tokens and session capability tokens reach none of these routes.
+- A multi-tenant server serves no object or enrollment entry kept for the organization as
+  a whole. Such files, written before the relay kept a store per owner, stay on disk and are
+  never read; each device uploads its objects again on its next push.
+- A team-shared object travels through the same routes as a personal one, so on a
+  multi-tenant server it reaches the devices of the account that uploaded it. The open server
+  keeps no team store; the hosted platform's team objects are described in
+  [Platform-Login-and-Credential-Sync.md § Hosted vault storage](Platform-Login-and-Credential-Sync.md#hosted-vault-storage).
+
 ### End-to-End Verification with `ah ask` (Workstation Vault → Self-Hosted OSS Server & Cached-Soft CI)
 
 `ah ask` is the primary end-to-end verification probe proving that captured and synchronized

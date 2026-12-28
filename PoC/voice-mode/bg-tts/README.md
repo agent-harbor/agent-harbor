@@ -87,14 +87,14 @@ would create a directory is refused by each layer, and the directory never appea
 
 ## Running it
 
-On m4, for development (a venv with `requirements.txt` plus `requirements-piper.txt`):
+On Mac M4, for development (a venv with `requirements.txt` plus `requirements-piper.txt`):
 
 ```sh
 python pins.py fetch --root ~/vuc-work.noindex/bgc/models     # about 1.1 GB
 python server.py --models ~/vuc-work.noindex/bgc/models --piper-bin <venv>/bin/piper --port 8773
 ```
 
-On gpu-server-002 it runs as its own container, `voice-tts-bg`, on port 8773, **CPU only**. The
+On GPU server 2 it runs as its own container, `voice-tts-bg`, on port 8773, **CPU only**. The
 container gets no GPU device and is limited to 6 CPUs. The voice-campaign driver deploys it; a
 track agent does not:
 

@@ -286,11 +286,17 @@ pub struct AntiHaltingConfig {
     #[serde(with = "humantime_serde")]
     pub stall_timeout: Duration,
 
-    /// Maximum timeout extensions allowed.
+    /// Timeout extensions granted on the first sign of progress.
     ///
-    /// When progress-aware timeout extension is enabled, this limits
-    /// how many times the timeout can be extended. After this many
-    /// extensions, the process will be terminated regardless of progress.
+    /// When progress-aware timeout extension is enabled, a diagnosis that
+    /// sees the command progressing stops there and extends the deadline,
+    /// this many times. After that each deadline runs the full diagnostic
+    /// ladder: a command it still finds progressing is extended again (a
+    /// working command is never concluded stalled,
+    /// `specs/Agent-Anti-Halting.md` `AAH-AREQ3`), and one found stalled is
+    /// concluded with the number of extensions it was granted in its
+    /// evidence. With 0, the full ladder runs from the first deadline: a
+    /// working command is still extended.
     ///
     /// Default: 10
     pub max_timeout_extensions: u32,
@@ -793,7 +799,7 @@ impl AntiHaltingConfig {
 /// | `interactive_patterns` | prompt patterns beside the engine's built-in ones |
 /// | `[timeouts] base_timeout` | the deadline before the ladder starts (`initial_timeout`), not before `min_runtime_before_stuck_check` |
 /// | `[timeouts] extension_increment` | how far a progressing command's deadline moves |
-/// | `[timeouts] max_extended_timeout` | the last deadline a progressing command is granted |
+/// | `[timeouts] max_extended_timeout` | the deadline up to which a diagnosis ends early, with an extension, at the first sign of progress (`max_timeout_extensions`); later deadlines run the full ladder, which extends a command still progressing |
 /// | `[timeouts] sample_interval` | how often a live monitor is checked |
 /// | `[timeouts] progress_threshold`, `stuck_threshold`, `ewma_alpha`, `stable_stack_samples` | the engine's progress scoring and stack reading ([`EngineTuning`]) |
 /// | `[diagnostics]` | [`DiagnosticsConfig`] (with `artifacts_dir` the evidence directory) |
@@ -1405,8 +1411,10 @@ pub struct TimeoutSettings {
     /// The deadline before diagnosis starts. Default 5 minutes.
     #[serde(with = "duration_text")]
     pub base_timeout: Duration,
-    /// The last deadline a progressing command is extended to. Default 30
-    /// minutes.
+    /// The deadline up to which a diagnosis ends early, with an extension,
+    /// at the first sign of progress; later deadlines run the full ladder,
+    /// and a command still progressing is extended again (`AAH-AREQ3`).
+    /// Default 30 minutes.
     #[serde(with = "duration_text")]
     pub max_extended_timeout: Duration,
     /// How far each extension moves the deadline. Default 60 seconds.
@@ -1478,9 +1486,10 @@ impl AntiHaltingSettings {
     /// The extension budget is expressed the way the monitor counts it: the
     /// number of `extension_increment`s that fit between the first deadline
     /// and `max_extended_timeout` (rounded up, so the last extension reaches
-    /// the maximum), none when the maximum is not past it. The first
-    /// deadline is `base_timeout`, but never before
-    /// `min_runtime_before_stuck_check`.
+    /// the maximum), none when the maximum is not past it. None does not
+    /// stop a working command from being extended: every deadline then runs
+    /// the full ladder (`AAH-AREQ3`). The first deadline is `base_timeout`,
+    /// but never before `min_runtime_before_stuck_check`.
     #[must_use]
     pub fn to_monitor_config(&self) -> AntiHaltingConfig {
         let timeouts = &self.timeouts;

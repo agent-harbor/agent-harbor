@@ -1287,6 +1287,62 @@
       description: For each guest cell this milestone admits, a probe inside the devcontainer and inside the vm observes the enforcement (a write outside rw_paths does not reach the host; a hidden path is not visible; the pids, memory and cpu limits hold), each against an unconfined control that observes the opposite outcome. (Planned location: crates/ah-cli/tests/spec_admission_guests.rs.)
       status: pending
 
+** SBP-M13: A session created on a server runs under the profile it names
+   :PROPERTIES:
+   :status: planned
+   :depends_on: SBP-M3 SBP-M4
+   :complexity: large
+   :END:
+
+   Implements [[file:../specs/Sandboxing/Sandbox-Profile-Catalog.md::*Resolution][Catalog § Resolution]] and
+   [[file:../specs/Sandboxing/Sandbox-Spec.md::*Crossing process boundaries][Sandbox-Spec § Crossing process boundaries]] for
+   =sandbox.profile= in =POST /api/v1/tasks= and =POST /api/v1/sessions=, whose
+   rule today ([[file:../specs/REST-Service/API.md][REST-Service/API.md]], =sandbox.profile=) applies
+   =disabled= and forwards no other name. Serves SBP-REQ1. SBP-M7 covers
+   scheduled tasks, delegated agents and placement; this milestone covers the
+   launch itself.
+
+*** Deliverables
+    - [ ] The server resolves =sandbox.profile= through the catalog of SBP-M2, in
+      the scope of the session (organization, team, workspace and repository),
+      with the request's other =sandbox= keys as per-invocation overrides, and
+      through the policy floor. An unknown name, an override the profile does
+      not allow and a value the floor refuses are a =400= naming the key.
+    - [ ] The launcher is handed the resolved =SandboxSpec=
+      (=--resolved-sandbox-spec=, SBP-M3), not the name, so a session's sandbox
+      does not depend on the configuration of the process that launches it. This
+      holds for an agent with a launcher of its own and for one launched over ACP
+      (=ah acp client=), at the first launch and at every relaunch.
+    - [ ] The session records the spec's digest. A relaunch uses the recorded
+      spec, or is refused when it cannot; a sub-session, a branch and a fork are
+      given their parent's.
+    - [ ] A launch that cannot apply the profile (a kind its host does not
+      offer, a session placed on an executor whose launch carries no spec) is
+      refused, naming =sandbox.profile=.
+    - [ ] =specs/REST-Service/API.md= § =sandbox.profile= states the rule for the
+      session.
+
+*** Verification
+    - test_name: e2e_a_session_runs_under_the_profile_it_names
+      description: With a profile that hides one directory in the configuration of the session's workspace, a task and a session that name it each run a probe that cannot read that directory; once with an agent that has a launcher of its own and once over ACP. (Planned location: crates/ah-cli/tests/server_session_sandbox_profile.rs.)
+      status: pending
+      negative_control: The same request without the profile runs a probe that reads the directory.
+      falsifying_mutation: The launcher is handed no spec; the probe reads the directory.
+    - test_name: e2e_a_relaunched_session_keeps_the_profile_it_was_created_with
+      description: After the profile's definition is widened and the server restarted, a relaunch of a dormant session still hides the directory, and its recorded digest is unchanged. (Planned location: crates/ah-cli/tests/server_session_sandbox_profile.rs.)
+      status: pending
+      negative_control: A new session created after the edit reads the directory.
+    - test_name: a_profile_that_cannot_be_applied_is_refused_by_key
+      description: An unknown profile, a profile whose kind the host does not offer, an override a tighten-only profile does not allow, and a session placed on an executor each answer 400 naming the key, and no session is recorded. (Planned location: crates/ah-rest-server/tests/session_sandbox_profile.rs.)
+      status: pending
+      negative_control: The same requests with a local profile the host offers are accepted.
+
+*** Modules to Study & Entry Points
+    - =crates/ah-config-types/src/sandbox_profiles.rs=: =resolve_sandbox_spec=, the catalog and =DEFAULT_PROFILE=.
+    - =crates/ah-cli/src/sandbox_selection.rs=: =resolve_invocation= and =--resolved-sandbox-spec=.
+    - =crates/ah-rest-server/src/executor.rs=: =sandbox_extra_cli_args_for_session=, the launcher flags of a session's sandbox, for a first launch and a relaunch.
+    - =crates/ah-config-types/src/execution_profiles.rs=: how a published execution profile pins a sandbox profile's revision.
+
 * References
   - =ah-lib/guides/Spec-Driven-Development.md=: requirements, =Serves:=, the separation of specs from milestones.
   - =specs/Milestones-Files.md=: this file's format.

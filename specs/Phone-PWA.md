@@ -6,7 +6,7 @@ last_updated: 2026-11-27
 
 # Phone PWA
 
-<!-- cspell:words WebAPK VAPID CallKit PushKit CallStyle geolocation beforeinstallprompt appinstalled -->
+<!-- cspell:words WebAPK VAPID CallKit PushKit CallStyle geolocation beforeinstallprompt appinstalled unpairing -->
 
 > **Status:** ☐ Planned. Plan: [Agent Harbor Phone](../milestones/2026-11-27-Agent-Harbor-Phone.milestones.org).
 
@@ -302,6 +302,33 @@ _Approved 2026-12-07 by ZK (mobile-pwa, Phone-PWA design from the plan)._
   shorter than the 5 minutes after which the hub reports a terminal deaf
   ([Voice-Apps.md](Voice-Apps.md#voice-endpoints)), so the app tries its own restart before the
   operator is alerted.
+
+_Approved 2026-12-27 by ZK (tui answer)._
+
+- **Pairing on the phone.** A terminal is given its hub link
+  ([Voice-Apps.md](Voice-Apps.md#pairing-and-signed-requests), "The hub's certificate") when it is
+  set up over USB, copied from "Add a device". A terminal that holds no endpoint id pairs with that
+  hub and shows the code on its screen.
+  It asks about the pairing every 5 s. A cancelled or expired pairing starts a new one, with a new
+  code. Once paired, the terminal stores the endpoint id and the screen goes off again. Listening
+  does not wait for pairing; without a hub, a hit has nowhere to go and is dropped.
+- **The beat goes to the hub.** A paired terminal sends its heartbeat every 30 s, counted from the
+  start of the last beat. A loop that stalled sends one beat when it wakes, not the beats it missed.
+  A terminal whose hub is refused (plain http) still beats, but only to its own log, and says why.
+- **When the hub cannot be reached,** the terminal keeps its endpoint id and tries again at the next
+  beat. Its battery samples go into the power log
+  ([Voice-Apps.md](Voice-Apps.md#health), "On reconnecting").
+- **When the hub answers `not_paired`**
+  ([Voice-Apps.md](Voice-Apps.md#pairing-and-signed-requests), "Why a signed request was refused"),
+  the terminal pairs again with the same key and shows a new code. It keeps its old endpoint id until
+  the new pairing is `paired`, and only then replaces it. If the hub answers the new pairing with
+  an endpoint id because the key is still paired, the `not_paired` was wrong (for example, a hub
+  database restored from before the unpairing). The terminal then goes back to that id and tries it
+  at the next beat, so a wrong answer cannot lock it out. A hub that forgot a waiting pairing also
+  answers `not_paired`; the terminal then starts a new pairing. Every other refusal of a signed
+  request (`malformed`, `stale`, `bad_signature`, `replayed`), and a hub fault (`500`), keeps the
+  endpoint id: the terminal shows the refusal on its screen, as an error it cannot report to the
+  hub, and tries again at the next beat.
 
 ## Cross-References
 

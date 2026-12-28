@@ -124,17 +124,18 @@ Agent Harbor owns one event schema for test runs, version 1, defined in the
 Agent Harbor REST contract. Every runner and every backend emits it; front-ends
 consume only it.
 
-| Kind            | Carries                                                                        |
-| --------------- | ------------------------------------------------------------------------------ |
-| `run-started`   | the platform run, its backend and runner                                       |
-| `test-started`  | test id                                                                        |
-| `output`        | test id, stream, text                                                          |
-| `failure`       | test id, message, location when known                                          |
-| `test-finished` | test id, status (`passed`, `failed`, `skipped`, `errored`), duration, `reused` |
-| `trace-started` | test id, recorder                                                              |
-| `trace-created` | test id, trace reference                                                       |
-| `run-finished`  | totals, or the cancellation                                                    |
-| `diagnostic`    | a runner or backend message not tied to one test                               |
+| Kind               | Carries                                                                        |
+| ------------------ | ------------------------------------------------------------------------------ |
+| `run-started`      | the platform run, its backend and runner                                       |
+| `test-started`     | test id                                                                        |
+| `output`           | test id, stream, text                                                          |
+| `output-truncated` | test id, how many bytes and lines were dropped so far                          |
+| `failure`          | test id, message, location when known                                          |
+| `test-finished`    | test id, status (`passed`, `failed`, `skipped`, `errored`), duration, `reused` |
+| `trace-started`    | test id, recorder                                                              |
+| `trace-created`    | test id, trace reference                                                       |
+| `run-finished`     | totals, or the cancellation                                                    |
+| `diagnostic`       | a runner or backend message not tied to one test                               |
 
 Every event carries an `id` that increases within its test run. The server
 stores a run's events with the run, before it relays them, and keeps them as
@@ -142,6 +143,14 @@ long as the run; `Last-Event-ID` resumes from that store, across server
 restarts, with no gap or duplicate
 ([REST-Service/API.md](REST-Service/API.md) resumes session streams the same
 way) (☐ Proposed 2026-11-30).
+
+Output is the exception to "as long as the run". The server keeps the last part of each
+test's output, up to a fixed number of bytes and lines, and drops the oldest `output` events
+first. It then stores and sends an `output-truncated` event, with an id of its own and the totals
+dropped so far, and keeps only the newest one per test. A client that resumes from before the
+dropped events receives the kept events in id order, that event among them, so it can show that
+earlier lines are missing. All other events are kept.
+_Design choice, 2026-12-21._ ☐ Proposed, not built.
 
 Every event carries `testRunId`, `platform` (the feature set) and `backend`. A
 runner whose native output differs is adapted by its extension, not by Agent

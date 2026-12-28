@@ -149,8 +149,8 @@ Kraken and Rackham are missing from the zh-en lexicon and were given
 ### Stars and myths (November 2026)
 
 From `rank-lyra-vega-castor-pollux-deneb-mizar-electra-juno-freya-odin-.md`
-(m4, 2026-11-04). False alarms here are on the 552 clips of this batch's other
-names only: no real person's recordings were on m4, so the report's
+(Mac M4, 2026-11-04). False alarms here are on the 552 clips of this batch's other
+names only: no real person's recordings were on Mac M4, so the report's
 "false: real speech" column reads 0/0 and real speech was not measured. Lyra
 and Vega were measured a second time.
 
@@ -191,7 +191,7 @@ which is why a name measured more than once must meet the bar in every run.
 ### Helpers, scientists and old-fashioned names (November 2026)
 
 From `rank-barnaby-cosmo-rufus-otis-hugo-ambrose-cedric-hector-leopold-.md`
-(m4, 2026-11-04). As above, false alarms are on the batch's 552 clips of other
+(Mac M4, 2026-11-04). As above, false alarms are on the batch's 552 clips of other
 names only; real speech was not measured.
 
 | Name     | Detected | False alarms | Whisper | Notes                      |
@@ -238,7 +238,7 @@ PoC/voice-mode/wake-and-voice-id/rank-names.sh \
   --pronounce "HARBY=HH AA1 R B IY0"
 ```
 
-- **Host and versions:** m1 (macOS 26.5.2, arm64), 2026-11-12, 11:07 to
+- **Host and versions:** Mac mini M1 (macOS 26.5.2, arm64), 2026-11-12, 11:07 to
   12:12 UTC; agent-harbor `origin/agents` at `1909ba6abc`, the script as it
   is; sherpa-onnx 1.13.8 with `sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01`
   and `sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20` (chunk16 and chunk8),
@@ -249,7 +249,7 @@ PoC/voice-mode/wake-and-voice-id/rank-names.sh \
   `HH AA1 R B IY0` with `--pronounce`, on the pattern of the lexicon's own
   HARDY (`HH AA1 R D IY0`) and HARVEY (`HH AA1 R V IY0`).
 - **Real speech: not measured.** No real person's recording session existed
-  on m4 or m1, so the report's "false: real speech" column reads 0/0. False
+  on Mac M4 or Mac mini M1, so the report's "false: real speech" column reads 0/0. False
   alarms below are on the batch's 552 clips of other names only.
 - **Pool names:** the table below holds every name of the run, the 20 pool
   names included; for each pool name it is a further run after the earlier
@@ -428,10 +428,10 @@ Turing, Edison and Gauss all failed).
 
 ### Growing the pool
 
-Each batch is one run of `rank-names.sh` on m4, which writes 24 names × 24
+Each batch is one run of `rank-names.sh` on Mac M4, which writes 24 names × 24
 synthetic clips (about 3 s each, 16 kHz, 16-bit: about 60 MB, an estimate)
 under `~/.cache/agent-harbor/voice-poc/recordings/rank-<names>/`. Each run
-needs the operator's approval of the disk it uses while m4 is short of space.
+needs the operator's approval of the disk it uses while Mac M4 is short of space.
 In order (the requirement is `specs/Voice-Activation.md`, "Before the
 naming step ships to users"):
 
@@ -458,8 +458,8 @@ naming step ships to users"):
    ```
 
    The recordings are made with `record.sh` (no audio is played); none were
-   on m4 on 2026-11-04, nor on m4 or m1 on 2026-11-12. The Harby run of
-   2026-11-12 (on m1) ranked the whole pool in one batch but without real
+   on Mac M4 on 2026-11-04, nor on Mac M4 or Mac mini M1 on 2026-11-12. The Harby run of
+   2026-11-12 (on Mac mini M1) ranked the whole pool in one batch but without real
    recordings, so this run is still needed.
 
 ## What makes a good name

@@ -453,7 +453,7 @@ msgstr ""
 msgid "The server offers no workspace templates."
 msgstr ""
 
-#: webui/app/src/components/layout/AppShell.tsx:368
+#: webui/app/src/components/layout/AppShell.tsx:370
 msgid "Toggle the side panel"
 msgstr ""
 
@@ -1122,7 +1122,7 @@ msgstr ""
 msgid "Show all"
 msgstr ""
 
-#: webui/app/src/components/layout/AppShell.tsx:384
+#: webui/app/src/components/layout/AppShell.tsx:386
 msgid "This page has no sidebar"
 msgstr ""
 
@@ -1432,7 +1432,7 @@ msgctxt "verb"
 msgid "Install"
 msgstr ""
 
-#: webui/app/src/components/layout/AppShell.tsx:260
+#: webui/app/src/components/layout/AppShell.tsx:262
 msgid "Side panel"
 msgstr ""
 
@@ -1450,7 +1450,7 @@ msgid "Connecting"
 msgstr ""
 
 #. panelName: what a page’s side panel holds, lowercase, e.g. inspector
-#: webui/app/src/components/layout/AppShell.tsx:370
+#: webui/app/src/components/layout/AppShell.tsx:372
 msgid "Toggle the {$panelName}"
 msgstr ""
 
@@ -1489,7 +1489,7 @@ msgstr ""
 msgid "Managed cloud"
 msgstr ""
 
-#: webui/app/src/components/layout/AppShell.tsx:365
+#: webui/app/src/components/layout/AppShell.tsx:367
 #: webui/app/src/pages/home/HomePageView.tsx:520
 msgid "Toggle the conversations and branches sidebar"
 msgstr ""

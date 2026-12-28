@@ -249,6 +249,13 @@ Idempotency-Key: 5f2c…
 200 { "session_id": "...", "accepted": true, "inputSeq": 42, "duplicate": false }
 ```
 
+☐ `keystrokes` and `acp_request` are **raw control**. When they are wired, the server
+accepts them only from the session's owner, or from its Manager within the
+owner's consent, and records the caller as it does for a prompt. A participant
+who holds `drive` sends prompts, not raw control. An `acp_request` is refused when its
+method answers a permission or feedback request, which have routes of their own, or
+when it names a session other than the addressed one. _Design choice, 2026-12-27._
+
 ```http
 POST /api/v1/sessions/{id}/model
 Idempotency-Key: 91ab…

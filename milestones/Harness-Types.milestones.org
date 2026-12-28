@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: All milestones complete. Future work: implement ah chat and ah cloud-agent CLI commands, add more E2E scenario tests.
-  :last_updated: 2026-04-17
-  :current_milestone: M7 (completed)
+  :next_steps: M8 (the manager harness in the packages). Future work: implement ah chat and ah cloud-agent CLI commands, add more E2E scenario tests.
+  :last_updated: 2026-12-26
+  :current_milestone: M8
   :END:
 
 * Introduction
@@ -269,5 +269,30 @@
 *** Implementation Details
 
 *** Key Source Files
+
+*** Outstanding Tasks
+
+** M8: Manager Harness in the Packages
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5
+   :END:
+
+*** Deliverables
+    - [ ] An installed =ah= starts the manager harness of its own installation.
+    - [ ] Every full package ships the manager harness as =lib/workspace-manager-harness= of its prefix, with the Node.js package that it loads, beside the loop driver.
+    - [ ] The package checks refuse a package without the harness or without the package that it loads.
+
+*** Verification
+    - test_name: test_a_packaged_manager_harness_starts
+      description: The harness staged as a package carries it starts from its own folder alone
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+    - crates/ah-core/src/manager_harness.rs - where =ah= looks for the harness
+    - packages/workspace-manager-harness/ - the harness
+    - scripts/stage-ah-lib-runtime.py - what stages a Node.js program for the packages
 
 *** Outstanding Tasks

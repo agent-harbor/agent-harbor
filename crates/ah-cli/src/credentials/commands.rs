@@ -533,6 +533,10 @@ pub enum CredentialCommands {
     /// `(secret-id, version, ciphertext, timestamp)` with the authorized
     /// refresher's Ed25519 identity key. Members verify that signature before
     /// trusting a version. The default refresher is the sharer.
+    ///
+    /// The hosted platform keeps team objects in a store of the team. A
+    /// self-hosted multi-tenant server keeps each account's objects apart and
+    /// has no team store, so there it reaches only your own devices.
     Share {
         /// Account name or alias to share.
         account: String,

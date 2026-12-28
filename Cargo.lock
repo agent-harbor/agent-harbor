@@ -1694,6 +1694,7 @@ dependencies = [
  "ah-vm",
  "ah-vm-recipe",
  "ah-voice",
+ "ah-voice-board",
  "ah-voice-endpoint",
  "ah-workflows",
  "ah-workspace-delta",
@@ -3301,6 +3302,21 @@ dependencies = [
  "tss-esapi",
  "windows-sys 0.60.2",
  "zeroize",
+]
+
+[[package]]
+name = "ah-key-revocation"
+version = "0.6.29"
+dependencies = [
+ "ah-process-output",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "toml 0.8.2",
+ "ureq 2.12.1",
 ]
 
 [[package]]
@@ -5925,6 +5941,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-voice-board"
+version = "0.6.29"
+dependencies = [
+ "ah-voice-endpoint",
+ "anyhow",
+ "chrono",
+ "clap",
+ "hex",
+ "hound",
+ "rcgen",
+ "rustls 0.23.40",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "ureq 2.12.1",
+]
+
+[[package]]
 name = "ah-voice-endpoint"
 version = "0.6.29"
 dependencies = [
@@ -5934,11 +5970,16 @@ dependencies = [
  "getrandom 0.3.4",
  "hex",
  "hmac",
+ "rcgen",
+ "rustls 0.23.40",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 1.0.69",
+ "toml 0.8.2",
+ "webpki-roots 0.26.11",
+ "x509-parser 0.16.0",
  "zeroize",
 ]
 

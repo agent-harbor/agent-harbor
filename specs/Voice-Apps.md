@@ -186,6 +186,40 @@ own hub, for transcription and verification. The excerpt starts at the trigger's
 at most `context_before` before the hit (default 10 s; an app may raise it to 30 s when its verifier
 needs the context), and ends at the utterance's VAD end, at most 8 s after the hit.
 
+☐ _Approved 2026-12-27 by the principles council (q-20261224T134833-f7c9d9)._
+
+- **The excerpt never reaches past the buffer:** it starts no earlier than the oldest audio the
+  buffer still holds, so it is at most 30 s long. A `context_before` near 30 s and an utterance that
+  runs on after the hit would otherwise ask for audio the buffer has already overwritten.
+- **One excerpt per segment:** a VAD segment with hits gives one excerpt, carrying every hit inside
+  it in the order of their times; the hub arbitrates them ([Arbitration](#arbitration)).
+- **A long segment is cut:** a segment still open 8 s after its first hit ends its excerpt there,
+  and the speech after the cut is a new segment, which a later hit can start an excerpt from.
+
+- **The excerpt request.** The endpoint sends the excerpt as one signed request
+  ([Pairing and signed requests](#pairing-and-signed-requests), step 6), once its segment has ended
+  or been cut, to `POST /api/v1/voice/endpoints/{endpointId}/excerpts`. The query, which the
+  signature covers, carries:
+  - `segment`, the number of the segment since the endpoint started listening;
+  - `start`, the RFC 3339 time (milliseconds) of the excerpt's first sample;
+  - `level`, the segment's signal level in dBFS, the tie-break of [Arbitration](#arbitration);
+  - `hit`, once for each hit in time order: `<offsetMs>:<score>:<trigger>`, where the trigger word
+    begins in the excerpt, the spotter's score from 0 to 1, and the trigger's id, percent-encoded.
+
+  The body is the audio: 16-bit little-endian PCM, 16 kHz, mono, at most 30 s.
+
+- **The clocks need not agree.** The hub takes a hit's age from the endpoint's own clock, the
+  request's signed timestamp less `start` and the hit's offset, and counts it back from when the
+  request arrived.
+- **What the hub does with it.** It holds the excerpt in memory only, until arbitration drops it or
+  the verifier decides it, and answers before either. It holds at most 4 undecided excerpts of one
+  endpoint. A hit whose trigger no enabled voice app or Manager has is ignored, and an excerpt left
+  with none is dropped. Unpairing the endpoint drops what is held of it.
+- **Only over an encrypted link.** The excerpt is room audio, and a signature proves who sent it
+  without hiding it. An endpoint sends excerpts only to a hub it reaches over `https` (or on its own
+  loopback address). Given a plain-`http` hub it sends none, and since its hits could then lead to
+  nothing, it does not listen for triggers and its heartbeat says why (`cannotListen`).
+
 - **A `not` verdict:** the hub discards the excerpt and its transcript at once. It keeps a counter
   row (app, endpoint, time, verdict, verifier id) with no audio and no text.
 - **A `real` verdict:** the excerpt becomes the session's first input, under the voice artifact
@@ -201,7 +235,10 @@ verdict.
 An endpoint that cannot run the keyword spotter in real time beside its other work may run only
 the VAD, in **VAD-forward mode**. Each speech segment it detects goes over the same paired,
 encrypted link to the hub. The hub runs the spotter on it, and on a hit cuts the excerpt from the
-segments it holds, exactly as the endpoint would have.
+segments it holds, exactly as the endpoint would have, under the same three rules of
+[the rolling buffer](#the-rolling-buffer) (_approved 2026-12-27 by the principles council (q-20261224T134833-f7c9d9)_): no earlier than
+the oldest audio its ring holds, one excerpt per segment, and a long segment cut 8 s after its first
+hit.
 
 - **The privacy cost:** speech in that room leaves the endpoint without any trigger. It stays in
   the home, on the user's own hub, but this is the baseline the on-device spotter exists to avoid.
@@ -228,6 +265,13 @@ _Approved 2026-12-27 by the principles council (q-20261224T134833-f7c9d9):_
   hub refuses a chunk that is not the next one of its segment, one over 5 s, and any chunk from an
   endpoint whose entry is not `listening = "vad-forward"`. It writes the chunks only into the
   endpoint's ring.
+  _Approved 2026-12-27 by the principles council (q-20261224T134833-f7c9d9):_ the ring holds at most the samples of 30 s, whatever the
+  `start` times say, and the hub drops audio 30 s after it received it, by its own clock, also from
+  an endpoint that fell silent. _Proposed 2026-12-25, pending approval:_ starts move forward: a chunk that starts more than 10 ms before the
+  end of the audio held is refused within its segment (`409`), and as the first chunk of a segment
+  it means that the endpoint's clock went back, so the hub clears the ring and holds the new segment
+  from there. An endpoint whose clock is corrected needs no reset: it loses at most the audio the
+  hub held for it.
 - **Only over an encrypted link.** An endpoint in this mode sends segments only to a hub it reaches
   over `https` (or on its own loopback address). Given a plain-`http` hub, it does not listen in this
   mode, and its heartbeat says so (`cannotListen`). Signed requests prove which endpoint sent the
@@ -454,12 +498,19 @@ _D9 decided 2026-11-27 by ZK (mobile-pwa q2, Decision 1)._
 The steps of pairing, and how an endpoint's requests are signed afterwards:
 
 1. **The endpoint makes its key.** On first start, the endpoint creates an Ed25519 device key,
-   in the platform's key store where the device has one (Android Keystore, a TPM) and otherwise in
-   a file only the endpoint's user can read. The key never leaves the device.
+   in the platform's key store where that store holds Ed25519 keys (Android Keystore, a TPM).
+   Otherwise the key is kept in a file only the endpoint's user can read, encrypted with a key that
+   the platform's key store holds where the device has one, and it is decrypted only in the
+   endpoint's memory to sign. _Approved 2026-12-27 by the principles council (key storage on
+   phones)._ The key never leaves the device.
 2. **It asks the hub.** It sends its device name, its public key, its [surface](#voice-endpoints)
    and a random 32-byte nonce. The hub answers with a pairing id, a nonce of its own and an expiry
    5 minutes later. At most 5 pairings from one source address wait on a hub at once; a sixth is
-   refused, as is a key that is already paired.
+   refused. _Approved 2026-12-27 by ZK (tui answer):_ the endpoint reaches the hub only as "The hub's
+   certificate" below says, and it signs this request too, with the key it sends. A key that is
+   already paired is answered with its endpoint id, so an endpoint that missed its confirmation
+   goes on as paired. A signature that does not verify is refused in the same way for a paired key
+   and an unknown one, so nobody learns from a public key whether it is paired.
 3. **Both show the code.** The endpoint and the hub derive the same 6-digit code: an HMAC-SHA256
    keyed with the label `AH/voice-endpoint/pairing/code/v1` over the device key, both nonces and
    the pairing id, reduced to 6 decimal digits. The endpoint shows it, or reads it out through its speaker.
@@ -476,11 +527,73 @@ The steps of pairing, and how an endpoint's requests are signed afterwards:
    request from an unknown key or one that was unpaired, with a timestamp more than 60 s from its
    clock, or with a nonce it has seen in that window. A WebSocket is signed at its upgrade.
 
+**The id that signs is the id in the path.** _Approved 2026-12-27 by ZK (tui answer)._ The request
+of step 2, which has no id yet, signs as the key it sends: its `X-AH-Endpoint` carries that public
+key in base64url, the same value as the `publicKey` in its body, and any other value is
+`bad_signature`. A start is never `not_paired`: the hub holds nothing under a new key, and a new
+device must still be able to start. An endpoint asks about its pairing
+(step 5) as the pairing id, before and after it is confirmed. Every other request it signs as its
+endpoint id, which it learns from that answer.
+
+**The hub's certificate.** _Approved 2026-12-27 by ZK (tui answer)._ Every endpoint knows how to
+recognise its hub before its first request, so no other server can answer in the hub's place. The
+code of step 3 proves the endpoint to the hub, never the hub to the endpoint, so the code a person
+types is only as safe as this check: an endpoint that accepted another server would pair through it.
+
+- **The hub link.** An endpoint is given its hub as one string: the hub's `https` address and a
+  mark that says how to verify it. "Add a device" on a trusted device shows the link as text to
+  copy. The mark is one of two:
+  - `https://<host>[:<port>]#fp=<sha256>` for a hub with a CA of its own. The fingerprint is that
+    CA's SHA-256 SPKI fingerprint, as in the `ah login` token
+    ([One-Click Cloud Launchers → Mode 2](One-Click-Cloud-Launchers.md#mode-2-raw-ip-or-tailnet-hostname-with-internal-ca-tls_mode--internal-ca)),
+    written as exactly 64 lower-case hex digits. The endpoint verifies every connection as
+    `ah login` verifies a pinned token: against that CA alone, for the address it was given,
+    whatever its system trusts. The CA is trusted by its key, so its own dates are not checked. The
+    certificate the hub serves is checked for its address and its dates, also when it is itself the
+    pinned one. A hub never replaces its own CA while the CA's files exist.
+  - `https://<host>[:<port>]#public` for a hub with a publicly trusted certificate. `<host>` is a
+    DNS name, and the certificate must be valid for exactly that name. The endpoint verifies it
+    against a list of public roots built into the endpoint itself, never against the device's own
+    store, so a root installed on the device does not count. An endpoint without such a list
+    accepts only `#fp=` links, and says so when it is given a `#public` one.
+- **Anything else is refused** before the first request: no mark, both marks, a fingerprint in any
+  other form, `#public` with an IP address, or any other text after `#`. The endpoint says what is
+  missing. There is no trust on first use.
+- An endpoint reaches no hub over plain `http`, except one on its own loopback address. Only that
+  link has no mark: `http://<loopback address>[:<port>]`.
+
+**Why a signed request was refused.** _Approved 2026-12-27 by ZK (tui answer)._ The `401` names one
+of five reasons, as a `code` the endpoint can read. The hub checks in this order and answers the
+first that fails:
+
+| `code`          | When                                                                                                                                                                                                                                            | What the endpoint does                                 |
+| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| `malformed`     | a signature header is missing or cannot be read                                                                                                                                                                                                 | keeps its endpoint id, shows the refusal, tries again  |
+| `stale`         | the timestamp is more than 60 s from the hub's clock                                                                                                                                                                                            | the same                                               |
+| `not_paired`    | the hub holds no pairing or endpoint with the id that signed: it was never paired, it was unpaired, or the hub forgot a waiting one; never for the start of step 2                                                                              | pairs again, with the same key; the only code for this |
+| `bad_signature` | the signature does not verify with the pinned key, or the id that signed is not the one in the path (checked before `not_paired`); for the start of step 2, the id is not the `publicKey` in its body, or the signature does not verify with it | keeps its endpoint id, shows the refusal, tries again  |
+| `replayed`      | the nonce was seen in the window                                                                                                                                                                                                                | the same                                               |
+
+- **What a stranger learns.** `malformed`, `stale` and an id that is not the path's are answered
+  before the hub looks anything up. `not_paired` is the same answer for every id the hub does not
+  hold, and never says whether it once did. So a caller without the key learns only whether an id it
+  already has is paired now. It cannot search for one: the hub draws each id at random (122 bits)
+  and gives it only to the endpoint and to signed-in users. Only the request of step 2 names a key,
+  and it is refused the same way for a paired key and an unknown one, so a device's public key
+  finds nothing here either.
+- **Not a refusal.** A hub that cannot read its registry, or the key pinned in it, answers `500`,
+  never `not_paired`, so a fault on the hub does not make its endpoints pair again.
+
 **Unpairing** from a trusted device deletes the pinned key at once: the hub closes the endpoint's
 open connections and refuses its next request. The entry in `voice-endpoints.toml` stays, so a
 device paired again keeps its settings. The registry lists every endpoint with its device name,
 room, surface, when it was paired and when it was last seen; the room can be changed there.
 _Approved 2026-12-12 by ZK (VA-I1 pairing and signed requests)._
+
+**Which hubs.** _Proposed 2026-12-25, pending approval._ Only a hub configured for a single user
+serves the voice endpoint routes. Any other server answers `404` on every one of them, and so does a
+server whose configuration does not settle which of the two it is: one with no `deployment_mode`
+beside a database other than SQLite.
 
 ### Health
 
@@ -501,6 +614,28 @@ endpoint registry keeps each endpoint's last heartbeat and derives its state fro
 | **not charging** | a device meant to be on its charger reports it is not charging: usually a power cut or an unplugged charger            | yes, with the battery's estimated time left |
 | **hot**          | temperature above about 45 °C                                                                                          | yes                                         |
 | **listening**    | none of the above                                                                                                      | no                                          |
+
+**The battery's time left.** ☐ _Approved 2026-12-27 by the principles council (q-20261224T134833-f7c9d9)._ The **not charging** item
+estimates it from the endpoint's own beats on battery (its `powerLog` included). It takes the
+linear drain rate, the fall in battery % per hour, over the samples of the last 30 minutes on
+battery. With fewer than two such samples at least 5 minutes apart, or a level that has not
+fallen, it shows no estimate yet. It shows the estimate rounded to whole hours, as "about N h"
+("under 1 h" below one hour). Each beat updates it while the condition holds.
+
+**How the hub measures the states.** ☐ _Approved 2026-12-27 by the principles council (q-20261224T134833-f7c9d9)._
+
+- **dead:** no beat has arrived for more than three beat intervals (90 s).
+- **deaf:** every beat of the last 5 minutes says `listening` is `on` and carries frames, and in
+  each the level is flat. Flat means the 95th percentile is under the silence floor (-66 dBFS, the
+  terminal's own self-test floor), or it is within 0.5 dB of the median (a stuck input). A beat
+  that is not `on` starts the 5 minutes again, so a session or the endpoint's own playback never
+  makes it deaf.
+- **not charging:** an endpoint that reports a charging state is meant to be on its charger, and it
+  is not charging when that state is `on_battery`. A charge cap that holds the battery
+  (`held_by_cap`) is not an alert.
+- **hot:** the reported temperature is above `[voice.terminals] max_battery_temp_c` (default 45).
+- **One home** is the endpoints of one hub's [`voice-endpoints.toml`](#endpoint-configuration),
+  which describes a home. Its outage item groups them.
 
 Each raised state is a level-triggered notification in
 [Notification Routing](Notification-Routing.md#level-triggered-condition-mirrored-notifications):
@@ -539,6 +674,10 @@ what the beat carries:
   samples, and the hub refuses a longer list;
 - `notes`: the configuration keys the endpoint cannot honour, each `{ "key", "reason" }`
   ([Endpoint configuration](#endpoint-configuration)).
+
+_Approved 2026-12-27 by the principles council (q-20261224T134833-f7c9d9):_ a beat holds at most 32 notes; a note's `key` is at most 64
+bytes of UTF-8, and its `reason`, `cannotListen` and `lastSpotterHit` at most 512. The hub refuses a
+beat beyond these, and an endpoint shortens its own texts to fit, at a character boundary.
 
 The hub keeps the latest beat per endpoint, and the registry shows it, with the notes. The answer
 carries `configVersion`, which changes whenever the endpoint's entry in `voice-endpoints.toml`
@@ -691,6 +830,18 @@ mute_level_db = -20
 | `duck.ramp_db`, `duck.ramp_secs` | 15 dB over 1.5 s                                                  | fixed                                                                                                                                                                                                |
 | `duck.mute_level_db`             | −20 dB                                                            | fixed; used only with `method = "mute"`                                                                                                                                                              |
 
+**A phone terminal's screen settings** are the hub's own, the same for all its terminals, and are not
+in this file: `screen_off_secs` (default 15) and `stay_on` (default `false`: a phone on its charger
+does not stay lit) under `[voice.terminals]` in the hub's configuration
+([Phone PWA → The Terminal App](Phone-PWA.md#the-terminal-app-android)). The hub sends both in the
+answer to the endpoint's signed `GET /api/v1/voice/endpoints/{endpointId}/config`, as
+`"terminals": { "screen_off_secs", "stay_on" }`, beside the endpoint's entry. `configVersion` covers
+them too. So a terminal reads them at start and whenever a heartbeat's `configVersion` differs from
+the one it holds, and applies them at once. Until it has read them it uses the defaults. An endpoint
+that is not a phone ignores them. Any endpoint ignores a field of this answer that it does not know,
+outside the entry, so a hub and its endpoints need not be updated together.
+_Approved 2026-12-27 by ZK (tui answer)._
+
 `receiver` and `tv` each hold `control`, the device's network-control protocol, and `host`. A key
 the endpoint cannot honour (`takeover = ["cec"]` with no CEC adapter, `duck` with no
 `receiver`) is reported on the endpoint's registry entry and skipped, so the next strategy in
@@ -702,9 +853,10 @@ the hub, so an endpoint asks for its own entry with a signed
 `configVersion` differs from the one it holds. The answer is `{ "configVersion", "entry" }`, the
 entry under the endpoint's device name with the file's own key names (`{}` when the file has none),
 and never another endpoint's. A file the hub cannot parse, or one with unknown keys, is answered
-with `422` and the reason. The endpoint then keeps the entry it last read, and the registry shows
-the error. The endpoint parses the entry with the same strict rules, keeps it in memory only, and
-reports the keys it cannot honour in its heartbeat's `notes`.
+with `422` and the code `config_unreadable` (_Approved 2026-12-27 by the principles council (q-20261224T134833-f7c9d9)_: the reason, which quotes the
+file, goes to the hub's log only, never to the endpoint). The endpoint then keeps the entry it last
+read, and the registry shows the error. The endpoint parses the entry with the same strict rules,
+keeps it in memory only, and reports the keys it cannot honour in its heartbeat's `notes`.
 
 ## Characters
 

@@ -1,0 +1,69 @@
+#+TITLE: A user daemon's start marks live AgentHarborFS branches as reclaimed, because it lists only the default mount and takes "could not ask" for "gone"
+
+* Issue
+  :PROPERTIES:
+  :status: open (observed once on a shared daemon; cause from reading the code; no isolated reproduction yet)
+  :recorded: 2026-12-28
+  :observed_in: ah 0.6.25 (CLI, user daemon and snapshots daemon), Linux; the code named below read at 4c8229213d
+  :area: crates/ah-cli/src/daemon/runtime.rs, crates/ah-cli/src/agent/branch.rs, crates/ah-fs-snapshots/src/reestablish.rs, crates/ah-fs-snapshots/src/reconciler.rs, crates/ah-fs-snapshots/src/resource_provider/
+  :spec: specs/Task-Resource-Management.md (Goals, "A branch is durable"; the failure table, "Network partition / host unreachable"; § 8.1 "unreachable ≠ dead")
+  :severity: high (a live branch can no longer be entered or removed through the product)
+  :related: issues/2026-11-18-a-driver-branch-is-reclaimed-in-the-registry-while-its-zfs-clone-and-snapshot-survive.org (same log line, for a ZFS branch; the cause below does not explain that one)
+  :END:
+
+* Observed
+
+  Three branches were live, two over FUSE (one shared per-workspace mount) and
+  one over interpose. The user daemon restarted. About one second after the new
+  daemon started, its log said for each of them
+  "reaped intent whose durable on-disk data no longer exists", then
+  "startup re-establishment pass complete … reaped_missing_data=3".
+
+  - All three rows of =resource_intents= were =terminated=.
+  - The mounts were still there, and both FUSE branch directories were still
+    listed. A commit made in one of them was read back intact.
+  - =ah branch exec= refused: "has been reclaimed: all of its resources are
+    terminated".
+  - =ah branch rm --yes= answered "No resources found for branch …" and removed
+    nothing.
+
+* Expected
+
+  A branch survives a daemon restart until somebody removes it. When a listing
+  fails, the specification says: "Do *not* assume gone; keep intent, retry".
+
+* Cause (from reading, not from a test)
+
+  1. The daemon builds its branch listing with =TransportBranchControl::new(None)=,
+     so it asks only the default mount. =ah branch create= puts branches on a
+     per-workspace mount or on an interpose session's endpoint.
+  2. =TransportBranchControl::list= turns every error into an empty list.
+  3. The provider does not override =durable_data_present=. The default looks for
+     a file named like =planned_name=, which for these branches is a label
+     (=agentharborfs-branch-<id>=), so the answer is always "gone".
+  4. =reestablish.rs= then takes =ReapMissingData=: =mark_terminating=, then
+     =mark_terminated=. It destroys nothing.
+
+  Two neighbours of the same cause, also from reading only:
+
+  - The periodic pass never renews a branch it cannot list, so =decide_reap=
+    drops it after the salvage window (24 h by default). Repairing only the
+    start would delay the defect.
+  - If the process ends between the two marks, the row stays =terminating=. A
+    later pass then deletes the branch, with force, if the default mount lists it.
+
+* Notes for the repair
+
+  - The recorded identity is the cleanup token. A FUSE token names its mount; an
+    interpose token names no socket. The workspace catalog records the interpose
+    endpoint.
+  - Answering "present" whenever unknown would leave requested deletions stuck in
+    =terminating=, because the confirmation asks the same question. The answer
+    needs three values: present, gone, unknown.
+  - =caching.rs= and =scoped.rs= wrap providers and must forward any new method.
+
+* Reproduction to write as a test
+
+  With its own state root, socket and daemon: create a branch on a per-workspace
+  mount and one on an interpose endpoint, restart that daemon, then expect both
+  to be listed, entered with =ah branch exec= and removed with =ah branch rm=.

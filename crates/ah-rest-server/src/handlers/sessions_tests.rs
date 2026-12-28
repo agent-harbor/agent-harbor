@@ -7485,3 +7485,512 @@ async fn a_registration_view_reads_no_history_and_agrees_with_the_full_view() {
     assert_eq!(registration.session.ended_at, full.session.ended_at);
     assert_eq!(registration.session.started_at, full.session.started_at);
 }
+
+/// A server over a real store, for the tests of what a branch takes over.
+async fn branching_state() -> AppState {
+    let deps =
+        crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+            .await
+            .expect("mock dependencies");
+    let mut state = deps.into_state();
+    state.session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&state.db)));
+    let tenant = TenantContext::default();
+    sqlx::query(
+        "INSERT INTO orgs (id, name, slug, status) VALUES (?, 'Branches', 'branches', 'active') \
+             ON CONFLICT(id) DO NOTHING",
+    )
+    .bind(tenant.org_id().as_str())
+    .execute(state.db.pool())
+    .await
+    .unwrap();
+    state
+}
+
+/// The same server, as a hosted deployment whose sessions run on executors.
+fn as_a_hosted_server(state: &AppState) -> AppState {
+    let mut hosted = state.clone();
+    hosted.config.deployment_mode = DeploymentMode::MultiTenant;
+    hosted.config.platform.enabled = true;
+    hosted.config.platform.byo_executor_enabled = true;
+    assert!(
+        crate::hosted_workspace::served_by_executors(&hosted)
+            && !crate::hosted_workspace::served_by_executors(state),
+        "vacuity: one server of each kind"
+    );
+    hosted
+}
+
+/// An agent as the Manager's launch stores one: both launch settings, and an
+/// account and a model of its own. `env` is what its launch configuration sets.
+fn managers_agent(env: serde_json::Value) -> AgentChoice {
+    AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Claude,
+            version: "latest".to_string(),
+        },
+        model: "opus".to_string(),
+        count: 1,
+        settings: HashMap::from([
+            ("account".to_string(), json!("work")),
+            ("modelFallback".to_string(), json!(false)),
+            (
+                "managerFeed".to_string(),
+                json!({
+                    "conversation": "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f",
+                    "launch": "fork",
+                    "stateDir": "/var/lib/ah/manager-feed",
+                    "launchConfig": { "env": env },
+                }),
+            ),
+        ]),
+        display_name: None,
+        acp_stdio_launch_command: None,
+        tier: None,
+    }
+}
+
+/// A session as the Manager's launch stores one: the role label, the origin
+/// `manager` and the agent of [`managers_agent`]. The row is written directly,
+/// so the test needs no running Manager.
+async fn store_managers_session(
+    state: &AppState,
+    id: &str,
+    workspace: &FsPath,
+    env: serde_json::Value,
+) {
+    let tenant = TenantContext::default();
+    ah_local_db::test_insert_minimal_session_row(state.db.pool(), id, tenant.org_id().as_str())
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE sessions SET workspace_path = ?, agent_config = ?, origin_front_end = 'manager' \
+         WHERE id = ?",
+    )
+    .bind(workspace.to_string_lossy().as_ref())
+    .bind(serde_json::to_string(&managers_agent(env)).unwrap())
+    .bind(id)
+    .execute(state.db.pool())
+    .await
+    .unwrap();
+    ah_local_db::TaskLaunchParamsStore::for_database(state.db.as_ref(), &tenant)
+        .insert(&TaskLaunchParamsRecord {
+            id: 0,
+            session_id: id.to_string(),
+            prompt: "evaluate the event".to_string(),
+            repo_url: None,
+            branch: None,
+            commit: None,
+            delivery: None,
+            instances: Some(1),
+            labels: Some(
+                json!({
+                    (crate::manager_session::MANAGER_ROLE_LABEL): "evaluation",
+                    "review.focus": "security",
+                })
+                .to_string(),
+            ),
+            browser_automation: 1,
+            browser_profile: None,
+            chatgpt_username: None,
+            codex_workspace: None,
+        })
+        .await
+        .unwrap();
+}
+
+/// A person's branch of `parent`, whose workspace is `workspace`: the child,
+/// read back from the database by a store of its own, as a restarted server
+/// reads it.
+async fn persons_branch(state: &AppState, parent: &str, workspace: &str) -> Session {
+    let tenant = TenantContext::default();
+    let snapshot = state
+        .agentharborfs_snapshots
+        .create_snapshot(CreateAgentHarborFsSnapshot {
+            workspace_path: workspace.to_string(),
+            session_id: Some(parent.to_string()),
+            branch_id: None,
+            name: Some(format!("{parent}-point")),
+            org_id: Some(tenant.org_id().as_str().to_string()),
+        })
+        .unwrap();
+    let child = create_session_branch_from_request(
+        state,
+        &tenant,
+        parent,
+        SessionBranchRequest {
+            snapshot_id: Some(snapshot.id),
+            name: Some("a-persons-branch".to_string()),
+            injected_message: Some("try the other approach".to_string()),
+            ..SessionBranchRequest::default()
+        },
+        BranchIntent::TimelineFork,
+    )
+    .await
+    .expect("branch the session");
+    let restarted = DatabaseSessionStore::new(Arc::clone(&state.db));
+    crate::models::SessionStore::get_session(&restarted, &child.id)
+        .await
+        .unwrap()
+        .expect("the stored child")
+        .session
+}
+
+/// A person's branch of a Manager session is stored as an ordinary session:
+/// without the settings only the Manager's launches use, the label that marks
+/// a session of the Manager's, or the origin that says the Manager's host
+/// started it. It keeps the account, the model and every other label. A branch
+/// of that branch is the same.
+///
+/// The Manager's session is the only one the server's start-up then takes for
+/// a Manager session an earlier run left and ends with its task
+/// (`FreshSpawnHost::leftover_sessions`): neither branch causes that.
+///
+/// Falsifying mutations: copy the parent's agent, its role label or its origin
+/// as they are.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_persons_branch_of_a_manager_session_takes_over_none_of_its_settings() {
+    let state = branching_state().await;
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("a.txt"), "hello\n").unwrap();
+    let parent_id = "a-managers-session";
+    store_managers_session(
+        &state,
+        parent_id,
+        workspace.path(),
+        json!({ "PATH": "/bin", "AH_MANAGER_FORK_ROLE": "event" }),
+    )
+    .await;
+    let parent = state
+        .session_store
+        .get_session(parent_id)
+        .await
+        .unwrap()
+        .expect("parent")
+        .session;
+    let role = crate::manager_session::MANAGER_ROLE_LABEL;
+    assert_eq!(
+        (
+            parent.agent.settings.contains_key("managerFeed"),
+            parent.agent.settings.contains_key("modelFallback"),
+            parent.task.labels.contains_key(role),
+            &parent.origin_front_end,
+        ),
+        (true, true, true, &ah_domain_types::OriginFrontEnd::Manager),
+        "vacuity: the parent carries all four"
+    );
+    let branch = persons_branch(&state, parent_id, &parent.workspace.mount_path).await;
+    let second = persons_branch(&state, &branch.id, &branch.workspace.mount_path).await;
+    let directory = tempfile::tempdir().unwrap();
+    let host = crate::manager_fresh_spawn::FreshSpawnHost::new(
+        state.clone(),
+        ah_core::agent_selection::ManagerAgentChoice {
+            agent: AgentSoftware::Claude,
+            model: None,
+        },
+        &directory.path().join("manager"),
+    )
+    .expect("the Manager's host");
+    assert!(
+        !branch.status.is_terminal() && !second.status.is_terminal(),
+        "vacuity: both branches are running"
+    );
+    assert_eq!(
+        host.leftover_sessions().await.expect("list the sessions an earlier run left"),
+        vec![parent_id.to_string()],
+        "the sessions ended when the server starts"
+    );
+    for (what, child) in [("the branch", branch), ("the branch's branch", second)] {
+        assert_eq!(
+            child.agent.settings,
+            HashMap::from([("account".to_string(), json!("work"))]),
+            "{what}: its settings"
+        );
+        assert_eq!(child.agent.model, parent.agent.model, "{what}: its model");
+        assert!(!child.task.labels.contains_key(role), "{what}: its role");
+        assert_eq!(
+            child.task.labels.get("review.focus").map(String::as_str),
+            Some("security"),
+            "{what}: the other labels"
+        );
+        assert_eq!(
+            child.origin_front_end,
+            ah_domain_types::OriginFrontEnd::Unknown,
+            "{what}: its origin"
+        );
+    }
+}
+
+/// A person's branch does not continue the Manager's own conversation. The
+/// parent recorded the conversation under its id; the branch resumes a new one,
+/// written into the branch's own workspace from the turns the parent recorded,
+/// and the Manager's id is nowhere in it. So nothing the branch says reaches
+/// the conversation the Manager's next feed turn resumes.
+///
+/// Falsifying mutation: keep the recorded conversation's id in the fork.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_branch_of_a_manager_session_resumes_a_conversation_of_its_own() {
+    use ah_core::observed_events::{
+        ObservedEvent, ObservedEventKind, ObservedEventTimeline, SessionMetadata,
+    };
+    const MANAGERS: &str = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = directory.path().join("branch");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut session = test_session("a-managers-session", SessionStatus::Running, Utc::now());
+    session.agent.agent.software = AgentSoftware::Claude;
+    session.agent.acp_stdio_launch_command = None;
+    let mut timeline = ObservedEventTimeline::new(
+        CoreAgentType::ClaudeCode,
+        SessionMetadata::new(MANAGERS.to_string(), "/the/managers/workspace".into())
+            .with_agent_version("2.1.77"),
+    );
+    timeline.push_event(ObservedEvent::new(
+        "user-1".to_string(),
+        ObservedEventKind::UserMessage {
+            content: "evaluate the event".to_string(),
+        },
+        0,
+    ));
+    let parent = InternalSession {
+        created_from_request: false,
+        extensions_request: None,
+        manager_request: None,
+        provisioned_workspace_cleanup: None,
+        session,
+        logs: Vec::new(),
+        events: Vec::new(),
+        observed_timeline: Some(timeline),
+        output: None,
+        fleet_assignment: None,
+        completion_criteria: None,
+    };
+    let snapshot = SnapshotMetadata {
+        id: "snapshot-manager".to_string(),
+        content_id: "ah1s:manager".to_string(),
+        algorithm: "b3".to_string(),
+        root_hash: "hash".to_string(),
+        size_bytes: 0,
+        workspace_path: workspace.to_string_lossy().to_string(),
+        session_id: Some(parent.session.id.clone()),
+        branch_id: None,
+        name: Some("fork point".to_string()),
+        created_at: Utc::now(),
+    };
+    let seeded = seed_native_session_for_branch(
+        &parent,
+        &parent.session.agent,
+        &snapshot,
+        &workspace,
+        "try the other approach",
+    )
+    .await
+    .expect("seed the branch")
+    .expect("Claude Code has a fork writer");
+    let resume = seeded.resume.expect("the branch resumes a written conversation");
+    let id = resume.resume_identifier.expect("Claude Code resumes by id");
+    uuid::Uuid::parse_str(&id).expect("a conversation id");
+    assert_ne!(
+        id, MANAGERS,
+        "the branch resumes the Manager's conversation"
+    );
+    assert!(
+        resume.session_file_path.starts_with(&workspace),
+        "{}",
+        resume.session_file_path.display()
+    );
+    let written = std::fs::read_to_string(&resume.session_file_path).unwrap();
+    assert!(written.contains("evaluate the event"), "{written}");
+    assert!(!written.contains(MANAGERS), "{written}");
+}
+
+/// A variable the workspace's configuration gave the Manager is not left out
+/// of a branch unsaid: the branch is refused, naming the variable and not its
+/// value. A hosted branch is decided by the same function before its executor
+/// is asked for anything.
+///
+/// Falsifying mutation: drop every variable of the launch configuration.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_branch_that_would_lose_a_configured_variable_is_refused_by_its_name() {
+    let state = branching_state().await;
+    let hosted = as_a_hosted_server(&state);
+    let workspace = tempfile::tempdir().unwrap();
+    let parent_id = "a-managers-session-with-a-proxy";
+    store_managers_session(
+        &state,
+        parent_id,
+        workspace.path(),
+        json!({ "HTTPS_PROXY": "http://the-proxy.test:8080" }),
+    )
+    .await;
+    for (what, state) in [("local", &state), ("hosted", &hosted)] {
+        let refusal = create_session_branch_from_request(
+            state,
+            &TenantContext::default(),
+            parent_id,
+            SessionBranchRequest {
+                snapshot_id: Some("snap".to_string()),
+                ..SessionBranchRequest::default()
+            },
+            BranchIntent::TimelineFork,
+        )
+        .await
+        .expect_err("a branch would run without the variable");
+        assert_names_the_variable_only(what, &refusal);
+    }
+}
+
+/// The refusal of a branch that would run without `HTTPS_PROXY`: `400`, with
+/// the variable's name and not its value.
+fn assert_names_the_variable_only(what: &str, refusal: &ServerError) {
+    assert!(
+        matches!(refusal, ServerError::BadRequest(_)),
+        "{what}: {refusal}"
+    );
+    let message = refusal.to_string();
+    assert!(message.contains("'HTTPS_PROXY'"), "{what}: {message}");
+    assert!(!message.contains("the-proxy.test"), "{what}: {message}");
+}
+
+/// Give `session` a task of its own, as the Manager's launch does, and return
+/// the task's id.
+async fn a_task_of(state: &AppState, session: &str) -> String {
+    let task_id = format!("the-task-of-{session}");
+    sqlx::query(
+        "INSERT INTO tasks (id, org_id, prompt, status, created_at, updated_at) \
+             VALUES (?, ?, 'manage', 'pending', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .bind(&task_id)
+    .bind(TenantContext::default().org_id().as_str())
+    .execute(state.db.pool())
+    .await
+    .unwrap();
+    sqlx::query("UPDATE sessions SET task_id = ? WHERE id = ?")
+        .bind(&task_id)
+        .bind(session)
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+    task_id
+}
+
+/// A branch made through the task's SDK is held to the rule of a person's
+/// branch: it is refused, naming the variable and not its value, when it would
+/// lose one the launch configuration sets. That holds for the session it
+/// branches, whatever agent it names, and for an agent it names with such a
+/// configuration of its own. Local and hosted, before anything is admitted or
+/// forked.
+///
+/// Falsifying mutations: skip either check, or drop the settings of either
+/// agent unsaid.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_branch_through_the_sdk_that_would_lose_a_configured_variable_is_refused() {
+    let state = branching_state().await;
+    let hosted = as_a_hosted_server(&state);
+    let workspace = tempfile::tempdir().unwrap();
+    let configured = json!({ "HTTPS_PROXY": "http://the-proxy.test:8080" });
+    let own = json!({ "PATH": "/bin" });
+    let codex = ah_rest_api_contract::SubSessionAgent::Name("codex".to_string());
+    let copied =
+        ah_rest_api_contract::SubSessionAgent::Choice(Box::new(managers_agent(configured.clone())));
+    for (parent_id, env, agent) in [
+        ("a-managers-session-with-a-proxy", configured, codex),
+        ("a-managers-session-without-one", own, copied),
+    ] {
+        store_managers_session(&state, parent_id, workspace.path(), env).await;
+        let task_id = a_task_of(&state, parent_id).await;
+        for (what, state) in [("local", &state), ("hosted", &hosted)] {
+            let refusal = create_session_branch_from_request(
+                state,
+                &TenantContext::default(),
+                parent_id,
+                SessionBranchRequest {
+                    snapshot_id: Some("snap".to_string()),
+                    role: Some("reviewer".to_string()),
+                    agent: Some(agent.clone()),
+                    ..SessionBranchRequest::default()
+                },
+                BranchIntent::WorkInTask {
+                    task_id: task_id.clone(),
+                },
+            )
+            .await
+            .expect_err("a branch would run without the variable");
+            assert_names_the_variable_only(&format!("{what} branch of {parent_id}"), &refusal);
+        }
+    }
+}
+
+/// A launch configuration that sets only the variables every seeded launch
+/// sets refuses no branch made through the task's SDK: the branch is created
+/// without the Manager's launch settings, also when the agent it names carries
+/// a copy of them.
+///
+/// Falsifying mutations: refuse the Manager's own variables, or keep the
+/// settings of the agent the branch names.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_branch_through_the_sdk_drops_the_managers_own_variables() {
+    let state = branching_state().await;
+    let tenant = TenantContext::default();
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("a.txt"), "hello\n").unwrap();
+    let own = json!({
+        "PATH": "/bin",
+        "SSH_AUTH_SOCK": "/run/agent.sock",
+        "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS": "1",
+        "CLAUDE_CODE_NO_MODEL_FALLBACK": "1",
+        "AH_MANAGER_FORK_ROLE": "event",
+    });
+    let parent_id = "a-managers-session";
+    store_managers_session(&state, parent_id, workspace.path(), own.clone()).await;
+    let task_id = a_task_of(&state, parent_id).await;
+    let snapshot = state
+        .agentharborfs_snapshots
+        .create_snapshot(CreateAgentHarborFsSnapshot {
+            workspace_path: workspace.path().to_string_lossy().to_string(),
+            session_id: Some(parent_id.to_string()),
+            branch_id: None,
+            name: Some("the-round".to_string()),
+            org_id: Some(tenant.org_id().as_str().to_string()),
+        })
+        .unwrap();
+    let child = create_session_branch_from_request(
+        &state,
+        &tenant,
+        parent_id,
+        SessionBranchRequest {
+            snapshot_id: Some(snapshot.id),
+            name: Some("a-reviewers-branch".to_string()),
+            injected_message: Some("review the change".to_string()),
+            role: Some("reviewer".to_string()),
+            agent: Some(ah_rest_api_contract::SubSessionAgent::Choice(Box::new(
+                managers_agent(own),
+            ))),
+            ..SessionBranchRequest::default()
+        },
+        BranchIntent::WorkInTask { task_id },
+    )
+    .await
+    .expect("branch the session");
+    let stored = state
+        .session_store
+        .get_session(&child.id)
+        .await
+        .unwrap()
+        .expect("the stored child")
+        .session;
+    assert_eq!(
+        stored.agent.settings,
+        HashMap::from([("account".to_string(), json!("work"))]),
+        "the branch's settings"
+    );
+    assert_eq!(
+        stored.task.labels.get("sdk.role").map(String::as_str),
+        Some("reviewer"),
+        "vacuity: a branch admitted as work"
+    );
+}

@@ -13,9 +13,10 @@ use crate::passthrough::{EnvBuffers, PassthroughConfig, RewriteBuffers, SudoInte
 use crate::signal_safe::{self, ChildTable, FrameWriteError, PendingEnds};
 use ah_command_trace_client::{ClientConfig, CommandTraceClient};
 use ah_command_trace_proto::{
-    CommandChunk, CommandEnd, CommandStart, REPORTS_END_SECCOMP_FILTER, ReportsEnd,
-    UNATTRIBUTED_COMMAND_ID, command_id_for_pid,
+    CommandChunk, CommandEnd, CommandStart, UNATTRIBUTED_COMMAND_ID, command_id_for_pid,
 };
+#[cfg(target_os = "linux")]
+use ah_command_trace_proto::{REPORTS_END_SECCOMP_FILTER, ReportsEnd};
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, OsString, c_void};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -296,9 +297,16 @@ fn current_shim_state() -> Option<ShimState> {
 /// recursing or blocking) when the trace path is re-entered through our
 /// own hooked syscalls, when the shim is not Ready, or when the
 /// connection cannot be established.
-fn with_client<F>(f: F)
+///
+/// When `f` could not send, the connection is dropped: its recorder is gone,
+/// or a frame went out only in part. The failure is logged only when
+/// `AH_CMDTRACE_LOG` asks for it: the program's stderr may be captured, reused
+/// for a file, or a pipe nobody reads any more. The next event connects again.
+/// @spec specs/Command-Execution-Tracing.md § "2. Fail-Open Connection Strategy"
+fn with_client<F, E>(f: F)
 where
-    F: FnOnce(&mut CommandTraceClient<ShimIO>),
+    F: FnOnce(&mut CommandTraceClient<ShimIO>) -> Result<(), E>,
+    E: std::fmt::Display,
 {
     if crate::silence::is_silent() {
         return;
@@ -415,6 +423,14 @@ where
                             &format!("Failed to self-report CommandStart: {}", e),
                         );
                     }
+                    // The next connection reports it.
+                    let _ = SELF_REPORTED_PID.compare_exchange(
+                        me,
+                        0,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    );
+                    return;
                 }
             }
 
@@ -433,14 +449,20 @@ where
             return;
         }
 
-        if let Some(client) = tc.client.as_mut() {
-            f(client);
+        let Some(client) = tc.client.as_mut() else {
+            return;
+        };
+        if let Err(e) = f(client) {
+            tc.client = None;
+            if let Some(state) = current_shim_state() {
+                core::log_message(&state, &format!("Failed to send a report: {}", e));
+            }
         }
     });
 }
 
 /// Send every `CommandEnd` this process has queued in [`PENDING_ENDS`] over
-/// `tc`'s connection, as stack-built frames written with a raw `write(2)`.
+/// `tc`'s connection, as stack-built frames sent without libc's `write`.
 ///
 /// Async-signal-safe: it allocates nothing, takes no lock and never connects
 /// (the ownership check is one `fstat`), and on macOS it makes no libc call,
@@ -564,7 +586,7 @@ fn register_spawned_child(pid: libc::pid_t) {
 /// socket. Per-thread design means other threads will still lazily
 /// connect on their first hook call.
 pub fn initialize_client() -> Result<(), Box<dyn std::error::Error>> {
-    with_client(|_| ());
+    with_client(|_| Ok::<(), std::convert::Infallible>(()));
     Ok(())
 }
 
@@ -595,7 +617,7 @@ pub fn send_command_start(
             start_time_ns,
         };
 
-        let _ = client.send_command_start(command_start);
+        client.send_command_start(command_start)
     });
 }
 
@@ -624,17 +646,7 @@ pub fn send_command_chunk(fd: i32, data: &[u8]) {
             timestamp_ns,
         };
 
-        if let Err(e) = client.send_command_chunk(chunk) {
-            let msg = format!(
-                "[ah-command-trace-shim] Failed to send CommandChunk: {}\n",
-                e
-            );
-            // SAFETY: write to stderr fd. The recursion guard around
-            // with_client suppresses our own write hook on this call.
-            unsafe {
-                libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());
-            }
-        }
+        client.send_command_chunk(chunk)
     });
 }
 
@@ -661,15 +673,7 @@ pub fn send_command_end(pid: libc::pid_t, status: libc::c_int) {
             end_time_ns: signal_safe::now_ns(),
         };
 
-        if let Err(e) = client.send_command_end(command_end) {
-            let msg = format!(
-                "[ah-command-trace-shim] Failed to send CommandEnd for pid {}: {}\n",
-                pid, e
-            );
-            unsafe {
-                libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());
-            }
-        }
+        client.send_command_end(command_end)
     });
 }
 
@@ -2218,7 +2222,7 @@ fn go_silent_before_filter() {
     if crate::fork_window::in_child_of_threaded_parent() {
         with_client(|client| {
             report.timestamp_ns = signal_safe::now_ns();
-            let _ = client.send_reports_end(report);
+            client.send_reports_end(report)
         });
         release_connection_before_filter();
         crate::silence::begin();

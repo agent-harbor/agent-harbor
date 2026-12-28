@@ -585,11 +585,16 @@
     - [ ] A fixture runner extension in the AH test tree: a shell runner over a fixture repository that emits the RTX events, with a fixture recorder that writes a small trace file, for the contract and live tests.
     - [ ] The mock server serves test runs from fleet scenarios.
     - [ ] Run state per RTX § Backend Contract (Run state) and § Events: per-run event ids, events stored with the run before they are relayed, the platform run states with =lost=, =resume= on every backend, reattach after a server restart, idempotent =cancel=.
+    - [ ] The output limit per RTX § Events: the server keeps the last part of each test's output, by bytes and lines, and one =output-truncated= event per test with the totals dropped so far.
 
 *** Verification
     - test_name: test_test_run_events_resume_after_server_restart
       file: crates/ah-rest-server/tests/test_runs.rs
       description: A run on an enrolled executor outlives a server restart; a client reconnecting with Last-Event-ID receives every later event once, the run ends with its real outcome, and a run its backend no longer knows ends lost with no rerun.
+      status: pending
+    - test_name: test_test_run_output_is_bounded_and_resume_shows_the_cut
+      file: crates/ah-rest-server/tests/test_runs.rs
+      description: A test that prints more than the limit leaves only the last part of its output stored, and exactly one output-truncated event with the right totals; a client that resumes from before the dropped events receives the kept events in id order, that event among them, and every event of another kind.
       status: pending
     - test_name: test_cancel_of_an_ended_run_changes_nothing
       file: crates/ah-rest-server/tests/test_runs.rs

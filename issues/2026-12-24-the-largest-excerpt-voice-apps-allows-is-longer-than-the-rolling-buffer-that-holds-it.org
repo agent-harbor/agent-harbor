@@ -1,0 +1,34 @@
+#+TITLE: The largest excerpt Voice-Apps.md allows is longer than the 30 s rolling buffer that holds it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-24
+  :observed_in: specs/Voice-Apps.md § The rolling buffer and § The Trigger Pipeline, while implementing the excerpt in the Android terminal app (=apps/android-terminal/core=, =TriggerPipeline=)
+  :area: =specs/Voice-Apps.md= § The rolling buffer
+  :END:
+
+* Observed
+
+  - The endpoint keeps the last *30 s* of audio in its rolling buffer.
+  - The excerpt starts at the trigger's VAD segment start, at most
+    =context_before= before the hit. That is 10 s by default, and an app may
+    raise it to 30 s. The excerpt ends at the utterance's VAD end, at most
+    8 s after the hit.
+  - So with =context_before = 30 s=, an excerpt can span up to 38 s. When
+    the excerpt is cut, at the VAD end, the buffer no longer holds its first
+    seconds. The spec does not say what the excerpt is then.
+  - The same holds on the hub in VAD-forward mode, whose per-endpoint ring
+    is "the same 30 s".
+
+* Expected
+
+  The spec states one rule. The candidates are:
+  - the excerpt starts no earlier than the oldest audio the buffer still
+    holds, so it is at most 30 s long (the buffer keeps its promise);
+  - the buffer holds =context_before= plus 8 s when an app raises
+    =context_before= above 22 s;
+  - =context_before= is capped at 22 s.
+
+  The terminal app implements the first for now (=TriggerPipeline.cut=), and
+  its test "the excerpt never reaches past the 30 s the buffer holds" pins it.

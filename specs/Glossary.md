@@ -24,7 +24,9 @@ refer to the canonical term and include the legacy name in parentheses.
 
 - **Definition**: A session status meaning no further events of the session's
   current execution will arrive. `completed`, `failed`, `cancelled`,
-  `finished` and `reclaimed` also end the session's work. `stopped` and
+  `finished` and `reclaimed` also end the session's work; a `completed`,
+  `failed` or `finished` session that ended while it waited on someone is the exception
+  ([Session Lifecycle](Session-Lifecycle.md) § Session State). `stopped` and
   `interrupted` end only the execution: the session is `Dormant`, keeps its
   resources and can be resumed under the same id, and a resumed execution
   produces events again
@@ -152,7 +154,8 @@ refer to the canonical term and include the legacy name in parentheses.
   A milestones file declares the branch it lands on with the `:landing_branch:`
   property of its `* Document` heading
   ([Milestones-Files.md](Milestones-Files.md)); a file without one lands on its
-  repository's agentic mainline (`agents`, or `latest` in a spec repository).
+  repository's agentic mainline
+  ([Manager-Agent.md → FM-REQ41](Manager-Agent.md#fm-req41-areqs-live-in-spec-files-the-ledger-scans-the-agentic-mainlines-and-the-active-branches)).
   When a branch is active is
   [Manager-Agent.md → FM-REQ43](Manager-Agent.md#fm-req43-who-works-on-each-requirement-is-computed-and-the-manager-fills-the-gaps-in-its-journal)'s
   rule.

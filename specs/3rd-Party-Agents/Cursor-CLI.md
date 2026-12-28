@@ -295,6 +295,12 @@ Cursor CLI supports MCP (Model Context Protocol) servers through configuration f
 - Project-scoped: `.cursor/mcp.json` (in project directory)
 - Global: `~/.cursor/mcp.json` (user home directory)
 
+Agent Harbor never adds `--approve-mcps` itself. A person who wants it passes
+it after `--`; like every argument there, it reaches the Cursor CLI unchanged.
+A launch's MCP servers are not only those of its session: the Cursor CLI also
+reads the project's `.cursor/mcp.json` and the servers already in the
+`~/.cursor/mcp.json` of the home it runs with.
+
 **MCP management commands:**
 
 ```bash

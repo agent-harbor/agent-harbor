@@ -213,6 +213,9 @@ members = [
   # (specs/Sensitive-Store-Key-Custody.md, KC-AREQ1). The Linux separate-uid
   # broker and the Secret Service negative control.
   "crates/ah-key-custody",
+  # KBR-M2 and KBR-M9: the authorities' signed revocation lists and the target's
+  # fetcher (specs/Sandboxing/Key-Broker.md, "Blocking a computer").
+  "crates/ah-key-revocation",
   # Localization runtime, message macros and their fixture tests (specs/Localization.md, L10N.T5).
   "crates/ah-l10n",
   "crates/ah-l10n-macros",
@@ -450,6 +453,9 @@ members = [
   "crates/ah-vm-provision",
   "crates/ah-vm-recipe",
   "crates/ah-voice",
+  # Voice-Apps.md § "Endpoints too slow for a spotter": the VAD-forward
+  # endpoint service for small Linux boards (VA-I10).
+  "crates/ah-voice-board",
   # Voice-Apps.md § "Pairing and signed requests": the voice endpoint protocol
   # (pairing code, request signatures, the endpoint key) shared by the hub and
   # the endpoint.
@@ -700,6 +706,7 @@ ah-intents = { path = "./crates/ah-intents" }
 ah-ipc = { path = "./crates/ah-ipc" }
 ah-iwa-executor = { path = "./crates/ah-iwa-executor" }
 ah-key-custody = { path = "./crates/ah-key-custody" }
+ah-key-revocation = { path = "./crates/ah-key-revocation" }
 ah-l10n = { path = "./crates/ah-l10n" }
 ah-l10n-macros = { path = "./crates/ah-l10n-macros" }
 ah-lib-loader = { path = "./crates/ah-lib-loader" }
@@ -810,6 +817,7 @@ ah-vm-lifecycle = { path = "./crates/ah-vm-lifecycle" }
 ah-vm-provision = { path = "./crates/ah-vm-provision" }
 ah-vm-recipe = { path = "./crates/ah-vm-recipe" }
 ah-voice = { path = "./crates/ah-voice", default-features = false }
+ah-voice-board = { path = "./crates/ah-voice-board" }
 ah-voice-endpoint = { path = "./crates/ah-voice-endpoint" }
 ah-win-device-map = { path = "./crates/ah-win-device-map" }
 ah-win-image = { path = "./crates/ah-win-image" }

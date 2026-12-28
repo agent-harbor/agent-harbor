@@ -122,6 +122,12 @@ PREREQ_RUN = "scripts/check-sandbox-isolation-prereqs.sh --provision"
 ISOLATION_STEP = "Run Linux sandbox isolation suites"
 SANDBOXED_STEP = "Run sandboxed session suites"
 SANDBOXED_RUN = "just test-sandboxed-session-suites-linux --locked --retries 0"
+CAPTURE_STEP = "Run sandboxed request capture test"
+CAPTURE_RUN = "just test-sandboxed-capture-linux --locked --retries 0"
+CAPTURE_TEST = "sandboxed_capture_reaches_the_recorder_through_the_notification_sink"
+CAPTURE_SUITE = "crates/ah-command-trace-e2e-tests/tests/transparent_capture_ahr.rs"
+# The suite writes its logs below its own crate, not below the workspace's target.
+CAPTURE_LOGS = "crates/ah-command-trace-e2e-tests/target/test-logs/"
 ZFS_LIST_STEP = "List the ZFS-only tests this runner does not run"
 ZFS_LIST_RUN = "just list-sandbox-repository-boundary-zfs-tests"
 ZFS_VARIABLE = "SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS"
@@ -168,6 +174,13 @@ SANDBOXED_BODY = (
     WRAPPERS + CGROUP_WRAPPER + NEXTEST
     + "".join(f"--test {suite} " for suite in SANDBOXED_SUITES)
     + f'-E "({SANDBOX_FILTER}) | binary(connector_broker_launch) | binary(connector_approved_call) | (binary(sandbox_repository_boundary) & not test(/^({{{{{ZFS_VARIABLE}}}}})$/))"' + ARGS
+)
+# No Postgres, and no delegated cgroup: the launch asks systemd for its own scope.
+CAPTURE_BODY = (
+    '"{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" '
+    "bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT=\"{{root-dir}}\" {{CARGO_DEBUG_ENV}} "
+    "cargo nextest run -p ah-command-trace-e2e-tests --profile single --no-tests=fail "
+    f'--test transparent_capture_ahr -E "test(={CAPTURE_TEST})"' + ARGS
 )
 # The ZFS-host recipe runs the same suite, so it needs the same delegated cgroup.
 ZFS_BODY = (
@@ -397,6 +410,8 @@ class Contract:
         require(step(isolation, ISOLATION_STEP) == {"name": ISOLATION_STEP, "run": "just test-sandbox-isolation"}, "isolation suites step changed")
         require(step(isolation, SANDBOXED_STEP) == {"name": SANDBOXED_STEP, "run": SANDBOXED_RUN}, "sandboxed session suites step must be unmasked and exact")
         require(prereq[0] < index(isolation, SANDBOXED_STEP), "capabilities are verified before the sandboxed suites run")
+        require(step(isolation, CAPTURE_STEP) == {"name": CAPTURE_STEP, "run": CAPTURE_RUN}, "sandboxed request capture step must be unmasked and exact")
+        require(prereq[0] < index(isolation, CAPTURE_STEP), "capabilities are verified before the sandboxed request capture runs")
         zfs_list = step(isolation, ZFS_LIST_STEP)
         mandatory(zfs_list, "ZFS list step")
         require(
@@ -410,6 +425,7 @@ class Contract:
         for junit in ISOLATION_JUNIT:
             require(junit in paths, f"isolation logs upload must collect {junit} (the sandboxed session suites write the `single` profile)")
         require("target/test-logs/" in paths, "isolation logs upload must collect the per-test logs")
+        require(CAPTURE_LOGS in paths, f"isolation logs upload must collect {CAPTURE_LOGS} (the sandboxed request capture test logs there)")
         skipped = step(isolation, SKIPPED_UPLOAD_STEP)
         require(skipped.get("if") == "always()", "the isolation job's skip records upload on every outcome")
         require(skipped["with"].get("name") == ISOLATION_SKIPPED_ARTIFACT, "isolation skip records artifact name")
@@ -472,6 +488,7 @@ class Contract:
         recipes = dump["recipes"]
         self.recipe(recipes, "test-ah-cli-integration-linux", HOSTED_BODY)
         self.recipe(recipes, "test-sandboxed-session-suites-linux", SANDBOXED_BODY)
+        self.recipe(recipes, "test-sandboxed-capture-linux", CAPTURE_BODY)
         self.recipe(recipes, "test-sandbox-repository-boundary-zfs", ZFS_BODY)
         self.recipe(recipes, "list-sandbox-repository-boundary-zfs-tests", ZFS_LIST_BODY)
         self.recipe(
@@ -506,6 +523,8 @@ class Contract:
         )
         boundary = self.test_names(self.root / "crates/ah-cli/tests/sandbox_repository_boundary.rs")
         require(set(ZFS_TESTS) <= boundary, f"ZFS-only test names drifted: {set(ZFS_TESTS) - boundary}")
+        capture = (self.root / CAPTURE_SUITE).read_text(encoding="utf-8")
+        require(f"async fn {CAPTURE_TEST}()" in capture, f"{CAPTURE_SUITE}: the sandboxed request capture test is gone or renamed")
 
     def check_docs(self) -> None:
         text = (self.root / ZFS_DOC).read_text(encoding="utf-8")
@@ -680,9 +699,10 @@ class Contract:
         isolation = self.recipe(recipes, "test-sandbox-isolation").splitlines()
         require(isolation and all(line.startswith('CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" ') for line in isolation),
                 "test-sandbox-isolation: every run must set CI_SKIP_TRACKER_WORKSPACE_ROOT, or its skip records land in the crate directory the upload never reads")
-        deps = [d["recipe"] for d in recipes["test-sandboxed-session-suites-linux"].get("dependencies", [])]
-        require("clean-ci-skipped-tests" not in deps,
-                "test-sandboxed-session-suites-linux: must not clean skip records — it runs after test-sandbox-isolation in the same job")
+        for name in ("test-sandboxed-session-suites-linux", "test-sandboxed-capture-linux"):
+            deps = [d["recipe"] for d in recipes[name].get("dependencies", [])]
+            require("clean-ci-skipped-tests" not in deps,
+                    f"{name}: must not clean skip records — it runs after test-sandbox-isolation in the same job")
 
     def run(self) -> None:
         self.check_policy()

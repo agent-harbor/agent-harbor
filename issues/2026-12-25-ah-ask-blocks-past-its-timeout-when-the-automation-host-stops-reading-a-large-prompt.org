@@ -1,0 +1,72 @@
+#+TITLE: =ah ask= blocks past =--timeout= when the automation host stops reading its input during a large prompt
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 715daf468d
+  :area: crates/ah-cli/src/cloud_coding.rs (ElectronRpcClient::send_rpc_request, call_submit_research_brief_with, shutdown)
+  :kind: divergence
+  :severity: medium
+  :source: ah spec refine field test 2026-10-20, re-tested 2026-12-25
+  :END:
+
+* Observed
+
+  With =--timeout 5= and a 292 KB prompt, =ah ask= was still running after 45 s,
+  when the probe killed it. It had printed nothing. The stand-in automation host
+  had reported ready and stopped reading its stdin once the submit request
+  arrived. Two controls, same command and timeout:
+
+  | Prompt | Host                            | Result                                             |
+  |--------+---------------------------------+----------------------------------------------------|
+  | 292 KB | stops reading at the submit     | no exit; killed at 45.0 s (=timeout= exit code 124) |
+  | 292 KB | reads everything, never answers | exit 1 after 6.1 s                                 |
+  | 5 B    | stops reading at the submit     | exit 1 after 5.9 s                                 |
+
+  Both controls print:
+
+  #+begin_example
+  Error: [chatgpt] Error: Timeout waiting for response from chat service. The request took longer than 5 seconds.
+  #+end_example
+
+* Expected
+
+  specs/CLI/ai-workflow.md § "ah ask": "=--timeout <SECONDS>= Per-service timeout
+  (default: 120)". The command ends with the timeout error at the timeout,
+  whatever the host is doing.
+
+* Evidence
+
+  - Run on Linux on 2026-12-25 with the installed =ah 0.6.28-dev=, an empty HOME,
+    a synthetic browser profile, and =AH_ELECTRON_PATH= naming a Python stand-in
+    host. No live service was contacted. Command:
+    =ah ask --service chatgpt --browser-profile probe --incognito=no --timeout 5 --no-stream -f big.txt question=
+  - Reproduce it with a script that prints
+    ={"jsonrpc":"2.0","method":"ready","params":{"siteModes":"profile-metadata"}}=,
+    reads stdin until =submitResearchBrief= appears, then sleeps. The control host
+    keeps reading and never answers.
+  - Cause, read at 715daf468d and not traced in the running process:
+    =send_rpc_request= writes the whole request to the child's stdin with a blocking
+    =writeln!=, and =call_submit_research_brief_with= computes its deadline only
+    after that returns. A request larger than the pipe's free space therefore waits
+    on the host with no deadline.
+  - The stand-in proves the missing bound. It does not show how often the real
+    host stops reading. The October field test recorded real =ah ask= runs that
+    outlived their timeout on 150 KB prompts; whether this was their cause was
+    not established.
+
+* Suggested direction
+
+  Compute the deadline before the write, and write from a thread or a
+  non-blocking pipe, so that the caller can give up and kill the host's process
+  group. =shutdown= also writes through =send_rpc_request= before it kills the
+  host, so it needs the same bound or must kill first. The regression test is the
+  table above.
+
+* Related
+
+  - =issues/2026-12-07-ah-ask-s-agent-dispatch-ignores-its-timeout.org=: the same
+    symptom on the agent CLI path, in different code.
+  - =issues/2026-11-26-the-chatgpt-and-gemini-adapters-report-a-timed-out-submit-as-a-completed-answer.org=:
+    what the adapter reports when its own deadline passes.

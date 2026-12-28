@@ -19,16 +19,7 @@
 
 import { useNavigate } from '@solidjs/router';
 import { format, t } from '@agent-harbor/webui-shared/l10n';
-import {
-  createEffect,
-  createSignal,
-  on,
-  onCleanup,
-  Show,
-  untrack,
-  type Accessor,
-  type JSX,
-} from 'solid-js';
+import { createEffect, createSignal, on, onCleanup, Show, untrack, type JSX } from 'solid-js';
 
 import {
   noSidePanelReason,
@@ -59,6 +50,7 @@ import { treeSearchBoxSources } from '../sidebar/tree-search';
 import { apiClient } from '../../lib/api';
 import { readExecutorSummary, type ExecutorSummaryService } from '../../services/executor-summary';
 import { RingToast } from '../calls/RingToast';
+import { answerOnOpenState } from '../../lib/voice/calls/answer-on-open';
 import { microphoneHelpUrl } from '../../lib/voice/calls/microphone-help';
 import { ActiveCall } from '../calls/ActiveCall';
 import { LargeRingBanner } from '../calls/large-screen/LargeRingBanner';
@@ -76,8 +68,8 @@ import {
   stillRinging,
   type AnsweredCall,
   type CallsServices,
-  type Ring,
 } from '../../lib/voice/calls/rings';
+import type { RingAlertStart } from '../../lib/voice/calls/ring-alert-browser';
 
 export interface AppShellViewProps {
   /** False for a page that carries its own top bar (default: the shell's bar). */
@@ -122,9 +114,16 @@ export interface AppShellViewProps {
    * The ring's tone and system notifications, started with the rings that
    * still ring (WCALL-AREQ2: one tab per browser rings aloud). The live shell
    * passes the browser's (lib/voice/calls/ring-alert-browser.ts); absent, as
-   * in stories and tests, the ring is shown and silent.
+   * in stories and tests, the ring is shown and silent. Its second argument
+   * opens a ring whose system notification was clicked.
    */
-  ringAlert?: ((rings: Accessor<Ring[]>) => void) | undefined;
+  ringAlert?: RingAlertStart | undefined;
+  /**
+   * Called with the ring id when the ring's system notification is clicked:
+   * the live shell opens `/calls/{id}` marked, in its history state, as opened
+   * to answer, and that page answers (WCALL-AREQ3; lib/voice/calls/answer-on-open.ts).
+   */
+  onRingNotificationClick?: ((ringId: string) => void) | undefined;
   children: JSX.Element;
 }
 
@@ -144,7 +143,8 @@ function ShellRings(props: {
   onPanelOpen?: (open: boolean) => void;
   onCallAnswered?: ((call: AnsweredCall) => void) | undefined;
   onCallDisplay?: ((callId: string) => void) | undefined;
-  ringAlert?: ((rings: Accessor<Ring[]>) => void) | undefined;
+  onRingNotificationClick?: ((ringId: string) => void) | undefined;
+  ringAlert?: RingAlertStart | undefined;
 }): JSX.Element {
   const [active, setActive] = createSignal<AnsweredCall | undefined>();
   const [callVM, setCallVM] = createSignal<CallVM | undefined>();
@@ -179,11 +179,13 @@ function ShellRings(props: {
     const call = callVM();
     if (inboxMode && call && call.endedReason() !== undefined) inboxMode.ended(call.callId);
   });
-  props.ringAlert?.(() =>
-    vm
-      .shown()
-      .filter(stillRinging)
-      .map(item => item.ring),
+  props.ringAlert?.(
+    () =>
+      vm
+        .shown()
+        .filter(stillRinging)
+        .map(item => item.ring),
+    ringId => props.onRingNotificationClick?.(ringId),
   );
   return (
     <ShellCallsContext.Provider value={{ rings: vm, answered: active, call: callVM, inboxMode }}>
@@ -399,6 +401,7 @@ export function AppShellView(props: AppShellViewProps): JSX.Element {
             onPanelOpen: setCallPanelOpen,
             onCallAnswered: props.onCallAnswered,
             onCallDisplay: props.onCallDisplay,
+            onRingNotificationClick: props.onRingNotificationClick,
             ringAlert,
           }}
         >
@@ -487,6 +490,9 @@ export function AppShell(props: AppShellProps): JSX.Element {
         {...createLiveCallsServices()}
         // A call Show on… sent here opens as the companion display (WCALL-AREQ9).
         onCallDisplay={callId => navigate(`/calls/${encodeURIComponent(callId)}?display=large`)}
+        onRingNotificationClick={ringId =>
+          navigate(`/calls/${encodeURIComponent(ringId)}`, { state: answerOnOpenState(ringId) })
+        }
       >
         {props.children}
       </AppShellView>

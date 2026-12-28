@@ -22,10 +22,10 @@ Live responders (`--responder`, see `responder.py`): `local` (MLX on this
 Mac, the default), `anthropic`, `openai:<model>[@<base>]`, `none`, and two
 fleet presets:
 
-| Preset           | Endpoint                                                                                                                                                     | Key                                 |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------- |
-| `gpu-server-001` | llama.cpp `local-default`, `http://gpu-server-001.home.arpa:8080/v1`                                                                                         | none                                |
-| `llm-proxy`      | the fleet's LLM proxy (`llm-api-proxy.service`) on macbook-2012, `http://macbook-2012.home.arpa:18081/v1`, balancing gpu-server-001 :8080/:8000 and m3 :8080 | none (optional `LLM_PROXY_API_KEY`) |
+| Preset           | Endpoint                                                                                                                                             | Key                                 |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------- |
+| `<GPU server 1>` | llama.cpp `local-default`, `http://<GPU server 1>:8080/v1`                                                                                           | none                                |
+| `llm-proxy`      | the fleet's LLM proxy (`llm-api-proxy.service`) on the fleet hub, `http://<fleet hub>:18081/v1`, balancing GPU server 1 :8080/:8000 and Mac M3 :8080 | none (optional `LLM_PROXY_API_KEY`) |
 
 `local-default` is a thinking model (Qwen3.6-35B-A3B on 2026-11-02); both
 presets turn thinking off (`chat_template_kwargs.enable_thinking=false`).
@@ -136,22 +136,22 @@ is Claude Code's own overhead, so a dedicated fast "live responder" in front
 of the agent (specs/Voice-Channel.md, "Real-Time Manager Call
 Orchestration") is the way to cut latency further.
 
-## Live responder time to first token (m4, 2026-11-02)
+## Live responder time to first token (Mac M4, 2026-11-02)
 
 `./run.sh ttft <preset> --runs 10`: the live responder's real system
 prompt, a new connection per turn (as `responder.py` makes), one unmeasured
 warm-up turn, then 10 runs of each question. "First token" is the first
 streamed text (the route line), "first speech" the first text after it,
-where the voice would start speaking. m4 (16 cores, 48 GB): load average
+where the voice would start speaking. Mac M4 (16 cores, 48 GB): load average
 7.2 / 6.7 / 11.7 before and 6.7 / 6.6 / 11.5 after, memory pressure normal
-(78% free). gpu-server-001: load average 0.6 before, 1.3 after.
+(78% free). GPU server 1: load average 0.6 before, 1.3 after.
 
-| Responder                  | Question     | First token, median (min–max) | First speech, median | Whole reply, median |
-| -------------------------- | ------------ | ----------------------------- | -------------------- | ------------------- |
-| `gpu-server-001` direct    | small talk   | 0.088 s (0.088–0.230)         | 0.129 s              | 0.238 s             |
-| `gpu-server-001` direct    | work request | 0.088 s (0.085–0.238)         | 0.217 s              | 0.253 s             |
-| `llm-proxy` (macbook-2012) | small talk   | 0.255 s (0.250–0.398)         | 0.280 s              | 0.360 s             |
-| `llm-proxy` (macbook-2012) | work request | 0.271 s (0.265–0.406)         | 0.355 s              | 0.385 s             |
+| Responder                   | Question     | First token, median (min–max) | First speech, median | Whole reply, median |
+| --------------------------- | ------------ | ----------------------------- | -------------------- | ------------------- |
+| `<GPU server 1>` direct     | small talk   | 0.088 s (0.088–0.230)         | 0.129 s              | 0.238 s             |
+| `<GPU server 1>` direct     | work request | 0.088 s (0.085–0.238)         | 0.217 s              | 0.253 s             |
+| `llm-proxy` (the fleet hub) | small talk   | 0.255 s (0.250–0.398)         | 0.280 s              | 0.360 s             |
+| `llm-proxy` (the fleet hub) | work request | 0.271 s (0.265–0.406)         | 0.355 s              | 0.385 s             |
 
 The first run of each question is the slow one (0.23–0.24 s direct, about
 0.40 s through the proxy): the server's prompt cache does not yet hold the
@@ -159,12 +159,12 @@ new user turn. The proxy adds about 0.17 s per turn. The work request's
 first speech comes later than the small talk's because its route line
 restates the request. Every reply took the right route.
 
-gpu-server-001 is shared, and its own load shows in these numbers even with
+GPU server 1 is shared, and its own load shows in these numbers even with
 its GPUs idle: 20 minutes later, at load average 62–78 there (16:45), three
 runs gave 0.17–0.55 s to the first token direct. So `ttft.py` also records,
 before and after, the load average of each fleet host serving the responder
 over `ssh <host> uptime` ("unknown" when that fails): the preset's host, and
-for `llm-proxy` macbook-2012 and its backends gpu-server-001 and m3. They
+for `llm-proxy` the fleet hub and its backends GPU server 1 and Mac M3. They
 are printed and written to `--json` under `before.servers` and
 `after.servers`; VMP-M2's baseline needs them.
 

@@ -1,0 +1,111 @@
+#+TITLE: A hot-upgrade successor started inside the predecessor's own unit is killed when the predecessor exits
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-19
+  :observed_in: agent-harbor @ ad7f46c390 (ah 0.6.28, the successor) taking over from ca360aa594 (ah 0.6.25) through =ah server activate-installed-version=, on a Linux host whose per-user daemon is also supervised by a systemd user unit with a keepalive timer
+  :area: crates/ah-cli/src/daemon/upgrade_overlap.rs, crates/ah-server/src/daemon_placement.rs, specs/Process-Memory-Bounds.md, specs/Daemon-Hot-Upgrades.md
+  :END:
+
+* Observed
+
+  The 0.6.25 predecessor ran in Agent Harbor's own transient user unit
+  (=ah-daemon-<hash>-<pid>-0.service=, the placement of
+  =specs/Process-Memory-Bounds.md= PMB-AREQ4). The 0.6.28 successor of the
+  hand-over was in that same unit's cgroup. The predecessor drained and
+  released its PID file and instance lock. The successor took the lock,
+  applied five SQLite migrations, published the salvage-window extension and
+  finished its background start-up steps.
+
+  About 100 ms after the successor's last log line, the journal shows the
+  predecessor's transient unit deactivating ("Consumed 1h16min CPU time …
+  739.4M memory peak"). With systemd's default =KillMode=control-group=, the
+  unit's stop killed every process left in it, so the successor died
+  mid-start-up, before it published its PID file. It wrote no log line, and
+  the activation reported:
+
+  : Error: successor daemon pid <n> exited with status exit status: 1 after predecessor daemon
+  : pid <m> was told to drain, before taking over .../server.pid (last phase failed-after-commit
+  : (the successor stopped after commit before publishing its PID file)); no daemon is running;
+  : the next `ah` command starts a fresh daemon
+
+  Two seconds later the host's supervising unit started a daemon of the
+  older build, which opened the database the successor had migrated
+  "without applying anything". Running agent sessions survived and
+  reconnected.
+
+* Expected
+
+  - The successor outlives its predecessor's unit. It starts outside that
+    unit, in a transient unit of its own, as the placement already does for
+    an on-demand spawn. Alternatively, the hand-over keeps the predecessor's
+    unit alive until the successor has published its PID file.
+    =specs/Process-Memory-Bounds.md= § Placement now marks this done (see
+    Resolved part).
+  - Secondary: a successor that dies during start-up says why. At
+    ad7f46c390 its stdout and stderr went to =/dev/null=, so the activation
+    could not see the kill. This part is resolved: see Resolved part.
+  - Secondary, not specified. Proposed: after a =failed-after-commit=
+    hand-over, the build that comes back is the one the activation installed.
+    Today "the next =ah= command starts a fresh daemon", and on a host where
+    a unit supervises the daemon, that unit can start its own older build
+    first. The reverse churn follows: a later client of the newer build
+    evicts that older daemon, and the unit brings it back
+    (=issues/2026-11-23-daemons-of-two-builds-keep-replacing-each-other-on-one-host.org=). The older build reopening the migrated database is the case
+    =specs/Daemon-Hot-Upgrades.md= allows: the successor migrates before it
+    writes its PID file (§ Current implementation: signal-based hand-over,
+    step 4), and migrations stay compatible with the old daemon until the
+    commit (§ Phase 1: New Daemon Initialization).
+
+* Evidence
+
+  - The journal: the predecessor's transient unit deactivating about 100 ms
+    after the successor's last log line, with the unit's CPU and memory
+    accounting. The successor's start-up log ends after "startup
+    re-establishment + reconcile + cleanup-candidate publish complete".
+  - At ad7f46c390, =crates/ah-cli/src/daemon/upgrade_overlap.rs=
+    (=spawn_activation_successor=) spawned the successor as a plain child
+    (=Stdio::null()= for all three streams) with no placement of its own, and
+    =crates/ah-server/src/daemon_placement.rs= placed only an on-demand spawn.
+  - Not established: how the spawning process came to run inside the
+    predecessor's unit on that host.
+
+* Related
+
+  - =specs/Process-Memory-Bounds.md= § Placement (=spawn_activation_successor=,
+    now ☑ by 05e3e0acfdc2).
+  - =issues/2026-11-04-the-hand-over-successor-dies-with-the-agent-session-that-ran-home-switch.org=
+    (open; the same class: a successor that dies with a cgroup it inherited).
+  - =issues/2026-12-06-a-hand-overs-successor-exits-1-after-commit-and-leaves-no-trace-of-why.org=
+    (resolved; the same symptom, an earlier cause).
+  - =issues/2026-12-09-a-hand-over-to-the-same-build-leaves-no-daemon-running.org=
+    (the same =failed-after-commit= / "no daemon is running" outcome, on a
+    unit-run daemon).
+  - =issues/2026-11-23-daemons-of-two-builds-keep-replacing-each-other-on-one-host.org=
+  - =issues/2026-12-19-a-home-switch-hands-a-system-supervised-daemon-over-outside-its-unit.org=
+  - =issues/2026-12-19-an-auto-spawned-daemon-escapes-the-supervising-units-limits-and-stop.org=
+
+* Resolved part
+
+  The successor's placement is fixed on =agents= by
+  05e3e0acfdc2f5e74b034e8b2cc71ad0f18ba244, "fix(daemon): start a
+  hot-upgrade successor in a user unit of its own". The successor now starts
+  in a transient unit of its own with a memory limit, and the coordinator
+  watches it through a pidfd. Its stdout and stderr now go to its log file
+  whichever way it was placed (=specs/Process-Memory-Bounds.md= § Placement),
+  so a successor that dies during start-up leaves a trace. Test:
+  =crates/ah-cli/tests/daemon_hot_upgrade_unit_placement.rs=, red before the
+  fix.
+
+* Remaining
+
+  A coordinator process that runs inside the predecessor's unit is still
+  stopped with that unit (exit status 15, SIGTERM). The hand-over itself
+  completes, but the upgrade's caller reports a failure. How the coordinator
+  comes to run in that unit is not established.
+
+  Expected: not specified. Proposed: the coordinator runs outside the
+  predecessor's unit (or in the successor's), so stopping the predecessor
+  never ends it, and the caller reports success after a completed hand-over. A test: a hot upgrade started
+  from a coordinator in the predecessor's cgroup; the coordinator exits 0.

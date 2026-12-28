@@ -347,6 +347,41 @@ OPTIONS
   --name <NAME>              Friendly name for the workspace
 ```
 
+### ah workspace dataset
+
+☐ _Planned in [Task-Resource-Management M23](../../milestones/Task-Resource-Management.milestones.org); not implemented yet._
+
+```text
+ah workspace dataset create <PATH> [--cache <DIR>]... [--no-cache <DIR>]... [--yes] [--json]
+ah workspace dataset show   <PATH> [--json]
+ah workspace dataset finish <PATH> [--yes] [--json]
+ah workspace dataset undo   <PATH> [--yes] [--json]
+```
+
+Gives a directory on ZFS a dataset of its own at the same path, so that a
+branch of it pins only its own files. The steps, the safeguards and the failure
+cases are in
+[FS-Snapshots-Overview.md § Giving a directory its own dataset](../FS-Snapshots/FS-Snapshots-Overview.md#giving-a-directory-its-own-dataset).
+
+- `create` copies the directory, verifies the copy and switches to it. The
+  original stays beside it. It also lists the tool-cache directories outside
+  the workspace that exist and asks which ones the workspace uses. Each of
+  those is moved into a dataset of its own in the same way and is recorded for
+  the workspace's branches. One that is a dataset already is only recorded.
+  `--cache` and `--no-cache` answer for one directory. One that is left out is
+  empty in the workspace's branches, and the question says so. The build output
+  directory (`CARGO_TARGET_DIR`) is always asked about, and `XDG_CACHE_HOME` is
+  asked about one directory at a time. With `--yes` or
+  `--json`, a directory without an answer is an error that names it.
+- `show` prints the workspace's dataset, its recorded caches, and any original
+  that is still kept, with sizes. An unknown size is shown as unknown.
+- `finish` deletes the kept originals after a check that nothing was written to
+  them since the switch.
+- `undo` puts the originals back, or removes an unfinished copy.
+
+Running `create` again on a workspace that has its dataset changes which caches
+are recorded. It works on this host only and needs the snapshots daemon.
+
 ### ah workspace delete
 
 ```text

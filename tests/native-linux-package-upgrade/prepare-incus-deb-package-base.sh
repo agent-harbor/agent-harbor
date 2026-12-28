@@ -254,14 +254,14 @@ delete_network_with_evidence() {
       deleted=true
     fi
   else
-    incus_cmd network list --format=json >"$out_dir/$key-before-delete-network-list.stdout.log" 2>"$out_dir/$key-before-delete-network-list.stderr.log" || true
+    incus_cmd network show "$network_name" >"$out_dir/$key-before-delete-network.stdout.log" 2>"$out_dir/$key-before-delete-network.stderr.log" || true
   fi
 
   if network_exists "$network_name"; then
     exists_after=true
     incus_cmd network show "$network_name" >"$out_dir/$key-after-delete-network.stdout.log" 2>"$out_dir/$key-after-delete-network.stderr.log" || true
   else
-    incus_cmd network list --format=json >"$out_dir/$key-after-delete-network-list.stdout.log" 2>"$out_dir/$key-after-delete-network-list.stderr.log" || true
+    incus_cmd network show "$network_name" >"$out_dir/$key-after-delete-network.stdout.log" 2>"$out_dir/$key-after-delete-network.stderr.log" || true
   fi
 
   python3 - "$out_dir/$key-network-cleanup.json" "$network_name" "$existed_before" "$deleted" "$exists_after" <<'PY'
@@ -289,17 +289,18 @@ PY
   fi
 }
 
+# --keep hands a finished base to a workload runner. A failed preparation has
+# nothing to hand over, and its caller never learns the names, so everything
+# goes, whatever --keep says.
 cleanup_on_failure() {
-  if [ "$KEEP_RESOURCES" = true ]; then
-    log "keeping generated Incus base after failure because --keep was requested"
+  # Only what this run created: a name that was taken belongs to somebody else.
+  if [ "$CREATED_VALIDATION_CLONE" -eq 1 ]; then
     delete_instance_with_evidence "$VALIDATION_CLONE" "$CLEANUP_DIR/failure" "validation-clone" || true
-    return
   fi
-  delete_instance_with_evidence "$VALIDATION_CLONE" "$CLEANUP_DIR/failure" "validation-clone" || true
-  if [ "$CREATED_BASE" -eq 1 ] || instance_exists "$BASE_INSTANCE"; then
+  if [ "$CREATED_BASE" -eq 1 ]; then
     delete_instance_with_evidence "$BASE_INSTANCE" "$CLEANUP_DIR/failure" "base" || true
   fi
-  if [ "$CREATED_NETWORK" -eq 1 ] || network_exists "$NETWORK_NAME"; then
+  if [ "$CREATED_NETWORK" -eq 1 ]; then
     delete_network_with_evidence "$NETWORK_NAME" "$CLEANUP_DIR/failure" "network" || true
   fi
 }
@@ -327,15 +328,15 @@ probe_incus_daemon() {
   fi
 
   set +e
-  run_capture "$PROBE_DIR" "incus-project-list" incus project list --format=json
+  # Reachability only: on a shared host the server's settings and its projects
+  # describe other people's machines, so they stay out of the evidence.
+  incus info >/dev/null 2>"$PROBE_DIR/incus-info.stderr.log"
   status=$?
   set -e
   if [ "$status" -ne 0 ]; then
     printf '%s: Incus daemon is not reachable\n' "$SCRIPT_NAME" >&2
     exit 1
   fi
-
-  run_capture "$PROBE_DIR" "incus-info" incus info
 }
 
 select_project() {
@@ -425,19 +426,30 @@ wait_exec_ready() {
   return 1
 }
 
+instance_is_stopped() {
+  incus_cmd list "$1" --format=json | python3 -c '
+import json, sys
+found = [i for i in json.load(sys.stdin) if i.get("name") == sys.argv[1]]
+sys.exit(0 if found and found[0].get("status") == "Stopped" else 1)
+' "$1"
+}
+
 stop_instance() {
   local instance_name=$1
   local out_dir=$2
   local key=$3
   if ! run_incus_capture "$out_dir" "$key-stop" stop "$instance_name" --timeout=30; then
-    run_incus_capture "$out_dir" "$key-stop-force" stop "$instance_name" --force
+    # A slow guest can finish its own shutdown just after the timeout. The
+    # forced stop then fails because nothing runs any more, which is no failure.
+    run_incus_capture "$out_dir" "$key-stop-force" stop "$instance_name" --force ||
+      instance_is_stopped "$instance_name"
   fi
 }
 
 create_network() {
   assert_network_absent "$NETWORK_NAME"
-  run_incus_capture "$PREPARE_DIR" "network-create" network create "$NETWORK_NAME" ipv4.address=auto ipv4.nat=true ipv6.address=none
   CREATED_NETWORK=1
+  run_incus_capture "$PREPARE_DIR" "network-create" network create "$NETWORK_NAME" ipv4.address=auto ipv4.nat=true ipv6.address=none
   run_incus_capture "$PREPARE_DIR" "network-show-after-create" network show "$NETWORK_NAME"
   NETWORK_ADDRESS=$(incus_cmd network get "$NETWORK_NAME" ipv4.address)
   NETWORK_GATEWAY=${NETWORK_ADDRESS%%/*}
@@ -770,8 +782,8 @@ main() {
   } >"$EVIDENCE_DIR/host-environment.txt"
 
   log "initializing base instance $BASE_INSTANCE from $IMAGE_REF"
-  run_incus_capture "$PREPARE_DIR" "base-init" init "$IMAGE_REF" "$BASE_INSTANCE" --no-profiles --network "$NETWORK_NAME" --storage default
   CREATED_BASE=1
+  run_incus_capture "$PREPARE_DIR" "base-init" init "$IMAGE_REF" "$BASE_INSTANCE" --no-profiles --network "$NETWORK_NAME" --storage default
   run_incus_capture "$PREPARE_DIR" "base-config-after-init" config show "$BASE_INSTANCE"
 
   log "starting base instance and installing DEB prerequisites"
@@ -793,8 +805,8 @@ main() {
   run_incus_capture "$PREPARE_DIR" "base-info-after-snapshot" info "$BASE_INSTANCE"
 
   log "validating disposable clone $VALIDATION_CLONE"
-  run_incus_capture "$VALIDATE_DIR" "clone-copy-from-snapshot" copy "$BASE_INSTANCE/$SNAPSHOT_NAME" "$VALIDATION_CLONE"
   CREATED_VALIDATION_CLONE=1
+  run_incus_capture "$VALIDATE_DIR" "clone-copy-from-snapshot" copy "$BASE_INSTANCE/$SNAPSHOT_NAME" "$VALIDATION_CLONE"
   run_incus_capture "$VALIDATE_DIR" "clone-start" start "$VALIDATION_CLONE"
   wait_exec_ready "$VALIDATION_CLONE" "$VALIDATE_DIR" "clone"
   wait_guest_network_ready "$VALIDATION_CLONE" "$VALIDATE_DIR" "clone"

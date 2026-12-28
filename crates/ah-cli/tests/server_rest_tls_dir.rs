@@ -324,6 +324,167 @@ async fn non_loopback_bootstrap_hub_needs_tls_or_the_plain_http_flag() -> Result
     Ok(())
 }
 
+/// `ah voice endpoint` as a device with its own state directory and home.
+fn endpoint(home: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(ah_bin());
+    command
+        .args(["voice", "endpoint"])
+        .args(args)
+        .arg("--state-dir")
+        .arg(home.join("endpoint"))
+        .env("HOME", home)
+        .env("AH_HOME", home)
+        .stdin(Stdio::null());
+    command
+}
+
+/// What a device that must not reach the hub says instead of a code. One that
+/// does reach it would wait for its pairing, so it is stopped after a while.
+fn refused(mut command: Command) -> Result<String> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("run ah voice endpoint")?;
+    let started = Instant::now();
+    while child.try_wait()?.is_none() && started.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let output = child.wait_with_output()?;
+    let printed = String::from_utf8_lossy(&output.stdout).into_owned();
+    let error = String::from_utf8_lossy(&output.stderr).into_owned();
+    anyhow::ensure!(
+        !printed.contains("Pairing code") && output.status.code().is_some_and(|code| code != 0),
+        "it was not refused ({}): {printed} {error}",
+        output.status
+    );
+    Ok(error)
+}
+
+/// The hub answered the device: it shows a code, and is stopped there.
+fn shows_a_code(mut command: Command) -> Result<()> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("run ah voice endpoint")?;
+    let mut line = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(child.stdout.take().context("stdout")?),
+        &mut line,
+    )?;
+    let _ = child.kill();
+    let output = child.wait_with_output()?;
+    anyhow::ensure!(
+        line.starts_with("Pairing code: "),
+        "no code: {line:?} {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+/// A voice endpoint reaches an https hub only as its hub link says
+/// (`specs/Voice-Apps.md` § "Pairing and signed requests", "The hub's
+/// certificate").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn a_voice_endpoint_verifies_the_hub_as_its_link_says() -> Result<()> {
+    let tmp = tempfile::tempdir().context("create tempdir")?;
+    let root = canonical_root(&tmp)?;
+    let tls = root.join("tls");
+    let sans = ["127.0.0.1".to_string(), "localhost".to_string()];
+    let fingerprint = ensure_internal_tls(&tls, &sans)?.root_fingerprint;
+    let other = ensure_internal_tls(&root.join("other-tls"), &sans)?.root_fingerprint;
+    let mut hub = Hub::spawn(
+        &root,
+        "voice",
+        &["--rest-port", "0"],
+        &[("AH_REST_TLS_DIR", tls.to_str().context("utf-8 path")?)],
+        None,
+    )?;
+    let port = hub.wait_for_port(Duration::from_secs(180))?;
+    let home = root.join("device-home");
+    std::fs::create_dir_all(home.join("endpoint"))?;
+    let pair = |link: &str| endpoint(&home, &["pair", "--name", "kitchen-board", "--hub", link]);
+    let address = format!("https://127.0.0.1:{port}");
+
+    // The link with the hub's own CA: the hub answers, and there is a code.
+    let link = format!("{address}#fp={fingerprint}");
+    shows_a_code(pair(&link)).with_context(|| hub.printed())?;
+
+    // Another CA's fingerprint, and no mark at all.
+    let error = refused(pair(&format!("{address}#fp={other}")))?;
+    assert!(error.contains("certificate"), "{error}");
+    assert!(
+        error.contains(ah_voice_endpoint::hub_tls::COPY_THE_LINK_AGAIN),
+        "{error}"
+    );
+    let error = refused(pair(&address))?;
+    assert!(error.contains("#fp="), "{error}");
+
+    // `#public` never asks the machine's own store, even one that trusts this
+    // very hub (<https://docs.rs/rustls-native-certs>: `SSL_CERT_FILE`).
+    let mut public = pair(&format!("https://localhost:{port}#public"));
+    public.env("SSL_CERT_FILE", tls.join(ROOT_CA_CERT_FILE));
+    let error = refused(public)?;
+    assert!(error.contains("reaching the hub"), "{error}");
+
+    // `status` reads the link of the pairing it kept, and verifies it too.
+    let record = |hub: &str| {
+        std::fs::write(
+            home.join("endpoint").join("endpoint.json"),
+            serde_json::json!({ "hub": hub, "endpointId": "ep-1" }).to_string(),
+        )
+    };
+    record(&link)?;
+    let error = refused(endpoint(&home, &["status"]))?;
+    assert!(error.contains("not paired"), "{error}");
+    record(&format!("{address}#fp={other}"))?;
+    let error = refused(endpoint(&home, &["status"]))?;
+    assert!(error.contains("certificate"), "{error}");
+    Ok(())
+}
+
+/// A hub that shows one self-signed certificate and no CA after it is known by
+/// that certificate, which must still be valid for the address in the link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn a_voice_endpoint_knows_a_hub_by_its_one_self_signed_certificate() -> Result<()> {
+    let tmp = tempfile::tempdir().context("create tempdir")?;
+    let root = canonical_root(&tmp)?;
+    let tls = root.join("tls");
+    std::fs::create_dir_all(&tls)?;
+    let key = rcgen::KeyPair::generate()?;
+    let certificate =
+        rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()])?.self_signed(&key)?;
+    std::fs::write(tls.join(SERVER_CHAIN_FILE), certificate.pem())?;
+    let key_file = tls.join(SERVER_KEY_FILE);
+    std::fs::write(&key_file, key.serialize_pem())?;
+    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600))?;
+    let fingerprint = ah_rest_server::tls_internal::spki_sha256_hex(certificate.der())?;
+    let mut hub = Hub::spawn(
+        &root,
+        "self-signed",
+        &["--rest-port", "0"],
+        &[("AH_REST_TLS_DIR", tls.to_str().context("utf-8 path")?)],
+        None,
+    )?;
+    let port = hub.wait_for_port(Duration::from_secs(180))?;
+    let home = root.join("device-home");
+    std::fs::create_dir_all(home.join("endpoint"))?;
+    let pair = |host: &str| {
+        let link = format!("https://{host}:{port}#fp={fingerprint}");
+        endpoint(&home, &["pair", "--name", "hall-board", "--hub", &link])
+    };
+
+    shows_a_code(pair("127.0.0.1")).with_context(|| hub.printed())?;
+    // The certificate does not name `localhost`.
+    let error = refused(pair("localhost"))?;
+    assert!(error.contains("certificate"), "{error}");
+    Ok(())
+}
+
 fn files_below(dir: &Path, found: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;

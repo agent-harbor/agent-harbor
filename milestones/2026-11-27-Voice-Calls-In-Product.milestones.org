@@ -221,7 +221,7 @@
     - [X] Storybook stories first (the operator's rule; agent-upgrades, 2026-11-27): the ring toast, urgent and call request, ringing, answered elsewhere, missed and microphone blocked, in the TaskDetails page stories (=Pages/TaskDetails/Ring*=, and =Calls/Ring toast=), before any app code
     - [X] The ring toast in the app shell (WCALL-REQ1), from the ring stream, on every page. =AppShellView= rings from the calls services it is given, on pages with the shell's bar and with their own (=app-shell-rings.test.tsx=); the live shell passes the browser's ring and answered-call services (=components/calls/live-services.ts=), and an answer opens the call in the shell (VCP-M1d)
     - [X] One ring across tabs and devices (WCALL-REQ2): one tab per browser plays the tone and shows the system notification. The tabs agree over a =BroadcastChannel= that the one focused last leads (=lib/voice/calls/ring-tab-leader.ts=; a silent tab drops out after 15 s); the leader plays a Web Audio tone and shows a notification per ring when the permission is granted (=ring-alert.ts=, =ring-alert-browser.ts=); the live shell starts it, stories and tests pass none (=ring-tab-leader.test.ts=, =ring-alert.test.ts=, =app-shell-rings.test.tsx=
-    - [ ] Permissions (WCALL-REQ3), and Answer from a notification through =/calls/{id}?answer=1=. Done: the microphone asked on Answer, a denied one leaving the ring with the blocked notice (=rings.ts=); system notifications asked only from Settings → Calls' Turn on (=lib/voice/calls/notify-permission.ts=, =components/settings/CallsSettings.tsx=) and raised only while the page is hidden (=ring-alert.ts=). Answer from a notification waits for =/calls/{id}= (WCALL-REQ7, VCP-M1e)
+    - [ ] Permissions (WCALL-REQ3), and Answer from a notification, which opens =/calls/{id}= marked to answer. Done: the microphone asked on Answer, a denied one leaving the ring with the blocked notice (=rings.ts=); system notifications asked only from Settings → Calls' Turn on (=lib/voice/calls/notify-permission.ts=, =components/settings/CallsSettings.tsx=) and raised only while the page is hidden (=ring-alert.ts=). Answer from a notification opens =/calls/{id}= with the answer-on-open mark in its history state, never in the URL, so a link cannot answer (☐ proposed in WCALL-REQ3, 2026-12-24; the notification's click, =ring-alert-browser.ts=, =lib/voice/calls/answer-on-open.ts=), and that page answers once and clears the mark: the microphone first, the answer only once it is granted, a ring answered elsewhere (before the page opened or during its answer) or ended left alone and named (=call-page-vm.ts=; =call-page.test.tsx= =wcall_areq3_a_link_with_answer_1_never_answers=, =ring-alert-browser.test.ts=). Decline, Later and Text me instead from the notification itself (WebUI-PRD.md WCALL-REQ3, "Decline, Later and Text me instead act from the notification itself, with no window") need a service worker's notification actions, so VCP-M5 carries them.
     - [X] The product =IncomingCall= in =components/calls/=, its props a superset of the labs component's; the toast wraps it
     - [X] The rest-client methods for the rings (=js-libs/rest-client=, =voice-rings.ts=), and the WebUI's production calls services (=lib/voice/calls/api-services.ts=)
 
@@ -506,8 +506,15 @@
    The manifest, the service worker, Web Push (VAPID) and small-screen layouts
    of the call; driven by mobile-pwa@voice-mgr.
 
+   It also carries WCALL-REQ3's notification actions, which need the service
+   worker: Decline, Later and Text me instead from the notification with no
+   window, and Answer from a push, where the worker opens or focuses
+   =/calls/{id}= and marks it as opened to answer by a message, never by the
+   URL (WebUI-PRD.md WCALL-REQ3, ☐ proposed 2026-12-24).
+
 *** Deliverables
     - [ ] The PWA, in mobile-pwa@voice-mgr's plan
+    - [ ] WCALL-REQ3 from a push: Decline, Later and Text me instead with no window; Answer marked by the service worker's message, and a =/calls/{id}?answer=1= link that answers nothing
 
 *** Verification
     - test_name: vcp_m5_pwa_call_on_the_phone

@@ -196,6 +196,13 @@
         hash = "sha256-+hhUPkTtWXSoW9LGDA3BZiCuEXaA6o5pPSaRmZ7ZCyI=";
       };
 
+      # The advisory database `just check-cargo-deny` reads
+      # (specs/Dependency-Advisories.md, DAD-AREQ6).
+      rustsecAdvisoryDb = import ./rustsec-advisory-db.nix {
+        inherit pkgs;
+        src = inputs.rustsec-advisory-db;
+      };
+
       # Common packages for all systems
       commonPackages =
         computerUseRuntimes
@@ -219,6 +226,7 @@
           pythonEnv
           pythonUv
           pkgs.just
+          pkgs.cargo-deny # `just check-cargo-deny` (specs/Dependency-Advisories.md)
           pkgs.nodejs # for npx-based docson helper
           pkgs.yarn-berry # Yarn PnP package manager
           pkgs.noto-fonts
@@ -1067,6 +1075,13 @@
         # in the shell closure; the model runner hash-verifies it
         # against TLA2TOOLS_SHA256 before every run.
         export AH_TLA2TOOLS_JAR="${tla2toolsJar}"
+
+        # The pinned RustSec advisory database (deny.toml's db-path) and the
+        # commit and date of its snapshot, which `just check-cargo-deny` logs
+        # and ages (specs/Dependency-Advisories.md, DAD-AREQ6).
+        export AH_RUSTSEC_ADVISORY_DB="${rustsecAdvisoryDb}"
+        export AH_RUSTSEC_ADVISORY_DB_REV="${rustsecAdvisoryDb.rev}"
+        export AH_RUSTSEC_ADVISORY_DB_DATE="${rustsecAdvisoryDb.date}"
 
         echo "Agent harbor ${variant} loaded${
           if isDarwin then

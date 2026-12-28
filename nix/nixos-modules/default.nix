@@ -69,5 +69,6 @@
     ./agentharborfs-daemon.nix
     ./spire-server.nix
     ./spire-agent.nix
+    ./ah-key-revocation-target.nix
   ];
 }

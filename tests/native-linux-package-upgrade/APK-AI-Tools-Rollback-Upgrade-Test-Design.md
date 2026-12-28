@@ -24,7 +24,7 @@ production package script is replaced by the test.
 
 The harness supports two explicit fault modes:
 
-- `stale-runner-live-reference` is the default used by
+- `unsupported-runner-protocol` is the default used by
   `just test-native-linux-apk-ai-tools-rollback-upgrade`. It preserves the
   original before-adoption-equivalent APK proof and writes evidence under
   `target/test-logs/native-linux-apk-ai-tools-rollback-upgrade/<run-id>/`.
@@ -52,20 +52,20 @@ env AH_DAEMON_UPGRADE_FAULT=before-adoption \
 The probe records the scriptlet environment and asserts that
 `AH_DAEMON_UPGRADE_FAULT` and `AH_DAEMON_ACTIVATION_FAULT` are both absent.
 Therefore the APK proof does not rely on either environment fault reaching
-production package scriptlets. The stale-runner mode still passes
+production package scriptlets. The unsupported-runner mode still passes
 `AH_DAEMON_UPGRADE_FAULT` to the N+1 upgrade and records that apk strips it.
 The post-takeover mode does not rely on
 `AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication`; it creates a
 real activation-store current-pointer publication fault instead.
 
 For the live daemon, the proof uses the production default root daemon PID file
-under `/root/.local/state/agent-harbor/daemon.pid`, because apk also strips the
+under `/root/.local/state/agent-harbor/server.pid`, because apk also strips the
 test-only `AH_NFPM_DAEMON_PID_FILE` override before the production scriptlet
 can read it.
 
-## Stale-Runner Fault Model
+## Unsupported-Runner Fault Model
 
-The default effective fault is an APK-specific stale live-reference failure:
+The default effective fault is a live runner that a daemon cannot adopt:
 
 - Install N `agent-harbor-fs`, `agent-harbor-ai-tools`, and
   `agent-harbor`.
@@ -73,14 +73,16 @@ The default effective fault is an APK-specific stale live-reference failure:
 - Start a long-running N `/usr/bin/codex --hold ...` under a real packaged
   `ah agent record` runner and prove both resolve through the N activation
   root.
-- Start a second real packaged N `ah agent record` runner, wait for its runner
-  live reference, kill the runner process, and leave the dead-pid runner live
-  reference behind.
+- Start a second real packaged N `ah agent record` runner and kill it, which
+  leaves its live reference behind.
+- Start a third one that declares runner protocol version 0, below the oldest
+  version a daemon accepts, and leave it running.
 - Run the N+1 APK upgrade for all three packages.
 
-The activation command rejects successor adoption while that dead-pid runner
-reference exists, so the N+1 post-upgrade scriptlet fails before publishing
-current metadata.
+The successor refuses the hand-over while the third runner lives, so the N+1
+post-upgrade scriptlet fails before publishing current metadata. The killed
+runner's reference does not block a hand-over (`specs/Live-Upgrades.md`, "Stale
+runner references"): the refused one keeps it and the repaired one removes it.
 
 ## Post-Takeover Fault Model
 
@@ -107,7 +109,7 @@ mention successor daemon takeover and daemon rollback success.
 
 ## APK Failure And Repair Semantics
 
-The stale-runner faulted N+1 command is:
+The faulted N+1 command of the unsupported-runner mode is:
 
 ```text
 env AH_DAEMON_UPGRADE_FAULT=before-adoption apk add --allow-untrusted ...
@@ -135,8 +137,8 @@ The required APK facts are:
 - A post-fault direct `/usr/bin/codex` and a post-fault recorded
   `/usr/bin/codex --hold ...` runner still resolve to N.
 
-Repair clears only the induced fault for the active mode: the stale
-live-reference file in stale-runner mode, or the activation-store `current`
+Repair clears only the induced fault for the active mode: the unsupported
+runner, which is ended and removes its own reference, or the activation-store `current`
 directory in post-takeover mode. It then builds a local APK repository from the
 same N+1 package files, indexes it with `apk index`, and runs:
 
@@ -160,8 +162,10 @@ The proof verifies:
   on N before, during, and after the faulted upgrade.
 - APK strips both `AH_DAEMON_UPGRADE_FAULT` and
   `AH_DAEMON_ACTIVATION_FAULT` from maintainer scripts.
-- The stale dead-pid runner live-reference fault is created from a real
-  packaged N runner and is the actual default fault route.
+- The default fault is a live packaged N runner that declares an unsupported
+  protocol version. The failed upgrade names its reference and does not end it.
+- A killed N runner's reference is kept by the failed upgrade and removed by the
+  repaired one.
 - In post-takeover mode, the current-pointer directory fault is created only
   after N current metadata exists, then cleared before repair.
 - The faulted APK upgrade exits nonzero and records scriptlet failure evidence.

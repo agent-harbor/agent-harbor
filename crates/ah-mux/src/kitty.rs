@@ -36,7 +36,9 @@
 //!
 //! See: <https://sw.kovidgoyal.net/kitty/remote-control/>
 
-use crate::utils::{TimedCommandError, command_output_with_timeout};
+use crate::utils::{
+    TimedCommandError, cd_prefix, command_output_with_timeout, sanitize_args_for_logging,
+};
 use ah_mux_core::TestMultiplexer;
 use ah_mux_core::*;
 use std::ffi::OsStr;
@@ -158,7 +160,7 @@ impl KittyMultiplexer {
     /// Uses socket connection if socket_path is set, otherwise uses stdio (for commands within kitty).
     ///
     /// See: https://sw.kovidgoyal.net/kitty/remote-control/
-    #[instrument(skip(self), fields(component = "ah_mux", operation = "run_kitty_command", socket_path = ?self.socket_path, args = ?args))]
+    #[instrument(skip(self, args), fields(component = "ah_mux", operation = "run_kitty_command", socket_path = ?self.socket_path, args = ?sanitize_args_for_logging(args)))]
     fn run_kitty_command(&self, args: &[&str]) -> Result<String, MuxError> {
         self.run_kitty_program_command(OsStr::new("kitty"), args, kitty_command_timeout())
     }
@@ -804,6 +806,8 @@ impl Multiplexer for KittyMultiplexer {
         // See: https://sw.kovidgoyal.net/kitty/launch/
         if let Some(env_vars) = opts.env {
             for (key, value) in env_vars {
+                // `launch` replaces `$NAME`, `${NAME}` and `$$` in the value.
+                let value = value.replace('$', "$$");
                 args.extend_from_slice(&["--env".to_string(), format!("{}={}", key, value)]);
             }
         }
@@ -825,7 +829,7 @@ impl Multiplexer for KittyMultiplexer {
         let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
 
         // Run the command and capture the pane ID
-        debug!(args = ?args_str, "Running kitty launch command for pane split");
+        debug!(args = ?sanitize_args_for_logging(&args_str), "Running kitty launch command for pane split");
         let output = self.run_kitty_command(&args_str)?;
         let pane_id = self.parse_pane_id_from_output(&output)?;
 
@@ -837,12 +841,10 @@ impl Multiplexer for KittyMultiplexer {
         debug!(?pane, ?cmd, "run_command invoked");
 
         // For other panes, send the command text normally
-        // Build the full command with working directory if specified
-        let full_cmd = if let Some(cwd) = opts.cwd {
-            format!("cd {} && {}", cwd.display(), cmd)
-        } else {
-            cmd.to_string()
-        };
+        // Build the full command with working directory if specified. `send-text`
+        // reads backslash escapes, so backslashes are doubled: the shell gets
+        // the line as it is written here.
+        let full_cmd = format!("{}{}", cd_prefix(opts.cwd), cmd).replace('\\', r"\\");
 
         let match_arg = format!("id:{}", pane);
         let text_arg = format!("{}\r", full_cmd); // \r is carriage return (Enter key)
@@ -854,9 +856,7 @@ impl Multiplexer for KittyMultiplexer {
     }
 
     fn send_text(&self, pane: &PaneId, text: &str) -> Result<(), MuxError> {
-        // Send literal text to the pane
-        // Note: kitty's send-text command sends the text as-is, without adding a newline
-        // unless one is included in the text parameter itself
+        // kitty's send-text reads backslash escapes in the text. It adds no newline.
         let match_arg = format!("id:{}", pane);
         self.run_kitty_command(&["send-text", "--match", &match_arg, text])?;
         Ok(())
@@ -944,17 +944,69 @@ impl Multiplexer for KittyMultiplexer {
     }
 }
 
-impl TestMultiplexer for KittyMultiplexer {
-    fn start_session(name: &str) -> Option<(String, Vec<(String, String)>)> {
-        use std::process::Command;
-        use std::time::Duration;
+/// How long the kitty a test starts may take until it answers. A busy host
+/// takes many times longer than an idle one, and a kitty that is ready sooner
+/// is used at once.
+const TEST_KITTY_START_LIMIT: Duration = Duration::from_secs(60);
 
+/// How long that kitty may take for one answer.
+const TEST_KITTY_ANSWER_LIMIT: Duration = Duration::from_secs(10);
+
+/// Wait until the kitty listening on `socket_path` answers. The error says
+/// why the wait ended without an answer; `kitty` may then still run.
+fn wait_for_test_kitty(
+    kitty: &mut std::process::Child,
+    socket_path: &str,
+    start_limit: Duration,
+    answer_limit: Duration,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + start_limit;
+    let mut seen = "it has not opened its socket".to_string();
+    loop {
+        match kitty.try_wait() {
+            Ok(None) => {}
+            Ok(Some(status)) => return Err(format!("kitty ended with {status}")),
+            Err(error) => return Err(format!("cannot tell whether kitty runs: {error}")),
+        }
+        if std::path::Path::new(socket_path).exists() {
+            let mut command = Command::new("kitty");
+            command.args(["@", "--to", &format!("unix:{socket_path}"), "ls"]);
+            seen = match command_output_with_timeout(command, None, answer_limit) {
+                Ok(output) if output.status.success() => return Ok(()),
+                Ok(output) => format!("`kitty @ ls` ended with {}", output.status),
+                Err(TimedCommandError::Timeout { .. }) => {
+                    format!("no answer within {answer_limit:?}")
+                }
+                Err(error) => error.to_string(),
+            };
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "kitty was not ready within {start_limit:?}: {seen}"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+impl KittyMultiplexer {
+    /// [`TestMultiplexer::start_session`] with the limits of
+    /// [`wait_for_test_kitty`] and the reason for a failure.
+    fn start_session_within(
+        name: &str,
+        start_limit: Duration,
+        answer_limit: Duration,
+    ) -> Result<(String, Vec<(String, String)>), String> {
         // Check if kitty is available
         let mut probe = Command::new("kitty");
         probe.arg("--version");
-        let version_check = crate::utils::probe_output(probe)?;
+        let version_check =
+            crate::utils::probe_output(probe).ok_or("`kitty --version` did not answer")?;
         if !version_check.status.success() {
-            return None;
+            return Err(format!(
+                "`kitty --version` ended with {}",
+                version_check.status
+            ));
         }
 
         // For Kitty, we need to start a new OS window (which is like a session)
@@ -966,25 +1018,21 @@ impl TestMultiplexer for KittyMultiplexer {
 
         // Create a temporary config for this test session
         let config_dir = format!("/tmp/kitty-test-config-{}", name);
-        if std::fs::create_dir_all(&config_dir).is_err() {
-            return None;
-        }
+        std::fs::create_dir_all(&config_dir)
+            .map_err(|error| format!("cannot create {config_dir}: {error}"))?;
 
         let config_file = format!("{}/kitty.conf", config_dir);
-        if std::fs::write(
+        std::fs::write(
             &config_file,
             format!(
                 "allow_remote_control yes\nlisten_on unix:{}\nenabled_layouts splits\n",
                 socket_path
             ),
         )
-        .is_err()
-        {
-            return None;
-        }
+        .map_err(|error| format!("cannot write {config_file}: {error}"))?;
 
         // Start Kitty in detached/hidden mode
-        let child = Command::new("kitty")
+        let mut child = Command::new("kitty")
             .args([
                 "--listen-on",
                 &format!("unix:{}", socket_path),
@@ -992,48 +1040,34 @@ impl TestMultiplexer for KittyMultiplexer {
                 "--config",
                 &config_file,
             ])
-            .spawn();
+            .spawn()
+            .map_err(|error| format!("cannot start kitty: {error}"))?;
 
-        let mut child = match child {
-            Ok(c) => c,
-            Err(_) => return None,
-        };
-
-        let startup_deadline = std::time::Instant::now() + Duration::from_secs(10);
-        let socket_ready = loop {
-            if std::path::Path::new(&socket_path).exists() {
-                let mut command = Command::new("kitty");
-                command.args(["@", "--to", &format!("unix:{socket_path}"), "ls"]);
-                if command_output_with_timeout(command, None, Duration::from_secs(1))
-                    .map(|output| output.status.success())
-                    .unwrap_or(false)
-                {
-                    break true;
-                }
-            }
-            if child.try_wait().ok().flatten().is_some() {
-                break false;
-            }
-            if std::time::Instant::now() >= startup_deadline {
-                break false;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        };
-
-        if socket_ready {
-            let session_id = format!("{}::{}", name, socket_path);
-            let env_vars = vec![(
-                "KITTY_LISTEN_ON".to_string(),
-                format!("unix:{}", socket_path),
-            )];
-            Some((session_id, env_vars))
-        } else {
-            // Socket verification failed - clean up the spawned process
-            // to prevent resource leaks
+        if let Err(reason) =
+            wait_for_test_kitty(&mut child, &socket_path, start_limit, answer_limit)
+        {
+            // Leave no process and no file behind.
             let _ = child.kill();
             let _ = child.wait();
-            None
+            let _ = std::fs::remove_file(&socket_path);
+            let _ = std::fs::remove_dir_all(&config_dir);
+            return Err(reason);
         }
+
+        let session_id = format!("{}::{}", name, socket_path);
+        let env_vars = vec![(
+            "KITTY_LISTEN_ON".to_string(),
+            format!("unix:{}", socket_path),
+        )];
+        Ok((session_id, env_vars))
+    }
+}
+
+impl TestMultiplexer for KittyMultiplexer {
+    fn start_session(name: &str) -> Option<(String, Vec<(String, String)>)> {
+        Self::start_session_within(name, TEST_KITTY_START_LIMIT, TEST_KITTY_ANSWER_LIMIT)
+            .map_err(|reason| warn!(session = name, %reason, "the test kitty did not start"))
+            .ok()
     }
 
     fn stop_session(session_id: &str) {
@@ -1270,39 +1304,16 @@ mod tests {
         let _ = std::fs::remove_file(socket_path);
     }
 
-    fn test_kitty_socket_ready(socket_path: &str, timeout: Duration) -> bool {
-        let mut command = std::process::Command::new("kitty");
-        command.args(["@", "--to", &format!("unix:{socket_path}"), "ls"]);
-        match command_output_with_timeout(command, None, timeout) {
-            Ok(output) => {
-                if !output.status.success() {
-                    tracing::debug!(
-                        socket = socket_path,
-                        status = ?output.status,
-                        stderr = %String::from_utf8_lossy(&output.stderr).trim(),
-                        "Kitty test socket readiness probe failed"
-                    );
-                }
-                output.status.success()
-            }
-            Err(error) => {
-                tracing::debug!(
-                    socket = socket_path,
-                    error = %error,
-                    "Kitty test socket readiness probe did not complete"
-                );
-                false
-            }
-        }
+    /// Kitty requires a GUI session to start (even in hidden mode) on Linux.
+    fn has_display() -> bool {
+        !cfg!(target_os = "linux")
+            || std::env::var_os("DISPLAY").is_some()
+            || std::env::var_os("WAYLAND_DISPLAY").is_some()
     }
 
     fn start_test_kitty() -> Result<(), Box<dyn std::error::Error>> {
-        // Kitty requires a GUI session to start (even in hidden mode) on Linux.
         // Skip remote-control tests when no display server is available.
-        if cfg!(target_os = "linux")
-            && std::env::var_os("DISPLAY").is_none()
-            && std::env::var_os("WAYLAND_DISPLAY").is_none()
-        {
+        if !has_display() {
             return Err(
                 "Kitty integration tests require a GUI session (DISPLAY or WAYLAND_DISPLAY)".into(),
             );
@@ -1376,42 +1387,25 @@ mod tests {
             }
         };
 
-        let startup_deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    tracing::error!(status=?status, "Kitty exited unexpectedly");
-                    return Err(format!("Kitty exited immediately with status: {}", status).into());
-                }
-                Ok(None) => {
-                    if std::path::Path::new(&socket_path).exists()
-                        && test_kitty_socket_ready(&socket_path, Duration::from_secs(1))
-                    {
-                        tracing::debug!(socket=?socket_path, "Socket ready; Kitty setup successful");
-                        break;
-                    }
-                }
-                Err(e) => {
-                    let _ = child.kill();
-                    return Err(format!("Failed to check Kitty status: {}", e).into());
-                }
-            }
-
-            if std::time::Instant::now() >= startup_deadline {
-                tracing::error!(socket=?socket_path, "Kitty remote-control socket was not created");
-                let _ = child.kill();
-                let _ = child.wait();
-                let stdout = std::fs::read_to_string(&stdout_log).unwrap_or_default();
-                let stderr = std::fs::read_to_string(&stderr_log).unwrap_or_default();
-                return Err(format!(
-                    "Kitty started but failed to create a responsive remote-control socket at {socket_path}; stdout: {}; stderr: {}",
-                    stdout.trim(),
-                    stderr.trim()
-                )
-                .into());
-            }
-            std::thread::sleep(Duration::from_millis(100));
+        if let Err(reason) = wait_for_test_kitty(
+            &mut child,
+            &socket_path,
+            TEST_KITTY_START_LIMIT,
+            TEST_KITTY_ANSWER_LIMIT,
+        ) {
+            tracing::error!(socket=?socket_path, %reason, "Kitty did not start");
+            let _ = child.kill();
+            let _ = child.wait();
+            let stdout = std::fs::read_to_string(&stdout_log).unwrap_or_default();
+            let stderr = std::fs::read_to_string(&stderr_log).unwrap_or_default();
+            return Err(format!(
+                "{reason}; stdout: {}; stderr: {}",
+                stdout.trim(),
+                stderr.trim()
+            )
+            .into());
         }
+        tracing::debug!(socket=?socket_path, "Socket ready; Kitty setup successful");
 
         // Export the test override so any code that uses `kitty_command()`
         // (or `resolve_kitty_socket_path()`) talks to the per-test instance.
@@ -1499,6 +1493,79 @@ mod tests {
         fn drop(&mut self) {
             stop_test_kitty();
         }
+    }
+
+    /// Put a stand-in `kitty` first on `PATH` that runs `script`. Only for a
+    /// `serial(env)` test that holds an `EnvSnapshot`.
+    #[cfg(unix)]
+    fn stand_in_kitty(script: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        ah_test_process_tree::write_executable(
+            dir.path().join("kitty"),
+            format!("#!/bin/sh\n{script}\n"),
+        )
+        .expect("write the stand-in kitty");
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let dirs = std::iter::once(dir.path().to_path_buf()).chain(std::env::split_paths(&path));
+        std::env::set_var("PATH", std::env::join_paths(dirs).expect("PATH"));
+        dir
+    }
+
+    /// A kitty that ends while a test waits for it fails the start at once,
+    /// and the reason names its status.
+    #[test]
+    #[serial_test::serial(env)]
+    #[cfg(unix)]
+    fn a_test_kitty_that_ends_fails_the_start_with_its_status() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        crate::test_env::basic_environment::keep_only_basic_variables();
+        let _kitty = stand_in_kitty("[ \"$1\" = --version ] || exit 3");
+        let name = format!("ends-{}", std::process::id());
+
+        let started = KittyMultiplexer::start_session_within(
+            &name,
+            TEST_KITTY_START_LIMIT,
+            TEST_KITTY_ANSWER_LIMIT,
+        );
+
+        assert_eq!(started, Err("kitty ended with exit status: 3".to_string()));
+        assert!(!Path::new(&format!("/tmp/kitty-test-config-{name}")).exists());
+    }
+
+    /// A kitty that never gets ready fails the start when the limit is over,
+    /// and the reason tells one without a socket from one that does not answer.
+    #[test]
+    #[serial_test::serial(env)]
+    #[cfg(unix)]
+    fn a_test_kitty_that_is_never_ready_fails_the_start_with_the_reason() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        crate::test_env::basic_environment::keep_only_basic_variables();
+        let dir = stand_in_kitty("[ \"$1\" = --version ] || exec sleep 600");
+        let start_limit = Duration::from_millis(500);
+        let answer_limit = Duration::from_millis(200);
+
+        let name = format!("never-ready-{}", std::process::id());
+        assert_eq!(
+            KittyMultiplexer::start_session_within(&name, start_limit, answer_limit),
+            Err("kitty was not ready within 500ms: it has not opened its socket".to_string())
+        );
+
+        // A file in the socket's place: the wait goes on to ask for an answer.
+        let socket = dir.path().join("socket");
+        std::fs::write(&socket, "").expect("write the file");
+        let mut kitty = Command::new("kitty").spawn().expect("start the stand-in");
+        let waited = wait_for_test_kitty(
+            &mut kitty,
+            socket.to_str().expect("UTF-8"),
+            start_limit,
+            answer_limit,
+        );
+        let _ = kitty.kill();
+        let _ = kitty.wait();
+        assert_eq!(
+            waited,
+            Err("kitty was not ready within 500ms: no answer within 200ms".to_string())
+        );
     }
 
     /// Verifies kitty remote-control calls terminate hung CLI processes instead
@@ -2848,6 +2915,55 @@ mod tests {
     /// gracefully if a display server is unavailable.
     mod gui {
         use super::*;
+
+        /// On a busy host an answer can take longer than a second; the kitty
+        /// of a test session is still used.
+        #[test]
+        #[serial_test::serial(env)]
+        #[serial_test::file_serial]
+        fn a_session_starts_when_each_answer_takes_more_than_a_second() {
+            let _env = crate::test_env::EnvSnapshot::take();
+            skip_in_ci!("Kitty GUI tests require D-Bus services not available in CI");
+            if !has_display() {
+                skip_void!("no display for kitty");
+            }
+            let Ok(kitty) = which::which("kitty") else {
+                skip_void!("kitty binary not available");
+            };
+            // What the kitty of `tests/common/kitty_server.rs` gets.
+            let display: Vec<_> = [
+                "DISPLAY",
+                "WAYLAND_DISPLAY",
+                "XAUTHORITY",
+                "XDG_RUNTIME_DIR",
+            ]
+            .into_iter()
+            .filter_map(|name| Some((name, std::env::var_os(name)?)))
+            .collect();
+            crate::test_env::basic_environment::keep_only_basic_variables();
+            for (name, value) in display {
+                std::env::set_var(name, value);
+            }
+            let quoted = crate::utils::shell_single_quote(kitty.to_str().expect("UTF-8"));
+            let dir = stand_in_kitty(&format!(
+                "[ \"$1\" != @ ] || sleep 1.5\nexec {quoted} \"$@\""
+            ));
+            std::env::set_var("HOME", dir.path());
+            std::env::set_var("SHELL", "/bin/sh");
+            std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
+            std::env::set_var("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent");
+
+            let name = format!("slow-answers-{}", std::process::id());
+            let started = <KittyMultiplexer as TestMultiplexer>::start_session(&name);
+
+            let (session, variables) = started.expect("the session starts");
+            // `stop_session` alone leaves the kitty running.
+            let mut close = Command::new(kitty);
+            close.args(["@", "--to", &variables[0].1, "close-window", "--match=all"]);
+            let closed = command_output_with_timeout(close, None, TEST_KITTY_START_LIMIT);
+            KittyMultiplexer::stop_session(&session);
+            assert!(closed.is_ok_and(|output| output.status.success()));
+        }
 
         /// Verifies is_available() reports kitty availability based on config.
         #[test]

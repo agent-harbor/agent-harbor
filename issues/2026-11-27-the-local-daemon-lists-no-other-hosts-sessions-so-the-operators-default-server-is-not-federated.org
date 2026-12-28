@@ -1,143 +1,57 @@
-#+TITLE: The local daemon lists no other host's sessions, so the operator's default server is not federated
+#+TITLE: The local daemon lists no other host's sessions, so a front-end's default server is not federated
 
 * Issue
   :PROPERTIES:
-  :status: open -- observed live; root cause not determined yet
+  :status: open -- cause known on macOS; not known whether a stale index also contributes
   :recorded: 2026-11-27
-  :observed_in: m1-mini, the local daemon (ah 0.6.17-dev, =127.0.0.1:3001=), the operator's default AH server; hub = =macbook-2012=; reported by ctf-mac via the ctf-proto manager (Note 377)
+  :observed_in: the local daemon on macOS (ah 0.6.17-dev and 0.6.28), connected to one hub
   :area: crates/ah-server/src/lifecycle_sync.rs, crates/ah-server/src/session_index.rs, crates/ah-server/src/fleet_sessions.rs, crates/ah-rest-server/src/handlers/fleet_sessions.rs (=append_fleet_sessions=), crates/ah-server/src/direct_upstream.rs (=registration_of=), crates/ah-cli/src/daemon/runtime.rs
   :milestone: milestones/2026-11-03-Front-End-Surfaces.milestones.org (follows FES-M2)
-  :spec: specs/Session-Lifecycle.md § Every Session on the Lifecycle Feed (FES-AREQ9; operator direction of 2026-11-27, Note 373)
+  :spec: specs/Session-Lifecycle.md § Every Session on the Lifecycle Feed (FES-AREQ9)
   :END:
 
 * Observed
 
-  - =GET /api/v1/sessions= on m1-mini's daemon lists 24,679 sessions. Every
-    one is either labelled with the server =macbook-2012= or is an unlabelled
-    local session. None of them is from m4 or home-pc.
-  - =GET /api/v1/sessions/{id}= for the id of a live m4 session answers =404=.
+  - =GET /api/v1/sessions= on a local daemon connected to a hub lists only
+    sessions labelled with the hub's catalog name and unlabelled local
+    sessions. Sessions known to run on other connected hosts are missing.
+  - =GET /api/v1/sessions/{id}= for a live session on another host answers
+    =404=.
   - The daemon's log shows it pushes its own sessions up to the hub
     (=upstream_session_registered=), but nothing shows it pulling other
     hosts' sessions down.
-  - m1-mini's own sessions have no =workspace.host=.
-  - 17 =macbook-2012= sessions have shown =running= since 2026-11-18.
+  - The daemon's own sessions have no =workspace.host=.
+  - Some of the hub's sessions stay listed as =running= for many days.
 
 * Expected
 
-  The local daemon is a front-end's default server. The operator expects it
-  to be "properly federeted. If it isn't, I would consider this a bug"
-  (OPERATOR DIRECTION, 2026-11-27, Note 373).
-
-  Every session on any host reaches m1-mini's daemon live through the hub,
-  whether it was a direct launch or a hub task. It appears in
+  The local daemon is a front-end's default server, so it is properly
+  federated: every session on any connected host reaches it live through the
+  hub, whether it was a direct launch or a hub task. The session appears in
   =GET /api/v1/sessions= and on =GET /api/v1/session-lifecycle/events=, with
   its =originFrontEnd= and the host it runs on. =GET /api/v1/sessions/{id}=
   answers for it, and its status follows the hub's (FES-AREQ9, FES-AREQ10).
+  A default server that is not federated is a bug (AD-AREQ1).
 
 * Evidence
 
-  - Observed by ctf-mac on m1-mini, 2026-11-27, and relayed by the ctf-proto
-    manager as Note 377. Counts are from =GET /api/v1/sessions= on
-    =127.0.0.1:3001=.
-  - The code path today:
-    - the daemon follows each =[servers.<name>]= entry's lifecycle feed into
-      its index (Federated-Remote-Daemon M2, =lifecycle_sync.rs=);
-    - its REST API merges the index into the session list (Self-Hosted-Fleet
-      M15, =append_fleet_sessions=);
-    - it registers its own sessions with the same servers (Self-Hosted-Fleet
-      M20, =direct_upstream.rs=).
+  The code path when this was recorded:
+  - the daemon follows each =[servers.<name>]= entry's lifecycle feed into
+    its index (Federated-Remote-Daemon M2, =lifecycle_sync.rs=);
+  - its REST API merges the index into the session list (Self-Hosted-Fleet
+    M15, =append_fleet_sessions=);
+  - it registers its own sessions with the same servers (Self-Hosted-Fleet
+    M20, =direct_upstream.rs=).
 
-    So the push and the pull ride the same catalog entries. A daemon that
-    pushes but lists no other host's sessions points at one of three things:
-    - the pull (its index is stale or stalled);
-    - what the hub serves to the daemon's credential (scoping);
-    - the other hosts' registrations reaching a different hub.
-  - Until 2026-11-27 the daemon's own lifecycle feed carried only local
-    sessions. The FES-M2 driver's =fleet_lifecycle_relay= (not landed yet)
-    adds the index to it. That fixes the feed, but not an index that is
-    empty or stale.
+  So the push and the pull ride the same catalog entries. A daemon that
+  pushes but lists no other host's sessions points at one of three things:
+  - the pull (its index is stale or stalled);
+  - what the hub serves to the daemon's credential (scoping);
+  - the other hosts' registrations reaching a different hub.
 
-* Hypotheses (to check, in order)
-
-  1. *The index is stale.* A resync of a hub listing about 24k sessions never
-     finishes (each page has a deadline, #674), so the index keeps an old
-     snapshot. The 17 sessions stuck at =running= since 2026-11-18, and the
-     missing newer sessions, both fit this.
-  2. *The hub scopes what it shows.* The daemon's credential for
-     =macbook-2012= sees only part of the hub's sessions, for example only
-     the org or device it belongs to.
-  3. *The other hosts push elsewhere.* m4 and home-pc register their sessions
-     with a different catalog name, URL or hub, so =macbook-2012= never has
-     them. Compare with
-     =issues/2026-11-14-hub-session-list-omits-ah-lite-sessions-running-on-some-enrolled-hosts.org=.
-  4. *The host is lost on the way down.* A direct registration does carry
-     the host (=registration_of= sends =host=, and the hub stores it as
-     =workspace.host=). But a lifecycle frame has no host field, and neither
-     does the daemon's index entry (=RemoteSessionEntry=, =FleetSession=).
-     =session_from_fleet= then fills =workspace.host= with the *catalog
-     name* (=macbook-2012=). So every fleet session reads as running on the
-     hub, and "all macbook-2012" in the counts may include sessions from
-     other hosts under the wrong host. The 404 for the live m4 id shows that
-     at least that session is really missing.
-  5. *The local host is never named.* A session launched on m1-mini is
-     stored with no =workspace.host=, so its own daemon's list cannot say
-     where it runs either.
-  6. *Fleet sessions carry no display fields.* Observed by ctf-live on
-     home-pc's daemon, 2026-11-27, and relayed by the ctf-proto manager
-     (Note 437).
-     - Of the newest 200 sessions in =GET /api/v1/sessions=, 181 carry only
-       =workspace.host= among the display fields. They have no prompt,
-       description, handle, repository or branch, and no =withheld= marker,
-       so a front-end cannot tell "withheld" from "unknown".
-     - These are the fleet sessions merged in from the daemon's index. Only
-       19 sessions, the daemon's own, carry the full set.
-     - A front-end can show those 181 only as a host and an id.
-     - Cause: the index holds only what a lifecycle frame carries (status,
-       agent, repository, times, executor, origin, and since FES-M2 the
-       host). =session_from_fleet= leaves the rest empty and marks nothing
-       withheld.
-
-* Fix (planned by the FES-M2 driver, 2026-11-27)
-
-  - *Host:* lifecycle frames, the index and fleet sessions carry the host,
-    and a session lists its real host rather than the server's catalog name
-    (FES-M2, 230c9f3cf8, landed as 6aee95d270).
-  - *The daemon's own sessions* name this machine (same commit).
-  - *Unindexed ids:* =GET /api/v1/sessions/{id}= for an id the index does
-    not list yet asks the connected servers (same commit).
-  - *Display fields (item 6):* a lifecycle frame also carries
-    - the session's short title (the first prompt's title, bounded);
-    - =description=, =handle= and =branch=;
-    - its =withheld= list.
-
-    The index keeps them, and =session_from_fleet= lists them, so a fleet
-    session shows what its server shows and says what is withheld.
-  - *A fleet session's history (item 7):*
-    - Observed by ctf-live on home-pc's daemon, 2026-11-27, and relayed as
-      Note 455. Completed session =30c21805-7db7-4b6e-96be-3fa05d1657d7= is
-      listed by =GET /api/v1/sessions=, but =/events/history= answers =404=
-      and its event stream sends one frame.
-    - It is a fleet session (=agentHarbor.server: macbook-2012=). The daemon
-      answers its =/events= from the index alone, one =status= frame per
-      change, and has no relay for =/events/history=.
-    - The REST API says a historic session's history is rebuilt from its
-      recordings, and those recordings are on the hub.
-    - Fix: on the daemon, =/events/history= of a fleet session is the
-      server's own, read over the daemon's connection, as
-      =GET /api/v1/sessions/{id}= already is.
-      Done (FES-M2 driver, 2026-11-29): =FleetUpstream::session_history_page=
-      relays the server's page with the caller's query, checked in
-      =crates/ah-rest-server/tests/fleet_lifecycle_relay.rs=.
-    - Fix: its =/events= replays the server's stream while a local surface
-      follows it, the session raised to its full stream (the elevation the
-      terminal panel already uses), instead of index-only status frames.
-      Done (FES-M2 driver, 2026-11-29), more simply than the elevation:
-      =FleetUpstream::session_events= proxies the server's own =/events=
-      with the caller's query and =Last-Event-ID=, each frame with the
-      server's id; the index's status frames remain the fallback when the
-      server cannot be read.
-  - *A stale index (hypothesis 1):* waits for the operator's approval of a
-    resync that reads only active and recently changed sessions.
+  Until FES-M2 the daemon's own lifecycle feed carried only local sessions.
+  Relaying the index on that feed fixes the feed, but not an index that is
+  empty or stale.
 
 * Related
 
@@ -150,95 +64,108 @@
     and
     =issues/2026-12-10-the-tray-never-shows-the-fleet-because-the-daemon-merges-connected-servers-only-for-scope-fleet-and-no-tray-asks-for-it.org=:
     the same gap seen from the inbox and the tray.
-  - =specs/Self-Hosted-Fleet.md= SHF-AREQ6 (operator, 2026-11-18): what a
-    logged-in host reads on the hub is governed by the user's credentials,
-    not the device's (hypothesis 2).
+  - =specs/Self-Hosted-Fleet.md= SHF-AREQ6: what a logged-in host reads on
+    the hub is governed by the user's credentials, not the device's
+    (hypothesis 2).
 
-* 2026-12-18: still observed on m3, with a build that carries the FES-M2 fix
+* Hypotheses
 
-  Measured by ctf-mac for the ctf-proto manager's completion audit of
-  2026-12-18 (Note 1592), which asked for this expectation to be on record
-  against AD-AREQ1. The operator's words are in Expected above
-  (OPERATOR DIRECTION, 2026-11-27).
+  1. *The index is stale.* A resync of a hub with a very large session list
+     (about 46,000 sessions when last measured) may never finish (each page
+     has a deadline, #674), so the index keeps an old snapshot. Sessions
+     that stay =running= for days, and missing newer sessions, both fit this.
+  2. *The hub scopes what it shows.* The daemon's credential sees only part
+     of the hub's sessions.
+  3. *The other hosts push elsewhere.* They register their sessions with a
+     different catalog name, URL or hub. Compare with
+     =issues/2026-11-14-hub-session-list-omits-ah-lite-sessions-running-on-some-enrolled-hosts.org=.
+  4. *The host is lost on the way down.* A direct registration carries the
+     host (=registration_of= sends =host=, and the hub stores it as
+     =workspace.host=). But a lifecycle frame has no host field, and neither
+     does the daemon's index entry (=RemoteSessionEntry=, =FleetSession=).
+     =session_from_fleet= then fills =workspace.host= with the catalog name,
+     so every fleet session reads as running on the hub, and sessions of
+     other hosts may be listed under the hub's name. The =404= for a live
+     session on another host (Observed) shows that at least that session is
+     really missing, not only mislabelled.
+  5. *The local host is never named.* A session launched locally is stored
+     with no =workspace.host=, so its own daemon's list cannot say where it
+     runs.
+  6. *Fleet sessions carry no display fields.* Sessions merged in from the
+     index carry only =workspace.host= among the display fields: no prompt,
+     description, handle, repository or branch, and no =withheld= marker. A
+     front-end cannot tell "withheld" from "unknown", and can show such a
+     session only as a host and an id. The cause is that the index holds
+     only what a lifecycle frame carries (status, agent, repository, times,
+     executor, origin, and since FES-M2 the host).
 
-  - Host and build: m3, =ah 0.6.28-dev=, the 0.6.28 release built from
-    =ad7f46c390= (2026-12-11; the dotfiles pin =40c577b0= locks it). It
-    carries the FES-M2 commit =6aee95d270= this record's Fix names
-    (ancestry checked).
-  - m3's daemon (=127.0.0.1:55031=) has one hub in its catalog,
-    =[servers.macbook-2012]=, with =auth_mode = "api_key"=.
-  - =GET /api/v1/sessions= on that daemon, every page followed: 186
-    sessions, =total= 186, and every one has =workspace.host= =m3=. Their
-    statuses: 60 completed, 50 interrupted, 38 failed, 24 stopped and 14
-    running. No session of any other host is listed.
-  - The hub has the fleet, and that same key reads it: one page of
-    =GET /api/v1/sessions?perPage=200= on =macbook-2012= with the key in
-    m3's catalog (=Authorization: ApiKey=) answers =total= 46,367. Its newest
-    200 sessions are on nine hosts (gpu-server-001 81, xps-nixos 42, arch 22,
-    nixos-ci-bare-002 21, nixos-ci-bare-001 17, gpu-server-002 8, eli-pc 4,
-    home-pc 4, m4 1), and 194 of them carry a prompt, title or description.
-    So the gap is not what the hub holds, and not what this credential may
-    read (hypotheses 2 and 3 do not explain it on m3). The daemon does not
-    bring the hub's sessions into its own list (hypothesis 1, or a pull that
-    does not run). A full walk of the hub's pages timed out on one page
-    after 60 s, so only that first page was tallied.
-  - Through a front-end: CodeTracer's desktop window on m3, which follows
-    the local daemon by default, shows "186 Agent Harbor sessions", only
-    m3's.
-  - Every live session on m3 shows =unregistered (macbook-2012)= in
-    =ah session list= ("the daemon keeps registering it; until then those
-    servers do not know the session", =ah session show=), so this host's
-    sessions do not reach the hub either.
+* Fix
 
-  So AD-AREQ1 is still not met on m3. That is the operator's default
-  server, and the operator considers it a bug.
+  - *Host:* lifecycle frames, the index and fleet sessions carry the host,
+    and a session lists its real host rather than the server's catalog name
+    (FES-M2, landed as 6aee95d270).
+  - *The daemon's own sessions* name this machine (same commit).
+  - *Unindexed ids:* =GET /api/v1/sessions/{id}= for an id the index does
+    not list yet asks the connected servers (same commit).
+  - *Display fields (hypothesis 6):* a lifecycle frame also carries
+    - the session's short title (the first prompt's title, bounded);
+    - =description=, =handle= and =branch=;
+    - its =withheld= list.
 
-* 2026-12-19: the cause on m3 and m1-mini is macOS Local Network privacy (supersedes the 2026-12-18 conclusion for m3)
+    The index keeps them, and =session_from_fleet= lists them, so a fleet
+    session shows what its server shows and says what is withheld.
+  - *A fleet session's history:*
+    - Observed: a completed fleet session is listed by
+      =GET /api/v1/sessions=, but =/events/history= answers =404= and its
+      event stream sends one frame. The daemon answered its =/events= from
+      the index alone and had no relay for =/events/history=, whose
+      recordings are on the hub.
+    - Done (2026-11-29): =FleetUpstream::session_history_page= relays the
+      server's page with the caller's query, checked in
+      =crates/ah-rest-server/tests/fleet_lifecycle_relay.rs=.
+    - Done (2026-11-29): =FleetUpstream::session_events= proxies the
+      server's own =/events= with the caller's query and =Last-Event-ID=,
+      each frame with the server's id. The index's status frames remain the
+      fallback when the server cannot be read.
+  - *A stale index (hypothesis 1):* a resync that reads only active and
+    recently changed sessions is proposed and not yet approved.
 
-  The 2026-12-18 entry above concluded that on m3 "the daemon does not
-  bring the fleet's sessions into its list". That is what happens, but its
-  cause is not the pull: on m3 the daemon has had no connection to the
-  hub at all. Its conclusion is superseded for m3 by this entry; the entry
-  itself is kept as written. Read-only checks of the daemons' logs
-  (=~/Library/Logs/daemon.log= and its rotations), made at the ctf-proto
-  manager's request (Notes 1615 and 1616); no daemon was restarted.
+* 2026-12-18: still observed on macOS, with a build that carries the FES-M2 fix
 
-  - *m3*, daemon started 2026-12-16T05:54:22Z (ah 0.6.28, =ad7f46c390=):
-    - six seconds after start:
-      #+begin_example
-      2026-12-16T05:54:28.117000Z ERROR ah_server::server_pool: macOS refuses this daemon access to the local network, and retrying cannot end it: macOS charges a daemon's access to the process that started it, a daemon handed over from an SSH session loses it when that session ends, and a background daemon cannot ask for it. Run the hand-over again (`ah server activate-installed-version`; `home-switch` on a Home Manager host) from a terminal window in the Mac's GUI session (specs/Live-Upgrades.md, "macOS Local Network access") event="upstream_server_local_network_refused" server=macbook-2012
-      #+end_example
-    - then 351 "upstream server still offline ... probably refused by macOS
-      Local Network privacy" warnings, the latest at 2026-12-18T22:50:18Z
-      with =failures=7715 outage_ms=219720728 failure=AllAddressesRefused=;
-    - no =ah_server::lifecycle_sync= line in the whole run: no resync was
-      started, resumed or finished. "listing sessions timed out" occurs
-      nowhere in the retained log (from 2026-12-04).
-    - The previous run (from 2026-12-10T12:52:26Z) was refused the same
-      way (747 refusal lines). The last completed resync on m3 is
-      2026-12-08T22:00:54Z (=sessions=42960=, after 11 "resuming the
-      session-list resync" lines).
-    - Processes started from an SSH shell on m3 reach the hub normally
-      (=GET /api/v1/sessions= answered =total= 46,367 on 2026-12-18), so
-      the network and the hub are fine; only the daemon's process is
-      refused. This also explains its sessions showing "unregistered
-      (macbook-2012)".
-  - *m1-mini*, daemon started 2026-12-16T00:13:02Z:
-    - a completed resync at 2026-12-16T06:29:46Z (=sessions=45929=);
-    - the same ERROR at 2026-12-16T18:51:07Z, about 18.6 h into the run,
-      which matches the error's own account (a daemon handed over from an
-      SSH session loses access when that session ends);
-    - since then no reconnection and no resync, only seven
-      "health probe timed out after 10000 ms" reconnect failures (the
-      latest 2026-12-18T21:14:00Z).
-    - An earlier occurrence of the same pair: the ERROR at
-      2026-12-13T14:46:11Z, then a completed resync at 19:40:09Z the same
-      day (=sessions=45777=).
+  With 0.6.28, which carries 6aee95d270, a local daemon connected to a hub
+  still lists only its own host's sessions, while the hub itself lists
+  sessions of several hosts. The gap is therefore not in what the hub holds.
+  The same credential, used from a shell on that host, reads the hub's
+  sessions of several hosts, so neither scoping (hypothesis 2) nor
+  registrations reaching another hub (hypothesis 3) explains it there.
+  The daemon's live sessions show as =unregistered= in =ah session list=, so
+  they do not reach the hub either. AD-AREQ1 is not met. A full walk of the
+  hub's pages from that shell timed out on one page after 60 s, so only the
+  first page was tallied.
 
-  The remedy the daemon names is to run the hand-over again from a
-  terminal window in the Mac's GUI session. It restarts the shared daemon
-  under every session running on it, so it is for each host's owner to
-  schedule. On these two hosts the federation gap the operator called a bug
-  is this access loss, which recurs whenever a daemon is handed over from
-  SSH, not a resync that times out. Whether the resync also times out on a
-  host whose daemon does reach the hub is not shown by these logs.
+* 2026-12-19: the cause on macOS is Local Network privacy
+
+  The daemon had no working connection to the hub: on one host it never had
+  one in the whole run, on another it lost the one it had about 18 hours in,
+  after a completed resync. macOS charges a daemon's
+  local network access to the process that started it. A daemon handed over
+  from an SSH session loses that access when the session ends, and a
+  background daemon cannot ask for it.
+
+  - The daemon logs =upstream_server_local_network_refused=, either shortly
+    after start or some hours into the run, and then only failed
+    reconnections. The error says retrying cannot end it.
+  - It neither starts nor finishes a resync after that. No "listing
+    sessions timed out" line appears in the retained logs.
+  - Processes started from a shell on the same host reach the hub, so only
+    the daemon's process is refused.
+
+  The remedy the daemon names is to run the hand-over again
+  (=ah server activate-installed-version=) from a terminal window in the
+  Mac's GUI session (specs/Live-Upgrades.md, "macOS Local Network access").
+  It restarts the daemon under every session running on it. The gap
+  returns whenever a daemon is handed over from SSH.
+
+  While a daemon kept its connection, its log shows resyncs that completed.
+  Whether the resync can also fail to finish on a host whose daemon does
+  reach the hub is not known (hypothesis 1).

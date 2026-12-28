@@ -622,6 +622,16 @@ Agent Harbor session recordings (`events.ahr`, `recording.ahr`, `<session_id>.ah
      - If `magic == "AHRE"`, verifies `version == 1` and opens the inner `AV\x01` ciphertext with `K_ahr_dek` and `aad = "AH/chat-history/ahr-v1|{session_id}"`, returning the original `AHRC` Brotli block stream.
      - If `magic == "AHRC"` (or an empty stream), transparently returns the bytes as-is so legacy unencrypted `.ahr` recordings continue to replay without migration friction.
 
+☐ **Sealed as it is written (`AHRE` version 2).** The steps above seal a finished stream. In version 2 the recorder seals each `AHRC` block as a segment of its own before it writes it, so the file never holds a plain block:
+
+- The header carries the magic, the version `2`, a random 128-bit file id and a random 256-bit data key made for this one file, wrapped by `K_ahr_dek`, or by the history's recipient key where the recorder can't hold a key that opens it ([Lockable history key](#lockable-history-key)), with the session and the file id as the wrapping's associated data.
+- Each segment is a length and an `AV\x01` blob (XChaCha20-Poly1305) with its own random 192-bit nonce, never derived from the index. Its associated data is `AH/chat-history/ahr-v2`, the session, the file id, the segment's index and whether it is the last one.
+- A reader takes segments in order for as long as they authenticate, and stops at the first that doesn't. When the last segment it accepted isn't marked as the last one, it reports the recording as incomplete: after a crash that authenticated prefix is the content. Bytes after a segment marked as the last one are an error, and an incomplete recording is never shown as complete.
+- After a crash, a recorder that can open the file's data key first cuts the file back to the authenticated prefix. One that can't starts a new file.
+- Readers of version 1 and of plain `AHRC` files stay.
+
+A test cuts a sealed recording in the middle of a segment and checks that the reader returns the authenticated prefix and reports it as incomplete, and that swapped, repeated or dropped segments and a segment from another file are refused. _Design choice, 2026-12-27._
+
 ### 3.3 SQLite Relational Schema (Unified Coding + Chat Store)
 
 All tables live in the local SQLite database (`ah-local-db`), using non-sensitive routing columns (`session_kind`, `provider`, `profile_name`, `account_email`, `origin_kind`, `task_id`) for fast filtering while keeping all titles, prompts, responses, and turn metadata inside `zstd`+AEAD blobs:
@@ -1891,11 +1901,11 @@ inside the index, before the candidate cap, on both backends.
   fails at connect time.
 - **The page cache of `history.sqlite`.** Each history connection sets `PRAGMA cache_size` right after `PRAGMA key`, from the `history` pool's size in the hub option `sqlitePageCache`. Its hits, misses and bytes in use are exported as the `history` pool's ([State-Persistence.md § Concurrency and Locking](State-Persistence.md#concurrency-and-locking)). A miss decrypts the page again (HMAC-SHA512 and AES), so the cache, not the disk, bounds the cost of reading a large history. With a cache configured, the history pool keeps at least one connection and no idle timeout closes it.
 - Migration: existing chat rows are decrypted with the current key hierarchy
-  and copied into `history.sqlite`. **Proposed (for operator approval; changes
-  this requirement, which said the old tables are then dropped and
-  `VACUUM`ed):** the old tables are left in `daemon.sqlite` and the completed
-  copy is recorded in a marker. Dropping them and reclaiming the space is an
-  explicit offline step (see "The migration never blocks the server" below).
+  and copied into `history.sqlite`. The old tables are left in `daemon.sqlite`
+  and the completed copy is recorded in a marker. Dropping them and reclaiming
+  the space is an explicit offline step (see "The migration never blocks the
+  server" below), and `ah chat-history status` reminds the user of it (see
+  "The reminder that the legacy tables remain" below).
 - **The seam SDS3 replaces (since SDS8).** Agents and the CLI read history
   only through `ah_local_db::history::HistoryStore` (the conversation model of
   [Sensitive-Data-Sources.md § History conversation model and delivery as implemented (SDS8)](Sensitive-Data-Sources.md#history-conversation-model-and-delivery-as-implemented-sds8)).
@@ -2808,8 +2818,7 @@ list`, `search`, `show` and `status` (its record counts, storage totals
     layer and the `-wal` copied, the `-shm` left for the backup's first
     opener to rebuild, so the copy drops none of the daemon's own locks;
     see SDS3, "An opener without the key fails clearly"), and copies
-    (idempotent, one record per transaction). **Proposed (for operator approval; replaces "drops the
-    legacy history tables and vacuums only after a completed copy"):** it
+    (idempotent, one record per transaction). It
     does not drop the legacy tables or `VACUUM`; it records the completed
     copy in `<history.sqlite>.sds3-migrated`, and an open that finds the
     marker (and `history.sqlite`) does not copy again. Rows a process
@@ -2841,6 +2850,23 @@ list`, `search`, `show` and `status` (its record counts, storage totals
        and `ah server maintenance vacuum --db-path <daemon.sqlite> --server-is-stopped` do, on
        a stopped server; `vacuum` sets `PRAGMA temp_store = FILE` first
        (point `SQLITE_TMPDIR` at a disk with room for the database).
+    5. `drop-legacy-history` drops the legacy history tables only when their content is safe in
+       `history.sqlite`. While a legacy session is missing there, or is newer in the legacy tables
+       than its copy (by its update time), the command refuses, changes nothing and prints how many
+       such sessions there are. Adapter conversations count as sessions here (a detail added
+       here). `ah server maintenance copy-legacy-history --db-path <daemon.sqlite> --server-is-stopped`
+       copies them. Both commands need the history key. The check does not cover the
+       retired blind-index tables of SDS30, which nothing reads any more (a detail added here). Where a
+       release can still ship it, an older binary is also kept from writing to the legacy tables
+       once the completion marker exists. _Design choice, 2026-12-27._ ☐ Not yet built: today the command looks only
+       at the marker.
+  - **The reminder that the legacy tables remain.** When the completion
+    marker exists and a legacy history table in `daemon.sqlite` still holds
+    rows, `ah chat-history status` says that the old copy of the history is
+    still in `daemon.sqlite` and names the two offline commands above, in the
+    order to run them: `drop-legacy-history`, then `vacuum`. It prints nothing
+    about them before the copy is complete or once the tables are empty or
+    gone. The check only reads; `status` never drops a table.
   - **The CLI becomes a history-key holder.** `ah chat-history` installs
     the foreign-database helper and declares isolation before it opens the
     store, as the daemon does, so its cookie checks run in `ah foreign-helper`.

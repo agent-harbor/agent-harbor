@@ -1,0 +1,41 @@
+#+TITLE: GNU screen drops a typed line of more than about 750 bytes, so a long pane command never runs
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-24
+  :observed_in: agent-harbor @ 884200ca67, GNU screen 5.0.1 on Linux
+  :area: crates/ah-mux/src/screen.rs (=split_pane=, =run_command=, =send_text=)
+  :kind: defect
+  :severity: medium
+  :source: measured while fixing =2026-12-24-a-pane-command-breaks-when-a-value-or-directory-contains-a-space-or-a-quote-so-no-workspace-tool-runs-in-a-wezterm-split=
+  :END:
+
+* Observed
+  The GNU screen backend types a pane's command into the pane's shell: =screen -X stuff <line>=
+  (=screen.rs:539= for a split, =:574= for =run_command=, =:600= for =send_text=). screen drops a
+  long line as a whole, prints nothing and exits with status 0, so the backend reports success
+  while nothing runs.
+
+  Measured with a detached session of GNU screen 5.0.1 that runs =/bin/sh=. The typed line was
+  =echo <n times x> > <file>=, about 35 bytes longer than =n=:
+
+  | n                          | the file         |
+  |----------------------------+------------------|
+  | 200, 400, 600, 700         | was written      |
+  | 760, 800, 1000, 1500, 2000 | was not written  |
+
+  =split_pane= types its command as =bash -lc '<cd and command>'=, so the command's own limit is
+  lower, by the directory's length too. A workspace tool's command line can be longer than that.
+
+* Expected
+  The command runs whatever its length, or the call fails.
+
+* Fix direction
+  A window can be created with its command as arguments (=screen -X screen <program> <args>=), as
+  =open_window= does with =init_command=, so nothing has to be typed for a split. Check that such
+  arguments have no similar limit. =run_command= and =send_text= can type a long line in parts.
+
+* Tests
+  A split, =run_command= and =send_text= with a line of 2000 bytes on a real GNU screen with a
+  private =SCREENDIR=.

@@ -2,7 +2,7 @@
 
 ## WebUI — Product Requirements and UI Specification
 
-<!-- cspell:words underutilization PLCS cardless lightbox Autoplay -->
+<!-- cspell:words underutilization PLCS cardless lightbox Autoplay Unpair -->
 
 ### Product Summary
 
@@ -3247,6 +3247,9 @@ when the request came over HTTPS; nginx on 443 is coming
 - _The client address._ The password throttle and the sign-in log
   (WSIGN-REQ6) key on that client address, so browsers behind one proxy do
   not share a throttle bucket, and a client cannot choose its bucket.
+  _Approved 2026-12-27 by ZK (tui answer):_ it is also the "source address" by
+  which the pairings that wait on a hub are limited
+  ([Voice-Apps.md](Voice-Apps.md#pairing-and-signed-requests)).
 - The proxy configuration this expects is nginx's
   `proxy_set_header X-Forwarded-Proto $scheme;` and
   `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`
@@ -3816,6 +3819,23 @@ _Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 4).
     microphone or a ring already answered elsewhere leaves the ring as it was,
     and the page says which.
 
+  ☐ _Proposed (2026-12-24, pending approval):_ the page is opened to answer by
+  a mark the app itself sets, never by the URL. A URL is something anyone can
+  send as a link, and a link must not answer a call for the user: opening
+  `/calls/{id}`, with or without `?answer=1`, shows the page, which rings and
+  waits for **Answer**.
+  - From the app's notification, the mark is the history entry's state, which
+    only the app's own script can set
+    ([HTML, `history.pushState`](https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-pushstate)).
+  - From an installed web app's push (VCP-M5), the app's service worker opens
+    or focuses the page and gives it the mark by a message, which only that
+    worker can send
+    ([MDN, `Client.postMessage`](https://developer.mozilla.org/docs/Web/API/Client/postMessage)).
+  - The page clears the mark once it has acted on it, so a reload or Back
+    does not answer again.
+  - When another device answers while this answer is on its way, the page
+    says so, as for a ring answered elsewhere before the page opened.
+
   Decline, Later and Text me instead act from the notification itself, with no
   window.
 
@@ -4003,6 +4023,11 @@ page with `?display=large`. A surface in it declares `screen = "large"`
     read when **Show on…** opens. Online is as the hub reports it
     ([Voice-Channel.md → Surface capabilities](Voice-Channel.md#surface-capabilities)).
     _Approved 2026-12-12 by ZK (online surfaces)._
+    ☐ It also leaves out this browser's own other tabs: they share their surface ids over the
+    channel on which they choose the tab that plays the ring tone. Of the rest it lists each label
+    once and sends the call to the surface of that label seen most recently. Ringing, answering,
+    "Answered on…" and reload are unchanged: each tab is still a surface of its own.
+    _Approved 2026-12-27 by the principles council (q-20261223T150431-bee553)._
   - That surface opens `/calls/{id}?display=large` (WCALL-REQ7). ✓ The hub tells it
     on the ring stream, which each page subscribes to as its surface; a page that is not
     open on that surface then misses it, and **Show on…** can be chosen again.
@@ -4089,6 +4114,41 @@ them, on hover, on a drag or on a double click.
 _WCALL-REQ9, WCALL-REQ10 and WCALL-REQ8's additions: approved 2026-11-30 by ZK
 (call-surfaces q4); ux-home@agent-upgrades agreed 2026-11-30, with changes. ux-home's changes:
 approved 2026-11-30 by ZK (call-surfaces q5)._
+
+### WCALL-REQ11: Voice endpoints are paired and managed in Settings `[status:proposed]`
+
+☐ _Approved 2026-12-27 by ZK (tui answer):_ Settings → **Voice endpoints**, a tab of its own next
+to Calls, is the trusted-device screen of
+[Voice-Apps.md → Pairing and signed requests](Voice-Apps.md#pairing-and-signed-requests), step 4.
+It is shown only where the hub serves the endpoint routes (a self-hosted hub, never a hosted one).
+It has a button and two lists:
+
+- **Add a device** shows the hub link a device needs before it pairs
+  ([Voice-Apps.md → Pairing and signed requests](Voice-Apps.md#pairing-and-signed-requests), "The
+  hub's certificate"; `GET /api/v1/voice/endpoints/hub-link`), as text to copy: one link per address
+  the hub's certificate names, and the person picks the one the device can reach. With one address
+  there is no choice. With none, it says that the hub needs https first.
+
+- **Waiting to pair.** Each pairing the hub has waiting
+  (`GET /api/v1/voice/endpoints/pairings`), with its device name, what its surface has (screen,
+  microphone, speaker) and the minutes left before it expires. The list is read again every 5 s
+  while the tab is open, so a device that has just asked appears without a reload. Each row has a
+  field for the **6-digit code** the device shows or reads out, a **room** field that suggests the
+  rooms already used, **Pair**, and **Cancel** (`DELETE …/pairings/{pairingId}`). The screen never
+  shows a code: the hub does not return one, and the person reads it from the device.
+  - A matching code pairs the device (`POST …/pairings/{pairingId}/confirm`); it leaves the first
+    list and appears in the second.
+  - A wrong code says so and that three wrong codes cancel the pairing; the third says the pairing
+    was cancelled and that the device must ask again.
+  - A pairing that expired or was cancelled meanwhile says that the device must ask again, and
+    leaves the list.
+- **Paired endpoints.** The registry (`GET /api/v1/voice/endpoints`): device name, room, surface,
+  when it was paired and when it was last seen. The room can be changed in place
+  (`PATCH …/endpoints/{endpointId}`). **Unpair** (`DELETE …/endpoints/{endpointId}`) asks first,
+  since the device stops working at once and must be paired again to come back.
+
+Every control works by keyboard (WCALL-REQ10). An empty first list says to give the device the link
+from **Add a device**, then to start pairing on it.
 
 ### Real-Time Behavior
 

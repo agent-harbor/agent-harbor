@@ -557,14 +557,15 @@ ah agent areq show <ID>
 ```
 
 - `propose` writes the card into the governing spec file (`FM-REQ41`): on
-  `--branch` (default: the repository's agentic mainline; any other branch must
-  be an active branch), with the next free number of its namespace, an
+  `--branch` (default: the repository's agentic mainline, when a practice or the
+  branch roles name it, else the flag is required; any other branch must be an
+  active branch), with the next free number of its namespace, an
   `Origin:` line naming the calling conversation and `--origin` (the
   operator's words), and the status the approval policy allows (`FM-REQ50`):
   `--status approved` is refused under `manual` and is written
   `[status:approved by policy:<value>] [origin:agent]
 [approved-by:policy:<value>]`. It commits and pushes the edit the way the
-  branch takes spec edits (the landing queue, or a pull request to `latest`),
+  branch takes spec edits (the landing queue, or a pull request into it),
   appends a journal entry naming the policy, and prints the id. The requirement is in
   the ledger once the edit is pushed.
 - `track` appends a journal entry naming the requirement and the milestones or

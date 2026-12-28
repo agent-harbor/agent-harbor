@@ -149,7 +149,9 @@ removed at teardown. The record's form names the agent's step
    rule 1) that the agent is told to read instructions from
    (`private_site`). An import resolves relative to the file that holds it,
    hence the absolute path. A file the agent does not follow an import to,
-   such as one outside its working directories, is copied instead (step 3).
+   such as one outside its start directory (naming that file's directory
+   with `--add-dir` does not make Claude Code follow it), is copied instead
+   (step 3).
 3. **Copy**: the text of each `AGENTS.md` the agent does not read, root
    first, each headed by an HTML comment naming its absolute path, in an
    instruction file private to this session. A copy is taken at launch: an
@@ -259,7 +261,7 @@ agent version, or behaviour that changed, fails it until it is re-measured
 and the record amended.
 
 Agent Harbor delivers an `AGENTS.md` only when it is a regular file inside
-the repository (SEC-1056): the file is not a symbolic link, no directory
+the repository: the file is not a symbolic link, no directory
 between the repository root and the file is one, its path takes no `..`
 step, and its canonical path is under the repository root's. When Agent
 Harbor reads one (a copy or the last resort), it opens the file without

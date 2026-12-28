@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * `/calls/{id}` (WCALL-AREQ7) over the stand-ins, no network: ringing here,
- * answered in this tab, held on another device, and ended.
+ * answered in this tab, held on another device, and ended; and opened from a
+ * ring's system notification (marked to answer, WCALL-AREQ3), which answers.
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
@@ -30,11 +31,13 @@ const page = (
   id: string,
   options: Parameters<typeof createStandInCallPageServices>[0] = {},
   display?: string,
+  answerOnOpen = false,
 ) => (
   <CallPageView
     vm={createCallPageVM(createStandInCallPageServices(options), {
       id: () => id,
       display: () => display,
+      answerOnOpen: () => answerOnOpen,
     })}
   />
 );
@@ -61,3 +64,27 @@ export const OnAnotherDevice: Story = {
 
 /** After the call: its record. */
 export const Ended: Story = { render: () => page('urgent-answered') };
+
+/**
+ * Opened from the ring's notification with the microphone blocked: the page
+ * asked for it at once, so the ring stays, with the blocked notice.
+ */
+export const FromNotificationMicrophoneBlocked: Story = {
+  render: () =>
+    page(
+      STORY_URGENT_RING.ringId,
+      { rings: [STORY_URGENT_RING], microphone: 'denied' },
+      undefined,
+      true,
+    ),
+};
+
+/** Opened from the notification after another device answered: the page says so. */
+export const FromNotificationAnsweredElsewhere: Story = {
+  render: () => {
+    const { endedAt: _ended, ...live } = STORY_CALL_RECORDS.find(
+      r => r.recordId === 'urgent-answered',
+    )!;
+    return page('urgent-answered', { records: () => [live as VoiceCallRecord] }, undefined, true);
+  },
+};

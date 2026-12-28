@@ -20,6 +20,13 @@ android {
         versionName = "0.1.0"
     }
 
+    // The licences of the third-party code the app ships (THIRD-PARTY.md), in the APK's assets.
+    sourceSets {
+        getByName("main") {
+            assets.srcDir(rootProject.file("third-party-licences"))
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

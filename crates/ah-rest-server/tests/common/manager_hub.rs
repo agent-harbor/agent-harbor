@@ -197,6 +197,9 @@ pub struct HubSpec {
     /// it, and without one writes them to `.ah/` in the working directory,
     /// which for a test is the crate's source tree.
     pub recordings: bool,
+    /// Resolve a caller's role as production does. Without it the harness
+    /// resolves every caller as an owner, so a refusal by role is not seen.
+    pub resolved_roles: bool,
 }
 
 impl HubSpec {
@@ -209,6 +212,7 @@ impl HubSpec {
             database: None,
             single_user_jwt: false,
             recordings: false,
+            resolved_roles: false,
         }
     }
 }
@@ -295,6 +299,9 @@ impl Hub {
         let controller = Arc::new(TestTaskController::new());
         let server_config = config.clone();
         let harness = match spec.database {
+            database if spec.resolved_roles => {
+                RestHarness::start_with_resolved_roles(controller, config, database).await
+            }
             Some(database) => {
                 RestHarness::start_with_config_and_database(controller, config, database).await
             }

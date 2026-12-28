@@ -49,7 +49,7 @@
   below it, or fall back to window titles when =set-option -p= is refused.
 
 * Related
-  - =issues/2026-12-10-tmux-md-workspace-tool-script-uses-remain-on-exit-failed-and-ah-id-tool-window-names-that-the-adapter-does-not.org= (the 3.4 =remain-on-exit failed= note)
+  - =specs/Terminal-Multiplexers/tmux.md= § Opening a Workspace Tool, whose commands need the same pane options
 
 * Confirmation
   Not yet confirmed.

@@ -2038,6 +2038,7 @@ command fails with `origin_unreachable`.
 ah session share <SESSION_ID> [--mode view|suggest|drive] [--scope anyone-with-link|signed-in|org-members] [--ttl <DURATION>] [--copy] [--yes] [--remote-server <URL>]
 ah session share list <SESSION_ID> [--remote-server <URL>]
 ah session share revoke <SESSION_ID> (--link <LINK_ID> | --all) [--remote-server <URL>]
+ah session share set-scope <SESSION_ID> --link <LINK_ID> --scope <SCOPE> [--yes] [--remote-server <URL>]   # planned
 ```
 
 `ah session share` mints (or reuses) a share for a session and prints its
@@ -2051,6 +2052,10 @@ policy — a scope broader than `sharing.max-scope` is refused with an audited e
 the permalink on the clipboard when one is available. Minting an `anyone-with-link`
 share requires `--yes` (or an interactive confirmation), matching the WebUI's
 first-time per-scope confirmation.
+
+☐ `set-scope` changes who can open a live link and keeps its permalink. Widening to
+`anyone-with-link` needs `--yes` (or an interactive confirmation) every time
+([Session Sharing](../Session-Sharing.md#hosted-storage-and-resolution)).
 
 The permalink origin is resolved from the server's `service-base-url` /
 `sharing.share-base-url`, so a self-hosted server prints links under its own domain.
@@ -2857,17 +2862,17 @@ OPTIONS
   --json            Machine-readable output
 ```
 
-| Field               | Derived from                                                                                                                                                                                |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `goal`              | The session's description, else the first line of its task prompt                                                                                                                           |
-| `plan`, `milestone` | The plan the task runs (`ah implement`), its `:current_milestone:`, that milestone's status and deliverables done/total                                                                     |
-| `state`             | Lifecycle (`running`, `awaiting_input`, `ended`, …) with the time it entered it, and the run's phase when it has one                                                                        |
-| `waiting_on`        | `operator` (an open inbox item), `reviewer`, `sub-session`, `placement` (an unmet requirement), `account` (a limit wait-out), or none                                                       |
-| `questions`         | Every open inbox item of the session: kind, prompt, options, age, whether a draft exists                                                                                                    |
-| `blockers`          | Concluded halts, an unmet placement requirement, an account wait-out, a `blocked` report with its `waiting_on`                                                                              |
-| `last_landed`       | The newest commit of the session reachable from a tracked branch ([Workspace Feed](../Workspace-Feed.md)), with its subject and time; and the count of the session's commits not yet landed |
-| `summary`           | The plan's `:executive_summary:`, else the session's stored summary, with its age                                                                                                           |
-| `manager`           | The campaign manager that launched or owns it                                                                                                                                               |
+| Field               | Derived from                                                                                                                                                                                                         |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `goal`              | The session's description, else the first line of its task prompt                                                                                                                                                    |
+| `plan`, `milestone` | The plan the task runs (`ah implement`), its `:current_milestone:`, that milestone's status and deliverables done/total                                                                                              |
+| `state`             | Lifecycle (`running`, `awaiting_input`, `ended`, …) with the time it entered it, and the run's phase when it has one                                                                                                 |
+| `waiting_on`        | `operator` (an open inbox item), `reviewer`, `sub-session`, `placement` (an unmet requirement), `account` (a limit wait-out), or none                                                                                |
+| `questions`         | Every open inbox item of the session: kind, prompt, options, age, whether a draft exists                                                                                                                             |
+| `blockers`          | Concluded halts, an unmet placement requirement, an account wait-out, a `blocked` report with its `waiting_on`                                                                                                       |
+| `last_landed`       | The newest commit of the session reachable from its [landing branch](../Enabled-Practices.md#finding-a-repositorys-landing-branch), with its subject and time; and the count of the session's commits not yet landed |
+| `summary`           | The plan's `:executive_summary:`, else the session's stored summary, with its age                                                                                                                                    |
+| `manager`           | The campaign manager that launched or owns it                                                                                                                                                                        |
 
 A session's **stored summary** is a one-line status for sessions without a plan,
 written with `ah session summary <SESSION_ID> --set <TEXT>` by the session itself
@@ -2903,10 +2908,30 @@ agent-written sections of `ah session report`.
   --base                 Diff from the commit the session started from to its
                          current state, committed and uncommitted
   --landed               Only the changes of the session's commits that are
-                         reachable from a tracked branch
+                         reachable from the landing branch
   --commits              List the session's commits instead of a diff, each
                          marked landed, pushed or local
 ```
+
+The **landing branch** is looked up per repository of the session's workspace, by
+the one rule in [Enabled Practices → Finding a repository's landing
+branch](../Enabled-Practices.md#finding-a-repositorys-landing-branch), starting
+from the milestones file the session's task runs. The output prints the
+`landing branch:` line of that rule once per repository, and `--json` carries it
+as `landingBranch` with `name` and `source` (`milestone`, `practice`, `roles`,
+`default`, or both `null` when unknown) and `missing: true` when the repository
+does not have the branch.
+
+The first row that holds gives a commit its mark:
+
+| Mark     | The commit is                                                                   |
+| -------- | ------------------------------------------------------------------------------- |
+| `landed` | reachable from the landing branch                                               |
+| `pushed` | on the server (some `refs/remotes/*` ref reaches it), not in the landing branch |
+| `local`  | only here                                                                       |
+
+Reachability is read from the refs as the repository last fetched them; nothing
+is fetched to answer.
 
 #### ah session list (additions)
 

@@ -8,8 +8,8 @@ Detailed reference for Agent Harbor: capabilities, supported agents and terminal
 
 Every agent runs in an isolated environment:
 
-- **Read-only baseline** — Host filesystem is protected
-- **Copy-on-write overlay** — Changes are captured, never written to your actual files
+- **Write protection** — On Linux, `static` mode refuses writes outside the workspace; the default `dynamic` mode allows them wherever your account may write
+- **Copy-on-write workspaces** — In a branch, changes to your project are captured and not written to your checkout
 - **Sensitive areas shielded** — Credentials directories blocked by default
 - **Network isolation** — Egress disabled by default, opt-in when needed
 

@@ -534,6 +534,17 @@ than RSA).
     deprovision ([Enterprise-Control-Plane.md §2.1](../platform/specs/Enterprise-Control-Plane.md));
     the next admin's client removes them from the signed membership and runs
     Remove member below.
+    ☐ Until the rotation has run, the sync server refuses every new
+    version of the team's objects, and reads continue. A refresher keeps its new
+    credential on its own device and writes it after the rotation. When no team
+    admin's client has rotated the key within 24 hours, the organization's owners
+    are prompted. An owner whom the signed
+    membership names as a team admin can sign the removal and rotate. A team is
+    asked to name a second admin when it is created and whenever only one is left.
+    When no team admin remains, nobody can sign a new membership: writes stay
+    refused, the vault flags the team's credentials for upstream rotation, and the
+    team makes a new vault and enters its secrets again.
+    _Design choice, 2026-12-28._
 - **Add member.** An existing member's client fetches the new member's public key
   and wraps the Team Key to it. No ciphertext is re-encrypted.
 - **Remove member.** The hard case. Stopping future wraps is trivial, but the

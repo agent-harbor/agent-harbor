@@ -1353,28 +1353,19 @@ fn account_choice_cli_args(session: &Session) -> anyhow::Result<Vec<String>> {
 /// agent's. The `--resume S` is rendered from the recovery capability
 /// registry ([`manager_feed_resume_selection`]).
 ///
-/// `launched_by_manager` is whether the execution contract the session
-/// launches under was admitted for the launch caller `manager`. This is the
+/// `launched_by_manager` is whether the session is a Manager session
+/// ([`crate::admission::manager_session_contract`]). This is the
 /// check that holds whatever route stored the setting: task creation refuses
 /// it from other callers (`handlers::tasks::validate_manager_feed`), but a
-/// session created without a contract (`POST /api/v1/sessions`) or one whose
-/// agent was copied from another session's (an SDK sub-session) would
-/// otherwise start, resume or fork the Manager's conversation by its id.
+/// session created by `POST /api/v1/sessions` outside the Manager's task would
+/// otherwise start, resume or fork the Manager's conversation by its id. In
+/// the Manager's task the setting is taken off such a session instead
+/// ([`ignore_manager_settings`]), with the same effect on the conversation.
 ///
 /// So the setting on any other launch, on an agent other than Claude Code, a
 /// stored setting that does not parse, or one on a session that also resumes
 /// a branch (which ends the launcher's options itself) is an error: the agent
 /// is not started as some other conversation than the one named.
-/// Whether the execution contract a session launches under was admitted for
-/// the launch caller `manager`: the one test of "this is a Manager session"
-/// that holds whatever labels or settings the request carried.
-fn contract_is_manager_launch(contract: Option<&crate::admission::AdmittedContract>) -> bool {
-    contract.is_some_and(|contract| {
-        contract.stored.caller_kind
-            == ah_rest_api_contract::execution_profiles::LaunchCallerKind::Manager.as_str()
-    })
-}
-
 fn manager_feed_cli_args(
     session: &Session,
     launched_by_manager: bool,
@@ -1433,6 +1424,82 @@ fn manager_feed_cli_args_in(
     // join partway through and rewrite the whole cache.
     args.push("--strict-mcp-config".to_string());
     Ok(args)
+}
+
+/// Whether `contract` was admitted for the launch caller `manager`. Asked of a
+/// task's contract only, for whether the task is the Manager's; which of its
+/// sessions are the Manager's is
+/// [`crate::admission::manager_session_contract`]'s answer.
+fn admitted_for_manager(contract: &crate::admission::AdmittedContract) -> bool {
+    contract.stored.caller_kind
+        == ah_rest_api_contract::execution_profiles::LaunchCallerKind::Manager.as_str()
+}
+
+/// Take the Manager's own launch settings
+/// ([`ah_domain_types::manager_feed_launch::MANAGER_LAUNCH_SETTINGS`]) off a
+/// session of the Manager's task that is not a Manager session. A branch, or
+/// any other session whose agent was copied from the Manager's, starts as an
+/// ordinary session. A branch is created without them; this covers the rows
+/// stored before that and an agent a request copied. Nothing reads the settings
+/// before this, so none of them reaches the agent's environment, its arguments
+/// or a server the session is handed to. A variable that may not be dropped
+/// unsaid refuses the launch, as it refuses the branch
+/// ([`ah_domain_types::manager_feed_launch::drop_manager_launch_settings`]).
+///
+/// `resumes` is the native conversation a relaunch continues. When it is one
+/// `settings.managerFeed` names, the session ran the Manager's own
+/// conversation, and without the setting the relaunch would resume it by its
+/// id as an ordinary session: that is refused, as is a relaunch whose setting
+/// cannot be read to tell. A first launch names no conversation once the
+/// setting is gone. A session outside the Manager's task keeps the settings,
+/// and [`manager_launch_options`] refuses it.
+fn ignore_manager_settings(
+    session: &mut Session,
+    context: &TaskLaunchContext,
+    resumes: Option<&str>,
+) -> anyhow::Result<()> {
+    use ah_domain_types::manager_feed_launch::{ManagerFeedLaunch, drop_manager_launch_settings};
+    if !context.joined_managers_task {
+        return Ok(());
+    }
+    if let Some(resumed) = resumes {
+        let names_it =
+            ManagerFeedLaunch::from_settings(&session.agent.settings)?.is_some_and(|feed| {
+                std::iter::once(&feed.conversation)
+                    .chain(&feed.fork_conversation)
+                    .any(|conversation| conversation.eq_ignore_ascii_case(resumed))
+            });
+        if names_it {
+            anyhow::bail!(
+                "settings.managerFeed names the conversation this session would resume, which \
+                 only the Manager's own launches may continue"
+            );
+        }
+    }
+    drop_manager_launch_settings(&mut session.agent.settings)?;
+    Ok(())
+}
+
+/// The environment variables and the launcher arguments of
+/// [`manager_launch_options`], in that order.
+type ManagerLaunchOptions = (Vec<(String, String)>, Vec<String>);
+
+/// What the Manager's own settings add to `session`'s launch: the environment
+/// ([`manager_model_fallback_env`]) and the launcher arguments
+/// ([`manager_feed_cli_args`]). Both honour those settings on a Manager session
+/// only. A session that joined the Manager's task has none left here
+/// ([`ignore_manager_settings`]); any other session that carries one is
+/// refused.
+fn manager_launch_options(
+    session: &Session,
+    context: &TaskLaunchContext,
+    resumes_branch: bool,
+) -> anyhow::Result<ManagerLaunchOptions> {
+    let launched_by_manager = context.manager.is_some();
+    Ok((
+        manager_model_fallback_env(session, launched_by_manager)?,
+        manager_feed_cli_args(session, launched_by_manager, resumes_branch)?,
+    ))
 }
 
 /// Put `manager` into the agent environment of a session the Manager host
@@ -3250,8 +3317,8 @@ impl TaskExecutor {
     }
 
     /// The environment [`Self::push_manager_credential_env`] gives session
-    /// `session_id` of `org_id`, read from the session's stored execution
-    /// contract as a launch reads it: a test's window onto what a launch
+    /// `session_id` of `org_id`, read from the session's stored Manager
+    /// record as a launch reads it: a test's window onto what a launch
     /// would hand the agent.
     #[cfg(feature = "test-support")]
     pub async fn manager_credential_env_for_test(
@@ -3270,17 +3337,34 @@ impl TaskExecutor {
             crate::admission::contract_for_launch(&self.db, org_id, session_id, task_id.as_deref())
                 .await
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let manager = crate::admission::manager_session_contract(
+            &self.db,
+            self.deployment_mode(),
+            org_id,
+            session_id,
+            task_id.as_deref(),
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let launch_context = TaskLaunchContext {
+            plan: None,
+            task_workspace: None,
+            contract,
+            manager,
+            joined_managers_task: false,
+        };
         let mut env = Vec::new();
-        self.push_manager_credential_env(&mut env, session_id, org_id, contract.as_ref())
+        self.push_manager_credential_env(&mut env, session_id, org_id, &launch_context)
             .await;
         Ok(env)
     }
 
     /// FM23 (B38): the Manager session's credentials for the ordinary CLI,
     /// `AH_JWT` and `AH_API_BASE_URL`, appended after the session capability
-    /// environment so no override can substitute them. Only a session whose
-    /// execution contract was admitted for the launch caller `manager` gets
-    /// them; any other session's environment is left as it is. A launch that
+    /// environment so no override can substitute them. Only a Manager session
+    /// gets them ([`TaskLaunchContext::manager`]); any other session's
+    /// environment is left as it is, whatever contract it launches under. A
+    /// launch that
     /// cannot be given them (no URL a session reaches the server by, no
     /// signing key, no installer) goes without and logs why; the credential
     /// itself is never logged. The credential lives as long as the session's
@@ -3294,7 +3378,7 @@ impl TaskExecutor {
         env_vars: &mut Vec<(String, String)>,
         session_id: &str,
         org_id: &str,
-        contract: Option<&crate::admission::AdmittedContract>,
+        launch_context: &TaskLaunchContext,
     ) {
         let Some(credentials) = self
             .session_capabilities
@@ -3303,16 +3387,16 @@ impl TaskExecutor {
         else {
             return;
         };
-        if !contract_is_manager_launch(contract) {
+        let Some(manager) = launch_context.manager.as_ref() else {
             return;
-        }
+        };
         // Whatever the operator's overrides or the launch plan put under these
         // names is not the Manager's credential.
         env_vars.retain(|(key, _)| {
             key != crate::manager_consent::MANAGER_JWT_ENV
                 && key != crate::manager_consent::API_BASE_URL_ENV
         });
-        let principal = contract.and_then(|contract| contract.stored.principal.as_deref());
+        let principal = manager.stored.principal.as_deref();
         // The installer stored with the session is read through the database
         // admission writes with (the request login on a hosted server).
         match credentials
@@ -3869,6 +3953,34 @@ impl TaskExecutor {
     ) -> Self {
         self.contract_preparer = Some(Arc::new(preparer));
         self
+    }
+
+    /// The server's deployment mode, from the configuration the Manager's
+    /// credentials are minted from. An executor without it mints none, and
+    /// then the stricter mode holds: no session is a Manager session without
+    /// its record.
+    fn deployment_mode(&self) -> crate::config::DeploymentMode {
+        self.session_capabilities
+            .as_ref()
+            .and_then(|capabilities| capabilities.manager_credentials())
+            .map_or(crate::config::DeploymentMode::MultiTenant, |credentials| {
+                credentials.deployment_mode()
+            })
+    }
+
+    /// [`Self::task_launch_context`] of a session that is about to be started,
+    /// for the first time, after a restart or to resume the native conversation
+    /// `resumes`. Every launch reads its context here, so none starts a session
+    /// that joined the Manager's task with the Manager's settings
+    /// ([`ignore_manager_settings`]), whoever stored them and when.
+    async fn context_for_launch(
+        &self,
+        session: &mut Session,
+        resumes: Option<&str>,
+    ) -> Result<TaskLaunchContext> {
+        let context = Box::pin(self.task_launch_context(session)).await?;
+        ignore_manager_settings(session, &context, resumes)?;
+        Ok(context)
     }
 
     fn admission_database(&self) -> &Database {
@@ -5170,8 +5282,13 @@ impl TaskExecutor {
         let mut session = self.session_store.get_session(session_id).await?.with_context(|| {
             format!("refusing to relaunch session {session_id}: it has no session record")
         })?;
-        let launch_context =
-            self.task_launch_context(&session.session).await.with_context(|| {
+        let launch_context = self
+            .context_for_launch(
+                &mut session.session,
+                launch_config.resume_identifier.as_deref(),
+            )
+            .await
+            .with_context(|| {
                 format!("refusing to relaunch session {session_id} other than as its task declared")
             })?;
 
@@ -5308,7 +5425,7 @@ impl TaskExecutor {
             &mut env_vars,
             session_id,
             session.session.org_id.as_deref().unwrap_or(ah_local_db::DEFAULT_TENANT_ID),
-            launch_context.contract.as_ref(),
+            &launch_context,
         )
         .await;
         // The relaunch runs in the session's own output mode: a session first
@@ -6464,6 +6581,8 @@ impl TaskExecutor {
     /// Every failure is a refusal to launch, never "no envelope": a session
     /// that should run sandboxed must not start unsandboxed because a read
     /// failed.
+    ///
+    /// A launch asks through [`Self::context_for_launch`].
     async fn task_launch_context(&self, session: &Session) -> Result<TaskLaunchContext> {
         let tenant = tenant_context_for_launch(session)?;
         let record = DbSessionStore::for_database(self.db.as_ref(), &tenant)
@@ -6511,12 +6630,39 @@ impl TaskExecutor {
             }
         }
 
+        // Asked apart from the contract above, which a session added to the
+        // Manager's task launches under without being a Manager session.
+        let manager = Box::pin(crate::admission::manager_session_contract(
+            self.admission_database(),
+            self.deployment_mode(),
+            &org_id,
+            &session.id,
+            task_id.as_deref(),
+        ))
+        .await
+        .map_err(anyhow::Error::msg)?;
+        // A session with its own contract (a sub-session's, an operation's)
+        // is asked by its task's, which is the one that names the Manager.
+        let task_contract_is_managers = match (&contract, task_id.as_deref()) {
+            (Some(own), Some(task_id)) if own.stored.session_id.is_some() => Box::pin(
+                crate::admission::contract_for_task(self.admission_database(), &org_id, task_id),
+            )
+            .await
+            .with_context(|| format!("read the execution contract of task {task_id}"))?
+            .is_some_and(|task| admitted_for_manager(&task)),
+            (Some(task), _) => admitted_for_manager(task),
+            (None, _) => false,
+        };
+        let joined_managers_task = manager.is_none() && task_contract_is_managers;
+
         let Some(task_id) = task_id else {
             return Ok(TaskLaunchContext {
                 plan: crate::sub_session_workspace::launch_plan(None, &session.task.labels)
                     .map_err(anyhow::Error::msg)?,
                 task_workspace: None,
                 contract,
+                manager,
+                joined_managers_task,
             });
         };
         let task = TaskStore::for_database(self.db.as_ref(), &tenant)
@@ -6564,6 +6710,8 @@ impl TaskExecutor {
             plan,
             task_workspace: task.and_then(|task| task.workspace_path),
             contract,
+            manager,
+            joined_managers_task,
         })
     }
 
@@ -7151,37 +7299,38 @@ impl TaskExecutor {
         // launch envelope, applied to every session of a task that declared
         // one. Read before any workspace is provisioned, so a session that
         // cannot be launched as its task declared costs nothing.
-        let launch_context = match self.task_launch_context(&internal_session.session).await {
-            Ok(context) => context,
-            Err(error) => {
-                let error = error.context(format!(
-                    "refusing to launch session {session_id} other than as its task declared"
-                ));
-                error!("{error:#}");
-                // The reason reaches the session's own record, so a caller
-                // learns why its launch was refused (a revoked grant names
-                // the grant).
-                let _ = self
-                    .session_store
-                    .add_session_event(
+        let launch_context =
+            match self.context_for_launch(&mut internal_session.session, None).await {
+                Ok(context) => context,
+                Err(error) => {
+                    let error = error.context(format!(
+                        "refusing to launch session {session_id} other than as its task declared"
+                    ));
+                    error!("{error:#}");
+                    // The reason reaches the session's own record, so a caller
+                    // learns why its launch was refused (a revoked grant names
+                    // the grant).
+                    let _ = self
+                        .session_store
+                        .add_session_event(
+                            session_id,
+                            SessionEvent::error(
+                                format!("{error:#}"),
+                                chrono::Utc::now().timestamp_millis() as u64,
+                            ),
+                        )
+                        .await;
+                    self.fail_task_start_after_workspace_error(
                         session_id,
-                        SessionEvent::error(
-                            format!("{error:#}"),
-                            chrono::Utc::now().timestamp_millis() as u64,
-                        ),
+                        &mut internal_session,
+                        &working_copy_mode_str,
+                        false,
+                        &error,
                     )
-                    .await;
-                self.fail_task_start_after_workspace_error(
-                    session_id,
-                    &mut internal_session,
-                    &working_copy_mode_str,
-                    false,
-                    &error,
-                )
-                .await?;
-                return Err(error);
-            }
-        };
+                    .await?;
+                    return Err(error);
+                }
+            };
 
         // Department SaaS Connectors M7f (decision E) and decision F3: a task
         // whose connectors declare `shield_patterns` it cannot run shielded
@@ -7670,10 +7819,13 @@ impl TaskExecutor {
         // A Manager launched from the command line: the variables of its
         // launch configuration (`manager_feed_launch_env`), before every
         // variable this launch sets itself, which therefore wins.
-        env_vars.extend(
-            manager_feed_launch_env(&internal_session.session)
-                .with_context(|| format!("refusing to launch session {session_id}"))?,
-        );
+        // Only a Manager session has them.
+        if launch_context.manager.is_some() {
+            env_vars.extend(
+                manager_feed_launch_env(&internal_session.session)
+                    .with_context(|| format!("refusing to launch session {session_id}"))?,
+            );
+        }
         // Department SaaS Connectors M7d: the task's credentialed connectors,
         // handed to the launcher, which starts the session's egress broker for
         // them and gives their servers (in the `--mcp-config` above) its proxy
@@ -7709,7 +7861,7 @@ impl TaskExecutor {
                 .org_id
                 .as_deref()
                 .unwrap_or(ah_local_db::DEFAULT_TENANT_ID),
-            launch_context.contract.as_ref(),
+            &launch_context,
         )
         .await;
         // Reporting is a resolved launch fact, even when this SDK session's
@@ -8111,19 +8263,14 @@ impl TaskExecutor {
 
         // The Manager's baseline conversation (`manager_feed_cli_args`):
         // after every other launcher argument, since it ends them with `--`.
-        let launched_by_manager = contract_is_manager_launch(launch_context.contract.as_ref());
-        env_vars.extend(
-            manager_model_fallback_env(&internal_session.session, launched_by_manager)
-                .with_context(|| format!("refusing to launch session {session_id}"))?,
-        );
-        extra_cli_args.extend(
-            manager_feed_cli_args(
-                &internal_session.session,
-                launched_by_manager,
-                branch_resume.is_some(),
-            )
-            .with_context(|| format!("refusing to launch session {session_id}"))?,
-        );
+        let (manager_env, manager_args) = manager_launch_options(
+            &internal_session.session,
+            &launch_context,
+            branch_resume.is_some(),
+        )
+        .with_context(|| format!("refusing to launch session {session_id}"))?;
+        env_vars.extend(manager_env);
+        extra_cli_args.extend(manager_args);
 
         // A session launched under its task's launch envelope gets its OWN
         // agent's credentials and no others (`envelope_launch`); no session
@@ -14248,6 +14395,15 @@ struct TaskLaunchContext {
     /// The execution contract the session launches under, re-authorized at
     /// this dispatch; `None` for a session admitted before contracts existed.
     contract: Option<crate::admission::AdmittedContract>,
+    /// The record that makes the session a Manager session; `None` for every
+    /// other session, one launching under the Manager's task's contract
+    /// included.
+    manager: Option<crate::admission::AdmittedContract>,
+    /// Whether the session belongs to the Manager's task without being a
+    /// Manager session: it joined the task later, or its launch kept no
+    /// record. The Manager's own settings are not for it
+    /// ([`ignore_manager_settings`]).
+    joined_managers_task: bool,
 }
 
 /// SDS7: the data sources a session's execution contract grants

@@ -652,6 +652,16 @@ Configuration keys are therefore split into two classes:
     managed and user files, as `[repository-fetcher]` is: a repository could
     otherwise stop the periodic merge detector watching the user's requests
     or make it pass at its floor (see [`[badges]`](#badges-section)).
+  - `agent-config.agents.cursor.managed-home` and
+    `agent-config.agents.antigravity.managed-home` ([status:proposed],
+    SAC-M17) — honoured only from the `configured` tier, as the Manager's
+    mandate is: neither an untrusted layer nor the invoking user's input
+    (the environment, the managed file, `--config`, command-line overrides)
+    can switch it on, since an agent could otherwise choose which of the
+    user's sign-ins the GUI application works under for a launch it makes.
+    `--managed-home` is the per-launch route, under its own guard. Such a
+    value is ignored and reported (see
+    [Shared Agent Configuration § An opt-in managed home](Shared-Agent-Configuration/README.md#an-opt-in-managed-home-for-the-gui-applications)).
   - `[breakage-reports] enabled`, `dry-run`, `endpoint` and `subsystems` — a
     repository may turn reporting off (or into a dry run) and remove
     subsystems, never turn it on, and its `endpoint`, which would receive the
@@ -2703,7 +2713,7 @@ timeout = "2s"      # past this, the message is kept as a draft and the user is 
 
 - `router.llm-provider`: **ENV** `AH_ROUTER_LLM_PROVIDER`. The name of an `[[llm-provider]]` entry
   (URL, `api-style` and key reference). Set: the LLM API proxy uses it as the upstream for the
-  router's one-shot launch ([One-Shot-LLM-Calls.md](One-Shot-LLM-Calls.md)); the agent still runs.
+  router's auxiliary call ([Auxiliary-LLM-Calls.md](Auxiliary-LLM-Calls.md)); the agent still runs.
   Empty: the agent uses its own provider.
 - `router.agent`: **ENV** `AH_ROUTER_AGENT`. The agent whose harness makes the call, as `--agent`
   names it.
@@ -5233,6 +5243,8 @@ Catalog keys are written in `snake_case` (`auth_mode`, `api_key`, `api_key_file`
 
 `ca_cert_file` (optional, `ca-cert-file` accepted) names a PEM file holding the CA certificate the server's HTTPS endpoint is verified against **in addition to** the system roots (`~` is expanded). `ah login --bootstrap-token` writes it, to `<config dir>/certs/<name>.crt`, when it pinned a hub's internal TLS root (One-Click-Cloud-Launchers.md § "Mode 2"); a hand-written entry may name any CA file. The CLI registers the file when it loads the catalog and the daemon when it reads it, for the entry's `url` and each `fallback_urls` address, so the REST clients (`RestClient`, the session exchange and refresh, the fleet self-enroll mint) built for that origin trust it, and for no other origin. An unreadable or certificate-less file is logged and ignored: the connection then fails the TLS handshake instead of falling back to trusting anything. The fleet QUIC connection is unaffected: it authenticates with the hub's SVID CA, not with this certificate.
 
+☐ `allow_plain_http = true` (optional, `allow-plain-http` accepted; default `false`) lets clients send this server's credential over plain `http://` to a host that isn't a loopback host, for a network that protects the traffic itself. It counts only when the user's or the system's configuration file sets it, never a workspace or repository file, the environment or a flag ([Remote-Mode.md § 3.1](Remote-Mode.md)).
+
 `enroll = true` declares that this host's per-user daemon keeps the host signed in to the server and enrolled in its fleet, with no `ah login` (Self-Hosted-Fleet.md §3.2.1, _Headless enrollment through the per-user daemon_). It is valid only together with `auth_mode = "api_key"` and `api_key_file`: an entry that sets it beside an inline `api_key`, without `api_key_file`, with another `auth_mode`, or with a non-boolean value is reported by name (in the daemon log and as the `last_error` of the server's enrollment row in `ah login status`) and not honoured; the message never quotes a value. `enroll = false`, an absent key, and `enabled = false` declare nothing. A declaration is read from the system, managed and user layers only, never from a repository, workspace or environment layer, because it names a key file and a server to send the key to.
 
 `join_vault = true` declares that this host's per-user daemon makes the host a device of the vault the operator's other machines share, through this server's enrollment relay, with no `ah credentials device enroll` run on it (Self-Hosted-Fleet.md §3.2.2, _Declared vault-device enrollment through the per-user daemon_); the approval on a trusted device (`ah credentials device approve <FP>`) stays manual, and `ah login status` shows the fingerprint to approve. At most one entry may set it. It needs a session for the server: an `auth_mode = "api_key"` entry authenticates with its `api_key_file` (an inline `api_key` is refused), any other with the session stored for its `url`. The daemon protects its copy of the vault with its vault passphrase (`AH_VAULT_PASSPHRASE` or `AH_VAULT_PASSPHRASE_FILE`). Two optional keys go with it: `vault_fingerprint`, the vault fingerprint (at least 16 hex digits, as `ah credentials device list` shows it) a grant must carry, and `device_name`, the name the request is posted with (non-empty, at most 64 characters, no control characters; the host name otherwise). Either without `join_vault = true`, a non-boolean `join_vault`, and a malformed pin are reported by name, in the daemon log and in `ah login status`, never quoting a value. Read from the system, managed and user layers only, like `enroll`. `daemon.accept-remote-tasks` does not govern it.
@@ -5900,7 +5912,7 @@ TOML keys (top-level section):
 
 ```toml
 [sandbox]
-mode = "dynamic"         # dynamic|static - Interactive read allow-list vs RO with blacklists
+mode = "dynamic"         # dynamic|static - Host writable as the caller's permissions allow (Linux) vs RO with blacklists
 debug = false            # Enable debugging/ptrace inside sandbox (default: false — see security note)
 allow-network = false    # Enable internet egress via slirp4netns (default: false)
 containers = false       # Allow rootless containers inside sandbox (default: false)
@@ -5930,7 +5942,7 @@ Flag and ENV mapping:
 
 Behavior:
 
-- `dynamic` mode provides interactive read allow-listing with supervisor prompts for file access
+- `dynamic` mode is meant for interactive read allow-listing with supervisor prompts for file access. The prompts are not implemented on Linux and Windows. On Linux, this mode leaves the host writable wherever the caller's permissions allow, except the read-only system directories
 - `static` mode makes the filesystem read-only with blacklists, no interactive gating
 - `--tmpfs-size` accepts size suffixes (k, m, g) or "0" to disable `/tmp` isolation entirely
 - Resource limits apply to the cgroup v2 subtree created for each sandbox session

@@ -1,0 +1,36 @@
+#+TITLE: kitty's launch drops spaces at the ends of a value and replaces a variable's name in a directory
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-24
+  :observed_in: agent-harbor @ 884200ca67, kitty 0.46.2 on Linux
+  :area: crates/ah-mux/src/kitty.rs (=split_pane=)
+  :kind: defect
+  :severity: low
+  :source: measured while fixing =2026-12-24-a-pane-command-breaks-when-a-value-or-directory-contains-a-space-or-a-quote-so-no-workspace-tool-runs-in-a-wezterm-split=
+  :END:
+
+* Observed
+
+  The adapter gives =kitty @ launch= a pane's variables as =--env NAME=VALUE= and its directory as
+  =--cwd=. kitty changes both:
+
+  - A value loses the spaces at its start and end.
+  - In a directory whose name contains =$= and the name of a variable that is set, kitty replaces the
+    name by the value. It does not find that directory and starts the pane in another one, without an
+    error.
+
+* Expected
+
+  A pane gets the values and the directory that it was given.
+
+* Evidence
+
+  Measured in a private kitty 0.46.2 on =Xvfb=.
+
+* Confirmation
+
+  =values_and_directories_reach_a_kitty_pane_unchanged= (=crates/ah-mux/tests/pane_quoting.rs=) with
+  a value that starts and ends with a space, and with a directory named =a$HOME=. Neither case is in
+  the test yet.

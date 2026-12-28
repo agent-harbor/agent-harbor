@@ -1,0 +1,57 @@
+#+TITLE: The clippy hooks of commit and push compile without a RunQuota lease, so a host's memory plan does not count them
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: agent-harbor @ ba3924ad47
+  :area: .pre-commit-config.yaml (hooks =clippy= and =clippy-workspace=), scripts/runquota-bridge.sh
+  :END:
+
+* Observed
+  The =clippy= hook (pre-commit) and the =clippy-workspace= hook (pre-push)
+  share one entry, which runs =cargo clippy --locked $SCOPE --tests
+  --all-targets= directly. Neither the entry nor the scripts it calls
+  (=clippy-push-gate.py=, =clippy-scope.py=, =clippy-lint-args.sh=,
+  =cargo_disk_guard.py=) asks RunQuota for a lease.
+
+  The test runs do: =scripts/run-test-suite.sh= takes one through
+  =scripts/runquota-bridge.sh=, which runs the command unchanged on a host
+  without RunQuota.
+
+  So on a shared build host a =git commit= of a crate with many dependents, or
+  a =git push= that lints the workspace, compiles beside everything RunQuota
+  has admitted, and its memory and CPU are in nobody's plan. Whoever commits
+  there has to remember to wrap the whole =git commit= in =runquota run=, and
+  then books the lease for all hooks, the light ones included.
+
+* Expected
+  A hook that compiles is admitted like a test run: with RunQuota on the host
+  it waits for its lease and takes its width from it; without RunQuota it runs
+  as today. A commit or push that is already inside a lease does not take a
+  second one, since a nested wait could block on its own parent.
+
+* Evidence
+  Read at agents ba3924ad47; nothing was run.
+
+  - =.pre-commit-config.yaml=: =clippy-workspace= uses the entry of =clippy=
+    (=*clippy-entry=), and that entry calls =cargo clippy --locked $SCOPE
+    --tests --all-targets= with no wrapper around it.
+  - None of =scripts/hooks/clippy-push-gate.py=, =clippy-scope.py=,
+    =clippy-lint-args.sh= and =cargo_disk_guard.py= contains the word
+    "runquota".
+  - =scripts/run-test-suite.sh= calls =scripts/runquota-bridge.sh=, whose
+    =jobserver= verb leases slots for a cargo build.
+
+* Related
+  - [[file:2026-12-16-the-pre-commit-clippy-hook-lints-50-packages-for-a-small-snapshots-daemon-change.org][The pre-commit clippy hook lints 50 packages for a small change]]
+
+* Possible directions
+  - Run the hook's =cargo clippy= through =scripts/runquota-bridge.sh
+    jobserver=, with a fixed =--stats-key= per mode (scoped, workspace), so
+    that RunQuota learns the real peak of each.
+  - Take the lease only after =clippy-scope.py= and =clippy-push-gate.py= have
+    decided that there is something to lint: a documentation commit must not
+    wait.
+  - Print one line while the lease is queued, because prek shows nothing of a
+    running hook and a long wait would look like a hang.

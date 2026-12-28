@@ -48,6 +48,11 @@
   agent-harbor 6f500b6726.
   - =sed -n 1174,1306p crates/ah-mux/src/zellij.rs=
 
+* Update 2026-12-24
+  =run_command= now types the command as one quoted word of =sh -lc=
+  (=issues/2026-12-24-a-pane-command-breaks-when-a-value-or-directory-contains-a-space-or-a-quote-so-no-workspace-tool-runs-in-a-wezterm-split.org=).
+  Still open: the pane is not focused first, and =opts.env= and =opts.cwd= do not reach the command.
+
 * Related
   - =issues/2026-12-10-tmux-send-text-is-not-literal-key-names-and-leading-dashes-in-the-text-are-parsed-by-send-keys.org=
     (the same methods on tmux)

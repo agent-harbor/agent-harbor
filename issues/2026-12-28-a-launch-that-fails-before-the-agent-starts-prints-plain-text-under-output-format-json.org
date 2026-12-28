@@ -1,0 +1,43 @@
+#+TITLE: A launch that fails before the agent starts prints plain text on stdout under --output-format json
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: agent-harbor 0.6.25-dev (channel release)
+  :area: =crates/ah-cli= (direct launch error output)
+  :severity: low
+  :source: a btrfs + cow-overlay dogfooding run
+  :END:
+
+* Observed
+
+  With =--output-format json=, a refused Btrfs workspace prints the plain text
+  error on stdout ("Error: `ah branch create` command failed: ...") and only
+  "Error: Process exited with non-zero status: 1" on stderr. On a successful run
+  stdout also carries a non-JSON "[llm-api-proxy] device relay: ..." line after
+  the JSON object.
+
+* Expected
+
+  =specs/CLI-FS-Snapshot-Provider-Selection.md= § Error semantics: "JSON output in
+  CLI should include an =error= field". =--help=: "Single JSON object emitted at
+  completion".
+
+* Evidence
+
+  Versions: =ah 0.6.25-dev (channel release)=, daemon =0.6.25-dev= (same store
+  path), a NixOS host with btrfs, 2026-12-28. Snapshot daemon: the test daemon for
+  =~/.cache/agent-harbor/btrfs_mount=, started 2026-12-09 from a cargo build;
+  it was selected with =AH_FS_SNAPSHOTS_DAEMON_SOCKET=. Its version was not read.
+
+  Runs a and b (failure), c, e, f, g, h (trailing line). stdout and stderr were
+  captured in separate files.
+
+* Suggested direction
+
+  Emit one JSON object with =error=, and send the relay notice to stderr.
+
+* Related
+
+  None found in =agent-harbor/issues=.

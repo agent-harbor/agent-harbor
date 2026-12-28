@@ -1,0 +1,36 @@
+#+TITLE: A runner command line recorded with both --supervised and --no-record would not resume once the parser refuses the pair
+
+* Issue
+  :PROPERTIES:
+  :status: open (from reading the code; not reproduced)
+  :recorded: 2026-12-28
+  :observed_in: the code named below, read at 8ef846ef5e
+  :area: crates/ah-cli/src/resume_launch.rs (parsing a recorded runner command line), crates/ah-cli/src/common_agent_flags.rs (=--supervised=, which no flag conflicts with yet)
+  :spec: specs/Agent-Session-Supervision.md (§3.2, "Conflicting requests")
+  :severity: low (today the pair parses; once the specified conflict is built, a session launched that way cannot be resumed; no data is lost)
+  :END:
+
+* Observed
+
+  A sub-launch with =--supervised= inside a detached run is run locally, and
+  the re-exec of =--no-record= adds that flag to the same command line, so a
+  runner can record a command line holding both flags. =resume_launch= parses
+  a recorded command line with the launcher's own parser (=CommonAgentFlags=).
+  Today that parser accepts the pair: =--supervised= is a plain flag with no
+  conflict. The specification has the parser refuse =--supervised= together
+  with an explicit unmanaged mode as an argument conflict (§3.2 "Conflicting
+  requests"). Built as specified, it makes resuming such a session fail at
+  parsing, with a message about two flags the person did not type.
+
+* Expected
+
+  Resume reads a recorded command line as the launch that wrote it meant it:
+  a recorded pair is taken as the unmanaged launch it was (the re-exec's
+  =--no-record=), or the refusal says that the recorded command line predates
+  the conflict and names what to do. The conflict and this reading are built
+  together.
+
+* Test
+
+  A unit test that resumes from a recorded command line holding both flags,
+  run with the conflict in place.
