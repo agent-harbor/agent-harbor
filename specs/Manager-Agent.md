@@ -4020,7 +4020,7 @@ A workspace may enable **derived representations** of the long-term layers and o
 
 When a Manager session is spawned for a new conversation or for an event, an enabled recall backend is queried with the cue (the event, the conversation's first message, the pending question) and returns **pointers**, each with a path, a date, and one line on why it matches: older journal entries, specs, knowledge pages and agent notes. The Manager reads the sources behind the pointers as [FM-AREQ26](#fm-areq26-mandatory-speclog-reading-before-deciding-and-pointer-rich-manager-journal-entries) requires. A pointer whose source a later entry supersedes names the superseding entry.
 
-- **The cached prefix is untouched.** Recall output is delivered after the seed, as a tool result or an appended block, never inside it ([FM-AREQ25](#fm-areq25-events-are-processed-by-short-lived-event-forks-seeded-from-the-journal-how-long-a-fork-lives-is-a-knob---loop-smart)).
+- **The cached prefix is untouched.** Recall output is delivered after the seed, as an appended block, never inside it ([FM-AREQ25](#fm-areq25-events-are-processed-by-short-lived-event-forks-seeded-from-the-journal-how-long-a-fork-lives-is-a-knob---loop-smart)).
 - **Default backend.** The [Semantic Index](Semantic-Index.md) over journal, specs, knowledge pages and memory, with the cross-reference graph of `ah-doc-index`. A practice may replace it.
 - **Sources stay authoritative.** A derived representation is rebuildable from the files and never holds a fact that exists nowhere else. Extraction that sends documents to a model API follows the workspace's repository LLM policy ([Workspace Repository Reduction and LLM Account Routing](#workspace-repository-reduction-and-llm-account-routing-)).
 
@@ -4036,7 +4036,11 @@ A recall backend may be a **study fork**: a Manager session spawned from the sam
 
 It may use the other backends as tools (the Semantic Index, a graph, a third-party index) and adds the judgement they lack, such as whether a later entry reversed an earlier decision.
 
-> **Decision Needed:** whether the server queries the backend and appends the result when it spawns a session, or the Manager calls it as a tool (which requires the tool in the Manager's fixed MCP set, [FM-AREQ38](#fm-areq38-every-manager-session-starts-with-its-mcp-servers-fixed)); a study fork is spawned by the server, so it takes the first route. Also open: whether a study's output is kept as a short journal entry for reuse by later events of the same class and target, with a time limit on its reuse, or discarded after the decision fork; and which backend ships first.
+**How recall output reaches a session.** The server queries the enabled backend when it spawns the session and appends the pointers after the seed. The Manager gets no recall tool, so its fixed set of MCP servers ([FM-AREQ38](#fm-areq38-every-manager-session-starts-with-its-mcp-servers-fixed)) is the same whichever backend is enabled, and a study fork, which the server spawns, takes the same route.
+
+**A study's output is used once.** It is discarded after the decision fork it was made for. Keeping it for later events of the same class would save forks but risks a stale judgement; measured cost is what would justify that.
+
+**Order.** The [Semantic Index](Semantic-Index.md) ships first; the study fork follows.
 
 ## Relationship to the Start-Up Agent
 

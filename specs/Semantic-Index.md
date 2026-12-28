@@ -102,6 +102,27 @@ The same evaluation with the vectors of a local model, over the same index (reca
 
 Score fusion with equal weights is the default because it is the only configuration measured that keeps every class at or above the baseline; rank fusion with more weight on vectors finds more natural-language targets and loses identifiers to chunks that merely cite them. The default local model stays all-MiniLM-L6-v2: bge-small-en-v1.5 does no better here at almost five times the indexing time.
 
+#### Self-hosted model comparison
+
+The same evaluation with the vectors of models served on a GPU (recall@5 / recall@10), for [SIE4](../milestones/2026-11-24-Semantic-Index-Embeddings.milestones.org)'s choice of model. Measured 2026-11-29 and 30 on the repository's specs (16254 chunks) on one RTX 3090: the Qwen3 models under vLLM 0.11.0 (8B with FP8 weights), bge-m3 under llama.cpp's `llama-server` (FP16, build b8983), through a minimal HTTP client attached to the index before the OpenAI-compatible provider landed. Every query and document was embedded the same way, without the query instruction Qwen3-Embedding is trained with, which the provider cannot send. The last row is the chosen model measured again through the provider.
+
+| Configuration                                               | natural_language | identifier  | exact_phrase | Indexing |
+| ----------------------------------------------------------- | ---------------- | ----------- | ------------ | -------- |
+| Keyword-only baseline                                       | 0.43 / 0.48      | 1.00 / 1.00 | 1.00 / 1.00  | —        |
+| bge-m3, vectors only                                        | 0.76 / 0.81      | 0.06 / 0.25 | 0.85 / 0.92  | 12 min   |
+| bge-m3, score fusion 0.5 / 0.5                              | 0.81 / 0.81      | 0.88 / 1.00 | 0.92 / 1.00  | 12 min   |
+| Qwen3-Embedding-0.6B, vectors only                          | 0.62 / 0.81      | 0.00 / 0.00 | 0.46 / 0.69  | 10 min   |
+| Qwen3-Embedding-0.6B, score fusion 0.5 / 0.5                | 0.81 / 0.81      | 1.00 / 1.00 | 1.00 / 1.00  | 10 min   |
+| Qwen3-Embedding-4B, vectors only                            | 0.67 / 0.86      | 0.00 / 0.00 | 0.38 / 0.46  | 21 min   |
+| Qwen3-Embedding-4B, score fusion 0.5 / 0.5                  | 0.71 / 0.76      | 1.00 / 1.00 | 0.92 / 1.00  | 21 min   |
+| Qwen3-Embedding-8B, vectors only                            | 0.62 / 0.71      | 0.00 / 0.00 | 0.46 / 0.54  | 46 min   |
+| Qwen3-Embedding-8B, score fusion 0.5 / 0.5                  | 0.71 / 0.76      | 1.00 / 1.00 | 0.92 / 1.00  | 46 min   |
+| Qwen3-Embedding-0.6B, score fusion 0.5 / 0.5, provider (\*) | 0.76 / 0.90      | 1.00 / 1.00 | 1.00 / 1.00  | 114 min  |
+
+(\*) 2026-12-28, the OpenAI-compatible provider against `llama-server` serving the Q8_0 GGUF of the model, on 18128 chunks of a later revision of the specs; that server embedded about 2.6 chunks a second on the shared GPU, so the indexing time measures the server, not the model.
+
+Qwen3-Embedding-0.6B is the chosen model: it is the only candidate measured that meets the target in every cell (at recall@5, bge-m3 loses identifiers and the 4B and 8B models lose exact phrases), and the smallest. With the query instruction, the 8B model's vectors alone reach 0.90 natural-language recall@10 and the 4B model's hybrid keeps every class at the baseline; whether providers should send it is a deliverable of SIE7.
+
 The target of SI-AREQ5 (natural-language recall@10 of 0.48 + 0.25 = 0.73, no other class below the baseline) asks that a vector or hybrid configuration beat the baseline, not that the offline default does. It is met through the OpenAI-compatible provider by the self-hosted model of [SIE4](../milestones/2026-11-24-Semantic-Index-Embeddings.milestones.org), which records its result. The offline default's own result, below the target, is recorded next. Rows are produced by `just eval-semantic-index --mode hybrid --fusion convex|rrf --weights <bm25>,<vector>`.
 
 #### Offline default result
