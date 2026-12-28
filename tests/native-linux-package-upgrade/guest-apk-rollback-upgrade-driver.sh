@@ -6,7 +6,7 @@ set -euo pipefail
 
 VERSION_N=${AH_APK_ROLLBACK_UPGRADE_VERSION_N:-0.0.100}
 VERSION_N_PLUS_ONE=${AH_APK_ROLLBACK_UPGRADE_VERSION_N_PLUS_ONE:-0.0.101}
-FAULT_MODE=${AH_APK_ROLLBACK_UPGRADE_FAULT_MODE:-stale-runner-live-reference}
+FAULT_MODE=${AH_APK_ROLLBACK_UPGRADE_FAULT_MODE:-unsupported-runner-protocol}
 
 EVIDENCE_DIR=/evidence
 PACKAGES_DIR=/packages
@@ -20,19 +20,22 @@ ACTIVATION_STORE=/var/lib/agent-harbor
 # Alpine apk maintainer scripts run with a sanitized environment. The package
 # activation hook therefore cannot see AH_NFPM_DAEMON_PID_FILE and must discover
 # the live daemon through the normal root daemon PID location.
-PID_FILE=/root/.local/state/agent-harbor/daemon.pid
+PID_FILE=/root/.local/state/agent-harbor/server.pid
 CONTROL_SOCK="$RUNTIME_DIR/agentharbor/daemon.sock"
 TASK_MANAGER_SOCK="$RUNTIME_DIR/agentharbor/task-manager.sock"
 OLD_SESSION_SOCK="$RUNTIME_DIR/old-runner.session.sock"
 STALE_SESSION_SOCK="$RUNTIME_DIR/stale-runner.session.sock"
+UNSUPPORTED_SESSION_SOCK="$RUNTIME_DIR/unsupported-runner.session.sock"
 POST_FAILURE_SESSION_SOCK="$RUNTIME_DIR/post-failure-runner.session.sock"
 NEW_SESSION_SOCK="$RUNTIME_DIR/new-runner.session.sock"
 OLD_MANIFEST="$EVIDENCE_DIR/old-runner.manifest.json"
 STALE_MANIFEST="$EVIDENCE_DIR/stale-runner.manifest.json"
+UNSUPPORTED_MANIFEST="$EVIDENCE_DIR/unsupported-runner.manifest.json"
 POST_FAILURE_MANIFEST="$EVIDENCE_DIR/post-failure-runner.manifest.json"
 NEW_MANIFEST="$EVIDENCE_DIR/new-runner.manifest.json"
 OLD_STOP="$WORK_DIR/old.stop"
 STALE_STOP="$WORK_DIR/stale.stop"
+UNSUPPORTED_STOP="$WORK_DIR/unsupported.stop"
 POST_FAILURE_STOP="$WORK_DIR/post-failure.stop"
 NEW_STOP="$WORK_DIR/new.stop"
 
@@ -51,11 +54,17 @@ export XDG_STATE_HOME="$STATE_DIR"
 export XDG_RUNTIME_DIR="$RUNTIME_DIR"
 export AH_HOME
 export AH_ACTIVATION_STORE="$ACTIVATION_STORE"
+# The recorder (`ah agent record`) finds the daemon by these, not by the socket
+# it is given. Without them it looks at the default place, finds none and starts
+# a daemon of its own beside the one under test.
+export AH_DAEMON_PID_FILE="$PID_FILE"
+export AH_DAEMON_CONTROL_SOCK="$CONTROL_SOCK"
 export USER=root
 export LOGNAME=root
 
 old_runner_launcher_pid=
 stale_runner_launcher_pid=
+unsupported_runner_launcher_pid=
 post_failure_runner_launcher_pid=
 new_runner_launcher_pid=
 daemon_pid_before=
@@ -65,6 +74,11 @@ faulted_apk_status=
 apk_recorded_n_plus_one_after_fault=false
 stale_runner_pid=
 stale_reference_path=
+unsupported_runner_pid=
+unsupported_reference_path=
+# One below the oldest runner protocol a daemon accepts
+# (RUNNER_PROTOCOL_VERSION_MIN_SUPPORTED, crates/ah-core/src/task_manager_wire.rs).
+UNSUPPORTED_RUNNER_PROTOCOL_VERSION=0
 
 fail() {
   printf 'FAIL: %s\n' "$*" >&2
@@ -87,8 +101,36 @@ copy_package_state() {
   cp /etc/apk/world "$EVIDENCE_DIR/apk-world-${label}.txt" 2>/dev/null || true
 }
 
+# The version directory of the runtime root the daemon publishes. Its `version`
+# field is a payload identity, which names the version only when the launcher
+# started the daemon, not when a hand-over did.
+daemon_runtime_version() {
+  jq -r --arg versions "$ACTIVATION_STORE/versions/" \
+    '.runtime_root // empty | ltrimstr($versions)' "$PID_FILE" 2>/dev/null || true
+}
+
+# A hand-over's successor explains itself in the daemon log and the hand-over
+# record. The apk scriptlets run without AH_HOME, so their daemon logs in its
+# standard place; the hand-over record is beside the PID file.
+SCRIPTLET_LOG_DIR=/root/.local/share/agent-harbor
+copy_daemon_logs() {
+  local log
+  mkdir -p "$EVIDENCE_DIR/daemon-logs/home" "$EVIDENCE_DIR/daemon-logs/pid-file-dir" \
+    "$EVIDENCE_DIR/daemon-logs/scriptlet"
+  for log in "$AH_HOME"/*.log* "$AH_HOME"/*.handover; do
+    cp "$log" "$EVIDENCE_DIR/daemon-logs/home/$(basename "$log").txt" 2>/dev/null || true
+  done
+  for log in "$(dirname "$PID_FILE")"/*.log* "$PID_FILE".handover; do
+    cp "$log" "$EVIDENCE_DIR/daemon-logs/pid-file-dir/$(basename "$log").txt" 2>/dev/null || true
+  done
+  for log in "$SCRIPTLET_LOG_DIR"/*.log*; do
+    cp "$log" "$EVIDENCE_DIR/daemon-logs/scriptlet/$(basename "$log").txt" 2>/dev/null || true
+  done
+}
+
 copy_evidence_snapshot() {
   local label=${1:-final}
+  copy_daemon_logs
   cp "$ACTIVATION_STORE/current.json" "$EVIDENCE_DIR/current-${label}.json" 2>/dev/null || true
   cp "$PID_FILE" "$EVIDENCE_DIR/daemon-${label}.pid.json" 2>/dev/null || true
   run_logged "apk-query-${label}" apk_query_all || true
@@ -102,9 +144,10 @@ copy_evidence_snapshot() {
 
 cleanup() {
   set +e
-  touch "$OLD_STOP" "$STALE_STOP" "$POST_FAILURE_STOP" "$NEW_STOP"
+  touch "$OLD_STOP" "$STALE_STOP" "$UNSUPPORTED_STOP" "$POST_FAILURE_STOP" "$NEW_STOP"
   [ -n "${old_runner_launcher_pid:-}" ] && wait "$old_runner_launcher_pid" 2>/dev/null
   [ -n "${stale_runner_launcher_pid:-}" ] && wait "$stale_runner_launcher_pid" 2>/dev/null
+  [ -n "${unsupported_runner_launcher_pid:-}" ] && wait "$unsupported_runner_launcher_pid" 2>/dev/null
   [ -n "${post_failure_runner_launcher_pid:-}" ] && wait "$post_failure_runner_launcher_pid" 2>/dev/null
   [ -n "${new_runner_launcher_pid:-}" ] && wait "$new_runner_launcher_pid" 2>/dev/null
   if [ -f "$PID_FILE" ]; then
@@ -206,7 +249,7 @@ wait_for_daemon_version() {
     if [ -f "$PID_FILE" ]; then
       local pid pid_version
       pid=$(jq -r '.pid // empty' "$PID_FILE" 2>/dev/null || true)
-      pid_version=$(jq -r '.version // empty' "$PID_FILE" 2>/dev/null || true)
+      pid_version=$(daemon_runtime_version)
       if [ -n "$pid" ] &&
         [ "$pid_version" = "$version" ] &&
         { [ -z "$previous_pid" ] || [ "$pid" != "$previous_pid" ]; } &&
@@ -240,7 +283,7 @@ assert_proc_exe_under_version() {
 assert_daemon_still_old_after_failed_upgrade() {
   local pid pid_version
   pid=$(jq -r '.pid // empty' "$PID_FILE" 2>/dev/null || true)
-  pid_version=$(jq -r '.version // empty' "$PID_FILE" 2>/dev/null || true)
+  pid_version=$(daemon_runtime_version)
   printf 'expected_old_pid=%s\nactual_pid=%s\nactual_version=%s\n' \
     "$daemon_pid_before" "$pid" "$pid_version" >"$EVIDENCE_DIR/daemon-after-failed-upgrade.txt"
   [ "$pid" = "$daemon_pid_before" ] || fail "failed upgrade changed daemon pid from $daemon_pid_before to $pid"
@@ -252,7 +295,7 @@ assert_daemon_still_old_after_failed_upgrade() {
 assert_daemon_rolled_back_after_post_takeover_fault() {
   local pid pid_version original_pid_state
   pid=$(jq -r '.pid // empty' "$PID_FILE" 2>/dev/null || true)
-  pid_version=$(jq -r '.version // empty' "$PID_FILE" 2>/dev/null || true)
+  pid_version=$(daemon_runtime_version)
   if kill -0 "$daemon_pid_before" 2>/dev/null; then
     original_pid_state=live-or-unreaped
   else
@@ -312,12 +355,59 @@ assert_stale_runner_reference() {
   fi
 }
 
-clear_stale_runner_fault() {
+# The successful hand-over removes the reference of a runner whose process is
+# gone (specs/Live-Upgrades.md, "Stale runner references").
+assert_stale_runner_reference_removed() {
   [ -n "${stale_reference_path:-}" ] || fail "stale reference path was not recorded"
-  [ -f "$stale_reference_path" ] || fail "stale reference path no longer exists: $stale_reference_path"
-  cp "$stale_reference_path" "$EVIDENCE_DIR/stale-runner-live-reference-cleared.json"
-  rm -f "$stale_reference_path"
-  printf '%s\n' "$stale_reference_path" >"$EVIDENCE_DIR/stale-runner-live-reference-cleared.path"
+  [ ! -e "$stale_reference_path" ] ||
+    fail "the repaired upgrade kept the reference of a dead runner: $stale_reference_path"
+  printf '%s\n' "$stale_reference_path" >"$EVIDENCE_DIR/stale-runner-live-reference-removed.path"
+}
+
+# The upgrade must fail for the reason this test induces, not for another one.
+# The successor's refusal is in the hand-over record, its log and the output of
+# apk; run this after copy_evidence_snapshot has collected the first two.
+assert_unsupported_runner_refusal() {
+  local reference_id
+  local output="$EVIDENCE_DIR/unsupported-runner-refusal.log"
+  reference_id=$(jq -r '.reference_id' "$EVIDENCE_DIR/unsupported-runner-live-reference-before-fault.json")
+  grep -rhF "live runner reference $reference_id declares unsupported protocol version $UNSUPPORTED_RUNNER_PROTOCOL_VERSION; supported range is" \
+    "$EVIDENCE_DIR/apk-upgrade-fault.stdout.log" \
+    "$EVIDENCE_DIR/apk-upgrade-fault.stderr.log" \
+    "$EVIDENCE_DIR/daemon-logs" >"$output" ||
+    fail "the failed upgrade was not refused because of runner reference $reference_id"
+  kill -0 "$unsupported_runner_pid" 2>/dev/null ||
+    fail "the refused upgrade ended unsupported runner pid $unsupported_runner_pid"
+  [ -f "$unsupported_reference_path" ] ||
+    fail "the refused upgrade removed a live runner's reference: $unsupported_reference_path"
+}
+
+# The operator's repair: end the session that blocks the upgrade. The runner
+# removes its own reference; the test never edits the store. The runner's exit
+# status is recorded as evidence and not judged.
+end_unsupported_runner() {
+  local waited=0
+  touch "$UNSUPPORTED_STOP"
+  while [ -e "$unsupported_reference_path" ]; do
+    [ "$waited" -lt 60 ] ||
+      fail "unsupported runner pid $unsupported_runner_pid did not remove its reference within 60s of its end"
+    sleep 1
+    waited=$((waited + 1))
+  done
+  # The launcher execs the runner, so this is our own child. Once it has ended it
+  # is a zombie, or already collected by bash and gone from /proc.
+  waited=0
+  while grep -qs '^State:[[:space:]]*[^ZX[:space:]]' "/proc/$unsupported_runner_launcher_pid/status"; do
+    [ "$waited" -lt 60 ] ||
+      fail "unsupported runner pid $unsupported_runner_pid still runs 60s after it removed its reference"
+    sleep 1
+    waited=$((waited + 1))
+  done
+  set +e
+  wait "$unsupported_runner_launcher_pid"
+  printf '%s\n' "$?" >"$EVIDENCE_DIR/unsupported-runner-ended.status"
+  set -e
+  unsupported_runner_launcher_pid=
 }
 
 induce_current_pointer_directory_fault() {
@@ -422,7 +512,7 @@ assert_scriptlet_failure_evidence() {
     "$EVIDENCE_DIR/apk-upgrade-fault.stderr.log"; do
     if [ -f "$file" ]; then
       case "$FAULT_MODE" in
-      stale-runner-live-reference)
+      unsupported-runner-protocol)
         if grep -E 'post-upgrade|script exited with error|successor daemon pid|exited with status|ERROR: agent-harbor' "$file" >>"$output"; then
           found=1
         fi
@@ -460,7 +550,7 @@ apk_install_version() {
 
 apk_upgrade_with_fault_expect_failure() {
   case "$FAULT_MODE" in
-  stale-runner-live-reference)
+  unsupported-runner-protocol)
     set +e
     env \
       AH_NFPM_DAEMON_PID_FILE="$PID_FILE" \
@@ -586,6 +676,27 @@ create_stale_runner_reference() {
   copy_evidence_snapshot after-stale-runner
 }
 
+# A live N runner that declares a protocol version no daemon accepts. The
+# daemon refuses its registration but doesn't end it, and a hand-over is
+# refused while it lives.
+create_unsupported_runner() {
+  AH_RUNNER_PROTOCOL_VERSION=$UNSUPPORTED_RUNNER_PROTOCOL_VERSION \
+    start_runner "$VERSION_N" unsupported unsupported-apk-rollback-session "$UNSUPPORTED_SESSION_SOCK" "$UNSUPPORTED_MANIFEST" "$UNSUPPORTED_STOP"
+  unsupported_runner_launcher_pid=$!
+  wait_for_manifest_root "$UNSUPPORTED_MANIFEST" "$VERSION_N"
+  unsupported_runner_pid=$(jq -r '.pid' "$UNSUPPORTED_MANIFEST")
+  kill -0 "$unsupported_runner_pid" 2>/dev/null || fail "unsupported runner pid $unsupported_runner_pid is not live"
+  assert_proc_exe_under_version "$unsupported_runner_pid" "$VERSION_N" unsupported-runner-before-failed-upgrade
+  assert_live_reference_for_runner "$VERSION_N" unsupported-apk-rollback-session
+  unsupported_reference_path=$(find_runner_reference_path unsupported-apk-rollback-session) ||
+    fail "missing live reference of the unsupported runner"
+  cp "$unsupported_reference_path" "$EVIDENCE_DIR/unsupported-runner-live-reference-before-fault.json"
+  jq -e --arg protocol "$UNSUPPORTED_RUNNER_PROTOCOL_VERSION" --argjson pid "$unsupported_runner_pid" \
+    '.pid == $pid and .metadata.runner_protocol_version == $protocol' \
+    "$unsupported_reference_path" >/dev/null ||
+    fail "the unsupported runner's reference does not declare protocol version $UNSUPPORTED_RUNNER_PROTOCOL_VERSION"
+}
+
 cleanup_old_version_expect_refusal() {
   set +e
   /usr/bin/ah daemon cleanup-installed-version \
@@ -617,7 +728,7 @@ cleanup_old_version_expect_success() {
 }
 
 case "$FAULT_MODE" in
-stale-runner-live-reference | after-successor-before-publication) ;;
+unsupported-runner-protocol | after-successor-before-publication) ;;
 *)
   fail "unsupported APK rollback fault mode: $FAULT_MODE"
   ;;
@@ -653,15 +764,19 @@ kill -0 "$old_runner_pid" 2>/dev/null || fail "old runner pid $old_runner_pid is
 assert_proc_exe_under_version "$old_runner_pid" "$VERSION_N" old-runner-before-failed-upgrade
 assert_live_reference_for_runner "$VERSION_N" old-apk-rollback-session
 
-if [ "$FAULT_MODE" = stale-runner-live-reference ]; then
+if [ "$FAULT_MODE" = unsupported-runner-protocol ]; then
   create_stale_runner_reference
+  create_unsupported_runner
 fi
 
 apk_upgrade_with_fault_expect_failure
 copy_evidence_snapshot after-failed-upgrade
+if [ "$FAULT_MODE" = unsupported-runner-protocol ]; then
+  assert_unsupported_runner_refusal
+fi
 wait_for_json_root "$ACTIVATION_STORE/current.json" "$VERSION_N"
 case "$FAULT_MODE" in
-stale-runner-live-reference)
+unsupported-runner-protocol)
   assert_daemon_still_old_after_failed_upgrade
   daemon_pid_after_fault=$daemon_pid_before
   ;;
@@ -673,7 +788,7 @@ esac
 kill -0 "$old_runner_pid" 2>/dev/null || fail "old runner pid $old_runner_pid died during failed apk upgrade"
 assert_proc_exe_under_version "$old_runner_pid" "$VERSION_N" old-runner-after-failed-upgrade
 assert_live_reference_for_runner "$VERSION_N" old-apk-rollback-session
-if [ "$FAULT_MODE" = stale-runner-live-reference ]; then
+if [ "$FAULT_MODE" = unsupported-runner-protocol ]; then
   assert_stale_runner_reference "$VERSION_N" stale-apk-rollback-session "$stale_runner_pid"
 fi
 
@@ -686,8 +801,8 @@ assert_proc_exe_under_version "$post_failure_runner_pid" "$VERSION_N" post-failu
 assert_live_reference_for_runner "$VERSION_N" post-failure-apk-rollback-session
 
 case "$FAULT_MODE" in
-stale-runner-live-reference)
-  clear_stale_runner_fault
+unsupported-runner-protocol)
+  end_unsupported_runner
   ;;
 after-successor-before-publication)
   clear_current_pointer_directory_fault
@@ -701,6 +816,9 @@ daemon_pid_after=$(wait_for_daemon_version "$VERSION_N_PLUS_ONE" "$daemon_pid_af
 [ "$daemon_pid_after" != "$daemon_pid_after_fault" ] || fail "daemon PID did not advance after apk repair"
 assert_proc_exe_under_version "$daemon_pid_after" "$VERSION_N_PLUS_ONE" daemon-after-repair
 copy_evidence_snapshot after-repair
+if [ "$FAULT_MODE" = unsupported-runner-protocol ]; then
+  assert_stale_runner_reference_removed
+fi
 
 kill -0 "$old_runner_pid" 2>/dev/null || fail "old runner pid $old_runner_pid died during repair"
 assert_proc_exe_under_version "$old_runner_pid" "$VERSION_N" old-runner-after-repair
@@ -742,18 +860,23 @@ cat >"$EVIDENCE_DIR/assertions.json" <<EOF
   "apk_scriptlet_preserved_ah_daemon_upgrade_fault": false,
   "apk_scriptlet_preserved_ah_daemon_activation_fault": false,
   "apk_scriptlet_environment_probe_recorded": true,
-  "fault_injection_route": "$([ "$FAULT_MODE" = stale-runner-live-reference ] && printf stale-runner-live-reference || printf activation-store-current-directory-publication-failure)",
+  "fault_injection_route": "$([ "$FAULT_MODE" = unsupported-runner-protocol ] && printf unsupported-runner-protocol || printf activation-store-current-directory-publication-failure)",
   "faulted_apk_status": $faulted_apk_status,
   "apk_recorded_n_plus_one_after_fault": $apk_recorded_n_plus_one_after_fault,
   "scriptlet_failure_evidence_recorded": true,
   "stale_runner_pid": ${stale_runner_pid:-0},
-  "stale_runner_live_reference_created": $([ "$FAULT_MODE" = stale-runner-live-reference ] && printf true || printf false),
-  "stale_runner_live_reference_cleared_before_repair": $([ "$FAULT_MODE" = stale-runner-live-reference ] && printf true || printf false),
+  "stale_runner_live_reference_created": $([ "$FAULT_MODE" = unsupported-runner-protocol ] && printf true || printf false),
+  "stale_runner_live_reference_kept_by_refused_upgrade": $([ "$FAULT_MODE" = unsupported-runner-protocol ] && printf true || printf false),
+  "stale_runner_live_reference_removed_by_repair": $([ "$FAULT_MODE" = unsupported-runner-protocol ] && printf true || printf false),
+  "unsupported_runner_pid": ${unsupported_runner_pid:-0},
+  "unsupported_runner_live_reference_created": $([ "$FAULT_MODE" = unsupported-runner-protocol ] && printf true || printf false),
+  "unsupported_runner_refusal_reported": $([ "$FAULT_MODE" = unsupported-runner-protocol ] && printf true || printf false),
+  "unsupported_runner_ended_before_repair": $([ "$FAULT_MODE" = unsupported-runner-protocol ] && printf true || printf false),
   "current_pointer_directory_fault_created": $([ "$FAULT_MODE" = after-successor-before-publication ] && printf true || printf false),
   "current_pointer_directory_fault_cleared_before_repair": $([ "$FAULT_MODE" = after-successor-before-publication ] && printf true || printf false),
   "current_metadata_stayed_on_n_after_fault": true,
   "daemon_pid_after_fault": $daemon_pid_after_fault,
-  "daemon_pid_unchanged_after_fault": $([ "$FAULT_MODE" = stale-runner-live-reference ] && printf true || printf false),
+  "daemon_pid_unchanged_after_fault": $([ "$FAULT_MODE" = unsupported-runner-protocol ] && printf true || printf false),
   "daemon_version_n_after_fault": true,
   "post_takeover_fault_restored_daemon_from_new_n_process": $([ "$FAULT_MODE" = after-successor-before-publication ] && printf true || printf false),
   "post_takeover_fault_logs_reported_takeover_and_rollback_success": $([ "$FAULT_MODE" = after-successor-before-publication ] && printf true || printf false),

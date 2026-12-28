@@ -161,7 +161,11 @@ the loopback only. One call at a time, labs or engine.
       item_done's "reason" is also user_skip or user_back
       {"type": "item_brief", "n", "applied": bool}   the answer to item_brief: false when item n was
                                         already open, so the brief changed nothing
-      {"type": "error", "message"}      a frame refused; the call goes on
+      {"type": "done"}                  the last frame: the call or its ring has ended, its verdicts are
+                                        written, and none of them waits to be confirmed. While one does,
+                                        the engine keeps the connection for the answer, which it records
+      {"type": "error", "message"}      a frame refused; the call goes on. A prepare refused as busy
+                                        closes the socket too (1013, try again later)
       binary: the talker's audio, PCM16 mono at 24 kHz, 20 ms per message
     The socket closing ends the ring (hub_closed) or the call (client_closed). A
     shutdown closes it with 1001 (going away).
@@ -334,6 +338,11 @@ class Ring:
     # still to be written again (the confirmed one stands meanwhile).
     reading: tuple | None = None
     reopened: set = field(default_factory=set)
+    # The call's events on their way to the surface; whether the call (or its ring) has
+    # ended and its verdicts are written; and whether the hub was told `done`.
+    sending: set = field(default_factory=set)
+    over: bool = False
+    done: bool = False
 
 
 PartsFactory = Callable[[str, Brief, str], Awaitable[Parts]]
@@ -817,6 +826,8 @@ class CallServer:
             if self.ring is not None or (self._staging is not None and not self._staging.done()):
                 await ws.send_json({"type": "error", "message": "busy: the engine has a call staged, ringing or "
                                                                 "in progress (one call at a time)"})
+                # Nothing can come of this call: the hub learns that now, not at the answer.
+                await ws.close(code=WSCloseCode.TRY_AGAIN_LATER, message=b"busy")
                 return
             mine["ring"] = self.ring = ring
             self.calls.append({"call_id": ring.call_id, "kind": ring.kind, "talker": ring.talker,
@@ -835,6 +846,7 @@ class CallServer:
                         await self._finish(_hangup_reason(m))
                     else:
                         await self._end_ring("hub_hangup")
+                        await self._over(ring)
             elif kind == "verdict_answer":
                 await self._on_verdict_answer(ring, m)
             else:
@@ -950,6 +962,7 @@ class CallServer:
             # Another card's answer, or one while no read-back waits ("Next, item k of N"
             # listens too): applied to its own verdict, never to the one being read back.
             await self._answer_verdict(ring, n, action)
+            await self._say_done(ring)
 
     async def _answer_verdict(self, ring, n, action) -> list:
         """An answer applied to verdict `n`: the hub told, and the record's files kept
@@ -1012,7 +1025,9 @@ class CallServer:
 
         def emit(event):
             if not ws.closed:
-                asyncio.get_running_loop().create_task(self._send_json(ws, event))
+                sending = asyncio.get_running_loop().create_task(self._send_json(ws, event))
+                ring.sending.add(sending)
+                sending.add_done_callback(ring.sending.discard)
             if event.get("type") == "ended":
                 asyncio.get_running_loop().create_task(self._finish(event["reason"]))
             elif event.get("type") == "item_done":
@@ -1034,6 +1049,7 @@ class CallServer:
             await self._send_json(ws, {"type": "ended", "reason": "transport_lost"})
             self._record(ring.call_id, ended="transport_lost", error=str(e))
             self.ring = None
+            await self._over(ring)
             return
         if talker_is_shared(parts.talker):
             await parts.close()
@@ -1041,6 +1057,7 @@ class CallServer:
             await self._send_json(ws, {"type": "ended", "reason": "transport_lost"})
             self._record(ring.call_id, ended="transport_lost", error="talker shared")
             self.ring = None
+            await self._over(ring)
             return
         ring.parts = parts
         if self.records is not None:
@@ -1540,7 +1557,27 @@ class CallServer:
             task = asyncio.create_task(self._verdict(ring))
             self.verdicts.add(task)
             task.add_done_callback(self.verdicts.discard)
+        else:
+            await self._over(ring)
         self.log(f"{ring.call_id} ended: {reason}")
+
+    async def _over(self, ring):
+        """The call or its ring has ended, and whatever verdicts it has are written."""
+        ring.over = True
+        await self._say_done(ring)
+
+    async def _say_done(self, ring):
+        """Tell the hub, once, that nothing more comes, so that it closes the connection. Not
+        while a verdict waits to be confirmed: its answer comes on this connection, and the
+        call's record keeps it."""
+        waits = any(entry.state in ("to_confirm", "later") for entry in ring.ledger.entries.values())
+        if ring.engine is None or not ring.over or ring.done or waits:
+            return
+        ring.done = True
+        # `ended` and the events before it are sent by tasks of their own: `done` is the last.
+        if ring.sending:
+            await asyncio.gather(*ring.sending, return_exceptions=True)
+        await self._send_json(ring.engine, {"type": "done"})
 
     async def _verdict(self, ring):
         """Ask the brain for the call's final verdict and keep it as verdict.md in
@@ -1582,6 +1619,7 @@ class CallServer:
             record.close(ring.conductor)
         except OSError as e:
             self.log(f"{ring.call_id}: call record not rewritten with the verdict: {e}")
+        await self._over(ring)
 
     async def _ask_verdict(self, ring, brain, *, item, transcript, decisions, open_items):
         """The verdict's text and its review fields, asked of the thinking assistant."""

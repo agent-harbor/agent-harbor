@@ -61,7 +61,15 @@ Fields:
 | `agent-harbor-ui`                                                     | `allowed` \| `refused`                          | `refused`               |
 | `home` (☐ proposed, KBR-M12)                                          | `launcher` \| `own`                             | `launcher`              |
 | `nix-daemon` (☐ proposed, KBR-M12)                                    | `host` \| `untrusted` \| `hidden`               | `host`                  |
+| `start-sessions` (☐ planned, SBP-AREQ8)                               | `refused` \| `sub-sessions` \| `allowed`        | `sub-sessions`          |
+| `steer-sessions` (☐ planned, SBP-AREQ8)                               | `refused` \| `sub-sessions` \| `allowed`        | `refused`               |
+| `session-profiles` (☐ planned, SBP-AREQ8)                             | profile names                                   | `[]`                    |
 | every key of [`[sandbox]`](../Configuration.md#sandbox-configuration) | as documented there                             | as documented there     |
+
+`start-sessions`, `steer-sessions` and `session-profiles` decide what the
+workload may do with other sessions
+([SBP-AREQ8](../Sandbox-Profiles.md#sbp-areq8-whether-a-sandboxed-agent-may-start-or-steer-sessions-is-a-permission-of-its-profile)).
+A name in `session-profiles` that no trusted layer defines is a validation error.
 
 ☐ Proposed (KBR-M12, [Key-Broker.md § What restricts a session](Key-Broker.md#what-restricts-a-session)).
 `home = "own"` gives the workload a home of its own: `ah agent start` uses
@@ -177,6 +185,8 @@ of its order. The orders reuse the policy floor's `Monotonicity` machinery
 | `limits.*`, `tmpfs-size`                                 | numerically lower                         |
 | `mmap-exec-policy`                                       | `allow` → `deny-with-allowlist` → `deny`  |
 | `mmap-exec-allowlist`                                    | to a subset                               |
+| `start-sessions`, `steer-sessions` (☐ planned)           | `allowed` → `sub-sessions` → `refused`    |
+| `session-profiles` (☐ planned)                           | to a subset                               |
 | `kind`, `image`, `vm-*`                                  | not overridable; select another profile   |
 
 Details of the orders: `allow-network` is an override of `network` (`true` ≡

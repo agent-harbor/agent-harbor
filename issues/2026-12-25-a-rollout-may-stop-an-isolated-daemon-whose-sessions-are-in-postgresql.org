@@ -1,0 +1,41 @@
+#+TITLE: A rollout may stop an isolated daemon whose sessions are in PostgreSQL
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ b2afeb33
+  :area: crates/ah-cli/src/daemon/isolated.rs
+  :spec: =specs/Live-Upgrades.md= (Daemon replacement, "A rollout's activation and isolated daemons": such a daemon is stopped when it provably holds no session)
+  :END:
+
+* Observed
+
+  =decide= counts the sessions of an older isolated daemon in the
+  =daemon.sqlite= it has open, or in the one at the usual path. A daemon
+  started with =AH_HUB_POSTGRES_URL= keeps its session records in PostgreSQL, so that file lists none of them.
+  If the daemon has no child process at that moment, because its sessions run
+  in units of their own or wait for a prompt, it counts as idle and gets
+  SIGTERM.
+
+* Expected
+
+  =specs/Live-Upgrades.md=, "A rollout's activation and isolated daemons",
+  stops such a daemon only when it provably holds no session. A daemon whose
+  session records are not in the file that was read is not provably idle. It is left running and reported with that reason.
+
+* Evidence
+
+  Found by reading =decide= and =live_sessions= in
+  =crates/ah-cli/src/daemon/isolated.rs= at b2afeb33; not reproduced.
+
+* Suggested direction
+
+  A test beside those of =isolated.rs=: a daemon directory whose hub keeps its
+  records in PostgreSQL, no child process, an empty =daemon.sqlite=. The
+  decision must be =Busy= with a reason.
+
+* Related
+
+  - =2026-12-10-the-isolated-daemon-stop-counts-interrupted-sessions-as-ended-though-the-spec-lists-only-stopped-completed-failed-cancelled-reclaimed.org=:
+    the same query with another cause.

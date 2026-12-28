@@ -26,7 +26,7 @@ after the study.
     loop reproduces.
 - [`prerun_check.py`](prerun_check.py): the validity rule, checked inside the exact image before
   the talker is stopped. Standard library only.
-- [`integ_runner.py`](integ_runner.py): the client on m4. `run` does the blocks, the audio and
+- [`integ_runner.py`](integ_runner.py): the client on Mac M4. `run` does the blocks, the audio and
   the context checks. `stt` transcribes the audio after the run.
 - [`integ_analysis.py`](integ_analysis.py): CER, the summary, the verdict, the validity
   conditions and the markdown. Standard library only.
@@ -40,7 +40,7 @@ after the study.
   - `test_integ_decode.py` needs torch, transformers 4.51 and the model's remote code. It skips
     without them.
   - The rest need pytest only.
-  - On m4: `~/vuc-work.noindex/integ/venv/bin/python -m pytest -q -c tests/pytest.ini tests`.
+  - On Mac M4: `~/vuc-work.noindex/integ/venv/bin/python -m pytest -q -c tests/pytest.ini tests`.
 
 ## Where variant 2's memory went
 
@@ -145,7 +145,7 @@ bytes in both runs, the first three rows. Tests check that the parts sum to the 
 
 ## Running it (phase 2, by the driver, after the operator approves the bars)
 
-Everything below runs from the worktree on m4, with `~/vuc-work.noindex/gpu2-lock` held by the
+Everything below runs from the worktree on Mac M4, with `~/vuc-work.noindex/gpu2-lock` held by the
 driver (owner line `voice-campaign … driver holds`). `<sha>` is the commit that registers
 `prereg.json`. Long commands go under `nohup … & disown`, with a log.
 

@@ -1,0 +1,88 @@
+#+TITLE: The session list can show a status older than the last lifecycle frame it follows
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-18
+  :observed_in: agent-harbor @ ad7f46c390 (ah 0.6.28, macOS arm64, local server)
+  :area: crates/ah-rest-server/src/handlers/sessions.rs, specs/REST-Service/API.md, specs/Session-Lifecycle.md
+  :END:
+
+* Observed
+
+  A Nim client's real-server test (=tests/test_real_server_fleet.nim= in that
+  client's own repository, not in this one; case
+  "list, follow, resume and resync") follows
+  =GET /api/v1/session-lifecycle/events= for a session until its
+  =session_completed= frame arrives, then reads =GET /api/v1/sessions= and
+  requires the listed status to equal the status that frame carries. Run
+  three times in a row against a local server on one Mac, it failed in runs
+  1 and 3 and passed in run 2:
+
+  #+begin_example
+  tests/test_real_server_fleet.nim(121, 47): Check failed: listed.items[0]["status"].getStr() ==
+    parseJson(lifecycle[^1].data)["status"].getStr()
+  #+end_example
+
+  The test does not print the two values. On a second Mac the test passed in
+  its one run. A probe there (three sessions, the list polled from the moment
+  =session_completed= arrived) saw the list already at the frame's final
+  status 0.2 to 0.5 s after the frame, so the race did not show on that
+  host.
+
+  The server is started as in the 2026-12-18 entry of
+  =issues/2026-11-29-a-failed-session-writes-its-terminal-status-event-three-times-so-its-history-grows-after-it-reads-failed.org=
+  (a local =ah server start= under a fresh temporary root; the sessions fail
+  at workspace preparation, whose =session_completed= frame carries
+  =failed=).
+
+* Expected
+
+  Not specified. Proposed: once the lifecycle feed has delivered a frame for
+  a session, =GET /api/v1/sessions= lists that session with at least that
+  status. The record that produces the frame is visible to the list before
+  the frame is sent. The WebUI sidebar relies on this already: it reads the
+  list once and on =resync=, then applies frames to its rows
+  (=specs/REST-Service/API.md= § Session Lifecycle Feed), so a list read
+  after a frame that is older than the frame would undo it.
+
+* Evidence
+
+  - The failing check above: 2 failures in 3 consecutive runs of the
+    compiled test on one Mac (ah 0.6.28 release build).
+  - The probe's timings on the other Mac: frames for three sessions, then
+    the list's status of each, sampled every half second from the frame's
+    arrival.
+  - Inferred, not measured: on the slower host the list is read before the
+    session's stored status reaches the value the frame already carries, or
+    the frame and the listed status come from two writes made in different
+    orders. Printing both values when the check fails would settle it.
+  - These suites first ran against a macOS server on 2026-12-18. Linux has not been
+    measured.
+
+* Suggested direction
+
+  Make the test print the listed and the framed status on failure, and run
+  it repeatedly on the host where it fails. In the server, send a lifecycle
+  frame only after the status it carries is committed where
+  =GET /api/v1/sessions= reads it, with a server test that reads the list in
+  the frame's handler and requires the frame's status.
+
+* Related
+
+  - =issues/2026-11-14-the-session-list-projection-sometimes-disagrees-with-the-detail-for-a-dormant-session-under-load.org=
+    (open; the list projection lagging the latest status write, one of the
+    two explanations inferred above. That record is a Dormant session under
+    load; this one is a list read right after the feed's completion frame,
+    on an idle local server, so it is kept apart until one cause is shown
+    for both).
+  - =issues/2026-10-25-a-session-cache-refresh-can-overwrite-a-newer-status-or-revive-a-deleted-session.org=
+    (a cache-refresh race that lets a reader see an older status: a possible
+    cause here, not shown).
+  - =issues/2026-11-29-a-failed-session-writes-its-terminal-status-event-three-times-so-its-history-grows-after-it-reads-failed.org=
+    (its 2026-12-18 entry: the same suites, the same day, a failed session's
+    history read through REST).
+
+  In one of the probe's runs the feed delivered only =session_completed=, with
+  no =session_status_changed= first. The test requires at least two frames,
+  and that run did not fail on that host, so it is noted only.

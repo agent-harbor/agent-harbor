@@ -1,0 +1,123 @@
+#+TITLE: The daemon.sqlite history open ignores every error of its column and index guards, so some missing columns survive it
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-26
+  :observed_in: agent-harbor @ 884200ca67 (=agents=), a code read; nothing was run
+  :area: =crates/ah-local-db/src/chat_history.rs= (=EncryptedChatHistoryStore::ensure_schema_reporting=), =crates/ah-local-db/src/chat_history/profile_throttle.rs= (=ensure_backfill_cursor_schema=)
+  :kind: design
+  :severity: low
+  :source: a read of the history stores' open-time column guards at 884200ca67, made while fixing the same form for another column, 2026-12-26
+  :END:
+
+* Observed
+
+  Read, not seen. The line numbers are at 884200ca67.
+
+  The SDS8 store (=EncryptedChatHistoryStore=, on =daemon.sqlite=) brings an
+  older store's tables up to date when it opens, in
+  =ensure_schema_reporting=. Three loops run their statements as
+  =let _ = sqlx::query(...).execute(pool).await;=, so every error is dropped,
+  not only the "duplicate column name" of a store that has the column:
+
+  - =chat_history.rs:1618= to =1644=: the =ALTER TABLE chat_sessions ADD COLUMN=
+    statements for =session_kind=, =account_email=, =task_id=,
+    =encrypted_source_blob=, =source_uncompressed_bytes=,
+    =source_compressed_bytes=, =account_key=, =org_id= and
+    =index_source_seq=, and two =CREATE INDEX IF NOT EXISTS= statements in the
+    same loop, =idx_chat_sessions_kind_updated= and
+    =idx_chat_sessions_org_updated=;
+  - =chat_history.rs:1664= to =1668=: the =org_id= and =owner_user_id=
+    columns of the sync-state tables other than =chat_backfill_cursors=;
+  - =profile_throttle.rs:67= to =74=, in =ensure_backfill_cursor_schema=
+    (called at =chat_history.rs:1613=): the nine added columns of
+    =chat_backfill_cursors= (three in =BACKFILL_CURSOR_ALTERS=, six in
+    =status::STATUS_COLUMN_ALTERS=) and its =org_id= and =owner_user_id=.
+
+  Two openers never fail here. But an =ALTER= or a =CREATE INDEX= that fails
+  for another reason (a busy database past its timeout, a read-only or full
+  disk, an I/O error) is dropped too. Whether the open then fails depends on
+  whether a later checked step of the same open names the missing column:
+
+  - Found by the same open, which then fails:
+    - =chat_sessions.account_key=: the checked =idx_chat_sessions_account_conv=
+      (=chat_history.rs:1646= to =1650=);
+    - =chat_sessions.session_kind=: the duplicate query of the open
+      maintenance (=sync.rs:1154= to =1161=, through =chat_history.rs:1674=);
+    - =chat_sessions.encrypted_source_blob= and
+      =chat_sync_conversations.org_id= and =owner_user_id=: the seeding query
+      (=sync.rs:1224= to =1237=), which runs on every open;
+    - only when the store holds duplicate sessions to merge:
+      =chat_sessions.account_email= (=candidate_columns=, =sync.rs:902= to
+      =906=), and the owner columns of =chat_sync_listings= (=sync.rs:998= to
+      =1007=) and of =chat_session_aliases= (=sync.rs:1070= to =1090=).
+  - Survive the open, which succeeds without them:
+    - =chat_sessions.task_id=, =source_uncompressed_bytes=,
+      =source_compressed_bytes=, =org_id= and =index_source_seq=, and the two
+      indexes;
+    - the owner columns of =chat_sync_accounts=, =chat_sync_account_throttle=
+      and =chat_accounts=;
+    - every added column of =chat_backfill_cursors=, its owner columns
+      included;
+    - with no duplicates to merge, =chat_sessions.account_email= and the
+      owner columns of =chat_sync_listings= and =chat_session_aliases=.
+
+  A column that survives shows its absence later, as an error of the first
+  statement that names it, in a read or a write that has nothing to do with
+  the open.
+
+* Expected
+
+  Not specified. Proposed: an open-time =ALTER TABLE ... ADD COLUMN= that
+  fails succeeds only when the column is there afterwards, an open-time
+  =CREATE INDEX IF NOT EXISTS= that fails fails the open, and any other failure
+  fails the open and names its cause. The comment of
+  =ensure_backfill_cursor_schema= states only the first part, "an =ALTER
+  TABLE= that finds its column already present fails and is ignored".
+
+* Evidence
+
+  Inferred from reading; nothing was run. The commit read is 884200ca67, and
+  the lines are named in =* Observed=. No run has shown such a failure. A
+  second reader checked this record against the code. It added the two
+  ignored =CREATE INDEX= results and the =chat_backfill_cursors= guards, and
+  the columns that a later checked step of the open finds. It found no
+  missing-column fallback that widens a scoped sync-state query.
+
+* Suggested direction
+
+  Replace each =let _ == with one check: after a failed =ALTER=, look again,
+  accept the failure only if the column is there now, and otherwise return
+  the =ALTER='s own error. Check the =CREATE INDEX= results like the other
+  statements of the open.
+
+* Related
+
+  - [[file:2026-12-26-two-concurrent-opens-of-a-history-sqlite-without-the-segment-format-column-can-both-add-it-and-the-later-open-fails.org][Two concurrent opens of a history.sqlite without the segment format column]]:
+    the other open-time column guard found in the same read.
+  - [[file:../specs/Encrypted-Chat-History-Database.md][Encrypted Chat History Database]]:
+    the SDS8 store and its schema.
+
+* Confirmation
+
+  Not yet confirmed. The behaviour is agent-harbor's, in =ah-local-db=. A
+  test of it belongs in =chat_history='s unit tests, on a SQLite store file,
+  because it needs a guard statement to fail for a reason other than a
+  present column.
+
+  - Input: a =daemon.sqlite= written before =task_id= (one surviving
+    column), and a second one before =account_key= (one column the open
+    finds).
+  - Sequence: make the guard's =ALTER= fail with "database is locked". Another
+    connection holds a write lock over the guards, with a short busy timeout
+    on the store's pool, and releases it before the open maintenance, through
+    a seam between the guards and the maintenance. Then call
+    =EncryptedChatHistoryStore::open_with_master_key=. The lock must be seen
+    held when the =ALTER= runs, or the test proves nothing.
+  - Assertions, exact: today the first open is =Ok= and
+    =pragma_table_info('chat_sessions')= has no =task_id=. The second open
+    fails at =idx_chat_sessions_account_conv=. After a fix both opens fail, and
+    the error contains "database is locked".
+  - Platforms: Linux and macOS, SQLite. Whether a PostgreSQL store needs the
+    same test is not read here.

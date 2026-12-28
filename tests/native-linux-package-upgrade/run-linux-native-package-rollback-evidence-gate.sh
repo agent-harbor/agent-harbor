@@ -197,7 +197,7 @@ SPECS = {
         old_survival_assertion="old_runner_survived_faulted_apk_upgrade",
         old_set_survival_assertion="old_n_runners_survived_repair",
         fault_status_key="faulted_apk_status",
-        fault_route="stale-runner-live-reference",
+        fault_route="unsupported-runner-protocol",
     ),
     "test-native-linux-pacman-rollback-upgrade": ProofSpec(
         target="test-native-linux-pacman-rollback-upgrade",
@@ -246,7 +246,7 @@ SPECS = {
         old_set_survival_assertion="old_n_ai_tool_runners_survived_repair",
         fault_status_key="faulted_apk_status",
         ai_tools=True,
-        fault_route="stale-runner-live-reference",
+        fault_route="unsupported-runner-protocol",
     ),
     "test-native-linux-pacman-ai-tools-rollback-upgrade": ProofSpec(
         target="test-native-linux-pacman-ai-tools-rollback-upgrade",
@@ -512,7 +512,10 @@ class ProofValidator:
             self.require_file("apk-scriptlet-env-probe.env", nonempty=True)
             self.require_file("apk-scriptlet-env-probe.fault", nonempty=True)
             self.require_file("stale-runner-live-reference-before-fault.json", nonempty=True)
-            self.require_file("stale-runner-live-reference-cleared.json", nonempty=True)
+            self.require_file("stale-runner-live-reference-removed.path", nonempty=True)
+            self.require_file("unsupported-runner-live-reference-before-fault.json", nonempty=True)
+            self.require_file("unsupported-runner-refusal.log", nonempty=True)
+            self.require_text_contains("unsupported-runner-refusal.log", "declares unsupported protocol version")
             self.require_log_pair("apk-query-after-failed-upgrade")
             self.require_log_pair("apk-query-after-repair")
         elif self.spec.family == "pacman":
@@ -556,9 +559,13 @@ class ProofValidator:
             self.check("faulted_pacman_status records observed Pacman status 0", fault_status == 0, fault_status)
 
         if self.spec.family == "apk":
-            self.check("APK fault route uses stale runner live reference", self.assertions.get("fault_injection_route") == self.spec.fault_route, self.assertions.get("fault_injection_route"))
+            self.check("APK fault route uses a live runner of an unsupported protocol", self.assertions.get("fault_injection_route") == self.spec.fault_route, self.assertions.get("fault_injection_route"))
             self.assert_true("stale_runner_live_reference_created")
-            self.assert_true("stale_runner_live_reference_cleared_before_repair")
+            self.assert_true("stale_runner_live_reference_kept_by_refused_upgrade")
+            self.assert_true("stale_runner_live_reference_removed_by_repair")
+            self.assert_true("unsupported_runner_live_reference_created")
+            self.assert_true("unsupported_runner_refusal_reported")
+            self.assert_true("unsupported_runner_ended_before_repair")
         else:
             self.check("fault is before-adoption", self.assertions.get("fault") == self.spec.fault_route, self.assertions.get("fault"))
 

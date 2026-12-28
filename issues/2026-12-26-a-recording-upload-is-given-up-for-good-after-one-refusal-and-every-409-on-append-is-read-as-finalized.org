@@ -1,0 +1,139 @@
+#+TITLE: A recording upload is given up for good after one refusal, and every 409 on append is read as finalized
+
+* Issue
+  :PROPERTIES:
+  :status: provisional (confirming: the red tests of the fix on branch refusal-counters-and-upload-retries, 2026-12-26)
+  :recorded: 2026-12-26
+  :observed_in: agent-harbor @ 6fa8380a
+  :area: crates/ah-server/src/uploader.rs, crates/ah-server/src/direct_upstream.rs, crates/ah-rest-server/src/middleware/rate_limit.rs
+  :kind: design
+  :severity: medium
+  :source: a source read of the agents line at 6fa8380a: uploader.rs (is_terminal_error), direct_upstream.rs (refusal_of, the 409 arm of append, forget_connection), middleware/rate_limit.rs
+  :END:
+
+* Observed
+
+  - *=uploader.rs= gives a session up on any =4xx=.* =is_terminal_error()=
+    is =status.is_client_error()=, so it is true for =429=, =408=, =413=
+    and =425= as well. On it the uploader sets =aborted = true= and clears
+    =pending=, and frames that arrive later for that session are dropped
+    while the daemon runs. One =429= or =408= ends that session's upload. A
+    daemon restart asks again, and is refused again if the cause is still
+    there.
+  - *=direct_upstream.rs= reads every =409= on append as "finalized".* The
+    =409= arm sets =acked = total= and =finalized = true= without reading
+    the body. Today the only =409= this client can get on append is
+    =session finalized=: the hub's other =409=, =stale recording
+    generation=, goes only to appends that name a recording generation,
+    which this client does not send. The arm is fragile, not wrong today. A
+    =409= of any other cause, now or later, or from a proxy in between,
+    would end the upload as if it had completed, and records the hub never
+    accepted would be counted as sent.
+  - *The bounded count starts again on every reconnect.* =refusal_of()=
+    gives a session up at the third refusal of the bounded class, but
+    =forget_connection= sets the count back to 0 whenever the link to the
+    hub reconnects. A daemon whose link reconnects often enough keeps asking
+    for a refused session without end.
+  - *The general rate limiter's =429= says nothing about when to retry.* It
+    has no =Retry-After= header and no =retryAfterSeconds= body. The limiter
+    computes the wait but drops it, so even a client that treats =429= as
+    transient can only guess. This limiter is skipped for requests without a
+    non-loopback =X-Forwarded-For=, so its =429= reaches a client only behind
+    a proxy that sets that header. Some of the hub's other =429=s carry a
+    wait in =retryAfterSeconds=, which =direct_upstream.rs= already reads.
+
+* Expected
+
+  Not specified. Proposed: a refusal that can pass (=429=, =408=, =425=,
+  =5xx=) is retried with the server's =Retry-After= when it gives one, else
+  with a capped backoff with jitter, in both clients. =403=, =410=
+  =session_deleted= and a registration refusal stay final. A =409= on
+  append counts as finalized only when its body says =session finalized=.
+  The bounded count belongs to the session, not to the connection.
+
+* Evidence
+
+  - Inferred from reading the agents line at =6fa8380a=; nothing was run.
+    The commits read are that tip and, for the older builds, =068e7c07=.
+  - Checked by a separate reader against the code at =6fa8380a=. The check
+    narrowed the =409= claim to a fragility (no =409= but =session
+    finalized= reaches this client today) and the =429= claim to the
+    general limiter behind a proxy that sets =X-Forwarded-For=.
+  - Neither client asks the hub for its high-water mark when it resumes.
+    Each resumes from its own file, written after the =200= with
+    tmp-then-rename and no fsync. (=direct_upstream.rs= does take the hub's
+    number from a finalize answered =409= with a count mismatch, and starts
+    again from 0 after a =404=.) A stop between the hub's =200= and that
+    write resends ranges the hub already has. That is harmless: the hub
+    answers =200= and is idempotent. No test covers it.
+  - The local recording stays when an upload is given up.
+  - Builds before the agents fix of 6 December (=068e7c07=) give a direct
+    session up on any =4xx= except =401=. That fix made =408=, =425=, =429=
+    and =413= transient in =direct_upstream.rs= only.
+
+* Suggested direction
+
+  - =uploader.rs=: classify like =direct_upstream.rs= does. Make =429=,
+    =408=, =425= and =5xx= transient, honour =Retry-After=, and use capped
+    backoff.
+  - =direct_upstream.rs=:
+    - read the =409= body: only =session finalized= is finalized, and any
+      other =409= is bounded;
+    - keep =bounded_refusals= per session across reconnects;
+    - honour =Retry-After= from the header as well as from the body.
+  - Red tests:
+    - =429= with and without =Retry-After=;
+    - =408=;
+    - =503=;
+    - a =409= whose body is not =session finalized= (a stubbed server),
+      which must not finalize;
+    - repeated reconnects with a bounded refusal, which must end in a
+      give-up after N, not loop;
+    - a stop between the hub's =200= and the offset save, then a restart,
+      which must resend and get =200=.
+  - Count given-up uploads by reason on the client, as the hub counts its
+    refusals.
+  - Whether a given-up session may be uploaded again later from its local
+    recording is for the spec of direct upload to decide. If it does not
+    allow it today, propose the text before building it.
+
+* Related
+
+  - =issues/2026-12-26-the-hub-refuses-recording-appends-far-more-often-since-23-december-and-its-metrics-cannot-say-which-refusal.org=:
+    the hub side of the same refusals.
+  - =issues/2026-10-27-a-session-launched-directly-on-a-fleet-host-never-reaches-the-fleet-hub.org=
+    (in progress) names =is_terminal_error= as the reason a =404= stops the
+    upload. This record is about the transient refusals that stop it too,
+    and about the =409= misreading.
+  - Searched before filing: =issues/= for =is_terminal_error=, =refusal_of=,
+    =give_up=, =forget_connection= and =Retry-After=. The other hits are
+    about the turn gate's spend check and about LLM-provider =429=s and
+    limits. None covers these.
+
+* Confirmation
+
+  Not yet confirmed. Each claim in =* Observed= has at least one test in
+  agent-harbor: the client's in =crates/ah-server= (=cargo test -p
+  ah-server=), the limiter's in =crates/ah-rest-server=, on Linux; the code
+  under test is not platform-specific. Each must fail at
+  =6fa8380a= for the stated reason, with an exact comparison:
+
+  - =uploader.rs=, any =4xx= is terminal: a unit test classifies a =429=,
+    =408= and =425= answer as not terminal and a =403= as terminal; and
+    =tests/uploader_flush_block.rs= drives the uploader against a stand-in
+    hub that answers every append =429=: the session's frames must stay
+    pending and its upload must not be aborted.
+  - =direct_upstream.rs=, every append =409= is finalized: in
+    =tests/direct_upstream_b.rs= a stand-in hub answers an append =409= with
+    a body that is not =session finalized=; the session must not be marked
+    finalized, and the records must not be counted as sent.
+  - The bounded count starts again on every reconnect: a unit test gives a
+    session two bounded refusals, drops the connection, and asserts the
+    count is still 2.
+  - The general rate limiter's =429= carries no wait: a test in
+    =crates/ah-rest-server=, beside the limiter's tests in
+    =middleware/rate_limit.rs=, drives =rate_limit_middleware= with a
+    non-loopback =X-Forwarded-For= past the limit and asserts that the
+    =429= carries the limiter's wait in =Retry-After= (and
+    =retryAfterSeconds=); at =6fa8380a= it carries neither. Not written yet;
+    the client fix does not change the limiter.

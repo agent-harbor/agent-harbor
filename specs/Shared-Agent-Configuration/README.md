@@ -109,8 +109,8 @@ release gets a facet-diff line from the upkeep check.
 
 ### SAC-AREQ6: Every launched agent loads AGENTS.md, and Agent Harbor normalizes the agents' behaviour
 
-_Approved 2026-12-13 by sac-mgr on the operator's decision of 2026-12-13._
-Stated by the operator on 2026-12-13 (relayed by sac-mgr): "Agent harbor
+_Approved 2026-12-13 by the operator._
+Stated by the operator on 2026-12-13: "Agent harbor
 should aim to normalize the behavior of all third-party agents by
 configuring them to load AGENTS.md files, and potentially even by
 implementing some of the other more advanced rules through clever use of our
@@ -459,7 +459,8 @@ The per-agent choice of delivery is a property of the launcher
 **GUI applications** (SAC-M9). A GUI launcher (`cursor`, `antigravity`)
 delivers to the application's own launch arguments or user-level locations
 (rules 1 and 2) only when the application instance runs with a home of the
-session's own; otherwise it uses workspace files under rule 3. For a GUI
+session's own, or with the managed home below; otherwise it uses workspace
+files under rule 3. For a GUI
 application the home that counts is the one its process runs with, not the
 one the launch names, so the launcher decides it
 (`ah_agents::agent_config::delivery::launch_home`). Production launches reach
@@ -478,7 +479,132 @@ application or the window it opened, and delivery's teardown follows it then.
 The operator decided (2026-12-18, "Keep the user's app; rule 3 (recommended
 for SAC-M9)") that production GUI launches keep the user's own application
 and deliver by rule 3: a private home or profile starts the app signed out.
-An opt-in for a managed home is [Open design point](#open-design-points) 5.
+An opt-in managed home
+([below](#an-opt-in-managed-home-for-the-gui-applications)) lets the user
+choose rule 2 instead.
+
+### An opt-in managed home for the GUI applications
+
+[status:proposed] Planned by SAC-M17; this text awaits approval. The
+operator proposed the opt-in on 2026-12-18, when keeping the user's
+application for production launches: "I guess we can support the managed
+home approach through an opt-in configuration flag in agent harbor". Its
+design was reviewed on 2026-12-27. A managed home is not the Agent
+Harbor-managed home of rule 2 (`$AH_HOME/agents/<agent>`), and the two share
+no code: that one serves a CLI agent's concurrent sessions and holds no
+login of the user's, while a managed home holds the login the user gave the
+application and serves one session at a time.
+
+**The setting.** `agent-config.agents.<agent>.managed-home` (bool, default
+`false`) exists for the GUI applications only, `cursor` and `antigravity`,
+under their aliases too
+([Agent-Specific.md § Agent names](Agent-Specific.md#agent-names)). It is
+honoured only from the `configured` tier: the system and user files, the
+database layers and a workspace file at its enrolled revision
+([Configuration.md § Security-critical keys and the monotonic policy floor](../Configuration.md#security-critical-keys-and-the-monotonic-policy-floor)).
+A value from any other layer is ignored and reported by
+`ah config --explain-security`, and no consent admits it: a repository or
+repo-user layer, a workspace file that is not enrolled, and the invoking
+user's environment, managed file, `--config` and command-line overrides.
+Neither a project nor an agent can therefore switch the setting on through
+configuration. `--managed-home` turns it on for one launch of
+`ah cursor-gui` or `ah antigravity`, under the guard below. A value from the
+user's own files applies to every launch of that application, launches from
+inside a session included. Under a third-party grant the setting is off and
+`--managed-home` is refused.
+
+**The home.** Each of the two applications has one managed home,
+`<state directory>/managed-homes/<agent>/`, owner-only (mode 0700). The
+state directory is the one that holds Agent Harbor's daemon database:
+`$AH_HOME` when it is set, otherwise
+`~/Library/Application Support/agent-harbor` on macOS and
+`$XDG_DATA_HOME/agent-harbor` on Linux, with a development build's worktree
+suffix. The managed home holds the application's home directory, its
+profile and, for Cursor, its extensions.
+
+The user creates it and signs in once:
+[`ah agent-config managed-home sign-in <agent>`](../CLI/agent-config.md#ah-agent-config-managed-home)
+creates the home and opens the application on it, and the user signs in
+there. `ah agent-config managed-home remove <agent>` deletes it. Agent Harbor
+never reads, copies or checks login data, in the managed home or in the
+user's own application, and copies nothing from the user's application into
+the managed home: sign-in lists the names of the user's Cursor extensions,
+for the user to install by hand.
+
+**What the two instances share.** On macOS an application writes its
+preferences into its preferences domain, which is the user's whatever the
+home, and its keychain items are the user's too. Where the application keeps
+its login decides whether the managed home can hold a login of its own,
+apart from the user's application. This is measured for each application
+before its launch is built, and if the login lives in a keychain item the
+user's application also uses, the design goes back to the operator before
+anything signs in.
+
+**Sandboxes cannot reach it.** No sandboxed session, one with
+`--home-isolation isolated` included, can read or write a managed home.
+`managed-homes` is one of the sensitive directories of a state directory,
+which every sandbox backend hides with no exception for what a launch
+grants: a read-write path or a working directory that names a path inside
+`managed-homes/`, or a directory that contains it, does not reach it. The
+macOS Seatbelt rules deny the path itself, so they cover what is created
+after the sandbox starts. The Linux backend hides what exists when the
+sandbox starts, so Agent Harbor creates `managed-homes/`, owner-only, before
+it starts any sandbox, as it creates the connector proposals' directory.
+
+**A launch with the setting on.** The launcher starts its own instance of
+the application on the managed home, with the system keychain, and stops
+that instance when the session ends (a GUI session lasts as long as the
+window it opened). What the application reads from its home is delivered by
+rule 2 into the managed home, and what it reads only from the workspace
+(Cursor's rules) stays under rule 3. Item by item, rule 2 applies as
+written, so a location already occupied in the managed home moves that item
+to rule 3. One session uses a managed home at a time, and sign-in holds it
+as a session does. The launch fails, and never falls back to the user's
+application, when:
+
+- `not-created`: the managed home does not exist yet (the user runs sign-in
+  first);
+- `busy`: another session, or a sign-in, uses it; the error names which;
+- `own-instance-running`: the user's own instance of the application is
+  running. Both instances would answer the application's preferences domain
+  and its other launches (the Dock, a folder opened with `open`), so the
+  managed instance runs only while the user's own instance is quit.
+
+While a managed instance runs, a launch of that application with the
+setting off is refused too (`managed-instance-running`), since its window
+would open in the managed instance. The launch report's delivery line names
+the managed home and the rules used. With the setting off it says that the
+user's own application is used, and that rule 3 applies for that reason.
+
+For Antigravity, a folder with no project may get one created in the
+managed home's own project registry, so that a launch into a new folder
+works there ([Antigravity-Launcher.md](../Antigravity-Launcher.md), open
+question 12). The user's own `~/.gemini` is never written, and the question
+stays open for the user's own application.
+
+**Launches from inside a session.** An agent must not be able to switch the
+managed home on for a launch it makes. Configuration cannot do it (the
+setting, above). `--managed-home`, `sign-in` and `remove` are refused by the
+`ah` client, before it does anything else, when standard input is not a
+terminal or when the environment carries `AH_IN_AGENT_SESSION`. Every launch
+sets that variable in its agent's environment; it is not among the variables
+the launcher removes from an agent's environment, and the sandbox's
+environment allow-list keeps it. A launch request to the daemon has no field
+for the setting, so a sandboxed session's launches through the daemon
+([Agent-Session-Supervision.md § 3.2](../Agent-Session-Supervision.md#32-the-daemon-launches-supervised-sessions))
+cannot ask for it.
+
+This is a guard, not a boundary. It does not reach an agent of an
+application instance that Agent Harbor did not start: a production launch
+hands the window to the user's own running application, whose agents and
+terminals carry no mark. An agent whose shell gives it a terminal passes the
+terminal check, and an agent that runs unsandboxed as the user can remove
+the variable, write the user's configuration file, or start the application
+on the managed home without Agent Harbor. The boundary is the sandbox, which
+hides the managed homes.
+
+**Platforms.** macOS first. Linux and Windows are not designed: a launch
+with the setting on is refused there (`unsupported-platform`).
 
 ## Capability facets and the launch report
 
@@ -766,14 +892,16 @@ here.
    template's `$ARGUMENTS` stay unsubstituted in the file; the model applies
    the typed arguments itself, so the line is reported `partial`. Not
    implemented; needs the operator's approval.
-5. An opt-in managed home for the GUI applications (SAC-M9) [status:open].
+5. An opt-in managed home for the GUI applications (SAC-M9) [status:proposed].
    An Agent Harbor setting, off by default, that launches the GUI application
    on a home Agent Harbor manages, which the user signs in to once, so that
    its launches deliver by rule 2 to that home instead of rule 3
    ([Delivery](#delivery-where-translated-artifacts-go)). Not built in SAC-M9.
    The operator (2026-12-18), on keeping the user's application: "I guess we
    can support the managed home approach through an opt-in configuration
-   flag in agent harbor".
+   flag in agent harbor". Its design, reviewed on 2026-12-27, is proposed in
+   [An opt-in managed home for the GUI applications](#an-opt-in-managed-home-for-the-gui-applications)
+   and planned as SAC-M17; it awaits approval.
 
 Taken up or withdrawn on 2026-12-16 (SAC-AREQ7 to SAC-AREQ10): Antigravity
 CLI's rule flag, path-scoped rules and nested `AGENTS.md` on touch have a

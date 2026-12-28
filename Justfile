@@ -2383,7 +2383,7 @@ test-incus-apk-package-base:
 test-incus-native-linux-apk-upgrade:
     @./tests/native-linux-package-upgrade/run-incus-apk-upgrade-test.sh
 
-# Run the Incus-backed APK/apk before-adoption rollback proof (stale runner live reference) for M6.
+# Run the Incus-backed APK/apk before-adoption rollback proof (live runner of an unsupported protocol) for M6.
 test-incus-native-linux-apk-rollback-upgrade:
     @./tests/native-linux-package-upgrade/run-incus-apk-rollback-upgrade-test.sh
 
@@ -8761,7 +8761,8 @@ run-loop-driver *args:
 # Generate distributable Linux packages in two variants:
 #
 # 1. Lightweight packages (default): `bundle-deb`, `bundle-rpm`
-#    - Built with nfpm from portable binaries (~15-20MB)
+#    - Built with nfpm from portable binaries (no fixed size: see
+#      specs/Packaging.md, Distribution Formats)
 #    - Use system dynamic linker (no Nix dependency)
 #    - Declare proper system package dependencies (fuse3)
 #    - Recommended for standard distribution

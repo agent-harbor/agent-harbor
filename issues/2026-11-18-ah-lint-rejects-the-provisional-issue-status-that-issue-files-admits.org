@@ -6,6 +6,7 @@
   :recorded: 2026-11-18
   :observed_in: agent-harbor @ e6e5ebacd2
   :area: crates/ah-cli/src/lint/rules.rs
+  :kind: bug
   :END:
 
 * Observed
@@ -35,6 +36,11 @@
   cover a provisional one. So a conformant provisional issue fails the
   linter, and the only way to pass it is the stretch the guide forbids.
 
+  Issue-Files.md § "The provisional state" says what the state is for: "A
+  finding recorded from reading specifications or code has quotes and reasoning
+  and no such observation. =provisional= is the state that says so on the
+  record's face".
+
 * Evidence
 
   On 2026-11-18, with the =ah= built from origin/agents e6e5ebacd2 + M2 P10
@@ -43,7 +49,56 @@
   printed the error above. That file is unchanged on origin/agents
   e6e5ebacd2.
 
+  Still so on 2026-12-26: =ah= 0.6.25-dev prints the same error, and at
+  b2afeb3367ee =ISSUE_STATUS_VALUES= (=crates/ah-cli/src/lint/rules.rs:1057=)
+  has the same three values. Both readers of the status use it: the property
+  drawer (=:1433=) and the older header table (=:1697=). Each takes the first
+  token of the value and compares it with the list. Newer code knows the state:
+  =WorkspaceIssueStatus= (=crates/ah-rest-api-contract/src/workspace_index.rs:20=)
+  has =Provisional=, and the workspace index counts it as live. In =issues/= at
+  that commit 1070 records are =provisional=; 7 of them have no
+  =* Confirmation= section, which the rule for that section would refuse.
+
+  Reproduced on 2026-12-28 with the released 0.6.29 and with 0.6.25-dev, on a
+  minimal complete record,
+  =issues/2026-12-28-example-provisional.org=:
+
+  #+begin_example
+  ,#+TITLE: The example command prints nothing
+
+  ,* Issue
+    :PROPERTIES:
+    :status: provisional
+    :recorded: 2026-12-28
+    :observed_in: agent-harbor @ b8f4afdafc
+    :area: example
+    :END:
+  #+end_example
+
+  followed by one line of text under each of =* Observed=, =* Expected=,
+  =* Evidence=, =* Related= and =* Confirmation=. Both versions print this and
+  exit 1:
+
+  #+begin_example
+  issues/2026-12-28-example-provisional.org:
+    [ERROR] Line:5: Invalid :status: 'provisional'; the closed vocabulary is filed, open, in_progress. Closure is deletion, so there is no terminal value
+
+  1 error(s), 0 warning(s) in 1 file(s)
+  Error: Linting failed: 1 error(s) found
+  #+end_example
+
+  The same file with =:status: open= passes on both versions, so the status is
+  its only error.
+
 * Suggested direction
+
+  The linter follows the specification, not the other way round. The state has
+  rules of its own (it is not confirmable, it requires =* Confirmation=, and it
+  has its own transitions), the guide and the newer code are built on it, and
+  the records use it. Removing it would leave a finding made by reading with
+  =open=, which says that someone saw the defect happen, or =filed=, which says
+  that nobody has investigated it. Issue-Files.md already plans the change
+  (§ "The =provisional= state" under its planned changes).
 
   Add =provisional= to =ISSUE_STATUS_VALUES= and to the admitted-values test
   beside it, and check whatever else the linter requires of a provisional

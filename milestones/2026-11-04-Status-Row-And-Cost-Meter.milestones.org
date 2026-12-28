@@ -468,7 +468,7 @@
    :executor: the M16 driver
    :END:
 
-   From =issues/2026-12-09-the-local-request-capture-keeps-two-full-copies-of-every-request-body-in-tmp-and-fills-a-hosts-ram.org= (main-manager, 2026-12-09: arch's RAM-backed =/tmp= 22 of 32 GB full, 17 GB of it capture directories; 2026-12-10: the per-user =/tmp= quota exhausted at 01:13-02:05 and 05:35, writes failed with =EDQUOT= and sessions got =502=s). The capture wrapper kept two full copies of every request body per session, =plaintext/= and the =body= of =requests.jsonl=, in =$TMPDIR=, unbounded and never removed. LLM-Request-Capture.md LRC-AREQ8. The operator decided its choices on 2026-12-10: no request bodies in an ordinary session (only with fixtures asked for), a 2 GiB cap per session with the oldest evicted first and each eviction logged, a 30-day retention removed by the next launch, no delta storage; "Everything could be configurable", so each is an =[llm-proxy]= key beside =persist-usage=. Top priority from 2026-12-10, ahead of M9k. Every heavy build and test of it runs on bare-003.
+   From issue =2026-12-09-the-local-request-capture-keeps-two-full-copies-of-every-request-body-in-tmp-and-fills-a-hosts-ram= (superseded by 5659ebf3528a). On a host with a RAM-backed =/tmp=, capture directories took up most of the used space; later the per-user =/tmp= quota ran out, writes failed with =EDQUOT= and sessions got =502=s. The capture wrapper kept two full copies of every request body per session, =plaintext/= and the =body= of =requests.jsonl=, in =$TMPDIR=, unbounded and never removed. LLM-Request-Capture.md LRC-AREQ8. The operator decided its choices on 2026-12-10: no request bodies in an ordinary session (only with fixtures asked for), a 2 GiB cap per session with the oldest evicted first and each eviction logged, a 30-day retention removed by the next launch, no delta storage; each is configurable, as an =[llm-proxy]= key beside =persist-usage=. Top priority from 2026-12-10, ahead of M9k. Every heavy build and test of it runs on a build host.
 
 *** Deliverables
     - [X] 1. The capture root is on disk: the user's cache directory (=ah_domain_types::capture_dir::default_capture_root=: =$XDG_CACHE_HOME/agent-harbor/request-capture=, =~/Library/Caches/…= on macOS, the on-disk =%TEMP%= on Windows), never =$TMPDIR= on Linux, and not under the state roots a sandboxed agent cannot see. =llm-proxy.capture-dir= moves it (exported as =AH_REQUEST_CAPTURE_ROOT=, so every reader finds the same directory); =AH_REQUEST_CAPTURE_OUT_DIR= still overrides one launch; the =0700= / =0600= modes and the Q115 checks hold there.
@@ -1597,11 +1597,11 @@
 ** M9j: Windows live link into a running viewer
    :PROPERTIES:
    :status: blocked
-   :depends_on: M9i
+   :depends_on: M9i M9p
    :executor: the M9i Windows driver
    :END:
 
-   Split out of M9i by the manager's decision of 2026-12-05: the one M9i case not verified on Windows. A link from the OS cannot reach a viewer there, because the daemon refuses every dashboard and viewer registration on Windows (=ah-server/src/dashboards.rs=: =OsProcessTable::start_time= has no Windows reader, and a peer whose sandbox attestation is =Unknown= is refused). Blocked on =issues/2026-12-04-on-windows-the-daemon-refuses-every-dashboard-and-viewer-registration-so-no-link-or-intent-reaches-a-viewer.org=; it resumes when that issue is fixed. No code of =ah-url-handler= or =ah open= is expected to change.
+   Split out of M9i by the manager's decision of 2026-12-05: the one M9i case not verified on Windows. A link from the OS cannot reach a viewer there, because the daemon refuses every dashboard and viewer registration on Windows (=ah-server/src/dashboards.rs=: =OsProcessTable::start_time= has no Windows reader, and a peer whose sandbox attestation is =Unknown= is refused). Blocked on =issues/2026-12-04-on-windows-the-daemon-refuses-every-dashboard-and-viewer-registration-so-no-link-or-intent-reaches-a-viewer.org=; it resumes when M9p, which fixes that issue, is done. No code of =ah-url-handler= or =ah open= is expected to change.
 
    Governing text: Handling-AH-URL-Scheme.md § OS Integrations, Windows, and AUL-AREQ4..6; Intents.md § Open a session popup, "From =os=".
 
@@ -1657,12 +1657,10 @@
    :depends_on: M2h
    :END:
 
-   The operator's decision of 2026-12-11: a configurable host-wide total cap on request captures, evicting the oldest closed sessions' captures first, logged. LLM-Request-Capture.md LRC-AREQ9. The default is the operator's (DECISION NEEDED; proposed 10 GiB, the value =DEFAULT_CAPTURE_TOTAL_MAX_BYTES= holds until the decision).
-
-   Open: the operator's decision on the default cap (deliverable 1).
+   The operator's decision of 2026-12-11: a configurable host-wide total cap on request captures, evicting the oldest closed sessions' captures first, logged. LLM-Request-Capture.md LRC-AREQ9. The default is 10 GiB (=DEFAULT_CAPTURE_TOTAL_MAX_BYTES=), a design decision of the principles council, reversible.
 
 *** Deliverables
-    - [ ] 1. =llm-proxy.capture-total-max-bytes= (integer at least 1, default per the decision), applied only from the operator's layers, exported as =AH_REQUEST_CAPTURE_TOTAL_MAX_BYTES= like the other capture keys, with an =ah config= test.
+    - [ ] 1. =llm-proxy.capture-total-max-bytes= (integer at least 1, default 10 GiB), applied only from the operator's layers, exported as =AH_REQUEST_CAPTURE_TOTAL_MAX_BYTES= like the other capture keys, with an =ah config= test.
     - [X] 2. =llm_api_proxy::capture_dir::enforce_total_cap(root, max_bytes, now)=, run by each launch, in local and in remote mode, after =remove_expired_session_dirs= and before it creates its directory: measures every session directory under the root and, while the total is over the cap, removes whole closed (unheld) sessions' directories, oldest last write first; a held directory is never removed; each removal is logged with its size and the totals.
     - [X] 3. =Configuration.md=, =configuration-keys-inventory.md= and the regenerated config schema carry the key.
     - [X] 4. Neither sweep (LRC-AREQ8's retention, LRC-AREQ9's cap) removes a live session's directory on Windows, or a starting one anywhere. On Windows the launch holds its directory with a handle that does not share deletion, and the sweep needs a handle for deletion before it removes anything. Both sweeps leave a directory written since they measured it, and the cap leaves one written in the last 15 minutes. A launch whose hold a sweep refuses tries again, and makes the directory again when it is gone.
@@ -1731,6 +1729,214 @@
       status: pending (not run on this change: where it was tried there is no systemd user manager, and the launch ends before the capture starts)
       allowed_mocks: the agent and the provider
       falsifying_mutation: leaving the capture directory out of the sandbox's mounts must fail it; to be shown with the first run.
+
+** M9l: A sandbox profile's access to viewers and dashboards on macOS (SBP-AREQ7)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M9k
+   :executor: the M16 driver
+   :END:
+
+   =agent-harbor-ui= takes effect on macOS as it does on Linux. Waits for a macOS host to run its tests on; nothing else waits for it.
+
+*** Deliverables
+    - [ ] 1. The launcher of a Seatbelt sandbox claims it with the daemon, and the daemon recognizes the sandbox's processes, and no process outside it or of a later sandbox, for as long as the claim stands.
+    - [ ] 2. =ah session view= and =ah tui= keep asking to be registered while they run, and the launch's warning that the setting has no effect is gone on macOS.
+    - [ ] 3. Sandbox-Profiles.md SBP-AREQ7 states the macOS identity.
+
+*** Verification
+    - test_name: a viewer under a Seatbelt profile that allows it registers
+      file: crates/ah-cli/tests, cfg(macos)
+      description: The built =ah agent start= runs a viewer in place of an agent. With an allowing profile it registers and gets its popup; with the built-in =local= it is refused. A process that starts after the sandbox ended is not admitted by its claim.
+      status: pending
+      allowed_mocks: the agent, a shell script that starts the viewer.
+      falsifying_mutation: ignoring the claim, claiming =allowed= whatever the profile says, or keeping the claim after the sandbox ended.
+
+** M9m: A sandbox profile decides whether its agent starts and steers sessions (SBP-AREQ8; Linux)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M9k
+   :executor: the M16 driver
+   :END:
+
+   Sandbox-Profiles.md SBP-AREQ8, with its design decisions. On Linux the daemon accepts a sub-session from a sandboxed agent and refuses it steering; that stays the default. It comes before M9p, so that a user has the setting before Windows recognizes sandboxed clients.
+
+*** Deliverables
+    - [ ] 1. =start-sessions=, =steer-sessions= and =session-profiles= in the profile schema, the resolution, the tightening orders, the untrusted-layer rule and the resolved =SandboxSpec= (Sandbox-Profile-Catalog.md), with the regenerated configuration schema. A profile that keeps the defaults keeps its revision.
+    - [ ] 2. The launcher's claim carries the three resolved fields, and the session's record holds the same fields, the profile, its revision, whether an untrusted layer contributed to it, and a digest of the resolved sandbox settings. The daemon takes the stricter of the two, for the list the names in both.
+    - [ ] 3. One function decides starting and one steering, from the caller, its session and the target session, and nothing else in the daemon decides them. They sit in the existing gate in front of every handler, whose match over the requests stays exhaustive. =LaunchSupervisedSession= (start), =SendPrompt= (prompt), =StopTask= (interrupt) and =ClearTask= (end) consult them. Every other gated request, the routed =StopSession= and =SendSessionPrompt= included, stays with unsandboxed clients.
+    - [ ] 4. A session started under =allowed= takes a profile from =session-profiles=, resolved from trusted layers, and a workspace as SBP-AREQ8 states. A new working copy is made without running a hook or a filter of the repository, or refused. Every other field of the request is judged by the sub-session's allow-list.
+    - [ ] 5. A prompt from a sandbox carries the sending session into the steered session's record. A prompt and an interrupt from a sandbox are refused =waiting-for-person= while that session is held on a question, a permission gate or a blocking feedback request, checked in the step that delivers it. The Manager's mandate and its path are untouched: its answers do not travel over the control socket. A Manager session's own requests there are judged by its mandate as well.
+    - [ ] 6. A launch whose profile allows starting or steering gives the agent the launcher's own socket (SBP-AREQ8, "Reaching the daemon"); every other launch gives it none. Before that, a sub-session inherits the parent's secret shielding, sudo setting and launch tightenings, or is refused. =ah= uses it inside the sandbox as it uses the daemon's outside. The daemon judges the process that asked, not the launcher that passes the request on.
+    - [ ] 7. The investigation of a silent session sets both permissions to =refused=.
+    - [ ] 8. User documentation: the three fields with the manager and implementer example, and what an unsandboxed profile in =session-profiles= means.
+
+*** Verification
+    - test_name: a manager profile starts, prompts and stops an implementer session
+      file: crates/ah-cli/tests, Linux, the built =ah= and daemon with real sandboxes
+      description: SBP-AREQ8's observation, each case with the example's two profiles and the built-in =local=.
+      status: pending
+      allowed_mocks: the agents, shell scripts that call =ah=.
+      falsifying_mutation: ignoring =session-profiles=; judging =allowed= as =sub-sessions= and the reverse; reading the profile from the caller's request.
+    - test_name: steering reaches the sessions the profile names and no other
+      file: crates/ah-server tests
+      description: Every value of =steer-sessions= against the caller's own session, the one that started it, a sub-session, a sub-session's sub-session under a listed and under another profile, a session under a listed profile, one under a listed name an untrusted layer changed, one under another profile, an unsandboxed one, one whose parent only a REST request named, and one on a connected server.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: dropping the check of the own session, of its ancestors, of the list, of the profile's origin, or of the descent.
+    - test_name: no value of the setting opens another request
+      file: crates/ah-server tests
+      description: With every permission =allowed=, each gated request that SBP-AREQ8 does not name is refused to a sandboxed client. The list comes from the gate's own match, so a new request is in the test.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: letting the terminal attach or the socket tunnel through.
+    - test_name: the launcher's socket passes the named requests as the sandbox's own
+      file: crates/ah-cli/tests, Linux, a real sandbox
+      description: Over the socket the named requests are judged as the sandboxed process's, never as the launcher's; every other request is refused by the launcher and does not reach the daemon; with both fields =refused= there is no socket.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: passing a request on as the launcher's own; passing an unnamed request.
+    - test_name: a sandboxed Manager still answers within its mandate
+      file: crates/ah-rest-server tests, with a real daemon and a Manager session in a real sandbox
+      description: With =start-sessions= and =steer-sessions= at =refused= and at =allowed=: a question is answered and a permission gate approved when the mandate has =questions= and =permissions=, by the scheduler's delivery and by =ah inbox answer= and =ah inbox approve=; without the category both are refused by the consent rule. Over the control socket the same Manager's prompt needs =continue= and its stop is refused.
+      status: pending
+      allowed_mocks: the Manager's model, a script that returns the decision.
+      falsifying_mutation: applying the =waiting-for-person= refusal to the mandate's delivery; judging a Manager session by the fields alone.
+    - test_name: a prompt from a sandbox does not answer for the person
+      file: crates/ah-server tests, over a recorded session that waits for an approval
+      description: The prompt is refused =waiting-for-person= and the approval still waits, also when the session becomes held while the prompt is on its way; once a person has answered, the prompt is delivered and the record names the sending session.
+      status: pending
+      allowed_mocks: the agent
+      falsifying_mutation: dropping the check.
+    - test_name: a sub-session is no wider than its parent
+      file: crates/ah-rest-server tests, Linux
+      description: A parent with secret shielding on, sudo off and a tightened sandbox starts a sub-session: its launch has the same three, and a parent whose record lacks one of them is refused.
+      status: pending
+      allowed_mocks: the agent
+      falsifying_mutation: letting any of the three fall to the daemon's default.
+    - test_name: a new working copy runs nothing of the repository
+      file: crates/ah-cli/tests, Linux
+      description: A repository whose checkout hook and content filter write a marker file: a session started from a sandbox in a new working copy leaves no marker, or is refused.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: making the copy with the repository's own configuration in force.
+    - test_name: a started session is no wider than its caller's own settings or a listed profile
+      file: crates/ah-cli/tests, Linux
+      description: A launch that tightened its profile (no network) starts a session under its own settings: that one has no network either. A listed profile whose =kind= is =disabled= under another name brings the warning.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: resolving the caller's profile again by its name; matching the name =disabled=.
+    - test_name: a refusal survives a restart of the daemon
+      file: crates/ah-server tests
+      description: A profile with =start-sessions = "refused"= is refused before its launcher has claimed again with a restarted daemon; one with =allowed= has the defaults until then.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: judging by the claim alone, or by the record alone.
+    - test_name: a repository cannot widen the permissions
+      file: crates/ah-config-types tests
+      description: Setting a wider value, adding to =session-profiles=, and selecting or extending a user's wider profile are refused from an untrusted layer, and accepted from the user's.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: dropping each check in turn.
+
+** M9n: The token of a Windows sandbox meets its target (Local-Sandboxing-on-Windows.md § 5.3)
+   :PROPERTIES:
+   :status: planned
+   :executor: the M16 driver
+   :END:
+
+   Local-Sandboxing-on-Windows.md § 5.3 names, as its first ☐ Target, what the token of a sandboxed launch has to hold, and that this needs another design of the token. M9p relies on the token, so this comes first. It changes no admission.
+
+*** Deliverables
+    - [ ] 1. § 5.3 states the chosen design among those it names, as a design decision with its reason, and the marks of a sandboxed launch and of its session in the token.
+    - [ ] 2. The launch uses that token, the target is met and its warning is gone.
+    - [ ] 3. The agents Agent Harbor launches on Windows, their shells, git and the compilers they call work under it; what does not is listed in the spec.
+
+*** Verification
+    - test_name: the token of a sandboxed launch meets its target
+      file: crates/ah-sandbox-windows-e2e-tests, cfg(windows)
+      description: The state-hiding tests pass with a workload that tries what § 5.3's target names, on a Windows host.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: launching with today's token.
+
+** M9p: Windows recognizes a sandboxed client by its token (SBP-AREQ7, SBP-AREQ8)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M9k M9m M9n
+   :executor: the M16 driver
+   :END:
+
+   Local-Sandboxing-on-Windows.md § 5.3, "the daemon recognizes a sandboxed client by its token". It lets the daemon tell the user's own clients from sandboxed ones on Windows, so viewers and dashboards register there and M9j can resume, and the profile's permissions take effect. It depends on M9m because from then on a sandboxed client may steer only what its profile says, and the user needs the setting first. It fixes =issues/2026-12-04-on-windows-the-daemon-refuses-every-dashboard-and-viewer-registration-so-no-link-or-intent-reaches-a-viewer.org= and =issues/2026-10-13-windows-cannot-attest-a-recorder-control-peer.org=. Its tests run on a Windows host.
+
+*** Deliverables
+    - [ ] 1. =PeerProcess= has a Windows source: the client's token, read by impersonating the pipe's client, gives sandboxed (with the session), unsandboxed or unknown, as § 5.3 states. The daemon returns to its own identity on every path, a failed read included.
+    - [ ] 2. The launcher claims its sandbox by its session's mark. =agent-harbor-ui=, =steer-sessions= and =session-profiles= take effect, and the launch's warning for them is gone on Windows. Starting follows with M9q.
+    - [ ] 3. Every gate that asks for an unsandboxed client judges Windows by the same rule as Linux and macOS, unknown refused; the Windows exceptions in the daemon and in =recorder_control= are gone.
+    - [ ] 4. =OsProcessTable::start_time= has a Windows reader, so an unsandboxed viewer and dashboard register.
+    - [ ] 5. The specs' sentences that the pipe's owner-only access is the boundary on Windows are replaced, and the release notes say that a sandboxed agent on Windows now follows its profile.
+
+*** Verification
+    - test_name: a pipe client is judged by its token
+      file: crates/ah-ipc tests, cfg(windows)
+      description: Real child processes connect to a named pipe: one of the user is unsandboxed; one under the launch's token is sandboxed with its session; one in an AppContainer, one with another restricted token and one that does not let its token be read are not unsandboxed. The daemon's thread has its own identity after each.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: taking unknown for unsandboxed; not returning to the own identity after a failed read.
+    - test_name: a Windows profile decides as a Linux one does
+      file: crates/ah-cli/tests, cfg(windows), the built =ah agent start= and daemon
+      description: The cases of M9k's end-to-end test and of M9m's steering tests, and an unsandboxed viewer and dashboard that register.
+      status: pending
+      allowed_mocks: the agent, a script.
+      falsifying_mutation: ignoring the claim; keeping one of the Windows exceptions.
+    - test_name: the user's own clients keep working on Windows
+      file: crates/ah-server/tests, cfg(windows)
+      description: The CLI, the TUI and a recorder started outside a sandbox pass every gate they pass today, from an elevated and from an ordinary console.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: requiring an unelevated token.
+
+** M9o: Steering sessions by profile on macOS (SBP-AREQ8)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M9l M9m
+   :executor: the M16 driver
+   :END:
+
+   Waits for a macOS host to run its tests on, as M9l does.
+
+*** Deliverables
+    - [ ] 1. The claim of M9l carries M9m's fields, and steering follows them on macOS through the launcher's socket.
+    - [ ] 2. The launch's warning that =steer-sessions= has no effect is gone on macOS.
+
+*** Verification
+    - test_name: a manager profile prompts and ends an implementer session on macOS
+      file: crates/ah-cli/tests, cfg(macos)
+      description: M9m's steering tests on a macOS host, with sessions the user started.
+      status: pending
+      allowed_mocks: the agents, scripts that call =ah=.
+      falsifying_mutation: M9m's, on macOS.
+
+** M9q: Starting sessions by profile on macOS and Windows (SBP-AREQ8)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M9o M9p
+   :executor: the M16 driver
+   :END:
+
+   Also waits for the daemon's supervised launches on macOS and Windows (M4m and M4w of =milestones/Agent-Session-Supervision.milestones.org=): a sandboxed agent starts sessions only through them.
+
+*** Deliverables
+    - [ ] 1. Starting follows M9m's fields on both; on Windows the caller's session is the one its token names.
+    - [ ] 2. The launch's warning that =start-sessions= has no effect is gone on both.
+
+*** Verification
+    - test_name: a manager profile starts an implementer session on macOS and Windows
+      file: crates/ah-cli/tests, cfg(macos) and cfg(windows)
+      description: M9m's end-to-end test on a macOS and on a Windows host.
+      status: pending
+      allowed_mocks: the agents, scripts that call =ah=.
+      falsifying_mutation: M9m's, on each platform.
 
 ** M9h: Granted Extension intents reach the viewer, and M9d's end-to-end popup test
    :PROPERTIES:

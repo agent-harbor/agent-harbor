@@ -1,0 +1,98 @@
+#+TITLE: CI has not reached most Windows-only tests, and many of them need a throwaway machine
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-26
+  :observed_in: agent-harbor @ 309e39e2b0
+  :area: .github/workflows/ci.yml (=test-rust-windows=), Justfile (=test-rust-shard=), crates/ah-cli, crates/ah-sandbox-windows, crates/ah-sandbox-windows-e2e-tests, crates/ah-proc-contain
+  :kind: gap
+  :severity: medium
+  :source: a reading of the platform-gated tests before a release, 2026-12-26
+  :END:
+
+* Observed
+
+  1045 tests are compiled on Windows and not on Linux.
+
+  | What they touch                                                  | Tests |
+  |------------------------------------------------------------------+-------|
+  | only their own folders and processes                             |   814 |
+  | the machine or the account they run on                           |   187 |
+  | nothing, unless something is present, such as WinFsp or a guest  |    44 |
+
+  Of the 187, 94 act on any Windows machine, for an ordinary user too:
+
+  - 30 define or remove drive letters;
+  - 13 write job records into the real profile;
+  - 37 take a mutex that every sandboxed launch of the same logon session takes;
+  - 14 do less: they make and delete an AppContainer profile, open a connection
+    to a public address, only look at the machine's state, or check that a
+    guard refuses real drives.
+
+  The other 93 act only on a machine with WinFsp, an elevated account, a ReFS
+  volume or a registered enrollment service.
+
+  *CI selects all of them and has not reached them.* =test-rust-windows= runs
+  =just test-rust-shard 1 1= on a pull request into =dev=. The recipe selects
+  the whole workspace without =unified-e2e= and =cgroup-enforcement-tests=, so
+  the 187 are included. The job is =continue-on-error=. In the newest promotion
+  run (46184838207, 2026-11-28) the step "Set up the Reprobuild dev
+  environment" timed out and the test step was skipped. The record of
+  2026-10-10 describes this run and those before it.
+
+  *One part has its own workflow.* =windows-sandbox-state-hiding.yml= runs
+  =state_hiding_tests=, 37 of the 187. The public pages show no successful run
+  of the workflow as it stands. Two scratch runs that checked mutations
+  succeeded; one of them (48967194756) first ran the unmodified suite, which
+  had 22 tests then, and it passed.
+
+* Expected
+
+  Not specified. Proposed: every Windows-only test runs before a release, on a
+  machine that is thrown away afterwards. A developer's workstation is not such
+  a machine.
+
+* Evidence
+
+  Read, not run: the sources and =.github/workflows/ci.yml= at 309e39e2b0, and
+  the public run pages on 2026-12-26. A second reader repeated the
+  count, searched for missed tests with a method of their own, and checked the
+  workflows and the run pages.
+
+  - =ci.yml:2189-2206=: the job =test-rust-windows=, its =runs-on= and
+    =continue-on-error=. If the variable =CI_RUNNER_MODE= is =github-hosted=, it
+    runs on =windows-latest=, which GitHub makes anew for each job. Otherwise it
+    asks for the labels =self-hosted=, =windows= and =x64=, which do not say
+    that the machine is thrown away. The recorded runs had runners made anew for
+    each job (record of 2026-10-10).
+  - =Justfile:382-384= and =Justfile:2692-2693=: what the recipe leaves out and
+    what it runs.
+  - Runs 46184838207 (=CI=), 48967194756 and 48875284626 (=Windows sandbox state
+    hiding=, the two scratch runs).
+
+* Suggested direction
+
+  1. The job reaches its test step. That work is in the record of 2026-10-10.
+  2. The runner image has WinFsp. Without it the step "Mount AgentHarborFS
+     WinFsp host (drive Z:)" fails, and the test step after it does not run.
+     Whether the present image has it is not known here.
+  3. A failed or skipped Windows test step is visible at the promotion. See the
+     record of 2026-11-05.
+  4. Every test that skips itself is recorded. The service tests record their
+     skip and the missing privilege with =ci-skip-tracker=; WinFsp tests that
+     only print =[skip]= count as passed.
+  5. On self-hosted runners the job's labels ask for a machine that is thrown
+     away.
+
+* Related
+
+  - [[file:2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org]]
+  - [[file:2026-11-05-the-only-windows-rust-ci-lane-is-continue-on-error-so-ungated-unix-code-keeps-breaking-the-native-windows-build.org]]
+
+* Confirmation
+
+  Not yet confirmed by a run. What would show the repair: a promotion run whose
+  =test-results-windows-x64-1= artifact lists =smoke_tests=, =state_hiding_tests=
+  and =sandbox_workspace_agentharborfs_windows= with passed tests, and whose list
+  of skipped tests names each condition that was absent.

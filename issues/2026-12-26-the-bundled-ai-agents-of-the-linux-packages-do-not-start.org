@@ -1,0 +1,81 @@
+#+TITLE: The bundled AI agents of the Linux packages do not start: codex and codex-acp on supported distributions, claude-code-acp anywhere
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-26
+  :observed_in: agent-harbor @ 6fa8380a
+  :area: nix/packages.nix, packaging/nfpm/agent-harbor-ai-tools.yaml, scripts/verify-deb-install.sh
+  :kind: defect
+  :severity: high
+  :END:
+
+* Observed
+
+  In the published =agent-harbor-ai-tools= 0.6.19 (x86_64):
+
+  - =codex= and =codex-acp= need glibc 2.39. Ubuntu 22.04 has 2.35 and
+    Debian 12 has 2.36.
+
+    #+begin_example
+    Debian 12     codex: libc.so.6: version `GLIBC_2.39' not found (required by codex)
+    Ubuntu 22.04  codex: libc.so.6: version `GLIBC_2.39' not found (required by codex)
+    #+end_example
+
+    They also need =libssl.so.3=, =libcrypto.so.3= and =libcap.so.2=. The
+    package neither ships nor declares them; it depends on =ripgrep= and
+    =bubblewrap= only.
+
+  - =claude-code-acp= fails with Node.js 18, 20 and 22:
+
+    #+begin_example
+    Error: Cannot find module '/usr/lib/agent-harbor/claude-code-acp/dist/index.js'
+    #+end_example
+
+    The package installs that folder as
+    =/usr/lib/agent-harbor/pkg/0.6.19/lib/agent-harbor/claude-code-acp=. With
+    the path corrected the wrapper still fails, on Node.js 22:
+
+    #+begin_example
+    Error [ERR_REQUIRE_ASYNC_MODULE]: require() cannot be used on an ESM graph with top-level await.
+    #+end_example
+
+  =ah= is not affected, and it uses a working =codex= of the user's own when
+  there is one.
+
+* Expected
+
+  [[file:../specs/Packaging.md][Packaging.md]] lists =codex=, =codex-acp=,
+  =codex-code-mode-host= and =claude-code-acp= as contents of
+  =agent-harbor-ai-tools= (§ "Package Hierarchy" and the component table), so
+  each must start on the distributions the package is offered for.
+  =scripts/verify-deb-install.sh= names Ubuntu 22.04 and Debian 12 among them.
+
+* Evidence
+
+  The =codex= lines come from the loader and C library of each distribution's
+  =libc6= package, run from an unpacked folder on another host with
+  =--library-path= and =codex --version=. =codex-acp= is refused the same way
+  in the loader's list mode. The =claude-code-acp= lines come from the packaged
+  wrapper, run with the Node.js releases of nodejs.org.
+
+  By reading: =codex-portable= and =codex-acp-portable= in
+  =nix/packages.nix= patch the loader path of the nixpkgs builds, which are
+  linked against the newest glibc. No release check starts an agent:
+  =scripts/verify-deb-install.sh= is run on =agent-harbor-fs= only, and
+  =scripts/verify-electron-linux.sh= installs =agent-harbor-ai-tools= without
+  starting its programs. Run on the package itself, =verify-deb-install.sh=
+  reports a failing =claude-code-acp= as a warning, "may need nodejs". =codex-code-mode-host= is
+  not packaged at all.
+
+* Suggested direction
+
+  Package upstream's static musl releases of =codex= and =codex-acp=, with
+  =codex-code-mode-host= beside =codex=. Give =claude-code-acp= a launcher that
+  finds its package from its own location and starts the entry point directly.
+  Start every agent where the package is built.
+
+* Related
+
+  - [[file:2026-12-26-published-linux-packages-carry-programs-that-need-a-newer-glibc-than-the-2-31-floor.org][Published Linux packages carry programs that need a newer glibc than the 2.31 floor]]:
+    the same fault in Agent Harbor's own glibc-linked objects.

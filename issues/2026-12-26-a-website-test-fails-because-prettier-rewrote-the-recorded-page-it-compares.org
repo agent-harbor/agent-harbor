@@ -1,0 +1,57 @@
+#+TITLE: A website test fails because prettier rewrote the recorded page that it compares byte for byte, and nothing runs the website's tests
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-26
+  :observed_in: agent-harbor @ 68f915d97b (=agents=); the files are the same at 02e00a4ba2
+  :area: =tests/fixtures/public-channels/website-downloads-rendered.html=; =.prettierignore=; =apps/agent-harbor.com/test/release-messaging.test.tsx=
+  :kind: bug
+  :severity: low
+  :END:
+
+* Observed
+
+  =yarn workspace @agent-harbor/agent-harbor.com run test= fails in one test:
+
+  #+begin_example
+  the channel probe fixture is exactly what the download sections render
+  #+end_example
+
+  The test renders the website's two download sections and compares the result
+  byte for byte with the recorded page. React renders one long line; the
+  recorded page has 193 lines, in prettier's form.
+
+  No recipe and no workflow runs the website's tests, so the failure went
+  unnoticed.
+
+* Expected
+
+  The recorded page is what the sections render, and no formatter changes it.
+  The website's tests run where a change to the website is checked.
+
+* Evidence
+
+  - The page has had prettier's form since the commit that added it, 42caed40ac
+    (2026-11-13). The pre-commit =prettier= hook formats the text files it
+    knows unless its =exclude= or =.prettierignore= names them, and neither
+    named this one.
+  - Only the form differs: prettier, run on what the test renders, gives the
+    recorded page exactly.
+  - Regenerating the page alone would not last. With the repository's prettier
+    the hook's command rewrites the regenerated page at once; with the path in
+    =.prettierignore= it leaves it as it is.
+  - No call of the website's =test= script in =.github/=, =Justfile= or =scripts/=.
+
+* Related
+
+  - =tests/check-public-channels-test= reads the same page as the website of its
+    scenarios. With the 193-line form it can fail now and then:
+    [[file:2026-12-26-the-channel-probe-can-report-a-page-that-says-apple-silicon-as-one-that-does-not.org]]
+  - The same kind of fault in another file:
+    [[file:2026-11-27-the-integ-study-results-page-is-not-prettier-stable-while-its-checker-compares-it-byte-for-byte.org]]
+  - The smallest place that could run the website's tests is the =deploy-website=
+    job of =.github/workflows/deploy-sites.yml=. It installs the packages already,
+    and it runs for pull requests to =dev=, in the merge queue and before the site
+    is published. Its =build_command= could run the tests first and then
+    =just website-build=. Pushes to =agents= start no such job.

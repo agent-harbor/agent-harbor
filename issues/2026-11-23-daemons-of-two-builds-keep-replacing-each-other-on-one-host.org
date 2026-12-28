@@ -4,18 +4,18 @@
   :PROPERTIES:
   :status: open
   :recorded: 2026-11-23
-  :observed_in: nixos-ci-bare-004: =agent-harbor-fleet-server= (=/nix/store/xqpnsnz4…-agent-harbor-cli-0.6.17=) and pin 24.1 (=/nix/store/8rdjfbc8…-agent-harbor-cli-0.6.17=, agent-harbor =4b3c1a2f6c=)
+  :observed_in: agent-harbor @ 4b3c1a2f6c (the agents' pinned build, =/nix/store/8rdjfbc8…-agent-harbor-cli-0.6.17=) and the host's server build (=/nix/store/xqpnsnz4…-agent-harbor-cli-0.6.17=), on a Linux CI host
   :area: daemon start/replace (specs/Auto-Daemonization.md)
   :END:
 
 * Observed
 
-  On 2026-11-23 the user daemon on nixos-ci-bare-004 started 4 times within
+  On 2026-11-23 the user daemon on that host started 4 times within
   the minute 20:48 UTC, twice at 20:42, and again at 20:29, 19:20, 18:20,
   17:50 and 17:22 (=daemon.log=: =daemon started event="daemon_started"=,
   each preceded by =received shutdown signal; exiting daemon signal="SIGTERM"=).
   The =ah daemon serve --daemon-child= processes alternate between the
-  =agent-harbor-fleet-server= build and the pin 24.1 =ah= that the agent
+  host's server build and the pinned =ah= that the agent
   wrappers on the host run, and each new daemon is a child of whichever
   wrapper spawned it (=ppid= an =ah claude= recorder). A freshly started daemon
   held 450-700 MB within its first minutes.
@@ -26,9 +26,134 @@
   (Auto-Daemonization.md). Wrappers of a different build should reuse or
   adopt the running daemon, not replace it every few minutes.
 
+* Evidence
+
+  2026-11-23: the user daemon's =daemon.log= (the start and SIGTERM lines
+  quoted under Observed) and the processes' parents and store paths at the
+  time.
+
+  2026-12-25 (section "Also observed" below): the daemon units' names and
+  their process lists (=systemd= user units named =ah-daemon-*=), process
+  start and elapsed times (=ps -o etime=), and =rchar= from
+  =/proc/<pid>/io= sampled about once a minute; the log lines it names are
+  quoted from the code (crates/ah-server/src/client.rs and the other files
+  given there). Which side ended each old daemon is not measured.
+
+* Related
+
+  - [[file:2026-11-03-a-launch-whose-path-resolves-other-host-tools-replaces-the-running-daemon-of-the-same-build.org][An ah launch whose PATH resolves other host tools replaces the running daemon of the same build, with no upgrade involved]]
+  - specs/Auto-Daemonization.md
+
 * Notes
 
   Found while measuring daemon memory for AH-MEM-CAP
   (specs/Process-Memory-Bounds.md). Besides the churn itself, every
   replacement repeats the daemon's start-up allocation and drops whatever
   the old daemon held for its sessions.
+
+* 2026-12-19: one mechanism, a supervising unit that pins the older build
+
+  Observed with agent-harbor @ ad7f46c390 (ah 0.6.28 clients; also seen
+  with a 0.6.26 client) against a 0.6.25 daemon, on two Linux hosts whose
+  system configuration provides a systemd user unit that supervises the
+  per-user daemon, with a keepalive timer, and pins the older build. A newer
+  client started an agent (=ah codex=, 0.6.28). Six seconds later the daemon
+  log read:
+
+  : live daemon PID file belongs to a different payload version; terminating and respawning daemon
+
+  The evicted daemon was not inside the unit: it ran in an agent session's
+  scope. The client terminated the 0.6.25 daemon and spawned one of its own
+  build. Within a minute the 0.6.25 daemon was back, started by the unit.
+  The next client of the newer build evicts it again, and each cycle is a
+  goodbye and hello for the daemon's sessions and enrollments.
+
+  Evidence: =crates/ah-server/src/client.rs= (read at =ad7f46c390=), on a
+  live daemon of another payload version, asks =decide_replacement= and, on
+  =Replace=, logs the line above, terminates the daemon
+  (=terminate_unreachable_daemon=) and respawns.
+  =crates/ah-server/src/current_build.rs= (=decide_replacement=) keeps a
+  daemon whose identity executable is in the host's current build (the
+  activation pointer) and replaces it when the client's build is current or
+  the current build has a launcher. Nothing in the decision asks whether a
+  unit supervises or pins the daemon.
+
+  Expected, for this mechanism: not specified. Proposed: when the host has an
+  enabled supervising unit, or a registered startup service, that pins a
+  build other than the client's, the client does not replace the daemon,
+  wherever it runs (the unit would only bring its own build back), and a
+  client never evicts a daemon that runs inside that unit. In both cases the
+  client uses the running daemon and reports the mismatch, naming the unit
+  and both builds. With no such unit the client replaces a mismatched daemon
+  as it does today. The open
+  =issues/2026-12-09-a-session-scope-daemon-replaces-the-unit-daemon-at-boot-and-the-declared-vault-join-loses-its-passphrase.org=
+  lists the second half as one of its options. Suggested tests: a newer client leaves a
+  daemon inside the unit serving; a newer client leaves a daemon outside the
+  unit serving when an enabled unit pins another build; and the control,
+  with no unit, still replaces. A check on the daemon's cgroup alone would
+  have prevented neither observed case, because in both the evicted daemon
+  ran outside the unit.
+
+  Related, from 2026-12-19:
+  =issues/2026-12-19-a-home-switch-hands-a-system-supervised-daemon-over-outside-its-unit.org=,
+  =issues/2026-12-19-an-auto-spawned-daemon-escapes-the-supervising-units-limits-and-stop.org=,
+  =issues/2026-12-19-a-host-that-installs-agent-harbor-twice-runs-sessions-and-their-daemon-on-different-builds.org=
+  (the same double install), and
+  =issues/2026-11-03-first-launch-after-a-hot-upgrade-replaces-the-upgraded-daemon.org=
+  (the same replacement decision, within one build).
+
+* Also observed (2026-12-25): one build replaces its own daemon
+
+  On a build host five daemons started between 2026-12-24 15:28 and
+  2026-12-25 07:13 UTC, so the daemon was replaced four times; the
+  replacements fell between about 21:24 and 07:13. All five daemons
+  were the same version (0.6.25) and ran from one and the same store
+  path. The four daemons that ended lived about 5 h 56 min, 35 min,
+  8 h 37 min and 35 min.
+
+  Each new daemon runs in a new systemd user unit whose name carries the
+  pid of the client process that started it; its parent is the user's
+  service manager, not the client. The five units came from five
+  different client processes. In the one replacement timed to the
+  second, the new daemon started within about 5 s of the last sample
+  that saw the old one alive; in the other replacement measured, within
+  a minute.
+
+  Each measured start repeated the daemon's start-up cost. The two
+  starts measured from their first minute had read about 14.5 and
+  14.7 GB in that minute (=rchar= in =/proc/<pid>/io=: bytes passed
+  through read calls, page-cache hits included), and the three starts
+  measured at about two minutes had read 17.6-18.7 GB by then.
+
+  Which side ends the old daemon is still open. When a client's daemon
+  discovery (=ensure_daemon_running_after_lock= in
+  crates/ah-server/src/client.rs) replaces a daemon it found through the
+  PID file, it logs one of these lines (the third only at debug level):
+
+  - "live daemon PID file belongs to a different payload version;
+    terminating and respawning daemon": a client's version check
+    replaced it, ending it if it was still alive. If this line appears
+    with one build on both sides, the keeps that resolved
+    [[file:2026-11-03-a-launch-whose-path-resolves-other-host-tools-replaces-the-running-daemon-of-the-same-build.org][2026-11-03-a-launch-whose-path-resolves-other-host-tools-replaces-the-running-daemon-of-the-same-build]]
+    on Linux (OD-18 and the "same package" keep) did not apply here;
+    the =runtime-tools= and the =bin:= parts of the payload identity are
+    both candidates;
+  - "live daemon PID has no reachable control socket; terminating and
+    respawning daemon": a client found the daemon unreachable and
+    replaced it;
+  - "stale PID file (process not alive); will respawn": the old daemon
+    had already ended before the client looked;
+  - "PID file unparseable; treating as stale" (a warning): the client
+    could not read the PID file and started a daemon of its own.
+
+  Other paths replace a daemon with their own log lines, among them a
+  REST client's readiness restart ("local daemon REST health readiness
+  probe failed; restarting local daemon once",
+  crates/ah-cli/src/rest_cli.rs), a VM session launch ("local Agent
+  Harbor daemon is incompatible with VM session launch; restarting
+  once", crates/ah-cli/src/agent/start.rs) and the activation hand-over
+  ("handing the running daemon over to the installed version",
+  crates/ah-cli/src/daemon/activate.rs). A discovery that runs after
+  such a restart, or that finds no PID file, logs none of the four
+  lines above. So the check that decides is the log of every path
+  around each replacement time, not one line alone.

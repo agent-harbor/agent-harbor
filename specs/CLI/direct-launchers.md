@@ -706,8 +706,8 @@ launch the agent's stdin is the recorder's pseudo-terminal, or with
 
 A one-shot recorded launch whose own stdin is a pipe or a socket gives that
 stdin to the agent itself, and still records the session. This serves a
-caller that feeds the agent a stream of questions, such as a warm one-shot
-session ([One-Shot-LLM-Calls.md](../One-Shot-LLM-Calls.md), Warm sessions),
+caller that feeds the agent a stream of questions, such as a warm auxiliary
+session ([Auxiliary-LLM-Calls.md](../Auxiliary-LLM-Calls.md), Warm sessions),
 which is one-shot by its arguments: the agent's one-shot mode reading a stream
 of questions on its stdin. The operator, 2026-12-09 (relayed by voice-mgr):
 "warm must be recorded". The agent's stdin is then the caller's pipe, not the

@@ -1,0 +1,53 @@
+#+TITLE: A plugin host's fallback to weaker containment is not reported
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-26
+  :observed_in: agents @ b2afeb3367, by reading the code
+  :area: crates/ah-plugin-host/src/process/unix.rs (launch), src/process/cgroup.rs (disable), src/host.rs (Telemetry::Spawned)
+  :END:
+
+* Observed
+
+  On Linux a plugin's process tree is contained by a cgroup of its own where
+  the owner may create one and move the plugin into it, and otherwise by the
+  reaper as a child subreaper. Which of the two a generation got depends on
+  the place the owner runs in: a login shell's scope, a service without a
+  delegated cgroup, or a sandbox that shows the cgroup filesystem read-only
+  all give the second.
+
+  Where the cgroup directory cannot be made for a lasting reason, which covers
+  most of these places, the launch goes on with the subreaper and logs
+  nothing. Where it can be made but not joined (=cgroup.procs= cannot be
+  opened, or the join is refused), the launch writes one =tracing::debug!=
+  line and stops trying for the life of that owner process
+  (=cgroup::disable=). Nothing else tells either apart from a launch with a
+  cgroup: =Telemetry::Spawned= has the PID and the probe, not the containment.
+  =ChildStatus::containment= has the value, and nothing outside the crate
+  reads it. No product code starts a =PluginHost= yet, so this is to settle
+  before one does.
+
+* Expected
+
+  =specs/Plugin-Framework.md= allows the fallback, and says what it cannot
+  prove: a process hidden from =/proc= whose parent is still alive is then
+  never reported dead. That is one possible reason of a =kill-unconfirmed=
+  report, so whoever looks for the reason should see which containment that
+  generation had, without a debug log of the launch. The =Spawned= telemetry
+  should carry the containment, and the owner should say once, at a level that
+  is logged by default, that it goes on without cgroups and why.
+
+* Evidence
+
+  - =crates/ah-plugin-host/src/process/unix.rs=: =usable(CgroupDir::create())=
+    gives =None= without a log line; the two =tracing::debug!= calls stand
+    beside =cgroup::disable()=.
+  - =crates/ah-plugin-host/src/host.rs=: =state.containment= is set right
+    before =Telemetry::Spawned= is sent without it.
+  - A search of the workspace for =TreeContainment= of this crate finds uses
+    only in =ah-plugin-host=.
+
+* Related
+
+  - [[file:../specs/Plugin-Framework.md][Plugin Framework]], the containment by platform

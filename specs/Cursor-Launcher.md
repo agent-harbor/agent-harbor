@@ -166,6 +166,13 @@ A private home or profile starts the app signed out, so the launcher keeps
 the user's application (the operator's decision of 2026-12-18, "Keep the
 user's app; rule 3 (recommended for SAC-M9)").
 
+With the managed home switched on
+([README § An opt-in managed home for the GUI applications](Shared-Agent-Configuration/README.md#an-opt-in-managed-home-for-the-gui-applications)),
+the launcher starts its own Cursor on that home, with the home's own profile
+and extensions and the system keychain, delivers commands by rule 2, and
+stops that Cursor when the session ends; the rules stay in the workspace. It
+runs only while the user's own Cursor is quit. [status:proposed] (SAC-M17)
+
 ### Isolated test instance
 
 A test or a measurement runs the application on an instance of its own

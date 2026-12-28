@@ -417,6 +417,15 @@ none is moved where no obligation would delete it. The request is
 deleted branch's clone; it addresses snapshots by name, and no ledger locator
 is rewritten. (WA3b D1, 2026-11-25.)
 
+☐ _Planned in [M23](../milestones/Task-Resource-Management.milestones.org); not implemented yet:_
+a branch may have a clone and an origin snapshot for each of several datasets
+([The datasets of a workspace](FS-Snapshots/FS-Snapshots-Overview.md#the-datasets-of-a-workspace)).
+It still has exactly one registry record, which names all of these objects.
+Promoting and charging happen once for each dataset, and a delete that stops
+between two datasets is completed by running it again. Retained snapshots taken
+as one set are kept or destroyed together: the age and count limits below apply
+to the set, counted at its workspace dataset.
+
 1. **Attributed** — a record in **this user's** registry names that exact
    object, with the same `ah:branch` and a kind matching its lifecycle (exactly
    one record per branch), and the recorded owner is **provably dead**: its

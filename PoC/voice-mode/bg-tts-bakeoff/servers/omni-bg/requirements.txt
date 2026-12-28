@@ -1,0 +1,9 @@
+# OmniVoice-BG's inference stack, as its cards install it (pip install omnivoice; torch per the
+# base card's NVIDIA instructions). Direct dependencies pinned; the image records the resolved
+# set in /opt/venv/installed.lock.
+torch==2.8.0+cu128
+torchaudio==2.8.0+cu128
+omnivoice==0.2.1
+transformers==5.24.1
+numpy==2.3.5
+soundfile==0.14.0

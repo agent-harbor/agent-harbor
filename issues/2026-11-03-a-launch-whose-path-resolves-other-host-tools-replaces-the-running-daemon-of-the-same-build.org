@@ -2,19 +2,19 @@
 
 * Issue
   :PROPERTIES:
-  :status: resolved (2026-12-12: Linux by OD-18 and the "same package" keep; macOS by "Host tools alone never replace a macOS daemon", see Resolution)
+  :status: open (recurred 2026-12-19 on Linux at 0.6.28; see the dated entry)
   :recorded: 2026-11-03
-  :observed_in: the =ah= of m4's Home Manager profile, /nix/store/rz07dyfq3rgxdkrvllyxywscmzkzwib5-agent-harbor-cli-0.6.16 (=ah 0.6.16-dev (channel release)=, dotfiles pin agent-harbor 7611e7b66); the code path is unchanged on agents @ 920d89043
+  :observed_in: agent-harbor @ 7611e7b66 (=ah 0.6.16-dev (channel release)=, the =ah= of the macOS host's Home Manager profile, /nix/store/rz07dyfq3rgxdkrvllyxywscmzkzwib5-agent-harbor-cli-0.6.16); the code path is unchanged on agents @ 920d89043
   :area: crates/ah-cli/src/daemon/mod.rs (payload_version_for_executable, daemon_runtime_tool_fingerprint), crates/ah-cli/src/rest_cli.rs (local_daemon_ensure_options, LocalDaemonEnsureMode::Strict), crates/ah-server/src/client.rs (ensure_daemon_running_after_lock, payload_version_matches)
   :related: [[file:2026-11-03-first-launch-after-a-hot-upgrade-replaces-the-upgraded-daemon.org][2026-11-03-first-launch-after-a-hot-upgrade-replaces-the-upgraded-daemon]] (its "Remaining gap"), [[file:2026-10-31-a-daemon-restart-marks-a-running-interactive-session-stopped.org][2026-10-31-a-daemon-restart-marks-a-running-interactive-session-stopped]]
   :END:
 
 * Observed
 
-  On m4 (macOS) the per-user daemon, pid 89162, had run since 12:13:49
+  On the macOS host the per-user daemon, pid 89162, had run since 12:13:49
   local. At 21:52:40 local (19:52:40Z) an =ah claude= launch from another
   agent session's shell (session =34f76fbe-21c8-43e3-bf42-f144b04efdae=,
-  working directory =/Users/zahary/fc11-work=) terminated it and started
+  working directory =~/<work dir>=) terminated it and started
   pid 34607. Both are the *same* executable: same store path, device, inode,
   size and mtime in the identity. The only difference in the two payload
   identities is one host tool on =PATH=:
@@ -28,7 +28,7 @@
 
   #+begin_example
   2026-11-03T19:52:40.327415Z  INFO ah_cli::live_anti_halting: … session_id="34f76fbe-21c8-43e3-bf42-f144b04efdae" …
-  2026-11-03T19:52:40.352377Z  WARN ah_server::client: live daemon PID file belongs to a different payload version; terminating and respawning daemon pid=89162 pid_version=<above> expected_version=<above> path=/Users/zahary/Library/Application Support/agent-harbor/server.pid
+  2026-11-03T19:52:40.352377Z  WARN ah_server::client: live daemon PID file belongs to a different payload version; terminating and respawning daemon pid=89162 pid_version=<above> expected_version=<above> path=~/Library/Application Support/agent-harbor/server.pid
   2026-11-03T19:52:40.367771Z  WARN ah_tui::recorder_control_link: recorder control link lost; reconnecting session_id=a3c4c41f-da31-4391-80e2-c2997c035c6f
   2026-11-03T19:52:41.072956Z  INFO ah_tui::recorder_control_link: recorder control link re-established session_id=a3c4c41f-da31-4391-80e2-c2997c035c6f
   #+end_example
@@ -40,7 +40,7 @@
   2026-11-03T19:52:40.353625Z  INFO ah_cli::daemon::runtime: received shutdown signal; exiting daemon signal="SIGTERM"
   2026-11-03T19:52:40.362942Z  INFO ah_cli::daemon::shutdown: daemon shutdown sequence complete; tearing the runtime down elapsed_ms=9
   2026-11-03T19:52:40.472591Z  INFO ah_cli::daemon::runtime: marked stale persisted running sessions as stopped before publishing daemon REST endpoint stopped_sessions=1
-  2026-11-03T19:52:40.722829Z  INFO ah_cli::daemon::runtime: daemon PID file written path=/Users/zahary/Library/Application Support/agent-harbor/server.pid pid=34607
+  2026-11-03T19:52:40.722829Z  INFO ah_cli::daemon::runtime: daemon PID file written path=~/Library/Application Support/agent-harbor/server.pid pid=34607
   #+end_example
 
   Effect on running work: the live recorder of session =a3c4c41f= (pid
@@ -93,23 +93,23 @@
 
 * Evidence
 
-  - m4, =~/Library/Logs/agent-harbor.log= lines at 2026-11-03T19:52:40Z
+  - the macOS host, =~/Library/Logs/agent-harbor.log= lines at 2026-11-03T19:52:40Z
     (quoted above; =grep 'different payload version'= lists earlier
     replacements on the same host, of which 2026-11-02T15:35:30Z and
     2026-11-03T10:13:48Z were real binary changes).
-  - m4, =~/Library/Logs/daemon.log= 2026-11-03T19:52:40Z (quoted above).
+  - the macOS host, =~/Library/Logs/daemon.log= 2026-11-03T19:52:40Z (quoted above).
   - =ps -o pid,lstart,command -p 34607=: started =Tue Nov 3 21:52:40 2026=,
     =/nix/store/rz07dyfq…/bin/.ah-wrapped --log-file …/daemon.log server start --acp-uds …/acp.sock --no-access-point-loop=
     (the =rest_cli= spawn recipe).
   - =sqlite3 -readonly daemon.sqlite "select id,status,started_at,ended_at from sessions where ended_at like '2026-11-03T19:52%'"=.
-  - Reproduction (not run here, to avoid disturbing m4's sessions): start the
+  - Reproduction (not run here, to avoid disturbing the macOS host's sessions): start the
     daemon from a shell whose =PATH= finds =docker=, then run any
     =ah <agent>= from =env PATH=<the same PATH without Docker's directory>=;
     the daemon pid changes.
 
-* Recurrence (2026-12-11, m4, app bundle daemon)
+* Recurrence (2026-12-11, the macOS host, app bundle daemon)
 
-  On m4 a strict =ah manager tui= of the app bundle (=ah 0.6.26-dev=)
+  On the macOS host a strict =ah manager tui= of the app bundle (=ah 0.6.26-dev=)
   terminated the bundle's launchd-started daemon; its client's =PATH= found
   =devcontainer=, =docker=, =limactl= and =qemu-img= and the daemon's did
   not. The identities also differed in their =bin:= part, for the reason
@@ -120,10 +120,10 @@
   build and a bundle Mac has none. On macOS the replacement cannot help:
   launchd starts it with the LaunchAgent's environment, not the client's,
   so it resolves the same tools, and every such launch restarts the daemon
-  (17–20 min each on m4). A rule for macOS was proposed in
+  (17–20 min each on the macOS host). A rule for macOS was proposed in
   specs/Live-Upgrades.md § Daemon replacement (LU-M2), "Host tools alone
   never replace a macOS daemon", and approved on 2026-12-12 by the
-  operator (ZK, relayed by fm-mgr).
+  operator.
 
 * Resolution (2026-12-12)
 
@@ -156,7 +156,50 @@
 * Related
 
   Recorded under the operator's rule that every disruption of running
-  sessions is an issue (dotfiles docs/main-manager.md C8, "Smooth upgrades").
+  sessions is an issue.
   It was noticed during BPP-M3 review
   (milestones/2026-11-02-Background-Process-Packaging.milestones.org); that
   work ran no =ah= command.
+
+* 2026-12-19: recurred on Linux at 0.6.28 (no current build, or the daemon outside it)
+
+  On one Linux host, at agent-harbor @ ad7f46c390, a 0.6.28 =ah= client
+  terminated and respawned a running 0.6.28 daemon from the same store path
+  twice on 2026-12-19 (08:35:39 and 11:21:18 UTC), logging:
+
+  : live daemon PID file belongs to a different payload version; terminating and respawning daemon
+
+  At 11:21:18 both ran as =bin/.ah-wrapped=, and a tool resolved from =PATH=
+  was present in the daemon's identity and missing from the client's. At
+  08:35:39 only the runtime tools differed, and two clients started by
+  =systemd-run= evicted the daemon within the same second. Each eviction is
+  a goodbye and a hello for the daemon's sessions and enrollments.
+
+  Evidence: =crates/ah-server/src/client.rs= (read at =ad7f46c390=) computes
+  =same_package= as =runs_this_package= (the binary file under the runtime
+  root) AND =payload_version_matches= on =payload_version_without_binary= of
+  both identities, under the client's =version_match= policy.
+  =crates/ah-server/src/current_build.rs= (=payload_version_without_binary=)
+  drops the =|bin:…= part but keeps =|runtime-tools:…=;
+  =payload_version_matches= ignores the runtime tools only under
+  =PayloadVersionMatch::AllowRuntimeToolDrift= (=AllowAny= accepts any
+  identity), and the launchers
+  (=crates/ah-cli/src/agent/start.rs=, =crates/ah-cli/src/acp.rs=,
+  =crates/ah-cli/src/tui.rs=) and the default options use
+  =PayloadVersionMatch::Exact=. With no current build recorded
+  (=CurrentLookup::None=), =decide_replacement= then returns =Replace=; with
+  a current build recorded that contains the daemon's identity executable it
+  returns =KeepCurrent=. So the evictions mean that the host had no current
+  build recorded, or that the daemon's identity executable lay outside it;
+  which held was not recorded.
+
+  Expected: =specs/Live-Upgrades.md= § Daemon identity (LU-M1) requires the
+  identities to agree on "the host tools unless the client's policy lets them
+  drift", and § Daemon replacement (LU-M2) keeps the current daemon for a
+  client of the current build whose host tools differ (OD-18). So with no
+  build current, this replacement is what the spec says, and the Resolution
+  above covers only the current-build case. Proposed: amend LU-M1 so that a
+  host-tools difference alone does not re-key a daemon of the client's own
+  package, as LU-M2 already does for the current build. Test: with no current
+  build recorded, a client whose =PATH= resolves a tool the daemon's does not
+  keeps that daemon.

@@ -79,6 +79,34 @@ pub fn request_send_buffer(fd: SocketHandle, bytes: usize) -> io::Result<()> {
     }
 }
 
+/// Make writes to the socket `fd` fail with `EPIPE` when its reader is gone,
+/// instead of raising `SIGPIPE`, which by default ends the process. Apple
+/// platforms set this on the socket; elsewhere each send asks for it
+/// (`MSG_NOSIGNAL`).
+///
+/// The client runs inside programs it does not own, so it can neither let the
+/// signal through nor change what it means to them.
+#[cfg(target_vendor = "apple")]
+pub fn write_without_sigpipe(fd: SocketHandle) -> io::Result<()> {
+    let on: libc::c_int = 1;
+    // SAFETY: setsockopt reads `on` as the c_int SO_NOSIGPIPE expects, on a
+    // socket the caller owns.
+    let result = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_NOSIGPIPE,
+            &on as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if result < 0 {
+        Err(Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 /// Standard I/O implementation using platform-native syscalls.
 pub struct StandardIO;
 
@@ -86,19 +114,27 @@ pub struct StandardIO;
 impl SocketIO for StandardIO {
     fn connect(&self, path: &Path) -> io::Result<SocketHandle> {
         use std::os::unix::net::UnixStream;
+        // On Apple platforms std has set `SO_NOSIGPIPE` on this socket (see
+        // `write_without_sigpipe`).
         let stream = UnixStream::connect(path)?;
         use std::os::unix::io::IntoRawFd;
         Ok(stream.into_raw_fd())
     }
 
     fn write_all(&self, fd: SocketHandle, buf: &[u8]) -> io::Result<()> {
+        #[cfg(target_vendor = "apple")]
+        const FLAGS: libc::c_int = 0;
+        #[cfg(not(target_vendor = "apple"))]
+        const FLAGS: libc::c_int = libc::MSG_NOSIGNAL;
         let mut written = 0;
         while written < buf.len() {
+            // SAFETY: sends from a live buffer the kernel only reads.
             let result = unsafe {
-                libc::write(
+                libc::send(
                     fd,
                     buf[written..].as_ptr() as *const libc::c_void,
                     buf.len() - written,
+                    FLAGS,
                 )
             };
             if result < 0 {

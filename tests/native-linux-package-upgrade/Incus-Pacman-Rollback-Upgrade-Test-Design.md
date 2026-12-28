@@ -26,8 +26,8 @@ real daemon and real `ah agent record` runner processes, and reuses the
 existing `guest-pacman-rollback-upgrade-driver.sh` semantics from the Docker
 Pacman rollback proof. Unlike APK/apk, pacman does preserve the fault
 environment variables into maintainer scriptlets, so both rollback faults
-are real environment-variable injections rather than stale-runner
-live-reference or activation-store pointer effective triggers. No LLM server
+are real environment-variable injections rather than
+unsupported-runner or activation-store pointer effective triggers. No LLM server
 is needed for this slice.
 
 ## Prepared Base Snapshot

@@ -7,6 +7,8 @@
 //! ensuring that we never trigger installed hooks when communicating with the trace server.
 //! This prevents infinite recursion when the shim itself hooks the same syscalls.
 
+#[cfg(target_vendor = "apple")]
+use ah_command_trace_client::io_trait::write_without_sigpipe;
 use ah_command_trace_client::io_trait::{SocketHandle, SocketIO, request_send_buffer};
 use std::ffi::CString;
 use std::io::{self, Error, ErrorKind};
@@ -24,6 +26,11 @@ impl SocketIO for HookSafeIO {
             let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
             if fd < 0 {
                 return Err(Error::last_os_error());
+            }
+            #[cfg(target_vendor = "apple")]
+            if let Err(err) = write_without_sigpipe(fd) {
+                libc::close(fd);
+                return Err(err);
             }
 
             // Prepare sockaddr_un

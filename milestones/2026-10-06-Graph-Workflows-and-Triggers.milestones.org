@@ -134,7 +134,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Express current rigid and smart loops as versioned shipped graph templates.
+    - [ ] Express the current rigid and smart loops of =ah implement= as versioned shipped graph templates, per [[file:../specs/Graph-Workflows.md][Graph-Workflows.md § The shipped loop graphs]]. The other commands' loops follow as later items, each with its own parity test. Approved 2026-12-27 by the principles council (GW5 shipped loop graphs).
     - [ ] Preserve phase order, Auditor verification role, reviewer strategy, Manager decision points, consent, defaults, and LLM costs.
     - [ ] Retain legacy command adapters until behavioral parity is verified.
 

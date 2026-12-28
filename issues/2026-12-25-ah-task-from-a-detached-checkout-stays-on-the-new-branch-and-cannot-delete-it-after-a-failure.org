@@ -1,0 +1,47 @@
+#+TITLE: =ah task= from a detached checkout stays on the new branch, and cannot delete it after a failure
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ b2afeb33
+  :area: crates/ah-cli/src/task.rs, crates/ah-repo/src/repo.rs
+  :spec: specs/CLI/task.md, Error Handling and Cleanup
+  :kind: defect
+  :severity: low
+  :END:
+
+* Observed
+
+  =ah task create <branch>= remembers what was checked out as the name that
+  =git rev-parse --abbrev-ref HEAD= prints (=task.rs:1759=). In a detached
+  checkout that is the word =HEAD=, not a commit. Going back is then
+  =git checkout HEAD=, which succeeds and changes nothing.
+
+  - After a launch the checkout stays on the new branch, where a checkout that
+    was on a branch goes back to it.
+  - After a failed launch =cleanup_branch= (=task.rs:3631-3641=) runs
+    =git branch -D= on the branch that is still checked out. Git refuses, the
+    refusal is ignored, and the new branch is left behind and checked out.
+
+* Expected
+
+  =specs/CLI/task.md:871=: on errors after creating a new branch, "the CLI
+  MUST switch back to the original branch and delete the newly created
+  branch". For a detached checkout the original place is its commit.
+
+* Evidence
+
+  Found by reading the code at b2afeb33. The two git commands were run in a
+  scratch repository with a detached checkout: the first left the new branch
+  checked out with status 0, the second failed. =ah task= itself was not run.
+
+* Suggested direction
+
+  Remember the commit when no branch is checked out, and go back with
+  =git checkout --detach <commit>=. Report a cleanup that fails.
+
+* Related
+
+  - =2026-12-10-ah-task-create-leaves-the-new-branch-behind-on-exit-10-and-devshell-errors.org=
+  - =2026-12-25-ah-task-with-a-new-branch-switches-the-checkout-back-while-its-in-place-agent-works-in-it.org=

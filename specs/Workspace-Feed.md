@@ -218,9 +218,10 @@ for the new items once, whenever it starts. The feed is the one source of the
 Manager's commit deltas and of their order. The log's order is the order of
 the Manager journal part's items, and every Manager of the workspace reads it
 the same way, wherever it runs
-([Manager-Agent.md → Commit deltas](Manager-Agent.md#commit-deltas)). The
+([Manager-Agent.md → Commit deltas](Manager-Agent.md#commit-deltas)).
 _Manager decision 2026-12-19, open to the operator's veto._ The Manager's tracked branches are each
-repository's `mainline` and `unstable` branches.
+repository's mainline and agentic mainline
+([Manager-Agent.md → FM-AREQ41](Manager-Agent.md#fm-areq41-areqs-live-in-spec-files-the-ledger-scans-the-agentic-mainlines-and-the-active-branches)).
 
 ## Subscribers
 

@@ -277,6 +277,105 @@ async def test_the_engine_sends_the_verdict_when_it_is_written(tmp_path):
             await hub.close()
 
 
+async def until_done(hub, timeout=10):
+    """The types of the frames the hub gets up to `done`, the last one (audio skipped)."""
+    seen = []
+    try:
+        async with asyncio.timeout(timeout):
+            while "done" not in seen:
+                raw = await hub.receive()
+                assert raw.type in (WSMsgType.TEXT, WSMsgType.BINARY), f"the socket closed after {seen}"
+                if raw.type == WSMsgType.TEXT:
+                    seen.append(raw.json()["type"])
+    except TimeoutError:
+        raise AssertionError(f"no done after {seen}") from None
+    return seen
+
+
+async def test_the_engine_says_done_once_its_verdict_is_answered(tmp_path):
+    """The connection is kept for the answer, which goes into the call's record."""
+    from brain_client import FakeBrainClient
+
+    async with Server("subset", canned="Shall we wait?") as talker:
+        talker.args.speed = 20.0
+        brain = lambda: FakeBrainClient([], verdict="# Verdict\n\nWait.\n")  # noqa: E731
+        async with EngineHarness(talker, brain=brain, records=tmp_path / "rec") as h:
+            hub = await h.hub()
+            await hub.send_json(prepare_frame(talker="minicpm"))
+            await warmed(hub)
+            await hub.send_json({"type": "answer"})
+            await next_json(hub, "transcript")
+            await hub.send_json({"type": "hangup"})
+            await next_json(hub, "verdict")
+            # Its verdict is written and its record closed; the verdict still waits.
+            async with asyncio.timeout(5):
+                while h.call_server.verdicts:
+                    await asyncio.sleep(0.01)
+            await hub.send_json({"type": "verdict_answer", "n": None, "action": "confirm"})
+            assert await until_done(hub) == ["verdict_state", "done"], "done waits for the verdict's answer"
+            answers = json.loads((tmp_path / "rec" / "hub-call-1" / "verdict-answers.json").read_text())
+            assert [a["action"] for a in answers] == ["confirm"]
+            await hub.close()
+
+
+async def test_the_engine_says_done_after_a_verdict_it_could_not_write(tmp_path):
+    from brain_client import FakeBrainClient
+
+    async with Server("subset", canned="Shall we wait?") as talker:
+        talker.args.speed = 20.0
+        brain = lambda: FakeBrainClient([], verdict=RuntimeError("no assistant"))  # noqa: E731
+        async with EngineHarness(talker, brain=brain, records=tmp_path / "rec") as h:
+            hub = await h.hub()
+            await hub.send_json(prepare_frame(talker="minicpm"))
+            await warmed(hub)
+            await hub.send_json({"type": "answer"})
+            await next_json(hub, "transcript")
+            await hub.send_json({"type": "hangup"})
+            assert (await until_done(hub))[-3:] == ["ended", "verdict", "done"]
+            await hub.close()
+
+
+async def test_the_engine_says_done_after_a_call_without_a_verdict():
+    async with Server("subset", canned="Hello.") as talker:
+        talker.args.speed = 20.0
+        async with EngineHarness(talker) as h:
+            hub = await h.hub()
+            await hub.send_json(prepare_frame(talker="minicpm"))
+            await warmed(hub)
+            await hub.send_json({"type": "answer"})
+            await next_json(hub, "transcript")
+            await hub.send_json({"type": "hangup"})
+            assert (await until_done(hub))[-2:] == ["ended", "done"]
+            await hub.close()
+
+
+async def test_the_engine_says_done_when_the_hub_hangs_up_a_ring():
+    async with Server("subset") as talker, EngineHarness(talker) as h:
+        hub = await h.hub()
+        await hub.send_json(prepare_frame(talker="minicpm"))
+        await warmed(hub)
+        await hub.send_json({"type": "hangup"})
+        assert await until_done(hub) == ["done"]
+        await hub.close()
+
+
+async def test_a_call_refused_as_busy_is_closed():
+    async with Server("subset") as talker, EngineHarness(talker) as h:
+        hub = await h.hub()
+        await hub.send_json(prepare_frame(talker="minicpm"))
+        await warmed(hub)
+        other = await h.hub(call_id="hub-call-2")
+        await other.send_json(prepare_frame(talker="minicpm"))
+        assert "busy" in (await next_json(other, "error"))["message"]
+        # Refused as before, but still open: a ping would get an answer.
+        await other.send_json({"type": "ping", "id": 1, "t": 0})
+        after = await other.receive(timeout=5)
+        assert after.type in (WSMsgType.CLOSE, WSMsgType.CLOSED), "a refused call's socket is closed"
+        assert other.close_code == 1013
+        assert h.call_server.ring.call_id == "hub-call-1", "the call in progress goes on"
+        await hub.close()
+
+
 DECIDED = ("# Verdict\n\n## Question\nShip or wait?\n\n## Decision\nWait, option B.\n\n"
            "## Confidence\nHigh: turns 2 and 4.\n")
 

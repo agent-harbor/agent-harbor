@@ -1586,7 +1586,7 @@ destination starts a new Manager conversation, never the
 
 **How the call is made.** The routing call is always a one-shot launch of the user's agent
 harness (`[router] agent`, default the user's default agent) on the routing model
-(`[router] model`, default that agent's `fast` tier), as [One-Shot-LLM-Calls.md](One-Shot-LLM-Calls.md)
+(`[router] model`, default that agent's `fast` tier), as [Auxiliary-LLM-Calls.md](Auxiliary-LLM-Calls.md)
 describes (operator, 2026-12-08). When `[router] llm-provider` names an `[[llm-provider]]` entry
 (its URL, its type, `openai` or `anthropic`, as `api-style`, and its key reference), that entry is
 passed to the LLM API proxy as the launch's upstream, and the agent is told to use the proxy, which

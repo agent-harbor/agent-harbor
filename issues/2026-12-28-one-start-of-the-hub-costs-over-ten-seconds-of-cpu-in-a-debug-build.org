@@ -1,0 +1,59 @@
+#+TITLE: One start of the hub costs over ten seconds of CPU in a debug build
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: agent-harbor @ ff27b8a2d0 (branch agents), debug build
+  :area: crates/ah-cli/src/server/, crates/ah-cli/tests/server_rest_tls_dir.rs (=first_start_init_mints_the_pinned_token_once=)
+  :kind: gap
+  :END:
+
+* Observed
+
+  =first_start_init_mints_the_pinned_token_once= starts =ah server start= three
+  times against one state directory and runs =ah login= once. The whole test
+  uses about 38 s of CPU time in a debug build, so one start costs more than
+  10 s. On a busy host the test took 75 s of wall time and passed; the general
+  limit for a test is 60 s.
+
+  The three starts are not alike: the first creates the state, the
+  certificates and the token, the second finds all of them, and the third
+  finds a claimed hub. How the CPU time divides between them was not measured.
+
+* Expected
+
+  Not specified. Proposed: a start on an existing state directory costs a few
+  seconds of CPU at most in a debug build, so that a test can start a hub
+  several times within the general limit.
+
+* Evidence
+
+  - The CPU time and both wall times above come from runs of this one test in a
+    debug build. They were measured outside this record and not repeated for it.
+  - The test's three =Hub::spawn= calls and its one login:
+    =crates/ah-cli/tests/server_rest_tls_dir.rs=.
+  - No profile was taken, so the cause is unknown.
+
+  To repeat it:
+
+  #+begin_src sh
+  scripts/run-test-suite.sh cargo nextest run --locked -p ah-cli --test server_rest_tls_dir -E 'test(first_start_init_mints_the_pinned_token_once)'
+  #+end_src
+
+* Related
+
+  - =.config/nextest.toml= gives this test binary 240 s. That hides the cost; it
+    does not explain it.
+  - [[file:../milestones/2026-10-22-One-Click-Cloud-Launchers.milestones.org][One-Click Cloud Launchers]],
+    which owns the test.
+
+* Open questions
+
+  - What does one start spend the time on? Candidates to look at first: opening
+    and migrating the database, first-start certificates, and set-up work that
+    runs before the port opens.
+  - Does a start on an existing state directory cost as much as the first one?
+  - Is a release build affected in proportion? If so, it also slows every
+    restart of a real hub.
+  - Which other tests start a hub and run close to the limit for this reason?

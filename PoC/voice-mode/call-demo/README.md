@@ -2,7 +2,7 @@
 
 <!-- cspell:ignore noindex deepdml rsync dimitar BgTTS -->
 
-A call the operator answers on m1-mini. What starts the call is staged: a
+A call the operator answers on Mac mini M1. What starts the call is staged: a
 button on the page, or `ring.sh` from a shell. Everything said and heard
 goes through the real voice pipeline:
 
@@ -10,8 +10,8 @@ goes through the real voice pipeline:
 - turn detection (Silero VAD and Smart Turn, the production 0.6 s veto);
 - the live talker answering from the call brief, under Voice-Channel.md's
   Live Responder Prompt Contract. Either talker can be chosen per call:
-  - MiniCPM-o speech-to-speech on gpu-server-002;
-  - the cascade, voice-stt → Qwen on gpu-server-001 → Kokoro voice-tts;
+  - MiniCPM-o speech-to-speech on GPU server 2;
+  - the cascade, voice-stt → Qwen on GPU server 1 → Kokoro voice-tts;
   - two Bulgarian cascades, which reply in Bulgarian (§ 10 below);
 - STT for the thinking assistant;
 - the thinking assistant (Claude Code), reading the operator's workspace
@@ -43,9 +43,9 @@ The plan, its decisions and its verifications are VUC-D1 in
 yarn vitest run src/lib/voice src/components/call src/pages/call-demo
 ```
 
-## Running it on m1-mini
+## Running it on Mac mini M1
 
-**m1-mini builds nothing.** Every step below is announced to voice-mgr first
+**Mac mini M1 builds nothing.** Every step below is announced to the voice lanes' manager first
 and runs under the load guard:
 
 - pause while the 1-minute load is over 16;
@@ -78,13 +78,13 @@ and runs under the load guard:
 
 Ask voice-mgr before taking a lock. In a granted window:
 
-- take `~/vuc-work.noindex/gpu2-lock` and `gpu1-lock` on m4 (`mkdir`, then the owner line);
+- take `~/vuc-work.noindex/gpu2-lock` and `gpu1-lock` on Mac M4 (`mkdir`, then the owner line);
 - check that `GET http://gpu-server-002.home.arpa:8770/health` reports `clients: 0`;
 - release both with `rmdir` at the end.
 
 ### 3. The thinking assistant: the operator starts it
 
-The operator starts it from m1-mini's desktop tmux, so Claude Code can read
+The operator starts it from Mac mini M1's desktop tmux, so Claude Code can read
 its Keychain login. It runs inside VMP's checkout's direnv shell, which
 provides `claude-code-acp` and changes nothing there:
 
@@ -111,7 +111,7 @@ It listens on `127.0.0.1:8790` and keeps call records in
 
 ### 5. The call
 
-1. Open `http://localhost:8790/labs/call-demo` on m1-mini. localhost is a
+1. Open `http://localhost:8790/labs/call-demo` on Mac mini M1. localhost is a
    secure context, so the microphone may be asked for.
 2. Choose the kind (urgent rings), the talker and the delay, then press
    **Stage call**. Or ring it from a shell:
@@ -147,7 +147,7 @@ the path. The labs page is unchanged, and its endpoints answer on the loopback
 only.
 
 **The inference node's key** (IN4): once STT (8771) and TTS (8772) on
-gpu-server-002 move behind inference-node's node, every request to that host,
+GPU server 2 move behind inference-node's node, every request to that host,
 health probes included, carries `Authorization: Bearer` with the key from the
 same set, file `inference-node-gpu-server-002-key`
 (`conductor/node_auth.py`). No other host ever gets it. Until the file is
@@ -191,7 +191,7 @@ Nothing is ever typed into or sent to the session.
    ```
    If the session's question or state changes before the call, take it again.
 3. **The brief:** the situation record from the report and the snapshot,
-   then the writer (gpu-server-001's model: needs gpu1-lock):
+   then the writer (GPU server 1's model: needs gpu1-lock):
    ```sh
    ./run.sh session-brief --harvest harvest.txt --session HOST:ai:N \
      --snapshot snap/agent-harbor --repo agent-harbor --revision SHA --branch BRANCH --taken-at TIME \
@@ -304,8 +304,8 @@ call items (§ 11). Any other option is refused. So is a non-English entry witho
 The operator asked for two Bulgarian talker choices on 2026-11-26: "Prepare both cascades and make
 them easy to run." Both use voice-stt with Whisper large-v3, pinned to `language=bg`. Its prompt is
 the Bulgarian test's: the brief's identifiers, then "Говорим на български, а имената от кода пишем
-на латиница." The reply comes from Qwen on gpu-server-001 and is spoken by the Bulgarian TTS
-service (`../bg-tts/`, on gpu-server-002, CPU only):
+на латиница." The reply comes from Qwen on GPU server 1 and is spoken by the Bulgarian TTS
+service (`../bg-tts/`, on GPU server 2, CPU only):
 
 | Page choice           | `talker` id        | Voice                                                        |
 | --------------------- | ------------------ | ------------------------------------------------------------ |
@@ -321,7 +321,7 @@ as well as on the English phrases. An inbox item moves on at "следващат
 same prompt.
 
 1. **Deploy the service** (the driver does this): from `../bg-tts/`, run `./deploy.sh download`
-   once, then `./deploy.sh`. It is the container `voice-tts-bg` on gpu-server-002:8773, with no GPU
+   once, then `./deploy.sh`. It is the container `voice-tts-bg` on GPU server 2 (port 8773), with no GPU
    device. `./deploy.sh status` checks it.
 2. **The server offers them** from the talkers file `talkers-bg.json` (§ 10), which names the
    service at `http://gpu-server-002.home.arpa:8773/v1`. `run.sh serve` passes

@@ -144,6 +144,14 @@ the clone's exact `origin`. The daemon deletes only the literal validated target
 with non-recursive `zfs destroy <target>`; the client orders clone before origin
 and does not attempt the origin after clone deletion fails.
 
+☐ _Planned in [Task-Resource-Management M23](../milestones/Task-Resource-Management.milestones.org); not implemented yet:_
+a branch may have several such closures, one for each dataset it was made from
+([The datasets of a workspace](FS-Snapshots/FS-Snapshots-Overview.md#the-datasets-of-a-workspace)).
+Each is one clone plus one origin snapshot. All carry the branch's `ah:branch`
+and `ah:lease-id`, and the source dataset's name tells them apart, in the ledger
+too. Every closure is validated and deleted on its own,
+by the rules above; the branch is gone when all of them are.
+
 Generic independently selectable inbox cleanup and age-only
 `ah gc resources` deliberately exclude ZFS. `ah branch rm` may include ZFS only
 as a complete deployment-scoped clone/origin closure; the provider revalidates

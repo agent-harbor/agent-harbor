@@ -663,6 +663,25 @@ accumulate one stale item per evaluation pass.
   empty the source retracts (auto-clear). This is the key difference from an
   ordinary `expect_response` notification, whose first response completes it and
   retracts siblings.
+- **One response at a time.** A response applies to the items shown when it was
+  given. The first one counts: another one that arrives before the source has
+  acted is refused with `409`, as for an answered ordinary notification. The
+  source acts on a response once. When it has acted, or has failed to, it
+  republishes the items that remain, and the item takes the next response.
+  _Approved 2026-12-27 by the principles council (q-20261226T055600-40ed7d)._
+  ☐ Not implemented yet
+  ([gap](../issues/2026-12-26-a-cleanup-choice-is-carried-out-again-on-every-pass-and-blocks-the-next-choice.org)).
+- **A response names what the client displayed.** An item changes in place, so a
+  screen can be older than the item. A client therefore sends the chosen entries
+  as it displayed them, for "select all" too: each with its id and with whatever
+  else tells the thing it stands for from a later one that has the same id, such
+  as its creation time. The server accepts only the entries that the item still
+  lists with the same values, and the source acts on no others. An entry it
+  doesn't accept stays in the item, if it is still listed there, and is asked
+  for again.
+  _Approved 2026-12-27 by the principles council (q-20261226T055600-40ed7d)._
+  ☐ Not implemented yet
+  ([gap](../issues/2026-12-26-a-cleanup-choice-is-carried-out-again-on-every-pass-and-blocks-the-next-choice.org)).
 
 ## Whereabouts
 

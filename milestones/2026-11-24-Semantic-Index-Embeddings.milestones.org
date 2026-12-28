@@ -137,7 +137,7 @@
 
 *** Deliverables
     - [ ] An embeddings endpoint (vLLM or llama-server, OpenAI-compatible) on the named GPU server, declared in =metacraft-labs/infra= and reachable from fleet hosts through the home link or NetBird, authenticated.
-    - [ ] The evaluation run for at least two candidate models and the local model; the results table committed with the chosen model and the reason.
+    - [x] The evaluation run for at least two candidate models and the local model; the results table committed with the chosen model and the reason. Chosen 2026-12-28: Qwen3-Embedding-0.6B, the only measured candidate that meets SI-AREQ5 in every cell (=specs/Semantic-Index.md=, Self-hosted model comparison).
     - [ ] The chosen endpoint named as the fleet's =semantic-index= endpoint in the trusted configuration.
     - [ ] The SI-AREQ5 target met through SIE3's OpenAI-compatible provider against the self-hosted model: natural-language recall@10 of at least the baseline plus the margin (0.73), and no other class below the baseline. Moved here from SIE3 on 2026-11-30 by memory-mgr; SIE4 measured Qwen3-Embedding-0.6B at 0.81.
 
@@ -156,6 +156,10 @@
     - crates/ah-semantic-index/src/embedding.rs
     - crates/ah-semantic-index/src/evaluation.rs (=Baseline::shortfalls=, the SI-AREQ5 target check)
     - crates/ah-semantic-index/tests/sie4_endpoint.rs (the two real-endpoint tests, ignored until the endpoint is live, and their offline controls against the stub)
+
+*** Results
+    - 2026-12-27, before =agents= d0b822aa landed: the 23 tests of =ah-semantic-index= that cover evaluation and endpoints (the =evaluation.rs= unit tests, =sie1_evaluation=, =sie3_embeddings= and the offline controls of =sie4_endpoint=) pass; the two real-endpoint tests fail without =AH_SIE4_CONFIG=, as they must until the endpoint is live. Mutants: M0 (no change) passes; each of M1 to M7 is caught (margin ignored, no tolerance, target at recall@5, provider sends no key, provider skips the dimension check, fusion drops the vector leg, shortfalls always empty).
+    - 2026-12-28, on GPU 1 of SIE4's host, loopback only: Qwen3-Embedding-0.6B as a Q8_0 GGUF under =llama-server=, through the OpenAI-compatible provider, hybrid score fusion 0.5 / 0.5, the evaluation set over the specs of =agents= 1cf7bbfe: natural-language recall@10 19/21 (0.90), identifier 16/16, exact phrase 13/13, so the target holds in every cell. A local server for a measurement, not the fleet endpoint of the first deliverable; the real-endpoint tests stay ignored until that endpoint is live.
 
 ** SIE5: Workspace-wide search
    :PROPERTIES:
@@ -199,7 +203,7 @@
 
 *** Deliverables
     - [ ] The default backend of derived recall (Manager-Agent.md, Memory Layers) returns pointers from this index over the journal, specs, knowledge pages and memory.
-    - [ ] The decision on how recall output reaches a spawned session (server-appended or tool) is taken and recorded in the spec.
+    - [x] The decision on how recall output reaches a spawned session (server-appended or tool) is taken and recorded in the spec. Decided 2026-12-27: server-appended; design choice, reversible (=specs/Manager-Agent.md=, The study fork).
 
 *** Verification
     - test_name: sie6_recall_returns_pointers_for_an_event_cue

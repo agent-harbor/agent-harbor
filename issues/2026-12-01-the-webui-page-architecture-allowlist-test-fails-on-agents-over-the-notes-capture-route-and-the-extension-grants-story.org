@@ -4,7 +4,7 @@
   :PROPERTIES:
   :status: open
   :recorded: 2026-12-01
-  :observed_in: agent-harbor call-surfaces at 72370d4525 (a merge of agents d734a11cb7); the paths involved are identical to agents
+  :observed_in: agent-harbor at 72370d4525, a feature branch with agents d734a11cb7 merged; the paths involved are identical to agents
   :area: webui/app/src/architecture (WTA-AREQ6, the page-architecture allowlist)
   :END:
 
@@ -22,8 +22,8 @@
     intent grants (M9f, M9d)", 2026-11-27.
 
   The two files, the allowlist and the architecture test are byte-identical on
-  call-surfaces and on agents d734a11cb7 (=git diff --quiet origin/agents HEAD -- …=), so
-  the failure is on agents itself. call-surfaces' own WebUI tests (the rings ViewModel,
+  the feature branch and on agents d734a11cb7 (=git diff --quiet origin/agents HEAD -- …=), so
+  the failure is on agents itself. The branch's own WebUI tests (the rings ViewModel,
   the ring toast, the production calls services) pass in the same run (51 of 52).
 
 * Expected
@@ -42,8 +42,8 @@
 
 * Suggested direction
 
-  The owners of the two changes (mobile-pwa@voice-mgr for PHN-M4's notes route; the
-  extensions plan for M9f/M9d's grants story) move the route onto a View and ViewModel and
+  The owners of the two changes (PHN-M4's notes route, and the
+  extensions plan's M9f/M9d grants story) move the route onto a View and ViewModel and
   the story into its page's stories, or add each to the allowlist with its reason. Either
   way, add a regression check that runs =src/architecture= in the change's own gate.
 
@@ -57,7 +57,7 @@
   test, independently of its own change. The landing queue's gate runs them too, so the
   failure is either masked there or bounces unrelated landings.
 
-* Further observations (2026-12-03, HSS4 review, gpu-server-002)
+* Further observations (2026-12-03)
 
   On =agents= at 33a2ca55d2, =wta_areq6_allowlist_only_shrinks= also fails
   over two more =componentStory= violators that the allowlist does not list:
@@ -69,8 +69,8 @@
     369c6e3d76 "feat(webui): make the keyboard focus ring a Design System
     token", 2026-12-01.
 
-  It fails the same way on =hss-search=, whose change (HSS4) touches none of
-  these files. So the list of violators on =agents= is still growing.
+  It fails the same way on a feature branch whose change touches none of these
+  files. So the list of violators on =agents= is still growing.
 
 * Further observations (2026-12-24)
 

@@ -1,0 +1,120 @@
+#+TITLE: Concurrent clients that briefly cannot reach a stalled daemon each start one and terminate the running daemon, and the takeover is not logged
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-19
+  :observed_in: agent-harbor @ ad7f46c390 (ah 0.6.28 daemon and clients), on a Linux host
+  :area: crates/ah-server/src/client.rs
+  :END:
+
+* Observed
+
+  On a host running 0.6.28, unattributed SIGTERMs to the per-user
+  daemon rose to about one a minute (six in twelve minutes). One sequence:
+  - a SIGTERM to the running daemon;
+  - 4 s later, a daemon started by a short ssh login session, which was
+    itself sent SIGTERM 12 s later;
+  - 32 s after that, a daemon spawned by a client that had been running for
+    15.9 days, in that client's own session scope;
+  - about a minute later another, spawned by a client running for 8.2 days,
+    in a different scope.
+
+  The parent clients and their scopes stay alive. logind kills nothing
+  (=KillUserProcesses=false=, lingering on), and no =kill=, =systemctl= or
+  =pkill= process was seen. Just before each SIGTERM, the daemon's runtime
+  stalls on account-limits and events request bodies, which is the likely
+  reason the clients briefly cannot reach it. No warning about a takeover
+  appears in any log readable on the host.
+
+  A second example, on a host running 0.6.28, shows a replacement with no
+  stall recorded:
+  - 11:54:09: a system activation started the daemon through
+    =ah server activate-installed-version=, inside a transient scope of its
+    own (=agent-harbor-activate-installed-version-<pid>.scope=), not in the
+    daemon unit;
+  - 12:14:33: a session launch started a client
+    (=ah claude --no-sandbox --working-copy in-place …=, through
+    =systemd-run=);
+  - 12:14:34: the daemon's scope ended (46 min of CPU over 20 min 24 s,
+    1.2 GB memory peak), and one second later a new daemon of the same
+    package (the same store path) started, as a separate =systemd-run=.
+  A client of the same version replaced the daemon here. That the daemon was
+  healthy and reachable at that moment is inferred (no stall or failed reach
+  was logged), not measured. If so, the trigger is not only a daemon that
+  cannot be reached. This fits the
+  same-version eviction path (a daemon of the client's own package whose
+  launch identity differs; see Related), with the daemon running outside
+  the unit under another parent scope.
+
+  A third example, on a second host with the same 0.6.28 build: the
+  daemon's transient unit (=ah-daemon-<id>.service=) ended at 12:15:26 after
+  19 min 26 s (49 min of CPU), with no kernel OOM kill and no backstop kill.
+  By 12:16 a new daemon of the same package was running, and its parent was
+  an =ah claude= client that had been running for 15.5 hours in its own
+  scope. The likely reading: a heavily loaded daemon stopped answering, and
+  a long-lived client replaced it. (As context only, since its cause is a
+  separate question: that daemon had been growing by about 250 MB a minute,
+  to a 6.1 GB memory peak.)
+
+* Expected
+
+  =specs/Auto-Daemonization.md= § The instance lock: one daemon per PID file
+  separates a slow daemon from an unreachable one. "A client never replaces
+  a running daemon because it is slow": one that has not answered is probed
+  again until the discovery timeout runs out. An unreachable one is
+  replaced: clients "never spawn a second one beside it, and after asking an
+  unreachable daemon to stop they confirm it is gone (lock released, pid
+  exited) before replacing it". § Discovery sequence (CLI side), step 3, is
+  that unreachable path: when the PID is live but the control socket returns
+  =ECONNREFUSED= or =ENOENT=, the client sends =SIGTERM= and spawns another.
+  A stalled listener normally answers =EAGAIN= (see Evidence), which is the
+  slow case. Which path the observed takeovers took, and which error the
+  clients saw, was not recorded: if they saw =ECONNREFUSED= or =ENOENT=,
+  the takeover is what the spec prescribes today; if they took the slow
+  path, it diverges from the spec.
+  - Proposed: amend Discovery step 3 and the instance-lock paragraph so
+    that a daemon that is alive and holds the instance lock, but whose
+    socket refuses connections, counts as slow, not unreachable: the client
+    waits or retries, and does not start a second daemon or terminate the
+    first.
+  - The spec already requires a client that replaces a daemon after its
+    REST probe to print the reason on stderr whatever the log level
+    (§ The instance lock: one daemon per PID file). Not specified for the
+    step-3 path, nor on the daemon's side. Proposed: every takeover is
+    logged, by the client and by the terminated daemon, with the reason that
+    decided it.
+
+* Evidence
+
+  - The process accounting above: start times, scopes and parents of the
+    successive daemons, and the SIGTERMs, read from =/proc= and the journal.
+  - Suspect, read in =crates/ah-server/src/client.rs= at =ad7f46c390=: with a
+    live daemon and a PID file, the client connects to the control socket.
+    On =ConnectionRefused= or =NotFound= it logs "live daemon PID has no
+    reachable control socket; terminating and respawning daemon", calls
+    =terminate_unreachable_daemon= on the live pid, and spawns. That warning
+    goes to the client's own log, which may be why no warning is readable
+    on the host. Not established: that a stalled daemon's socket answers
+    with those errors. A full listen backlog normally makes a non-blocking
+    connect fail with =EAGAIN=, which this code returns as an error instead.
+  - Not done: naming the sending pid, which needs signal tracing.
+
+* Suggested direction
+
+  Trace the SIGTERM's sender once (for example a =signal:signal_generate=
+  tracepoint filtered on the daemon's pid) to confirm the path. Then make an
+  unreachable-but-alive daemon a wait-and-retry case for the client, and
+  have both sides log the takeover and its reason. Test: concurrent clients
+  against a daemon that stalls its accept loop for a few seconds; none
+  terminates it, and every takeover that does happen is logged by both
+  sides.
+
+* Related
+
+  - =issues/2026-11-03-first-launch-after-a-hot-upgrade-replaces-the-upgraded-daemon.org=
+    (the same replacement path in =client.rs=: =same_package= and
+    =decide_replacement=; its 2026-12-19 entry has the launcher half).
+  - =issues/2026-11-03-a-launch-whose-path-resolves-other-host-tools-replaces-the-running-daemon-of-the-same-build.org=
+    (its 2026-12-19 entry has the runtime-tools half).
+  - =issues/2026-11-23-daemons-of-two-builds-keep-replacing-each-other-on-one-host.org=

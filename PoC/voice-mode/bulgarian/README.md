@@ -12,10 +12,10 @@ mixed with English code identifiers? The design is
   [corpora/bg-fixture-manifest.json](corpora/bg-fixture-manifest.json).
 - `scoring.py`: the normaliser, CER, WER, identifier recall, identifiers in
   Cyrillic, bootstrap intervals.
-- `bg_stt.py`: the 12 STT conditions against gpu-server-002's voice-stt and
-  the TTS round trip (both under the gpu2 lock), and development calls.
+- `bg_stt.py`: the 12 STT conditions against GPU server 2's voice-stt and
+  the TTS round trip (both under the GPU server 2 lock), and development calls.
 - `tts.py`: Piper bg_BG-dimitar, BgTTS-38M-V2 and MMS-TTS `bul`
-  (comparison only, non-commercial) on m4's CPU, pinned by revision and
+  (comparison only, non-commercial) on Mac M4's CPU, pinned by revision and
   sha256 (`requirements-tts.txt` pins the venv); the real-time factor.
 - `stress.py`, `stress/`: the blind stress-pair sheet for a native speaker.
 - `export.py`, `check_bulgarian_results.py`: the export

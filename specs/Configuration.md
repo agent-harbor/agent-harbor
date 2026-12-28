@@ -652,6 +652,16 @@ Configuration keys are therefore split into two classes:
     managed and user files, as `[repository-fetcher]` is: a repository could
     otherwise stop the periodic merge detector watching the user's requests
     or make it pass at its floor (see [`[badges]`](#badges-section)).
+  - `agent-config.agents.cursor.managed-home` and
+    `agent-config.agents.antigravity.managed-home` ([status:proposed],
+    SAC-M17) — honoured only from the `configured` tier, as the Manager's
+    mandate is: neither an untrusted layer nor the invoking user's input
+    (the environment, the managed file, `--config`, command-line overrides)
+    can switch it on, since an agent could otherwise choose which of the
+    user's sign-ins the GUI application works under for a launch it makes.
+    `--managed-home` is the per-launch route, under its own guard. Such a
+    value is ignored and reported (see
+    [Shared Agent Configuration § An opt-in managed home](Shared-Agent-Configuration/README.md#an-opt-in-managed-home-for-the-gui-applications)).
   - `[breakage-reports] enabled`, `dry-run`, `endpoint` and `subsystems` — a
     repository may turn reporting off (or into a dry run) and remove
     subsystems, never turn it on, and its `endpoint`, which would receive the
@@ -2703,7 +2713,7 @@ timeout = "2s"      # past this, the message is kept as a draft and the user is 
 
 - `router.llm-provider`: **ENV** `AH_ROUTER_LLM_PROVIDER`. The name of an `[[llm-provider]]` entry
   (URL, `api-style` and key reference). Set: the LLM API proxy uses it as the upstream for the
-  router's one-shot launch ([One-Shot-LLM-Calls.md](One-Shot-LLM-Calls.md)); the agent still runs.
+  router's auxiliary call ([Auxiliary-LLM-Calls.md](Auxiliary-LLM-Calls.md)); the agent still runs.
   Empty: the agent uses its own provider.
 - `router.agent`: **ENV** `AH_ROUTER_AGENT`. The agent whose harness makes the call, as `--agent`
   names it.
@@ -5900,7 +5910,7 @@ TOML keys (top-level section):
 
 ```toml
 [sandbox]
-mode = "dynamic"         # dynamic|static - Interactive read allow-list vs RO with blacklists
+mode = "dynamic"         # dynamic|static - Host writable as the caller's permissions allow (Linux) vs RO with blacklists
 debug = false            # Enable debugging/ptrace inside sandbox (default: false — see security note)
 allow-network = false    # Enable internet egress via slirp4netns (default: false)
 containers = false       # Allow rootless containers inside sandbox (default: false)
@@ -5930,7 +5940,7 @@ Flag and ENV mapping:
 
 Behavior:
 
-- `dynamic` mode provides interactive read allow-listing with supervisor prompts for file access
+- `dynamic` mode is meant for interactive read allow-listing with supervisor prompts for file access. The prompts are not implemented on Linux and Windows. On Linux, this mode leaves the host writable wherever the caller's permissions allow, except the read-only system directories
 - `static` mode makes the filesystem read-only with blacklists, no interactive gating
 - `--tmpfs-size` accepts size suffixes (k, m, g) or "0" to disable `/tmp` isolation entirely
 - Resource limits apply to the cgroup v2 subtree created for each sandbox session

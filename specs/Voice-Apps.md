@@ -186,7 +186,7 @@ own hub, for transcription and verification. The excerpt starts at the trigger's
 at most `context_before` before the hit (default 10 s; an app may raise it to 30 s when its verifier
 needs the context), and ends at the utterance's VAD end, at most 8 s after the hit.
 
-_Proposed 2026-12-24, pending approval._
+☐ _Approved 2026-12-27 by the principles council (q-20261224T134833-f7c9d9)._
 
 - **The excerpt never reaches past the buffer:** it starts no earlier than the oldest audio the
   buffer still holds, so it is at most 30 s long. A `context_before` near 30 s and an utterance that
@@ -195,6 +195,30 @@ _Proposed 2026-12-24, pending approval._
   it in the order of their times; the hub arbitrates them ([Arbitration](#arbitration)).
 - **A long segment is cut:** a segment still open 8 s after its first hit ends its excerpt there,
   and the speech after the cut is a new segment, which a later hit can start an excerpt from.
+
+- **The excerpt request.** The endpoint sends the excerpt as one signed request
+  ([Pairing and signed requests](#pairing-and-signed-requests), step 6), once its segment has ended
+  or been cut, to `POST /api/v1/voice/endpoints/{endpointId}/excerpts`. The query, which the
+  signature covers, carries:
+  - `segment`, the number of the segment since the endpoint started listening;
+  - `start`, the RFC 3339 time (milliseconds) of the excerpt's first sample;
+  - `level`, the segment's signal level in dBFS, the tie-break of [Arbitration](#arbitration);
+  - `hit`, once for each hit in time order: `<offsetMs>:<score>:<trigger>`, where the trigger word
+    begins in the excerpt, the spotter's score from 0 to 1, and the trigger's id, percent-encoded.
+
+  The body is the audio: 16-bit little-endian PCM, 16 kHz, mono, at most 30 s.
+
+- **The clocks need not agree.** The hub takes a hit's age from the endpoint's own clock, the
+  request's signed timestamp less `start` and the hit's offset, and counts it back from when the
+  request arrived.
+- **What the hub does with it.** It holds the excerpt in memory only, until arbitration drops it or
+  the verifier decides it, and answers before either. It holds at most 4 undecided excerpts of one
+  endpoint. A hit whose trigger no enabled voice app or Manager has is ignored, and an excerpt left
+  with none is dropped. Unpairing the endpoint drops what is held of it.
+- **Only over an encrypted link.** The excerpt is room audio, and a signature proves who sent it
+  without hiding it. An endpoint sends excerpts only to a hub it reaches over `https` (or on its own
+  loopback address). Given a plain-`http` hub it sends none, and since its hits could then lead to
+  nothing, it does not listen for triggers and its heartbeat says why (`cannotListen`).
 
 - **A `not` verdict:** the hub discards the excerpt and its transcript at once. It keeps a counter
   row (app, endpoint, time, verdict, verifier id) with no audio and no text.
@@ -212,7 +236,7 @@ An endpoint that cannot run the keyword spotter in real time beside its other wo
 the VAD, in **VAD-forward mode**. Each speech segment it detects goes over the same paired,
 encrypted link to the hub. The hub runs the spotter on it, and on a hit cuts the excerpt from the
 segments it holds, exactly as the endpoint would have, under the same three rules of
-[the rolling buffer](#the-rolling-buffer) (_proposed 2026-12-24, pending approval_): no earlier than
+[the rolling buffer](#the-rolling-buffer) (_approved 2026-12-27 by the principles council (q-20261224T134833-f7c9d9)_): no earlier than
 the oldest audio its ring holds, one excerpt per segment, and a long segment cut 8 s after its first
 hit.
 
@@ -517,6 +541,28 @@ endpoint registry keeps each endpoint's last heartbeat and derives its state fro
 | **not charging** | a device meant to be on its charger reports it is not charging: usually a power cut or an unplugged charger            | yes, with the battery's estimated time left |
 | **hot**          | temperature above about 45 °C                                                                                          | yes                                         |
 | **listening**    | none of the above                                                                                                      | no                                          |
+
+**The battery's time left.** ☐ _Approved 2026-12-27 by the principles council (q-20261224T134833-f7c9d9)._ The **not charging** item
+estimates it from the endpoint's own beats on battery (its `powerLog` included). It takes the
+linear drain rate, the fall in battery % per hour, over the samples of the last 30 minutes on
+battery. With fewer than two such samples at least 5 minutes apart, or a level that has not
+fallen, it shows no estimate yet. It shows the estimate rounded to whole hours, as "about N h"
+("under 1 h" below one hour). Each beat updates it while the condition holds.
+
+**How the hub measures the states.** ☐ _Approved 2026-12-27 by the principles council (q-20261224T134833-f7c9d9)._
+
+- **dead:** no beat has arrived for more than three beat intervals (90 s).
+- **deaf:** every beat of the last 5 minutes says `listening` is `on` and carries frames, and in
+  each the level is flat. Flat means the 95th percentile is under the silence floor (-66 dBFS, the
+  terminal's own self-test floor), or it is within 0.5 dB of the median (a stuck input). A beat
+  that is not `on` starts the 5 minutes again, so a session or the endpoint's own playback never
+  makes it deaf.
+- **not charging:** an endpoint that reports a charging state is meant to be on its charger, and it
+  is not charging when that state is `on_battery`. A charge cap that holds the battery
+  (`held_by_cap`) is not an alert.
+- **hot:** the reported temperature is above `[voice.terminals] max_battery_temp_c` (default 45).
+- **One home** is the endpoints of one hub's [`voice-endpoints.toml`](#endpoint-configuration),
+  which describes a home. Its outage item groups them.
 
 Each raised state is a level-triggered notification in
 [Notification Routing](Notification-Routing.md#level-triggered-condition-mirrored-notifications):

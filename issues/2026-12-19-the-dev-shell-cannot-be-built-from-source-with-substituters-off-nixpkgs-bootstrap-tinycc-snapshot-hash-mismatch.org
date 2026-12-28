@@ -1,0 +1,57 @@
+#+TITLE: The dev shell cannot be built from source with substituters off: nixpkgs bootstrap tinycc snapshot hash mismatch
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-19
+  :observed_in: agent-harbor @ a144b64f48 (origin/agents; the same nixpkgs pins at 1ece439f80), on a Linux host
+  :area: flake.lock, nix/devshell.nix
+  :severity: low (only builds without a substituter are affected)
+  :END:
+
+* Observed
+
+  =nix develop --offline= on a host whose store lacks the cached path (or
+  any build with substitution off) rebuilds nixpkgs' bootstrap chain from
+  source and stops at the fixed-output fetch of the bootstrap tinycc
+  source:
+
+  #+begin_example
+  url:       https://repo.or.cz/tinycc.git/snapshot/cb41cbfe717e4c00d7bb70035cda5ee5f0ff9341.tar.gz
+  expected:  sha256-MRuqq3TKcfIahtUWdhAcYhqDiGPkAjS8UTMsDE+/jGU=
+  served:    sha256-pBtnQ6U6KTFVRTzeV9/oB66Dzc5WNcBquuyRbY33aDI=
+  #+end_example
+
+  The site regenerated the snapshot tarball, so the archive's bytes no
+  longer match the pinned hash. The source reaches agent-harbor through its
+  nixpkgs flake input, not through agent-harbor's own Nix files; the same
+  pins are used at =a144b64f48= and =1ece439f80=.
+
+  With substitution on, nothing fails: cache.nixos.org serves both the
+  fixed-output path and the tinycc build that uses it, so a normal host is
+  unaffected.
+
+* Expected
+
+  Not specified. Proposed: the dev shell can be built offline from a fully
+  local store, or the contributor documentation says that entering it
+  needs a substituter (and not to use =--offline= on a fresh host).
+
+* Evidence
+
+  - The fetch above, with its expected and served hashes, observed from a
+    build with substituters off.
+  - The cached outputs on cache.nixos.org (the fixed-output tarball and
+    =tinycc-musl-unstable-2025-12-03=), which is why substituting builds
+    still succeed.
+
+* Suggested direction
+
+  Wait for a nixpkgs update that re-pins the snapshot, or override that
+  source to a stable archive (a git fetch by revision instead of the
+  generated snapshot tarball). Until then, note the substituter requirement
+  in the dev-shell documentation.
+
+* Related
+
+  None.

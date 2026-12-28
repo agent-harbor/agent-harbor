@@ -1,0 +1,104 @@
+#+TITLE: The hub refuses recording appends far more often since 23 December, and its metrics cannot say which refusal
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-26
+  :observed_in: agent-harbor @ 6fa8380a
+  :area: crates/ah-rest-server/src/handlers/recording.rs, crates/ah-rest-server/src/perf.rs, crates/ah-server/src/direct_upstream.rs
+  :source: the production hub's metrics; a source read of the agents line at 6fa8380a
+  :END:
+
+* Observed
+
+  =POST /api/v1/sessions/{id}/recording/append= was rarely answered with a
+  =4xx= until 22 December. On the production hub the daily count of =4xx=
+  answers then rose by a factor of about 50 to 150 over the next three
+  days. The rise begins at about 06:00 UTC on 23 December, before the
+  accepted appends rise. It steepens at about 08:00 UTC, when the rate of
+  accepted appends also rises (to about twice the earlier rate by
+  09:30 UTC). About 3 to 10 in 1000 appends are refused.
+
+  The cause is not known. =ah_hub_http_requests_total= carries only the
+  status class, so the metrics cannot tell a =409= from a =403= or a =404=.
+  The hub does log most refused appends with their reason
+  (=recording_append_refused=, with =status= and =reason=; a wrong origin
+  as =direct_session_upload_refused=; a session not placed on the token's
+  executor as =recording_upload_refused=; an imported-session refusal as
+  =session_import_upload_refused=; a deleted session's =410= as
+  =deleted_session_write_refused=; =specs/Fleet-Observability.md= §3.3).
+  Those logs were not read for this record. Not in them: the session-access
+  middleware's =403= or =404=, the body limit's =413= and the host guard's
+  =421=.
+
+* Expected
+
+  Not specified. An operator can tell from the hub's metrics which refusal
+  is rising: by exact status, and for an append by its reason.
+  =specs/Fleet-Observability.md= §5 already names
+  =ah_hub_recording_appends_total{outcome,reason}=; it is not implemented.
+
+* Evidence
+
+  - Ruled out: the general rate limiter (=middleware/rate_limit.rs=). The
+    hub's daemon builds its server configuration from defaults, so the limit
+    is its default. The limiter is skipped when the request has no
+    non-loopback =X-Forwarded-For=. The daemons reach the hub on its own port
+    without that header.
+  - Not found: a code change in the append path. Between 18 and 24 December
+    the agents line has no commit that touches the append route, the
+    limiter, body limits or the client's error handling. This is by commit
+    date, not by the build the hub ran on 23 December. A Host and Origin
+    guard, which applies to every listener (=421= for a Host a single-user
+    server does not answer to), was added on 17 to 19 December, and is not
+    ruled out by this.
+  - Ruled out: offset conflicts. A duplicate or overlapping append is
+    answered =200= and is idempotent: frames at or below the high-water mark
+    are skipped. A gap is answered =200= too.
+  - What the append route can still answer with a =4xx=:
+    - =409= =session finalized= (an append after finalize);
+    - =409= =stale recording generation= (only to an append that names a
+      recording generation, which the imported-session client sends);
+    - =401=: a missing, invalid or expired credential;
+    - =403=: a direct session whose =X-AH-Device-Id= is not the registered
+      origin, a recording-upload token for another session or of another
+      scope, a session not placed on the token's executor, an
+      imported-session refusal, or the session-access middleware;
+    - =404=: an unknown session (from the handler or from the session-access
+      middleware);
+    - =410= =session_deleted=;
+    - =400= or =415=: headers, framing or frame count;
+    - =413=: a body over 64 MiB;
+    - =421=: the host guard.
+  - A refused session can be asked again without end:
+    - In =direct_upstream.rs=, a =4xx= of the bounded class (for example
+      =400=, =415= or a bare =410=) is retried and the session is given up
+      at the third refusal.
+    - But =forget_connection= sets each session's count back to 0 whenever
+      the link to the hub reconnects. A daemon whose link reconnects more
+      often than every third refused pass never gives that session up.
+    - That fits a steady rate, and one that rises with load if reconnects
+      do.
+  - Refused =PUT /api/v1/sessions/{id}/direct= and refused finalizes were
+    few: a small fraction of the refused appends. Registrations ran without a
+    trend.
+
+* Suggested direction
+
+  - Count the hub's refusals by exact status, and the append handler's
+    answers by outcome and reason from a closed list
+    (=ah_hub_recording_appends_total=, as §5 names it), with no session id
+    in a label. With that the cause is one query of the metrics. Until
+    then, the hub's =recording_append_refused= log answers the same question
+    for the refusals it covers.
+  - Keep the client's bounded count per session, not per connection, so
+    that a reconnect does not start it again: see the related record.
+
+* Related
+
+  - =issues/2026-12-26-a-recording-upload-is-given-up-for-good-after-one-refusal-and-every-409-on-append-is-read-as-finalized.org=:
+    the client side of the same refusals.
+  - Searched before filing: =issues/= for =recording/append= and
+    =rate_limit=. The hits are about a direct session never registered
+    (2026-10-27), cache warmth, a zero-filled recording tail, database
+    locks, and account limits. None covers this rise or a refusal counter.

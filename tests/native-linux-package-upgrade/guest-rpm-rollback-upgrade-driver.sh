@@ -17,7 +17,7 @@ RUNTIME_DIR="$ROOT/runtime"
 WORK_DIR="$ROOT/work"
 AH_HOME="$STATE_DIR/agent-harbor"
 ACTIVATION_STORE=/var/lib/agent-harbor
-PID_FILE="$AH_HOME/daemon.pid"
+PID_FILE="$AH_HOME/server.pid"
 CONTROL_SOCK="$RUNTIME_DIR/agentharbor/daemon.sock"
 TASK_MANAGER_SOCK="$RUNTIME_DIR/agentharbor/task-manager.sock"
 OLD_SESSION_SOCK="$RUNTIME_DIR/old-runner.session.sock"
@@ -44,6 +44,11 @@ export XDG_STATE_HOME="$STATE_DIR"
 export XDG_RUNTIME_DIR="$RUNTIME_DIR"
 export AH_HOME
 export AH_ACTIVATION_STORE="$ACTIVATION_STORE"
+# The recorder (`ah agent record`) finds the daemon by these, not by the socket
+# it is given. Without them it looks at the default place, finds none and starts
+# a daemon of its own beside the one under test.
+export AH_DAEMON_PID_FILE="$PID_FILE"
+export AH_DAEMON_CONTROL_SOCK="$CONTROL_SOCK"
 export USER=root
 export LOGNAME=root
 
@@ -81,8 +86,30 @@ rpm_query_all() {
   rpm -qa 'agent-harbor-*' --qf '%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n'
 }
 
+# The version directory of the runtime root the daemon publishes. Its `version`
+# field is a payload identity, which names the version only when the launcher
+# started the daemon, not when a hand-over did.
+daemon_runtime_version() {
+  jq -r --arg versions "$ACTIVATION_STORE/versions/" \
+    '.runtime_root // empty | ltrimstr($versions)' "$PID_FILE" 2>/dev/null || true
+}
+
+# A hand-over's successor explains itself only in the daemon log. The apk
+# scriptlets run without AH_HOME, so theirs is beside the PID file.
+copy_daemon_logs() {
+  local log
+  mkdir -p "$EVIDENCE_DIR/daemon-logs/home" "$EVIDENCE_DIR/daemon-logs/pid-file-dir"
+  for log in "$AH_HOME"/*.log* "$AH_HOME"/*.handover; do
+    cp "$log" "$EVIDENCE_DIR/daemon-logs/home/$(basename "$log").txt" 2>/dev/null || true
+  done
+  for log in "$(dirname "$PID_FILE")"/*.log* "$PID_FILE".handover; do
+    cp "$log" "$EVIDENCE_DIR/daemon-logs/pid-file-dir/$(basename "$log").txt" 2>/dev/null || true
+  done
+}
+
 copy_evidence_snapshot() {
   local label=${1:-final}
+  copy_daemon_logs
   cp "$ACTIVATION_STORE/current.json" "$EVIDENCE_DIR/current-${label}.json" 2>/dev/null || true
   cp "$PID_FILE" "$EVIDENCE_DIR/daemon-${label}.pid.json" 2>/dev/null || true
   run_logged "rpm-query-${label}" rpm_query_all || true
@@ -185,7 +212,7 @@ wait_for_daemon_version() {
     if [ -f "$PID_FILE" ]; then
       local pid pid_version
       pid=$(jq -r '.pid // empty' "$PID_FILE" 2>/dev/null || true)
-      pid_version=$(jq -r '.version // empty' "$PID_FILE" 2>/dev/null || true)
+      pid_version=$(daemon_runtime_version)
       if [ -n "$pid" ] &&
         [ "$pid_version" = "$version" ] &&
         { [ -z "$previous_pid" ] || [ "$pid" != "$previous_pid" ]; } &&
@@ -219,7 +246,7 @@ assert_proc_exe_under_version() {
 assert_daemon_still_old_after_failed_upgrade() {
   local pid pid_version
   pid=$(jq -r '.pid // empty' "$PID_FILE" 2>/dev/null || true)
-  pid_version=$(jq -r '.version // empty' "$PID_FILE" 2>/dev/null || true)
+  pid_version=$(daemon_runtime_version)
   printf 'expected_old_pid=%s\nactual_pid=%s\nactual_version=%s\n' \
     "$daemon_pid_before" "$pid" "$pid_version" >"$EVIDENCE_DIR/daemon-after-failed-upgrade.txt"
   [ "$pid" = "$daemon_pid_before" ] || fail "failed upgrade changed daemon pid from $daemon_pid_before to $pid"
@@ -231,7 +258,7 @@ assert_daemon_still_old_after_failed_upgrade() {
 assert_daemon_rolled_back_after_post_takeover_fault() {
   local pid pid_version original_pid_state
   pid=$(jq -r '.pid // empty' "$PID_FILE" 2>/dev/null || true)
-  pid_version=$(jq -r '.version // empty' "$PID_FILE" 2>/dev/null || true)
+  pid_version=$(daemon_runtime_version)
   if kill -0 "$daemon_pid_before" 2>/dev/null; then
     original_pid_state=live-or-unreaped
   else

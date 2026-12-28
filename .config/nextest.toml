@@ -257,13 +257,15 @@ slow-timeout = { period = "120s", terminate-after = 10 }
 # real artifact opened and times a start against a stalled recorder.
 # So does its dlopen-constructor test, which runs a program under it.
 # So does its seccomp test, whose programs run under it and a filter.
+# So does its recorder-ends-first test, whose programs report to a recorder
+# that is gone.
 # H1's propagation matrix preloads the real artifact too, and the macOS test
 # of two shim copies in one process inserts it (and a copy of it).
 # ah-cli's live Anti-Halting recording tests run their stand-in agents under
 # it: a recorder that finds no shim in the target directory (none was built,
 # since `-p ah-cli` does not build a cdylib) or a stale one would observe an
 # older shim's behaviour, or none.
-filter = 'binary(=live_anti_halting_record) | binary(exec_check) | binary(stacked_shim_copies_macos) | binary(recorder_fd_ownership) | binary(fork_exec_window) | binary(fork_exec_environment) | binary(signal_context_wait) | binary(dlopen_constructor_thread) | binary(child_preload_preservation) | binary(trace_connection_send_buffer) | binary(ssh_under_the_shim) | binary(recorder_terminal_input_e2e) | binary(enforcement_self_test) | package(=ah-safety-harness) | binary(claude_safety_prompts_layered) | binary(shim_propagation_cannot_be_escaped) | binary(seccomp_sandboxed_image)'
+filter = 'binary(=live_anti_halting_record) | binary(exec_check) | binary(stacked_shim_copies_macos) | binary(recorder_fd_ownership) | binary(fork_exec_window) | binary(fork_exec_environment) | binary(signal_context_wait) | binary(dlopen_constructor_thread) | binary(child_preload_preservation) | binary(trace_connection_send_buffer) | binary(ssh_under_the_shim) | binary(recorder_terminal_input_e2e) | binary(enforcement_self_test) | package(=ah-safety-harness) | binary(claude_safety_prompts_layered) | binary(shim_propagation_cannot_be_escaped) | binary(seccomp_sandboxed_image) | binary(recorder_ends_first)'
 setup = 'build-cmdtrace-shim'
 
 # ── standalone CLI binaries (ah-cli parity tests) ────────────────────────
@@ -731,6 +733,16 @@ threads-required = "num-test-threads"
 [[profile.default.overrides]]
 filter = 'package(=ah-source-snapshot) & test(/recursive/)'
 slow-timeout = { period = "120s", terminate-after = 2, grace-period = "10s" }
+
+# `ah server start` with first-start init (`first_start_init_mints_the_pinned_token_once`)
+# starts a real hub three times and logs in once: about 38 s of CPU time in a
+# debug build. On an idle host that fits the default 60 s; on a busy one it
+# took 75 s of wall time and passed. 240 s bound the binary without killing a
+# healthy run. Why one start costs over 10 s of CPU is
+# issues/2026-12-28-one-start-of-the-hub-costs-over-ten-seconds-of-cpu-in-a-debug-build.org.
+[[profile.default.overrides]]
+filter = 'package(ah-cli) & binary(server_rest_tls_dir)'
+slow-timeout = { period = "60s", terminate-after = 4 }
 
 # SIE3's evaluation of the local embedding model (Semantic-Index SI-AREQ5,
 # `sie3_local_default_result_is_recorded`)

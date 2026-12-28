@@ -4,14 +4,14 @@
   :PROPERTIES:
   :status: open
   :recorded: 2026-12-01
-  :observed_in: the fleet hub (macbook-2012) running pin 25.3 (=f7b0ea0c78=) and the import from nixos-ci-bare-001 (=ah= 0.6.17), hourly runs of 2026-12-01 00:25 and 02:40
+  :observed_in: the fleet hub (a macOS host) running pin 25.3 (=f7b0ea0c78=) and the import from CI host 1 (=ah= 0.6.17), hourly runs of 2026-12-01 00:25 and 02:40
   :area: =crates/ah-rest-server/src/handlers/session_import.rs= (registration and =append= reopening a finalized recording), the recording finalize route
   :related: [[file:../specs/Fleet-Session-Archive.md][Fleet-Session-Archive.md]] §3 "Registering an existing key whose recording is finalized reopens the recording" and the =append= row of the registration table; FSA8
   :END:
 
 * Observed
 
-  nixos-ci-bare-001's hourly import reported two Claude Code sessions as
+  CI host 1's hourly import reported two Claude Code sessions as
   failed, both with:
 
   #+begin_example
@@ -56,11 +56,11 @@
   (=a_finalize_racing_an_append_registration_cannot_close_the_reopened_recording=),
   so the next evidence is the hub's log and =recordings_index= /
   =imported_sessions= rows for the two sessions, which only the hub's owner
-  (agent-upgrades) can read now that its =daemon.sqlite= is encrypted. The hub was restarted and patched several
+  (the fleet's upgrade manager) can read now that its =daemon.sqlite= is encrypted. The hub was restarted and patched several
   times on 2026-11-30 and 2026-12-01, so the first step is a test of the
   sequence (import, finalize, grow, import again) against the current tree.
 
-* Checked against the tree (2026-12-02, gpu-server-002)
+* Checked against the tree (2026-12-02, GPU server 2)
 
   The sequence the notes ask for runs green on =session-archive= at
   =95df940fcd69= (=agents= =8118001eddcc=):
@@ -88,5 +88,5 @@
   So the cause is not reproduced on the current tree. The next evidence is
   on the hub: the two sessions' =recordings_index= and =imported_sessions=
   rows and the hub's log for their registrations and finalizes, which only
-  agent-upgrades can read (its =daemon.sqlite= is encrypted). Left open for
+  the fleet's upgrade manager can read (its =daemon.sqlite= is encrypted). Left open for
   that.

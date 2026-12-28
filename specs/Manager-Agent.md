@@ -875,13 +875,24 @@ The ledger reads the cards in the spec files (`specs/**/*.md`,
 `Authoritative-Requirements.md`, and the AREQ blocks of `*.milestones.org`
 files) of **every repository of the workspace**, on these branches:
 
-1. **The agentic mainline** of each repository: its `unstable` role branch
-   where it has one (`agents` in a product repository), else its mainline
-   (`latest` in a spec repository);
+1. **The agentic mainline** of each repository: its landing branch as sources 2
+   to 4 of [Finding a repository's landing branch](Enabled-Practices.md#finding-a-repositorys-landing-branch)
+   give it. No branch name is built in, and reprobuild's branch roles are read
+   when present, never required. A repository for which no source gives a branch
+   is listed in the ledger's `errors`, and its cards are not read;
 2. **the active branches** ([Glossary → Active branch](Glossary.md), FM-AREQ43):
    the landing targets the workspace's milestones files declare;
-3. for the later lifecycle stages only, its `mainline` (`dev`) and its release
-   tags (FM-AREQ42).
+3. for the later lifecycle stages only, its mainline (the same section) and its
+   release tags (FM-AREQ42).
+
+A card is written to the agentic mainline without `--branch` only when a practice
+or the branch roles name it. Where it is only the repository's default branch,
+`ah agent areq propose` asks for `--branch`: pushing is never guessed. A write on
+an existing card targets the branch that holds the card, which is no guess.
+☐ Not implemented: today, without branch roles, the ledger takes the first of
+`latest`, `dev`, `main` and `master` as the mainline and `agents` as the agentic
+mainline when it exists, reads no practice option, and `propose` without
+`--branch` writes there.
 
 The operator, 2026-11-19: "The agentic mainline branches plus the active
 branches". Unapproved AREQs are tracked globally, and shown from every session,
@@ -908,8 +919,8 @@ An AREQ is in exactly one stage at a time:
 | `planned`            | A milestones file plans its delivery                                                | a milestone whose `*** Spec Changes` or requirement list cites the id                   |
 | `implemented`        | Every milestone citing it is complete                                               | those milestones' `:status: completed`                                                  |
 | `reviewed`           | Their review passed                                                                 | those milestones' `:review: passed <date> by <who>` property (see below)                |
-| `merged into agents` | The completing commits reached the integration branch                               | reachability from the repo's `unstable` role branch                                     |
-| `landed on mainline` | They reached the mainline (`dev`)                                                   | reachability from the `mainline` role branch                                            |
+| `merged into agents` | The completing commits reached the integration branch                               | reachability from the repo's agentic mainline (FM-AREQ41)                               |
+| `landed on mainline` | They reached the mainline                                                           | reachability from the mainline (FM-AREQ41)                                              |
 | `shipped`            | They are in a release                                                               | reachability from a release tag                                                         |
 | `rejected`           | The operator rejected it                                                            | `[status:rejected]`                                                                     |
 | `superseded`         | Another AREQ replaced it                                                            | `[status:superseded by <ID>]`                                                           |
@@ -919,8 +930,11 @@ The stages from `proposed` to `shipped` are the operator's ("These AREQs go from
 proposed to approved to planned to implemented, reivewed, merged into agents,
 shipped into a release, etc."); `landed on mainline`, `rejected`, `superseded`
 and `withdrawn` are the "etc." (all kept, operator, 2026-11-19). A repository
-with no `unstable` branch skips `merged into agents`; one with no releases ends
-at `landed on mainline`.
+whose agentic mainline is its mainline skips `merged into agents`; one with no
+releases ends at `landed on mainline`. `merged into agents` is the stage's name,
+not a branch: views show it as `merged into <the repository's agentic mainline>`,
+and the REST value stays `merged_into_agents`. ☐ Not implemented: today the
+changes sidebar prints `merged into agents` in every repository.
 
 `implemented` and `reviewed` are told apart by two properties of the citing
 milestones (operator decision, 2026-11-24): `:status: completed`, which the
@@ -1483,7 +1497,9 @@ no server behaviour of its own:
 
 - `ah inbox answer <ITEM> <TEXT>` answers the question behind a `blocked_question` (or
   `async_feedback`) item:
-  `POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond`;
+  `POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond`
+  (☐ not implemented, _approved 2026-12-27 by the principles council (q-20261225T024409-627735):_ for an `async_feedback` item that names no session,
+  `POST /api/v1/tasks/{taskId}/feedback/{requestId}/respond`; see [CLI/inbox.md](CLI/inbox.md));
 - `ah inbox approve <ITEM>` allows the permission gate behind a `permission_gate` item:
   `POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond` with `{"response": {"confirm": true}}`
   (the gate is a held question; `/permissions/{reqId}` only logs and releases nothing, see
@@ -2964,7 +2980,7 @@ news (commits, journal entries, other deltas, etc)."
   poll of its own. So:
   - **which branches** are the branches the workspace tracks (its repository
     membership's `track`). _Manager decision 2026-12-19, open to the operator's veto._ For the Manager's purpose these are each
-    repository's `mainline` and `unstable` branches. Work branches, `-wip`
+    repository's mainline and agentic mainline (FM-AREQ41). Work branches, `-wip`
     branches, cache refs and tags are never tracked;
   - **which commits** are the feed's newly reachable commits. Each is recorded
     once per workspace, a merge as a merge. _Manager decision 2026-12-19, open to the operator's veto._ So a promotion that brings
@@ -3601,10 +3617,12 @@ it is a conflict the operator sees), and tells the session's agent through
 `ah agent notifications`; the card lands with the session's branch. An unreachable
 session refuses the action, and nothing is recorded. When no live session holds
 the card, the server prepares the edit itself, and it lands the way any change
-to that repository lands: through the landing queue for a repository with an
-`agents` branch, or as a pull request to `latest` for a spec repository
-(decided, operator, 2026-11-19). The server never commits to a mainline
-directly. The approval is recorded when the edit is applied or prepared.
+to that repository lands: through the landing queue when the repository has one
+that serves the branch holding the card, else as a pull request into that branch
+(decided, operator, 2026-11-19; without fixed branch names, operator,
+2026-12-27). ☐ Not implemented: today the queue is chosen whenever the card's
+branch is the `unstable` branch, and a repository without a queue script is
+refused. The server never commits to a mainline directly. The approval is recorded when the edit is applied or prepared.
 
 Each action appends a journal entry (FM-AREQ22), so the Manager's next fork
 knows. The Manager may not approve an AREQ: approval is the operator's.
@@ -4004,7 +4022,7 @@ A workspace may enable **derived representations** of the long-term layers and o
 
 When a Manager session is spawned for a new conversation or for an event, an enabled recall backend is queried with the cue (the event, the conversation's first message, the pending question) and returns **pointers**, each with a path, a date, and one line on why it matches: older journal entries, specs, knowledge pages and agent notes. The Manager reads the sources behind the pointers as [FM-AREQ26](#fm-areq26-mandatory-speclog-reading-before-deciding-and-pointer-rich-manager-journal-entries) requires. A pointer whose source a later entry supersedes names the superseding entry.
 
-- **The cached prefix is untouched.** Recall output is delivered after the seed, as a tool result or an appended block, never inside it ([FM-AREQ25](#fm-areq25-events-are-processed-by-short-lived-event-forks-seeded-from-the-journal-how-long-a-fork-lives-is-a-knob---loop-smart)).
+- **The cached prefix is untouched.** Recall output is delivered after the seed, as an appended block, never inside it ([FM-AREQ25](#fm-areq25-events-are-processed-by-short-lived-event-forks-seeded-from-the-journal-how-long-a-fork-lives-is-a-knob---loop-smart)).
 - **Default backend.** The [Semantic Index](Semantic-Index.md) over journal, specs, knowledge pages and memory, with the cross-reference graph of `ah-doc-index`. A practice may replace it.
 - **Sources stay authoritative.** A derived representation is rebuildable from the files and never holds a fact that exists nowhere else. Extraction that sends documents to a model API follows the workspace's repository LLM policy ([Workspace Repository Reduction and LLM Account Routing](#workspace-repository-reduction-and-llm-account-routing-)).
 
@@ -4020,7 +4038,11 @@ A recall backend may be a **study fork**: a Manager session spawned from the sam
 
 It may use the other backends as tools (the Semantic Index, a graph, a third-party index) and adds the judgement they lack, such as whether a later entry reversed an earlier decision.
 
-> **Decision Needed:** whether the server queries the backend and appends the result when it spawns a session, or the Manager calls it as a tool (which requires the tool in the Manager's fixed MCP set, [FM-AREQ38](#fm-areq38-every-manager-session-starts-with-its-mcp-servers-fixed)); a study fork is spawned by the server, so it takes the first route. Also open: whether a study's output is kept as a short journal entry for reuse by later events of the same class and target, with a time limit on its reuse, or discarded after the decision fork; and which backend ships first.
+**How recall output reaches a session.** The server queries the enabled backend when it spawns the session and appends the pointers after the seed. The Manager gets no recall tool, so its fixed set of MCP servers ([FM-AREQ38](#fm-areq38-every-manager-session-starts-with-its-mcp-servers-fixed)) is the same whichever backend is enabled, and a study fork, which the server spawns, takes the same route.
+
+**A study's output is used once.** It is discarded after the decision fork it was made for. Keeping it for later events of the same class would save forks but risks a stale judgement; measured cost is what would justify that.
+
+**Order.** The [Semantic Index](Semantic-Index.md) ships first; the study fork follows.
 
 ## Relationship to the Start-Up Agent
 

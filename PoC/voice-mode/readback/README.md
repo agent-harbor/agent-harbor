@@ -41,7 +41,7 @@ valid and the threshold met; 2: valid, not met; 1: does not recompute).
 
 <!-- cspell:ignore ptrent gvector (the STT's mishearings, quoted) -->
 
-**Result (2026-11-22, m1-mini, voice-stt on gpu-server-002):** 92 of 101
+**Result (2026-11-22, Mac mini M1, voice-stt on GPU server 2):** 92 of 101
 answers parsed right (91.1 %), rounds to OK median 1 (p10 0, p90 2), none
 failed: **PASS**
 ([results/2026-11-22-m1-mini-r3-spoken.md](results/2026-11-22-m1-mini-r3-spoken.md)).
@@ -79,7 +79,7 @@ and its pause × hold sweep, milestone VUC-R6.
 - `r6_bench.py`: feeds each dictation in real time to the conductor's
   TurnDetector, one per swept value, sends the audio so far to voice-stt
   (T1's STT) at each pause, and replays every (pause, hold) pair through the
-  detector. Run on m1-mini with the conductor venv, under the load guard.
+  detector. Run on Mac mini M1 with the conductor venv, under the load guard.
 - `check_closing_phrase_results.py`: recomputes every count, the
   determinism table and the pick from an export's stored VAD events and STT
   words, verifies the corpus against the committed manifest and the
@@ -93,7 +93,7 @@ python3 r6_bench.py export --stamp <stamp> --prereg-commit <sha> --export result
 python3 check_closing_phrase_results.py results/<date>-m1-mini-r6-closing-phrases.json
 ```
 
-**Result (2026-11-24, m1-mini, voice-stt on gpu-server-002):** the pick is
+**Result (2026-11-24, Mac mini M1, voice-stt on GPU server 2):** the pick is
 pause 200 ms, hold 1200 ms: 0 of 40 false ends, 0 of 30 missed, no wrong
 kind, extra wait 1.25 s median (p10 1.23, p90 1.27): **PASS**
 ([results/2026-11-24-m1-mini-r6-closing-phrases.md](results/2026-11-24-m1-mini-r6-closing-phrases.md)).
@@ -110,7 +110,7 @@ The fallback of
 for answers no pattern matches, milestone VUC-R4.
 
 - `fallback.py`: `answer(transcript, readback, config, client)` runs R3's
-  parser and, only on `NoMatch`, asks gpu-server-001's llama.cpp
+  parser and, only on `NoMatch`, asks GPU server 1's llama.cpp
   (Qwen3.6-35B-A3B; temperature 0, seed 1234, thinking off; the reply
   constrained to compact JSON by a GBNF grammar in prompt revision 4, by the
   JSON schema in revision 3) through `../brief/llm.py`. The model answers `confirm`, `cancel`,
@@ -130,7 +130,7 @@ for answers no pattern matches, milestone VUC-R4.
 - `r4_bench.py`: `dev` sends development answers only (at most 5 calls per
   prompt revision, 3 revisions and the approved 4th; ledgers in
   `~/vuc-work.noindex/r4/` and `~/vuc-work.noindex/r4b/`); `run` is the
-  measured run from m4 with revision 4, under the gpu-server-001 lock.
+  measured run from Mac M4 with revision 4, under the GPU server 1 lock.
 - `check_r4_results.py`: re-decodes every stored model reply, re-scores it,
   recomputes the summary, and verifies the corpus against the
   pre-registration commit of the export's own prompt revision (exit 0:
@@ -146,19 +146,19 @@ python3 r4_bench.py run --prereg-commit <sha> --export results/<date>-m4-r4-fall
 python3 check_r4_results.py results/<date>-m4-r4-fallback.json
 ```
 
-**Result (2026-11-25, m4, gpu-server-001's llama.cpp):** 39 of 40
+**Result (2026-11-25, Mac M4, GPU server 1's llama.cpp):** 39 of 40
 interpreted right (97.5 %), 1 asked about (2.5 %), 0 wrong commits, latency
 median 0.93 s (p10 0.73, p90 1.96): **FAIL** on latency alone
 ([results/2026-11-25-m4-r4-fallback.md](results/2026-11-25-m4-r4-fallback.md)).
-gpu-server-001's load was 121-140 during the run, and the server's own time
+GPU server 1's load was 121-140 during the run, and the server's own time
 per call had a median of 0.78 s; the reply's pretty-printed JSON about
 doubles the tokens generated.
 
-**Result, prompt revision 4 (2026-11-26, m4):** compact JSON. 39 of 40
+**Result, prompt revision 4 (2026-11-26, Mac M4):** compact JSON. 39 of 40
 interpreted right (97.5 %), 1 asked about (2.5 %), 0 wrong commits, latency
 median 0.70 s (p10 0.49, p90 1.10): **PASS**
 ([results/2026-11-26-m4-r4-fallback-rev4.md](results/2026-11-26-m4-r4-fallback-rev4.md)).
-gpu-server-001's load was 127-130, and llama.cpp reused no cached prompt
+GPU server 1's load was 127-130, and llama.cpp reused no cached prompt
 (`cache_n` 0).
 
 ## Read-back latency (VUC-R1)
@@ -177,8 +177,8 @@ its first audio sample, with a per-stage breakdown.
   turn detector; every turn end sends the audio so far to voice-stt with the
   context's prompt, then corrects, composes, shows the read-back in a
   pseudo-terminal and the page, and has voice-tts speak it to a WAV (never
-  played). Run on m1-mini with the conductor venv, under the load guard and
-  the gpu-server-002 lock.
+  played). Run on Mac mini M1 with the conductor venv, under the load guard and
+  the GPU server 2 lock.
 - [r1_prereg.json](r1_prereg.json): the pre-registration (threshold, end
   rules, stage definitions, validity), committed with the code and the
   checker before any measured run.
@@ -193,8 +193,8 @@ python3 r1_bench.py export --stamp <stamp> --prereg-commit <sha> --export result
 python3 check_r1_results.py results/<date>-m1-mini-r1-latency.json
 ```
 
-**Result (2026-11-26, m1-mini under its everyday load, voice-stt and voice-tts on
-gpu-server-002):** with the conductor's 0.6 s turn end, the read-back is shown
+**Result (2026-11-26, Mac mini M1 under its everyday load, voice-stt and voice-tts on
+GPU server 2):** with the conductor's 0.6 s turn end, the read-back is shown
 1.29 s after the true end of speech (median; p10 1.06, p90 1.47) and its first
 audio sample comes at 1.48 s (p10 1.25, p90 1.72), 240 records over two runs:
 **PASS**

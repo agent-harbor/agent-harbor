@@ -11,12 +11,13 @@ Agent Harbor provides a comprehensive execution, supervision, and orchestration 
 
 Agents run in isolated environments across Linux, macOS, and Windows where they cannot:
 
-- Access sensitive files (SSH keys, cloud credentials, `.env` secrets)
-- Modify your host filesystem outside the workspace overlay
+- Read credential directories such as `~/.ssh` and `~/.aws`
 - Collide on `localhost` ports or kill processes belonging to other concurrent sessions
 - Access the network or run privileged commands without explicit policy or approval
 
-Every change is captured in a copy-on-write overlay and can be reviewed before applying.
+In a copy-on-write workspace, every change to your project can be reviewed before applying.
+
+On Linux, the default sandbox mode lets an agent write wherever your own account may write, and the `static` mode refuses writes outside the workspace. On macOS, `/tmp`, `/var/folders` and `~/Library/Logs` stay writable in both modes.
 
 [Learn more about Sandboxing →](/features/sandboxing)
 

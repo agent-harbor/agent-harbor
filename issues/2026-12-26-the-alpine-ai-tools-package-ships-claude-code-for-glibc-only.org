@@ -1,0 +1,50 @@
+#+TITLE: The Alpine agent-harbor-ai-tools package ships Claude Code for glibc only, so claude-code-acp can start but a session cannot
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-26
+  :observed_in: agent-harbor @ 6fa8380a
+  :area: nix/packages.nix, packaging/nfpm/agent-harbor-ai-tools.yaml, scripts/verify-alpine-install.sh
+  :kind: defect
+  :severity: medium
+  :END:
+
+* Observed
+
+  =claude-code-acp= runs Anthropic's =claude= program for each session. The
+  npm tree in the published =agent-harbor-ai-tools= 0.6.19 holds one build of
+  it, =@anthropic-ai/claude-agent-sdk-linux-x64/claude=, which needs the glibc
+  loader =/lib64/ld-linux-x86-64.so.2=. The build for musl,
+  =@anthropic-ai/claude-agent-sdk-linux-x64-musl=, is not in the tree. All
+  package formats are made from the same staged tree, the =.apk= included.
+
+  On musl the adapter looks for the musl build first and then falls back to
+  the glibc one (=claudeCliPath()= in =dist/acp-agent.js=), which Alpine has
+  no loader for.
+
+* Expected
+
+  [[file:../specs/Packaging.md][Packaging.md]] lists =claude-code-acp= as a
+  content of =agent-harbor-ai-tools= and offers the package as an =.apk=, so
+  a session must start on Alpine.
+
+* Evidence
+
+  By reading, not by running: the file list and =dist/acp-agent.js= come from
+  the published 0.6.19 =.deb=. No session was started on Alpine.
+
+  =scripts/verify-alpine-install.sh= does not notice: it runs
+  =claude-code-acp --version=, which does not start =claude=.
+
+* Suggested direction
+
+  Stage =@anthropic-ai/claude-agent-sdk-linux-<arch>-musl= for the =.apk= in
+  place of the glibc build, and have =scripts/verify-alpine-install.sh= start
+  the packaged =claude --version=. Until then a user can set
+  =CLAUDE_CODE_EXECUTABLE= to a =claude= of their own.
+
+* Related
+
+  - =scripts/verify-alpine-install.sh= and [[file:../specs/Packaging.md][Packaging.md]], "The bundled agents
+    on Linux".
