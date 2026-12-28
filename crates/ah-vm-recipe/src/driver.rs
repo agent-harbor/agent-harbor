@@ -2647,7 +2647,13 @@ pub struct MockOrchestrator {
     create_vm_delay: Mutex<Option<Duration>>,
     transient_missing_vms: Mutex<BTreeSet<VmId>>,
     finalize_as_image_available: Mutex<bool>,
+    exec_hook: Mutex<Option<MockExecHook>>,
+    copied_host_file_bytes: Mutex<Vec<(String, Option<Vec<u8>>)>>,
 }
+
+/// A test's stand-in for a program running inside the VM: the mock calls it
+/// with each command it executes, before recording it.
+pub type MockExecHook = Box<dyn Fn(&[&str]) + Send + Sync>;
 
 impl Default for MockOrchestrator {
     fn default() -> Self {
@@ -2673,7 +2679,23 @@ impl MockOrchestrator {
             create_vm_delay: Mutex::new(None),
             transient_missing_vms: Mutex::new(BTreeSet::new()),
             finalize_as_image_available: Mutex::new(true),
+            exec_hook: Mutex::new(None),
+            copied_host_file_bytes: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Run `hook` for every command the driver executes in a VM, as a program
+    /// in an earlier stage would run: it may change the host while the build
+    /// is under way.
+    pub fn set_exec_hook(&self, hook: MockExecHook) {
+        *self.exec_hook.lock().unwrap() = Some(hook);
+    }
+
+    /// The bytes each `copy_to_vm` delivered, read from the host path at the
+    /// moment of the copy as a real transport would read it (`None` when the
+    /// path could not be read), with the guest destination.
+    pub fn copied_host_file_bytes(&self) -> Vec<(String, Option<Vec<u8>>)> {
+        self.copied_host_file_bytes.lock().unwrap().clone()
     }
 
     fn is_dependency_addressed_layer3_reference(image: &str) -> bool {
@@ -2860,6 +2882,9 @@ impl VmOrchestrator for MockOrchestrator {
         self.inner.list_vms()
     }
     fn exec(&self, vm: &VmId, cmd: &[&str], opts: &ExecOptions) -> Result<ExecResult, VmError> {
+        if let Some(hook) = self.exec_hook.lock().unwrap().as_ref() {
+            hook(cmd);
+        }
         let result = self.inner.exec(vm, cmd, opts);
         if result.is_ok() && cmd.len() == 1 && cmd[0].ends_with("/script.sh") {
             self.stage_exec_timeout_secs
@@ -2886,6 +2911,10 @@ impl VmOrchestrator for MockOrchestrator {
         host_path: &std::path::Path,
         guest_path: &str,
     ) -> Result<(), VmError> {
+        self.copied_host_file_bytes
+            .lock()
+            .unwrap()
+            .push((guest_path.to_string(), std::fs::read(host_path).ok()));
         self.inner.copy_to_vm(vm, host_path, guest_path)
     }
     fn copy_from_vm(

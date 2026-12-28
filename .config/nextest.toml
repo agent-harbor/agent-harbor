@@ -1840,6 +1840,13 @@ test-group = 'activation-store-e2e'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# The live podman test of the copy's outside check pulls its base image into a
+# storage folder of its own and builds there with the vfs driver, so the
+# default budget ends it during the pull.
+filter = 'package(ah-vm-recipe) & test(/^podman_builds_inside_references_and_never_copies_outside_ones$/)'
+slow-timeout = { period = "120s", terminate-after = 5, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # These two image-backed starting-point cases use MockOrchestrator, not a host
 # VM runtime. Keep them in the generic gate, but serialize their Git/materialize
 # workload and leave enough time for diagnostics under full-workspace pressure.
