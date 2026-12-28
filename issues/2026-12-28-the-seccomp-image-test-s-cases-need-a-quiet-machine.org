@@ -12,6 +12,10 @@
 
   1. On a very busy machine (load above four times its cores), two cases of
      the file failed at =CASE_LIMIT= ("did not finish in 30s").
+  2. Once, on NixOS at high load on agents, the =prctl-no-memory:large-write=
+     case of =an_image_is_left_alone_once_prctl_installed_its_filter= exited
+     94 (=EXIT_ACTION_FAILED=: one of the case's own checks failed) after
+     6 s, well inside =CASE_LIMIT=. Cause unknown; seen once.
 
 * Cause (checked against agents @ 5002b7c6f4)
 
