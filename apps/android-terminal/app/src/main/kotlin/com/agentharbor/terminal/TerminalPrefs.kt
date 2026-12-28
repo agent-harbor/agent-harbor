@@ -26,6 +26,10 @@ class TerminalPrefs(context: Context) {
         get() = prefs.getBoolean("capture_enabled", false)
         set(value) = prefs.edit().putBoolean("capture_enabled", value).apply()
 
+    /** The hub origin as stored, valid or not: ListenGate says why a stored one is refused. */
+    val hubOrigin: String?
+        get() = prefs.getString("hub_origin", null)
+
     var hub: HubConfig?
         get() = prefs.getString("hub_origin", null)?.let { runCatching { HubConfig.parse(it) }.getOrNull() }
         set(value) = prefs.edit().putString("hub_origin", value?.origin).apply()

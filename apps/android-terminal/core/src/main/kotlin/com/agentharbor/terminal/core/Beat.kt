@@ -72,7 +72,11 @@ data class EndpointBeat(
     }
 
     companion object {
-        /** The body from the supervisor's report and the battery's state. */
+        /**
+         * The body from the supervisor's report and the battery's state.
+         * [refusedBy] is [ListenGate]'s reason when the terminal may not
+         * listen for its hub: it is then `off`, and says why.
+         */
         fun from(
             uptimeSecs: Long,
             report: ListeningReport,
@@ -83,15 +87,17 @@ data class EndpointBeat(
             temperatureC: Double?,
             charging: ChargingState?,
             powerLog: List<PowerSample>,
+            refusedBy: String? = null,
         ) = EndpointBeat(
             uptimeSecs = uptimeSecs,
             listening = when {
+                refusedBy != null -> BeatListening.OFF
                 sessionHoldsMic -> BeatListening.SESSION
                 else -> BeatListening.ON
             },
             frames = report.framesSinceLast,
             // A session is not a failure: only a reason the terminal should be listening and is not.
-            cannotListen = if (sessionHoldsMic) null else report.notListeningReason,
+            cannotListen = refusedBy ?: if (sessionHoldsMic) null else report.notListeningReason,
             levelP50Dbfs = if (report.framesSinceLast > 0) report.levelP50Dbfs else null,
             levelP95Dbfs = if (report.framesSinceLast > 0) report.levelP95Dbfs else null,
             lastSpotterHit = lastSpotterHit,

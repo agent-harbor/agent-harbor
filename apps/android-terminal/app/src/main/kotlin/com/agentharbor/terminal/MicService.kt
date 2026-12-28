@@ -20,9 +20,11 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import com.agentharbor.terminal.core.ChargingState
+import com.agentharbor.terminal.core.EndpointBeat
 import com.agentharbor.terminal.core.EnergyVad
-import com.agentharbor.terminal.core.Heartbeat
 import com.agentharbor.terminal.core.ListenAction
+import com.agentharbor.terminal.core.ListenGate
+import com.agentharbor.terminal.core.ListenState
 import com.agentharbor.terminal.core.ListenerSupervisor
 import com.agentharbor.terminal.core.ListeningReport
 
@@ -38,8 +40,11 @@ import com.agentharbor.terminal.core.ListeningReport
  * (core), whose self-test restarts the recorder when frames stop or the level
  * stays flat, and which retries a recorder that cannot be opened and reports
  * that it cannot listen (Phone-PWA.md § The Terminal App, "The self-test";
- * Voice-Apps.md § Health). The heartbeat is logged every 30 s under the tag
- * `ahterm`; sending it to the hub comes with pairing and the heartbeat route.
+ * Voice-Apps.md § Health). Every 30 s it builds the heartbeat body
+ * (EndpointBeat) and logs it under the tag `ahterm`; sending it needs the
+ * endpoint id and key that pairing will store, which the app does not hold yet.
+ * A stored hub that [ListenGate] refuses (plain http) keeps the microphone
+ * closed, and the beat says `off` and why.
  */
 class MicService : Service() {
     companion object {
@@ -53,11 +58,11 @@ class MicService : Service() {
     }
 
     private val supervisor = ListenerSupervisor()
+    private var refusedBy: String? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var worker: Thread? = null
     @Volatile private var stop = false
     private val startedAt = SystemClock.elapsedRealtime()
-    @Volatile private var frames = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -71,6 +76,7 @@ class MicService : Service() {
             .build()
         startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
         running = true
+        refusedBy = ListenGate.cannotListen(TerminalPrefs(this).hubOrigin)
         wakeLock = getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ahterm:listening")
             .apply { setReferenceCounted(false); acquire() }
@@ -129,6 +135,11 @@ class MicService : Service() {
 
     private fun captureLoop() {
         val buf = ShortArray(FRAME_SAMPLES)
+        refusedBy?.let { reason ->
+            Log.w(TAG, "listener: not listening: $reason")
+            beatOnly()
+            return
+        }
         var recorder = start(nowSeconds())
         var nextTick = nowSeconds() + 1
         var nextBeat = nowSeconds() + 30
@@ -140,7 +151,6 @@ class MicService : Service() {
                 val n = r.read(buf, 0, buf.size)
                 val now = nowSeconds()
                 if (n > 0) {
-                    frames++
                     supervisor.onFrame(now, EnergyVad.rms(if (n == buf.size) buf else buf.copyOf(n)))
                 } else if (n < 0) {
                     // AudioRecord.ERROR_* (a dead or invalid recorder): close it; the supervisor retries.
@@ -160,38 +170,56 @@ class MicService : Service() {
                 }
             }
             if (now >= nextBeat) {
-                val report = supervisor.report()
-                Log.i(TAG, "heartbeat ${heartbeat(now, report).toJson().dropLast(1)},${listeningJson(report)},\"screen_on\":${screenOn()}}")
+                logBeat(supervisor.report())
                 nextBeat = now + 30
             }
         }
         close(recorder)
     }
 
-    private fun listeningJson(r: ListeningReport): String = buildString {
-        append("\"listening\":").append(r.listening)
-        append(",\"restarts\":").append(r.restartsSinceLast)
-        r.notListeningReason?.let { reason ->
-            append(",\"not_listening\":\"").append(reason.replace("\\", "\\\\").replace("\"", "\\\"")).append('"')
+    /** The refused-hub loop: no microphone, a beat every 30 s saying why. */
+    private fun beatOnly() {
+        var nextBeat = nowSeconds()
+        while (!stop) {
+            if (nowSeconds() >= nextBeat) {
+                logBeat(supervisor.report())
+                nextBeat = nowSeconds() + 30
+            }
+            Thread.sleep(500)
         }
+    }
+
+    private fun logBeat(report: ListeningReport) {
+        Log.i(TAG, "heartbeat ${beat(report).toJson()} screen_on=${screenOn()}")
     }
 
     private fun screenOn() = getSystemService(PowerManager::class.java).isInteractive
 
-    private fun heartbeat(now: Long, report: ListeningReport): Heartbeat {
+    private fun beat(report: ListeningReport): EndpointBeat {
         val battery = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val level = battery?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
         val status = battery?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
         val plugged = (battery?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
-        val temp = (battery?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0) / 10.0
+        // Tenths of a degree; absent when the broadcast carries none.
+        val temp = battery?.takeIf { it.hasExtra(BatteryManager.EXTRA_TEMPERATURE) }
+            ?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0)?.div(10.0)
         @Suppress("DEPRECATION")
         val rssi = runCatching { getSystemService(WifiManager::class.java).connectionInfo.rssi }.getOrNull()
         val charging = ChargingState.from(pluggedIn = plugged, status = status, level = level)
-        return Heartbeat(
-            uptimeSeconds = now, appVersion = "0.1.0", framesProcessed = frames, levelP90 = report.levelP90,
+        return EndpointBeat.from(
+            // Since boot, so the hub sees a reboot as uptime starting again.
+            uptimeSecs = SystemClock.elapsedRealtime() / 1000,
+            report = report,
+            sessionHoldsMic = supervisor.state == ListenState.HandedToSession,
             // No spotter yet (it waits on VA-P1), so there is no hit to report.
-            lastWakeEpochSeconds = null, wifiRssi = rssi, batteryPercent = level, batteryTempCelsius = temp,
-            charging = charging, capHolding = charging == ChargingState.HELD_BY_CAP,
+            lastSpotterHit = null,
+            rssiDbm = rssi,
+            batteryPct = level.takeIf { it in 0..100 },
+            temperatureC = temp,
+            charging = charging.takeIf { battery != null },
+            // Sent from the sender's log once a sender exists (see the class comment).
+            powerLog = emptyList(),
+            refusedBy = refusedBy,
         )
     }
 }

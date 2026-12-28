@@ -44,6 +44,28 @@ data class HubConfig(val origin: String) {
     }
 }
 
+/**
+ * Whether the terminal may listen for the hub stored as [storedOrigin]: the
+ * one gate (Voice-Apps.md § The Trigger Pipeline: an excerpt leaves only over
+ * the paired, encrypted link; plain http only on the phone's own loopback).
+ * Null means it may listen. Otherwise the result is why it does not, which
+ * the heartbeat carries as `cannotListen` and Home shows. No hub stored at
+ * all is the local pilot: it listens, and nothing leaves the phone.
+ */
+object ListenGate {
+    const val NEEDS_HTTPS = "the hub is set over plain http: an excerpt goes only over an encrypted link, so the terminal needs an https hub"
+
+    fun cannotListen(storedOrigin: String?): String? {
+        if (storedOrigin == null) return null
+        val refused = runCatching { HubConfig.parse(storedOrigin) }.exceptionOrNull() ?: return null
+        // Refused only for being plain http: the same origin over https would do.
+        val text = storedOrigin.trim()
+        val overHttps = text.length > 7 && text.substring(0, 7).equals("http://", ignoreCase = true) &&
+            runCatching { HubConfig.parse("https://" + text.substring(7)) }.isSuccess
+        return if (overHttps) NEEDS_HTTPS else "the stored hub URL is not valid: ${refused.message}"
+    }
+}
+
 /** A daily window, in minutes after local midnight, when system updates may install. */
 data class UpdateWindow(val startMinute: Int, val endMinute: Int)
 

@@ -10,6 +10,7 @@ import android.widget.TextView
 import com.agentharbor.terminal.core.BootPolicy
 import com.agentharbor.terminal.core.DevicePolicyPlan
 import com.agentharbor.terminal.core.HomeAction
+import com.agentharbor.terminal.core.ListenGate
 
 /**
  * The persistent Home activity: applies the Device Owner's plan, enters Lock
@@ -65,7 +66,14 @@ class HomeActivity : Activity() {
         status.text = buildString {
             appendLine("Agent Harbor Terminal")
             appendLine(if (policy.isDeviceOwner) "Device Owner: yes" else "Device Owner: no")
-            appendLine(if (hub != null) "Hub: ${hub.origin}" else "Not paired with a hub")
+            val refused = ListenGate.cannotListen(prefsForText.hubOrigin)
+            appendLine(
+                when {
+                    hub != null -> "Hub: ${hub.origin}"
+                    refused != null -> "Hub refused: $refused"
+                    else -> "Not paired with a hub"
+                },
+            )
             append(if (MicService.running) "Listening" else if (prefsForText.captureEnabled) "Starting to listen" else "Not listening")
         }
     }
