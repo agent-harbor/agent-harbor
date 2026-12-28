@@ -19,7 +19,9 @@ use std::fmt;
 use std::fs::File;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
+
+use ah_process_output::ReliableOutput;
 
 use crate::host_file::{HostFileSourceError, expand_path};
 use crate::schema::{BaseKind, Recipe};
@@ -168,31 +170,43 @@ pub fn outside_references(
     // Kept apart while `check` holds `found`.
     let mut apart = Vec::new();
     let mut inputs: Vec<PathBuf> = Vec::new();
-    let mut check = |stage: Option<&str>, kind: &'static str, written: &str, expand: bool| {
-        let (path, resolved_to_nothing) = match resolve(written, recipe_root, expand) {
-            Resolved::Path(path, unset) => (path, unset),
-            Resolved::Unresolvable => {
-                // `~` without a home: it names a home, which is outside.
-                found.push(reference(stage, kind, written, None));
-                return None;
+    // `file`: the copy opens this path itself, and follows no link on it.
+    let mut check =
+        |stage: Option<&str>, kind: &'static str, written: &str, expand: bool, file: bool| {
+            let (path, resolved_to_nothing) = match resolve(written, recipe_root, expand) {
+                Resolved::Path(path, unset) => (onto_checkout(&path, checkout), unset),
+                Resolved::Unresolvable => {
+                    // `~` without a home: it names a home, which is outside.
+                    found.push(reference(stage, kind, written, None));
+                    return None;
+                }
+                Resolved::Malformed => return None, // the build reports it
+            };
+            let exists = std::fs::symlink_metadata(&path).is_ok();
+            // An unset optional variable that leaves a path to nothing reads
+            // nothing; any other path outside is refused by name.
+            let outside = if !path.starts_with(checkout) {
+                !resolved_to_nothing || exists
+            } else {
+                exists && std::fs::canonicalize(&path).is_ok_and(|real| !real.starts_with(checkout))
+            };
+            if outside {
+                found.push(reference(stage, kind, written, Some(path)));
+                None
+            } else if file && exists && link_below(checkout, &path) {
+                // Refused now, as the copy would refuse it after the VM exists.
+                let written = format!("{written} (through a link)");
+                found.push(reference(
+                    stage,
+                    kind,
+                    &written,
+                    std::fs::canonicalize(&path).ok(),
+                ));
+                None
+            } else {
+                Some(path)
             }
-            Resolved::Malformed => return None, // the build reports it
         };
-        let exists = std::fs::symlink_metadata(&path).is_ok();
-        // An unset optional variable that leaves a path to nothing reads
-        // nothing; any other path outside is refused by name.
-        let outside = if !path.starts_with(checkout) {
-            !resolved_to_nothing || exists
-        } else {
-            exists && std::fs::canonicalize(&path).is_ok_and(|real| !real.starts_with(checkout))
-        };
-        if outside {
-            found.push(reference(stage, kind, written, Some(path)));
-            None
-        } else {
-            Some(path)
-        }
-    };
     for stage in recipe.execution_stages() {
         let name = Some(stage.name.as_str());
         let mut scripts = stage.idempotence_script_paths();
@@ -200,11 +214,13 @@ pub fn outside_references(
             scripts.push(stage.script.as_str());
         }
         for script in scripts.into_iter().filter(|s| !s.is_empty()) {
-            check(name, "script", script, false);
+            check(name, "script", script, false, true);
         }
         for input in &stage.cache_key_inputs {
             // A glob's expansion is bounded by the folder before its first
-            // glob character, unless a `..` after it climbs out again.
+            // glob character, unless a `..` after it climbs out again (the
+            // schema rejects `..` in cache inputs too; this does not rely on
+            // that).
             let (folder, rest) = match input.find(['*', '?', '[', '{']) {
                 Some(at) => {
                     let literal = &input[..at];
@@ -217,12 +233,12 @@ pub fn outside_references(
                 apart.push(reference(name, "cache_key_inputs", input, None));
                 continue;
             }
-            if let Some(path) = check(name, "cache_key_inputs", folder, false) {
+            if let Some(path) = check(name, "cache_key_inputs", folder, false, false) {
                 inputs.push(path);
             }
         }
         for host_file in &stage.host_files {
-            check(name, "host_file", &host_file.source, true);
+            check(name, "host_file", &host_file.source, true, true);
         }
         for secret in &stage.secrets {
             if let Some(variable) = &secret.host_env {
@@ -231,17 +247,17 @@ pub fn outside_references(
                 }
             }
             if let Some(file) = &secret.host_file {
-                check(name, "secret host_file", file, true);
+                check(name, "secret host_file", file, true, true);
             }
         }
         for share in &stage.shares {
-            if let Some(path) = check(name, "share", &share.host, false) {
+            if let Some(path) = check(name, "share", &share.host, false, false) {
                 inputs.push(path);
             }
         }
     }
     if let Some(script) = &recipe.shutdown.finalize_script {
-        check(None, "finalize_script", script, false);
+        check(None, "finalize_script", script, false, true);
     }
     if recipe.base.kind == BaseKind::Devcontainer {
         if let Some(dockerfile) = crate::docker::sibling_dockerfile_for_recipe(recipe, recipe_root)
@@ -252,6 +268,7 @@ pub fn outside_references(
                 "sibling Dockerfile",
                 &written.display().to_string(),
                 false,
+                true,
             );
         }
     }
@@ -328,6 +345,37 @@ fn resolve(written: &str, recipe_root: &Path, expand: bool) -> Resolved {
     }
 }
 
+/// A path whose prefix reaches the checkout through a link (a linked home
+/// folder, say) is rebased onto the canonical checkout. Only the prefix up
+/// to the checkout root is resolved; what lies below stays as written, so a
+/// link inside the checkout is never followed here.
+pub(crate) fn onto_checkout(path: &Path, checkout: &Path) -> PathBuf {
+    if path.starts_with(checkout) {
+        return path.to_path_buf();
+    }
+    let ancestors: Vec<&Path> = path.ancestors().collect();
+    for ancestor in ancestors.into_iter().rev() {
+        if std::fs::canonicalize(ancestor).is_ok_and(|real| real == checkout) {
+            if let Ok(rest) = path.strip_prefix(ancestor) {
+                return checkout.join(rest);
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Whether a component of `path` below `checkout` is a link.
+fn link_below(checkout: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(checkout) else {
+        return false;
+    };
+    let mut at = checkout.to_path_buf();
+    relative.components().any(|component| {
+        at.push(component);
+        std::fs::symlink_metadata(&at).is_ok_and(|meta| meta.file_type().is_symlink())
+    })
+}
+
 /// Resolve `.` and `..` by the text alone. A `..` that follows a link is
 /// thereby read as the link's parent, never its target's; the copy opens the
 /// result without following links, so the two readings cannot differ there.
@@ -372,8 +420,11 @@ fn escaping_links(
         .into_iter()
         .filter(|link| inputs.iter().any(|input| link.starts_with(input)))
         .filter_map(|link| {
+            // The real target when it resolves (a link through another link
+            // may look inside by its text alone), else the text.
             let target = std::fs::read_link(&link).ok()?;
-            let resolved = normalize(&link.parent()?.join(&target));
+            let by_text = normalize(&link.parent()?.join(&target));
+            let resolved = std::fs::canonicalize(&link).unwrap_or(by_text);
             (!resolved.starts_with(checkout)).then_some((link, resolved))
         })
         .collect()
@@ -381,18 +432,15 @@ fn escaping_links(
 
 fn tracked_links(checkout: &Path) -> Option<Vec<PathBuf>> {
     std::fs::symlink_metadata(checkout.join(".git")).ok()?;
-    // The checkout is not trusted, nor is its `.git/config`. Of what
-    // `ls-files` reads, only `core.fsmonitor` can name a program to run; it is
-    // switched off here. The caller's repository variables are dropped so
-    // the command reads this checkout's index and no other.
-    let output = Command::new("git")
-        .args(["-c", "core.fsmonitor=false", "-C"])
+    // The checkout is not trusted, nor is its `.git/config`: the crate's
+    // hardened git ignores the user's and system configuration and turns
+    // off hooks and `core.fsmonitor`, the only setting `ls-files` reads that
+    // can name a program. It also drops the caller's repository variables,
+    // so the command reads this checkout's index and no other.
+    let output = crate::docker::hardened_git_command()
+        .arg("-C")
         .arg(checkout)
-        .args(["ls-files", "-s", "-z"])
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_CONFIG_PARAMETERS")
+        .args(["ls-files", "-s", "-z", "--recurse-submodules"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .reliable_output()
@@ -448,7 +496,7 @@ pub(crate) fn open_beneath(recipe_root: &Path, path: &Path) -> io::Result<File> 
         Ok(relative) => real_root.join(relative),
         Err(_) => real_root.join(path),
     };
-    let path = normalize(&rebased);
+    let path = onto_checkout(&normalize(&rebased), &checkout);
     let relative = path
         .strip_prefix(&checkout)
         .map_err(|_| refused(&path, "it is outside the checkout"))?;

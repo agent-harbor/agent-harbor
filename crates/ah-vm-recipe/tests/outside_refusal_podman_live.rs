@@ -127,8 +127,17 @@ impl Podman {
 
 impl Drop for Podman {
     fn drop(&mut self) {
-        // Removes the images and layers of this test's own storage only.
-        let _ = self.run(&["system", "reset", "--force"]);
+        // Only this test's own storage folders: their layers belong to the
+        // user namespace's ids, so they are removed inside it.
+        let s = self.storage.path();
+        let _ = Command::new("podman")
+            .arg("unshare")
+            .arg("rm")
+            .arg("-rf")
+            .arg(s.join("root"))
+            .arg(s.join("run"))
+            .stdin(Stdio::null())
+            .reliable_output();
     }
 }
 

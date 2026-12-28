@@ -100,7 +100,13 @@ where
             path,
         });
     }
-    File::open(&path).map_err(|error| HostFileSourceError::Unreadable {
+    // Non-blocking, so a FIFO swapped in after the check above cannot stall
+    // the build here; the copy refuses anything but a regular file.
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
+    open.open(&path).map_err(|error| HostFileSourceError::Unreadable {
         input: source.to_string(),
         path: path.clone(),
         error,

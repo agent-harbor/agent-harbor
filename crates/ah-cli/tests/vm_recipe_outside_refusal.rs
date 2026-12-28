@@ -250,10 +250,23 @@ fn every_outside_form_is_refused_before_a_runtime_call_or_a_read() {
             }),
         ),
         (
-            // A `..` after the first glob character leaves the checkout.
-            "cache-input-climbing-glob",
-            Box::new(|_: &Layout| {
-                "cache_key_inputs = [\"stages/*/../../outside/**\"]\n".to_string()
+            // By its text `work/x/l` stays inside; through `a` it is the
+            // checkout's parent.
+            "link-through-another-link-in-a-share",
+            Box::new(|l: &Layout| {
+                let x = l.checkout.join("work/x");
+                std::fs::create_dir_all(&x).unwrap();
+                std::os::unix::fs::symlink("../..", x.join("a")).unwrap();
+                std::os::unix::fs::symlink("a/..", x.join("l")).unwrap();
+                "[[stage.share]]\nhost = \"work\"\ntag = \"work\"\nmode = \"ro\"\n".to_string()
+            }),
+        ),
+        (
+            // A link that stays inside is refused too: the copy follows none.
+            "host-file-through-an-inside-link",
+            Box::new(|l: &Layout| {
+                std::os::unix::fs::symlink("tool.sh", l.checkout.join("helpers/ln2")).unwrap();
+                host_file("helpers/ln2")
             }),
         ),
         (
@@ -398,6 +411,43 @@ fn a_home_folder_checkout_does_not_widen_the_root() {
     assert_refused("home checkout", &build(&l, mock.clone()), &mock);
 }
 
+// The schema rejects a cache glob that climbs with `..`, before the gate.
+// Falsifying mutation: drop that check from the schema.
+#[test]
+fn a_cache_glob_that_climbs_is_rejected_when_parsed() {
+    let l = layout();
+    write_recipe(
+        &l,
+        "cache_key_inputs = [\"stages/*/../../outside/**\"]\n",
+        "",
+    );
+    let text = std::fs::read_to_string(&l.recipe).unwrap();
+    assert!(ah_vm_recipe::Recipe::from_str(&text).is_err());
+}
+
+// An inside path reached through a linked prefix (here the home folder) is
+// inside. Falsifying mutation: drop `onto_checkout`; it is then refused.
+#[test]
+#[serial_test::serial(env)]
+fn an_inside_path_through_a_linked_home_builds() {
+    let _env = env_snapshot::EnvSnapshot::take();
+    let l = layout();
+    isolate(&l);
+    let alias = l.checkout.parent().unwrap().join("alias");
+    std::os::unix::fs::symlink(&l.checkout, &alias).unwrap();
+    std::env::set_var("HOME", &alias);
+    write_recipe(&l, &host_file("~/helpers/tool.sh"), "");
+    let mock = Arc::new(MockOrchestrator::new());
+    build(&l, mock.clone()).expect("an inside path builds");
+    let copied = mock.copied_host_file_bytes();
+    assert!(
+        copied
+            .iter()
+            .any(|(dest, bytes)| dest == "/tmp/hf" && bytes.as_deref() == Some(&b"inside\n"[..])),
+        "{copied:?}"
+    );
+}
+
 // Falsifying mutation: make the gate skip `host_env` secrets.
 #[test]
 #[serial_test::serial(env)]
@@ -536,7 +586,9 @@ fn swapped_by_an_earlier_stage(parent: bool) {
                 .unwrap();
         }
     }));
-    let _ = build(&l, mock.clone());
+    let result = build(&l, mock.clone());
+    let error = result.expect_err("the swapped copy is refused");
+    assert!(error.contains("is a link"), "refused for the link: {error}");
     assert!(
         swapped.load(Ordering::SeqCst),
         "the first stage's program ran"

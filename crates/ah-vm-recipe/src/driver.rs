@@ -1120,9 +1120,15 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                         }
                     },
                     (None, Some(file)) => {
-                        let path = resolve_env_path(file).ok_or_else(|| {
+                        // Expanded as host_file sources are, so the gate
+                        // classifies the path this read takes.
+                        let path = crate::host_file::expand_path(file, &mut |name: &str| {
+                            std::env::var_os(name)
+                        })
+                        .map(PathBuf::from)
+                        .map_err(|error| {
                             anyhow::anyhow!(
-                                "stage '{}': secret {}: unresolved env in host_file '{}'",
+                                "stage '{}': secret {}: unresolved host_file '{}': {error}",
                                 stage.name,
                                 secret.expose_as,
                                 file
@@ -1316,20 +1322,22 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         if !build_failed {
             if let Some(finalize_script) = &recipe.shutdown.finalize_script {
                 let script_path = match source_plan.as_ref() {
-                    Some(plan) => plan.frozen_checkout_file_path(Path::new(finalize_script))?,
+                    Some(plan) => Some(plan.frozen_checkout_file_path(Path::new(finalize_script))?),
                     None => {
                         let live = recipe_root.join(finalize_script);
-                        // A missing script keeps the old skip; one that is
+                        // A missing script is skipped, as before; one that is
                         // there is copied through no link.
                         if std::fs::symlink_metadata(&live).is_ok() {
-                            host_copies.copy(&recipe_root, &live)?
+                            Some(host_copies.copy(&recipe_root, &live)?)
                         } else {
-                            live
+                            None
                         }
                     }
                 };
                 let dest_script = "/tmp/ah-vm-finalize.sh";
-                if self.orch.copy_to_vm(&vm_id, &script_path, dest_script).is_ok() {
+                if script_path.is_some_and(|script_path| {
+                    self.orch.copy_to_vm(&vm_id, &script_path, dest_script).is_ok()
+                }) {
                     let user = recipe
                         .shutdown
                         .finalize_user
@@ -2415,35 +2423,6 @@ fn recipe_crosses_host_os(host_platform: &str, base_family: &str) -> bool {
         None
     };
     guest_platform.is_some_and(|guest| guest != host_platform)
-}
-
-fn resolve_env_path(src: &str) -> Option<PathBuf> {
-    let mut out = String::with_capacity(src.len());
-    let bytes = src.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-            if let Some(end_rel) = src[i + 2..].find('}') {
-                let var = &src[i + 2..i + 2 + end_rel];
-                let val = std::env::var(var).ok()?;
-                out.push_str(&val);
-                i = i + 2 + end_rel + 1;
-                continue;
-            }
-        }
-        out.push(bytes[i] as char);
-        i += 1;
-    }
-    if let Some(stripped) = out.strip_prefix('~') {
-        if let Some(home) = std::env::var_os("HOME") {
-            let mut buf = PathBuf::from(home);
-            if let Some(rest) = stripped.strip_prefix('/') {
-                buf.push(rest);
-            }
-            return Some(buf);
-        }
-    }
-    Some(PathBuf::from(out))
 }
 
 fn build_cleanup_token() -> anyhow::Result<String> {
@@ -3811,9 +3790,16 @@ tags = ["latest"]
                 })
             })
             .expect("host_file copy_to_vm call");
+        // The VM gets a private copy of the file, so its bytes show where
+        // it was taken from.
+        let delivered = mock
+            .copied_host_file_bytes()
+            .into_iter()
+            .find(|(guest, _)| guest == "/tmp/ah-vm-build/helpers/project-common.sh")
+            .and_then(|(_, bytes)| bytes);
         assert_eq!(
-            host_file_copy.args.get(1).map(String::as_str),
-            Some(helper_abs.to_string_lossy().as_ref()),
+            delivered.as_deref(),
+            Some(std::fs::read(&helper_abs).unwrap().as_slice()),
             "relative stage.host_file sources must be copied from recipe_root, not the process cwd; diagnostic log: {}",
             log_path.display()
         );

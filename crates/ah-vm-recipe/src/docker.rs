@@ -974,7 +974,7 @@ fn git_metadata_above_recipe_root(recipe_root: &Path) -> Result<bool, DockerBuil
     Ok(false)
 }
 
-fn hardened_git_command() -> Command {
+pub(crate) fn hardened_git_command() -> Command {
     let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let mut command = Command::new("git");
     command
@@ -1383,6 +1383,9 @@ fn materialize_fallback_recipe_root_context(
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if name_str == ".git" {
+            // Git did not take this root for a repository, so a `.git` that
+            // leads outside the checkout is not one either: refuse it.
+            refuse_git_metadata_outside(recipe_root, &entry.path())?;
             copy_git_metadata(&entry.path(), &context_dir.join(".git")).map_err(|e| {
                 DockerBuildError::Io {
                     message: format!("copy git metadata {:?}: {e}", entry.path()),
@@ -2392,6 +2395,33 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Refuse a `.git` link, or a `gitdir:` file, whose target lies outside the
+/// checkout of `recipe_root`.
+fn refuse_git_metadata_outside(recipe_root: &Path, git: &Path) -> Result<(), DockerBuildError> {
+    let refuse = |why: String| DockerBuildError::Io {
+        message: format!("refused to copy git metadata {git:?}: {why}"),
+    };
+    let checkout = crate::outside::checkout_root(recipe_root).map_err(|e| refuse(e.to_string()))?;
+    let meta = std::fs::symlink_metadata(git).map_err(|e| refuse(e.to_string()))?;
+    let target = if meta.is_file() {
+        let text = std::fs::read_to_string(git).map_err(|e| refuse(e.to_string()))?;
+        match text.strip_prefix("gitdir:") {
+            Some(dir) => git.parent().unwrap_or(git).join(dir.trim()),
+            None => return Ok(()),
+        }
+    } else {
+        git.to_path_buf()
+    };
+    let real = std::fs::canonicalize(&target).unwrap_or(crate::outside::normalize(&target));
+    if real.starts_with(&checkout) {
+        Ok(())
+    } else {
+        Err(refuse(format!(
+            "it leads outside the checkout, to {real:?}"
+        )))
+    }
 }
 
 fn copy_git_metadata(src: &Path, dst: &Path) -> std::io::Result<()> {

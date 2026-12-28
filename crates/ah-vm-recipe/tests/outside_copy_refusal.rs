@@ -177,7 +177,33 @@ fn an_outside_source_is_refused_by_the_copy_itself() {
     )
     .map(|_| ())
     .expect_err("outside source");
-    assert!(error.to_string().contains("outside"), "{error}");
+    assert!(
+        error.to_string().contains("outside the checkout"),
+        "{error}"
+    );
+    assert!(!context_holds_marker(context.path()));
+}
+
+// In a root git does not take for a repository, a `.git` file pointing
+// outside is refused, not copied. Falsifying mutation: drop
+// `refuse_git_metadata_outside` from the fallback context copy.
+#[test]
+fn a_git_file_pointing_outside_is_not_copied() {
+    let l = layout();
+    let gitdir = l.outside.join("gitdir");
+    std::fs::create_dir_all(&gitdir).unwrap();
+    std::fs::write(gitdir.join("config"), MARKER).unwrap();
+    std::fs::write(gitdir.join("HEAD"), MARKER).unwrap();
+    std::fs::write(
+        l.root.join(".git"),
+        format!("gitdir: {}\n", gitdir.display()),
+    )
+    .unwrap();
+    // A sibling Dockerfile makes the build copy the recipe root.
+    std::fs::write(l.root.join("Dockerfile"), "FROM debian:12-slim\n").unwrap();
+    let context = tempfile::tempdir().unwrap();
+    let error = render(&l.root, context.path()).expect_err("outside gitdir");
+    assert!(error.contains("outside the checkout"), "{error}");
     assert!(!context_holds_marker(context.path()));
 }
 

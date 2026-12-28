@@ -629,7 +629,11 @@ being baked into the resulting Layer-3 image. The driver guarantees:
      An unset variable without a fallback reads as nothing: `${UNSET}/ah`
      names `/ah`, refused when it exists and passing when it does not. A
      cache input glob is bounded by the folder before its first glob
-     character, and a `..` after that character is refused. A link
+     character, and a `..` after that character is refused. A named
+     file reached through a link that stays inside is refused as well,
+     since the copy follows no link. A link is judged by its real target
+     when it resolves. In a recipe root that Git does not take for a
+     repository, a `.git` file or link leading outside is refused. A link
      elsewhere in the repository does not count.
    - The refusal comes after the recipe is parsed and before any runtime
      is reached or any named file is opened. `ah vm build`,
