@@ -19,7 +19,7 @@ last_updated: 2026-10-22
 > approval); ◐ M6
 > (the Workspace-Template breaker at dispatch, §"Workspace-Template Circuit
 > Breaker"; branch promotion waits on Enabled Practices EP9); ◐ M7 (the trip's escalation page and its escalation down the chain, item 10 of that section, and the
-> approval of the trip's window through the REST route and the CLI, item 11; the WebUI card waits on the currency rule and the WebUI approval path, the refusal of a capped workspace no one can be paged for waits on Workspace Templates, and the round H1 and round I Spec Changes await approval); ◐ M8 (the ledger's spend on the org chart, item 12 of that section; the per-person spend and the dollar figures in the WebUI wait on decisions, and its Spec Changes await approval); ◐ M10 (the task's own ceiling as a turn-gate scope, Boundary 1 item 1; how a raised ceiling resumes the paused session waits on a decision, installing the gate in the proxy that serves a session is an open issue, and its Spec Changes await approval); M11 (the ledger's workspace scope) is planned, its specification approved; M12 (the session's gate in its proxy) is planned, its specification awaiting approval. Milestones M0–M12 in
+> approval of the trip's window through the REST route and the CLI, item 11; the WebUI card waits on the currency rule and the WebUI approval path, the refusal of a capped workspace no one can be paged for waits on Workspace Templates, and the round H1 and round I Spec Changes await approval); ◐ M8 (the ledger's spend on the org chart, item 12 of that section; the per-person spend and the dollar figures in the WebUI wait on decisions, and its Spec Changes await approval); ◐ M10 (the task's own ceiling as a turn-gate scope, Boundary 1 item 1; how a raised ceiling resumes the paused session waits on a decision, installing the gate in the proxy that serves a session is an open issue, and its Spec Changes await approval); M11 (the ledger's workspace scope) is planned, its specification approved; M12 (the session's gate in its proxy) is planned, its specification awaiting approval. M15 (Shared Principle 21: one ledger, upfront refusal and the no-budget path) is planned; its specification is approved (2026-12-26 by operator, q-20261226T070351-1acd31) except the points listed apart in its Spec Changes. Milestones M0–M15 in
 > [2026-10-22-Spend-Circuit-Breakers.milestones.org](../milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org).
 
 ## Overview
@@ -127,6 +127,104 @@ coding-agent fleet**:
   card routed via `[org.escalation]."spend.approve"`, and support atomic top-up and
   resumption via `ah session resume <id> --approve-budget +$50` (and REST/WebUI
   equivalents) gated by the approver's `[org.spend]` authority envelope.
+
+### One ledger, upfront refusal, and no budget
+
+_Added 2026-12-26 for Shared Principle 21 (configurable hierarchical spend
+governance, root-task attribution and multi-window subscription admission),
+adopted by the operator on 2026-12-26 as "Principle 24" and published in the
+shared design principles as number 21; the principle's own text is kept
+there. This section carries it out for spend. Items 1-6 below are approved
+2026-12-26 by operator (q-20261226T070351-1acd31), except the sentences
+marked "follows from Shared Principle 21 ...; approval: pending"; each
+passage they point to carries its own mark. The principle left two points
+open by name. Whether creating a task is refused once a cap is exhausted is
+decided for the workspace's ceiling: the task is created and its first
+agent waits (2026-12-27 by operator, q-20261224T140944-6fe33a); the same
+for the other caps is proposed, approval pending
+(§ [Work waits at a reached ceiling](#work-waits-at-a-reached-ceiling),
+item 1). How
+strongly subscription admission prefers expiring quota
+(q-20261224T165538-9e2b61) this specification does not decide. This
+specification's own question M12-a, how a proxy learns the total it is
+checked against, is settled by the decision of 2026-12-27 that the proxy
+keeps a budget (q-20261226T101027-c36406,
+§ [The proxy keeps a budget](#the-proxy-keeps-a-budget))._
+
+1. **One ledger.** Every model or compute call that work makes is charged to
+   the one spend ledger of § "Database Tables": a session's own requests, the
+   Manager's reasoning (§ "The session's gate in its proxy" item 5), the
+   requests of supervisor and engine tasks, every request of a causal message
+   chain between agents, the requests a subscription serves (at their imputed
+   API-equivalent cost, § "Precision and Accounting Rules" item 3) and
+   self-hosted inference. A call is charged only once its caller has
+   authenticated. _Follows from Shared Principle 21 (adopted 2026-12-26 by operator, q-20261226T070351-1acd31); approval: pending (M15 Spec Changes, 2026-12-26): a supervisor or engine task is a task that
+   oversees or drives other work, not the local recorder's supervisor
+   process; self-hosted inference is charged at the imputed cost its price
+   table entry gives, and an unpriced model follows `unpriced_model_policy`;
+   a request the proxy or the server refuses at authentication writes no
+   ledger entry and admits nothing._
+2. **Attributed to the task that started it.** A call is recorded under the
+   task that initiated the work (its campaign), and its spend rolls up from
+   that task to its workspace, its team (department) and its organization
+   (§ "Boundary 1" item 3, "The scopes a turn is recorded under"). Work that
+   a task starts indirectly, such as a supervisor or engine task or a message
+   chain, is attributed to that initiating task, not to a task of its own.
+   _Follows from Shared Principle 21 (adopted 2026-12-26 by operator, q-20261226T070351-1acd31); approval: pending (M15 Spec Changes, 2026-12-26): the roll-up to the workspace needs the ledger's workspace
+   scope (milestone M11); until it is built, the as-built note of
+   § "Workspace-Template Circuit Breaker" item 3 stands._
+3. **Caps only narrow downward.** A workspace's configuration file can only
+   tighten the caps of the layers above it, never raise them (§ "Layered
+   Precedence and Monotonic Tightening" item 2), and a team's cap can never
+   lift the organization's. Raising a top-level organization or fleet dollar
+   budget requires first-hand approval by a human owner (§ "Layered
+   Precedence and Monotonic Tightening" item 2, "Caps only narrow below the
+   organization"); which configured roles hold the owner role is pending
+   there. Authorizing external spend and changing customer pricing, which
+   the principle also reserves to a human owner, are not decided by this
+   specification.
+4. **Refused upfront.** Where a spend ceiling applies to a session, a launch
+   that no proxy can meter is refused before the agent starts (§ "The
+   session's gate in its proxy" item 7). Once any cap in a work's hierarchy is
+   exhausted, a new branch, a new session, a continuation of a session and
+   every billable turn are refused before they start, with a refusal that
+   names the cap (§ "Boundary 2" item 4), and no new task starts billable
+   work. Creating a task is not refused: the task is created and its first agent
+   waits (decided 2026-12-27 by operator for the workspace's ceiling,
+   q-20261224T140944-6fe33a; for the other caps approval pending,
+   § [Work waits at a reached ceiling](#work-waits-at-a-reached-ceiling),
+   item 1).
+5. **Lifetimes.** The lifetime (execution TTL) of a task or a session,
+   wherever a cap or a bound measures one, starts when its first execution is
+   admitted. Time spent queued before that is not part of it.
+6. **No budget.** "No budget" is a configuration: no level of a work's
+   hierarchy sets a ceiling, and at a single level it never lifts a ceiling
+   set above it. It costs next to nothing on every code path and refuses
+   nothing because no budget is set. With no cap applying to a session, a
+   launch is not refused for having no gate (§ "The session's gate in its
+   proxy" item 7). Its calls are still charged to the ledger (item 1).
+   _Follows from Shared Principle 21 (adopted 2026-12-26 by operator, q-20261226T070351-1acd31); approval: pending (M15 Spec Changes, 2026-12-26): its calls are charged where a proxy meters them; with no cap in a session's hierarchy, a
+   launch and a model request make no admission call to the server and never
+   wait on the ledger or its lock (§ "The session's gate in its proxy" item
+   8); the write of a call's ledger entry stays off the call's own path, made
+   after its response has been forwarded, so it never delays the call, and a
+   slow or failing ledger write never fails the call; a launch that no proxy
+   meters runs uncharged: with no ceiling it is the one exception to item 1,
+   since item 4 refuses such a launch only where a ceiling applies._
+
+   _Follows from Shared Principle 21 (adopted 2026-12-26 by operator, q-20261226T070351-1acd31); approval: pending (M15 Spec Changes, 2026-12-26):_ a dispatch (§ "Boundary 2") starts with one check that
+   decides whether any cap can count its work: its task's own ceiling, or a
+   cap or workspace breaker ceiling of its organization in any layer,
+   another team's or workspace's included where it weighs this work. The
+   check may count a limit that cannot count the work, and then takes the
+   lock for it, but never refuses for it. When the check counts none,
+   everything after the check is skipped: no admission lock is taken, the
+   workspace breaker is not measured or recorded, and no ledger rollup is
+   read or written for the decision. So a dispatch with no cap writes no
+   `workspace_breaker_states` row, and two such dispatches of one
+   organization never wait on each other. A configuration that cannot be
+   read is not "no budget": its caps are unknown, and what needs them stays
+   refused, as § "Caps have a file of their own", items 4 and 5, says.
 
 ## Non-Goals
 
@@ -311,9 +409,10 @@ product-owner = { monthly_usd = 500 }
    `.agents/config.toml` -> User -> CLI flags), any ceiling pinned at a higher-trust
    layer (System, Org DB, Team DB) sets an **upper bound**. A lower-trust layer (such
    as a developer's local flag or an unpinned branch `.agents/config.toml`) may
-   **tighten** a cap (`effective_cap = min(upper_layer, lower_layer)`), and may only
-   **raise** a cap above a lower-layer default when no higher-trust pin forbids it,
-   or via an authenticated `spend.approve` override recorded in the database ledger.
+   **tighten** a cap (`effective_cap = min(upper_layer, lower_layer)`). Whether
+   it may also raise an unpinned one is said under "Unpinned values" and "Caps
+   only narrow below the organization" below; a raise beyond those is an
+   authenticated `spend.approve` override recorded in the database ledger.
    **Which values pin.** A pin is a key a layer declares in its `enforced` list
    ([Configuration.md](Configuration.md) §"Non-overridable pins"). Any layer may
    pin: System, Org DB, Team DB, Repo, User or CLI. A plain value is a setting,
@@ -325,14 +424,67 @@ product-owner = { monthly_usd = 500 }
    System pins a cap at $200 and Org DB at $100, the effective cap is $100, pinned
    by Org DB.
 
-   **Unpinned values.** Where no pin applies, the most local explicit value wins,
-   so a developer's unpinned override may raise a default.
+   **Unpinned values.** Where no pin applies, the most local explicit value
+   wins, so a developer's unpinned override may change a setting that is not
+   a cap: a threshold or a duration, and a mode as "Modes only count more
+   below the organization" allows. For a cap the same holds between the
+   System and Org DB layers, except that an Org DB value above a System cap
+   is written only as the next paragraph requires, and for the layers that the next paragraph's pending note names
+   until it is decided; the Team DB and Repo layers' caps resolve as the next
+   paragraph says.
+
+   **Caps only narrow below the organization.** _Approved 2026-12-26 by operator (q-20261226T070351-1acd31) (§ "One
+   ledger, upfront refusal, and no budget" item 3):_ a workspace's
+   `.agents/config.toml` (the Repo layer) can only lower the cap the layers
+   above it resolve to, pinned or not:
+   `effective_cap = min(upper_layers, lower_layer)`; it never raises a cap,
+   and it adds one where the layers above set none. Raising a top-level organization or fleet dollar budget
+   needs a human owner acting first-hand, not an agent and not a delegated or
+   relayed credential. _Follows from Shared Principle 21 (adopted 2026-12-26 by operator, q-20261226T070351-1acd31); approval: pending (M15 Spec Changes, 2026-12-26):_ the Team DB layer narrows the same way,
+   so below the Org DB layer a cap only narrows. Above those layers a cap is
+   raised only by a more-trusted layer or by an approved `spend.approve`
+   override. A top-level dollar budget is an organization-wide or System USD
+   cap, and the owner is a human principal holding the owner role. The
+   requirement applies to a `spend.approve` override, a write through
+   `PUT /api/v1/spend/policies` and an Org DB value above a System cap, and is
+   checked at the write, by the route and by the override; a System file is
+   edited outside the server, and its edit is outside this check. _Pending the operator's review (M15 Spec Changes, 2026-12-26): the same narrowing for the workspace's database layer
+   (§ "Workspace-Template Circuit Breaker" item 2), the User layer and CLI
+   flags, and for `hard_limit_percent`, which scales every cap; which
+   configured roles hold the owner role; how acting first-hand is confirmed
+   (with question M5-6); and reading the fleet's dollar budget as the System
+   layer's cap. Until the owner role and the confirmation are decided, a
+   raise of a top-level dollar budget is refused unless it comes from a human
+   principal's own sign-in (not an agent's token, an API key or a delegated
+   or relayed credential) holding the authority § "Authority Check and Audit
+   Trail" asks for. Until the narrowing is decided, a cap of
+   those layers (and `hard_limit_percent`) resolves by "Unpinned values"
+   above, the most local unpinned value winning, except that it never raises
+   a top-level dollar budget above what the System, Org DB and Team DB layers
+   resolve._
+
+   _The caps move to a file of their own, where no level raises, lowers or removes another's cap: [Caps have a file of their own](#caps-have-a-file-of-their-own) (operator decision of 2026-12-27; the details there pending approval)._
+
+   **Modes only count more below the organization.** _Follows from Shared Principle 21 (adopted 2026-12-26 by operator, q-20261226T070351-1acd31); approval: pending (M15 Spec Changes, 2026-12-26) (§ "One
+   ledger, upfront refusal, and no budget" item 1)._ Below the Org DB layer
+   a value of `subscription_accounting = "quota_only"` (Team DB, Repo, User
+   or CLI) is not applied unless the System or Org DB layer resolves
+   `"quota_only"`; the built-in default counts as `"api_equivalent"`. So no
+   lower layer keeps subscription usage out of the caps above it. _Open: whether the
+   organization may choose `"quota_only"` at all, against the principle's
+   "Both API spend and imputed subscription usage count against the
+   ceilings"._
+
+   _The unit of a cap on subscription work is chosen by each level: [the unit of a cap on subscription work](#which-level-decides-and-the-unit-of-a-cap-on-subscription-work) (operator decision of 2026-12-27; the details there pending approval)._
 
    **Role and department caps.** A `[spend.departments.<slug>]` cap or an
    `[[org.roles]]` budget cap is the smallest value that any layer declaring it
    sets (`min`). The same holds for its `soft_warn_percent` and
    `hard_limit_percent`; when no layer sets them, the organization's effective
    thresholds apply. No layer can raise these caps, and pins do not change them.
+   _Approved 2026-12-26 by operator (q-20261226T070351-1acd31) (§ "One ledger, upfront refusal, and no budget"
+   item 3):_ a department's cap counts only the spend of its own team's work,
+   and it never lifts a cap of the organization: work must fit both.
 
    **Built-in defaults.** The least-trusted layer carries `soft_warn_percent = 80`,
    `hard_limit_percent = 100`, `subscription_accounting = "api_equivalent"` and
@@ -917,6 +1069,24 @@ _approval: pending_, as far as a replacement goes beyond the quoted decisions.
    so the unpriced-model rule below does not apply to it either. Token caps
    apply in every mode.
 
+   **Subscriptions count.** _Approved 2026-12-26 by operator (q-20261226T070351-1acd31) (§ "One ledger, upfront refusal, and
+   no budget" item 1)._ A subscription's turns count at their imputed
+   API-equivalent cost against every USD cap of the work's hierarchy, the
+   workspace's and the team's included (whether the organization may still
+   choose `"quota_only"` is open, § "Layered Precedence and Monotonic
+   Tightening" item 2). _Pending the operator's review (M15 Spec Changes, 2026-12-26): a workspace setting that
+   makes the workspace's own caps (its breaker ceiling and its `workspace`
+   scope's caps) weigh metered cost only, as the answer to question M6-3-d
+   was read, while the team's and the organization's USD caps keep counting
+   subscription usage; this needs a mode per cap, which today's single
+   `subscription_accounting` does not have. Until it is decided, no such
+   setting applies._ _Follows from Shared Principle 21 (adopted 2026-12-26 by operator, q-20261226T070351-1acd31); approval: pending (M15 Spec Changes, 2026-12-26):_ which subscription window and which
+   account serve a request are decided by account selection
+   ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md)), not by this
+   specification.
+
+   _The unit of a cap on subscription work is chosen by each level: [the unit of a cap on subscription work](#which-level-decides-and-the-unit-of-a-cap-on-subscription-work) (operator decision of 2026-12-27; the details there pending approval)._
+
 4. **Unpriced model handling**:
    If `PriceTable::cost` returns `None` (unknown model ID or prompt exceeding
    `max_prompt_tokens`), and any active scope enforces a USD cap:
@@ -1046,13 +1216,28 @@ role, team_id, org_id)`:
    the Manager's own model requests is recorded as § "The session's gate
    in its proxy" item 5 says.
 
+   **The initiating task.** _Approved 2026-12-26 by operator (q-20261226T070351-1acd31) (§ "One ledger, upfront refusal, and
+   no budget" item 2)._ The campaign a turn is recorded under is the task
+   that initiated its work. A supervisor's or an engine task's requests, and
+   every request of a message chain between agents, are recorded under the
+   task whose work started them, so their spend rolls up through that task's
+   workspace, team and organization. _Follows from Shared Principle 21 (adopted 2026-12-26 by operator, q-20261226T070351-1acd31); approval: pending (M15 Spec Changes, 2026-12-26): they are recorded with the
+   role they run as, and their roll-up through the workspace waits for the
+   ledger's workspace scope (milestone M11)._
+
 #### The session's gate in its proxy
 
 _The operator's decision of 2026-12-27 replaces the request to the server for
 each turn and changes items 1 to 4 and 6: [The proxy keeps a budget](#the-proxy-keeps-a-budget)._
 
-_Pending the operator's review (M12 Spec Changes, round N; open questions
-M12-a, M12-b and M12-c, M12 Outstanding Tasks)._ Every model request of a
+_Pending the operator's review (M12 Spec Changes, round N; M12 Outstanding
+Tasks), except the sentences of items 5 and 7 that
+carry the operator's answers to questions M12-b and M12-c (item 5 from "The
+Manager's turns count" to its end; item 7 from "A launch that has no proxy
+to hand its gate to" to its end), which are approved 2026-12-26 by operator
+(q-20261226T070351-1acd31). Item 8 follows from Shared Principle 21
+(adopted 2026-12-26 by operator, q-20261226T070351-1acd31); approval:
+pending (M15 Spec Changes, 2026-12-26)._ Every model request of a
 session is admitted and settled by that session's gate, whichever proxy
 serves it: the per-session capture wrapper `ah agent start` runs beside
 the agent, a long-running base-URL proxy prepared for the session
@@ -1118,10 +1303,12 @@ remote proxy service
    the server spawns for it, and that session records the session it
    evaluates. Its gate is resolved from the evaluated session's work: the
    evaluated task's campaign, department and workspace, the role
-   `manager`, and its own session as the branch. The Manager's turns
-   therefore count against the caps of the campaign it serves and against
+   `manager`, and its own session as the branch. The Manager's turns count
+   against the caps of the campaign it serves and against
    that task's own ceiling, as the dispatch gate admits a Manager turn into
-   that campaign (§ "Boundary 2" item 1, "A Manager turn").
+   that campaign (§ "Boundary 2" item 1, "A Manager turn"). A review the
+   Manager makes counts against the task that caused it, under the role
+   `manager`.
 6. **A server that does not answer.** Admission fails closed: a turn whose
    admission the server does not answer (unreachable, timed out, or a
    `5xx`) is not sent upstream, and the proxy answers it with
@@ -1130,10 +1317,36 @@ remote proxy service
    turn's pending entry counts its estimate meanwhile (item 3).
 7. **A session no proxy can gate.** A session the server launches always
    has its gate handed to the proxy that serves it. A launch that has no
-   such proxy (a launch with no capture proxy, such as `--no-monitoring`,
+   proxy to hand its gate to
+   (a launch with no capture proxy, such as `--no-monitoring`,
    or a long-running base-URL proxy on another machine) is refused before
    the agent starts while any cap applies to the session, with a reason
-   that names the missing gate.
+   that names the missing gate. A launch to which no cap applies is never
+   refused for having no gate (item 8).
+8. **No cap, no admission.** A session to which no cap applies (no cap in
+   any layer of its organization, team, workspace, role or branch, no
+   workspace breaker ceiling and no task ceiling) has no admission: the
+   server's answer to its proxy is "no cap"
+   ([The proxy keeps a budget](#the-proxy-keeps-a-budget), item 1), so the
+   proxy checks nothing, and its turns never wait on the server, the ledger
+   or the organization's admission lock. Their usage is still delivered into
+   the ledger by the proxy that serves it (§ "One ledger, upfront refusal,
+   and no budget" item 1), after the response has been forwarded
+   ([The proxy keeps a budget](#the-proxy-keeps-a-budget), items 3 and 5). A
+   launch that no proxy meters (item 7) runs uncharged, because nothing sees
+   its calls. _Pending the operator's review (M15 Spec Changes, 2026-12-26): a
+   turn of such a session that ends with no usage report is recorded at the
+   proxy's own estimate of § "Boundary 1" item 3._
+
+   _Pending the operator's review (M15 Spec Changes, 2026-12-26),
+   proposed for the ledger without a budget:_ a slow or failing ledger write
+   never fails the call, because the proxy delivers the usage after the
+   answer and again until it is accepted (`(session_id, request_id)` makes a
+   repeat harmless). Usage is recorded with no cap too, because a cap set
+   later in the window counts what was spent before it. A cap set where there
+   was none reaches a running session with the proxy's next answer, within
+   30 seconds ([The proxy keeps a budget](#the-proxy-keeps-a-budget),
+   item 3), not from its very next turn.
 
 ### Boundary 2: `ah-manager-agent` and Task Orchestration SDK Dispatch Gate
 
@@ -1253,6 +1466,31 @@ remainingUsd, remainingTokens }`.
    running sub-sessions and the consolidated approval item are specified below
    (§"Graceful Pause, Smart Inbox Escalation, and Resumption Flow").
 
+4. **An exhausted cap refuses upfront.** _Approved 2026-12-26 by operator (q-20261226T070351-1acd31) (§ "One ledger,
+   upfront refusal, and no budget" item 4)._ While any cap in a work's
+   hierarchy (its task's own ceiling, its campaign, workspace, team or
+   organization, in any window) is exhausted, each of these is refused before
+   it starts: a new branch (`spawnSession`, a graph node), a new session of
+   the task, a continuation of one of its sessions (a follow-up message or a
+   resume that would start a turn), and every billable turn (§ "Boundary 1"),
+   with a refusal that names the cap. A used-up task ceiling refuses each of
+   these for that task alone. _Decided 2026-12-27 by operator for the workspace's ceiling
+   (q-20261224T140944-6fe33a); for the other caps approval pending:_
+   creating a task is not refused, and the session its creation queues is
+   the task's first work, which waits instead of being refused
+   ([Work waits at a reached ceiling](#work-waits-at-a-reached-ceiling),
+   items 1 and 2). _Follows from Shared Principle 21 (adopted 2026-12-26 by operator, q-20261226T070351-1acd31); approval: pending (M15 Spec Changes, 2026-12-26): a cap is
+   exhausted once its spend reaches its hard threshold
+   (`effective_spent >= effective_hard_limit`, § "Boundary 1" item 1); a
+   role's caps refuse the same way; the refusal is the `429 budget_exhausted`
+   of § "Boundary 2" item 1 for a dispatch, and for a turn the proxy's `429`
+   of type `budget_circuit_breaker_tripped`
+   ([The proxy keeps a budget](#the-proxy-keeps-a-budget), item 2), naming its scope, window, unit, limit and spend; a continuation of a
+   session already paused by budget keeps the `409 session_paused_by_budget`
+   of § "Release when no cap blocks"; a resume that carries an approval
+   lifting the exhausted cap (`--approve-budget`, § "Resuming via CLI, REST,
+   and WebUI") is not refused by it._
+
 ### Workspace-Template Circuit Breaker
 
 _Added 2026-11-23 during milestone M6, where the sections above and
@@ -1302,6 +1540,9 @@ gate of its own.
    decision of 2026-11-24 (M6-3) announced as coming. Spend
    is the ledger's priced spend (microdollars), as for every USD cap. An
    unpriced turn adds none. _Approved 2026-12-18 by ZK (M6-3, re-asked)._
+   As built, until milestone M11, the breaker reads the `org` scope of the same
+   windows, their top-ups included, and its refusal names `scope: "org"`: a
+   workspace is held to its organization's whole spend.
 
 4. **The ceiling in force** is the configured ceiling plus the USD top-ups
    approved for the same window of the workspace's `workspace` scope
@@ -1319,7 +1560,8 @@ gate of its own.
 6. **The gate.** Every dispatch of §"Boundary 2" (`spawnSession`, `ask`, a graph
    node, a Manager turn) into a workspace measures the breaker before the
    hierarchical caps are weighed (`crates/ah-rest-server/src/workspace_breaker.rs`,
-   called by `spend_dispatch::admit_dispatch`):
+   called by `spend_dispatch::admit_dispatch`), unless no cap applies to the
+   work at all, when the dispatch's first check skips it (§ "One ledger, upfront refusal, and no budget" item 6; follows from Shared Principle 21 (adopted 2026-12-26 by operator, q-20261226T070351-1acd31); approval: pending (M15 Spec Changes, 2026-12-26)):
    - **`tripped`** (a window's spend has reached its ceiling in force) refuses
      every dispatch, one that reserves nothing included.
    - **`armed`** asks `CircuitBreakerPolicy::admit_spend_proposal` whether the
@@ -1346,14 +1588,27 @@ gate of its own.
    below, a scheduled fire is not lost, and the tasks created during a trip
    run once the breaker admits work again (item 8).
 
+   _Once any cap in the hierarchy is exhausted, no new task starts billable
+   work (§ "One ledger, upfront refusal, and no budget" item 4). Creating a
+   task is not refused: it is created and its first agent waits (decided
+   2026-12-27 by operator for the workspace's ceiling,
+   q-20261224T140944-6fe33a; for the other caps approval pending,
+   [Work waits at a reached ceiling](#work-waits-at-a-reached-ceiling),
+   item 1)._
+
    The refusal is the `429` `budget_exhausted` of §"Boundary 2" with
    `unit: "usd"`, `scope: "workspace:<workspace uid>"`, `window` set to the refusing window (the most
    used of the tripped windows), `limit` set to the ceiling in force and `spent`
    set to the committed spend. `reserved` and `required` are as above. Its
    `detail` names the workspace and its template. Like any org cap, the refusal
-   pauses the campaign's graph. The proxies' turn gate (§"Boundary 1") does not
-   apply the breaker, because it does not resolve workspace configuration: a
-   session admitted before the trip finishes its turns.
+   pauses the campaign's graph. As built, the proxies' turn gate
+   (§"Boundary 1") does not apply the breaker, because it does not resolve
+   workspace configuration: a session admitted before the trip finishes its
+   turns. _Approved 2026-12-26 by operator (q-20261226T070351-1acd31):_ under § "One ledger, upfront refusal, and no budget"
+   item 4 the turn gate refuses the turns of a tripped workspace too.
+   _Follows from Shared Principle 21 (adopted 2026-12-26 by operator, q-20261226T070351-1acd31); approval: pending (M15 Spec Changes, 2026-12-26):_ until the session's gate carries the workspace's spend
+   (milestones M11 and M12), a session admitted before the trip still
+   finishes its turns.
 
    The refusal's `scope` is the scope its spend is read from (item 3), and
    the refusal pauses the campaign's graph as an org cap's refusal does,
@@ -1362,7 +1617,8 @@ gate of its own.
    Design under the operator's ruling of 2026-12-21; independently
    reviewed 2026-12-25._
 
-7. **The recorded state.** Each measurement is offered to
+7. **The recorded state.** Each measurement (none is made for a dispatch to
+   which no cap applies, item 6) is offered to
    `workspace_breaker_states` (§"Database Tables"), which keeps one row per
    workspace, window and window instance (**window epoch**, keyed by
    `window_start_ms`). Only a transition writes: the first measurement of an
@@ -2245,6 +2501,17 @@ response's `ancestors` field keep their round D names.
 
 #### Authority Check and Audit Trail
 
+_Approved 2026-12-26 by operator (q-20261226T070351-1acd31) (§ "One ledger, upfront refusal, and no budget" item 3):_ raising
+a top-level organization or fleet dollar budget needs a human owner acting
+first-hand. _Follows from Shared Principle 21 (adopted 2026-12-26 by operator, q-20261226T070351-1acd31); approval: pending (M15 Spec Changes, 2026-12-26) (§ "Layered Precedence and Monotonic
+Tightening" item 2, "Caps only narrow below the organization"):_ a grant and
+an envelope suffice for every approval below a top-level dollar budget;
+raising an organization-wide or System (fleet) USD cap, by an override or by
+`PUT /api/v1/spend/policies`, needs a human principal holding the owner role,
+acting first-hand. A workspace breaker's window, a department's, a role's, a
+campaign's, a branch's or a task's, even where its refusal reports
+`scope: "org"`, is not a top-level dollar budget.
+
 Every budget approval — whether from `ah session resume --approve-budget`, the
 Smart Inbox WebUI, or `POST /api/v1/sessions/{id}/approve-budget` — writes its
 ledger part (steps 1 and 2, and the ceiling check of step 3) in a single
@@ -2889,7 +3156,10 @@ The milestone that first serves them on the hosted plane designs their grants.
 over the file layers (system, user, repo, `--config`) and the org and team
 database layers (the team layer when `?team=<slug>` is given), and projects each
 effective ceiling with its `set_by` and `pinned_by` layers and any pin
-diagnostics. `PUT /api/v1/spend/policies` is admin-only and writes the `spend`
+diagnostics. `PUT /api/v1/spend/policies` is admin-only (raising an
+organization-wide USD cap will also need the owner, first-hand, § "Layered
+Precedence and Monotonic Tightening" item 2; that check is not built yet) and
+writes the `spend`
 named fragment of the org or team database layer through the existing fragment
 store. The body is `{ "scope": "org" | "team", "team_key"?, "enforced"?, "policy": {...} }`,
 with unknown keys refused as `422`. `enforced` is the layer's pin list. Each PUT
@@ -2903,7 +3173,7 @@ layers and the repo-user layer are named as not read.
 | Method & Path                                  | Description                                                                                                                                                                        |
 | ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `GET /api/v1/spend/policies`                   | Returns the resolved hierarchical spend policy (org, departments, roles, campaign/branch defaults) and which layer pinned each ceiling.                                            |
-| `PUT /api/v1/spend/policies`                   | Updates org or team database-layer spend policies (requires `org.change` / admin authority).                                                                                       |
+| `PUT /api/v1/spend/policies`                   | Updates org or team database-layer policies (`org.change` / admin; raising an org-wide USD cap also needs the owner, first-hand).                                                  |
 | `GET /api/v1/spend/status`                     | Returns live utilization (`spent`, `reserved`, `limit`, `usedPercent`, `status: "ok" \| "warning" \| "tripped"`) filterable by `department`, `role`, `campaignId`, or `sessionId`. |
 | `POST /api/v1/sessions/{id}/approve-budget`    | Verifies `spend.approve` authority and `[org.spend]` envelope, records a `spend_budget_overrides` row, and resumes the session from `PausedByBudget`.                              |
 | `POST /api/v1/tasks/{taskId}/approve-budget`   | Approves a campaign-level or role/department top-up and resumes all `PausedByBudget` sub-sessions of the campaign.                                                                 |
