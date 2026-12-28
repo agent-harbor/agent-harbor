@@ -796,10 +796,16 @@ name="ah-view-ticket">`, sixty seconds, one socket, that notification
   process. No credential, an agent's session or SDK token, an invalid UI
   token, or the cookie on a cross-site request is refused (`403`) and
   audited (`ah_audit` event `person_answer_refused`), and the request stays
-  open. A multi-tenant deployment defines no person credential for handoffs,
-  so a handoff there is not raised: `requestHumanAttention` rejects at once
-  with `HANDOFF_UNAVAILABLE` instead of parking the script until
-  `HANDOFF_TIMEOUT`.
+  open. On a multi-tenant deployment, opening the view and answering the
+  handoff both need the person credential of
+  [APR-AREQ6](../Interactive-Login-Requests.md) (☐ planned): a WebAuthn
+  assertion with user verification, bound to the handoff's request id, the
+  organization, the answering person, the view's generation, the
+  handoff's expiry and, for an answer, the answer itself. Without it both are refused. Each assertion is used once. Until a
+  deployment offers that credential, or when nobody who may answer has
+  registered a passkey, a handoff there is not raised: `requestHumanAttention`
+  rejects at once with `HANDOFF_UNAVAILABLE` instead of parking the script
+  until `HANDOFF_TIMEOUT`. _Design choice, 2026-12-23._
 
 What the person's answer is bound to: the view's URL is the handoff's
 secret. It goes to the script's host and to the person's delivery
