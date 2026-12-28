@@ -135,7 +135,7 @@ const CLAUDE_CREDENTIAL_PREFLIGHT_ERROR: &str = "The selected Claude credential 
 mod state_root;
 pub(crate) use state_root::ah_managed_state_root;
 #[cfg(target_os = "linux")]
-pub(crate) use state_root::{check_managed_home, own_session_dir_bindable};
+pub(crate) use state_root::{bind_extension_dirs, check_managed_home, own_session_dir_bindable};
 
 /// The executor that runs `agent` on this host, or `None` for the cloud agents,
 /// which are launched through ACP adapters rather than by `ah agent start`.
@@ -12432,6 +12432,11 @@ impl AgentStartArgs {
                         ),
                     }
                 }
+                bind_extension_dirs(
+                    extras_teardown_guard.as_ref(),
+                    agent_harbor_state_root.as_deref(),
+                    &mut read_only_paths,
+                );
 
                 let mut sandbox = crate::sandbox::create_sandbox_from_args_with_cgroup_root(
                     extras_effective_allow_network,

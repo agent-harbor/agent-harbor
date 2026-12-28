@@ -2185,6 +2185,9 @@ pub struct ExtensionsTeardownGuard {
     /// What else ends with the session: the session's connector egress broker
     /// (M7d), which stops, and removes its CA file, when dropped here.
     held: Vec<Box<dyn Send>>,
+    /// The folders of the Extensions the launch runs
+    /// ([`run_from`](Self::run_from)).
+    extension_dirs: Vec<PathBuf>,
     /// Whether a held resource must be released after the agent exits and
     /// before this process ends ([`hold_until_agent_exits`](Self::hold_until_agent_exits)),
     /// so the launch must not `exec` the agent.
@@ -2202,6 +2205,7 @@ impl ExtensionsTeardownGuard {
             materializations: vec![(materialized.outcome.clone(), materialized.root.clone())],
             injected_secrets: materialized.injected_secrets.clone(),
             held: Vec::new(),
+            extension_dirs: Vec::new(),
             outlive_agent: false,
             torn_down: false,
         }
@@ -2215,6 +2219,7 @@ impl ExtensionsTeardownGuard {
             materializations: Vec::new(),
             injected_secrets,
             held: Vec::new(),
+            extension_dirs: Vec::new(),
             outlive_agent: false,
             torn_down: false,
         }
@@ -2223,6 +2228,23 @@ impl ExtensionsTeardownGuard {
     /// Add injected secrets to remove when the session ends.
     pub fn push_injected_secrets(&mut self, secrets: Vec<InjectedSecret>) {
         self.injected_secrets.extend(secrets);
+    }
+
+    /// Record the folders of Extensions the launch runs, as the launch
+    /// resolved them. A program that an Extension's MCP server or hook names by
+    /// its path lies in its folder, so a sandbox that hides the Extension store
+    /// has to show it.
+    pub fn run_from(&mut self, dirs: impl IntoIterator<Item = PathBuf>) {
+        for dir in dirs {
+            if !self.extension_dirs.contains(&dir) {
+                self.extension_dirs.push(dir);
+            }
+        }
+    }
+
+    /// The folders [`run_from`](Self::run_from) recorded, each once.
+    pub fn extension_dirs(&self) -> &[PathBuf] {
+        &self.extension_dirs
     }
 
     /// Hold `resource` until the session ends, dropping it with the teardown:
@@ -2337,6 +2359,8 @@ pub struct RoleMaterialization {
     pub root: PathBuf,
     /// The native artifacts written to disk for this role.
     pub artifacts: Vec<MaterializedArtifact>,
+    /// The role's Extensions, with the folder each was loaded from.
+    pub extensions: Vec<ResolvedExtension>,
 }
 
 /// Translate + materialize one role's **effective Extension set** under a role-scoped
@@ -2412,6 +2436,7 @@ pub fn materialize_role_extensions(
         outcome,
         root,
         artifacts,
+        extensions: resolved,
     })
 }
 

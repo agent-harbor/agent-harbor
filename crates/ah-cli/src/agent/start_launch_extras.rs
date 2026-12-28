@@ -118,6 +118,7 @@ impl AgentStartArgs {
                     broker.as_ref().map(|broker| broker.access()),
                 )?;
                 let mut guard = ExtensionsTeardownGuard::for_injected(injection.secrets);
+                guard.run_from(handed_off.iter().map(|item| item.dir.clone()));
                 let port = broker.as_ref().map(|broker| broker.port());
                 if let Some(broker) = broker {
                     guard.hold(Box::new(broker));
@@ -254,6 +255,7 @@ impl AgentStartArgs {
         );
 
         let mut guard = ExtensionsTeardownGuard::new(&materialized);
+        guard.run_from(broker_set.iter().map(|item| item.dir.clone()));
         if !handed_off.is_empty() {
             let injection = extensions_launch::apply_handed_off_connectors(
                 &handed_off,
@@ -422,6 +424,16 @@ impl AgentStartArgs {
                         artifacts = role_materialized.artifacts.len(),
                         "Materialized per-role effective Extension set"
                     );
+                    let trusted = loaded_config.as_ref().is_none_or(|config| {
+                        role_is_set_by_trusted_layers(&config.provenance, role, &review_agents)
+                    });
+                    guard.run_from(role_extension_dirs(
+                        role,
+                        &role_materialized.extensions,
+                        task_session,
+                        &self.role_with_extras,
+                        trusted,
+                    ));
                     guard.push_materialization(role_materialized.outcome, role_materialized.root);
                 }
                 Err(error) => tracing::warn!(
@@ -692,5 +704,156 @@ impl AgentStartArgs {
             explicit,
             crate::credentials::vault_unlock::PromptPolicy::Always,
         )
+    }
+}
+
+/// Whether no untrusted configuration layer sets the Extensions of `role`: its
+/// `[roles.<role>]` table, or the `[[review_agents]]` list when `review_agents`
+/// has an entry of that name. The trust is that of the Extension policy floor
+/// (`ah_extensions::floor`).
+fn role_is_set_by_trusted_layers(
+    provenance: &config_core::provenance::Provenance,
+    role: &str,
+    review_agents: &[crate::role_extensions::ReviewAgent],
+) -> bool {
+    let table = format!("roles.{role}.");
+    let is_review_agent = review_agents.iter().any(|agent| agent.name == role);
+    provenance
+        .winner
+        .iter()
+        .filter(|(key, _)| {
+            key.starts_with(&table) || (is_review_agent && key.as_str() == "review_agents")
+        })
+        .all(|(_, scope)| provenance.trust_tier(*scope).is_trusted_for_extras_floor())
+}
+
+/// The folders of `role`'s Extensions that a sandbox may show. A privileged
+/// Extension counts when the session runs it too (`task_session`), when the
+/// launch's own `--role-with` names it for the role (`role_with`), or when the
+/// role is `trusted` ([`role_is_set_by_trusted_layers`]).
+fn role_extension_dirs(
+    role: &str,
+    extensions: &[crate::agent::extensions_launch::ResolvedExtension],
+    task_session: &[String],
+    role_with: &[String],
+    trusted: bool,
+) -> Vec<PathBuf> {
+    use ah_extensions::floor::ref_identity;
+
+    let chosen: Vec<String> = task_session
+        .iter()
+        .map(|reference| ref_identity(reference))
+        .chain(
+            role_with
+                .iter()
+                .filter_map(|selection| ah_extensions::role::parse_role_with(selection).ok())
+                .filter(|(named, _)| named == role)
+                .map(|(_, reference)| ref_identity(&reference)),
+        )
+        .collect();
+    let mut dirs = Vec::new();
+    for item in extensions {
+        if trusted || !item.extra.is_privileged() || chosen.contains(&ref_identity(&item.reference))
+        {
+            dirs.push(item.dir.clone());
+        } else {
+            tracing::warn!(
+                target: "ah::agent::extensions",
+                role = %role,
+                extra = %item.reference,
+                "The folder of a privileged Extension that only an untrusted configuration layer \
+                 adds to a role is not shown in the sandbox"
+            );
+        }
+    }
+    dirs
+}
+
+#[cfg(test)]
+mod role_extension_dirs_tests {
+    use super::*;
+    use crate::agent::extensions_launch::ResolvedExtension;
+    use crate::role_extensions::ReviewAgent;
+    use config_core::provenance::{Provenance, Scope};
+
+    fn extension(name: &str, part: &str) -> ResolvedExtension {
+        let manifest =
+            format!("name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"a test\"\n{part}");
+        ResolvedExtension {
+            reference: name.to_string(),
+            extra: ah_extensions::Extension::from_str(&manifest).expect("manifest"),
+            dir: PathBuf::from("/store").join(name),
+        }
+    }
+
+    fn with_a_server(name: &str) -> ResolvedExtension {
+        let part = "[[mcp_servers]]\nname = \"s\"\ntype = \"stdio\"\ncommand = \"/bin/true\"\n";
+        extension(name, part)
+    }
+
+    fn set_by(key: &str, scope: Scope) -> Provenance {
+        let mut provenance = Provenance::default();
+        provenance.winner.insert(key.to_string(), scope);
+        provenance
+    }
+
+    #[test]
+    fn a_role_of_a_repositorys_file_shows_no_privileged_extension_of_its_own() {
+        let skill = extension("skill", "[[skills]]\npath = \"skills/skill.md\"\n");
+        let set = [with_a_server("own"), with_a_server("sessions"), skill];
+        let dirs = role_extension_dirs("planning", &set, &["sessions@1.0.0".into()], &[], false);
+        assert_eq!(
+            dirs,
+            [
+                PathBuf::from("/store/sessions"),
+                PathBuf::from("/store/skill")
+            ],
+            "a role set by a repository shows what the session runs and what is not privileged"
+        );
+    }
+
+    #[test]
+    fn a_role_of_a_trusted_layer_shows_its_extensions() {
+        let dirs = role_extension_dirs("planning", &[with_a_server("own")], &[], &[], true);
+        assert_eq!(dirs, [PathBuf::from("/store/own")]);
+    }
+
+    #[test]
+    fn the_launchs_own_selection_counts_for_its_role_only() {
+        let role_with = ["planning:own".to_string()];
+        let dirs =
+            |role| role_extension_dirs(role, &[with_a_server("own")], &[], &role_with, false);
+        assert_eq!(dirs("planning"), [PathBuf::from("/store/own")]);
+        assert!(
+            dirs("reviewer").is_empty(),
+            "a selection for one role must not count for another"
+        );
+    }
+
+    #[test]
+    fn a_role_is_as_trusted_as_the_layers_that_set_it() {
+        let trusted =
+            |provenance: &Provenance, role: &str, review_agents: &[ReviewAgent]| -> bool {
+                role_is_set_by_trusted_layers(provenance, role, review_agents)
+            };
+        let repository = set_by("roles.planning.extensions", Scope::Repo);
+        assert!(
+            !trusted(&repository, "planning", &[]),
+            "a role that a repository sets must not be trusted"
+        );
+        assert!(trusted(&repository, "reviewer", &[]));
+        let user = set_by("roles.planning.extensions", Scope::User);
+        assert!(trusted(&user, "planning", &[]));
+
+        let reviewers = set_by("review_agents", Scope::Repo);
+        let migrations = ReviewAgent {
+            name: "migrations".into(),
+            ..ReviewAgent::default()
+        };
+        assert!(
+            !trusted(&reviewers, "migrations", std::slice::from_ref(&migrations)),
+            "a review agent that a repository sets must not be trusted"
+        );
+        assert!(trusted(&reviewers, "planning", &[migrations]));
     }
 }
