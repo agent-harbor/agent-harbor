@@ -11127,6 +11127,13 @@ partId, approved }] }`: each listed part's approval becomes exactly its
   local Extension to a scope's default set and publish one outward, as
   specified in EX5/EX6. An add-from-file records no approvals and stages no UI
   plugin: only an install through `POST /api/v1/extensions/install` does.
+  `DELETE /api/v1/extensions/{name}` removes one from a scope's default set
+  and, with `purge=true`, deletes its files from the store. Adding or removing
+  an Extension over REST needs the organization owner or operator role: any
+  other caller gets `403` and nothing is written. So does
+  `POST /api/v1/extensions/publish`, except for an Extension that carries
+  nothing but site packs, whose publication waits for a person's approval of
+  each pack instead (`specs/Extensions.md`, "Promotion and publication").
 
 Enablement/resolution response shape (as returned when a session is created or
 inspected):

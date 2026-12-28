@@ -952,7 +952,11 @@ bespoke merge logic.
 - **Extensions management** (for the CLI, GUI, and Marketplace) adds
   endpoints under `/api/v1/extensions` — list/info, add/remove on a scope's
   default set, install (fetch + verify + add-from-file), and publish
-  (gated by `publication.approve`). Specified in EX5/EX6.
+  (gated by `publication.approve`). Specified in EX5/EX6. Adding, removing
+  or publishing an Extension over REST needs the organization owner or
+  operator role. An Extension that carries nothing but site packs is the
+  exception for publishing: a person's approval of each pack decides (see
+  "Promotion and publication").
 - **Grant and update management** adds per-part grant inspection/change,
   per-package/per-plugin update policy, pending-candidate list/approve/suppress,
   and capability-diff endpoints. These are specified in the EX18–EX20 plan.
@@ -1616,6 +1620,14 @@ with `SITE_PACK_UNAPPROVED` naming the request; a pending request is reused, a
 rejected version stays refused, an expired or withdrawn one is raised again,
 exactly as the SP1 run gate does. Running the command again after the
 approval promotes.
+
+Over REST, the approval path is open to any caller only for an Extension
+that carries nothing but its site packs: its manifest declares nothing
+besides its name, title, version, description, readme and site packs, and
+its files are its readme and what its packs declare. An Extension that also
+carries skills, hooks, tools, MCP servers or any other part is published
+only by an organization owner or operator, and then through the same
+approvals: a request shows the packs, not the rest of the Extension.
 
 **Why a promotion needs its own approval, not the run approval.** The SP1 run
 approval (`site_pack`) says "let this version run in a credentialed profile",
