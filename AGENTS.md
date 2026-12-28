@@ -164,6 +164,15 @@ have been failing, run just that test on `origin/agents` with
 
 ## Landing on `agents`
 
+**The landing queue is switched off** (since 2026-12-20). Until this section
+says that it runs again, everybody pushes to `agents` directly
+(metacraft-dev-guidelines `policies/branching-policy.md`): fetch, rebase onto
+`origin/agents`, run `git push origin HEAD:agents`, let the full pre-push gate
+finish (never `--no-verify`), and start again when another push was faster.
+Don't register branches, and don't enable or start the queue's service. Skip
+what follows about registered branches and the running queue, except "A new
+clone or sibling workspace": without its hooks a push runs no checks.
+
 Two ways, chosen per branch. The policy is metacraft-dev-guidelines
 `policies/agents-landing-queue.md`. What the local gates may run, and what
 they leave to the queue, is [specs/Agents-Branch-Gates.md](specs/Agents-Branch-Gates.md)
@@ -325,8 +334,9 @@ gate host, the unit and the `systemctl` level that shows it, since when it
 runs, its last heartbeat (`STALE` when the queue may be down), its depth and
 the last landing.
 
-The queue is a pilot, running since 2026-11-17 (policy §8). Treat odd
-behaviour as a possible queue bug, not as noise. For example: a push that was
+The queue is a pilot (policy §8), switched off now (see the start of this
+section). While it runs, treat odd behaviour as a possible queue bug, not as
+noise. For example: a push that was
 neither landed nor bounced within about 45 min (the pilot's target median); a
 bounce whose reason does not match your change; `STALE` health; a landed
 `agents` tip that does not build; a landing notice that never arrived.
