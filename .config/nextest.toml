@@ -732,6 +732,16 @@ threads-required = "num-test-threads"
 filter = 'package(=ah-source-snapshot) & test(/recursive/)'
 slow-timeout = { period = "120s", terminate-after = 2, grace-period = "10s" }
 
+# `ah server start` with first-start init (`first_start_init_mints_the_pinned_token_once`)
+# starts a real hub three times and logs in once: about 38 s of CPU time in a
+# debug build. On an idle host that fits the default 60 s; on a busy one it
+# took 75 s of wall time and passed. 240 s bound the binary without killing a
+# healthy run. Why one start costs over 10 s of CPU is
+# issues/2026-12-28-one-start-of-the-hub-costs-over-ten-seconds-of-cpu-in-a-debug-build.org.
+[[profile.default.overrides]]
+filter = 'package(ah-cli) & binary(server_rest_tls_dir)'
+slow-timeout = { period = "60s", terminate-after = 4 }
+
 # SIE3's evaluation of the local embedding model (Semantic-Index SI-AREQ5,
 # `sie3_local_default_result_is_recorded`)
 # embeds every chunk of the repository's specs before it scores anything:
