@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: open (decided 2026-12-27: the gate fetches each summary from the producer run that the manifest names; not built)
   :recorded: 2026-11-30
   :observed_in: agent-harbor @ 1a3df2db9
   :area: tests/package-release-gate/run-package-activation-release-gate.sh, tests/package-release-gate/Package-Activation-Release-Gate-Test-Design.md

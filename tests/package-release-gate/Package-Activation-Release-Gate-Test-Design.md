@@ -62,7 +62,7 @@ fails the gate, like any family/channel the gate does not require.
 ## Evidence Summary Contract
 
 Each producer supplies a JSON summary using schema
-`agent-harbor.package-activation-evidence.v1`. The release gate accepts
+`agent-harbor.package-activation-evidence.v1`. In self-test mode the gate accepts
 summaries directly with `--evidence-summary FILE` or scans directories supplied
 with `--evidence-dir DIR` for `package-activation-evidence.json` files.
 
@@ -70,6 +70,13 @@ Release mode takes the release candidate from the orchestration that runs it:
 `--candidate-manifest FILE` names, for each required family/channel, the
 SHA-256 digest of the artifact being promoted, and the identities of the
 producer runs the orchestration started for that candidate.
+
+The gate fetches each summary itself, from the CI provider's artifact store, for the
+producer run that the manifest names, with the orchestration's own credential. A summary
+given as a local file (`--evidence-summary`, `--evidence-dir`) is accepted only in self-test
+mode. The manifest comes from the orchestration that started the producer runs, never from
+a producer's output. _Design choice, 2026-12-27._
+☐ Not yet built: today the gate reads local files in every mode and takes no manifest.
 
 Each summary must include:
 
