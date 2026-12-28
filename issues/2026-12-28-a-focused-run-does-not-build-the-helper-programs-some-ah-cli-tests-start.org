@@ -1,0 +1,58 @@
+#+TITLE: A focused run does not build the helper programs that some ah-cli tests start
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: agents @ dcc600ea20 and @ 21fd7ca39e with later changes applied, Linux, debug builds in new target directories
+  :area: crates/ah-cli/tests (held_login_custody_e2e, repo_init_integration, session_run_snapshot); scripts/rust-test-binary-env.sh; crates/llm-api-proxy/tests/support/remote_proxy.rs (=proxy_binary=)
+  :END:
+
+* Observed
+
+  =cargo nextest run -p ah-cli --test <name>= in a new target directory builds
+  =ah= but not the programs of other packages. These tests then fail before
+  they reach what they check:
+
+  - =held_login_custody_e2e=: three tests that start =llm-api-proxy=;
+  - =repo_init_integration=: =repo_init_runs_agent_session_with_mock_provider=,
+    which starts =mock-agent=;
+  - =session_run_snapshot=: the AgentHarborFS tests, which need
+    =ah-fs-snapshots-daemon= and =libagentharborfs_interpose_shim.so=.
+
+  The last two name the missing program. The first does not:
+
+  #+begin_example
+  spawn serve-remote: Os { code: 2, kind: NotFound, message: "No such file or directory" }
+  #+end_example
+
+  =proxy_binary= has a message for this case ("… is missing; build it
+  first"), but returns early when =CARGO_BIN_EXE_llm-api-proxy= was set at
+  compile time. =scripts/rust-test-binary-env.sh= sets that variable to the
+  target directory's path whether or not the program is there.
+
+* Expected
+
+  A focused run builds what its tests start, as the setup scripts
+  =build-workspace-bin-*= in =.config/nextest.toml= do for the command-trace
+  tests. Until then a test whose program is missing says which one and how to
+  build it, also when the path came from the environment.
+
+* Evidence
+
+  - =held_login_custody_e2e= on 2026-12-28: the three tests that start the
+    proxy failed at =remote_proxy.rs:771= (=command.spawn()=);
+    =llm-api-proxy= was not in the target directory.
+  - =repo_init_integration= on 2026-12-28: "mock-agent binary not found at
+    <target>/debug/mock-agent; set AH_MOCK_AGENT_BINARY or build
+    `mock-agent`". After =cargo build -p mock-agent= the test starts its
+    agent, and then fails as
+    =2026-12-09-repo-init-runs-agent-session-with-mock-provider-finds-no-mock-agent-prompt-log-in-the-codex-acp-client-cell.org=
+    describes.
+  - =session_run_snapshot= on 2026-12-28: "<target>/debug/ah-fs-snapshots-daemon
+    is not built" and "<target>/debug/libagentharborfs_interpose_shim.so is
+    not built".
+
+* Related
+
+  - issues/2026-12-09-repo-init-runs-agent-session-with-mock-provider-finds-no-mock-agent-prompt-log-in-the-codex-acp-client-cell.org
