@@ -936,6 +936,9 @@ ah-test-private-daemon = { workspace = true }
 # the whole process tree they start (recorder, launcher, agent, its MCP servers
 # and commands) on success, failure, panic and termination signals.
 ah-test-process-tree = { workspace = true }
+# VA-I10 (`tests/voice_board_vad_forward.rs`): the board service, driven
+# in-process against a real hub process.
+ah-voice-board = { workspace = true }
 # M13's acceptance gate: the walk validates its own component list through
 # `AcceptancePath`, so a run with a mocked executor or a hand-rolled enrollment
 # is refused at setup rather than passing and proving nothing.

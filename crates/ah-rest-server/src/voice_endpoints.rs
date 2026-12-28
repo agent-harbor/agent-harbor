@@ -22,15 +22,25 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use ah_vault_crypto::sign::ProvenanceVerifier;
 use ah_voice_endpoint::code::{code_matches, pairing_code};
+use ah_voice_endpoint::config::{
+    ConfigAnswer, ConfigError, EndpointEntry, ListenTrigger, VoiceEndpointsFile,
+};
+use ah_voice_endpoint::heartbeat::{Heartbeat, ListeningState};
 use ah_voice_endpoint::request::{NonceWindow, RequestRefusal, SignedHeaders};
+use ah_voice_endpoint::segment::ChunkPlace;
 use ah_voice_endpoint::wire::PairingState;
 use ah_voice_endpoint::{b64, b64_fixed, random_bytes};
 use chrono::{DateTime, Duration, Utc};
 
+use crate::voice_segments::{RingRefusal, SegmentRing};
+use crate::voice_spotter::{
+    DiscardExcerpts, ExcerptCutter, ExcerptSink, NoTriggers, Spotter, StubSpotter, TriggerSource,
+    context_of,
+};
 use crate::voice_surfaces::{SurfaceCapabilities, SurfaceKind};
 
 /// How long a pairing waits for the user's code.
@@ -193,6 +203,27 @@ pub struct VoiceEndpoints {
     /// Where `voice-endpoints.toml` is; `None` resolves the user's
     /// configuration directory when it is written.
     config_dir: Option<PathBuf>,
+    /// Each paired endpoint's latest heartbeat and VAD-forward ring, in
+    /// memory only (Voice-Apps.md § Health, § "Endpoints too slow for a
+    /// spotter").
+    live: Mutex<HashMap<String, LiveEndpoint>>,
+    /// Scans VAD-forward chunks. Until VA-P1 picks the hub's spotter this is
+    /// [`StubSpotter`], which never hits outside a test.
+    spotter: Arc<dyn Spotter>,
+    /// Where cut excerpts go (the arbiter, once it takes them).
+    excerpts: Arc<dyn ExcerptSink>,
+    /// The triggers each endpoint listens for.
+    triggers: Arc<dyn TriggerSource>,
+}
+
+/// What the hub holds about a paired endpoint between requests.
+#[derive(Debug, Default)]
+pub struct LiveEndpoint {
+    /// The latest beat and when it arrived.
+    pub heartbeat: Option<(DateTime<Utc>, Heartbeat)>,
+    pub ring: SegmentRing,
+    /// The segment being watched for hits, and its excerpt so far.
+    pub cutter: ExcerptCutter,
 }
 
 impl Default for VoiceEndpoints {
@@ -201,6 +232,10 @@ impl Default for VoiceEndpoints {
             pairings: Mutex::new(HashMap::new()),
             nonces: Mutex::new(NonceWindow::new(NONCES_PER_ENDPOINT)),
             config_dir: None,
+            live: Mutex::new(HashMap::new()),
+            spotter: Arc::new(StubSpotter::default()),
+            excerpts: Arc::new(DiscardExcerpts::default()),
+            triggers: Arc::new(NoTriggers),
         }
     }
 }
@@ -363,10 +398,137 @@ impl VoiceEndpoints {
         )
     }
 
-    /// Forget an unpaired endpoint's nonces.
+    /// Forget an unpaired endpoint: its nonces, its beat and its ring.
     pub fn forget(&self, endpoint_id: &str) {
         self.nonces.lock().unwrap_or_else(|p| p.into_inner()).forget(endpoint_id);
+        if let Some(mut live) = self.live_lock().remove(endpoint_id) {
+            live.ring.clear();
+        }
     }
+
+    fn live_lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, LiveEndpoint>> {
+        self.live.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Record an endpoint's beat. A beat that says it is not listening
+    /// clears its ring (the rolling buffer is cleared when listening stops).
+    pub fn record_heartbeat(&self, endpoint_id: &str, beat: Heartbeat, now: DateTime<Utc>) {
+        let mut live = self.live_lock();
+        let entry = live.entry(endpoint_id.to_string()).or_default();
+        if beat.listening == ListeningState::Off {
+            entry.ring.clear();
+            entry.cutter.clear();
+        }
+        entry.heartbeat = Some((now, beat));
+    }
+
+    /// Add a VAD-forward chunk to the endpoint's ring.
+    pub fn push_chunk(
+        &self,
+        endpoint_id: &str,
+        place: &ChunkPlace,
+        samples: Vec<i16>,
+        triggers: &[ListenTrigger],
+    ) -> Result<(), RingRefusal> {
+        let mut live = self.live_lock();
+        let l = live.entry(endpoint_id.to_string()).or_default();
+        let chunk = l.ring.push(place, samples)?;
+        // The stub's scan is a lookup. A real spotter (VA-P1) moves off the
+        // request path, onto a worker fed from the ring.
+        let hits = self.spotter.scan(endpoint_id, &chunk, triggers);
+        let excerpts = l.cutter.on_chunk(endpoint_id, &l.ring, &chunk, hits, &|h| {
+            context_of(triggers, h)
+        });
+        drop(live);
+        for e in excerpts {
+            self.excerpts.excerpt(e);
+        }
+        Ok(())
+    }
+
+    /// Replace the trigger source (tests, and the runtime handler when it
+    /// lands).
+    pub fn with_triggers(mut self, triggers: Arc<dyn TriggerSource>) -> Self {
+        self.triggers = triggers;
+        self
+    }
+
+    /// The endpoint's config answer: its entry, the triggers it listens for,
+    /// and the `configVersion` covering both.
+    pub fn answer(&self, device_name: &str, entry: EndpointEntry) -> ConfigAnswer {
+        let triggers = self.triggers.triggers_for(device_name, &entry);
+        ConfigAnswer::new(entry, triggers)
+    }
+
+    /// Replace the spotter and the excerpt sink (tests, and the arbiter when
+    /// it lands).
+    pub fn with_spotter(
+        mut self,
+        spotter: Arc<dyn Spotter>,
+        excerpts: Arc<dyn ExcerptSink>,
+    ) -> Self {
+        self.spotter = spotter;
+        self.excerpts = excerpts;
+        self
+    }
+
+    /// Clear an endpoint's ring (its entry no longer says `vad-forward`).
+    pub fn clear_ring(&self, endpoint_id: &str) {
+        if let Some(live) = self.live_lock().get_mut(endpoint_id) {
+            live.ring.clear();
+            live.cutter.clear();
+        }
+    }
+
+    /// The registry's view of an endpoint's live state: its latest beat (with
+    /// the time it arrived), its notes, and its ring's size, never its audio.
+    pub fn live_json(&self, endpoint_id: &str) -> serde_json::Value {
+        let live = self.live_lock();
+        let Some(l) = live.get(endpoint_id) else {
+            return serde_json::json!({
+                "heartbeat": null, "notes": [], "ring": { "segments": 0, "heldMs": 0 },
+                "spotter": self.spotter.id(),
+            });
+        };
+        let heartbeat = l.heartbeat.as_ref().map(|(at, beat)| {
+            let mut v = serde_json::to_value(beat).unwrap_or(serde_json::Value::Null);
+            if let Some(o) = v.as_object_mut() {
+                o.remove("notes");
+                o.insert(
+                    "receivedAt".into(),
+                    serde_json::Value::String(
+                        at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    ),
+                );
+            }
+            v
+        });
+        let notes = l.heartbeat.as_ref().map(|(_, b)| b.notes.clone()).unwrap_or_default();
+        serde_json::json!({
+            "heartbeat": heartbeat,
+            "notes": notes,
+            "ring": { "segments": l.ring.segments(), "heldMs": l.ring.held_ms() },
+            "spotter": self.spotter.id(),
+        })
+    }
+
+    /// Run `f` over an endpoint's ring (the spotter's and the excerpt's
+    /// read).
+    pub fn with_ring<T>(&self, endpoint_id: &str, f: impl FnOnce(&SegmentRing) -> T) -> Option<T> {
+        self.live_lock().get(endpoint_id).map(|l| f(&l.ring))
+    }
+}
+
+/// `device_name`'s entry in the `voice-endpoints.toml` at `path`, parsed
+/// strictly (unknown keys are refused); an absent file or entry is the empty
+/// entry, every key at its default.
+pub fn read_endpoint_entry(path: &Path, device_name: &str) -> Result<EndpointEntry, ConfigError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(ConfigError(format!("{}: {e}", path.display()))),
+    };
+    Ok(VoiceEndpointsFile::parse(&text)?.entry(device_name))
 }
 
 /// Write `device_name`'s entry in `voice-endpoints.toml` at `path` with its
@@ -449,6 +611,70 @@ mod tests {
             nonce: b64(&[5u8; 32]),
         })
         .unwrap()
+    }
+
+    #[derive(Debug, Default)]
+    struct KeptExcerpts(Mutex<Vec<crate::voice_spotter::Excerpt>>);
+    impl ExcerptSink for KeptExcerpts {
+        fn excerpt(&self, e: crate::voice_spotter::Excerpt) {
+            self.0.lock().unwrap().push(e);
+        }
+    }
+
+    #[test]
+    fn a_hit_in_a_forwarded_segment_reaches_the_sink_and_nothing_else_does() {
+        let stub = Arc::new(StubSpotter::default());
+        let sink = Arc::new(KeptExcerpts::default());
+        let hub = VoiceEndpoints::default().with_spotter(stub.clone(), sink.clone());
+        let listed = [ListenTrigger::new("app-a/0", "wake", None)];
+        assert!(hub.live_json("ep-1")["spotter"].as_str().unwrap().starts_with("stub"));
+        let place = |segment, chunk, secs: i64, last| ChunkPlace {
+            segment,
+            chunk,
+            start: now() + Duration::seconds(secs),
+            last,
+        };
+        // Segment 0, no hit: nothing leaves the ring.
+        hub.push_chunk("ep-1", &place(0, 0, 0, true), vec![1; 16_000], &listed).unwrap();
+        // Segment 1, a scripted hit at 3.5 s: one excerpt, the whole segment.
+        stub.script(
+            "ep-1",
+            crate::voice_spotter::Hit {
+                trigger: "app-a/0".into(),
+                at: now() + Duration::milliseconds(3_500),
+                score: 0.8,
+            },
+        );
+        hub.push_chunk("ep-1", &place(1, 0, 3, false), vec![2; 16_000], &listed)
+            .unwrap();
+        assert!(
+            sink.0.lock().unwrap().is_empty(),
+            "the segment is still open"
+        );
+        hub.push_chunk("ep-1", &place(1, 1, 4, true), vec![3; 8_000], &listed).unwrap();
+        let kept = sink.0.lock().unwrap().clone();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].start, now() + Duration::seconds(3));
+        assert_eq!(kept[0].samples.len(), 24_000);
+        assert!(kept[0].samples.iter().all(|&v| v == 2 || v == 3));
+        assert_eq!(kept[0].hits.len(), 1);
+        // Another endpoint's script never hits ep-2, and a beat saying "off"
+        // forgets ep-1's open segment along with its ring.
+        hub.push_chunk("ep-2", &place(0, 0, 3, true), vec![4; 16_000], &listed).unwrap();
+        stub.script(
+            "ep-1",
+            crate::voice_spotter::Hit {
+                trigger: "app-a/0".into(),
+                at: now() + Duration::milliseconds(10_500),
+                score: 0.8,
+            },
+        );
+        hub.push_chunk("ep-1", &place(2, 0, 10, false), vec![5; 16_000], &listed)
+            .unwrap();
+        hub.record_heartbeat("ep-1", Heartbeat::new(60, ListeningState::Off, 0), now());
+        hub.push_chunk("ep-1", &place(3, 0, 20, true), vec![6; 16_000], &listed)
+            .unwrap();
+        assert_eq!(sink.0.lock().unwrap().len(), 1);
     }
 
     #[test]

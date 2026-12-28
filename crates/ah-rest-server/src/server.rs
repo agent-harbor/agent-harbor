@@ -1682,6 +1682,22 @@ impl Server {
                 patch(handlers::voice_endpoints::update_endpoint)
                     .delete(handlers::voice_endpoints::unpair_endpoint),
             )
+            // A paired endpoint's own routes, signed with its key and exempt
+            // from tenant resolution like the pairing status request
+            // (Voice-Apps.md § Health, § "Endpoints too slow for a spotter",
+            // § Endpoint configuration).
+            .route(
+                handlers::voice_endpoints::HEARTBEAT_ROUTE,
+                post(handlers::voice_endpoints::endpoint_heartbeat),
+            )
+            .route(
+                handlers::voice_endpoints::SEGMENTS_ROUTE,
+                post(handlers::voice_endpoints::endpoint_segment),
+            )
+            .route(
+                handlers::voice_endpoints::CONFIG_ROUTE,
+                get(handlers::voice_endpoints::endpoint_config),
+            )
             // An answered call, on the call engine (VCP-M1b; `crate::voice_engine`).
             .route(
                 "/voice/calls/:call_id/events",

@@ -521,6 +521,20 @@
     - test_name: PoC/voice-mode/voice-apps/living-room endpoint fixture test
       description: Corpus fixtures in place of the microphone give the same segments on a build host as on the board; on the board, a watched run only, under the CPU limit while its media player plays a video
       status: pending
+    - test_name: service_fixtures
+      file: crates/ah-voice-board/tests/service_fixtures.rs
+      description: WAV fixtures through FileCapture give the expected segments (pre-roll, hangover, 5 s chunks) frame-exactly; nothing is heard while the board plays and for its tail; the default entry and a plain-http hub send no audio and say why in the beat; an unreachable hub loses the segment with no queue; the beat carries levels and no audio, and a changed configVersion makes the board read its entry again (Voice-Apps.md § Endpoints too slow for a spotter, § Health, § Device classes)
+      vacuity_guard: Asserts the chunk count, sizes and start offsets, and that the audio sent equals the fixture's samples
+      negative_control: The same fixture under listening = "vad-forward" over an allowed hub is sent
+      falsifying_mutation: Ignoring the playback guard in Service::step; letting a spotter entry listen; dropping the https gate; opening segments without pre-roll; not marking a failed segment
+      status: pending
+    - test_name: voice_board_vad_forward_against_a_real_hub
+      file: crates/ah-cli/tests/voice_board_vad_forward.rs
+      description: A real hub process and the board service over signed loopback HTTP; the board pairs through its own flow; under the entry written at pairing it sends nothing, under vad-forward its two fixture segments reach the hub's ring (the registry shows their count and length, never audio); another key, an out-of-order chunk, a chunk over 5 s, a beat with an unknown field and a beat for another endpoint are refused; unpairing empties the ring (API.md "Voice endpoints")
+      vacuity_guard: Asserts 2 chunks sent and a ring of 2 segments, 3500 ms
+      negative_control: Each refused request is answered when signed and formed properly
+      falsifying_mutation: Exempting every leaf of /voice/endpoints/{id}/ from authentication; not evicting the ring
+      status: pending
 
 *** Outstanding Tasks
     - [ ] Operator: approve the install as one question with the exact steps, once the service and its hub side pass their tests

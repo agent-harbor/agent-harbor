@@ -8,7 +8,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "The voice endpoint protocol shared by the hub and the endpoint: the pairing code, signed requests and the endpoint's device key (specs/Voice-Apps.md § Pairing and signed requests)"
+description = "The voice endpoint protocol shared by the hub and the endpoint: the pairing code, signed requests, the device key, the heartbeat, VAD-forward segments and the endpoint's config entry (specs/Voice-Apps.md § Voice Endpoints)"
 
 [dependencies]
 # Ed25519 device keys and domain-separated context signatures (sign_context /
@@ -26,6 +26,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
+# voice-endpoints.toml entries (config), parsed strictly by hub and endpoint.
+toml = { workspace = true }
 zeroize = "1.8"
 
 [dev-dependencies]

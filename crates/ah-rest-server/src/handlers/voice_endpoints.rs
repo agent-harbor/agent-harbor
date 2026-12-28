@@ -15,10 +15,13 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use ah_local_db::{PinOutcome, TenantContext, VoiceEndpointRow, VoiceEndpointStore};
 use ah_vault_crypto::sign::ProvenanceVerifier;
+use ah_voice_endpoint::config::{EndpointEntry, Listening};
+use ah_voice_endpoint::heartbeat::{Heartbeat, HeartbeatAck};
 use ah_voice_endpoint::request::{
     HEADER_ENDPOINT, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP, RequestRefusal,
     SignedHeaders,
 };
+use ah_voice_endpoint::segment::{ChunkError, ChunkPlace, decode_pcm};
 use ah_voice_endpoint::wire::{
     ConfirmPairing, PairingStarted, PairingState, PairingStatus, StartPairing,
 };
@@ -34,7 +37,8 @@ use serde_json::{Value, json};
 use crate::config::DeploymentMode;
 use crate::state::AppState;
 use crate::voice_endpoints::{
-    PairingRefusal, PairingRequest, SignedRequest, checked_name, write_endpoint_entry,
+    PairingRefusal, PairingRequest, SignedRequest, checked_name, read_endpoint_entry,
+    write_endpoint_entry,
 };
 
 /// Every endpoint id starts with this; a pairing id does not.
@@ -46,12 +50,35 @@ pub const PAIRING_ROUTE: &str = "/voice/endpoints/pairings/:pairing_id";
 pub const CONFIRM_ROUTE: &str = "/voice/endpoints/pairings/:pairing_id/confirm";
 pub const ENDPOINTS_ROUTE: &str = "/voice/endpoints";
 pub const ENDPOINT_ROUTE: &str = "/voice/endpoints/:endpoint_id";
+/// The paired endpoint's own routes (Voice-Apps.md § Health, § "Endpoints
+/// too slow for a spotter", § Endpoint configuration).
+pub const HEARTBEAT_ROUTE: &str = "/voice/endpoints/:endpoint_id/heartbeat";
+pub const SEGMENTS_ROUTE: &str = "/voice/endpoints/:endpoint_id/segments";
+pub const CONFIG_ROUTE: &str = "/voice/endpoints/:endpoint_id/config";
+
+/// The full path prefix of an endpoint's own routes.
+const ENDPOINTS_PREFIX: &str = "/api/v1/voice/endpoints/";
 
 /// Whether a request is one of the endpoint's own, which authenticate
-/// themselves and bypass tenant resolution: `POST .../pairings` and
-/// `GET .../pairings/{id}`. Method-aware: listing the pairings, confirming
-/// and cancelling one are the user's routes.
+/// themselves and bypass tenant resolution: `POST .../pairings`,
+/// `GET .../pairings/{id}`, and a paired endpoint's `POST .../{id}/heartbeat`,
+/// `POST .../{id}/segments` and `GET .../{id}/config`. Method-aware: listing
+/// the pairings, confirming and cancelling one are the user's routes.
 pub fn is_endpoint_request(method: &Method, path: &str) -> bool {
+    if let Some((id, leaf)) =
+        path.strip_prefix(ENDPOINTS_PREFIX).and_then(|rest| rest.split_once('/'))
+    {
+        if id.len() > ENDPOINT_ID_PREFIX.len()
+            && id.starts_with(ENDPOINT_ID_PREFIX)
+            && !id.contains('/')
+        {
+            match leaf {
+                "heartbeat" | "segments" => return method == Method::POST,
+                "config" => return method == Method::GET,
+                _ => {}
+            }
+        }
+    }
     let Some(rest) = path.strip_prefix(ah_voice_endpoint::wire::PAIRINGS_PATH) else {
         return false;
     };
@@ -389,7 +416,8 @@ pub async fn cancel_pairing(
     }
 }
 
-/// `GET /api/v1/voice/endpoints`: the registry.
+/// `GET /api/v1/voice/endpoints`: the registry, with each endpoint's latest
+/// heartbeat, its notes and the size of its VAD-forward ring.
 pub async fn list_endpoints(
     Extension(tenant): Extension<TenantContext>,
     State(state): State<AppState>,
@@ -399,10 +427,191 @@ pub async fn list_endpoints(
     }
     match VoiceEndpointStore::for_database(&state.db).list(tenant.org_id().as_str()).await {
         Ok(rows) => {
-            Json(json!({ "endpoints": rows.iter().map(endpoint_json).collect::<Vec<_>>() }))
-                .into_response()
+            let endpoints: Vec<Value> = rows
+                .iter()
+                .map(|row| {
+                    let mut v = endpoint_json(row);
+                    if let (Some(o), Value::Object(live)) = (
+                        v.as_object_mut(),
+                        state.voice_endpoints.live_json(&row.endpoint_id),
+                    ) {
+                        o.extend(live);
+                    }
+                    v
+                })
+                .collect();
+            Json(json!({ "endpoints": endpoints })).into_response()
         }
         Err(e) => db_error(e),
+    }
+}
+
+/// Verify a paired endpoint's own request: signed as the path's endpoint id,
+/// under the key pinned for it. Returns its registry row.
+async fn paired_endpoint(
+    state: &AppState,
+    endpoint_id: &str,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<VoiceEndpointRow, Response> {
+    let Some(signed) = signed_headers(headers) else {
+        return Err(unauthorized(RequestRefusal::Malformed));
+    };
+    if signed.endpoint != endpoint_id || !endpoint_id.starts_with(ENDPOINT_ID_PREFIX) {
+        return Err(unauthorized(RequestRefusal::BadSignature));
+    }
+    let store = VoiceEndpointStore::for_database(&state.db);
+    let row = match store.by_id(endpoint_id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return Err(unauthorized(RequestRefusal::Unpaired)),
+        Err(e) => return Err(db_error(e)),
+    };
+    let Some(key) = ah_voice_endpoint::b64_fixed::<32>(&row.public_key)
+        .and_then(|k| ProvenanceVerifier::from_bytes(k).ok())
+    else {
+        return Err(unauthorized(RequestRefusal::Unpaired));
+    };
+    state
+        .voice_endpoints
+        .verify_signed(
+            &key,
+            endpoint_id,
+            &SignedRequest {
+                headers: &signed,
+                method: method.as_str(),
+                path_and_query: path_and_query(uri),
+                body,
+            },
+            Utc::now(),
+        )
+        .map_err(unauthorized)?;
+    store.touch(endpoint_id).await.map_err(db_error)?;
+    Ok(row)
+}
+
+/// The endpoint's entry, or the `422` that says why the file is refused.
+#[allow(clippy::result_large_err)] // The refusal is the response itself, as in `recording.rs`.
+fn endpoint_entry(state: &AppState, device_name: &str) -> Result<EndpointEntry, Response> {
+    let Some(path) = state.voice_endpoints.config_path() else {
+        return Ok(EndpointEntry::default());
+    };
+    read_endpoint_entry(&path, device_name)
+        .map_err(|e| error(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))
+}
+
+/// `POST /api/v1/voice/endpoints/{endpointId}/heartbeat`: the endpoint's 30 s
+/// beat (Voice-Apps.md § Health, "The heartbeat request").
+pub async fn endpoint_heartbeat(
+    State(state): State<AppState>,
+    Path(endpoint_id): Path<String>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if hosted(&state) {
+        return not_served();
+    }
+    let row = match paired_endpoint(&state, &endpoint_id, &method, &uri, &headers, &body).await {
+        Ok(row) => row,
+        Err(r) => return r,
+    };
+    let beat: Heartbeat = match serde_json::from_slice(&body) {
+        Ok(b) => b,
+        Err(e) => {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("invalid heartbeat: {e}"),
+            );
+        }
+    };
+    if let Err(e) = beat.check() {
+        return error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("invalid heartbeat: {e}"),
+        );
+    }
+    state.voice_endpoints.record_heartbeat(&row.endpoint_id, beat, Utc::now());
+    // A file the hub cannot parse gets a version no entry has, so the
+    // endpoint asks for its entry and is told why.
+    let config_version = match endpoint_entry(&state, &row.device_name) {
+        Ok(entry) => state.voice_endpoints.answer(&row.device_name, entry).config_version,
+        Err(_) => "unreadable".to_string(),
+    };
+    Json(HeartbeatAck { config_version }).into_response()
+}
+
+/// `POST /api/v1/voice/endpoints/{endpointId}/segments?segment=&chunk=&start=&final=`:
+/// one chunk of a VAD-forward speech segment, into the endpoint's ring only
+/// (Voice-Apps.md § "Endpoints too slow for a spotter").
+pub async fn endpoint_segment(
+    State(state): State<AppState>,
+    Path(endpoint_id): Path<String>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if hosted(&state) {
+        return not_served();
+    }
+    let row = match paired_endpoint(&state, &endpoint_id, &method, &uri, &headers, &body).await {
+        Ok(row) => row,
+        Err(r) => return r,
+    };
+    let place = match ChunkPlace::parse_query(uri.query().unwrap_or("")) {
+        Ok(p) => p,
+        Err(e) => return error(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+    };
+    let samples = match decode_pcm(&body) {
+        Ok(s) => s,
+        Err(e @ ChunkError::TooLong) => return error(StatusCode::PAYLOAD_TOO_LARGE, e.to_string()),
+        Err(e) => return error(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+    };
+    let answer = match endpoint_entry(&state, &row.device_name) {
+        Ok(entry) if entry.listening() == Listening::VadForward => {
+            state.voice_endpoints.answer(&row.device_name, entry)
+        }
+        Ok(_) => {
+            state.voice_endpoints.clear_ring(&row.endpoint_id);
+            return error(
+                StatusCode::CONFLICT,
+                "this endpoint's entry is not listening = \"vad-forward\"",
+            );
+        }
+        Err(r) => return r,
+    };
+    match state
+        .voice_endpoints
+        .push_chunk(&row.endpoint_id, &place, samples, &answer.triggers)
+    {
+        Ok(()) => StatusCode::ACCEPTED.into_response(),
+        Err(e) => error(StatusCode::CONFLICT, e.to_string()),
+    }
+}
+
+/// `GET /api/v1/voice/endpoints/{endpointId}/config`: the endpoint's own entry
+/// in `voice-endpoints.toml` (Voice-Apps.md § Endpoint configuration, "How an
+/// endpoint reads its entry").
+pub async fn endpoint_config(
+    State(state): State<AppState>,
+    Path(endpoint_id): Path<String>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+) -> Response {
+    if hosted(&state) {
+        return not_served();
+    }
+    let row = match paired_endpoint(&state, &endpoint_id, &method, &uri, &headers, b"").await {
+        Ok(row) => row,
+        Err(r) => return r,
+    };
+    match endpoint_entry(&state, &row.device_name) {
+        Ok(entry) => Json(state.voice_endpoints.answer(&row.device_name, entry)).into_response(),
+        Err(r) => r,
     }
 }
 
@@ -509,6 +718,44 @@ mod tests {
         assert!(!is_endpoint_request(
             &Method::POST,
             "/api/v1/voice/endpoints/pairingsx"
+        ));
+    }
+
+    #[test]
+    fn a_paired_endpoints_own_routes_are_exempt_and_nothing_else() {
+        let e = "/api/v1/voice/endpoints/ep-1a2b";
+        assert!(is_endpoint_request(
+            &Method::POST,
+            &format!("{e}/heartbeat")
+        ));
+        assert!(is_endpoint_request(&Method::POST, &format!("{e}/segments")));
+        assert!(is_endpoint_request(&Method::GET, &format!("{e}/config")));
+        // Wrong methods, other leaves, the user's routes, and ids that are
+        // not endpoint ids stay authenticated.
+        assert!(!is_endpoint_request(
+            &Method::GET,
+            &format!("{e}/heartbeat")
+        ));
+        assert!(!is_endpoint_request(&Method::GET, &format!("{e}/segments")));
+        assert!(!is_endpoint_request(&Method::POST, &format!("{e}/config")));
+        assert!(!is_endpoint_request(
+            &Method::POST,
+            &format!("{e}/heartbeat/x")
+        ));
+        assert!(!is_endpoint_request(&Method::POST, &format!("{e}/rooms")));
+        assert!(!is_endpoint_request(&Method::PATCH, e));
+        assert!(!is_endpoint_request(&Method::DELETE, e));
+        assert!(!is_endpoint_request(
+            &Method::POST,
+            "/api/v1/voice/endpoints/ep-/heartbeat"
+        ));
+        assert!(!is_endpoint_request(
+            &Method::POST,
+            "/api/v1/voice/endpoints/pairings/heartbeat"
+        ));
+        assert!(!is_endpoint_request(
+            &Method::GET,
+            "/api/v1/voice/endpoints/x-1/config"
         ));
     }
 }

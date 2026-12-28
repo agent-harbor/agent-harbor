@@ -1,0 +1,37 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-voice-board"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "The voice endpoint service for small Linux boards in VAD-forward mode (specs/Voice-Apps.md § Endpoints too slow for a spotter, § Device classes)"
+
+# One static binary for the board (armv7-unknown-linux-musleabihf): no C
+# runtime beyond libc, capture and playback through the board's own
+# arecord/aplay child processes, so nothing links libasound.
+[[bin]]
+name = "ah-voice-board"
+path = "src/main.rs"
+
+[dependencies]
+# The protocol the hub speaks: device key, signed requests, pairing,
+# heartbeat, segments and the config entry.
+ah-voice-endpoint = { workspace = true }
+anyhow = { workspace = true }
+chrono = { workspace = true }
+clap = { workspace = true }
+# WAV fixtures for FileCapture (tests and the `segments` command).
+hound = "3.5"
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+# Blocking HTTP with rustls: the hub link, without an async runtime on a
+# slow board.
+ureq = { version = "2.9", features = ["json"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
