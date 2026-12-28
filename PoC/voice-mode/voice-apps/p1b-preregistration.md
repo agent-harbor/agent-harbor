@@ -13,6 +13,11 @@ file is committed before any clip is generated.
 
 **Status:** awaiting the operator's approval. Nothing below runs before it.
 
+**Amended 2026-12-24, before approval and before any run:** the pinned voice configurations showed
+that `uk_UA-ukrainian_tts`'s third speaker is the validation voice tetiana, and that this model
+reads letters and has no `ъ`. Its speaker 2 is left out, and a clip needing any missing symbol is
+dropped (§ Voices). The counts follow.
+
 ## Question
 
 C5, openWakeWord trained on one synthetic voice (Piper `bg_BG-dimitar`), scored 0.96 on its own
@@ -23,19 +28,25 @@ approved thresholds?
 ## Voices, licence-checked 2026-12-24
 
 Piper has one Bulgarian voice, dimitar. The others are Russian and Ukrainian Piper voices speaking
-Bulgarian: the text is phonemised by espeak-ng's `bg` voice, and the phonemes go to each voice's
-model. The licences are those in each voice's `MODEL_CARD` in
-[rhasspy/piper-voices](https://huggingface.co/rhasspy/piper-voices).
+Bulgarian. For the espeak voices the text is phonemised by espeak-ng's `bg` voice, and the phonemes
+go to each voice's model. `uk_UA-ukrainian_tts` reads letters instead of phonemes, so it is given
+the Bulgarian text itself. The licences are those in each voice's `MODEL_CARD` in
+[rhasspy/piper-voices](https://huggingface.co/rhasspy/piper-voices). Every file is pinned to one
+revision of that repository by its sha256, in [c6/voices.json](c6/voices.json).
 
-| Voice                        | Speakers | Licence    | Role       |
-| ---------------------------- | -------- | ---------- | ---------- |
-| `bg_BG-dimitar-medium`       | 1        | CC0        | training   |
-| `ru_RU-denis-medium`         | 1        | CC0        | training   |
-| `ru_RU-natasha-medium`       | 1        | CC BY 4.0  | training   |
-| `uk_UA-lada-medium`          | 1        | Apache-2.0 | training   |
-| `uk_UA-ukrainian_tts-medium` | 3        | CC0        | training   |
-| `ru_RU-dmitri-medium`        | 1        | CC0        | validation |
-| `uk_UA-tetiana-high`         | 1        | Apache-2.0 | validation |
+| Voice                        | Speaker used         | Licence    | Role       |
+| ---------------------------- | -------------------- | ---------- | ---------- |
+| `bg_BG-dimitar-medium`       | its one              | CC0        | training   |
+| `ru_RU-denis-medium`         | its one              | CC0        | training   |
+| `ru_RU-natasha-medium`       | its one              | CC BY 4.0  | training   |
+| `uk_UA-lada-medium`          | its one              | Apache-2.0 | training   |
+| `uk_UA-ukrainian_tts-medium` | lada (0), mykyta (1) | CC0        | training   |
+| `ru_RU-dmitri-medium`        | its one              | CC0        | validation |
+| `uk_UA-tetiana-high`         | its one              | Apache-2.0 | validation |
+
+That makes six training speakers, from five people: lada is in two models, which are counted
+apart. **`uk_UA-ukrainian_tts` speaker 2 is tetiana, the validation voice, so it is never used**:
+training on it would leak the validation speaker into training.
 
 **Not used:** `ru_RU-irina-medium` (its licence is unknown) and `ru_RU-ruslan-medium` (CC BY-NC-SA,
 non-commercial). Daria, the corpus's voice, is never used for training or validation, so the test
@@ -46,9 +57,10 @@ of this run.
 
 ### Phonemes and the intelligibility gate
 
-- A Bulgarian phoneme missing from a voice's phoneme map is never mapped to another phoneme. A
-  clip whose trigger word needs one is dropped, and each voice's count of dropped clips is
-  reported.
+- A Bulgarian phoneme (or, for `uk_UA-ukrainian_tts`, a letter) missing from a voice's map is
+  never mapped to another one. A clip that needs one anywhere is dropped, and each voice's count of
+  dropped clips is reported. `uk_UA-ukrainian_tts` has no `ъ`, so its clips of "пансионът", and
+  every clip whose text holds `ъ`, are dropped.
 - **Gate, before any training:** each candidate voice and speaker renders 40 clips of the word
   alone (its four inflections, at the random settings below). Parakeet (C2's recogniser)
   transcribes each clip, and the speaker is kept when VA-P1a's match M1 (`[пб][аъ]нси`, after
@@ -57,11 +69,11 @@ of this run.
 
 ## Training data
 
-- **Positives:** 1,000 clips per training speaker (7,000 for seven speakers). Each is one of the four
+- **Positives:** 1,000 clips per training speaker (6,000 for six speakers). Each is one of the four
   inflections ("пансион", "пансиона", "пансионът", "пансиони") at the end of a carrier phrase of
   0.5 to 3 s, because openWakeWord scores a 1.28 s window that ends at the word. C5's carriers were
   short phrases; these are longer, because the corpus puts the word after a stretch of speech.
-- **Near-miss negatives:** 600 clips per training speaker (4,200), with C5's rule: no word of the
+- **Near-miss negatives:** 600 clips per training speaker (3,600), with C5's rule: no word of the
   corpus's S set and no word with the stem "пенси", "пасианс" or "павилион", checked at start-up
   against the manifest. The S set stays a test the model was not tuned on.
 - **Continuation negatives:** 300 clips per training speaker of carrier speech with no trigger, so
@@ -115,8 +127,8 @@ All of it runs on a CPU executor, under a memory cap of 16 GB and four threads.
 
 | Step                                | Size                                     | Estimate              |
 | ----------------------------------- | ---------------------------------------- | --------------------- |
-| The gate                            | 360 word clips, 360 Parakeet transcripts | minutes               |
-| Clip generation                     | about 14,000 clips, about 8 h of audio   | under 1 h of CPU time |
+| The gate                            | 320 word clips, 320 Parakeet transcripts | minutes               |
+| Clip generation                     | about 12,000 clips, about 7 h of audio   | under 1 h of CPU time |
 | Feature extraction and 50,000 steps | as C5, with about twice the clips        | a few hours           |
 | Threshold and the corpus            | 10.7 h of features, then 981 items       | minutes               |
 
