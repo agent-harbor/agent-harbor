@@ -1,0 +1,98 @@
+#+TITLE: The milestone-lint hook's file pattern leaves out issue files, so no commit hook lints them
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 5da5e9be3e
+  :area: .pre-commit-config.yaml, scripts/hooks/ah_lint_gate.py
+  :kind: defect
+  :severity: medium (non-conformant issue records land with every hook green; the lint errors surface only when someone runs ah lint by hand)
+  :END:
+
+* Observed
+
+  The hook that lints the files a commit stages is =milestone-lint= in
+  =.pre-commit-config.yaml=, and its pattern matches milestones and plan
+  files only. (=milestone-status-gate= also runs =ah lint=, but only its
+  status gate, over one fixed milestones file.)
+
+  #+begin_example
+  - id: milestone-lint
+    name: Lint milestone and plan files
+    entry: python3 scripts/hooks/ah_lint_gate.py lint
+    files: \.(milestones|plan)\.org$
+  #+end_example
+
+  =issues/*.org= does not match, so prek never passes an issue file to
+  the gate. No other hook lints them.
+
+  Six issue records under =issues/= reached the tree through ordinary
+  commits with every hook passing, and =ah lint= reports 28 errors on
+  them: missing =* Evidence= and =* Related= sections, unlisted sections
+  before =* Related=, and =:status: fixed=, which is outside the closed
+  vocabulary. For example:
+
+  #+begin_example
+  [ERROR] Line: Missing required section: * Evidence
+  [ERROR] Line:5: Invalid :status: 'fixed'; the closed vocabulary is filed, open, in_progress. Closure is deletion, so there is no terminal value
+  28 error(s), 0 warning(s) in 6 file(s)
+  #+end_example
+
+* Expected
+
+  =ah lint= already lints issue files: [[file:../specs/Agentic-Issue-Tracking.md][Agentic-Issue-Tracking.md]]
+  lists issue-file conformance linting as "implemented — =ah lint issues/=
+  runs the rule set of =Issue-Files.md= § Linting".
+  [[file:../ah-lib/specs/Issue-Files.md][Issue-Files.md]] § Linting assumes
+  the commit hook runs that rule set: ":area: path existence is opt-in,
+  under --check-paths, for the reason the sibling spec makes the
+  equivalent check opt-in: the pre-commit hook must stay fast and must not
+  fail on a path a record legitimately names ahead of time." § Posture
+  makes the rules at zero violations fail rather than warn, because
+  "failing is what keeps it at zero", and that only holds if something
+  runs them before a record lands. =agents= has no CI, so the commit
+  hook is the only gate there.
+
+  The milestone-lint hook lints issue files as well.
+
+* Evidence
+
+  - The hook definition above, in =.pre-commit-config.yaml= at
+    5da5e9be3e.
+  - The 28 errors: =ah lint= over the six records as committed at
+    5da5e9be3e (=issues/2026-11-24-ah-hub-volume-mount-races-...=, the
+    five =2026-12-23-…= and =2026-12-24-…= launcher records), with the
+    installed =ah= 0.6.25. Every commit that added or edited those
+    records ran the full pre-commit chain with no failure.
+  - A commit that staged an issue file, a milestones file and code:
+    its hook log shows "Lint milestone and plan files ... Passed" and no
+    other step that runs =ah lint=. prek hands a hook only the staged
+    files its pattern matches, so the issue file was not linted
+    (inferred from the pattern; the gate does not log its operands).
+
+* Suggested direction
+
+  Widen the pattern to =^issues/.*\.org$= as well as
+  =\.(milestones|plan)\.org$=. The gate passes its operands to =ah lint=,
+  which already chooses the rule set by path (=ah_lint_kind=). The gate
+  already counts =issues/= as documentation, so an issue-only commit
+  builds nothing; it lints with a fresh enough =ah= or defers, as a
+  milestones-only commit does.
+
+  Turning the hook on makes every existing violation in =issues/= block
+  the next commit that touches that file, so run =ah lint issues/= over
+  the corpus first and fix or record what it reports. The
+  =provisional= status that =Issue-Files.md= admits is still rejected by
+  the linter (see Related); a hook that lints issues would refuse a
+  provisional record until that is fixed.
+
+* Related
+
+  - ah-lib/specs/Issue-Files.md § Linting and § Posture.
+  - issues/2026-11-18-ah-lint-rejects-the-provisional-issue-status-that-issue-files-admits.org:
+    the linter's vocabulary gap that a hook over issues would expose at
+    commit time.
+  - issues/2026-11-17-the-milestone-lint-hook-cannot-lint-a-milestone-file-on-a-host-under-42-gib-free-a-code-commit-refuses-and-a-docs-only-commit-defers-to-a-ci-agents-does-not-have.org:
+    the same gate's deferral of docs-only commits, which would apply to
+    issue-only commits too.
