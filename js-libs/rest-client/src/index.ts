@@ -1160,6 +1160,12 @@ export type {
   VoiceSurfaceCapabilities,
   VoiceSurfaceDeclaration,
 } from './voice-rings.js';
+// Voice endpoints as a trusted device sees them (Voice-Apps.md § Pairing and signed requests)
+export type {
+  VoiceEndpoint,
+  VoiceEndpointConfirm,
+  VoiceEndpointPairing,
+} from './voice-endpoints.js';
 
 export { TASK_EXECUTION_TARGET_LABEL } from './types.js';
 export type {

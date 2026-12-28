@@ -191,32 +191,50 @@ export function parseVoiceRingEvent(name: string, data: string): VoiceRingEvent 
 }
 
 /**
+ * A surface's capabilities from the hub's JSON, checked: each is kept only
+ * when it is one the spec lists (specs/Voice-Channel.md § Surface
+ * capabilities), and anything else is left out. A value that is not an
+ * object has none.
+ */
+export function readVoiceSurfaceCapabilities(value: unknown): VoiceSurfaceCapabilities {
+  const capabilities: VoiceSurfaceCapabilities = {};
+  if (!isRecord(value)) return capabilities;
+  const { kind, mic, speaker, screen, inputs, shared } = value;
+  if (typeof kind === 'string' && SURFACE_KINDS.includes(kind)) {
+    capabilities.kind = kind as NonNullable<VoiceSurfaceCapabilities['kind']>;
+  }
+  if (typeof mic === 'boolean') capabilities.mic = mic;
+  if (typeof speaker === 'boolean') capabilities.speaker = speaker;
+  if (typeof screen === 'string' && SCREENS.includes(screen)) {
+    capabilities.screen = screen as NonNullable<VoiceSurfaceCapabilities['screen']>;
+  }
+  if (Array.isArray(inputs)) {
+    capabilities.inputs = inputs.filter(
+      (input): input is NonNullable<VoiceSurfaceCapabilities['inputs']>[number] =>
+        typeof input === 'string' && INPUTS.includes(input),
+    );
+  }
+  if (typeof shared === 'boolean') capabilities.shared = shared;
+  return capabilities;
+}
+
+/**
  * A surface the hub lists, checked: an id, a label and a last-seen time are
  * required; each capability is kept only when it is one the spec lists.
  */
 function readKnownSurface(value: unknown): VoiceKnownSurface | null {
   if (!isRecord(value)) return null;
-  const { id, label, lastSeenAt, online, kind, mic, speaker, screen, inputs, shared } = value;
+  const { id, label, lastSeenAt, online } = value;
   if (typeof id !== 'string' || typeof label !== 'string' || typeof lastSeenAt !== 'string') {
     return null;
   }
-  const surface: VoiceKnownSurface = { id, label, lastSeenAt, online: online === true };
-  if (typeof kind === 'string' && SURFACE_KINDS.includes(kind)) {
-    surface.kind = kind as NonNullable<VoiceSurfaceCapabilities['kind']>;
-  }
-  if (typeof mic === 'boolean') surface.mic = mic;
-  if (typeof speaker === 'boolean') surface.speaker = speaker;
-  if (typeof screen === 'string' && SCREENS.includes(screen)) {
-    surface.screen = screen as NonNullable<VoiceSurfaceCapabilities['screen']>;
-  }
-  if (Array.isArray(inputs)) {
-    surface.inputs = inputs.filter(
-      (input): input is NonNullable<VoiceSurfaceCapabilities['inputs']>[number] =>
-        typeof input === 'string' && INPUTS.includes(input),
-    );
-  }
-  if (typeof shared === 'boolean') surface.shared = shared;
-  return surface;
+  return {
+    id,
+    label,
+    lastSeenAt,
+    online: online === true,
+    ...readVoiceSurfaceCapabilities(value),
+  };
 }
 
 /** Reads the list `GET /api/v1/voice/surfaces` returns, dropping malformed surfaces. */

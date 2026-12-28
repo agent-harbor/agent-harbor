@@ -431,6 +431,15 @@ import {
   type VoiceSurfaceDeclaration,
 } from './voice-rings.js';
 import {
+  readVoiceEndpointAnswer,
+  readVoiceEndpointPairings,
+  readVoiceEndpoints,
+  readWrongCode,
+  type VoiceEndpoint,
+  type VoiceEndpointConfirm,
+  type VoiceEndpointPairing,
+} from './voice-endpoints.js';
+import {
   readVoiceCallRecords,
   type VoiceCallRecord,
   type VoiceUrgentMark,
@@ -5297,6 +5306,96 @@ export class ApiClient {
     await this.request<unknown>(`/voice/calls/${encodeURIComponent(callId)}/display`, {
       method: 'POST',
       body: JSON.stringify({ surface: surfaceId }),
+    });
+  }
+
+  /**
+   * The pairings waiting on the hub (`GET /api/v1/voice/endpoints/pairings`;
+   * specs/Voice-Apps.md § Pairing and signed requests, step 4): each with its
+   * device name, surface and expiry. The hub never returns a code.
+   */
+  async listVoiceEndpointPairings(): Promise<VoiceEndpointPairing[]> {
+    return readVoiceEndpointPairings(await this.request<unknown>('/voice/endpoints/pairings'));
+  }
+
+  /**
+   * Confirms a waiting pairing with the code the device shows and the room it
+   * is placed in (`POST /api/v1/voice/endpoints/pairings/{pairingId}/confirm`).
+   * A wrong code and a pairing that ended meanwhile are answers
+   * ({@link VoiceEndpointConfirm}); any other refusal rejects.
+   */
+  async confirmVoiceEndpointPairing(
+    pairingId: string,
+    code: string,
+    room: string,
+  ): Promise<VoiceEndpointConfirm> {
+    let body: unknown;
+    try {
+      body = await this.request<unknown>(
+        `/voice/endpoints/pairings/${encodeURIComponent(pairingId)}/confirm`,
+        { method: 'POST', body: JSON.stringify({ code, room }) },
+      );
+    } catch (error) {
+      if (error instanceof ApiClientError) {
+        const wrong = readWrongCode(error.status, error.apiError);
+        if (wrong) return { outcome: 'wrong_code', cancelled: wrong.cancelled };
+        if (error.status === 404 || error.status === 409 || error.status === 410) {
+          return { outcome: 'ended', status: error.status };
+        }
+      }
+      throw error;
+    }
+    const endpoint = readVoiceEndpointAnswer(body);
+    if (!endpoint) {
+      throw new ApiClientError('The hub paired the endpoint but did not return it', 201);
+    }
+    return { outcome: 'paired', endpoint };
+  }
+
+  /**
+   * Cancels a waiting pairing (`DELETE /api/v1/voice/endpoints/pairings/{pairingId}`).
+   * One that already ended rejects (`404`, `409`, `410`).
+   */
+  async cancelVoiceEndpointPairing(pairingId: string): Promise<void> {
+    await this.request<unknown>(`/voice/endpoints/pairings/${encodeURIComponent(pairingId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  /**
+   * The paired endpoints (`GET /api/v1/voice/endpoints`): device name, room,
+   * surface, when each was paired and last seen.
+   */
+  async listVoiceEndpoints(): Promise<VoiceEndpoint[]> {
+    return readVoiceEndpoints(await this.request<unknown>('/voice/endpoints'));
+  }
+
+  /**
+   * Places a paired endpoint in another room
+   * (`PATCH /api/v1/voice/endpoints/{endpointId}`). An unknown endpoint
+   * (`404`) or a room the hub refuses (`422`) rejects.
+   */
+  async setVoiceEndpointRoom(endpointId: string, room: string): Promise<VoiceEndpoint> {
+    const endpoint = readVoiceEndpointAnswer(
+      await this.request<unknown>(`/voice/endpoints/${encodeURIComponent(endpointId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ room }),
+      }),
+    );
+    if (!endpoint) {
+      throw new ApiClientError('The hub changed the room but did not return the endpoint', 200);
+    }
+    return endpoint;
+  }
+
+  /**
+   * Unpairs an endpoint (`DELETE /api/v1/voice/endpoints/{endpointId}`): the
+   * hub deletes its key at once, so the device stops working until it is
+   * paired again. An unknown endpoint rejects (`404`).
+   */
+  async unpairVoiceEndpoint(endpointId: string): Promise<void> {
+    await this.request<unknown>(`/voice/endpoints/${encodeURIComponent(endpointId)}`, {
+      method: 'DELETE',
     });
   }
 
