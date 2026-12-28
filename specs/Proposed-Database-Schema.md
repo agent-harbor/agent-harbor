@@ -2,11 +2,21 @@
 
 ## Overview
 
-This document proposes a simplified, multi-tenant database schema for the Agent Harbor
-access point. It replaces the existing 9-migration schema with a clean, unified design
-that reflects actual software requirements.
+This document is to describe the access point's database schema as the migrations build it.
+The schema changes only by forward migrations, or by a flatten under
+[Database-Promotion-Gates.md](Database-Promotion-Gates.md). `task_launch_params` stays a
+table of its own. _Design choice, 2026-12-27._
 
-**Key Changes:**
+☐ The table sections below still come from an earlier proposal for a new schema. Until each
+one is compared with the migrations and corrected, the migrations in
+`crates/ah-local-db/migrations/` are right wherever the two differ. Known differences: no
+`tenants` or `executors` table exists (sections 1 and 11), `tasks` lacks most of the columns
+listed in section 4, the search tables of section 8 don't exist, and three extension tables
+(`extension_owner_grants`, `extension_setup_plans`, `extension_setup_records`) exist that
+section 12 leaves out. The tenant column is `org_id`, not `tenant_id`. Section 13 (the
+tenant-scoped history store) is a later, approved design and is not affected.
+
+**What the earlier proposal wanted to change:**
 
 - Add `tenant_id` to all tables from the start
 - Properly track AHR recordings with metadata
@@ -14,8 +24,8 @@ that reflects actual software requirements.
 - Keep `fs_snapshots` for Agent Time-Travel (links moments to filesystem snapshots)
 - Keep `repos` and `workspaces` for organizational structure
 - Keep `drafts` separate from `tasks` for ORM simplicity
-- Merge `task_launch_params` into `tasks`
-- Drop truly unused tables: `kv`, `agents`, `runtimes`, legacy `events`
+- (Not done: `task_launch_params` was to be merged into `tasks`, and `kv`, `agents`,
+  `runtimes` and the legacy `events` were to be dropped. All of them stay.)
 
 **Design Principle for Search:**
 AHR files are the source of truth for session recordings. Rather than duplicating
@@ -132,7 +142,8 @@ CREATE INDEX idx_workspaces_external_id ON workspaces(tenant_id, external_id);
 
 #### 4. tasks
 
-First-class user work unit. Contains all launch parameters (merged from task_launch_params).
+First-class user work unit. The launch parameters are in `task_launch_params`, a table of
+its own; the columns below still show the proposal that merged them.
 
 ```sql
 CREATE TABLE tasks (
@@ -711,11 +722,13 @@ In summary:
   database, and that lift is specified in the platform repo's
   `specs/Platform-On-Prem-Migration.md` (operator decisions, 2026-11-17).
 
-### Dropped Tables
+### Tables The Proposal Wanted To Drop
 
-The following tables from the current schema are **dropped**:
+None of these tables is dropped by this document. The first migration creates `agents`,
+`runtimes`, `events`, `kv` and `task_launch_params`. A table goes only by a forward migration,
+or by a flatten:
 
-| Table                | Reason                                                                             |
+| Table                | What the proposal said                                                             |
 | -------------------- | ---------------------------------------------------------------------------------- |
 | `agents`             | Agent config now embedded in `tasks.agent_config` JSON                             |
 | `runtimes`           | Runtime config now embedded in `tasks.runtime_config` JSON                         |
@@ -735,12 +748,9 @@ The following tables from the current schema are **dropped**:
 
 ## Migration Strategy
 
-Since there are no production deployments:
-
-1. **Drop all existing migrations** - Replace with single unified schema
-2. **Use sqlx migrations** - Version-controlled SQL files in `migrations/` directory
-3. **Initial migration** - `001_initial_schema.sql` contains the complete schema
-4. **Separate files per backend** - `001_initial_schema.up.sql` for both SQLite and PostgreSQL
+The rules are in [Database-Promotion-Gates.md](Database-Promotion-Gates.md): a frozen
+migration is never edited or deleted, except by a registered flatten. The migrations are in
+`crates/ah-local-db/migrations/`, with the PostgreSQL ones in its `postgres/` directory.
 
 ### SQLite Compatibility Notes
 
