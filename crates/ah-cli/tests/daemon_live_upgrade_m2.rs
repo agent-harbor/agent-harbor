@@ -388,6 +388,66 @@ async fn older_client_does_not_downgrade_the_current_daemon() -> Result<()> {
     Ok(())
 }
 
+/// The activated package only links the launcher of another one, as the fleet
+/// servers' does
+/// (`issues/2026-11-23-daemons-of-two-builds-keep-replacing-each-other-on-one-host.org`).
+/// The hand-over's daemon runs with the activated root, which its runtime pin
+/// links to; a client of another build keeps that daemon, both by the pointer
+/// this build writes and by one that names the linking package (an older
+/// build's activation); and activating the same package again keeps it too.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(daemon_live_upgrade_m2_env)]
+async fn the_daemon_of_a_package_that_links_its_launcher_is_kept() -> Result<()> {
+    let env = Env::new()?;
+    let store = env.root.canonicalize()?;
+    let (package, linking) = (store.join("package-root"), store.join("linking-root"));
+    let launcher = env.wrapper_in(&package)?;
+    std::fs::create_dir_all(linking.join("bin"))?;
+    let linked = linking.join("bin").join("ah");
+    std::os::unix::fs::symlink(&launcher, &linked)?;
+    let pin = env.root.join("gc-daemon");
+    std::os::unix::fs::symlink(&linking, &pin)?;
+
+    let older = env.older_build()?;
+    let _older_daemon = spawn_daemon(&env, &older)?;
+    let replaced = wait_for_pid_file(&env, Duration::from_secs(60))?;
+    let activated = activate_pinned(&env, &linked, &linking, Some(&pin))?;
+    let _cleanup = DaemonPid(activated.pid);
+    assert_ne!(activated.pid, replaced.pid, "no hand-over; {}", env.hint());
+
+    let store = ActivationStore::open(&env.activation_store)?;
+    let current = store.current_runtime()?.context("no current pointer")?;
+    assert_eq!(current.root, package, "{}", env.hint());
+
+    for (key, value) in env.vars() {
+        std::env::set_var(key, value);
+    }
+    for key in Env::SCRUBBED {
+        std::env::remove_var(key);
+    }
+    for pointer_root in [&package, &linking] {
+        store.activate_immutable_package_root("test", pointer_root, current.metadata.clone())?;
+        ah_server::client::ensure_daemon_running(strict_options_of(&env, &env.ah_bin))
+            .await
+            .with_context(|| format!("no daemon reached; {}", env.hint()))?;
+        let after = read_pid_file_opt(&env.pid_file)?.context("no PID file")?;
+        let _replacement = (after.pid != activated.pid).then(|| DaemonPid(after.pid));
+        assert_eq!(
+            after.pid,
+            activated.pid,
+            "a client replaced the current daemon (pointer {}); {}",
+            pointer_root.display(),
+            env.hint()
+        );
+    }
+    let again = activate_pinned(&env, &linked, &linking, Some(&pin))?;
+    let _again = (again.pid != activated.pid).then(|| DaemonPid(again.pid));
+    assert_eq!(again.pid, activated.pid, "{}", env.hint());
+    env.passed();
+    Ok(())
+}
+
 /// A daemon of an older build is still replaced, and the replacement is the
 /// current build, started from its launcher with none of the spawning
 /// build's runtime environment, even when the client itself is older still.
@@ -801,8 +861,22 @@ fn a_daemon_without_the_activation_environment_is_handed_over() -> Result<()> {
 /// Run `ah server activate-installed-version` of `root` with `launcher`, and
 /// return the PID file after it.
 fn activate(env: &Env, launcher: &Path, root: &Path) -> Result<DaemonPidFile> {
-    let output = env
-        .command(launcher)
+    activate_pinned(env, launcher, root, None)
+}
+
+/// [`activate`] with a `--runtime-pin`.
+#[cfg(not(target_os = "macos"))]
+fn activate_pinned(
+    env: &Env,
+    launcher: &Path,
+    root: &Path,
+    pin: Option<&Path>,
+) -> Result<DaemonPidFile> {
+    let mut command = env.command(launcher);
+    if let Some(pin) = pin {
+        command.env("AH_RUNTIME_GC_ROOT", pin);
+    }
+    let output = command
         .args([
             "server",
             "activate-installed-version",

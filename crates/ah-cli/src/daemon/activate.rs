@@ -299,10 +299,12 @@ impl ActivationRequest {
         let installed_version_dir = recorded("installed_version_dir")
             .map(PathBuf::from)
             .unwrap_or_else(|| current.root.clone());
+        // The root of an installed version that links its launcher from another
+        // package is that package's (`activate_primary`).
         let same_root = |path: &Path| match (path.canonicalize(), current.root.canonicalize()) {
             (Ok(path), Ok(root)) => path == root,
             _ => path == current.root,
-        };
+        } || ah_server::current_build::same_launcher(path, &current.root);
         if !same_root(&installed_version_dir) {
             bail!(
                 "the current pointer's installed_version_dir {} is not its root {}",
@@ -314,6 +316,7 @@ impl ActivationRequest {
         if let Some(daemon_bin) = daemon_bin.as_ref() {
             let under_root = daemon_bin.is_absolute()
                 && (daemon_bin.starts_with(&current.root)
+                    || daemon_bin.starts_with(&installed_version_dir)
                     || current.root.canonicalize().is_ok_and(|root| daemon_bin.starts_with(root)));
             if !under_root {
                 bail!(
@@ -446,7 +449,14 @@ fn activate_primary(args: ActivationRequest) -> Result<()> {
         InstalledVersionStorageMode::ExternalImmutable => {
             ActivationPublication::ExternalImmutable {
                 runtime_channel: args.runtime_channel.clone(),
-                installed_version_dir: installed_version_dir.clone(),
+                // The pointer names the package the launcher lives in, which is
+                // what every client, an older one included, finds the daemon's
+                // executable under. The metadata keeps the directory that was
+                // activated: the runtime pin links to it, so the successor and
+                // a rollback run with it (`launch_root`).
+                installed_version_dir: ah_server::current_build::launcher_package(
+                    &installed_version_dir,
+                ),
                 metadata,
             }
         }
@@ -1043,6 +1053,12 @@ fn runs_installed_version_given(
     if !same_file(&identity, daemon_bin) {
         return false;
     }
+    // A client starts the daemon with the root the pointer names, which is
+    // another one than the activated directory when that links its launcher.
+    let installed_root = |root: &Path| {
+        same_file(root, installed_version_dir)
+            || ah_server::current_build::same_launcher(root, installed_version_dir)
+    };
     match environment {
         ProcessEnvironment::Readable(environment) => {
             let names = |key: &str, expected: &Path| {
@@ -1051,14 +1067,17 @@ fn runs_installed_version_given(
                     .find(|(name, _)| name == key)
                     .is_some_and(|(_, value)| same_file(Path::new(value), expected))
             };
-            names("AH_RUNTIME_ROOT", installed_version_dir)
-                && names("AH_ACTIVATION_STORE", activation_store)
+            let runs_root = environment
+                .iter()
+                .find(|(name, _)| name == "AH_RUNTIME_ROOT")
+                .is_some_and(|(_, value)| installed_root(Path::new(value)));
+            runs_root && names("AH_ACTIVATION_STORE", activation_store)
         }
         ProcessEnvironment::Refused if existing.executable.is_some() => {
             let names = |published: Option<&Path>, expected: &Path| {
                 published.is_some_and(|published| same_file(published, expected))
             };
-            names(existing.runtime_root.as_deref(), installed_version_dir)
+            existing.runtime_root.as_deref().is_some_and(installed_root)
                 && names(existing.activation_store.as_deref(), activation_store)
         }
         ProcessEnvironment::Refused | ProcessEnvironment::Unavailable => true,
@@ -1191,7 +1210,8 @@ fn rollback_to_previous_daemon_generation(
 ) -> Result<DaemonPidFile> {
     let previous_current = previous_current
         .context("cannot restore previous daemon generation because no previous current runtime was captured")?;
-    let daemon_bin = previous_current.root.join("bin/ah");
+    let runtime_root = launch_root(previous_current);
+    let daemon_bin = runtime_root.join("bin/ah");
     validate_daemon_binary_runs(&daemon_bin)
         .with_context(|| format!("validating previous daemon binary {}", daemon_bin.display()))?;
     let current = read_pid_file_opt(pid_file_path)
@@ -1206,7 +1226,7 @@ fn rollback_to_previous_daemon_generation(
     }
 
     spawn_activation_successor(ActivationSuccessor {
-        runtime_root: &previous_current.root,
+        runtime_root: &runtime_root,
         daemon_bin: &daemon_bin,
         activation_store,
         runtime_channel: previous_runtime_channel(previous_current),
@@ -1222,6 +1242,20 @@ fn rollback_to_previous_daemon_generation(
             previous_current.root.display()
         )
     })
+}
+
+/// The runtime root a daemon of `current` runs with: the directory that was
+/// activated, when the pointer names the package its launcher links to. The
+/// recorded runtime pin links to that directory, and a daemon refuses a pin of
+/// another root.
+#[cfg(not(target_os = "macos"))]
+fn launch_root(current: &ah_activation_store::CurrentRuntime) -> PathBuf {
+    current
+        .metadata
+        .get("installed_version_dir")
+        .map(PathBuf::from)
+        .filter(|activated| ah_server::current_build::same_launcher(activated, &current.root))
+        .unwrap_or_else(|| current.root.clone())
 }
 
 fn restore_previous_current_runtime(
@@ -1363,6 +1397,64 @@ mod tests {
             ..daemon(Some(&installed), true)
         };
         assert!(!given(&elsewhere, ProcessEnvironment::Refused));
+    }
+
+    /// A pointer that names the package its launcher links to: repeating it and
+    /// rolling back to it both run the activated directory, which the runtime
+    /// pin links to, and the running daemon counts as the installed version
+    /// under either root.
+    #[cfg(unix)]
+    #[test]
+    fn a_pointer_to_the_linked_package_runs_the_activated_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("activation");
+        let (linking, package) = (dir.path().join("linking"), dir.path().join("package"));
+        for path in [&store, &linking.join("bin"), &package.join("bin")] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let launcher = package.join("bin/ah");
+        std::fs::write(&launcher, b"ah").unwrap();
+        let linked = linking.join("bin/ah");
+        std::os::unix::fs::symlink(&launcher, &linked).unwrap();
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        let mut current = CurrentRuntime::immutable_package_root(
+            "nix",
+            &package,
+            BTreeMap::from([
+                ("installed_version_dir".to_string(), text(&linking)),
+                ("daemon_bin".to_string(), text(&linked)),
+                (RUNTIME_PIN_METADATA_KEY.to_string(), "/gc/daemon".into()),
+            ]),
+        );
+        let pid_file = dir.path().join("server.pid");
+        let (request, _) = ActivationRequest::repeating(&current, &store, &pid_file).unwrap();
+        assert_eq!(request.installed_version_dir, linking);
+        assert_eq!(request.daemon_bin.as_deref(), Some(linked.as_path()));
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(launch_root(&current), linking);
+
+        let daemon = DaemonPidFile {
+            version: super::super::payload_version_for_executable(&launcher),
+            ..Default::default()
+        };
+        let runs = |root: &Path| {
+            let environment = ProcessEnvironment::Readable(vec![
+                ("AH_RUNTIME_ROOT".into(), root.into()),
+                ("AH_ACTIVATION_STORE".into(), store.clone().into()),
+            ]);
+            runs_installed_version_given(&daemon, environment, &linking, &linked, &store)
+        };
+        assert!(runs(&linking) && runs(&package));
+        assert!(!runs(dir.path()));
+
+        // A directory with another launcher is not this pointer's.
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(other.join("bin")).unwrap();
+        std::fs::write(other.join("bin/ah"), b"other").unwrap();
+        current.metadata.insert("installed_version_dir".into(), text(&other));
+        assert!(ActivationRequest::repeating(&current, &store, &pid_file).is_err());
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(launch_root(&current), package);
     }
 
     /// On macOS an activation hands the daemon over in place and never forks
