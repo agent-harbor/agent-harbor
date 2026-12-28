@@ -33,7 +33,9 @@ SUBCOMMANDS
 
 FILTERS (sources, list, search)
   --source <SOURCE>          Only this source; repeatable
-  --partition <PARTITION>    Only this account partition (<platform>:<account>)
+  --partition <PARTITION>    Only this account partition (<platform>:<account>;
+                             planned for a self-hosted server:
+                             <platform>:<host>:<account>)
   --participant <NAME>       Only conversations with a participant containing NAME
   --platform <PLATFORM>      Only this platform (chatgpt, claude, an agent's name)
   --after <INSTANT>          Only conversations active at or after it (RFC 3339)

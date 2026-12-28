@@ -2233,7 +2233,8 @@ GitHub. `forums` is a history kind like the others (it can be partitioned, it is
 schema, offered to agents only by the user's configuration).
 
 **One partition per account, keyed by the provider's id.** An account's
-partition is `<platform>:<provider account id>`, the id the platform's own
+partition is `<platform>:<provider account id>` (☐ with the host on a
+self-hosted server, below), the id the platform's own
 identity call names (`auth.test`'s `<team id>.<user id>`, Gmail's profile
 address, Graph's user id, GitHub's and GitLab's numeric user ids, the IMAP
 login or `<login>@<host>`), never
@@ -2248,6 +2249,18 @@ the sync rather than fill another partition. An export or a local store has
 no identity call, so its configuration must name its `account`. The same
 page shape now carries an `llm-chat-history` page's provider account, which
 the store keys `id:<account id>` (closing the SDS8 gap).
+
+☐ **Partitions on other servers.** For an account whose `api-base` isn't the
+platform's public one (a GitHub Enterprise or a self-managed GitLab server), the
+partition is `<platform>:<host>:<provider account id>`, the form that
+[`forge-accounts`](Configuration.md) already uses for GitLab. The host is the lower-case ASCII (IDNA) host of `api-base` without a trailing dot, with its port
+when that isn't 443. Partitions on the public servers keep their names. An account
+whose host changes starts a new partition.
+
+An existing partition of such an account is renamed at the first sync after the
+update, when exactly one configured account maps to it. Otherwise it keeps its old
+name and gets no new pages, and `ah history sync` says so. A grant isn't carried
+over to the new name: the user is asked again. _Design choice, 2026-12-23._
 
 **Accounts.** `[history-accounts.<name>]` (`platform`, `credential`,
 `account`, `api-base`, the IMAP `host`/`port`/`security`/`username`/`mailboxes`,

@@ -45,7 +45,8 @@ the commands in [CLI/history.md](../../specs/CLI/history.md).
 - Each account is **one partition** of its source, named
   `<platform>:<account id>`, where the id is the platform's own (Slack's
   `<team id>.<user id>`, the mailbox address, GitHub's numeric user id) or,
-  for an export, the name you give it. `ah history sync` prints each
+  for an export, the name you give it. (Planned: on a self-hosted server the name also
+  holds the host, `<platform>:<host>:<account id>`.) `ah history sync` prints each
   account's partition.
 - Agents read the history only through the daemon (`ah history`, `ah mcp
 history`), with the same grants, LLM-account governance, read budgets,
