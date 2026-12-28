@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 // Where the endpoint's Ed25519 key lives (specs/Voice-Apps.md § Pairing and
-// signed requests, step 1; the wrapped file is Proposed 2026-12-24): in the
+// signed requests, step 1; the sealed file was approved on 2026-12-27): in the
 // platform's key store where that store holds Ed25519 keys, otherwise as a
 // seed in an app-private file, sealed by a key the platform's key store holds.
 // The first start decides, by trying the key store, and records the decision:
