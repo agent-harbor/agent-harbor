@@ -3981,6 +3981,11 @@ page with `?display=large`. A surface in it declares `screen = "large"`
     read when **Show on…** opens. Online is as the hub reports it
     ([Voice-Channel.md → Surface capabilities](Voice-Channel.md#surface-capabilities)).
     _Approved 2026-12-12 by ZK (online surfaces)._
+    ☐ It also leaves out this browser's own other tabs: they share their surface ids over the
+    channel on which they choose the tab that plays the ring tone. Of the rest it lists each label
+    once and sends the call to the surface of that label seen most recently. Ringing, answering,
+    "Answered on…" and reload are unchanged: each tab is still a surface of its own.
+    _Approved 2026-12-27 by the principles council (q-20261223T150431-bee553)._
   - That surface opens `/calls/{id}?display=large` (WCALL-AREQ7). ✓ The hub tells it
     on the ring stream, which each page subscribes to as its surface; a page that is not
     open on that surface then misses it, and **Show on…** can be chosen again.
