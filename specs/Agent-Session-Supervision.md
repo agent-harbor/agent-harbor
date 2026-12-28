@@ -731,6 +731,13 @@ requirements:
    daemon through the existing auto-daemonization
    ([Auto-Daemonization.md § Discovery sequence](Auto-Daemonization.md#discovery-sequence-cli-side)
    and § On-demand spawn).
+   _Principles council decision 2026-12-28, reversible:_ this holds for a
+   supervised launch. Supervision becomes the default only once the request
+   carries every launch option ("Supervised by default" below). A one-shot
+   launch behaves as it does today. `ah agent start` asks the daemon only
+   with `--supervised`, also from inside a session ("A launch from inside a
+   session is a session of its own" below). A launch with `--acp-stdio`
+   stays unmanaged and is outside milestone M4.
 2. **The daemon commits before it spawns.** The daemon commits the launch
    obligation and capsule before the spawn, in the order of §3.1 rule 4: the
    launch adapter of rule 4 runs in the daemon.
