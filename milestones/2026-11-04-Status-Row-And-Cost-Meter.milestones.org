@@ -596,7 +596,7 @@
 
 ** M2k: A deeply nested usage object is brought within the bounds too (LRC-AREQ1)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2j
    :END:
 
@@ -604,44 +604,44 @@
 
 *** Deliverables
     - [X] LRC-AREQ1 states both rules.
-    - [ ] A member of the provider's usage object that is nested too deeply for a usage post is left out, and is counted and named in =ah_reduced= like one that is too large. The record keeps its counts and its price, and the other records of its batch arrive.
-    - [ ] A provider's own member named =ah_reduced= is kept under another name, so a reader never takes it for the marker.
-    - [ ] A response, or a backlog file of an older proxy, that is nested past the proxy's own parser keeps its counts and its other records: only what is nested too deeply is lost (=ah_llm_cost::read_json=).
-    - [ ] The provider's object in the recording's =LlmRequest= event is bounded in its nesting too, so a session's event page that holds it can be read.
+    - [X] A member of the provider's usage object that is nested too deeply for a usage post is left out, and is counted and named in =ah_reduced= like one that is too large. The record keeps its counts and its price, and the other records of its batch arrive.
+    - [X] A provider's own member named =ah_reduced= is kept under another name, so a reader never takes it for the marker.
+    - [X] A response, or a backlog file of an older proxy, that is nested past the proxy's own parser keeps its counts and its other records: only what is nested too deeply is lost (=ah_llm_cost::read_json=).
+    - [X] The provider's object in the recording's =LlmRequest= event is bounded in its nesting too, so a session's event page that holds it can be read.
 
 *** Verification
     - test_name: a_usage_object_nested_too_deep_costs_no_record_of_its_batch
       file: crates/llm-api-proxy/tests/usage_feed_bounds.rs
       description: The real forwarder posts to the real hub one batch of three records, the middle one with a small, deeply nested usage object. All three arrive with their counts, and the feed counts no refused item.
-      status: pending
+      status: passing (Linux; the mutation is caught)
       allowed_mocks: none
       falsifying_mutation: the bounding does not look at the depth.
       vacuity_guard: the three records are asserted to be in one post, and the object to be nested past the bound.
     - test_name: a_providers_own_marker_member_is_not_read_as_ours
       file: crates/ah-llm-usage/src/bounds_tests.rs
       description: A usage object that arrives with a member named =ah_reduced= keeps that member's value under another name; =raw_usage_reduction= finds a marker only when Agent Harbor reduced the object.
-      status: pending
+      status: passing (Linux; the mutation is caught)
       allowed_mocks: none
       falsifying_mutation: the member is not renamed.
       vacuity_guard: the member is shaped so that it would be read as a marker.
     - test_name: a_response_nested_past_the_parsers_limit_keeps_its_counts
       file: crates/ah-llm-cost/src/usage.rs
       description: A response document and an event stream with values nested 300 levels deep, in the usage object and beside it, yield the provider's counts, and the stream's are not marked estimated.
-      status: pending
+      status: passing (Linux; the mutation is caught)
       allowed_mocks: none
       falsifying_mutation: the response is read with the parser alone.
       vacuity_guard: the parser alone refuses the document.
     - test_name: an_llm_request_event_with_a_deeply_nested_usage_is_readable_in_a_page
       file: crates/ah-tui/src/record/request_capture_record_tests.rs
       description: The recorder's event of a response with a usage member 300 levels deep is read back inside a page of events, with its counts and its other members, a 20,000-byte one included.
-      status: pending
+      status: passing (Linux; the mutation is caught)
       allowed_mocks: none
       falsifying_mutation: the event keeps the object as it was read.
       vacuity_guard: the page with that object is refused by the parser.
     - test_name: a_backlog_file_nested_past_the_parsers_limit_is_delivered
       file: crates/llm-api-proxy/tests/usage_feed_bounds.rs
       description: The real forwarder starts with a backlog file of two records, one with a usage object nested past the parser's limit, and posts to the real hub. Both records arrive with their counts and price, and the file is removed.
-      status: pending
+      status: passing (Linux; the mutation is caught)
       allowed_mocks: none; the test writes the file as an older proxy did.
       falsifying_mutation: the file is read with the parser alone.
       vacuity_guard: the parser alone refuses the file.
@@ -1676,14 +1676,14 @@
 
 ** M2i: The capture directories of a host are bounded in total (LRC-AREQ9)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M2h
    :END:
 
    The operator's decision of 2026-12-11: a configurable host-wide total cap on request captures, evicting the oldest closed sessions' captures first, logged. LLM-Request-Capture.md LRC-AREQ9. The default is 10 GiB (=DEFAULT_CAPTURE_TOTAL_MAX_BYTES=), a design decision of the principles council, reversible.
 
 *** Deliverables
-    - [ ] 1. =llm-proxy.capture-total-max-bytes= (integer at least 1, default 10 GiB), applied only from the operator's layers, exported as =AH_REQUEST_CAPTURE_TOTAL_MAX_BYTES= like the other capture keys, with an =ah config= test.
+    - [X] 1. =llm-proxy.capture-total-max-bytes= (integer at least 1, default 10 GiB), applied only from the operator's layers, exported as =AH_REQUEST_CAPTURE_TOTAL_MAX_BYTES= like the other capture keys, with an =ah config= test.
     - [X] 2. =llm_api_proxy::capture_dir::enforce_total_cap(root, max_bytes, now)=, run by each launch, in local and in remote mode, after =remove_expired_session_dirs= and before it creates its directory: measures every session directory under the root and, while the total is over the cap, removes whole closed (unheld) sessions' directories, oldest last write first; a held directory is never removed; each removal is logged with its size and the totals.
     - [X] 3. =Configuration.md=, =configuration-keys-inventory.md= and the regenerated config schema carry the key.
     - [X] 4. Neither sweep (LRC-AREQ8's retention, LRC-AREQ9's cap) removes a live session's directory on Windows, or a starting one anywhere. On Windows the launch holds its directory with a handle that does not share deletion, and the sweep needs a handle for deletion before it removes anything. Both sweeps leave a directory written since they measured it, and the cap leaves one written in the last 15 minutes. A launch whose hold a sweep refuses tries again, and makes the directory again when it is gone.
