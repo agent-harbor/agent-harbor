@@ -993,6 +993,14 @@ path), with or without WebUI assets. A file the WebUI build itself ships
 under `.well-known/` is still served. A prefix matches whole path segments
 only: `/apiary` is a client-side route.
 
+The directories the WebUI build writes its own files to (`/assets/`,
+`/_build/`, and `/legacy/` for the display-only page's legacy bundle,
+WebUI-PRD.md WCALL-AREQ9, "Older TV browsers") are not client-side routes
+either: a path under one that names no file is a `404`, and so is a missing
+service worker or web app manifest. A browser loading a script or stylesheet
+from there would otherwise get the SPA's page and fail on it as a file that
+does not parse. _Approved 2026-12-27 by the principles council (q-20261219T064333-ad2f83)._
+
 _Rationale._ Machine clients request these paths. A `200 text/html` page in
 place of a missing document reads to them as a document that exists and
 does not parse: the fleet hub answered
