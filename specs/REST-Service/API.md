@@ -3587,8 +3587,10 @@ _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)
   a Manager acted on it. Its fields are `kind` (`answered`, `reframed`,
   `passed_on` or `proposed`), `at`, `forkSessionId`, `reason`, `specRefs`,
   `sources`, `manager` and, for `reframed`, `reframedRequestId`. `manager`
-  names the Manager (approval: pending: the field and the name it holds), and
-  `forkSessionId` links to the Manager session that acted when it is known
+  names the Manager by the name it had when it acted (_Approved 2026-12-28
+  (routine Design, under the operator's rulings of 2026-12-21 and
+  2026-12-27): the field and the name it holds._), and `forkSessionId` links to the Manager session that
+  acted, present only when the server knows it
   (_Approved 2026-12-27 by ZK (record of a Manager act)._ "The Manager's name,
   plus a link to its session when known";
   [Manager-Agent.md → The record of a Manager act](../Manager-Agent.md#the-record-of-a-manager-act))
@@ -3635,15 +3637,22 @@ _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)
   (_Approved 2026-11-26 by ZK (B35)._ The user sees
   that the Manager is composing, and it never stops the user from answering;
   [Inbox-Prioritization.md → Manager composing](../Inbox-Prioritization.md#manager-composing)).
-  _Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, stop-manager)._ The field is
-  `{"claimant", "since", "expiresAt"}`, the live claim a Manager holds on the
-  item in this server's claims (§ Claim an inbox item): its claimant (a
-  scheduler's `evaluation-scheduler:<instance id>`, or a Manager session's
-  id), when the claimant took it (a renewal keeps it) and when it lapses
-  unless renewed. It is absent while no Manager holds the item, while the
-  operator holds it (the user's send or the stop action), and for a
-  Manager session's hold of its own session, which composes no answer. It
-  is read from the claims in memory, so the polled read costs nothing more.
+  _Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, stop-manager)._
+  _Approved 2026-12-28 (routine Design, under the operator's ruling of
+  2026-12-21)_ for the field's shape: it is
+  `{"manager", "since", "expiresAt"}`, from the live claim a Manager holds on the item in this
+  server's claims (§ Claim an inbox item): the name of the Manager composing,
+  as a record of its act would name it
+  ([Manager-Agent.md → The record of a Manager act](../Manager-Agent.md#the-record-of-a-manager-act)),
+  when it took the claim (a renewal keeps it) and when the claim lapses
+  unless renewed. The claim's key (a scheduler's
+  `evaluation-scheduler:<instance id>`, or a Manager session's id) stays
+  inside the server, since a client can do nothing with it. It is absent
+  while no Manager holds the item, while the operator holds it (the user's
+  send or the stop action), and for a Manager session's hold of its own
+  session, which composes no answer. The name is resolved when the claim is
+  taken and kept with it, so the polled read costs nothing more (approval:
+  pending).
   On a daemon's merged inbox a fleet item carries its owning server's
   value; a direct session's item on the hub carries none, since its claims
   are held at its origin, whose own inbox shows it.

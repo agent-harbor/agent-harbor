@@ -1127,9 +1127,11 @@ action.
 _Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, stop-manager)._
 
 - **What the server serves.** An item a Manager is composing an answer for
-  carries `managerComposing` (`{"claimant", "since", "expiresAt"}`) in
-  `GET /api/v1/inbox`: the live claim a Manager holds on it where the item's
-  claims are held
+  carries `managerComposing` (`{"manager", "since", "expiresAt"}`) in
+  `GET /api/v1/inbox`: from the live claim a Manager holds on it where the
+  item's claims are held, with the Manager's name and never the claim's key
+  (_Approved 2026-12-28 (routine Design, under the operator's ruling of
+  2026-12-21)._)
   ([REST-Service/API.md → Inbox](REST-Service/API.md#inbox)). The inbox
   stream lists the item under `claims` when a Manager starts or stops
   composing it, so a view reads the inbox again then

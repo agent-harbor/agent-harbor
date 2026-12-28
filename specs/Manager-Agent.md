@@ -4937,16 +4937,43 @@ enabled category early.
 "The Manager's name, plus a link to its session when known". Every record of an answer,
 an approval, a prompt or a decision the Manager made therefore names the Manager as its
 author, and links to the Manager session that made it when that session is known.
-The name (approval: pending) is the one the Manager is addressed by: `manager` for the
-point-of-contact Manager, as `ah manager ask --agent` names it, and for a campaign
-manager its session's `ah.manager.role` label; each record carries it in a field
-`manager`, beside the author. The records that carry it (approval: pending): the item's
+_Approved 2026-12-28 (routine Design, under the operator's rulings of 2026-12-21
+and 2026-12-27)._ One function resolves the name at the moment of the act, and the
+record stores it as text in a field `manager`, beside the author:
+
+- For the workspace's Manager, the name is `voice.desktop.leader` resolved for the
+  session's workspace as the voice listener resolves it, so a record shows the name
+  the user gave and the listener answers to
+  ([Voice-Activation.md → How the listener learns every name](Voice-Activation.md#how-the-listener-learns-every-name)).
+  The user, repo and repo-user scopes are read only by the server the session lives
+  on, the user's own daemon, at the session's workspace root. A shared server reads
+  only its stored layers (organization, team and workspace), never its own process's
+  files for a tenant, and otherwise takes the name a daemon sent with the record (approval:
+  pending: no request carries one yet).
+- For a campaign manager, the name is its session's `ah.manager.role` label, until
+  Managers carry names of their own.
+- A repository may set the name, so it is untrusted text: control and bidirectional
+  formatting characters are removed, it is cut to 64 characters, and a name left empty
+  is no name.
+- The field holds the text a client shows: `Manager <name>`, or with no name
+  `Manager of <workspace>`, the workspace's catalog name (`Manager` alone when the
+  session has no catalog workspace; approval: pending). The word `Manager` before it
+  keeps a repository from making a record read as a person's decision.
+- The name is a label: no decision and no permission depends on it, and authority
+  stays with the verified claim. When a Manager gains a name of its own, only the
+  function changes.
+- A later rename leaves a stored record as it is, and a record stored before records
+  carried the field shows `Manager of <workspace>`, never the current name.
+
+The records that carry the name: the item's
 `managerDisposition` (`manager`, and its `forkSessionId`), the `SessionResumed` event of
 a session the Manager unblocked (§ How a decision is delivered), a comment or answer
 posted with a Manager's token (author `manager`, the `manager` name, and the token's
-Manager session), and the evaluation scheduler's record of a decision (the claimant, the
-`manager` name and the evaluation's session). A decision whose
-Manager session is not known, such as one relayed by a server that did not report it,
+Manager session), and the evaluation scheduler's record of a decision (the `manager`
+name and the evaluation's session). None of them names the scheduler instance or its
+claim key; the key names claims only. A decision whose Manager session is not known,
+such as a delivery without `managerSessionId`
+([REST-Service/API.md → Deliver a Manager decision](REST-Service/API.md#deliver-a-manager-decision)),
 still names the Manager.
 
 A fifth flag outside the four decision cases, `allow_session_complete`, bounds an agent caller of
