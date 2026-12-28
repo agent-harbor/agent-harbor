@@ -1,0 +1,34 @@
+#+TITLE: ah code and ah acp client accept --supervised and run the launch unmanaged without a word
+
+* Issue
+  :PROPERTIES:
+  :status: open (from reading the code)
+  :recorded: 2026-12-28
+  :observed_in: the code named below, read at 8ef846ef5e
+  :area: crates/ah-cli/src/code.rs (CodeArgs::run), crates/ah-cli/src/acp.rs (AcpClientArgs::run), crates/ah-cli/src/common_agent_flags.rs (the shared flags)
+  :spec: specs/Agent-Session-Supervision.md (§3.2 "Supervised by default", "Conflicting requests"); specs/CLI/direct-launchers.md
+  :severity: medium (a launch that asked for supervision runs with no obligation, and nothing says so)
+  :END:
+
+* Observed
+
+  =ah code= and =ah acp client= flatten =CommonAgentFlags=, so they accept
+  =--supervised=, and would accept the specification's =--unsupervised=
+  once it is built. Both turn the flags into the start arguments with
+  =into_agent_start_args= and run them; neither calls
+  =supervised_cli_launch::requested=, which is the only reader of the flag.
+  A launch given =--supervised= therefore runs here, unmanaged, exits as
+  usual and prints nothing about the flag.
+
+* Expected
+
+  By the specification an option that cannot be carried is refused, never
+  dropped and never run unmanaged instead. Until these commands route a
+  supervised launch to the daemon, =--supervised= on them is refused before
+  anything starts, naming the flag and the command.
+
+* Test
+
+  A unit test per command: parsing =ah code --supervised …= and
+  =ah acp client --supervised …= and running them ends in that refusal with
+  nothing started; without the flag, the launch is unchanged.

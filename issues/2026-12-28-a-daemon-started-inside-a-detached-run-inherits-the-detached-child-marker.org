@@ -1,0 +1,45 @@
+#+TITLE: A daemon started inside a detached run inherits the detached child's marker
+
+* Issue
+  :PROPERTIES:
+  :status: open (from reading the code; the effect not traced)
+  :recorded: 2026-12-28
+  :observed_in: the code named below, read at 8ef846ef5e
+  :area: crates/ah-core/src/session_shim_environment.rs (the variables the daemon does not inherit), crates/ah-server/src/spawn.rs (sanitized_detached_daemon_env, is_recorder_scoped_env_key), crates/ah-server/src/client.rs (ensure_daemon_running), crates/ah-cli/src/detach.rs (=AH_DETACHED_CHILD=)
+  :spec: specs/Agent-Session-Supervision.md (§3.2, "A launch from inside a session is a session of its own")
+  :severity: unknown until traced
+  :END:
+
+* Observed
+
+  A detached run sets =AH_DETACHED_CHILD= for its child, and the agent's own
+  processes inherit it. A command there that finds no daemon running and starts
+  one (a caller of =ensure_daemon_running=, such as the WebUI's daemon lookup)
+  spawns it through =spawn_detached=, whose environment is filtered by
+  =session_shim_environment=: the daemon "is outside every session". The marker
+  is not on that list, so the daemon keeps it, and so may every process it
+  starts. A process that has the marker is treated as a detached child: neither
+  =--supervised= nor =supervision.launch = true= routes its launches
+  (=supervised_cli_launch::requested= returns false for it first).
+
+  The same filter, =sanitized_detached_daemon_env=, also prepares the
+  environment of the detached child itself (=detach.rs= hands the marker to
+  =spawn_detached_with_output= as an explicit variable). Adding the marker to
+  the list would therefore strip it from the detached child too, which is what
+  stops that child detaching again.
+
+* Expected
+
+  The daemon inherits none of the variables that describe a session's
+  processes, the detached child's marker included, while the detached child
+  still gets it; or the specification says why the daemon keeps it.
+
+* To trace
+
+  Which of the daemon's children read the marker (runners, sandboxed jobs,
+  operations), and what each does differently because of it.
+
+* Test
+
+  Unit tests of the two spawns: a daemon spawned from a process that has the
+  marker does not get it; a detached child gets it.
