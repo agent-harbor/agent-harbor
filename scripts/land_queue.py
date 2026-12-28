@@ -2874,7 +2874,7 @@ class Queue:
             try:
                 # The hold is taken inside, once the gate's lease is granted:
                 # a queue waiting for room on its host holds no one off.
-                process, timed_out, waited = self._run_gate(base, tip, log, env, started)
+                process, timed_out, waited = self._run_gate(base, tip, log, env, started, candidates)
             finally:
                 self.release_hold()
             # Time spent waiting for the lease is not gate time (§3.3): the
@@ -2956,15 +2956,26 @@ class Queue:
             _watchdog_ping()
             time.sleep(min(1.0, max(0.0, end - time.monotonic())))
 
-    def _run_gate(self, base: str, tip: str, log: Path, env: dict[str, str],
-                  started: float, append: bool = False) -> tuple[subprocess.Popen[str], bool, float]:
+    def _withheld(self, tip: str, candidates: Sequence[Candidate]) -> str | None:
+        """Why the push of ``tip`` may not start now that it has waited for its lease (``revoked``), or None."""
+
+        try:
+            why = [f"{cand.short()} no longer lands: {reason}" for cand, reason in self.revoked(candidates)]
+        except LandQueueError as error:
+            why = [f"the registrations could not be read: {error}"]
+        return f"the push of {tip[:12]} is not started after the wait for its lease: {'; '.join(why)}" if why else None
+
+    def _run_gate(self, base: str, tip: str, log: Path, env: dict[str, str], started: float,
+                  candidates: Sequence[Candidate], append: bool = False) -> tuple[subprocess.Popen[str], bool, float]:
         """Runs the gate's push to completion or timeout, renewing the lease and the hold.
 
         With ``gate_lease`` the push runs under the RunQuota bridge, behind a
         marker command that records the grant (``_GATE_LEASE_MARK``). Until
         the marker appears the gate is waiting for room on the host: the
         timeout does not run and no hold is taken. Returns the process,
-        whether it timed out, and the seconds it waited for its lease.
+        whether it timed out, and the seconds it waited for its lease. Raises,
+        with the push not started, when the registrations, read again after
+        that wait, no longer let it: the next round takes the candidates up.
         """
 
         push = ["git", "push", "--porcelain", self.c.remote, f"{tip}:refs/heads/{self.c.target}"]
@@ -2991,6 +3002,7 @@ class Queue:
             )
             self.gate_process = process
             timed_out = False
+            withheld: str | None = None
             granted: float | None = None
             next_renew = time.monotonic() + self.c.lease_renew_seconds
             next_hold = 0.0
@@ -3001,6 +3013,10 @@ class Queue:
                     granted = now
                     if lease:
                         self.log(f"the gate of {tip[:12]} got its RunQuota lease after {now - launched:.0f} s")
+                        withheld = self._withheld(tip, candidates)
+                        if withheld:
+                            _kill_group(process)
+                            break
                     self.take_hold(base)
                     next_hold = now + self.c.hold_renew_seconds
                     if lease:
@@ -3040,6 +3056,8 @@ class Queue:
             # unheld, and could land the batch behind the queue's back.
             _end_group(int(group))
         self.metrics["landing_gate_lease_wait_seconds"] = round(waited, 1)
+        if withheld:
+            raise LandQueueError(withheld)
         if mark == "unleased":
             # No daemon could be used: the bridge ran the push as it is, and
             # its own warning (if any) is in the gate log.
@@ -3061,6 +3079,9 @@ class Queue:
             # verdict, so the gate runs once more without the bridge, and the
             # refusal stays visible in the log and the metrics.
             self.metrics["landing_gate_lease_refused_total"] += 1
+            withheld = self._withheld(tip, candidates)
+            if withheld:
+                raise LandQueueError(withheld)
             self.metrics["landing_gate_unleased_total"] += 1
             refusal = log.read_text(encoding="utf-8", errors="replace").strip().splitlines()
             self.log(f"the gate of {tip[:12]} got no RunQuota lease "
@@ -3068,7 +3089,7 @@ class Queue:
             saved = self.c.gate_lease
             self.c.gate_lease = None
             try:
-                process, timed_out, _ = self._run_gate(base, tip, log, env, started + waited, append=True)
+                process, timed_out, _ = self._run_gate(base, tip, log, env, started + waited, candidates, append=True)
             finally:
                 self.c.gate_lease = saved
         return process, timed_out, waited
