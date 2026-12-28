@@ -271,6 +271,54 @@ fn daemon_activate_installed_version_external_immutable_updates_current() {
     );
 }
 
+/// A package that only links another one's `bin` (the fleet servers' package):
+/// the pointer names the package the launcher lives in, so that every client
+/// finds the daemon's executable under it. The metadata keeps the activated
+/// directory, which the runtime pin links to.
+#[cfg(unix)]
+#[test]
+fn an_activation_of_a_linking_package_records_the_package_its_launcher_lives_in() {
+    let mut log = TestLog::new(
+        "an_activation_of_a_linking_package_records_the_package_its_launcher_lives_in",
+    );
+    let temp = TempDir::new().expect("tempdir");
+    let store = temp.path().canonicalize().expect("canonical tempdir").join("nix/store");
+    let package = store.join("hash-agent-harbor-cli-0.2.0");
+    let linking = store.join("hash-agent-harbor-fleet-server");
+    fs::create_dir_all(package.join("bin")).expect("create the package");
+    fs::create_dir_all(linking.join("bin")).expect("create the linking package");
+    create_executable_file(&package.join("bin/ah")).expect("create fake ah binary");
+    std::os::unix::fs::symlink(package.join("bin/ah"), linking.join("bin/ah")).expect("link ah");
+    let activation_store = temp.path().join("state/activation-store");
+
+    let output = run_external_immutable_activation(
+        assert_cmd::cargo::cargo_bin!("ah"),
+        &linking,
+        &activation_store,
+        &temp.path().join("run/daemon.pid"),
+        &mut log,
+        "linking-package",
+    );
+    assert!(
+        output.status.success(),
+        "the activation failed; {}",
+        log.failure_hint()
+    );
+    let current = read_current_json(&activation_store);
+    assert_eq!(
+        current["root"],
+        package.to_string_lossy().as_ref(),
+        "{current}; {}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        current["metadata"]["installed_version_dir"],
+        linking.to_string_lossy().as_ref(),
+        "{current}; {}",
+        log.failure_hint()
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn daemon_activate_installed_version_managed_updates_current_version() {

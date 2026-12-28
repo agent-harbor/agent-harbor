@@ -353,7 +353,7 @@ pub fn stable_launcher_build(path: &OsStr) -> Option<CurrentBuild> {
 /// launcher to run.
 pub fn pending_upgrade(own_root: &Path, current: Option<CurrentBuild>) -> Option<UpgradeTarget> {
     let build = current?;
-    if build.root() == own_root {
+    if build.root() == own_root || build.is_runtime_root(own_root) {
         return None;
     }
     let launcher = build.launcher()?;

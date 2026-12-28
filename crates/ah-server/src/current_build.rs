@@ -213,12 +213,31 @@ impl CurrentBuild {
     }
 
     /// Whether `executable` belongs to this build: its path, or its canonical
-    /// path, lies under the runtime root (a launcher may be a link out of it).
+    /// path, lies under the runtime root (a launcher may be a link out of
+    /// it), or its canonical path lies beside the file the root's launcher
+    /// resolves to. The last covers a root whose `bin/ah` links into another
+    /// package (a Nix package that only links Agent Harbor's `bin`): the
+    /// daemon it starts identifies itself by the canonical path, which is
+    /// never under that root. Only that one directory counts, not the package
+    /// or prefix it lies in, which could be as wide as `/usr/local`.
     pub fn contains(&self, executable: &Path) -> bool {
-        (executable.is_absolute() && executable.starts_with(&self.root))
-            || executable
-                .canonicalize()
-                .is_ok_and(|executable| executable.starts_with(&self.root))
+        if executable.is_absolute() && executable.starts_with(&self.root) {
+            return true;
+        }
+        let Ok(executable) = executable.canonicalize() else {
+            return false;
+        };
+        executable.starts_with(&self.root)
+            || launcher_file(&self.root)
+                .is_some_and(|launcher| launcher.parent() == executable.parent())
+    }
+
+    /// Whether `root`, a runtime root another process names
+    /// (`AH_RUNTIME_ROOT`, a runner's live reference), is this build's: it
+    /// lies under this one, or its launcher is the same file, as that of a
+    /// package linking another one's `bin` is.
+    pub fn is_runtime_root(&self, root: &Path) -> bool {
+        self.contains(root) || same_launcher(&self.root, root)
     }
 
     /// The build's `ah` launcher (`<root>/bin/ah`), if it exists.
@@ -313,6 +332,45 @@ impl CurrentBuild {
         }
         Some(env)
     }
+}
+
+/// The file `<root>/bin/ah` resolves to, if there is one.
+fn launcher_file(root: &Path) -> Option<PathBuf> {
+    root.join("bin")
+        .join(AH_EXECUTABLE)
+        .canonicalize()
+        .ok()
+        .filter(|launcher| launcher.is_file())
+}
+
+/// Whether the runtime roots `a` and `b` have one launcher: `bin/ah` of both
+/// resolves to the same file.
+pub fn same_launcher(a: &Path, b: &Path) -> bool {
+    launcher_file(a).is_some_and(|launcher| launcher_file(b) == Some(launcher))
+}
+
+/// The package that really holds the launcher of the installed version at
+/// `installed_root`, for the activation to record as the current root.
+///
+/// That is `installed_root` itself, unless its `bin/ah` links into a sibling
+/// package (`<store>/<package>/bin/ah`, `installed_root` being
+/// `<store>/<other>`): then the sibling. Clients that predate the last rule
+/// of [`CurrentBuild::contains`] recognize a daemon only under the recorded
+/// root. Anything but a sibling keeps `installed_root`: a prefix such as
+/// `/usr/local` is no package, and every executable under a recorded root
+/// counts as the current build.
+pub fn launcher_package(installed_root: &Path) -> PathBuf {
+    let sibling = || {
+        let own = installed_root.canonicalize().ok()?;
+        let launcher = launcher_file(installed_root)?;
+        let bin = launcher.parent().filter(|dir| dir.ends_with("bin"))?;
+        let package = bin.parent()?;
+        (launcher.file_name() == Some(OsStr::new(AH_EXECUTABLE))
+            && package != own
+            && package.parent() == own.parent())
+        .then(|| package.to_path_buf())
+    };
+    sibling().unwrap_or_else(|| installed_root.to_path_buf())
 }
 
 /// The file name of the `ah` executable.
@@ -1223,6 +1281,99 @@ mod tests {
         );
         std::fs::write(store.join("current.json"), b"{ not json").unwrap();
         assert!(CurrentBuild::read_store(&store).is_err());
+    }
+
+    /// `<store>/linking`, whose `bin/ah` links to `<store>/package/bin/ah`, as
+    /// the fleet servers' package links the release's. Returns the store, the
+    /// linking root and the real launcher, all canonical.
+    #[cfg(unix)]
+    fn linked_build() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().canonicalize().unwrap().join("store");
+        for package in ["linking", "package"] {
+            std::fs::create_dir_all(store.join(package).join("bin")).unwrap();
+        }
+        let launcher = store.join("package/bin").join(AH_EXECUTABLE);
+        std::fs::write(&launcher, b"").unwrap();
+        let linking = store.join("linking");
+        std::os::unix::fs::symlink(&launcher, linking.join("bin").join(AH_EXECUTABLE)).unwrap();
+        (dir, linking, launcher)
+    }
+
+    /// Issue `2026-11-23-daemons-of-two-builds-keep-replacing-each-other-on-one-host`:
+    /// the daemon of a root whose `bin/ah` links into another package
+    /// publishes its canonical path, outside the root. It is still the
+    /// current daemon, for a client of the build and for any other.
+    #[cfg(unix)]
+    #[test]
+    fn the_daemon_of_a_root_that_links_its_launcher_is_the_current_one() {
+        let (dir, linking, launcher) = linked_build();
+        let build = CurrentBuild::from_root(&linking).unwrap();
+        let other = dir.path().join("other-ah");
+        std::fs::write(&other, b"").unwrap();
+        for client in [&launcher, &other] {
+            assert_eq!(
+                decide_replacement(
+                    &CurrentLookup::Current(build.clone()),
+                    &version_for(&launcher),
+                    Some(client),
+                    false
+                ),
+                Replacement::KeepCurrent
+            );
+        }
+        // A daemon of another build is still replaced.
+        assert_eq!(
+            decide_replacement(
+                &CurrentLookup::Current(build.clone()),
+                &version_for(&other),
+                Some(&launcher),
+                false
+            ),
+            Replacement::Replace
+        );
+        // The real launcher needs no rewrite, and its directory stays on PATH.
+        assert_eq!(
+            build.daemon_spawn(&[launcher.clone().into_os_string()], &[]),
+            None
+        );
+        let bin = launcher.parent().unwrap().as_os_str();
+        assert_eq!(build.scrub_path(bin), bin);
+        assert!(build.is_runtime_root(launcher.parent().unwrap().parent().unwrap()));
+        assert!(!build.is_runtime_root(dir.path()));
+    }
+
+    /// Only the launcher's own directory counts: a build elsewhere in the
+    /// prefix the link leads into is another build.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_launcher_does_not_claim_its_whole_prefix() {
+        let (_dir, linking, launcher) = linked_build();
+        let build = CurrentBuild::from_root(&linking).unwrap();
+        let elsewhere = launcher.parent().unwrap().parent().unwrap().join("lib/old");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let old = elsewhere.join(AH_EXECUTABLE);
+        std::fs::write(&old, b"").unwrap();
+        assert!(build.contains(&launcher));
+        assert!(!build.contains(&old));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_launcher_package_is_the_sibling_a_root_links_to_and_never_a_prefix() {
+        let (dir, linking, launcher) = linked_build();
+        let package = launcher.parent().unwrap().parent().unwrap();
+        assert_eq!(launcher_package(&linking), package);
+        assert_eq!(launcher_package(package), package, "its own launcher");
+        assert!(same_launcher(&linking, package));
+        // A root elsewhere that links into the package: not a sibling.
+        let outside = dir.path().join("opt").join("ah");
+        std::fs::create_dir_all(outside.join("bin")).unwrap();
+        std::os::unix::fs::symlink(&launcher, outside.join("bin").join(AH_EXECUTABLE)).unwrap();
+        assert_eq!(launcher_package(&outside), outside);
+        // No launcher at all.
+        assert_eq!(launcher_package(dir.path()), dir.path());
+        assert!(!same_launcher(dir.path(), dir.path()));
     }
 
     #[test]
