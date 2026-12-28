@@ -27,8 +27,11 @@ fn main() {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
     let object = out.join(OBJECT);
     // The target's C compiler, as the `cc` crate resolves it (CC, the target
-    // triple's compiler, cross toolchains).
-    let compiler = cc::Build::new().cargo_metadata(false).opt_level(2).debug(false).get_compiler();
+    // triple's compiler, cross toolchains). Cargo metadata stays on: it is how
+    // the `cc` crate prints `rerun-if-env-changed` for each variable it reads
+    // (CC, CFLAGS and their per-target forms), so changing the compiler reruns
+    // this script. `get_compiler` links nothing, so it prints no link lines.
+    let compiler = cc::Build::new().opt_level(2).debug(false).get_compiler();
     let mut command: Command = compiler.to_command();
     // The object uses no C library (its system calls are raw, see the
     // source), so it links with every toolchain the crate is built with and

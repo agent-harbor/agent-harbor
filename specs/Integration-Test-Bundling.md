@@ -102,15 +102,14 @@ built: it declares test files that include `llm-api-proxy`'s test helpers,
 which use `crate::` paths (see "Test helpers' macros stay in textual
 scope").
 
-In `ah-cli`, touching any test file also re-ran the crate's build script
-and rebuilt its library and binaries, about 160 s of the 200 s wall time,
-bundled or not: `crates/ah-cli/build.rs` prints no `cargo:rerun-if-changed`,
-so Cargo reruns it when any file of the package changes
-(<https://doc.rust-lang.org/cargo/reference/build-scripts.html#rerun-if-changed>).
-`ah-tui`, `ah-local-db`, `ah-command-trace-e2e-tests`,
-`ah-notification-routing`, `ah-key-custody`, `ah-vault` and `ah-l10n-tests`
-have the same gap. It costs more in that loop than bundling saves or
-adds, and is fixed separately.
+The `ah-cli` edit loop was measured while touching any test file also re-ran
+the crate's build script and rebuilt its library and binaries, about 160 s of
+the 200 s wall time, bundled or not. Cargo does that for a build script that
+prints no `cargo:rerun-if-changed` or `cargo:rerun-if-env-changed`
+(<https://doc.rust-lang.org/cargo/reference/build-scripts.html#rerun-if-changed>),
+which costs more in that loop than bundling saves or adds. Every workspace
+build script declares its inputs; `scripts/check_build_script_rerun.py`
+checks that a directive is present.
 
 ## Requirements
 

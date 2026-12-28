@@ -527,6 +527,23 @@ repos:
         files: ^(?:\.pre-commit-config\.yaml|Justfile|scripts/(?:check|test_check)_rust_gates_locked\.py|scripts/hooks/.*\.py)$
         pass_filenames: false
 
+      - id: verify-build-script-rerun
+        name: verify every build script declares its inputs to Cargo
+        # A build script that prints no rerun-if-changed/rerun-if-env-changed
+        # directive is rerun on every change to any file in its package, which
+        # rebuilds the package and its dependents: editing one ah-cli
+        # integration test recompiled the whole ah-cli library and binaries
+        # (https://doc.rust-lang.org/cargo/reference/build-scripts.html#change-detection).
+        # The checker reads the build scripts `cargo metadata --no-deps` lists
+        # and checks only that a directive is present (its docstring lists
+        # what that misses and what it can false-flag).
+        entry: >-
+          bash -c 'python3 -m unittest scripts/test_check_build_script_rerun.py &&
+          exec python3 scripts/check_build_script_rerun.py'
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|(?:.*/)?build\.rs|(?:.*/)?Cargo\.toml|crates/ah-db-migrations/src/build_script\.rs|scripts/(?:check|test_check)_build_script_rerun\.py)$
+        pass_filenames: false
+
       - id: verify-test-recipes-use-runner
         name: verify Justfile test recipes run through run-test-suite.sh
         # A bare `cargo nextest run` in a recipe is refused by the nextest

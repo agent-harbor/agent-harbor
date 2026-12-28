@@ -3,6 +3,12 @@
 
 #[allow(clippy::print_stdout, clippy::disallowed_methods)]
 fn main() {
+    // The only input is `TARGET`, which Cargo sets and tracks itself. Without
+    // a `rerun-if-*` directive Cargo would rerun this script, and rebuild the
+    // crate, whenever any file in the package changes
+    // (<https://doc.rust-lang.org/cargo/reference/build-scripts.html#rerun-if-changed>).
+    println!("cargo:rerun-if-changed=build.rs");
+
     // FSEventStream* symbols live in CoreServices, so ensure we link against it.
     // This is only needed on macOS.
     if std::env::var("TARGET").unwrap().contains("apple") {

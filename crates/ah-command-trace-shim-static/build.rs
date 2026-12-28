@@ -6,6 +6,11 @@
 #![allow(clippy::disallowed_methods)]
 
 fn main() {
+    // Every input is a `CARGO_CFG_*`/`CARGO_FEATURE_*` variable, which Cargo
+    // tracks itself. Without a `rerun-if-*` directive Cargo would rerun this
+    // script, and rebuild the crate, whenever any file in the package changes
+    // (<https://doc.rust-lang.org/cargo/reference/build-scripts.html#rerun-if-changed>).
+    println!("cargo:rerun-if-changed=build.rs");
     let is_linux = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() == "linux";
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let is_supported_arch = arch == "x86_64" || arch == "aarch64";

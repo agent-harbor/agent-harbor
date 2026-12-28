@@ -936,7 +936,7 @@ refresh-cargo-locks *args:
     python3 "{{root-dir}}/scripts/refresh-cargo-locks.py" {{args}}
 
 # Check Rust code for compilation errors (both workspaces)
-check: check-workspace-dep-alignment check-cargo-lock check-snapshot-daemon-units check-darwin-user-activation
+check: check-workspace-dep-alignment check-build-script-rerun check-cargo-lock check-snapshot-daemon-units check-darwin-user-activation
     #!/usr/bin/env bash
     set -uo pipefail
     status=0
@@ -960,6 +960,15 @@ check: check-workspace-dep-alignment check-cargo-lock check-snapshot-daemon-unit
 # Assert boundary-crossing deps resolve identically in both Cargo workspaces
 check-workspace-dep-alignment:
     python3 "{{root-dir}}/scripts/check-workspace-dep-alignment.py"
+
+# A build script that prints no `rerun-if-changed`/`rerun-if-env-changed` is
+# rerun on every change to any file in its package, which rebuilds the package
+# (editing one test under `tests/` recompiled all of ah-cli).
+# Presence-only: see the script's docstring. Runs `cargo metadata --no-deps` only.
+
+# Check that every workspace build script declares its inputs to Cargo
+check-build-script-rerun:
+    python3 "{{root-dir}}/scripts/check_build_script_rerun.py"
 
 # Judge a `repro build --measure=trace --write-report=<file>` report for the
 # cache-substitution CI check: pass iff no build action executed, else name

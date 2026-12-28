@@ -5,7 +5,8 @@
   :status: open
   :recorded: 2026-10-23
   :observed_in: agent-harbor @ account-limits (AL2c implementation, merged with origin/agents de9d1f84a3); reported while writing the AL2c launch test, see Evidence
-  :area: crates/ah-cli/src/agent_launchers.rs (request_capture_notification_socket); crates/ah-cli/src/agent/start.rs (the Linux local sandbox arm's mounts)
+  :area: crates/ah-cli/src/agent_launchers.rs (request_capture_notification_socket); crates/ah-cli/src/agent/start.rs (the Linux local sandbox arm's mounts); crates/sandbox-fs and crates/sandbox-core (static mode)
+  :updated: 2026-12-28 (static mode with a TMPDIR below the home directory; whether the nix-shell case still happens)
   :END:
 
 * Observed
@@ -20,6 +21,51 @@
   because that directory reaches the sandbox read-only, and the wrapper exits.
   With =TMPDIR=/tmp= the same launch succeeds (the sandbox's private =/tmp= is
   writable).
+
+** Static mode with a TMPDIR below the home directory (added 2026-12-28)
+
+   The same cause has a second form. In static mode
+   (=--mode static=) a capture-wrapped sandboxed launch on a host whose
+   =TMPDIR= lies below the home directory (for example =~/.cache/tmp=, set
+   where =/tmp= is a small tmpfs) gives the wrapper a notification socket it
+   cannot bind:
+
+   - =request_capture_notification_socket= (=crates/ah-cli/src/agent_launchers.rs:905-917=
+     on agents =e35ab78a45=) names the socket =std::env::temp_dir()/ahrc-<pid>-<session>.sock=.
+     It runs in the launcher, outside the sandbox, while the wrapper's
+     command line is built (=request_capture_notification_endpoint=, :2617-2648,
+     called at :2848). The check at :2643 (=capture_dir_is_writable=) looks
+     at that folder on the host, where it is writable.
+   - Static mode seals the host tree read-only and hides =/home= by default
+     (=FilesystemConfig::default=, =crates/sandbox-fs/src/lib.rs:99=; the
+     blacklist applies only in static mode, :563-571). Inside the sandbox
+     the folder is therefore hidden or read-only, and the wrapper's
+     =NotificationSocketServer::bind= (=crates/llm-api-proxy/src/notification_socket.rs:1396-1411=)
+     can neither make it nor bind in it.
+   - The sandbox corrects only a =TMPDIR= below =/tmp=, and only the
+     workload's variable (=crates/sandbox-core/src/process/fs_policy.rs:462-469=:
+     a =TMPDIR= below =/tmp= that does not exist after the private =/tmp= is
+     mounted becomes =/tmp=). A folder below the home directory is left as it
+     is, and the socket path already on the wrapper's command line is never
+     changed.
+
+   With =TMPDIR= unset or =/tmp= the socket lies in the sandbox's private,
+   writable =/tmp=.
+
+   Who is affected: a host where =TMPDIR= is set below the home directory,
+   for example because its =/tmp= is a small tmpfs, and anyone who sets it so
+   themselves. Of nine Linux hosts measured, one sets it so; on the other
+   eight =TMPDIR= is unset.
+
+** Whether the nix-shell case still happens (read, not run; 2026-12-28)
+
+   Probably no longer, in either posture. A nix-shell =TMPDIR=
+   (=/tmp/nix-shell.<random>=) is below =/tmp=: inside the sandbox it lies
+   in the private =/tmp=, which is writable, and the wrapper makes a missing
+   parent folder before it binds (=notification_socket.rs:1403-1407=). The
+   variable reset at =fs_policy.rs:462-469= does not decide it, because the
+   socket path is fixed on the host. This was read from the code on agents
+   =e35ab78a45=, not run; the AL2c test still sets =TMPDIR=/tmp=.
 
 * Expected
 
@@ -42,8 +88,34 @@
   failing configuration. Reproduce by removing the test's =TMPDIR= override
   and running it inside =scripts/nix-env.sh=.
 
+  2026-12-28: one real start with the installed =ah 0.6.28-dev= was tried
+  to show the static-mode case, and could not show it:
+
+  #+begin_example
+  TMPDIR=$HOME/.cache/tmp AH_REQUEST_CAPTURE=required \
+    ah agent start --agent acp --acp-agent-cmd "sh -c 'sleep 3'" \
+      --sandbox --mode static --working-copy in-place --non-interactive --prompt probe
+  #+end_example
+
+  It ended before the wrapper ran, with the same lines as the control with
+  =TMPDIR=/tmp=:
+
+  #+begin_example
+  Error: opening log lock $HOME/.local/share/agent-harbor/agent-harbor.log.lock
+  Caused by:
+      Read-only file system (os error 30)
+  Error: Failed to execute agent in sandbox
+  #+end_example
+
+  On that host =acp= is also listed in =llm-proxy.direct-agents=, so the
+  launch would not have been capture-wrapped. Showing the case takes a
+  capture-wrapped agent, which needs a model account, or a test such as the
+  AL2c one, run with =--mode static= and without its =TMPDIR= override.
+
 * Related
 
   - =issues/2026-10-04-the-recorders-notification-socket-does-not-survive-the-sandbox.org=
     (the same socket, unreachable from inside the sandbox).
   - =milestones/2026-10-21-Account-Limits-Dashboard.milestones.org= AL2c.
+  - =issues/2026-12-24-the-hourly-sqlite-snapshot-fails-because-its-sandbox-cannot-write-the-log-lock.org=
+    (the same read-only log lock, in another sandbox).

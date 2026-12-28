@@ -15,6 +15,11 @@
 //! build-time git work.
 
 fn main() {
+    // Every input is a `CARGO_CFG_*`/`CARGO_FEATURE_*` variable, which Cargo
+    // tracks itself. Without a `rerun-if-*` directive Cargo would rerun this
+    // script, and rebuild the crate, whenever any file in the package changes
+    // (<https://doc.rust-lang.org/cargo/reference/build-scripts.html#rerun-if-changed>).
+    println!("cargo:rerun-if-changed=build.rs");
     // Windows default stack size is 1 MB which causes stack overflows in deeply
     // nested async code paths (access-point, ACP bridge, etc.). Increase to 8 MB
     // to match the typical Linux default.
