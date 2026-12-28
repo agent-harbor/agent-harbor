@@ -974,7 +974,7 @@ async fn a_turn_after_the_stickiness_window_lands_in_a_new_fork() {
 
     // Negative control: inside the new fork's window, but the journal moved
     // on, so the router does not keep it.
-    write_entry(workspace.path(), "moved-while-talking");
+    let moved = write_entry(workspace.path(), "moved-while-talking");
     server.post(&id, "One more?").await;
     gate.add_permits(1);
     server.answer(&id, 8).await;
@@ -997,7 +997,17 @@ async fn a_turn_after_the_stickiness_window_lands_in_a_new_fork() {
         "kept within the window, new after it, new when the journal moved"
     );
     assert!(s1 != s2 && s2 != s3 && s1 != s3, "{decisions:?}");
-    assert_eq!(host.spawned().len(), 3, "{:?}", host.given());
+    let spawned = host.spawned();
+    assert_eq!(spawned.len(), 3, "{:?}", host.given());
+    // Each fresh fork's kick-off names the conversation (FM-AREQ47), and the
+    // fork the moved journal forced is seeded from the latest journal.
+    for (session, kickoff, _) in &spawned[1..] {
+        assert!(
+            kickoff.contains(&format!("Conversation: {id}")),
+            "{session}: {kickoff}"
+        );
+    }
+    assert!(spawned[2].2.contains(&moved), "{:?}", spawned[2].2);
     // One continuous conversation: its turns in order, each Manager turn
     // naming the session its decision named.
     let turns: Vec<&serde_json::Value> =
