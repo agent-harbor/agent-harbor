@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-19
   :observed_in: agent-harbor @ 45c09250b6a (origin/agents); release v0.6.17 (run 42434308640)
   :area: =specs/Packaging.md= § "Distribution Formats", "2. Lightweight Packages via nfpm"; the matching comments in =.github/workflows/release.yml= (build-linux) and =Justfile= ("Linux Package Bundling")
@@ -37,3 +37,18 @@
 
   - BPP-M2n (the Nix-bundler size correction, approved 2026-11-18 by Zahary
     Karadjov).
+
+* Resolution
+
+  The spec part was resolved by 98d4b98b8e0 (BPP-M2p's spec change). In
+  =specs/Packaging.md= § "Distribution Formats" the section is now "2. Native
+  Packages via nfpm", with no size in its heading, and it gives each
+  package's =.deb= size as of a named release (v0.6.17), as Expected
+  proposes. =docs/Migration-Guide-Lightweight-Packages.md= says the earlier
+  "15-20 MB" figure was never true of the full set (c8e52f68ce3).
+
+  The comments this issue names no longer give a size; they point to that
+  spec section instead: the Justfile's "Linux Package Bundling" header, and
+  the =build-linux= header and the "Lightweight packages" step comment in
+  =.github/workflows/release.yml=. BPP-M2p changed both, together with this
+  resolution.
