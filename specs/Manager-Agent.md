@@ -3286,6 +3286,35 @@ which is the `manager-event-forking-ttl = 0` case. With a TTL above zero:
 - **The journal duty is per event.** Each event's prompt repeats the duty to
   record the event's outcome in the journal before ending the turn (FM-AREQ26),
   so a fork retired after any event, or lost, leaves nothing only in its history.
+- **The exit contract: Gate-Then-Nudge, for what no commit records** (FM4,
+  approved by policy, 2026-12-27; under Shared Design Principle 14,
+  _Single Contract Ownership, Pragmatic Spec–Implementation Co-Evolution, and
+  Familiar Conventions_, of `metacraft-dev-guidelines/policies/design-principles.md`,
+  with the operator's journal rulings of 2026-12-20 and 2026-12-21: no journal
+  entry for what a commit records, and distillation amends specs rather than
+  writing entries). A commit already reaches every later fork as a delta in its
+  baseline, so the contract covers only the state changes no commit records. It enforces
+  that part of the wider journal duty in
+  [Manager-Agent-Invocations.md](Manager-Agent-Invocations.md), which is unchanged:
+  - **Which changes count.** An inbox answer or an approval made with the
+    fork's token (FM-AREQ54; the token names the fork's session), and a worker
+    session the fork starts (its parent is the fork). A fork that made none of
+    them, such as a read-only status query, or that only committed, ends its
+    turn with no check.
+  - **The gate.** When such a fork ends its turn, the server looks for a
+    lint-valid journal entry that names this fork: `session:<fork session id>`
+    and `event:<event id>` in its `:REFS:`. An entry another fork wrote, even
+    in the same second under the same slug, does not pass, and two forks never
+    share a journal path: when the timestamp and slug collide, the path carries
+    the event id.
+  - **The nudge.** A fork that fails the gate gets a follow-up turn telling it
+    to write that entry, up to a retry budget of two nudges. A nudge that finds
+    the entry already written writes nothing.
+  - **The substrate entry.** When the budget is spent, the server writes the
+    entry itself from what it recorded (the item answered or approved, the
+    worker started), with `provenance:substrate` beside the fork's session and
+    event in `:REFS:`. The journal schema is unchanged: `:REFS:` already takes
+    any comma-separated coordinates.
 - **What the knobs trade.** A longer-lived fork pays no seed read per event and
   keeps what it read for the previous event; it risks acting on its own memory
   instead of the journal and grows its context. The comparison is measured as
