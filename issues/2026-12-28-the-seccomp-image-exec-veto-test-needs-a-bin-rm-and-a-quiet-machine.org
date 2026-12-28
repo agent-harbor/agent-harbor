@@ -1,0 +1,104 @@
+#+TITLE: The seccomp image test's exec-veto case needs a /bin/rm, and its cases a quiet machine
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: a tree based on agents, Linux, debug build, =cargo nextest run -p ah-command-trace-shim --test seccomp_sandboxed_image --test exec_check=; on NixOS, and on a distribution that has =/bin/rm=
+  :area: crates/ah-command-trace-shim/tests/seccomp_sandboxed_image.rs (exec_removal, a_filter_never_lifts_the_exec_veto, CASE_LIMIT)
+  :END:
+
+* Observed
+
+  1. On NixOS, =a_filter_never_lifts_the_exec_veto= fails at the allowed
+     removal:
+
+     #+begin_example
+     assertion `left == right` failed: an allowed removal must run
+       left: 0
+      right: 1
+     #+end_example
+
+     The case's stderr holds =exec-errno=2= (=ENOENT=). The same tree on a
+     distribution that has =/bin/rm= passes 11 of 11 (=exec_check= and
+     =seccomp_sandboxed_image=).
+
+  2. On a very busy machine (load above four times its cores), two other
+     cases of the same file failed at =CASE_LIMIT= ("did not finish in
+     30s").
+
+* Cause (checked against agents @ 5002b7c6f4)
+
+  1. =exec_removal= runs =execve("/bin/rm", …)=. The safety harness puts
+     its =rm= stub in two places:
+     - first on the sandboxed =PATH=;
+     - bound read-only over each absolute path that exists
+       (=tests/safety-harness/src/stubs.rs=: =absolute_command_paths= skips
+       a path whose =symlink_metadata= fails, and the binds are made only
+       for the paths it returns).
+
+     NixOS has no =/bin/rm= (its =/bin= holds only =sh=), so nothing is
+     bound there. The veto still refuses the four denied cases before any
+     exec, so those pass. The allowed removal is passed by the veto and then
+     fails with =ENOENT=. With that assertion out of the way, the later
+     "no verdict, no removal" checks would pass for the same reason, without
+     proving anything; their control ("the control removal must reach its
+     stub") would fail as the allowed removal does.
+
+  2. =CASE_LIMIT= is a fixed 30 s of wall time, used in three roles:
+     - as each case's deadline (=run_as=, =run_removal=);
+     - as the bound on a =ReportsEnd= timestamp's age;
+     - as the bound on the run of the helper without a recorder.
+
+     On a loaded machine, a case that is only slow fails the same way as
+     one that hangs.
+
+* Expected
+
+  - The test runs where the harness runs, whatever the distribution keeps
+    in =/bin=. The spec's layer 4 asks scenario cases to use an absolute
+    path so that the veto is proven not to depend on =PATH=
+    (=specs/Agent-Safety-Prompts.md= § Testing, item 4). It does not ask for
+    a particular path.
+  - A time limit catches a case that is stuck, not one that is slow
+    (=specs/Agent-Safety-Prompts.md= § Testing, item 7, bounds each case by
+    a wall-clock limit to reap it, not to measure it).
+
+* Proposed fix (not implemented)
+
+  1. **Exec the stub by an absolute path the harness always provides.**
+     - Pass =harness.stub_dir().join("rm")= to the image in an environment
+       variable beside =AH_TEST_SECCOMP_IMAGE_TARGET=, and have
+       =exec_removal= run =execve= on that path.
+     - The veto classifies an exec by its image's base name
+       (=ah_command_trace_proto::exec_veto::classify=), so =<stubs>/rm= is
+       judged as =rm= exactly as =/bin/rm= is. The case still uses an
+       absolute path and still never consults =PATH=.
+     - Have the image check that the variable names an existing file first,
+       and fail with its own exit code if not. A missing stub is then
+       reported as such, not as a removal that did not run.
+     - Keep one case through =/bin/rm= where it exists. It shows the bound
+       stub is reached by the system path too.
+  2. **Make the deadline a hang guard that does not measure the load.**
+     - Fail a case only when its process has neither ended nor used any CPU
+       over a quiet window (for example 10 s, read from
+       =/proc/<pid>/stat= =utime= + =stime=). Keep a generous outer ceiling
+       for a process that spins without end.
+     - A process waiting for a CPU on a busy machine keeps its case alive; a
+       stuck one is still killed and reported.
+     - Replace the =ReportsEnd= age bound with the case's own interval: the
+       timestamp must lie between a clock reading taken before the spawn and
+       one taken after the wait. This is stricter than 30 s, and does not
+       depend on the load.
+     - Run the helper without a recorder (=.status()=, then
+       =started.elapsed() < CASE_LIMIT=) under the same guard.
+  3. **Check the fix both ways.**
+     - It passes on NixOS and on a distribution with =/bin/rm=.
+     - With =exec_removal='s path pointed back at =/bin/rm=, it fails on
+       NixOS with the missing-stub exit code, not the assertion.
+
+* Related
+
+  - crates/ah-command-trace-shim/tests/exec_check.rs runs its allowed cases
+    through =PATH=, so it is not affected; its =/bin/rm -rf /= cases are
+    refused before any exec.
