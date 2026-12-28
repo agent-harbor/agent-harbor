@@ -574,6 +574,17 @@ The prompt must contain:
   prompt. Why: in the voice prototypes' studies, no talker prompt, decoding setting or
   constrained-answer form met the contract reliably, with either kind of talker. _Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
 
+  **How the engine checks it.** Before a sentence is spoken, a deterministic check holds it back
+  when it states a literal figure, name or date that is in neither the brief, the rest of the
+  prompt nor a finding. The check takes milliseconds. It does not catch a paraphrased claim yet,
+  such as an invented cause or consequence: over 573 recorded sentences from both kinds of talker
+  it held back nothing wrongly, and caught 1 of 10 invented claims. A speech-to-speech talker's
+  text arrives after its audio, so the check cannot run before that talker speaks. The next step,
+  aimed at the paraphrased claims, is to measure routing before the reply: when the brief does not
+  cover the question, the engine itself says "Let me check". Its added time and its accuracy are
+  measured first, and adopting it is a decision of its own.
+  _Approved 2026-12-27 by the principles council (spoken facts check)._
+
   The tests check what the responder states, not whether it mentions the brief.
   _(A finding standing in place of the brief's fact it contradicts: Proposed.)_
 
