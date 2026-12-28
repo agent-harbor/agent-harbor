@@ -586,6 +586,7 @@ pub struct Delivery {
     pub attempts: u32,
     pub last_attempt_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
+    pub outcome_unknown: bool, // interrupted send (☐ not built)
     pub external_ref: Option<String>, // sink-specific receipt (Slack ts, MQTT mid)
     pub delivered_at: Option<DateTime<Utc>>,
     pub responded_at: Option<DateTime<Utc>>,
@@ -603,6 +604,19 @@ pub enum DeliveryState {
     Expired,
 }
 ```
+
+**After a restart.** At startup the router sends every `Pending` delivery. A `Delivering` one was
+interrupted while it was being sent, and nobody knows whether it arrived:
+
+- A sink that takes an idempotency key gets it again under the same key.
+- The WebUI inbox sends nothing outside Agent Harbor, so its delivery is completed (a detail
+  added here).
+- On any other sink the delivery is recorded `Failed` with `outcome_unknown`, and it is not sent
+  again. The notification's failover goes on, as after any failed delivery.
+
+No built-in sink takes such a key today. This is the rule that
+[Communication-Channels.md § Delivery survives a restart](Communication-Channels.md#delivery-survives-a-restart)
+has for feedback requests. _Design choice, 2026-12-27._ ☐ Not yet built.
 
 ### Retraction semantics
 
@@ -1364,6 +1378,7 @@ CREATE TABLE notification_deliveries (
     attempts            INTEGER NOT NULL DEFAULT 0,
     last_attempt_at     TEXT,
     last_error          TEXT,
+    outcome_unknown     INTEGER NOT NULL DEFAULT 0, -- interrupted send (☐ not built)
     external_ref        TEXT,
     delivered_at        TEXT,
     responded_at        TEXT,
@@ -1771,7 +1786,8 @@ prove.
     agent's `approval_routing` rules, not the operator's user-scope
     rules.
 13. Notifications persist across server restart; pending Deliveries
-    resume their state machine on startup.
+    are sent on startup, and an interrupted one follows "After a restart"
+    (§ Per-Delivery states).
 14. A custom-registered third-party Sink appears in `GET
 /api/v1/notification-sinks` and is selectable in the WebUI route
     form without code changes.
