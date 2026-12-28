@@ -751,15 +751,16 @@ reported as a success, and never only as a transport error the client must inter
 - **Refused:** `200 { "accepted": false, "reason": "<code>", "message": "<one sentence for a
 person>", "request": "<requestId>" }`. Reason codes:
 
-  | `reason`                | When                                                                                                                                                  |
-  | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-  | `question_not_held`     | `{requestId}` is not the session's open question: already answered (by the Manager, from the terminal, or before), withdrawn, unknown.                |
-  | `session_closed`        | The session has ended (completed, failed, cancelled) and its question can no longer be answered.                                                      |
-  | `no_recorder`           | A native question, but the session has no live recorder connection, or its recorder runs no question pipe.                                            |
-  | `answer_not_recognized` | The answer chooses none of the question's options (an unknown option id, a gate answer that maps to no option), or the option is no longer on screen. |
-  | `answer_not_confirmed`  | The keystrokes were driven but the screen did not show the answer before the confirm deadline; the question is open again.                            |
-  | `recorder_timeout`      | The recorder reported neither a resume nor a refusal within 15 s.                                                                                     |
-  | `session_unreachable`   | A feedback-path answer that the task-scoped route reports as a transport failure (no reachable transport, refused frame, `uncertain`).                |
+  | `reason`                | When                                                                                                                                                                                                                                                              |
+  | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | `question_not_held`     | `{requestId}` is not the session's open question: already answered (by the Manager, from the terminal, or before), withdrawn, unknown.                                                                                                                            |
+  | `session_closed`        | The session has ended (completed, failed, cancelled) and its question can no longer be answered.                                                                                                                                                                  |
+  | `no_recorder`           | A native question, but the session has no live recorder connection, or its recorder runs no question pipe.                                                                                                                                                        |
+  | `answer_not_recognized` | The answer chooses none of the question's options (an unknown option id, a gate answer that maps to no option), or the option is no longer on screen.                                                                                                             |
+  | `needs_a_human_choice`  | A `confirm` answer to a permission gate that offers no option it may choose: an approval chooses only `allow_once` (never `allow_always`, rule 3), a refusal `reject_once` or `reject_always`. Nothing is typed and the gate stays held until an option is named. |
+  | `answer_not_confirmed`  | The keystrokes were driven but the screen did not show the answer before the confirm deadline; the question is open again.                                                                                                                                        |
+  | `recorder_timeout`      | The recorder reported neither a resume nor a refusal within 15 s.                                                                                                                                                                                                 |
+  | `session_unreachable`   | A feedback-path answer that the task-scoped route reports as a transport failure (no reachable transport, refused frame, `uncertain`).                                                                                                                            |
 
   The feedback path maps the task-scoped route's refusals onto these: its `409 Conflict` is
   `question_not_held`, its `400` for an answer it rejects is `answer_not_recognized`, its

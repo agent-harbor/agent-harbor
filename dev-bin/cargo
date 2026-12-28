@@ -17,7 +17,15 @@
 # `cargo fmt`, ...) follow PATH instead of preferring `$CARGO_HOME/bin`; see
 # "Make cargo's external-subcommand lookup follow PATH" below.
 
-# Find the real cargo by searching PATH with ourselves removed.
+# Find the real cargo by searching PATH with ourselves removed, and with
+# reprobuild's cargo shim (`<reprobuild>/libexec/repro-cargo-shim/cargo`)
+# removed too: the shim execs the next `cargo` on PATH, so with its directory
+# both before and after `dev-bin` (a dev shell entered from a shell that
+# already had it) the shim found this wrapper, this wrapper found the shim,
+# and the two exec'd each other forever. When the shim is first on PATH it
+# has already run before this wrapper; when it is only after it, its command
+# trace misses cargo, which is what a PATH without it would do.
+# scripts/test_cargo_subcommand_resolution.py (CargoShimLoopTests).
 real_cargo() {
   local self_dir
   self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -28,6 +36,7 @@ real_cargo() {
     # (`dev-bin/cargo`) yields `D:/.../dev-bin` while PATH says
     # `/d/.../dev-bin`, and a string compare picked this wrapper as the
     # "real" cargo.
+    [[ "${dir%/}" == */repro-cargo-shim ]] && continue
     if ! [[ "$dir" -ef "$self_dir" ]] && [[ -x "$dir/cargo" ]]; then
       echo "$dir/cargo"
       return

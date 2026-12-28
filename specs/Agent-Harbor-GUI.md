@@ -770,8 +770,11 @@ daemon (the app still talks to nothing else):
 4. **Notifications.** An inbox item that waits for the operator's input
    (`blocked_question`, `permission_gate`, `login_request` or `ended_turn`;
    not `async_feedback`), local or from the hub, raises one OS notification
-   from the app, once per item (its `id` with its server);
-   clicking it opens the item's session in the app. This is the
+   from the app, once per item (its `id` with its server). A `login_expired`
+   item raises it once its `rotation.outcome` is `login_requested` or
+   `needs_operator`, not while it is `rotating`: until then nobody is needed
+   (☐ decided 2026-12-27 by the principles council; not implemented yet).
+   Clicking a notification opens the item's session in the app. This is the
    "needs input" notification of Self-Hosted-Fleet §3.8 (its M16).
 
 The hub's credential and address never reach the renderer, as for M15's

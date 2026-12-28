@@ -1205,8 +1205,8 @@ The details below were settled in implementing these requirements (M4 P3,
   the runner exits; one whose last report never reached a daemon stays, as
   evidence only (next paragraph). _Amendments (M4 P3 review, 2026-11-25): the
   encoded name, the single-report case and the undelivered spool._
-  **What the spool is for.** _Operator decision 2026-12-09; this text is
-  pending the operator's review of this edit._ The spool covers only the
+  **What the spool is for.** _Operator decision 2026-12-09; this text
+  approved by the operator on 2026-12-09._ The spool covers only the
   daemon's absences while the runner is alive: a runner that is still running
   when a daemon comes back delivers its kept report through Replay. It is not
   the path by which the end record of a runner that has exited reaches the
@@ -3091,6 +3091,143 @@ A hot upgrade replaces neither runner nor agent: sessions on older agent
 executables become upgrade-pending and move, by policy, at a safe
 checkpoint, and a runner on an older build is replaced only when its agent
 restarts anyway ([Live-Upgrades.md](Live-Upgrades.md#agent-upgrades)).
+
+### 9.3 Fault tolerance of local sessions
+
+_Operator decision 2026-12-26._ These five requirements apply Shared
+Principle 12 of the organisation's design principles ("High Availability,
+Layered Redundancy, and Distributed Systems Defense in Depth") to supervised
+and unsupervised local sessions alike. Where another section already says
+more for a case, it stands; these say what holds in every case.
+
+### SS-20: Local sessions and shared branches outlive the failure of an auxiliary service
+
+The failure, restart or absence of an auxiliary service degrades only that
+service's capability. The auxiliary services are: sign-in (an expired hub
+credential, or a hub that cannot be reached), the
+web UI and every other viewer, the recording sidecars (the daemon's AHR
+aggregator, its upload to the hub, and the follower sockets), and the LLM API
+proxy. None of their failures:
+
+- stops, pauses, fences or fails a running local session, or ends its turn;
+- closes the session's obligation or records it `stopped` or `interrupted`;
+- removes or resets the session's branch, worktree or workspace, or a
+  shared branch.
+
+A revoked credential is not covered by this requirement: what it does to a
+running session follows the rules for revocation.
+
+The session's observed state names the degraded capability while it lasts
+(§10), and the capability is restored out of band: the service restarts or
+reconnects, and what it missed is replayed from durable cursors where the
+service keeps one. An agent request that fails because the LLM API proxy is
+down fails as that request; the session goes on, and the proxy is restarted
+for the session's later requests.
+_Rationale:_ these services exist to observe, share or speed up a session,
+never to own it, so a fault in one must not cost the work it observes.
+_Observed by:_ a running native session on a shared branch, with each of
+the four services made to fail in turn (credential expired, web UI process
+killed, aggregator and uploader killed, proxy killed), stays `live` with the
+same execution identity and workspace, the shared branch stays, and the
+failed capability returns after its service restarts.
+
+### SS-21: A timeout warns before it ends a command or a turn
+
+Every time limit Agent Harbor applies that ends a running command (a
+terminal command an ACP agent started, or a tool or helper process Agent
+Harbor runs for the session) or ends an agent's turn warns before it acts,
+so that the agent and the session's Extensions can make a checkpoint before
+the end. The warning:
+
+- is given once the limit is near: at the later of one minute before the
+  limit and half of the limit after its start;
+- is a session event, shown to the person on every surface that shows the
+  session, given to the agent where its integration accepts a system
+  message, and delivered as a lifecycle hook to the session's Extensions
+  (their `[[hooks]]` entries, [Extensions.md](Extensions.md));
+- names what will be ended, when, and the action that extends or cancels
+  the limit where one exists.
+
+A limit whose end is recorded without a warning given before it is a
+defect. Not covered: limits Agent Harbor does not apply (the kernel's OOM
+killer, an agent's own timeouts), and a stop a person asked for.
+_Rationale:_ an end the person and the agent did not see coming loses work
+that a minute's notice could have saved or finished.
+_Observed by:_ a command run under a short limit produces the warning event,
+at the stated time and with its three parts, before the end event, and an
+Extension's hook receives the warning and makes a checkpoint that exists
+before the end.
+
+### SS-22: An upgrade or restart keeps the turn and says what it restored
+
+A planned replacement of the daemon, a runner or an agent never ends a turn
+in progress. The daemon is replaced around running sessions
+([Daemon-Hot-Upgrades.md § Goals](Daemon-Hot-Upgrades.md#goals)); a runner
+or agent is replaced at a safe checkpoint
+([Live-Upgrades.md LU-REQ8](Live-Upgrades.md#lu-req8-a-safe-checkpoint-is-the-end-of-a-turn)),
+and only a person's explicit "upgrade now" stops one mid-turn. A session
+that a replacement cannot carry as it runs is stopped at its next safe
+checkpoint and resumed by the successor, never ended with the process it
+depended on.
+
+After every restore (a session adopted by a successor daemon, a runner or
+agent resumed after an upgrade, an execution relaunched by recovery), the
+session's timeline gets one notice that says what happened: the cause, what
+was restored, and anything that was not (a turn stopped by "upgrade now", a
+command that ended with the old execution). The person sees it on every
+surface that shows the session; the agent gets the restart capture's summary
+([Live-Upgrades.md LU-REQ9](Live-Upgrades.md#lu-req9-every-restart-captures-what-was-running-and-tells-the-agent)).
+_Rationale:_ a replacement the person cannot see leaves them to discover a
+changed session by its symptoms.
+_Observed by:_ a daemon upgrade and an agent upgrade, each with a session in
+a turn: the turn finishes, the session continues, and exactly one notice per
+restore appears in its timeline.
+
+### SS-23: Clean-up after a crash ends only processes proved ours
+
+Every clean-up Agent Harbor runs after a crash or at startup (the fence of
+§4 step 6, the rehydration of §3.4, a daemon's takeover from a predecessor,
+and the reclaiming of leftover runners, helpers, proxies, recorders,
+terminal servers and sandboxes) signals or ends a process only when it is
+proved to be the one recorded:
+
+- by membership in a cgroup (or job object) Agent Harbor created for that
+  session or helper and still holds; or
+- by its recorded pid together with its recorded start time, the boot it
+  started in, and its executable, all re-checked at the moment of the
+  signal.
+
+A pid alone, whether read from a pid file, a lock, a manifest or a process
+listing, is never enough, and neither are a process name or a command line.
+A process group is signalled only while its leader is proved by the second
+rule; once the leader is gone, each remembered member is proved and signalled
+on its own. A process that cannot be proved is reported and left running.
+§11's rule on process termination is this requirement's case for a session's
+own tree.
+_Rationale:_ a recycled pid, or a process of another user's tool, must
+never be ended because it looks like something Agent Harbor left behind.
+_Observed by:_ a recorded pid whose process was replaced by an unrelated one
+with the same pid (in a pid namespace of the test's own) is not signalled
+by any of the clean-ups named above, and the report names it.
+
+### SS-24: Throwing away work that is uncommitted or not pushed needs a person
+
+No automatic path deletes, resets or overwrites a worktree with uncommitted
+changes, a local branch or commit not pushed to any remote, or a workspace
+state that holds either. Work counts as not pushed only while its content is
+on no remote: a commit whose changes reached a remote in another commit (by
+cherry-pick, rebase or squash) counts as pushed. Recovery, clean-up, upgrade, rollback and
+retention keep such work: where §4 step 8 restores a snapshot over a
+workspace, the state it replaces is first kept as a snapshot or branch of
+its own, and the restore records where. Deleting such work, or what was kept
+of it, needs a person's confirmation for that deletion; an agent's
+confirmation is not enough.
+_Rationale:_ work that was not pushed exists nowhere else, so its loss cannot be
+recovered.
+_Observed by:_ a recovery that restores a snapshot over a dirty worktree
+leaves the replaced state retrievable; a clean-up of a session whose
+branch has a commit that was not pushed keeps the branch until a person confirms; and
+a branch whose commit landed on a remote by cherry-pick is not held.
 
 ## 10. Backoff, observability, and operator control
 

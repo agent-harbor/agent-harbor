@@ -318,6 +318,11 @@ can participate in interruption-free daemon upgrades.
 - Avoid a gap for new CLI control, recorder, ACP, and REST connections where
   the operating system supports listener handoff or socket activation.
 - Preserve all session events with no duplicates visible to consumers.
+- End no session and no turn in progress: a session the hand-over cannot
+  carry as it runs is stopped at its next safe checkpoint and resumed by the
+  successor, and every restored session gets the notice of
+  [Agent-Session-Supervision.md SS-22](Agent-Session-Supervision.md#ss-22-an-upgrade-or-restart-keeps-the-turn-and-says-what-it-restored)
+  (operator decision 2026-12-26).
 - Preserve interactive control of running sessions: prompts, PTY input,
   terminal resize, stop signals, and follower attach.
 - Let UI and API clients reconnect after a bounded, explicit drain signal.
@@ -879,7 +884,15 @@ Otherwise the phases are ordered around that step:
    manager, [Live-Upgrades.md § Who starts the runner](Live-Upgrades.md#who-starts-the-runner))
    has the user manager as its parent and survives; carrying either kind
    across a hand-over as the successor's own needs runner adoption by the
-   successor, which is not implemented. _Amendment (Agent Session Supervision
+   successor, which is not implemented.
+   _Requirement (operator decision 2026-12-26)._ A planned hand-over ends no
+   session with its predecessor: it stops a session whose runner is the
+   predecessor's child at the session's next safe checkpoint, and the
+   successor resumes it (goal "End no session and no turn in progress").
+   The force-termination above re-checks the predecessor's boot and
+   executable together with its start time
+   ([Agent-Session-Supervision.md SS-23](Agent-Session-Supervision.md#ss-23-clean-up-after-a-crash-ends-only-processes-proved-ours)).
+   _Amendment (Agent Session Supervision
    M4, 2026-12-03)._ A predecessor
    that released everything but lingers is force-terminated at the same
    deadline in the background. Progress is logged and written to the record every 5 s.

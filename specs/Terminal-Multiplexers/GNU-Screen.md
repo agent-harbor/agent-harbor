@@ -315,7 +315,8 @@ These environment variables affect how Screen starts, where it looks for configu
   - `command -v screen >/dev/null 2>&1` to check for presence.
   - `screen --version` (or `screen -v`) to obtain the version string (e.g., `Screen version 5.0.1 ...`).
 - **Minimum features**:
-  - This integration assumes GNU Screen with support for regions (`split`) and `stuff`, available in widely‑deployed 4.x+ versions.
+  - This integration needs a GNU Screen that has `-Q` and `layout`: it lists and marks windows with them, besides regions (`split`) and `stuff`. `ah health` reports a version without them, and the backend refuses it with a message that names the version found and what it lacks. The `/usr/bin/screen` that macOS ships (4.00.03) lacks them; install a newer one or use another multiplexer.
+    ☐ _Decided 2026-12-27 by the principles council; not implemented yet._
   - Vertical splits (`split -v`) may not be present in very old builds; scripts should be prepared to fall back to horizontal‑only layouts or detect failure.
 
 ## Cross‑Platform Notes

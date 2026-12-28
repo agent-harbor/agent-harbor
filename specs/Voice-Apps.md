@@ -6,7 +6,7 @@ last_updated: 2026-11-27
 
 # Voice Apps
 
-<!-- cspell:words пансион Банско VAD TitaNet earcon BgTTS Nemotron Shieldstral добре започваме играта край часа screenless unpairing Unpairing RSSI OLED Kodi Onkyo ISCP SSAP eiscp Integra SSDP -->
+<!-- cspell:words пансион Банско VAD TitaNet earcon BgTTS Nemotron Shieldstral добре започваме играта край часа screenless unpairing Unpairing RSSI OLED Kodi Onkyo ISCP SSAP eiscp Integra SSDP Dbfs -->
 
 > **Status:** ☐ Planned, not implemented. Approved by ZK: the model, the trigger pipeline, speaker
 > gating, voice endpoints, Extension packaging with a setup prompt, characters and child audiences
@@ -214,6 +214,24 @@ segments it holds, exactly as the endpoint would have.
   time, the pairing flow offers this mode with its privacy cost and leaves the choice to the user.
 
 _VAD-forward mode approved 2026-11-29 by ZK (voice-apps q8)._
+
+_Approved 2026-12-27 by the principles council (q-20261224T134833-f7c9d9):_
+
+- **The segment request.** The endpoint sends each segment as signed requests
+  ([Pairing and signed requests](#pairing-and-signed-requests), step 6) to
+  `POST /api/v1/voice/endpoints/{endpointId}/segments?segment=<n>&chunk=<k>&start=<t>&final=<0|1>`.
+  `segment` numbers the endpoint's segments since it started listening, `chunk` numbers the pieces
+  of one segment from 0, `start` is the RFC 3339 time (milliseconds) of the chunk's first sample,
+  and `final=1` marks the segment's last chunk. Because they sit in the query, the signature covers
+  them. The body is the audio: 16-bit little-endian PCM, 16 kHz, mono. A long segment is sent in
+  chunks of at most 5 s, as it is heard, so the hub's spotter never waits for a segment's end. The
+  hub refuses a chunk that is not the next one of its segment, one over 5 s, and any chunk from an
+  endpoint whose entry is not `listening = "vad-forward"`. It writes the chunks only into the
+  endpoint's ring.
+- **Only over an encrypted link.** An endpoint in this mode sends segments only to a hub it reaches
+  over `https` (or on its own loopback address). Given a plain-`http` hub, it does not listen in this
+  mode, and its heartbeat says so (`cannotListen`). Signed requests prove which endpoint sent the
+  audio but do not hide it, and this mode sends speech that no trigger asked for.
 
 ### The verifier
 
@@ -492,6 +510,41 @@ become dead within the same 90 s, they are raised as **one** item, "likely a pow
 outage", listing them (`correlation_id` `endpoint-outage:<home>`), in place of one item each. The
 registry and the states are this spec's; the route to the operator is Notification Routing's.
 
+**The heartbeat request.** _Approved 2026-12-27 by the principles council (q-20261224T134833-f7c9d9)._ Every endpoint, a phone's
+terminal app and a small board alike, sends its beat as one signed request
+([Pairing and signed requests](#pairing-and-signed-requests), step 6) to
+`POST /api/v1/voice/endpoints/{endpointId}/heartbeat`, signed as that endpoint id. The body names
+what the beat carries:
+
+- `uptimeSecs`;
+- `listening`: `on`; `off`; `playing` while a half-duplex endpoint plays sound of its own and does
+  not listen; or `session` while a voice session (a dictation, a call) holds the microphone, after
+  which the endpoint listens again. A `playing` or `session` beat never counts towards **deaf**;
+- `cannotListen`: why the endpoint is not listening although it should be (a capture device that
+  failed or is missing, a mode it cannot run), or absent;
+- `frames`, the audio frames processed since the last beat, and `levelP50Dbfs` and `levelP95Dbfs`,
+  the median and 95th percentile of their levels (absent when `frames` is 0);
+- `lastSpotterHit`, RFC 3339, or absent. An endpoint in
+  [VAD-forward mode](#endpoints-too-slow-for-a-spotter) leaves it out; the hub records its own
+  spotter's hits for that endpoint instead;
+- where the device has them: `rssiDbm`, `batteryPct`, `temperatureC`, `chargeCapped`, and
+  `charging`, one of `charging`, `held_by_cap` (on its charger, with the charge cap holding the
+  battery: no **not charging**), `full` and `on_battery`;
+- `restarts`, where the endpoint restarts its own audio pipeline (a phone's self-test): how many
+  times it did since the last beat;
+- `powerLog`: the charging states and battery levels recorded while the endpoint could not reach
+  the hub, each `{ "at", "batteryPct", "charging" }` with the same `charging` values, sent once
+  with the first beat after it reconnects (_On reconnecting_ below). It holds at most the last
+  24 h, oldest first, and at most one sample a minute (1440). A longer backlog drops its oldest
+  samples, and the hub refuses a longer list;
+- `notes`: the configuration keys the endpoint cannot honour, each `{ "key", "reason" }`
+  ([Endpoint configuration](#endpoint-configuration)).
+
+The hub keeps the latest beat per endpoint, and the registry shows it, with the notes. The answer
+carries `configVersion`, which changes whenever the endpoint's entry in `voice-endpoints.toml`
+changes, so an endpoint learns within one beat that it should read its entry again. Unknown fields
+are refused, so a beat can never carry audio or a transcript by mistake.
+
 **On reconnecting,** an endpoint sends the charging states and battery levels it recorded while it
 could not reach the hub, so the registry shows how long it ran on battery and whether it drained.
 
@@ -642,6 +695,16 @@ mute_level_db = -20
 the endpoint cannot honour (`takeover = ["cec"]` with no CEC adapter, `duck` with no
 `receiver`) is reported on the endpoint's registry entry and skipped, so the next strategy in
 the list is used. _Approved 2026-11-30 by ZK._
+
+**How an endpoint reads its entry.** _Approved 2026-12-27 by the principles council (q-20261224T134833-f7c9d9)._ The file lives on
+the hub, so an endpoint asks for its own entry with a signed
+`GET /api/v1/voice/endpoints/{endpointId}/config`, at start and whenever a heartbeat's
+`configVersion` differs from the one it holds. The answer is `{ "configVersion", "entry" }`, the
+entry under the endpoint's device name with the file's own key names (`{}` when the file has none),
+and never another endpoint's. A file the hub cannot parse, or one with unknown keys, is answered
+with `422` and the reason. The endpoint then keeps the entry it last read, and the registry shows
+the error. The endpoint parses the entry with the same strict rules, keeps it in memory only, and
+reports the keys it cannot honour in its heartbeat's `notes`.
 
 ## Characters
 

@@ -355,6 +355,13 @@ lower, or from a branch whose content was built inside it.
   [AgentHarborFS-Backing-Storage-Lifecycle.md § 7](AgentHarborFS-Backing-Storage-Lifecycle.md#7-session-backstore-lifecycle)
   applies only to **scratch** cores, which are explicitly non-persistent
   (in-memory, or a disposable directory removed when its owner is gone).
+- The snapshots daemon keeps the store of an interpose session on disk in the
+  user's state directory, in a folder of the project. It deletes a store only
+  when it holds no snapshot and no branch other than the default one. One it
+  cannot read stays and is named in the log. After a restart the branch can
+  first be written out with [`ah branch export`](../CLI/snapshot.md#ah-branch-export);
+  entering it again under the same id is the second step.
+  ☐ _Decided 2026-12-27 by the principles council; not implemented yet._
 
 ## Which hosts serve persistent stores
 

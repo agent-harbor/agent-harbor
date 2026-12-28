@@ -137,7 +137,15 @@ The repository dialog is an instance of the [picker dialog](TUI-PRD.md#picker-di
   (current defensive fallback: `Completed` + `Clear`) instead of appearing indefinitely running.
 - Stop action MUST send an interrupt (Ctrl+C) only; it must not hard-terminate sessions.
 - Clear action MUST force-terminate task sessions/windows and remove the card.
-- Clearing tasks and exiting the dashboard MUST best-effort clean up AH tmux windows and AH task sessions to prevent orphan buildup.
+- Removing a task MUST best-effort close the tmux panes of that task. At its end and when its last
+  task is removed, a dashboard MUST best-effort close the task panes that it opened itself. At its
+  start it MUST best-effort close those of a dashboard that has certainly ended, once no program
+  runs in them. All others stay open: those of another running dashboard, those that no dashboard
+  opened, those of tasks handed to a background daemon, and those whose dashboard `ah` cannot tell.
+- The panes that `ah` opened beside one of these close with it, at the start only if no program runs
+  in them. tmux ends a window with its last pane, and a session with its last window. A program runs
+  in a pane until tmux shows the pane as dead: a shell that waits for input is a program too.
+  ☐ _This item and the one above: decided 2026-12-27 by the principles council; not implemented yet._
 
 ### R11: Managers row and inbox navigation (☐ proposed 2026-10-21)
 

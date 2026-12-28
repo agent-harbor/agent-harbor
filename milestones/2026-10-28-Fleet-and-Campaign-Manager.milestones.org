@@ -1998,7 +1998,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 *** Spec Changes
     - =specs/Fleet-Capacity.md= (`§Per-Executor Resource Telemetry`, `§Fleet Capacity Aggregation`, `§Hysteresis`)
-    - =specs/Fleet-Capacity.md= (§ Signal 1: Host Room, "Amendments of the review"; § Configuration; § Testing Strategy), =specs/Executor-Enrollment.md= (§ 6.7) and =specs/Fleet-Balance/Fleet-Summary.md= ("Overloaded"): five amendments of 2026-12-27 from the review the operator asked for on 2026-11-16. The defaults and key names are proposals. approval: pending
+    - =specs/Fleet-Capacity.md= (§ Signal 1: Host Room, "Amendments of the review"; § Configuration; § Testing Strategy), =specs/Executor-Enrollment.md= (§ 6.7) and =specs/Fleet-Balance/Fleet-Summary.md= ("Overloaded"): five amendments of 2026-12-27 from the review the operator asked for on 2026-11-16. The defaults and key names are proposals. Approved by policy: design-principles.md § How Principles Are Used Across the Lifecycle, principles council 2026-12-27, q-20261224T135958-a40da2
     - =specs/Manager-Agent.md= (`FM-REQ3`, `FM-REQ6`)
 
 *** Deliverables

@@ -71,6 +71,7 @@ ah branch create [--from-snapshot <SNAPSHOT_ID>] [--name <NAME>]
                  [--session <SESSION_ID>] [--remote-server <URL>] [--json]
 ah branch exec   <BRANCH> -- <CMD>...
 ah branch enter  <BRANCH> [-- <CMD>...]
+ah branch export <BRANCH> <FOLDER> [--changes]
 ah branch        # no subcommand: pick a local branch interactively and enter it
 ah branch list   [--workspace-path <PATH>] [--session <SESSION_ID>] [--remote-server <URL>] [--json]
 ah branch show   <BRANCH> [--remote-server <URL>] [--json]
@@ -404,6 +405,15 @@ copy's own path. `ah branch exec` stands in for `CMD` the way an agent
 launcher stands in for its re-run: termination signals sent to it are passed
 on, and `CMD` dies with it.
 
+**Resuming a session that ran in a branch.** A session that ran in a branch is
+resumed in that branch, or the resume is refused and names it. The server
+resumes it in a new copy of the branch, which stays when the branch is
+deleted, and the session says so when it starts; a provider that cannot make
+such a copy refuses. A working directory the user names stands.
+`ah session resume-ahr` does not know the branch; it prints a hint when the
+folder has branches.
+☐ _Decided 2026-12-27 by the principles council; not implemented yet._
+
 <a id="branches-isolated-by-process-interposition"></a>
 
 **Branches isolated by process interposition.** An AgentHarborFS branch in
@@ -543,6 +553,20 @@ stdin, so `enter` stays scriptable.
 interactively and enters it. It needs a terminal on stdin and stdout; without one
 it says so and points at `ah branch list` + `ah branch enter <BRANCH>`.
 Cancelling the picker is not an error.
+
+#### ah branch export
+
+```text
+ah branch export <BRANCH> <FOLDER> [--changes]
+```
+
+Writes a branch into a new folder: the project's files as the branch shows
+them, or with `--changes` only what the branch changed, with a list of what it
+deleted. It never writes into an existing folder and leaves the branch
+unchanged. While a session writes in the branch, the result is not a picture of
+one moment.
+
+☐ _Decided 2026-12-27 by the principles council; not implemented yet._
 
 ### ah feedback
 

@@ -6729,7 +6729,8 @@ means the recorder took the `DeliverQuestionAnswer` frame; waiting for the
 recorder's `SessionResumed`, and the `answer_not_recognized` / `answer_not_confirmed` /
 `recorder_timeout` / `session_unreachable` reasons, are not built (AQA-REQ1). Built reasons:
 `question_not_held` (no open `agent_question` with that request, or the feedback route's
-`409`) and `no_recorder`.
+`409`), `no_recorder`, and `needs_a_human_choice` (a `confirm` answer to a permission gate that
+offers no option the confirmation may choose).
 Requirements: [Agent-Question-Automation.md AQA-REQ1 – AQA-REQ3](../Agent-Question-Automation.md#aqa-req1).
 
 - `POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond`
@@ -6744,7 +6745,11 @@ Requirements: [Agent-Question-Automation.md AQA-REQ1 – AQA-REQ3](../Agent-Ques
 
   `response` is exactly one of `{ "text": "…" }`, `{ "optionIds": ["…", …] }` (with `"text"`
   beside it for an option that takes typed text) or `{ "confirm": true | false }`, by the
-  question's `kind`. Any option id the question offers is accepted, an approving one included
+  question's `kind`. On a permission gate `confirm: true` chooses `allow_once` and nothing else
+  (an approval never chooses `allow_always`: Agent-Question-Automation rule 3), and
+  `confirm: false` chooses `reject_once`, else `reject_always`; when the gate offers no such
+  option nothing is typed, the gate stays held, and the answer is `accepted: false` with reason
+  `needs_a_human_choice`. `ah inbox approve`, which answers with `confirm`, behaves the same. Any option id the question offers is accepted, an approving one included
   ([The held prompt](#the-held-prompt)).
   - A feedback id is answered as `POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/respond`
     answers it, on the session's task.
@@ -6777,7 +6782,7 @@ Requirements: [Agent-Question-Automation.md AQA-REQ1 – AQA-REQ3](../Agent-Ques
   }
   ```
 
-  `reason` is one of `question_not_held`, `session_closed`, `no_recorder`,
+  `reason` is one of `question_not_held`, `needs_a_human_choice`, `session_closed`, `no_recorder`,
   `answer_not_recognized`, `answer_not_confirmed`, `recorder_timeout`,
   `session_unreachable` (meanings: AQA-REQ2). The task-scoped route's `409` maps to
   `question_not_held`, its `400` for a rejected answer to `answer_not_recognized`, its transport
@@ -6798,13 +6803,17 @@ gate stayed held. From now on:
 
 - It answers the gate exactly as this route answers it with
   `{"response": {"confirm": <allow>}}`. `{reqId}` is the gate's `request`.
-  `true` chooses the gate's `allow_once` option, or else another option that
-  allows. `false` chooses `reject_once`, or else another option that rejects.
-  An approval never chooses `allow_always` ahead of `allow_once`.
+  `true` chooses the gate's `allow_once` option and nothing else: an
+  approval never chooses `allow_always`, which grants more than this gate
+  ([Agent-Question-Automation](../Agent-Question-Automation.md), rule 3).
+  `false` chooses `reject_once`, or else `reject_always`. When the gate
+  offers no option the answer may choose, nothing is typed, the gate stays
+  held, and the answer is `accepted: false` with reason
+  `needs_a_human_choice`; a person (or a client) then names the option.
 - The response is `200` with
   `{"session_id", "req_id", "allow", "accepted", "reason"?, "message"?}`.
   `accepted`, `reason` and `message` are this route's: `accepted: false` with
-  `question_not_held` or `no_recorder` when nothing took the answer.
+  `question_not_held`, `needs_a_human_choice` or `no_recorder` when nothing took the answer.
 - Manager consent is unchanged: the act is deciding a permission, which
   needs `permissions`.
 
@@ -8103,6 +8112,10 @@ _Approved 2026-11-27 by ZK (the phone proposal, rough notes)._
   - `DELETE /api/v1/voice/endpoints/pairings/{pairingId}` — cancel a waiting pairing.
   - `GET /api/v1/voice/endpoints` — the registry: `endpointId`, device name, room, surface, `pairedAt`, `lastSeenAt`. `PATCH /api/v1/voice/endpoints/{endpointId}` changes the `room`; `DELETE` revokes its key.
   - An endpoint's own requests carry `X-AH-Endpoint`, `X-AH-Timestamp` (RFC 3339), `X-AH-Nonce` and `X-AH-Signature` (base64url); a missing, wrong, stale or repeated signature, or an unpaired key, is `401`.
+  - ☐ _Approved 2026-12-27 by the principles council (q-20261224T134833-f7c9d9)._ The endpoint's own routes after pairing, each signed as the path's `endpointId` (any other signer is `401`), and exempt from user authentication like the pairing status request:
+    - `POST /api/v1/voice/endpoints/{endpointId}/heartbeat` — the 30 s beat of [Voice-Apps.md → Health](../Voice-Apps.md#health), with the body named there (camelCase JSON; unknown fields, and a `powerLog` of more than 1440 samples, are `422`). Returns `200 { "configVersion" }`. The registry (`GET /api/v1/voice/endpoints`) shows each endpoint's latest beat as `heartbeat` and its notes as `notes`.
+    - `POST /api/v1/voice/endpoints/{endpointId}/segments?segment=&chunk=&start=&final=` — one chunk of a VAD-forward speech segment ([Voice-Apps.md → Endpoints too slow for a spotter](../Voice-Apps.md#endpoints-too-slow-for-a-spotter)), `Content-Type: application/octet-stream`, 16-bit little-endian PCM at 16 kHz mono, at most 5 s. Returns `202`. Refused: `409` for a chunk that is not the next of its segment, or an endpoint not in `vad-forward`; `413` over 5 s; `422` for a malformed query or an odd byte count. The registry shows each endpoint's ring as `ring: { "segments", "heldMs" }`, never its audio.
+    - `GET /api/v1/voice/endpoints/{endpointId}/config` — `{ "configVersion", "entry" }`, the endpoint's own entry in `voice-endpoints.toml` ([Voice-Apps.md → Endpoint configuration](../Voice-Apps.md#endpoint-configuration)); `422` with the reason when the file cannot be parsed.
 - `GET /api/v1/voice/call-records?since=…` — the user's calls, call requests and urgent calls alike, with their outcomes, durations, decisions and verdict states, from the records the hub keeps across restarts. ✓ `{ "records": [...] }`, newest first, at most 500, each with `recordId` (the call request's or urgent call's id), `kind` (`call_request` or `urgent_call`), `title`, `callId` (the call an answer opened), `outcome` (as `ring_ended`'s; null while it rings), `answeredOn` (the label of the surface that gave it), `endReason` (why the answered call ended), `origin`, `decisions` (as the call's `decision` events), `verdicts` (`n`, `state`, `text`, `confidence`), `transcript` (each spoken turn's `role`, `turn` and `text`, at most 2000), `brief`, `rangAt`, `answeredAt` and `endedAt` (RFC 3339; a duration is the difference), `situation`, and an urgent call's `reason`, `urgency`, `whyNow` and `urgentMark` (`yes`, `no` or null). `since` (RFC 3339) keeps the records that rang at or after it. A verdict answered after the hub forgot its call is not recorded.
 - `POST /api/v1/manager/urgent-calls/{callId}/mark` — the user's "was this urgent?" mark, yes or no. ✓ `{ "mark": "yes" | "no" }`; the response gives the record's `recordId` and `urgentMark`. A later mark replaces it. `404` for an unknown call or a call request, `422` for any other value.
 - `GET /api/v1/manager/urgent-calls?since=…` — the urgent-call records. ✓ As `GET /api/v1/voice/call-records`, urgent calls only.
@@ -12083,6 +12096,22 @@ M6b's: a client reads a server that predates them with `""`, `""`, `""`, `standa
   - The tray tags its requests on these routes as tray traffic, so they do not
     hold the daemon awake
     ([Auto-Daemonization.md](../Auto-Daemonization.md)).
+
+- **Fleet capacity** (☐ proposed with FM8 of
+  `milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org`;
+  approved by policy: design-principles.md § How Principles Are Used Across the
+  Lifecycle (07d76dbe), principles council 2026-12-27, q-20261224T150116-05f9e7;
+  [Fleet-Capacity.md → Surfaces](../Fleet-Capacity.md#surfaces); contract in
+  `ah_rest_api_contract::fleet_capacity`).
+  `GET /api/v1/fleet/capacity` returns `{"at", "executors": [...]}`, one row per
+  executor of the caller's organization: `executor_id`, `verdict` (`room`, `ok`,
+  `full`, `unknown`, `offline`), `cpu_source` (`headroom`, `load`), `full_causes`,
+  `cores`, `cpu_headroom`, `busy_cores`, `cpu_pressure`, `io_pressure`,
+  `memory_total_bytes`, `memory_available_bytes`, `disk_free_bytes` and
+  `sessions`. Shares are between 0 and 1; a measure the executor did not report is
+  `null`. `GET /api/v1/fleet/events` sends the same body as a `capacity` event
+  when a verdict changes or an executor appears or disappears, except on the
+  tray's stream. Authentication, visibility and `501` are the fleet balance's.
 
 - **Fleet remedies** (☐ proposed with FBAL-M4 of
   `milestones/2026-11-18-Fleet-Balance-Feed.milestones.org`;

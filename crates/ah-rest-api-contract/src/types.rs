@@ -15915,8 +15915,10 @@ pub struct RespondToFeedbackRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct RunningAgentPermissionRequest {
-    /// `true` chooses the gate's allow-once option (or another that allows),
-    /// `false` its reject-once option (or another that rejects).
+    /// `true` chooses the gate's allow-once option and nothing else (never
+    /// allow-always), `false` its reject-once option, else its reject-always
+    /// one. A gate that offers no such option is not answered: `accepted` is
+    /// `false` with reason `needs_a_human_choice`.
     pub allow: bool,
 }
 
@@ -15931,7 +15933,7 @@ pub struct RunningAgentPermissionResponse {
     /// answer.
     pub accepted: bool,
     /// Why nothing took the answer, when `accepted` is `false`:
-    /// `question_not_held` or `no_recorder`.
+    /// `question_not_held`, `needs_a_human_choice` or `no_recorder`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// A sentence for the person who answered, beside `reason`.

@@ -218,6 +218,8 @@ pub enum NotificationKind {
     ExecutorUnhealthy,
     QuotaExceeded,
     ResourceCleanupSuggested, // level-triggered: a resource is a prime cleanup candidate (see Task-Resource-Management.md)
+    CapacityRoom,             // level-triggered: an executor has room for more work (see Fleet-Capacity.md → Delivery)
+    CapacityDiskPressure,     // level-triggered: an executor is full because of disk (see Fleet-Capacity.md → Delivery)
 
     // Inbox-driven
     SessionCacheExpiring,     // a boosted inbox item's cache deadline is within inbox.notify-before (see Inbox-Prioritization.md)
@@ -562,16 +564,16 @@ Urgent-call budgets are enforced by the Voice Channel before publication
 
 ### Notification states (parent record)
 
-| State               | Meaning                                                                                 |
-| ------------------- | --------------------------------------------------------------------------------------- |
-| `pending`           | Created, no delivery yet (transient, microseconds).                                     |
-| `routing`           | Router is selecting sinks.                                                              |
-| `delivering`        | At least one Delivery is in flight.                                                     |
-| `awaiting_response` | All Deliveries succeeded; `expect_response=true`; no response yet.                      |
-| `completed`         | A response was recorded (or `expect_response=false` and all Deliveries succeeded).      |
-| `failed`            | All sinks failed and failover exhausted.                                                |
-| `expired`           | `expires_at` reached before a response.                                                 |
-| `retracted`         | The source retracted it: the condition a level-triggered notification mirrored cleared. |
+| State               | Meaning                                                                                                             |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `pending`           | Created, no delivery yet (transient, microseconds).                                                                 |
+| `routing`           | Router is selecting sinks.                                                                                          |
+| `delivering`        | At least one Delivery is in flight, or a delivered level-triggered item with `expect_response=false` is still open. |
+| `awaiting_response` | All Deliveries succeeded; `expect_response=true`; no response yet.                                                  |
+| `completed`         | A response was recorded (or `expect_response=false`, not level-triggered, and all Deliveries succeeded).            |
+| `failed`            | All sinks failed and failover exhausted.                                                                            |
+| `expired`           | `expires_at` reached before a response.                                                                             |
+| `retracted`         | The source retracted it: the condition a level-triggered notification mirrored cleared.                             |
 
 ### Per-Delivery states
 
@@ -617,7 +619,8 @@ On first `Responded` of a `Notification` with `expect_response=true`:
    Push delivery by a `retract` push with the same `tag` (§ Per-Sink
    Configuration Reference → Push).
 
-Informational notifications (`expect_response=false`) never retract;
+Informational notifications (`expect_response=false`), except
+level-triggered ones (below), never retract;
 all Deliveries proceed independently and reach `Delivered` /
 `Acknowledged` terminal states.
 
@@ -642,6 +645,13 @@ accumulate one stale item per evaluation pass.
   the response-driven retraction above). Every non-terminal `Delivery` is
   `Sink::retract`ed and the parent moves to `retracted`. Sinks with
   `supports_retraction` (e.g. `WebUiInbox`) remove the item; others rely on TTL.
+- **Open until retracted.** A level-triggered notification with
+  `expect_response=false` stays `delivering` once delivered, instead of
+  `completed`, and an acknowledgement ends its delivery but not the
+  notification. So a condition alerts once however long it holds, and again only
+  when it returns after clearing. It does not escalate. (approved by policy:
+  design-principles.md § How Principles Are Used Across the Lifecycle (07d76dbe),
+  principles council 2026-12-27, q-20261224T150116-05f9e7)
 - **Actionable + multi-select (batch).** A level-triggered notification MAY be
   actionable: its `response_schema` describes a **selection over the items listed
   in `extras`** plus an action, so the sink renders a checklist with, e.g., a
@@ -1706,7 +1716,8 @@ The following are the conformance points the implementation milestones
 must cover. Each is a one-line claim that an integration test should
 prove.
 
-1. A `Notification` published with `expect_response=false` is persisted,
+1. A `Notification` published with `expect_response=false`, and not
+   level-triggered, is persisted,
    delivered to all sinks in `FanoutMode::AllMatching`, and reaches
    `completed` state.
 2. A `Notification` with `expect_response=true` blocks `publish_and_await`
