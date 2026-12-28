@@ -4,7 +4,6 @@
 //! Shared host-file source resolution for cache identity and materialization.
 
 use std::ffi::OsString;
-use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
