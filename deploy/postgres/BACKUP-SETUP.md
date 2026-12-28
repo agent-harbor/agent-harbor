@@ -290,6 +290,25 @@ identities, each with the least it needs:
   TLS.
 - The admin identity's credentials are not given to any workload.
 
+☐ Planned for the bucket, together with the base backups of
+[Base Backups and WAL](#base-backups-and-wal):
+
+- **No overwrites under `base/` and `wal_archive/`.** The bucket policy admits a
+  `PutObject` there only with `If-None-Match: *`, which fails when the key exists. The part
+  requests of a multipart upload are exempt; completing the upload carries the condition. PostgreSQL can
+  ask for the same segment to be archived twice, so when the write fails for
+  that reason `archive-wal.sh`, which then uploads each segment in a single
+  request, compares the size and the ETag in the bucket's listing with the local
+  file. For such an upload the ETag is the MD5 of the content, unless the bucket
+  encrypts with SSE-KMS or SSE-C
+  ([Amazon S3, Object](https://docs.aws.amazon.com/AmazonS3/latest/API/API_Object.html)), so this
+  bucket uses neither. The script reports success when size and ETag match and an
+  error when they differ.
+  _Design choice, 2026-12-27._
+- **Pruned chains free their storage.** A lifecycle rule on the same two prefixes
+  expires a noncurrent version after 7 days and removes expired delete markers. Only the chain pruner's identity may delete there, so a
+  noncurrent version can only come from it. _Design choice, 2026-12-27._
+
 ### 5. Update PostgreSQL ConfigMap for WAL Archiving
 
 ```bash
@@ -536,8 +555,8 @@ test runs the job with exactly these credentials.
 The bucket keeps each kind under its own prefix: SQL dumps under `dumps/`, base
 backups under `base/` and archived WAL under `wal_archive/`. The age-based expiry
 ([step 4 of the Kubernetes setup](#4-create-s3-bucket)) is filtered to `dumps/`.
-Base backups and WAL are retained by chain, as above, and nothing under `base/`
-or `wal_archive/` expires by age.
+Base backups and WAL are retained by chain, as above, and no current object under
+`base/` or `wal_archive/` expires by age.
 
 ---
 
