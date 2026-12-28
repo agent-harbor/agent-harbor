@@ -142,6 +142,15 @@ linked by the shim, the ACP client, and the proxy. It owns three things:
      running its declared tool command and landing the marker on the remote FS. We
      don't over-engineer the matcher in isolation: if the declared command matches
      end-to-end for every real agent, it's correct.
+   - **Shielded values (☐ planned).** Entries hold the shielded command. Before
+     matching, the routing service has the proxy shield the rendered exec with the
+     session's placeholder map, so a command that the agent runs with a rehydrated value matches
+     its entry, and no plaintext secret enters the allowlist, its logs or its
+     persistence. The map stays with the proxy side and is never handed to the shim.
+     When a value in the exec can't be mapped to exactly one placeholder, or the
+     proxy or its map is gone (a restart), while an entry with a placeholder waits,
+     the match is refused with a named error, and the command doesn't fall back to
+     running locally. _Design choice, 2026-12-23._
 
 Both writers and the reader link the same module, so the write format and the
 match logic can never drift.
