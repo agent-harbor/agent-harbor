@@ -258,7 +258,9 @@ Serves: CRED-AREQ6, CRED-AREQ8.
   is only ever serialized inside the vault's authenticated encryption envelope.
 - **Explicit consent and provenance:** Importing from personal browser profiles displays the
   discovered profile names, emails, and matched services so the user explicitly chooses which
-  profiles enter the vault. When shared with a team, the `SessionBundle` carries the designated
+  profiles enter the vault. The login fast path imports a session by itself only when the choice
+  is clear; when several candidates fit, the person picks (☐ planned,
+  [Login Acquisition Workflow](Agent-Browsers/Agent-Browser-Profiles.md#login-acquisition-workflow)). When shared with a team, the `SessionBundle` carries the designated
   refresher's Ed25519 signature.
 - **No silent truncation:** Any origin or cookie skipped because of `DeviceBoundPolicy`, expiry, or
   unreadable encryption is recorded in `SessionBundle.dropped` and surfaced in CLI/UI reports.
