@@ -1008,7 +1008,7 @@ command:
 }
 ```
 
-Three properties of that shape are load-bearing:
+Four properties of that shape are load-bearing:
 
 - **The artifact's name is validated, not trusted.** An issue's slug is chosen by
   the agent that filed it, so it is the one agent-influenced string in a
@@ -1020,6 +1020,14 @@ Three properties of that shape are load-bearing:
   attributes it correctly because it chose to go and read it. `ah agent issue
 show` says so on the line above the content, for the same reason
   `ah session report --detail` does.
+- **The record outlives the workspace that confirmed it.** Admission stores the
+  bytes it verified, with the confirming session, the repository and the git blob
+  id, in that session's record store, where its reports are kept too. `follow_up`
+  then names that session (`--session <id>` on the command above), and the command
+  reads that copy. So a supervisor that reads later, or from another checkout, gets
+  exactly the record that was confirmed. _Design choice, 2026-12-21._ ☐ Not yet
+  built: the example shows today's command, which looks the name up in the reader's
+  own repository.
 - **`correlation_id` is the artifact, never the occasion.** Two sessions
   confirming the same issue, or one session confirming it on every pass, is one
   line: the entry refreshes in place and keeps its id, so an attached reader is

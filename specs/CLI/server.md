@@ -2220,6 +2220,12 @@ OPTIONS
   --reports-dir <PATH>     Directory structured reviewer reports are archived in. Required
                            for `--report`.
 
+                           NOT IMPLEMENTED: `--session <ID>` (print the copy
+                           that was stored when this session confirmed the
+                           finding, instead of reading a repository; it works
+                           after the session's workspace is gone, and excludes
+                           `--repo` and `--reports-dir`).
+
 OUTPUT
   A provenance line, then the content:
 
