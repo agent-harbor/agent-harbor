@@ -4,7 +4,7 @@
  *
  * `/calls/{id}` (WCALL-AREQ7) over the stand-ins, no network: ringing here,
  * answered in this tab, held on another device, and ended; and opened from a
- * ring's system notification (`?answer=1`, WCALL-AREQ3), which answers.
+ * ring's system notification (marked to answer, WCALL-AREQ3), which answers.
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';

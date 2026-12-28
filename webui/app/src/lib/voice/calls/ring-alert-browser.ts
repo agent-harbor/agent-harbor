@@ -125,7 +125,7 @@ export function createBrowserRingTone(): RingTone | undefined {
 /**
  * System notifications, shown only when the permission is already granted.
  * Clicking one focuses this tab and calls `onOpen` with the ring's id, which
- * the shell turns into `/calls/{id}?answer=1` (WCALL-AREQ3): the click is the
+ * the shell opens as `/calls/{id}` marked to answer (WCALL-AREQ3): the click is the
  * user's action, so that page answers.
  */
 export function createBrowserRingNotifier(

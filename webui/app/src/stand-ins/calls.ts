@@ -438,6 +438,8 @@ export function createStandInCallPageServices(
     microphone?: StandInCallsOptions['microphone'];
     /** Records what the rings' stand-in was asked (microphone, responses). */
     log?: string[];
+    /** What the hub answers a response, as for a race lost to another device. */
+    respond?: StandInCallsOptions['respond'];
   } = {},
 ): CallPageServices {
   // The verdicts answered so far, by `<callId>/<n>`: their state now.
@@ -455,6 +457,7 @@ export function createStandInCallPageServices(
       rings: options.rings ?? [],
       microphone: options.microphone,
       log: options.log,
+      ...(options.respond ? { respond: options.respond } : {}),
     }).services,
   );
   const answered: AnsweredCall | undefined = options.answered

@@ -3777,6 +3777,23 @@ _Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 4).
     microphone or a ring already answered elsewhere leaves the ring as it was,
     and the page says which.
 
+  ☐ _Proposed (2026-12-24, pending approval):_ the page is opened to answer by
+  a mark the app itself sets, never by the URL. A URL is something anyone can
+  send as a link, and a link must not answer a call for the user: opening
+  `/calls/{id}`, with or without `?answer=1`, shows the page, which rings and
+  waits for **Answer**.
+  - From the app's notification, the mark is the history entry's state, which
+    only the app's own script can set
+    ([HTML, `history.pushState`](https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-pushstate)).
+  - From an installed web app's push (VCP-M5), the app's service worker opens
+    or focuses the page and gives it the mark by a message, which only that
+    worker can send
+    ([MDN, `Client.postMessage`](https://developer.mozilla.org/docs/Web/API/Client/postMessage)).
+  - The page clears the mark once it has acted on it, so a reload or Back
+    does not answer again.
+  - When another device answers while this answer is on its way, the page
+    says so, as for a ring answered elsewhere before the page opened.
+
   Decline, Later and Text me instead act from the notification itself, with no
   window.
 

@@ -5,7 +5,7 @@
  * The browser's ring notifications (ring-alert-browser.ts, WebUI-PRD.md
  * WCALL-AREQ3): shown only once the permission is granted, and a click
  * focuses the tab and opens the ring (the shell turns that into
- * `/calls/{id}?answer=1`). Mocks: a stand-in `Notification` global, because
+ * `/calls/{id}`, marked to answer). Mocks: a stand-in `Notification` global, because
  * jsdom has none and a real one needs the browser's permission prompt; the
  * unit is the notifier's use of that API.
  */

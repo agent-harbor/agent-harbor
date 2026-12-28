@@ -50,6 +50,7 @@ import { treeSearchBoxSources } from '../sidebar/tree-search';
 import { apiClient } from '../../lib/api';
 import { readExecutorSummary, type ExecutorSummaryService } from '../../services/executor-summary';
 import { RingToast } from '../calls/RingToast';
+import { answerOnOpenState } from '../../lib/voice/calls/answer-on-open';
 import { microphoneHelpUrl } from '../../lib/voice/calls/microphone-help';
 import { ActiveCall } from '../calls/ActiveCall';
 import { LargeRingBanner } from '../calls/large-screen/LargeRingBanner';
@@ -119,7 +120,8 @@ export interface AppShellViewProps {
   ringAlert?: RingAlertStart | undefined;
   /**
    * Called with the ring id when the ring's system notification is clicked:
-   * the live shell opens `/calls/{id}?answer=1`, which answers (WCALL-AREQ3).
+   * the live shell opens `/calls/{id}` marked, in its history state, as opened
+   * to answer, and that page answers (WCALL-AREQ3; lib/voice/calls/answer-on-open.ts).
    */
   onRingNotificationClick?: ((ringId: string) => void) | undefined;
   children: JSX.Element;
@@ -489,7 +491,7 @@ export function AppShell(props: AppShellProps): JSX.Element {
         // A call Show on… sent here opens as the companion display (WCALL-AREQ9).
         onCallDisplay={callId => navigate(`/calls/${encodeURIComponent(callId)}?display=large`)}
         onRingNotificationClick={ringId =>
-          navigate(`/calls/${encodeURIComponent(ringId)}?answer=1`)
+          navigate(`/calls/${encodeURIComponent(ringId)}`, { state: answerOnOpenState(ringId) })
         }
       >
         {props.children}
