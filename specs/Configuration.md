@@ -652,6 +652,16 @@ Configuration keys are therefore split into two classes:
     managed and user files, as `[repository-fetcher]` is: a repository could
     otherwise stop the periodic merge detector watching the user's requests
     or make it pass at its floor (see [`[badges]`](#badges-section)).
+  - `agent-config.agents.cursor.managed-home` and
+    `agent-config.agents.antigravity.managed-home` ([status:proposed],
+    SAC-M17) — honoured only from the `configured` tier, as the Manager's
+    mandate is: neither an untrusted layer nor the invoking user's input
+    (the environment, the managed file, `--config`, command-line overrides)
+    can switch it on, since an agent could otherwise choose which of the
+    user's sign-ins the GUI application works under for a launch it makes.
+    `--managed-home` is the per-launch route, under its own guard. Such a
+    value is ignored and reported (see
+    [Shared Agent Configuration § An opt-in managed home](Shared-Agent-Configuration/README.md#an-opt-in-managed-home-for-the-gui-applications)).
   - `[breakage-reports] enabled`, `dry-run`, `endpoint` and `subsystems` — a
     repository may turn reporting off (or into a dry run) and remove
     subsystems, never turn it on, and its `endpoint`, which would receive the

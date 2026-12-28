@@ -52,7 +52,9 @@ takes no setting of the session's
 ([README.md § Delivery](README.md#delivery-where-translated-artifacts-go)).
 Every key here is reported for them with the facet's reason:
 `unsupported(no-session-private-location)`, or `unverified` where no run has
-measured it.
+measured it. The one exception is `managed-home`, a setting of the launcher
+rather than of the application
+([The GUI applications](#the-gui-applications-cursor-antigravity)).
 
 ### Agent names
 
@@ -131,6 +133,12 @@ loosen its approval. They follow [README § Security](README.md#security): a
 value a repository or workspace layer introduces or changes needs consent,
 keyed by its dotted key with its canonical JSON as the text, and under a
 third-party grant it is refused (`third_party_repo_agent_config_forbidden`).
+Keys marked **T** are honoured only from the `configured` tier (the system
+and user files, the database layers and a workspace file at its enrolled
+revision): a value from any other layer, the invoking user's environment,
+managed file, `--config` and command-line overrides included, is ignored and
+reported by `ah config --explain-security`, and no consent admits it
+([Configuration.md § Security-critical keys and the monotonic policy floor](../Configuration.md#security-critical-keys-and-the-monotonic-policy-floor)).
 
 **Agent-native approval modes.** The per-agent form of
 `agent-config.permissions.approval-mode` is
@@ -495,6 +503,17 @@ Native target: the session's `$MINIMAX_DATA_DIR/config.yaml`;
 Native target: `$KIMI_CODE_HOME/config.toml`; `native-files.tui` is
 `tui.toml`. Launcher-owned (for the launcher to come): `[providers]`,
 `default_model`, `[workspace]`, `update_channel`.
+
+### The GUI applications (`cursor`, `antigravity`)
+
+| Key              | Type | Meaning                                                   | Native target |
+| ---------------- | ---- | --------------------------------------------------------- | ------------- |
+| `managed-home` T | bool | Launch on the Agent Harbor-managed home (default `false`) | none          |
+
+[status:proposed] (SAC-M17) A setting of the launcher, not of the
+application: it chooses the home the application runs with
+([README § An opt-in managed home for the GUI applications](README.md#an-opt-in-managed-home-for-the-gui-applications)).
+It is the only agent-specific key of either table.
 
 ## Concepts Agent Harbor owns
 

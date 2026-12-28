@@ -99,6 +99,37 @@ also sends it as an `info` `log` session event with tool execution id
 `ah-agent-config-report`. A launch with an undeliverable `required = true` item fails before
 the agent starts, and its error carries the report.
 
+### ah agent-config managed-home
+
+> **Status:** ☐ Planned by SAC-M17 of
+> [2026-12-04-Shared-Agent-Configuration.milestones.org](../../milestones/2026-12-04-Shared-Agent-Configuration.milestones.org);
+> [status:proposed].
+
+```text
+ah agent-config managed-home sign-in <AGENT>
+ah agent-config managed-home remove <AGENT>
+```
+
+Creates and removes the managed home of a GUI application
+([Shared Agent Configuration § An opt-in managed home for the GUI applications](../Shared-Agent-Configuration/README.md#an-opt-in-managed-home-for-the-gui-applications)).
+`<AGENT>` is `cursor` or `antigravity`, or one of their aliases; any other
+agent is a usage error. Both commands are refused when standard input is not
+a terminal or when they run inside an Agent Harbor session, as
+`--managed-home` is, and on Linux and Windows (`unsupported-platform`).
+
+- `sign-in` creates the agent's managed home
+  (`<state root>/managed-homes/<agent>/`, owner-only; an existing one is
+  reused) and opens the application on it with no workspace, for the user to
+  sign in. It holds the managed home as a session does until that
+  application instance quits, and is refused while the user's own instance
+  of the application runs (`own-instance-running`) or another session holds
+  the home (`busy`). For Cursor it prints the names of the extensions the
+  user's own Cursor has, for the user to install by hand; it copies nothing.
+- `remove` deletes the managed home without following a symbolic link, after
+  the user confirms that they signed out in the application. It is refused
+  while a session or a sign-in holds the home (`busy`), so the user signs
+  out and quits the application before running it.
+
 ### ah agent-hook run
 
 > **Status:** ☐ Implemented by SAC-M5 (`crates/ah-cli/src/agent_hook.rs`, the

@@ -2394,3 +2394,98 @@ Operator decision, 2026-12-13 (recorded as SAC-AREQ6 in specs/Shared-Agent-Confi
 - =crates/ah-domain-types/src/agent_config_delivery.rs=: =ProxyDeliverySpec=, the launcher-to-proxy contract.
 - =crates/ah-cli/src/agent/start_agent_config_delivery.rs= (=agent_config_proxy_in_path=, =agent_config_delivery_spec=; a child module of =start.rs=, which is at the 1 MiB file-size limit), =crates/ah-cli/src/agent_launchers.rs= (=with_agent_config_delivery_args=), =crates/ah-cli/src/agent_config_launch.rs= (=AppliedAgentConfig=): the hand-over.
 - =crates/ah-agents/tests/agent_config_sac_m16.rs=, =crates/ah-cli/tests/agent_config_sac_m16.rs=: the tests.
+
+** SAC-M17: Opt-in managed home for the GUI launchers
+:PROPERTIES:
+:status: planned
+:depends_on: SAC-M9
+:END:
+
+The operator, 2026-12-18, when keeping the user's application for production GUI launches (SAC-M9): "I guess we can support the managed home approach through an opt-in configuration flag in agent harbor". The design (specs/Shared-Agent-Configuration/README.md § An opt-in managed home for the GUI applications) was reviewed on 2026-12-27; its text awaits approval. Off by default; macOS first. P1 to P3 build and test on Linux, and P3's Seatbelt test and P4 to P7 need a Mac.
+
+*** Deliverables
+- [ ] P1. The key =agent-config.agents.{cursor,antigravity}.managed-home= (bool, default false) with the class *T* (=SpecificClass::ConfiguredOnly=): honoured only from the =configured= tier; a value from any other layer (repository, repo-user, a workspace file that is not enrolled, the environment, the managed file, =--config=, command-line overrides) is ignored and reported. The key is a launcher setting: delivery plans nothing for it. Every other agent's table refuses it; an alias resolves to its application's key. The regenerated =specs/config.schema.expected.json=.
+- [ ] P2. The flag, the guard and the report: =--managed-home= on =ah cursor-gui= and =ah antigravity= turns the setting on for one launch, and on any other agent is a usage error. Every launch sets =AH_IN_AGENT_SESSION= in its agent's environment (not scrubbed, kept by the sandbox's environment allow-list). The =ah= client refuses =--managed-home= first thing when standard input is not a terminal or the variable is set. Under a third-party grant the setting is off and the flag refused. The daemon's launch request has no field for it. The launch report's delivery line names the managed home and the rules used, or says that the user's own application is used and why rule 3 applies.
+- [ ] P3. The home itself, as a library (no application started): =<state directory>/managed-homes/<agent>/= beside the daemon database, created owner-only without following a link, refusing a link or a foreign owner on its path; =managed-homes= added to the sensitive directories of a state directory (=SENSITIVE_STATE_DIR_NAMES=), so the Linux mount backend and the macOS Seatbelt rules hide it whatever a launch grants, and created before any sandbox starts; an exclusive lock held by a session or a sign-in (=busy=, naming the holder); =not-created=; removal that never follows a link and is refused while the lock is held. No code shared with =AgentStartArgs::managed_agent_home_path=.
+- [ ] P4. =ah agent-config managed-home sign-in <agent>= and =remove <agent>=: sign-in creates the home, holds it, and opens the application on it with no workspace, and for Cursor prints the names of the user's extensions only; remove deletes the home through P3 after the user confirms they signed out. Both are refused as =--managed-home= is. (macOS for opening the application; the rest builds on Linux.)
+- [ ] P5. (macOS) First, per application, measure what the managed instance shares with the user's (its preferences domain; whether its login is kept in a keychain item the user's application also uses) and record it in the code; if the login is in such an item, stop and take the design back to the operator. Then the launch: the launcher's own instance on the managed home with the system keychain, stopped when the session ends; =delivery::launch_home= gives a GUI agent the managed home only then; refused with =not-created=, =busy= or =own-instance-running=, with no fallback; a launch with the setting off refused with =managed-instance-running= while a managed instance runs; Linux and Windows refuse the setting (=unsupported-platform=).
+- [ ] P6. (macOS) Antigravity: a project for a folder without one is created in the managed home's own registry; the user's own =~/.gemini= is never written.
+- [ ] P7. (macOS) The configuration facet's rows for a managed home (rule 2 for commands, skills, MCP servers, hooks and settings; Cursor's rules stay under rule 3) stay =unverified= until a release is measured on one; the measurements are recorded in the code, as SAC-M9 did.
+
+*** Verification
+- test_name: sac_m17_managed_home_is_honoured_only_from_the_configured_tier
+  file: crates/ah-config-types/tests/agent_config_sac_m17.rs
+  description: the key from the user and system files is honoured; from a repository, repo-user, unenrolled workspace-file, environment, managed, cli-config and command-line layer (one case each) it is ignored and reported with the configured-tier reason; unset it is false; with the key's class made Plain (falsifying mutation) the repository and command-line values are honoured and the test fails
+  status: pending
+- test_name: sac_m17_managed_home_belongs_to_the_gui_applications_only
+  file: crates/ah-config-types/tests/agent_config_sac_m17.rs
+  description: the key in any other agent's table fails the layer as an unexpected key; set under cursor-gui, cursor-app, grok-build-app, antigravity-gui or antigravity-app it resolves to its application's key
+  status: pending
+- test_name: sac_m17_managed_home_is_not_planned_for_delivery
+  file: crates/ah-agents/tests/agent_config_sac_m17.rs
+  description: a launch plan for cursor and antigravity with managed-home set has no line for the key (no unsupported no-session-private-location line), while another key of the GUI table is still reported unsupported (negative control)
+  status: pending
+- test_name: sac_m17_managed_home_flag_is_refused_inside_a_session
+  file: crates/ah-cli/tests/agent_config_sac_m17.rs
+  description: --managed-home, sign-in and remove are refused before anything else with AH_IN_AGENT_SESSION in the environment and when standard input is not a terminal; a launch of any agent sets the variable in its agent's environment, also inside the sandbox; with a terminal and without the variable (negative control) the flag is accepted; with the variable left out of the agent's environment (falsifying mutation) the nested launch is accepted and the test fails
+  status: pending
+- test_name: sac_m17_the_launch_report_names_the_home_and_the_rule
+  file: crates/ah-cli/tests/agent_config_sac_m17.rs
+  description: the delivery line names the managed home and rule 2 with the setting on, and the user's own application and rule 3 with it off; the flag turns it on for one launch only; under a third-party grant the setting is off and the flag refused
+  status: pending
+- test_name: sac_m17_the_managed_home_refuses_links_foreign_owners_and_a_second_holder
+  file: crates/ah-agents/tests/managed_home.rs
+  description: on a real filesystem in a temporary state directory: the home is created 0700 beside the daemon database; a symbolic link or a directory of another owner on its path is refused; a launch before sign-in fails not-created; a second session, or a session during a sign-in, fails busy naming the holder; removal is refused while the lock is held and never follows a planted link
+  status: pending
+- test_name: sac_m17_every_sandbox_hides_the_managed_homes
+  file: crates/sandbox-core/src/tests.rs
+  description: (Linux) a sandboxed process, with home isolation and without, cannot list, read or write <state directory>/managed-homes/, also on a fresh state directory hidden entry by entry, and also when the launch grants the state directory read-write; with managed-homes left out of the sensitive directories (falsifying mutation) the read succeeds and the test fails
+  status: pending
+- test_name: sac_m17_seatbelt_hides_the_managed_homes
+  file: crates/ah-cli/tests/macos_sandbox_agent_harbor_state.rs
+  description: (macOS) a Seatbelt-sandboxed process cannot list, read or write <state directory>/managed-homes/ or a file created there after it started, also when the launch grants the state directory; with managed-homes left out of the sensitive directories (falsifying mutation) the read succeeds
+  status: pending
+- test_name: sac_m17_sign_in_lists_extension_names_and_remove_refuses_while_held
+  file: crates/ah-agents/tests/managed_home.rs
+  description: sign-in's plan opens the application on the managed home with no workspace and prints the names of the extensions in a test's own extensions directory, writing nothing into the managed home but the directories it creates; remove is refused while a session or sign-in holds the home and deletes it when free
+  status: pending
+- test_name: sac_m17_a_managed_launch_delivers_by_rule_2_and_keeps_the_home
+  file: crates/ah-agents/tests/managed_home_macos.rs
+  description: (macOS) for each application, on a managed home the test created and that holds no login: the delivered command appears at the user-level location of the managed home, Cursor's rules in the workspace, teardown removes them, the instance is stopped and the home stays; not-created and busy end the launch without starting any instance; own-instance-running while an instance of the test's own runs, and managed-instance-running for a launch with the setting off while the managed instance runs
+  status: pending
+- test_name: sac_m17_antigravity_project_in_the_managed_home_only
+  file: crates/ah-agents/tests/managed_home_macos.rs
+  description: (macOS) a launch into a folder without a project creates one in the managed home's registry; a listing of the user's own ~/.gemini before and after is identical
+  status: pending
+
+*** Spec Changes
+- spec: specs/Shared-Agent-Configuration/README.md
+  sections: Delivery: where translated artifacts go (GUI applications; An opt-in managed home for the GUI applications); Open design points (item 5)
+  summary: An opt-in setting, off by default and honoured only from the configured tier, launches the GUI application on a managed home under the state directory beside the daemon database, which the user signs in to once and every sandbox backend hides; delivery by rule 2 for what the application reads from its home; one session or sign-in at a time; not-created, busy, own-instance-running and managed-instance-running, with no fallback to the user's application; what the instances share on macOS is measured before the launch is built; Antigravity's project in the managed home's own registry; a guard against launches from inside a session, stated as a guard and not a boundary; Linux and Windows refused. Open design point 5 points to it.
+  commits: docs(sac): specify the opt-in managed home for the GUI launchers
+  approval: pending
+- spec: specs/Shared-Agent-Configuration/Agent-Specific.md
+  sections: The agent table (the GUI applications' exception; the class T in the Security paragraph); The GUI applications (cursor, antigravity)
+  summary: The class T (the configured tier only, no consent admits another value) and the single agent-specific key managed-home of the two GUI applications' tables.
+  commits: docs(sac): specify the opt-in managed home for the GUI launchers
+  approval: pending
+- spec: specs/Cursor-Launcher.md
+  sections: The Cursor GUI under SAC-M9 (Delivery)
+  summary: With the managed home on, the launcher's own Cursor runs on it with the system keychain, gets commands by rule 2 and is stopped when the session ends; rules stay in the workspace; only while the user's own Cursor is quit.
+  commits: docs(sac): specify the opt-in managed home for the GUI launchers
+  approval: pending
+- spec: specs/Antigravity-Launcher.md
+  sections: The Antigravity GUI under SAC-M9 (Delivery); Project model (MCP servers); Open questions (12)
+  summary: With the managed home on, the launcher's own instance runs on it, delivers by rule 2 (each piece unverified until measured) and is stopped when the session ends; a folder's project may be created in the managed home's own registry, never in the user's ~/.gemini; open question 12 stays open for the user's own application.
+  commits: docs(sac): specify the opt-in managed home for the GUI launchers
+  approval: pending
+- spec: specs/CLI/agent-config.md
+  sections: ah agent-config managed-home
+  summary: sign-in creates and holds the home and opens the application on it, printing the user's Cursor extension names only; remove deletes it without following a link after the user confirms they signed out, refused while held; both refused inside a session, without a terminal and on Linux and Windows.
+  commits: docs(sac): specify the opt-in managed home for the GUI launchers
+  approval: pending
+- spec: specs/Configuration.md
+  sections: Security-critical keys and the monotonic policy floor
+  summary: The two managed-home keys are honoured only from the configured tier, as the Manager's mandate is; an untrusted layer's or the invoking user's value is ignored and reported, and --managed-home is the per-launch route under its own guard.
+  commits: docs(sac): specify the opt-in managed home for the GUI launchers
+  approval: pending
