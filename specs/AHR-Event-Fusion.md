@@ -1305,12 +1305,15 @@ in every AHR-visible and site-facing surface:
   are **never** included in site-facing session-event streams or in shared/exported AHR
   files by default.
 
-Because AHR records persist only the shielded form, replaying a session shows
-placeholders in the captured request/response payloads, never the real secret. Conformance:
+AHR records persist captured request/response payloads in the shielded form, so replaying a
+session shows placeholders there for the secrets that shielding found. What the other parts of a recording
+can contain is in [Outbound-Secret-Shielding.md](Outbound-Secret-Shielding.md) § "Security and
+audit"; a recording is handled as secret material in all cases. Conformance:
 an undeclared backstop hit MUST emit `SecretShielded` with a `pattern:*` signature id (or
 salted hash), never the matched value; a declared-secret event MUST NOT carry the
 operator-chosen name or a raw count in any AHR-visible or site-facing surface; a scan of
-exported AHR files for known sentinel secret values and names finds none.
+exported AHR files for registered sentinel secret values and for secret names finds none
+(☐ planned for output that isn't a captured payload).
 
 ### Security Audit Stream (tamper-evident) vs. AHR (observability)
 

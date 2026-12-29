@@ -318,11 +318,19 @@ the transparent interpose path).
 
 - The value↔placeholder map holds real secret values in proxy memory only; it is
   never logged and never written to disk.
-- AHR recordings store the **shielded** (tokenized) form of requests/responses;
-  the real secret value is never persisted to an AHR record. The shielding
+- AHR recordings store the **shielded** (tokenized) form of requests/responses.
+  The shielding
   detector is shared with the existing payload-redaction step described in
   [LLM-Request-Capture](LLM-Request-Capture.md) and
   [AHR-Event-Fusion](AHR-Event-Fusion.md).
+- Every producer of a recording replaces the session's registered secret values
+  before it writes, including a value split across two writes (☐ planned for
+  terminal and command output, tool results, errors and attachments). If a
+  producer can't read the registered values, it writes a gap marker instead of the
+  bytes. Only registered values, in the form in which they were registered, are
+  replaced. A value that nobody registered, or that a program printed in another
+  form, such as Base64, stays in the recording. Recordings are therefore handled
+  as secret material in all cases. _Design choice, 2026-12-23._
 - Observability events (`SecretShielded`, `SecretLeakBlocked`,
   `SecretShieldDegraded`) MUST carry a **static, safe `secret_id`** — a signature ID
   (`pattern:aws_access_key_id`), an opaque salted hash, or a config-assigned opaque
