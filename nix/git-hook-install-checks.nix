@@ -59,7 +59,7 @@
             nativeBuildInputs = [
               pkgs.bash
               pkgs.coreutils
-              pkgs.git
+              pkgs.git-from-nixpkgs-agents
               pkgs.gnugrep
               pkgs.gnused
               pkgs.python3
