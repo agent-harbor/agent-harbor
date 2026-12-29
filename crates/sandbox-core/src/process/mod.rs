@@ -59,6 +59,7 @@ use crate::namespaces::NamespaceConfig;
 pub mod dns_filter;
 /// Termination signals sent to a launcher reach the command it waits for.
 use ah_proc_contain::forward_signals;
+mod copy_roots;
 /// The credential folders of a home folder: hidden in every sandbox, and no
 /// place for a launch to work in or be given.
 pub mod credential_folders;
@@ -216,6 +217,19 @@ struct LaunchOptions {
     /// Agent Harbor's managed state root, hidden whole (see
     /// [`ProcessManager::with_agent_harbor_state_root`]).
     agent_harbor_state_root: Option<std::path::PathBuf>,
+    /// Further folders of workspace copies to cover, beside
+    /// `ah_domain_types::ZFS_CLONE_MOUNT_ROOT` (see
+    /// [`ProcessManager::with_snapshot_copy_root`]).
+    snapshot_copy_roots: Vec<std::path::PathBuf>,
+    /// The session's own copy that the launcher grants at its own path (see
+    /// [`ProcessManager::with_own_snapshot_copy`]).
+    own_snapshot_copy: Option<std::path::PathBuf>,
+    /// The repository root the launcher grants for the working directory
+    /// (see [`ProcessManager::with_own_workspace_root`]).
+    own_workspace_root: Option<std::path::PathBuf>,
+    /// A folder of the session's own copy and the host folder it is the copy
+    /// of (see [`ProcessManager::with_own_copy_origin`]).
+    own_copy_origin: Option<(std::path::PathBuf, std::path::PathBuf)>,
     /// Opt-in process attribution marker for trusted pre-retirement reporting.
     observation_marker: Option<(String, String)>,
     /// Place the workload in a delegated cgroup subtree with its own cgroup
@@ -253,6 +267,10 @@ struct PreparedLaunch {
     /// so that the launcher can create the missing ones before it forks.
     /// Empty for a launch without the full sandbox mount tree.
     state_roots: Vec<std::path::PathBuf>,
+    /// Where the folders of workspace copies would be seen in this sandbox,
+    /// which it covers (see [`ProcessManager::plan_copy_root_covers`]).
+    /// Empty for a launch without the full sandbox mount tree.
+    copy_root_covers: Vec<std::path::PathBuf>,
 }
 
 /// (De)serialize cBPF instructions as `(code, jt, jf, k)` tuples, for the
@@ -1592,6 +1610,59 @@ impl ProcessManager {
         self
     }
 
+    /// Cover `root` as a folder of workspace copies too, beside
+    /// [`ah_domain_types::ZFS_CLONE_MOUNT_ROOT`], which is always covered: the
+    /// sandbox covers it wherever its view would show it, and refuses a grant
+    /// that lies in it outside the session's own copy
+    /// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.2). A folder is
+    /// only ever added, never taken away.
+    pub fn with_snapshot_copy_root(mut self, root: std::path::PathBuf) -> Self {
+        self.launch_options.snapshot_copy_roots.push(root);
+        self
+    }
+
+    /// Name `copy`, a folder in a folder of workspace copies that the
+    /// launcher grants at its own path, as the session's own copy: a launch
+    /// inside a branch view that keeps its copy visible at the provider's
+    /// path. The launcher names it only once it has verified that the
+    /// process runs in that very copy. A grant in it is then accepted, and it
+    /// is carried across the cover of the folder of copies; the rest of that
+    /// folder stays covered.
+    pub fn with_own_snapshot_copy(mut self, copy: Option<std::path::PathBuf>) -> Self {
+        self.launch_options.own_snapshot_copy = copy;
+        self
+    }
+
+    /// Name `root`, the repository root at or above the working directory
+    /// that the launcher itself grants (`ah sandbox` and `ah agent start` in
+    /// place, in an existing copy). In a folder of workspace copies it counts
+    /// as an own place, with what lies below it, only when it is written
+    /// without a link, lies in the same copy as the working directory, at or
+    /// above it, is or holds neither the home nor a copy of the home, and is,
+    /// holds or lies in no copy of a credential folder; otherwise the launch
+    /// is refused
+    /// ([`ProcessManager::plan_copy_root_covers`]). Outside such a folder it
+    /// changes nothing.
+    pub fn with_own_workspace_root(mut self, root: Option<std::path::PathBuf>) -> Self {
+        self.launch_options.own_workspace_root = root;
+        self
+    }
+
+    /// Name `(copy, source)`: `copy`, a folder of the session's own copy in a
+    /// folder of workspace copies, is the copy of the host folder `source`
+    /// (a branch view bound over its source path names both). A copy keeps
+    /// the tree it was made of, so this places the whole copy: the copy of a
+    /// credential folder or of the home in it is then found where it lies,
+    /// not by its name. Without it, or for another copy, the names decide
+    /// and the check fails closed ([`ProcessManager::plan_copy_root_covers`]).
+    pub fn with_own_copy_origin(
+        mut self,
+        origin: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    ) -> Self {
+        self.launch_options.own_copy_origin = origin;
+        self
+    }
+
     /// Install the deny-risky seccomp filter (kernel keyring, `bpf`,
     /// `io_uring`, `ptrace`, the mount and namespace APIs, module loading,
     /// ...) on the workload immediately before it execs: the filter the
@@ -1961,6 +2032,7 @@ impl ProcessManager {
             && self.mount_namespace_scope == MountNamespaceScope::Sandbox
         {
             self.refuse_credential_folders(&credential_folders::credential_homes())?;
+            prepared.copy_root_covers = self.plan_copy_root_covers()?;
             let daemon_dir = self.launch_options.agent_harbor_daemon_dir.as_deref();
             let state_root = self.launch_options.agent_harbor_state_root.as_deref();
             if let Some(root) = state_root.filter(|root| !root.is_absolute()) {
@@ -3054,6 +3126,12 @@ impl ProcessManager {
             &plan,
             &mounted_overlays,
         )?;
+
+        // The folders of workspace copies (a ZFS clone holds the whole dataset
+        // it was made of) are covered wherever this view shows them, after the
+        // covers above, so the session's own copy is carried with the covers
+        // that lie in it.
+        self.cover_copy_roots(&prepared.copy_root_covers, &mounted_overlays)?;
 
         // Hide prohibited device paths (Docker sockets, /dev/mem, /dev/kmem, etc.)
         // by mounting empty tmpfs filesystems over them. When `allow_containers` is

@@ -180,6 +180,13 @@ pub fn path_hash(path: &Path) -> String {
     format!("{:08x}", hash as u32)
 }
 
+/// The folder below which the snapshots daemon mounts the ZFS clones of
+/// workspaces, one folder per clone ([`zfs_clone_mount_component`]). A clone
+/// holds the whole dataset it was made of, so every Linux sandbox covers this
+/// folder wherever its view would show it, except the session's own copy
+/// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.2).
+pub const ZFS_CLONE_MOUNT_ROOT: &str = "/tmp/ah-zfs-clones";
+
 /// Build the stable directory component used for daemon-owned ZFS clone mounts.
 ///
 /// The readable prefix is not an identity boundary: it is truncated and

@@ -97,6 +97,12 @@ pub struct Sandbox {
     agent_harbor_daemon_dir: Option<std::path::PathBuf>,
     /// See [`Sandbox::with_agent_harbor_state_root`].
     agent_harbor_state_root: Option<std::path::PathBuf>,
+    /// See [`Sandbox::with_own_snapshot_copy`].
+    own_snapshot_copy: Option<std::path::PathBuf>,
+    /// See [`Sandbox::with_own_workspace_root`].
+    own_workspace_root: Option<std::path::PathBuf>,
+    /// See [`Sandbox::with_own_copy_origin`].
+    own_copy_origin: Option<(std::path::PathBuf, std::path::PathBuf)>,
     /// See [`Sandbox::allowing_nested_sandboxes`].
     nested_sandboxes: bool,
     /// See [`Sandbox::with_namespace_creation_denied`].
@@ -167,6 +173,9 @@ impl Sandbox {
             egress_allowlist_networks: Vec::new(),
             agent_harbor_daemon_dir: None,
             agent_harbor_state_root: None,
+            own_snapshot_copy: None,
+            own_workspace_root: None,
+            own_copy_origin: None,
             nested_sandboxes: false,
             deny_namespace_creation: false,
         }
@@ -209,6 +218,9 @@ impl Sandbox {
             egress_allowlist_networks: Vec::new(),
             agent_harbor_daemon_dir: None,
             agent_harbor_state_root: None,
+            own_snapshot_copy: None,
+            own_workspace_root: None,
+            own_copy_origin: None,
             nested_sandboxes: false,
             deny_namespace_creation: false,
         }
@@ -430,6 +442,30 @@ impl Sandbox {
     /// [`process::ProcessManager::with_agent_harbor_state_root`]).
     pub fn with_agent_harbor_state_root(mut self, root: Option<std::path::PathBuf>) -> Self {
         self.agent_harbor_state_root = root;
+        self
+    }
+
+    /// Name the session's own copy that the launcher grants at its own path
+    /// (see [`process::ProcessManager::with_own_snapshot_copy`]).
+    pub fn with_own_snapshot_copy(mut self, copy: Option<std::path::PathBuf>) -> Self {
+        self.own_snapshot_copy = copy;
+        self
+    }
+
+    /// Name the repository root that the launcher grants for the working
+    /// directory (see [`process::ProcessManager::with_own_workspace_root`]).
+    pub fn with_own_workspace_root(mut self, root: Option<std::path::PathBuf>) -> Self {
+        self.own_workspace_root = root;
+        self
+    }
+
+    /// Name a folder of the session's own copy and the host folder it is the
+    /// copy of (see [`process::ProcessManager::with_own_copy_origin`]).
+    pub fn with_own_copy_origin(
+        mut self,
+        origin: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    ) -> Self {
+        self.own_copy_origin = origin;
         self
     }
 
@@ -678,6 +714,10 @@ impl Sandbox {
             process_manager.with_agent_harbor_daemon_dir(self.agent_harbor_daemon_dir.clone());
         process_manager =
             process_manager.with_agent_harbor_state_root(self.agent_harbor_state_root.clone());
+        process_manager = process_manager
+            .with_own_snapshot_copy(self.own_snapshot_copy.clone())
+            .with_own_workspace_root(self.own_workspace_root.clone())
+            .with_own_copy_origin(self.own_copy_origin.clone());
         if let Some(placement) = nested {
             process_manager = process_manager.with_nested_cgroup_delegation(placement);
         }

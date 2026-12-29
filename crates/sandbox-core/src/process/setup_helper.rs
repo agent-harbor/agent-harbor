@@ -1342,6 +1342,7 @@ mod tests {
                 PathBuf::from("/home/u/.local/state/agent-harbor"),
                 PathBuf::from("/ah"),
             ],
+            copy_root_covers: vec![PathBuf::from("/tmp/ah-zfs-clones")],
         };
         let cwd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/not-utf8-\xff"));
         let payload = SetupPayload::new(
@@ -1382,6 +1383,11 @@ mod tests {
                 PathBuf::from("/home/u/.local/state/agent-harbor"),
                 PathBuf::from("/ah")
             ]
+        );
+        assert_eq!(
+            decoded.prepared.copy_root_covers,
+            [PathBuf::from("/tmp/ah-zfs-clones")],
+            "the places to cover must reach the setup helper"
         );
         let decoded_program = decoded.prepared.syscall_filter.expect("filter");
         let fields = |p: &[libc::sock_filter]| {

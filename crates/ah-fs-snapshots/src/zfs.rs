@@ -1479,7 +1479,7 @@ impl ZfsProvider {
         observed: Option<PathBuf>,
     ) -> Result<PathBuf> {
         Self::validate_daemon_clone_mountpoint_in(
-            Path::new("/tmp/ah-zfs-clones"),
+            Path::new(ah_domain_types::ZFS_CLONE_MOUNT_ROOT),
             dataset,
             returned,
             observed,

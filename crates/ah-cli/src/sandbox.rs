@@ -1801,7 +1801,7 @@ impl SandboxRunArgs {
             .map(PathBuf::from)
             // Keep the branch's working copy reachable at its provider path, so
             // launches inside this sandbox can confirm they are in the branch.
-            .chain(keep_branch_copy_visible)
+            .chain(keep_branch_copy_visible.clone())
             .collect();
         #[allow(unused_variables)]
         let overlay: Vec<PathBuf> =
@@ -2397,6 +2397,14 @@ impl SandboxRunArgs {
                         None,
                     )
                 };
+            // The repository root this launch itself grants for its working
+            // directory in place (`live_git_binds`), named to the sandbox:
+            // inside a copy it counts as the session's own only as sandbox-core
+            // allows (`with_own_workspace_root`).
+            let own_workspace_root = match (&agentharborfs_overlay_config, git_binds.as_slice()) {
+                (None, [root]) => Some(root.clone()),
+                _ => None,
+            };
             let mount_rw: Vec<PathBuf> = mount_rw.iter().cloned().chain(git_binds).collect();
 
             tracing::info!(
@@ -2497,6 +2505,11 @@ impl SandboxRunArgs {
                     .filter(|dir| dir.is_absolute()),
                 allow_nested_sandbox,
             })?
+            // The branch's copy granted at its provider path is this
+            // session's own copy, verified above.
+            .with_own_snapshot_copy(keep_branch_copy_visible.clone())
+            .with_own_workspace_root(own_workspace_root.clone())
+            .with_own_copy_origin(crate::branch_context::own_copy_origin())
             .with_process_config({
                 // Build sandbox context file so `ah agent fs snapshot` inside the
                 // sandbox can use the correct provider without auto-detection.

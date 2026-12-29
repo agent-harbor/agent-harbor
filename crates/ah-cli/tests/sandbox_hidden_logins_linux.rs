@@ -885,20 +885,63 @@ fn a_registry_that_cannot_be_found_refuses_the_sandbox() {
     }
 }
 
-/// A `storage-path` of another kind in the user's configuration is ignored by
-/// the configuration, which then reads it as unset: the registry's place is
-/// not known, and the sandbox is refused; its command does not run.
+/// A `storage-path` of another kind in the user's configuration fails the
+/// schema, so the configuration drops the whole file and reads the key as
+/// unset: the registry's place is not known, and the sandbox is refused,
+/// naming the file and the key; its command does not run.
 #[test]
 fn a_registry_path_of_another_kind_refuses_the_sandbox() {
     let harness = Harness::new("registry-path-kind", true);
     harness.configure("[credentials]\nstorage-path = 5\n");
+    let file = harness.config_folder().join("config.toml");
+    let refusal = format!(
+        "the credential registry is not known: configuration_layer_invalid: the User-scope \
+         configuration layer at {} is not a valid configuration layer, so it contributed \
+         nothing to the resolved configuration — credentials.storage-path: ",
+        file.display()
+    );
     for launcher in BOTH {
-        harness.refused(
-            launcher,
-            &[],
-            "the credential registry is not known: configuration_value_ignored",
-            &|_| (),
-        );
+        harness.refused(launcher, &[], &refusal, &|_| ());
+    }
+}
+
+/// A file whose value of another kind at a protected table is ignored, the
+/// rest of it applying, and that mentions `storage-path`: the registry's
+/// place may have been in what was ignored, so the sandbox is refused, naming
+/// the file and the ignored key. The same ignored value in a file that does
+/// not mention the registry stops no launch.
+///
+/// The key's own value cannot be ignored this way from a host file: the
+/// schema refuses a `[credentials]` table or `storage-path` of another kind
+/// first, and the whole file is dropped
+/// ([`a_registry_path_of_another_kind_refuses_the_sandbox`]).
+#[test]
+fn an_ignored_value_in_a_file_naming_the_registry_refuses_the_sandbox() {
+    let harness = Harness::new("registry-value-ignored", true);
+    let registry = harness.path("registry");
+    harness.configure("network = []\n");
+    for launcher in BOTH {
+        let workspace = harness.workspace();
+        let ran = workspace.join("ran");
+        harness.launch(launcher, &workspace, &[], &format!(": > {}", quoted(&ran)));
+        if !ran.exists() {
+            harness.fail(format!(
+                "{launcher:?}: the command must run when the file does not mention the registry"
+            ));
+        }
+    }
+    harness.configure(&format!(
+        "network = []\n\n[credentials]\nstorage-path = {registry:?}\n"
+    ));
+    let file = harness.config_folder().join("config.toml");
+    let refusal = format!(
+        "the credential registry is not known: configuration_value_ignored: the User-scope \
+         configuration layer at {} has a value of another kind at or above a protected key, \
+         so that value is ignored and the rest of the layer applies — network: ",
+        file.display()
+    );
+    for launcher in BOTH {
+        harness.refused(launcher, &[], &refusal, &|_| ());
     }
 }
 
@@ -1229,8 +1272,24 @@ fn shown_cache(harness: &Harness) -> (PathBuf, Probe) {
     (cache, Probe::open("shown-cache", &file))
 }
 
-/// A profile in static mode whose host view leaves out the home folder.
-const NARROW: &str = "[sandbox-profiles.narrow]\nhost-view = \"system\"\nmode = \"static\"\n";
+/// A profile in static mode whose host view leaves out the home folder, with
+/// the host's network: what the view hides does not depend on the network,
+/// and with the network at `none` `ah agent start` reaches its model through
+/// the egress filter, which this host view cannot always start
+/// ([`the_narrow_view_with_the_egress_filter_is_refused_or_hides`]).
+const NARROW: &str =
+    "[sandbox-profiles.narrow]\nhost-view = \"system\"\nmode = \"static\"\nnetwork = \"host\"\n";
+
+/// [`NARROW`] with the network at `none`.
+const NARROW_FILTERED: &str =
+    "[sandbox-profiles.narrow]\nhost-view = \"system\"\nmode = \"static\"\n";
+
+/// What `ah agent start` says when the egress filter cannot put its own
+/// `resolv.conf` over `/etc/resolv.conf`.
+const EGRESS_FILTER_REFUSAL: &str = "Failed to install per-host egress allowlist firewall: \
+     Process execution failed: Failed to bind-mount the filtering resolver's resolv.conf over \
+     /etc/resolv.conf: ENOENT: No such file or directory — refusing to run with the guest \
+     resolving via an unfiltered upstream";
 
 /// In static mode a sandbox shows the tool caches that the environment names.
 /// One in a hidden folder stays hidden, also when the host view leaves that
@@ -1479,6 +1538,70 @@ fn an_ordinary_tool_cache_is_shown() {
     let probes = [Probe::open("cargo", &file)];
     harness.check(&BOTH, &STATIC, &probes);
     harness.check_narrow(&probes, &|_| ());
+}
+
+/// `ah agent start` in [`NARROW_FILTERED`], whose network is `none`: the
+/// agent reaches its model through the egress filter, which puts its own
+/// `resolv.conf` over `/etc/resolv.conf`. Where that file leads into `/run`,
+/// which this host view leaves out, the mount fails and the launch is refused
+/// with [`EGRESS_FILTER_REFUSAL`] before the agent runs, the login nowhere in
+/// its output; where the mount succeeds, the agent runs and the login in a
+/// hidden folder stays hidden from it. The log says which of the two held.
+#[test]
+fn the_narrow_view_with_the_egress_filter_is_refused_or_hides() {
+    let harness = Harness::new("narrow-filtered", true);
+    harness.configure(NARROW_FILTERED);
+    let cache = harness.path("ah/agents/codex/.cargo");
+    let login = cache.join("login");
+    plant(&login);
+    let probes = [Probe::hidden("cargo", &login)];
+    let name_cache = |command: &mut Command| {
+        command.env("CARGO_HOME", &cache);
+    };
+    harness.check_outside(&probes, &name_cache);
+    // The stand-in agent lies outside that view, so the launch is given it.
+    let agents = harness.path("bin");
+    let flags = [
+        "--sandbox-profile",
+        "narrow",
+        "--mount-ro",
+        agents.to_str().expect("a UTF-8 path"),
+    ];
+    let workspace = harness.workspace();
+    let report = workspace.join("report");
+    let output = harness.launch_with(
+        Launcher::AgentStart,
+        &workspace,
+        &flags,
+        &script(&probes, &report),
+        &name_cache,
+    );
+    let into_run =
+        std::fs::canonicalize("/etc/resolv.conf").is_ok_and(|target| target.starts_with("/run"));
+    if output.status.success() {
+        harness.note(format!(
+            "HELD: the launch ran and the login stays hidden \
+             (/etc/resolv.conf leads into /run: {into_run})"
+        ));
+        harness.compare(Launcher::AgentStart, &output, &report, &probes);
+        return;
+    }
+    harness.note(format!(
+        "HELD: the launch was refused (/etc/resolv.conf leads into /run: {into_run})"
+    ));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.contains(EGRESS_FILTER_REFUSAL) {
+        harness.fail(format!(
+            "the refusal does not say {EGRESS_FILTER_REFUSAL:?}: {stderr}"
+        ));
+    }
+    if report.exists() {
+        harness.fail("the agent ran before the refusal");
+    }
+    if stdout.contains(PLANTED.trim()) || stderr.contains(PLANTED.trim()) {
+        harness.fail("the login is in the output of the refused launch");
+    }
 }
 
 /// A tool cache that contains hidden folders does not show them.
@@ -1932,6 +2055,39 @@ fn a_launch_in_a_branch_of_a_workspace_around_a_state_folder_is_refused() {
                 .env("AH_BRANCH_EXEC_PATH", &copy);
         });
     }
+}
+
+/// Inside a branch that is seen at its source's path, `ah agent start` keeps
+/// the branch's copy visible at the provider's path, whatever its working
+/// directory. So the branch is judged even when the launch's working
+/// directory lies outside it. Control: the same launch outside every branch
+/// starts.
+#[test]
+fn an_agent_started_outside_a_branch_it_is_in_judges_the_branch() {
+    let harness = Harness::new("outside-the-branch", true);
+    let (workspace, reason, prepare) = around_a_state_folder(&harness);
+    let copy = harness.path("copy");
+    std::os::unix::fs::symlink(&workspace, &copy).expect("link");
+    let outside = harness.workspace();
+
+    let ran = outside.join("ran");
+    let script = format!(": > {}", quoted(&ran));
+    let output = harness.launch_with(Launcher::AgentStart, &outside, &[], &script, &prepare);
+    if !output.status.success() || !ran.exists() {
+        harness.fail(format!(
+            "control: a launch outside every branch must start; {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    std::fs::remove_file(&ran).expect("remove the control's mark");
+
+    harness.refused_in(Launcher::AgentStart, &outside, &[], &reason, &|command| {
+        prepare(command);
+        command
+            .env("AH_BRANCH_ID", "a-branch")
+            .env("AH_BRANCH_PATH", &workspace)
+            .env("AH_BRANCH_EXEC_PATH", &copy);
+    });
 }
 
 /// `ah branch create` makes the workspace of a session that a server or a

@@ -12367,10 +12367,19 @@ impl AgentStartArgs {
                         workspace.working_copy != ah_fs_snapshots::WorkingCopyMode::InPlace
                     })
                     .map(|workspace| workspace.provider.clone());
-                extended_mount_rw.extend(crate::sandbox::live_git_binds(
+                let git_binds = crate::sandbox::live_git_binds(
                     &config.working_dir,
                     workspace_provider.as_ref(),
-                ));
+                );
+                // The repository root this launch grants for its working
+                // directory, named to the sandbox: inside a copy it counts as
+                // the session's own only as sandbox-core allows
+                // (`with_own_workspace_root`).
+                let own_workspace_root = match git_binds.as_slice() {
+                    [root] => Some(root.clone()),
+                    _ => None,
+                };
+                extended_mount_rw.extend(git_binds);
                 // SDS7: a directory data source granted read-write is a writable
                 // area; the read-only ones and the hidden ones are passed below.
                 extended_mount_rw.extend(self.directory_exposure.read_write.iter().cloned());
@@ -12506,6 +12515,12 @@ impl AgentStartArgs {
                     agent_harbor_state_root.as_deref(),
                 )?
                 .with_agent_harbor_state_root(agent_harbor_state_root.clone())
+                // Inside a path-preserving branch view the branch's copy is
+                // granted at its provider path too (above); it is this
+                // session's own copy, verified there.
+                .with_own_snapshot_copy(crate::branch_context::provider_path_to_keep_visible())
+                .with_own_workspace_root(own_workspace_root.clone())
+                .with_own_copy_origin(crate::branch_context::own_copy_origin())
                 // The agent's sandbox never outlives this launcher, even when
                 // it is `SIGKILL`ed: the setup helper and the PID-namespace
                 // init die with it, and the init's death kills the whole

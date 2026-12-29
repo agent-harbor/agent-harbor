@@ -235,6 +235,17 @@ impl AgentStartArgs {
         .concat();
         launch_places::refuse_credential_folders(&[&working_dir, &current], &granted)?;
 
+        // Inside a path-preserving branch view the launch grants the branch's
+        // copy at the provider's path whatever its working directory is
+        // (`provider_path_to_keep_visible`), so that view is judged as a
+        // workspace about to be copied even when the working directory lies
+        // outside it.
+        let kept_view = crate::branch_context::provider_path_to_keep_visible()
+            .and_then(|_| crate::branch_context::inherited_branch_view());
+        if let Some(view) = kept_view {
+            launch_places::check_entered_view(&view)?;
+        }
+
         let view = attached.map(|branch| branch.view.clone()).or_else(|| {
             crate::branch_context::inherited_branch_view().filter(|view| {
                 super::path_is_inside_entered_branch(&working_dir, view.visible_path())

@@ -63,19 +63,21 @@ pub(crate) fn check_command(
     if let Some(view) = entered {
         return check_entered_view(&view);
     }
-    let tmpfs_size = config.tmpfs_size.as_deref();
     match provider {
         FsSnapshotsType::Disable => Ok(()),
-        FsSnapshotsType::Zfs if hides_its_copy(&SnapshotProviderKind::Zfs, tmpfs_size) => Ok(()),
+        FsSnapshotsType::Zfs if hides_its_copy(&SnapshotProviderKind::Zfs) => Ok(()),
         FsSnapshotsType::Auto => {
-            let Err(refusal) = refuse_copy(source) else {
+            // A workspace that cannot be judged is refused whatever the
+            // provider; only a refusal may be lifted by a provider whose copy
+            // the sandbox hides.
+            let Some(refusal) = copy_refusal(source)? else {
                 return Ok(());
             };
             // Few workspaces come this far, so the probe, which can be slow,
             // is made a second time only for them.
             let probed = ah_fs_snapshots::probe_all_providers(source)?;
             match ah_fs_snapshots::select_best_provider_index(&probed) {
-                Some(best) if !hides_its_copy(&probed[best].kind, tmpfs_size) => Err(refusal),
+                Some(best) if !hides_its_copy(&probed[best].kind) => Err(refusal),
                 _ => Ok(()),
             }
         }
@@ -83,13 +85,14 @@ pub(crate) fn check_command(
     }
 }
 
-/// Whether `ah sandbox` shows the copy that a provider of `kind` makes at the
-/// workspace's own path alone, where the covers lie. A ZFS clone is mounted
-/// below `/tmp`, which the sandbox replaces with a private one unless
-/// `tmpfs_size` turns that off. The copies of the other providers lie at
-/// places that stay visible.
-fn hides_its_copy(kind: &SnapshotProviderKind, tmpfs_size: Option<&str>) -> bool {
-    matches!(kind, SnapshotProviderKind::Zfs) && !matches!(tmpfs_size, Some("" | "0"))
+/// Whether `ah sandbox` shows the copy that a provider of `kind` makes only
+/// where the covers lie. A ZFS clone is bound over the mount point of the
+/// dataset it was made of, where the covers are made, and at its own path, in
+/// [`ah_domain_types::ZFS_CLONE_MOUNT_ROOT`], every sandbox covers it whole,
+/// whatever `/tmp` it has (`sandbox_core::ProcessManager::with_snapshot_copy_root`).
+/// The copies of the other providers lie at places that stay visible.
+fn hides_its_copy(kind: &SnapshotProviderKind) -> bool {
+    matches!(kind, SnapshotProviderKind::Zfs)
 }
 
 /// Check a launch in a branch that another command made and this process
@@ -147,7 +150,22 @@ pub(crate) fn refuse_credential_folders(working_dirs: &[&Path], granted: &[PathB
 /// When the launch is refused, naming the folder, or when a place cannot be
 /// resolved, so that the comparison is not possible.
 pub(crate) fn refuse_copy(source: &Path) -> Result<()> {
-    refuse_credential_folders(&[source], &[])?;
+    match copy_refusal(source)? {
+        Some(refusal) => Err(refusal),
+        None => Ok(()),
+    }
+}
+
+/// Why a copy of `source` is refused ([`refuse_copy`]), or `None`.
+///
+/// # Errors
+///
+/// When a place cannot be resolved, so that the comparison is not possible:
+/// such a launch is refused whatever the provider.
+fn copy_refusal(source: &Path) -> Result<Option<anyhow::Error>> {
+    if let Err(refusal) = refuse_credential_folders(&[source], &[]) {
+        return Ok(Some(refusal));
+    }
     let source = resolve_named_path(&std::path::absolute(source)?).with_context(|| {
         format!(
             "the sandbox is not started: the workspace {} cannot be resolved",
@@ -157,12 +175,12 @@ pub(crate) fn refuse_copy(source: &Path) -> Result<()> {
     let hiding = SandboxHiding::of_this_host()?;
     let logins: Vec<PathBuf> = hiding.homes.into_iter().chain(hiding.logins).collect();
     if let Some(place) = logins.iter().find(|place| source.starts_with(place)) {
-        anyhow::bail!(
+        return Ok(Some(anyhow::anyhow!(
             "the sandbox is not started: the workspace {} is or lies in {}, which holds logins, \
              and would be copied out of it. Use another folder",
             source.display(),
             place.display()
-        );
+        )));
     }
     let homes = credential_homes();
     let lookup = |key: &str| std::env::var_os(key);
@@ -185,44 +203,50 @@ pub(crate) fn refuse_copy(source: &Path) -> Result<()> {
             continue;
         };
         if resolved.starts_with(&source) {
-            anyhow::bail!(
+            return Ok(Some(anyhow::anyhow!(
                 "the sandbox is not started: the workspace {} holds {}, which a sandbox hides, \
                  and a copy of the workspace would show it. Start in a folder that does not hold \
                  it, or without a copy: `ah sandbox --fs-snapshots disable`, `ah agent start \
                  --working-copy in-place`",
                 source.display(),
                 place.display()
-            );
+            )));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Only a ZFS clone below a private `/tmp` is out of sight.
+    /// A workspace that cannot be resolved (a link to nothing) is an error,
+    /// not a refusal that a provider could lift.
     #[test]
-    fn a_copy_is_hidden_only_below_a_private_tmp() {
-        let zfs = SnapshotProviderKind::Zfs;
+    fn a_workspace_that_cannot_be_resolved_is_an_error_and_not_a_refusal() {
+        let temp = tempfile::tempdir().unwrap();
+        let link = temp.path().join("workspace");
+        std::os::unix::fs::symlink(temp.path().join("missing"), &link).unwrap();
+        let error = copy_refusal(&link).expect_err("an unresolvable workspace is an error");
         assert!(
-            hides_its_copy(&zfs, None) && hides_its_copy(&zfs, Some("256m")),
-            "a private /tmp hides a ZFS clone"
+            format!("{error:#}").contains("cannot be resolved"),
+            "{error:#}"
         );
+    }
+
+    /// Only a ZFS clone, whose folder every sandbox covers, is out of sight.
+    #[test]
+    fn a_copy_is_hidden_only_in_the_covered_folder_of_zfs_clones() {
         assert!(
-            !hides_its_copy(&zfs, Some("0")),
-            "the host's /tmp shows a ZFS clone"
+            hides_its_copy(&SnapshotProviderKind::Zfs),
+            "the sandbox covers a ZFS clone"
         );
         for kind in [
             SnapshotProviderKind::Git,
             SnapshotProviderKind::Btrfs,
             SnapshotProviderKind::AgentHarborFs,
         ] {
-            assert!(
-                !hides_its_copy(&kind, Some("256m")),
-                "a copy of {kind:?} stays visible"
-            );
+            assert!(!hides_its_copy(&kind), "a copy of {kind:?} stays visible");
         }
     }
 }
