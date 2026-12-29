@@ -2009,8 +2009,8 @@ in this section differs from them, they win.
         - **Branch creation**: Submitting instructions from a fork point creates a new session branch
       - **Timeline Search Mode**: Incremental search within the activity timeline
         - **Trigger**: Ctrl+F or `/` shortcut
-        - **UI**: Search input replaces footer temporarily
-        - **Navigation**: Ctrl+G next, Ctrl+Shift+G previous
+        - **UI**: A floating search bar at the top right of the centre column ([POP-33](Design-System/WebUI/modals-and-popups.md)), matching over all of the session's events ([FST-B-58](Design-System/WebUI/activity-feed-gui.md))
+        - **Navigation**: Enter next, Shift+Enter previous
         - **Highlighting**: Matching cards/text highlighted
       - **Footer Shortcuts**: Context-sensitive shortcuts displayed at bottom, the status bar's right-aligned contextual hints ([TDP-REQ21](WebUI-Task-Details-Page.md#tdp-req21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox))
         - **Timeline focused**: "↑↓ Navigate • Enter Expand • Ctrl+↑↓ Move Fork • Ctrl+F Search • Ctrl+M Message manager"

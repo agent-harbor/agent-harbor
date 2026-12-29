@@ -192,8 +192,15 @@ Top workflows, each of which must be fast and obvious from a screenshot:
   auto-growing textarea of the same font size and position (no jump > 2 px
   in the text's left edge), a 1 px brand border, and the hint line "Enter
   saves · Shift+Enter new line · Esc cancels" at ≥ 11 px. Approve and Reject
-  stay visible and enabled while editing. (Spec says saved on blur or
-  Ctrl/⌘+Enter; the code saves on Enter — see section 9's audit note.)
+  stay visible and enabled while editing. Approve clicked while the field
+  holds an unsaved edit approves the card as edited: the edit is saved
+  first, and the approval carries the saved card as its expected value; if
+  the save fails or conflicts, nothing is approved and the failure shows on
+  the card (RSB-17). Reject clicked while editing discards the edit.
+  ☐ Planned:
+  [WBG-M17](../../../milestones/2026-11-30-WebUI-Brief-Gaps.milestones.org).
+  (Spec says saved on blur or Ctrl/⌘+Enter; the code saves on Enter — see
+  section 9's audit note.)
 - **RSB-17** **Busy / failed action:** while Approve, Reject or a save runs,
   the buttons are disabled at 50 % opacity and the clicked one says what it
   does ("Approving…"); a failure prints one line in `--status-error` inside

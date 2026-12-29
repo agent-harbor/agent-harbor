@@ -777,6 +777,207 @@ pub enum ForkError {
     /// repository must start fresh instead.
     #[error("Fork refused by the repository LLM policy: {0}")]
     RepositoryLlmPolicy(#[from] ContractError),
+
+    /// The branched workspace holds something a fork's write would go
+    /// through or replace: a symbolic link, a file with another hard link, or
+    /// a special file, at the path named or on the way to it. A fork writes
+    /// nothing through such an entry (`write_in_workspace`).
+    #[error(
+        "the fork workspace holds {reason} at {path}, and a fork writes nothing through it: \
+         remove it from that workspace and resume again"
+    )]
+    WorkspaceEntryRefused {
+        /// The entry that refused the fork.
+        path: PathBuf,
+        /// What stands there.
+        reason: String,
+    },
+}
+
+/// The fork's refusal for what `error`, met while it `doing`s `path` below
+/// the branched workspace, says stands in the way: the entry it names, and
+/// what stands there. An error that refuses nothing stays an I/O error.
+#[cfg(unix)]
+fn workspace_refusal(
+    error: ah_domain_types::beneath::DeliveryError,
+    doing: &str,
+    path: &Path,
+) -> ForkError {
+    use ah_domain_types::beneath::DeliveryError;
+    let (path, reason) = match error {
+        DeliveryError::SymbolicLink { path } => (path, "a symbolic link"),
+        DeliveryError::HardLinked { path } => (path, "a file with another hard link"),
+        DeliveryError::NotRegularFile { path } => (path, "something other than a regular file"),
+        DeliveryError::NotPlannedRoot { path } | DeliveryError::NotDeliveredFile { path } => (
+            path,
+            "a directory or file that changed while it was examined",
+        ),
+        DeliveryError::NotOwned { path } => (path, "a file of another user"),
+        DeliveryError::Io { path: at, source } => {
+            return ForkError::Io(std::io::Error::new(
+                source.kind(),
+                format!(
+                    "cannot {doing} {}: {}: {source}",
+                    path.display(),
+                    at.display()
+                ),
+            ));
+        }
+        other => {
+            return ForkError::Io(std::io::Error::other(format!(
+                "cannot {doing} {}: {other}",
+                path.display()
+            )));
+        }
+    };
+    ForkError::WorkspaceEntryRefused {
+        path,
+        reason: reason.to_string(),
+    }
+}
+
+/// Write `bytes` as the file `path` below the fork's branched workspace
+/// `workspace`, never through a link: each directory from the workspace down
+/// is entered without following a symbolic link (a link there refuses the
+/// fork), a missing one is created the same way, and the file is written as a
+/// new file renamed over its name. What stands at the name must be nothing or
+/// a regular file with a single name: a symbolic link, a file with another
+/// hard link, a directory or a special file there refuses the fork, naming
+/// the path. Unix only; elsewhere the file is written by path.
+fn write_in_workspace(workspace: &Path, path: &Path, bytes: &[u8]) -> Result<(), ForkError> {
+    #[cfg(unix)]
+    {
+        use ah_domain_types::beneath::{Dir, EntryKind, Root};
+        use std::os::unix::fs::PermissionsExt as _;
+        let refused = |path: &Path, reason: &str| ForkError::WorkspaceEntryRefused {
+            path: path.to_path_buf(),
+            reason: reason.to_string(),
+        };
+        let walk = |error| workspace_refusal(error, "write", path);
+        let root = Root::planned(workspace);
+        let mut created = Vec::new();
+        let (dir, name) = Dir::parent_of(&root, path, Some(&mut created)).map_err(walk)?;
+        match dir.entry(&name).map_err(walk)? {
+            None | Some((EntryKind::File, false)) => {}
+            Some((EntryKind::SymbolicLink, _)) => return Err(refused(path, "a symbolic link")),
+            Some((EntryKind::File, true)) => {
+                return Err(refused(path, "a file with another hard link"));
+            }
+            Some((EntryKind::Directory, _)) => return Err(refused(path, "a directory")),
+            Some((EntryKind::Other, _)) => return Err(refused(path, "a special file")),
+        }
+        dir.replace(&name, bytes, &std::fs::Permissions::from_mode(0o600)).map_err(walk)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = workspace;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, bytes)?;
+        Ok(())
+    }
+}
+
+/// Refuse the fork when what Gemini's registry code
+/// ([`prepare_gemini_session_path`]) reads and writes by path in the branched
+/// `workspace` holds a symbolic link, a file with another hard link or a
+/// special file: `.gemini` itself, its `projects.json`, and its `tmp` and
+/// `history` trees, where the project folders and their `.project_root`
+/// markers are. The rest of `.gemini` (a person's commands or instructions,
+/// links there included) is not read by it and stays as it is.
+fn refuse_links_in_gemini_registry(workspace: &Path) -> Result<(), ForkError> {
+    let gemini = workspace.join(GEMINI_DIR);
+    #[cfg(unix)]
+    {
+        use ah_domain_types::beneath::{self, Dir, EntryKind, Root};
+        let root = Root::planned(workspace);
+        let dir = match Dir::open(&root, &gemini, None) {
+            Ok(dir) => dir,
+            Err(error) if beneath::is_not_found(&error) => return Ok(()),
+            Err(error) => return Err(workspace_refusal(error, "examine", &gemini)),
+        };
+        let registry = gemini.join(GEMINI_PROJECTS_FILE);
+        let refused = |reason: &str| ForkError::WorkspaceEntryRefused {
+            path: registry.clone(),
+            reason: reason.to_string(),
+        };
+        let found = dir
+            .entry(std::ffi::OsStr::new(GEMINI_PROJECTS_FILE))
+            .map_err(|error| workspace_refusal(error, "examine", &registry))?;
+        match found {
+            None | Some((EntryKind::File, false)) => {}
+            Some((EntryKind::SymbolicLink, _)) => return Err(refused("a symbolic link")),
+            Some((EntryKind::File, true)) => return Err(refused("a file with another hard link")),
+            Some((EntryKind::Directory, _)) => return Err(refused("a directory")),
+            Some((EntryKind::Other, _)) => return Err(refused("a special file")),
+        }
+    }
+    for tree in ["tmp", "history"] {
+        refuse_links_in_workspace_tree(workspace, &gemini.join(tree))?;
+    }
+    Ok(())
+}
+
+/// Refuse the fork when the tree `top` below the branched workspace
+/// `workspace` holds a symbolic link (`top` itself and the directories above
+/// it included), a file with another hard link, or a special file. A missing
+/// `top` is fine. Run before code that reads and writes `top` by path
+/// ([`prepare_gemini_session_path`], whose launcher use is a person's own
+/// home): no agent runs in a freshly branched workspace while it is forked,
+/// so what this finds is what that code then meets. Unix only.
+fn refuse_links_in_workspace_tree(workspace: &Path, top: &Path) -> Result<(), ForkError> {
+    #[cfg(unix)]
+    {
+        use ah_domain_types::beneath::{self, Dir, EntryKind, Root};
+        let root = Root::planned(workspace);
+        let refused = |path: PathBuf, reason: &str| ForkError::WorkspaceEntryRefused {
+            path,
+            reason: reason.to_string(),
+        };
+        let mut pending = vec![top.to_path_buf()];
+        while let Some(here_path) = pending.pop() {
+            let here = match Dir::open(&root, &here_path, None) {
+                Ok(here) => here,
+                Err(error) if beneath::is_not_found(&error) && here_path == top => return Ok(()),
+                Err(error) => return Err(workspace_refusal(error, "examine", &here_path)),
+            };
+            let entries = here.entries().map_err(|error| {
+                ForkError::Io(std::io::Error::other(format!(
+                    "cannot list {}: {error}",
+                    here_path.display()
+                )))
+            })?;
+            for (name, kind) in entries {
+                let path = here_path.join(&name);
+                match kind {
+                    EntryKind::Directory => pending.push(path),
+                    EntryKind::SymbolicLink => return Err(refused(path, "a symbolic link")),
+                    EntryKind::Other => return Err(refused(path, "a special file")),
+                    EntryKind::File => {
+                        let other_names = here
+                            .entry(&name)
+                            .map_err(|error| {
+                                ForkError::Io(std::io::Error::other(format!(
+                                    "cannot examine {}: {error}",
+                                    path.display()
+                                )))
+                            })?
+                            .is_some_and(|(_, other_names)| other_names);
+                        if other_names {
+                            return Err(refused(path, "a file with another hard link"));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (workspace, top);
+        Ok(())
+    }
 }
 
 /// What a fork's account affinity is resolved from (`RAR-AREQ6`;
@@ -1405,12 +1606,12 @@ impl SessionForker {
             fork_session_id,
         )?;
 
-        // Ensure parent directory exists
-        if let Some(parent) = session_file_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        std::fs::write(&session_file_path, &session_content.bytes)?;
+        // Below the branched workspace, never through a link it holds.
+        write_in_workspace(
+            &workspace.exec_path,
+            &session_file_path,
+            &session_content.bytes,
+        )?;
 
         // 6. Prepare launch configuration
         if let Some(fork_session_id) = grok_session_id.as_deref() {
@@ -1810,7 +2011,10 @@ impl SessionForker {
                 // Gemini resolves `--resume <session-id>` through its native
                 // per-project registry. The fork is written with `base` as
                 // both home and cwd; the launcher registers it again in the
-                // Gemini home the agent runs with.
+                // Gemini home the agent runs with. The registry is read and
+                // written by path, so what it touches in the workspace's
+                // `.gemini` must hold no link first.
+                refuse_links_in_gemini_registry(base)?;
                 prepare_gemini_session_path(
                     base,
                     base,
@@ -1913,8 +2117,6 @@ impl SessionForker {
                 session_file_path.display()
             ))
         })?;
-        std::fs::create_dir_all(session_dir)?;
-
         let now = Utc::now().to_rfc3339();
         let message_count = session_content
             .bytes
@@ -1951,9 +2153,10 @@ impl SessionForker {
                 "failed to serialize Grok summary.json: {err}"
             ))
         })?;
-        std::fs::write(session_dir.join("summary.json"), summary_bytes)?;
-        std::fs::write(session_dir.join("updates.jsonl"), [])?;
-        std::fs::write(session_dir.join("rewind_points.jsonl"), [])?;
+        let workspace = &workspace.exec_path;
+        write_in_workspace(workspace, &session_dir.join("summary.json"), &summary_bytes)?;
+        write_in_workspace(workspace, &session_dir.join("updates.jsonl"), &[])?;
+        write_in_workspace(workspace, &session_dir.join("rewind_points.jsonl"), &[])?;
         Ok(())
     }
 }
@@ -2307,7 +2510,8 @@ mod tests {
 
     /// Helper to create a test workspace.
     fn create_test_workspace() -> PreparedWorkspace {
-        let temp_dir = std::env::temp_dir().join("test-fork-workspace");
+        // A branched workspace exists before the fork writes into it.
+        let temp_dir = tempfile::tempdir().expect("create the fork workspace").keep();
         PreparedWorkspace {
             exec_path: temp_dir,
             working_copy: WorkingCopyMode::CowOverlay,
@@ -4099,6 +4303,297 @@ mod tests {
             matches!(relative, ForkError::RelativeInPlacePath(_)),
             "{relative}"
         );
+    }
+
+    /// Everything below `dir`, found without following a link: each path with
+    /// what stands there (a link's target, a file's bytes).
+    fn tree_listing(dir: &Path) -> Vec<(PathBuf, String)> {
+        let mut found = Vec::new();
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(here) = pending.pop() {
+            let Ok(entries) = std::fs::read_dir(&here) else {
+                continue;
+            };
+            for entry in entries {
+                let path = entry.expect("an entry").path();
+                let metadata = std::fs::symlink_metadata(&path).expect("examine an entry");
+                let what = if metadata.file_type().is_symlink() {
+                    format!(
+                        "link to {}",
+                        std::fs::read_link(&path).expect("link").display()
+                    )
+                } else if metadata.is_dir() {
+                    pending.push(path.clone());
+                    "dir".to_string()
+                } else {
+                    format!("file {:?}", std::fs::read(&path).expect("read"))
+                };
+                found.push((path.strip_prefix(dir).expect("below").to_path_buf(), what));
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// Fork `agent`'s test timeline into the branched workspace `workspace_path`.
+    async fn fork_into(
+        workspace_path: &Path,
+        agent: AgentType,
+    ) -> Result<ForkedSession, ForkError> {
+        let workspace = PreparedWorkspace {
+            exec_path: workspace_path.to_path_buf(),
+            working_copy: WorkingCopyMode::CowOverlay,
+            provider: SnapshotProviderKind::AgentHarborFs,
+            cleanup_token: "workspace-link-cleanup".to_string(),
+        };
+        let provider = Arc::new(MockSnapshotProvider::new(workspace));
+        let mut forker = SessionForker::new(provider);
+        forker.register_writer(
+            agent.clone(),
+            Arc::new(MockSessionWriter::new(agent.clone())),
+        );
+        forker
+            .fork_session(
+                &create_test_snapshot(),
+                &create_test_timeline(),
+                2,
+                "Continue.",
+                agent,
+            )
+            .await
+    }
+
+    /// Assert that `result` is the fork's refusal naming `link`, telling the
+    /// person to remove it and resume again.
+    fn assert_refused_naming(result: Result<ForkedSession, ForkError>, link: &Path) {
+        let error = result.expect_err("the fork is refused");
+        let message = error.to_string();
+        match &error {
+            ForkError::WorkspaceEntryRefused { path, .. } => {
+                assert_eq!(path, link, "the refusal names the entry: {message}");
+            }
+            other => panic!("expected the workspace refusal, got {other:?}"),
+        }
+        assert!(message.contains(&link.display().to_string()), "{message}");
+        assert!(
+            message.contains("remove it") && message.contains("resume again"),
+            "{message}"
+        );
+    }
+
+    /// A fork and a directory apart from its workspace, with made-up content
+    /// in it, both in one temporary directory.
+    fn workspace_and_elsewhere() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("fork");
+        let elsewhere = temp.path().join("elsewhere");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+        std::fs::create_dir_all(&elsewhere).expect("outside dir");
+        std::fs::write(elsewhere.join("made-up.txt"), "made-up outside").expect("outside file");
+        (temp, workspace, elsewhere)
+    }
+
+    /// A fork writes nothing through a symbolic link at the folder its session
+    /// file goes into (`.claude/projects`, pointing outside the workspace):
+    /// nothing outside changes, and the fork is refused naming the link.
+    // Mutation: write the session file by path (`create_dir_all` of its
+    // parent, then `std::fs::write`) in `write_in_workspace`; the session
+    // folders and file then appear outside the workspace.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_fork_writes_nothing_through_a_link_at_the_session_folder() {
+        let (_temp, workspace, elsewhere) = workspace_and_elsewhere();
+        std::fs::create_dir_all(workspace.join(".claude")).expect(".claude");
+        std::os::unix::fs::symlink(&elsewhere, workspace.join(".claude").join("projects"))
+            .expect("link the folder");
+        let before = tree_listing(&elsewhere);
+
+        let result = fork_into(&workspace, AgentType::ClaudeCode).await;
+
+        assert_eq!(
+            tree_listing(&elsewhere),
+            before,
+            "nothing outside the workspace changes"
+        );
+        assert_refused_naming(result, &workspace.join(".claude").join("projects"));
+    }
+
+    /// A fork writes nothing through a symbolic link at a parent of its
+    /// session folder (`.claude` itself, pointing outside the workspace).
+    // Mutation: the same as for
+    // `a_fork_writes_nothing_through_a_link_at_the_session_folder`.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_fork_writes_nothing_through_a_link_at_a_parent_folder() {
+        let (_temp, workspace, elsewhere) = workspace_and_elsewhere();
+        std::os::unix::fs::symlink(&elsewhere, workspace.join(".claude")).expect("link .claude");
+        let before = tree_listing(&elsewhere);
+
+        let result = fork_into(&workspace, AgentType::ClaudeCode).await;
+
+        assert_eq!(
+            tree_listing(&elsewhere),
+            before,
+            "nothing outside the workspace changes"
+        );
+        assert_refused_naming(result, &workspace.join(".claude"));
+    }
+
+    /// A fork writes nothing through a symbolic link at its session file's own
+    /// name, which is fixed for goose (`sessions.db`): the outside file keeps
+    /// its bytes, the link stays, and the fork is refused naming it.
+    // Mutation: drop the `EntryKind::SymbolicLink` arm's refusal in
+    // `write_in_workspace` (let it fall through to `replace`); the fork then
+    // succeeds, the link being replaced by the session file.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_fork_writes_nothing_through_a_link_at_the_session_files_name() {
+        let (_temp, workspace, elsewhere) = workspace_and_elsewhere();
+        let session_file = crate::agent_paths::goose_sessions_db_path(&workspace);
+        std::fs::create_dir_all(session_file.parent().expect("parent")).expect("sessions dir");
+        std::os::unix::fs::symlink(elsewhere.join("made-up.txt"), &session_file)
+            .expect("link the file");
+        let before = tree_listing(&elsewhere);
+
+        let result = fork_into(&workspace, AgentType::Goose).await;
+
+        assert_eq!(
+            tree_listing(&elsewhere),
+            before,
+            "nothing outside the workspace changes"
+        );
+        assert!(
+            std::fs::symlink_metadata(&session_file)
+                .expect("still there")
+                .file_type()
+                .is_symlink(),
+            "the link stays as it was"
+        );
+        assert_refused_naming(result, &session_file);
+    }
+
+    /// A Gemini fork, which reads and writes the workspace's `.gemini`
+    /// registry by path, is refused when that tree holds a symbolic link
+    /// (`projects.json`, pointing at a JSON file outside): the outside file
+    /// is unchanged, and nothing of it reaches the workspace.
+    // Mutation: drop the `refuse_links_in_workspace_tree` call for Gemini;
+    // the registry is then read through the link and written back into the
+    // workspace, outside text included.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_gemini_fork_reads_nothing_through_a_link_in_the_workspace_registry() {
+        let (_temp, workspace, elsewhere) = workspace_and_elsewhere();
+        let outside_text = format!("not-in-the-workspace-{}", Uuid::new_v4());
+        let outside_json = elsewhere.join("registry.json");
+        std::fs::write(
+            &outside_json,
+            format!("{{\"projects\": {{}}, \"made-up\": \"{outside_text}\"}}"),
+        )
+        .expect("outside json");
+        std::fs::create_dir_all(workspace.join(GEMINI_DIR)).expect(".gemini");
+        std::os::unix::fs::symlink(
+            outside_json,
+            workspace.join(GEMINI_DIR).join(GEMINI_PROJECTS_FILE),
+        )
+        .expect("link the registry");
+        let before = tree_listing(&elsewhere);
+
+        let result = fork_into(&workspace, AgentType::Gemini).await;
+
+        assert_eq!(
+            tree_listing(&elsewhere),
+            before,
+            "nothing outside the workspace changes"
+        );
+        let mut pending = vec![workspace.clone()];
+        while let Some(here) = pending.pop() {
+            for entry in std::fs::read_dir(&here).expect("list") {
+                let path = entry.expect("an entry").path();
+                let kind = std::fs::symlink_metadata(&path).expect("examine").file_type();
+                if kind.is_dir() {
+                    pending.push(path);
+                } else if kind.is_file() {
+                    let bytes = std::fs::read(&path).expect("read");
+                    assert!(
+                        !String::from_utf8_lossy(&bytes).contains(&outside_text),
+                        "{} holds the outside text",
+                        path.display()
+                    );
+                }
+            }
+        }
+        assert_refused_naming(
+            result,
+            &workspace.join(GEMINI_DIR).join(GEMINI_PROJECTS_FILE),
+        );
+    }
+
+    /// A Gemini fork leaves a person's own links in `.gemini` that its
+    /// registry code does not read (an instructions file linked to the
+    /// repository's), and resumes.
+    // Mutation: check the whole `.gemini` tree instead of what the registry
+    // code reads (`refuse_links_in_workspace_tree` over `.gemini` in place of
+    // `refuse_links_in_gemini_registry`); the fork is then refused.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_gemini_fork_keeps_a_persons_own_links_in_gemini() {
+        let (_temp, workspace, _elsewhere) = workspace_and_elsewhere();
+        std::fs::write(workspace.join("AGENTS.md"), "made-up instructions").expect("AGENTS.md");
+        std::fs::create_dir_all(workspace.join(GEMINI_DIR)).expect(".gemini");
+        let own_link = workspace.join(GEMINI_DIR).join("GEMINI.md");
+        std::os::unix::fs::symlink("../AGENTS.md", &own_link).expect("the person's link");
+
+        let forked = fork_into(&workspace, AgentType::Gemini).await.expect("the fork");
+
+        assert!(forked.session_file_path.starts_with(workspace.join(GEMINI_DIR)));
+        assert_eq!(
+            std::fs::read_link(&own_link).expect("still a link"),
+            Path::new("../AGENTS.md")
+        );
+    }
+
+    /// An ordinary folder on the way is no reason to refuse: with
+    /// `.claude/projects` an ordinary folder already, the fork writes its
+    /// session file below it, as a regular file.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_fork_writes_its_session_file_below_ordinary_folders() {
+        let (_temp, workspace, _elsewhere) = workspace_and_elsewhere();
+        std::fs::create_dir_all(workspace.join(".claude").join("projects")).expect("folders");
+
+        let forked = fork_into(&workspace, AgentType::ClaudeCode).await.expect("the fork");
+
+        assert!(forked.session_file_path.starts_with(workspace.join(".claude").join("projects")));
+        let metadata = std::fs::symlink_metadata(&forked.session_file_path).expect("written");
+        assert!(metadata.is_file(), "the session file is a regular file");
+    }
+
+    /// The branched workspace exists before the fork writes into it: where it
+    /// does not, the fork fails and creates nothing in its place.
+    // Mutation: write the session file by path (`create_dir_all` of its
+    // parent); the missing workspace is then created and the fork succeeds.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_fork_into_a_missing_workspace_fails_and_creates_nothing() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let missing = temp.path().join("workspace");
+
+        let error = fork_into(&missing, AgentType::ClaudeCode)
+            .await
+            .expect_err("a fork needs its workspace");
+
+        assert!(
+            matches!(&error, ForkError::Io(source) if source.kind() == std::io::ErrorKind::NotFound),
+            "{error:?}"
+        );
+        let left = std::fs::read_dir(temp.path()).expect("list").count();
+        assert_eq!(left, 0, "nothing is created in place of the workspace");
     }
 }
 
