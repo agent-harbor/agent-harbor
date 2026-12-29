@@ -322,7 +322,7 @@ impl ProcessManager {
 /// it). Each is looked for below each folder between the copy's top and
 /// `place`. A folder of a repository that has such a name refuses too, and so
 /// does one that cannot be looked at: the check fails closed.
-fn credential_copy_at(
+pub(super) fn credential_copy_at(
     place: &Path,
     root: &Path,
     homes: &[PathBuf],
@@ -397,7 +397,7 @@ fn credential_copy_at(
 /// resolved, anywhere between the copy's top and `place` or below `place`.
 /// A home copied as the copy itself has no such name; it is found by its
 /// credential folders ([`credential_copy_at`]).
-fn home_copy_at(
+pub(super) fn home_copy_at(
     place: &Path,
     root: &Path,
     homes: &[PathBuf],

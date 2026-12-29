@@ -94,6 +94,8 @@ mod supervised;
 mod trusted_helpers;
 /// Trusted workload lifecycle observation before namespace teardown.
 pub mod workload_observation;
+/// Covers the ZFS snapshot directories the sandbox could see.
+mod zfs_snapshot_cover;
 
 /// How long [`ProcessManager::reap`] waits for the setup's last diagnostics
 /// once the sandbox has exited. Draining takes microseconds; the bound only
@@ -3389,9 +3391,9 @@ impl ProcessManager {
         // every posture) and blacklisted paths (static mode). Static mode then
         // seals the whole tree read-only and re-opens exactly the planned
         // writable areas; dynamic mode seals only its configured read-only
-        // paths. Agent Harbor's endpoint directories are sealed in both. This
-        // must be the last mount step: anything mounted after sealing would
-        // be writable.
+        // paths. Agent Harbor's endpoint directories are sealed in both.
+        // Anything mounted after sealing keeps its own flags, so a later
+        // step must mount read-only or mean the exception it makes.
         self.hide_planned_paths(&plan, &mounted_overlays)?;
         self.apply_sealing(&plan, &mounted_overlays, &carried_endpoints)?;
         // The one exception: Agent Harbor's configuration is sealed after
@@ -3405,6 +3407,10 @@ impl ProcessManager {
         if self.launch_options.nested_cgroup.is_some() {
             nested_cgroup::mount_delegated_cgroupfs()?;
         }
+
+        // The last mount step, so that no bind above can show a dataset
+        // without its cover. The covers are read-only on their own.
+        self.hide_zfs_snapshot_dirs(host.uid, host.gid, &plan)?;
 
         Ok(())
     }
