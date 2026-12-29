@@ -1180,51 +1180,117 @@ fn arm_parent_death_signal() -> std::io::Result<()> {
     Ok(())
 }
 
-/// Mark every descriptor above `stderr` close-on-exec, so the next `execve`
-/// passes on only the three standard streams.
+/// Which inherited descriptors [`mark_inherited_fds_cloexec`] keeps from the
+/// workload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeptFromWorkload {
+    /// Every one above `stderr`.
+    All,
+    /// Those of directories. `openat(2)` on one leads to everything below that
+    /// directory as it was when it was opened, whatever a mount covers since.
+    /// A file, pipe or socket gives itself alone.
+    Directories,
+}
+
+/// Mark the descriptors above `stderr` that `kept` names close-on-exec, so the
+/// next `execve` does not pass them on.
 ///
-/// Uses `close_range(3, ~0, CLOSE_RANGE_CLOEXEC)` (Linux 5.11+), which needs
-/// no allocation and no knowledge of what is open; on older kernels it walks
-/// `/proc/self/fd` instead. Marking rather than closing keeps descriptors the
-/// setup code still holds (and Rust owners that may close them) valid until
-/// the exec. See <https://man7.org/linux/man-pages/man2/close_range.2.html>.
-fn mark_inherited_fds_cloexec() -> std::io::Result<()> {
-    // SAFETY: close_range only changes descriptor flags of this process.
-    let rc = unsafe {
-        nix::libc::syscall(
-            nix::libc::SYS_close_range,
-            3 as nix::libc::c_uint,
-            nix::libc::c_uint::MAX,
-            nix::libc::CLOSE_RANGE_CLOEXEC,
-        )
-    };
-    if rc == 0 {
-        return Ok(());
-    }
-    let err = std::io::Error::last_os_error();
-    if !matches!(
-        err.raw_os_error(),
-        Some(nix::libc::ENOSYS | nix::libc::EINVAL)
-    ) {
-        return Err(err);
-    }
-    // Pre-5.11 kernel: enumerate the open descriptors. Collect first, so the
-    // directory's own descriptor is closed before the flags are changed.
-    let fds: Vec<std::os::unix::io::RawFd> = std::fs::read_dir("/proc/self/fd")?
-        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
-        .filter(|&fd| fd > nix::libc::STDERR_FILENO)
-        .collect();
-    for fd in fds {
-        match nix::fcntl::fcntl(
-            fd,
-            nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC),
+/// For all of them it uses `close_range(3, ~0, CLOSE_RANGE_CLOEXEC)` (Linux
+/// 5.11+), which needs no allocation and no knowledge of what is open; on
+/// older kernels, and to tell the directories, it walks `/proc/self/fd`.
+/// Marking rather than closing keeps descriptors the setup code still holds
+/// (and Rust owners that may close them) valid until the exec. See
+/// <https://man7.org/linux/man-pages/man2/close_range.2.html>.
+fn mark_inherited_fds_cloexec(kept: KeptFromWorkload) -> std::io::Result<()> {
+    if kept == KeptFromWorkload::All {
+        // SAFETY: close_range only changes descriptor flags of this process.
+        let rc = unsafe {
+            nix::libc::syscall(
+                nix::libc::SYS_close_range,
+                3 as nix::libc::c_uint,
+                nix::libc::c_uint::MAX,
+                nix::libc::CLOSE_RANGE_CLOEXEC,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if !matches!(
+            err.raw_os_error(),
+            Some(nix::libc::ENOSYS | nix::libc::EINVAL)
         ) {
-            // EBADF: the read_dir descriptor itself, already closed.
-            Ok(_) | Err(nix::errno::Errno::EBADF) => {}
+            return Err(err);
+        }
+    }
+    let mark = |fd: std::os::unix::io::RawFd| -> nix::Result<()> {
+        if kept == KeptFromWorkload::All || is_directory(fd)? {
+            nix::fcntl::fcntl(
+                fd,
+                nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC),
+            )?;
+        }
+        Ok(())
+    };
+    for fd in descriptors_above_stderr()? {
+        match mark(fd) {
+            // EBADF: the listing's own descriptor, already closed.
+            Ok(()) | Err(nix::errno::Errno::EBADF) => {}
             Err(e) => return Err(e.into()),
         }
     }
     Ok(())
+}
+
+/// The descriptors above `stderr` that `/proc/self/fd` lists, among them the
+/// one of the listing itself, which is closed on return.
+fn descriptors_above_stderr() -> std::io::Result<Vec<std::os::unix::io::RawFd>> {
+    let mut fds: Vec<std::os::unix::io::RawFd> = Vec::new();
+    for entry in std::fs::read_dir("/proc/self/fd")? {
+        let name = entry?.file_name();
+        let fd = name.to_str().and_then(|name| name.parse().ok()).ok_or_else(|| {
+            std::io::Error::other(format!("/proc/self/fd lists {name:?}, not a descriptor"))
+        })?;
+        if fd > nix::libc::STDERR_FILENO {
+            fds.push(fd);
+        }
+    }
+    Ok(fds)
+}
+
+/// Let go of every folder this process holds: work in the root folder, close
+/// the descriptors of directories above `stderr`, and keep other processes of
+/// the same user from its `/proc` entries (`PR_SET_DUMPABLE`).
+///
+/// For a process that is forked from the sandbox's setup and stays beside the
+/// workload without executing a program: marking its descriptors
+/// close-on-exec has no effect on it. A program it starts itself is dumpable
+/// again after its `execve`, and gets no folder from here. Nothing may use a
+/// closed descriptor afterwards, a Rust owner that would close it again
+/// included.
+///
+/// See <https://man7.org/linux/man-pages/man2/PR_SET_DUMPABLE.2const.html>.
+fn let_go_of_folders() -> std::io::Result<()> {
+    std::env::set_current_dir("/")?;
+    for fd in descriptors_above_stderr()? {
+        match is_directory(fd) {
+            Ok(true) => close(fd)?,
+            // EBADF: the listing's own descriptor, already closed.
+            Ok(false) | Err(nix::errno::Errno::EBADF) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    // SAFETY: plain prctl on the calling process with constant arguments.
+    if unsafe { nix::libc::prctl(nix::libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Whether `fd` is of a directory, opened for reading or with `O_PATH`.
+fn is_directory(fd: std::os::unix::io::RawFd) -> nix::Result<bool> {
+    let mode = nix::sys::stat::fstat(fd)?.st_mode;
+    Ok(mode & nix::libc::S_IFMT == nix::libc::S_IFDIR)
 }
 
 /// Install a classic-BPF seccomp filter on the calling thread
@@ -3505,6 +3571,8 @@ impl ProcessManager {
         let mut carry = self.sandbox_mount_targets();
         carry.extend(mounted_overlays.iter().cloned());
         let mut hidden = 0usize;
+        // The places covered in this loop, with their links resolved.
+        let mut covered = std::collections::HashSet::new();
         for path in &paths {
             if !path.exists() {
                 // Nothing to cover: either the entry lies in a state root
@@ -3531,6 +3599,18 @@ impl ProcessManager {
                 // owner initializes it.
                 continue;
             }
+            // Another name of a place that is covered already: a second cover
+            // would land on the same place, and carry nothing that the launch
+            // was given in it, since what is carried is matched by its path.
+            // The place stays covered: a cover is a mount, and carrying a
+            // folder clones the mounts below it too. In a folder that was
+            // carried to a link's name, that name is no link any more, so it
+            // resolves to itself and is covered here. A path that exists and
+            // cannot be resolved is covered as it is named.
+            let resolved = path.canonicalize().ok();
+            if resolved.as_ref().is_some_and(|place| covered.contains(place)) {
+                continue;
+            }
             self.hide_carrying(path, "0700", &carry).map_err(|e| {
                 Error::Execution(format!(
                     "failed to hide sensitive path {}: {e}",
@@ -3538,6 +3618,7 @@ impl ProcessManager {
                 ))
             })?;
             hidden += 1;
+            covered.extend(resolved);
         }
         debug!(
             hidden,
@@ -4527,8 +4608,16 @@ impl ProcessManager {
                 }
             }
             Ok(ForkResult::Child) => {
-                // Resolver process: never returns to the caller.
+                // Resolver process: never returns to the caller. It lives
+                // beside the workload, so it keeps no folder open. What it
+                // needs later is a socket, or `nft`, which it finds by `PATH`
+                // and gives no file.
                 let _ = close(ready_read);
+                if let Err(e) = let_go_of_folders() {
+                    error!("In-netns filtering DNS resolver could not let go of folders: {e}");
+                    // No readiness byte: the parent fails the session closed.
+                    std::process::exit(1);
+                }
                 match dns_filter::run_filtering_resolver(&cfg, ready_write) {
                     Ok(()) => std::process::exit(0),
                     Err(e) => {
@@ -5008,6 +5097,75 @@ mod tests {
                 .prepare_launch()
                 .is_ok()
         );
+    }
+
+    /// A process that lets go of its folders holds none, by descriptor or as
+    /// its working folder, and keeps its files. It changes the whole process,
+    /// so the test runs itself again and looks there.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the second run reports to the first on its stdout
+    fn a_process_that_lets_go_of_folders_holds_none() {
+        use std::os::fd::IntoRawFd as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        const AGAIN: &str = "SANDBOX_CORE_TEST_LETS_GO_OF_FOLDERS";
+        const DONE: &str = "holds no folder";
+        if std::env::var_os(AGAIN).is_none() {
+            let (_, module) = module_path!().split_once("::").expect("a module of this crate");
+            let test = format!("{module}::a_process_that_lets_go_of_folders_holds_none");
+            let output = StdCommand::new(std::env::current_exe().expect("this program"))
+                .args([test.as_str(), "--exact", "--nocapture"])
+                .env(AGAIN, "1")
+                .reliable_output()
+                .expect("run the test again");
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && text.contains(DONE),
+                "{text}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let scratch = tempfile::tempdir().expect("a temporary folder");
+        let file = scratch.path().join("file");
+        std::fs::write(&file, "text").expect("write a file");
+        // Raw numbers: no owner closes them a second time.
+        let open = |path: &std::path::Path, flags: i32| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(flags)
+                .open(path)
+                .expect("open it")
+                .into_raw_fd()
+        };
+        let folder = open(scratch.path(), 0);
+        let by_path = open(scratch.path(), nix::libc::O_PATH);
+        let file = open(&file, 0);
+        std::env::set_current_dir(scratch.path()).expect("enter the folder");
+        assert_eq!(
+            (is_directory(folder), is_directory(by_path)),
+            (Ok(true), Ok(true)),
+            "the folders are open before"
+        );
+
+        let_go_of_folders().expect("let go of the folders");
+
+        for fd in [folder, by_path] {
+            assert_eq!(
+                is_directory(fd),
+                Err(nix::errno::Errno::EBADF),
+                "a folder is left open"
+            );
+        }
+        assert_eq!(is_directory(file), Ok(false), "the file stays open");
+        assert_eq!(
+            std::env::current_dir().expect("the working folder"),
+            std::path::Path::new("/")
+        );
+        // SAFETY: plain prctl on the calling process with constant arguments.
+        let dumpable = unsafe { nix::libc::prctl(nix::libc::PR_GET_DUMPABLE, 0, 0, 0, 0) };
+        assert_eq!(dumpable, 0, "its /proc entries stay open to others");
+        println!("{DONE}");
     }
 
     /// `/etc/subuid` parsing: matches by name or numeric uid, skips comments,

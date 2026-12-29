@@ -7919,9 +7919,8 @@ Credential storage configuration follows Agent Harbor's standard [configuration 
 
 ```toml
 [credentials]
-# Registry directory, relative to the configuration directory (see the note
-# below). Unset: $AH_HOME/credentials, else <config dir>/agent-harbor/credentials.
-storage-path = "credentials"
+# Registry directory, an absolute path (see the note below). Unset: $AH_HOME/credentials, else <config dir>/agent-harbor/credentials.
+storage-path = "/srv/agent-harbor/credentials"
 
 # Global encryption defaults (specified, not implemented; see below)
 # encryption-enabled = false  # Default encryption for new accounts
@@ -7994,7 +7993,8 @@ by `ah credentials encrypt` / `decrypt`.
 **A relative `storage-path` is not yet resolved against the configuration
 directory.** `ah_credentials::config::CredentialsConfig::storage_dir` uses the
 value as given, so a relative path resolves against the process's working
-directory. Write an absolute path until the reader conforms
+directory. Write an absolute path. The daemon and the Linux `local` sandbox
+need one: with a relative path a sandboxed launch does not start
 (`issues/2026-10-27-a-relative-credentials-storage-path-resolves-against-the-working-directory.org`).
 
 ### TUI Settings

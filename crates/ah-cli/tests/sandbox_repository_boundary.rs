@@ -173,6 +173,7 @@ fn sandbox_command_child() {
         blacklist: &[],
         ipc_endpoint_dirs: &[],
         data_source_hidden: &data_source_hidden,
+        host_view_hidden: &[],
         data_source_read_only: &data_source_read_only,
         // The daemon directory a launcher names because its environment no
         // longer does (`ah agent start` after its scrub, a sandbox job).

@@ -11302,6 +11302,14 @@ impl AgentStartArgs {
         } else {
             Vec::new()
         };
+        // The homes managed for agents and the credential registry, for the
+        // local sandbox to hide. Found before the scrub too: `AH_HOME` says
+        // where the homes and the configuration are.
+        #[cfg(target_os = "linux")]
+        let login_hiding = self
+            .sandboxed_locally()
+            .then(crate::credentials::sandbox_hiding::SandboxHiding::of_this_host)
+            .transpose()?;
         #[cfg(target_os = "macos")]
         let hidden_state_paths = scrub_internal_env_vars_after(|| {
             if self.sandboxed() {
@@ -12373,6 +12381,27 @@ impl AgentStartArgs {
                     hidden_paths.push(exposure.hidden_root.clone());
                     extended_mount_rw.extend(exposure.writable_homes.iter().cloned());
                 }
+                if let Some(hiding) = &login_hiding {
+                    // This launch's own homes are in `extended_mount_rw`
+                    // already; they alone may lie in a hidden folder.
+                    let mut own_homes = vec![config.home_dir.clone()];
+                    if let Some(exposure) = &projection_exposure {
+                        own_homes.extend(exposure.writable_homes.iter().cloned());
+                    }
+                    let granted = [
+                        self.mount_ro.as_slice(),
+                        self.sandbox_overlay_paths().as_slice(),
+                        self.directory_exposure.read_only.as_slice(),
+                    ]
+                    .concat();
+                    hiding.apply_to_launch(
+                        &config.working_dir,
+                        &own_homes,
+                        &granted,
+                        &mut hidden_paths,
+                        &mut extended_mount_rw,
+                    )?;
+                }
 
                 // M-S4 (a)+(b): the safety preflight measures this sandbox
                 // from inside it, before the agent starts, and its probe
@@ -12438,6 +12467,20 @@ impl AgentStartArgs {
                     &mut read_only_paths,
                 );
 
+                // What the spec's host view hides, apart from `hidden_paths`:
+                // the directory exposure's, the projection root's and the
+                // logins', which are covered first
+                // (`crate::sandbox::SandboxArgs::host_view_hidden`).
+                // `sandbox_hidden_paths` starts from the directory exposure's.
+                // A path in both belongs to `hidden_paths`.
+                let mut host_view_hidden = self.sandbox_hidden_paths(&[
+                    std::slice::from_ref(&config.working_dir),
+                    &extended_mount_rw,
+                    &ipc_endpoint_dirs,
+                    &read_only_paths,
+                ])?;
+                host_view_hidden.retain(|path| !hidden_paths.contains(path));
+
                 let mut sandbox = crate::sandbox::create_sandbox_from_args_with_cgroup_root(
                     extras_effective_allow_network,
                     self.sandbox_settings.effective_containers(),
@@ -12448,26 +12491,8 @@ impl AgentStartArgs {
                     &self.sandbox_overlay_paths(),
                     Some(&config.working_dir),
                     &ipc_endpoint_dirs,
-                    // The directory exposure's and the host-home projection's
-                    // hidden paths (`hidden_paths`), plus what the spec's
-                    // host view hides (`sandbox_hidden_paths`, which already
-                    // starts from the directory exposure's).
-                    &{
-                        let mut hidden = self.sandbox_hidden_paths(&[
-                            std::slice::from_ref(&config.working_dir),
-                            &extended_mount_rw,
-                            &ipc_endpoint_dirs,
-                            &read_only_paths,
-                        ])?;
-                        hidden.extend(
-                            hidden_paths
-                                .iter()
-                                .filter(|path| !hidden.contains(path))
-                                .cloned()
-                                .collect::<Vec<_>>(),
-                        );
-                        hidden
-                    },
+                    &hidden_paths,
+                    &host_view_hidden,
                     &read_only_paths,
                     &self.sandbox_blacklist(),
                     delegated_cgroup_root,
@@ -12476,6 +12501,7 @@ impl AgentStartArgs {
                     &self.sandbox_settings,
                     self.sandbox_mode().into(),
                     agent_harbor_daemon_dir.as_deref(),
+                    agent_harbor_state_root.as_deref(),
                 )?
                 .with_agent_harbor_state_root(agent_harbor_state_root.clone())
                 // The agent's sandbox never outlives this launcher, even when

@@ -85,10 +85,11 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, error, info, warn};
 
 use super::{
-    ChildEnv, ChildStdio, HostIdentity, MountNamespaceScope, PreparedLaunch,
+    ChildEnv, ChildStdio, HostIdentity, KeptFromWorkload, MountNamespaceScope, PreparedLaunch,
     ProcessEnvironmentPolicy, ProcessManager, SetupFailureLine, abort_sandbox_setup,
     apply_child_stdio, arm_parent_death_signal, exec_with_env, exit_code_for_exec_failure,
-    install_syscall_filter, mark_inherited_fds_cloexec, sync_pwd_with_working_directory,
+    install_syscall_filter, is_directory, mark_inherited_fds_cloexec,
+    sync_pwd_with_working_directory,
 };
 use crate::Result;
 use crate::error::Error;
@@ -777,6 +778,20 @@ impl ProcessManager {
                         }
                     }
 
+                    // The programs and processes this init starts for the
+                    // setup get no directory the caller left open. Marked
+                    // again right before the workload's exec, for what the
+                    // setup itself opens. A branch view hides nothing.
+                    if self.mount_namespace_scope == MountNamespaceScope::Sandbox {
+                        if let Err(e) = mark_inherited_fds_cloexec(KeptFromWorkload::Directories) {
+                            abort_sandbox_setup(format_args!(
+                                "Failed to keep inherited directories out of the sandbox's \
+                                 setup: {}",
+                                e
+                            ));
+                        }
+                    }
+
                     // Mount /proc for the new PID namespace
                     // This will now work because we're actually IN the new PID namespace
                     // NOTE: mount_proc() now handles bind mount setup internally, BEFORE
@@ -1018,16 +1033,36 @@ impl ProcessManager {
             }
         }
 
-        // Nothing but the standard streams may cross into the
-        // workload. Done before the filter is installed, so what
-        // the filter denies cannot interfere.
-        if self.launch_options.close_inherited_fds {
-            if let Err(e) = mark_inherited_fds_cloexec() {
+        // Nothing but the standard streams may cross into a supervised
+        // workload. Any other keeps what the caller left inheritable,
+        // except that no descriptor of a directory crosses into a sandbox:
+        // it would lead below what the sandbox hides. A branch view hides
+        // nothing. Done before the filter is installed, so what the filter
+        // denies cannot interfere.
+        let in_sandbox = self.mount_namespace_scope == MountNamespaceScope::Sandbox;
+        let kept = if self.launch_options.close_inherited_fds {
+            Some(KeptFromWorkload::All)
+        } else {
+            in_sandbox.then_some(KeptFromWorkload::Directories)
+        };
+        if let Some(kept) = kept {
+            if let Err(e) = mark_inherited_fds_cloexec(kept) {
                 abort_sandbox_setup(format_args!(
                     "Failed to keep inherited descriptors out of the sandbox: {}; \
                      refusing to run the command",
                     e
                 ));
+            }
+        }
+        if in_sandbox {
+            for fd in [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+                // A closed stream (`EBADF`) leads nowhere.
+                if !matches!(is_directory(fd), Ok(false) | Err(nix::errno::Errno::EBADF)) {
+                    abort_sandbox_setup(format_args!(
+                        "Standard stream {fd} is a directory or cannot be examined; refusing \
+                         to run the command"
+                    ));
+                }
             }
         }
 

@@ -3678,7 +3678,7 @@ key named.
 
 ```toml
 [credentials]
-storage-path = "credentials"     # registry directory
+storage-path = "/srv/agent-harbor/credentials"  # registry directory; an absolute path
 default-accounts = { codex = "work", claude = "personal" }  # agent type -> account
 selection-strategy = "default"   # default | round-robin | highest-limit | balanced (alias: auto)
 proxy-auto-switch = false        # proxy retries another account on 401/403/429
@@ -3702,7 +3702,8 @@ on-demand-accounts = []          # accounts this device's daemon may mint in una
   is relative to the configuration directory
   ([Credentials-Management.md](Credentials-Management.md) § Credential Storage
   Settings); the reader does not resolve it that way yet, so write an absolute
-  path until it does
+  path. The daemon and the Linux `local` sandbox need one: with a relative path
+  a sandboxed launch does not start
   (`issues/2026-10-27-a-relative-credentials-storage-path-resolves-against-the-working-directory.org`).
   `llm-api-proxy serve-remote --credentials-config FILE` reads
   `storage-path` and `default-accounts` from FILE
