@@ -143,6 +143,279 @@ async fn configured_key_and_unconfigured_auth_keep_working() {
     }
 }
 
+/// Sets environment variables for the life of the guard.
+#[cfg(unix)]
+struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+#[cfg(unix)]
+impl EnvGuard {
+    fn set(values: &[(&'static str, &std::path::Path)]) -> Self {
+        Self(
+            values
+                .iter()
+                .map(|(key, value)| {
+                    let previous = std::env::var_os(key);
+                    // SAFETY: the tests that set it are serialized (`serial(env)`).
+                    unsafe { std::env::set_var(key, value) };
+                    (*key, previous)
+                })
+                .collect(),
+        )
+    }
+}
+
+#[cfg(unix)]
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (key, previous) in &self.0 {
+            // SAFETY: as in `set`.
+            unsafe {
+                match previous {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+}
+
+/// A process that stands in for a surface's display host. Killed on drop.
+#[cfg(unix)]
+struct HostProcess(std::process::Child);
+
+#[cfg(unix)]
+impl Drop for HostProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Opens the live remote view of a login request with the credential `mint`
+/// gives (its `Authorization` scheme and token) and requires `403`
+/// (`specs/Interactive-Login-Requests.md`, the `/novnc/` proxy). One test per
+/// kind of token calls it.
+///
+/// It covers a server with REST authentication off and one with it on, and on
+/// each the session listener and the REST port. The whole server runs on
+/// loopback; the view's upstream is a stand-in HTTP page, since no compositor
+/// runs here.
+#[cfg(unix)]
+async fn a_remote_view_refuses(
+    kind: &str,
+    mint: fn(&ah_rest_server::sdk_auth::SdkTokenIssuer) -> (&'static str, String),
+) {
+    use ah_domain_types::login_surface::{LoginSurface, LoginSurfaceEntry};
+    use ah_domain_types::remote_view::{
+        RemoteViewConfig, RemoteViewConnectionState, RemoteViewProvider, RemoteViewStatus,
+    };
+    use ah_rest_server::dependencies::DefaultServerDependencies;
+    use ah_rest_server::{Server, ServerConfig};
+
+    const REQUEST: &str = "4242";
+    const KEY: &str = "synthetic-rest-key";
+    let mut log = TestLog::new("remote-view-credentials");
+    let home = tempfile::tempdir().expect("home");
+    let registry = tempfile::tempdir().expect("registry");
+    let _env = EnvGuard::set(&[
+        ("AH_HOME", home.path()),
+        ("AH_LOGIN_SURFACE_REGISTRY_DIR", registry.path()),
+    ]);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = hits.clone();
+    let upstream = MockServer::start(Router::new().fallback(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+        async { "remote-view-page" }
+    }))
+    .await;
+    let host = HostProcess(
+        std::process::Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .expect("start a stand-in host process"),
+    );
+    let live = host.0.id();
+    let entry = LoginSurfaceEntry {
+        request_id: REQUEST.to_string(),
+        owner: None,
+        surface: LoginSurface::remote_view(REQUEST, "login"),
+        config: Some(RemoteViewConfig {
+            provider: RemoteViewProvider::Wayvnc,
+            server_endpoint: "127.0.0.1:9".to_string(),
+            host_id: format!("login-{REQUEST}"),
+            access_token: None,
+            web_client_url: Some(upstream.base_url.trim_start_matches("http://").to_string()),
+        }),
+        status: Some(RemoteViewStatus {
+            provider: RemoteViewProvider::Wayvnc,
+            state: RemoteViewConnectionState::Connected,
+            viewer_count: 0,
+            host_pid: Some(live),
+        }),
+        pids: vec![live],
+    };
+    std::fs::write(
+        registry.path().join(format!("login-surface-{REQUEST}.json")),
+        serde_json::to_string(&entry).expect("encode the surface"),
+    )
+    .expect("write the surface entry");
+
+    let view = format!("/novnc/{REQUEST}/vnc.html");
+    let client = reqwest::Client::new();
+    let mut open = async |url: String, authorization: Option<String>| {
+        let mut call = client.get(url);
+        if let Some(value) = &authorization {
+            call = call.header("Authorization", value);
+        }
+        let answer = call.send().await.expect("an answer");
+        let status = answer.status().as_u16();
+        let body = answer.text().await.expect("a body");
+        log.record(format!("status={status} body={body}"));
+        (status, body.contains("remote-view-page"))
+    };
+    for api_key in [None, Some(KEY)] {
+        let config = ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().expect("a loopback address"),
+            database_path: ":memory:".to_string(),
+            api_key: api_key.map(str::to_string),
+            ..Default::default()
+        };
+        let state = DefaultServerDependencies::new_read_only(config.clone())
+            .await
+            .expect("dependencies")
+            .into_state();
+        let (scheme, token) = mint(&state.sdk_tokens);
+        let agent = Some(format!("{scheme} {token}"));
+        let server = Server::with_state(config, state).await.expect("server");
+        let bound = server.bind().await.expect("bind");
+        let rest = format!("http://{}", bound.local_addr());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let sessions = format!("http://{}", listener.local_addr().expect("an address"));
+        let bound = bound.with_session_listener(listener);
+        let serving = tokio::spawn(async move {
+            let _ = bound.serve().await;
+        });
+
+        if api_key.is_some() {
+            assert_eq!(
+                open(format!("{rest}{view}"), None).await,
+                (401, false),
+                "vacuity: the view needs a credential"
+            );
+        }
+        assert_eq!(
+            open(
+                format!("{rest}{view}"),
+                api_key.map(|key| format!("ApiKey {key}"))
+            )
+            .await,
+            (200, true),
+            "vacuity: the view is live"
+        );
+        assert_ne!(
+            open(format!("{sessions}/api/v1/healthz"), agent.clone()).await.0,
+            401,
+            "vacuity: the session listener takes the token"
+        );
+        let opened = hits.load(Ordering::SeqCst);
+        for (port, base) in [("SESSION-LISTENER", &sessions), ("REST-PORT", &rest)] {
+            assert_eq!(
+                open(format!("{base}{view}"), agent.clone()).await,
+                (403, false),
+                "REMOTE-VIEW-CREDENTIAL on the {port}, {kind}, REST authentication: {}",
+                api_key.is_some()
+            );
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            opened,
+            "REMOTE-VIEW-CREDENTIAL: the request reached the view, {kind}"
+        );
+        serving.abort();
+    }
+}
+
+/// Falsifying mutation: `refuse_agent_credential` lets a task's SDK token through.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial(env, login_surface_registry)]
+async fn a_remote_view_does_not_open_for_an_sdk_token() {
+    a_remote_view_refuses("a task's SDK token", |issuer| {
+        let token = issuer.mint_token_for_role("task-1", "worker", None, None).expect("mint");
+        ("AhSdkToken", token)
+    })
+    .await;
+}
+
+/// Falsifying mutation: `refuse_agent_credential` lets a Manager's token through.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial(env, login_surface_registry)]
+async fn a_remote_view_does_not_open_for_a_managers_token() {
+    a_remote_view_refuses("a Manager's token", |issuer| {
+        let token = issuer.mint_manager_token("task-1").expect("mint");
+        ("AhSdkToken", token)
+    })
+    .await;
+}
+
+/// Falsifying mutation: `refuse_agent_credential` lets a session launch's token through.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial(env, login_surface_registry)]
+async fn a_remote_view_does_not_open_for_a_session_launch_token() {
+    a_remote_view_refuses("a session launch's token", |issuer| {
+        let token = issuer.mint_session_launch_token("task-1", None, "session-1").expect("mint");
+        ("AhSdkToken", token)
+    })
+    .await;
+}
+
+/// Falsifying mutation: `refuse_agent_credential` lets an operation's token through.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial(env, login_surface_registry)]
+async fn a_remote_view_does_not_open_for_an_operations_token() {
+    a_remote_view_refuses("an operation's token", |issuer| {
+        let token = issuer
+            .mint_operation_token("task-1", "manager", None, "operation-1")
+            .expect("mint");
+        ("AhSdkToken", token)
+    })
+    .await;
+}
+
+/// Falsifying mutation: `refuse_agent_credential` lets a session capability token through.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial(env, login_surface_registry)]
+async fn a_remote_view_does_not_open_for_a_session_capability_token() {
+    a_remote_view_refuses("a session capability token", |issuer| {
+        let token = issuer.mint_session_capability_token("session-1", &[]).expect("mint");
+        ("AhSessionToken", token)
+    })
+    .await;
+}
+
+/// Falsifying mutation: `refuse_agent_credential` lets a limit-ingest token through.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial(env, login_surface_registry)]
+async fn a_remote_view_does_not_open_for_a_limit_ingest_token() {
+    a_remote_view_refuses("a limit-ingest token", |issuer| {
+        let token = issuer
+            .mint_limit_ingest_token(
+                "session-1",
+                &["codex:work".to_string()],
+                ah_rest_server::sdk_auth::LimitIngestBinding::Detached,
+            )
+            .expect("mint")
+            .token;
+        ("AhSessionToken", token)
+    })
+    .await;
+}
+
 struct MockServer {
     base_url: String,
     task: tokio::task::JoinHandle<()>,

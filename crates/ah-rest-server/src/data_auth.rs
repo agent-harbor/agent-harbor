@@ -1007,6 +1007,19 @@ pub fn presents_agent_credential(headers: &HeaderMap) -> bool {
     )
 }
 
+/// Middleware of a router that serves people and not agent sessions: a request
+/// that presents an agent's credential ([`presents_agent_credential`]) is
+/// answered `403`, whatever authentication the deployment configured.
+pub(crate) async fn refuse_agent_credential(req: Request, next: Next) -> Response {
+    if presents_agent_credential(req.headers()) {
+        return ServerError::Forbidden(
+            "an agent session's credential does not open a remote view".to_string(),
+        )
+        .into_response();
+    }
+    next.run(req).await
+}
+
 /// Whether the request presents a person's UI credential: an `AhUiToken`
 /// or the WebUI's session cookie. A page does not act as a Manager's
 /// scheduler, so the routes reserved to one refuse it

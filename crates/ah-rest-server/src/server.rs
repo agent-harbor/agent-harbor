@@ -1418,12 +1418,17 @@ impl Server {
         // so `/novnc/*` is handled by the proxy rather than swallowed by the
         // SPA's catch-all. Since M6 there is no global remote-view fallthrough.
         // See `crate::handlers::novnc_proxy`.
-        let novnc = crate::handlers::novnc_proxy::router(novnc_state).layer(
-            axum::middleware::from_fn_with_state(
+        let novnc = crate::handlers::novnc_proxy::router(novnc_state)
+            .layer(axum::middleware::from_fn_with_state(
                 create_tenant_layer(novnc_tenant_config),
                 tenant_middleware,
-            ),
-        );
+            ))
+            // Outside the tenant layer, so it holds whatever authentication
+            // the deployment configured. A route layer: the answer of the
+            // merged application for an unknown path stays as it is.
+            .route_layer(axum::middleware::from_fn(
+                crate::data_auth::refuse_agent_credential,
+            ));
         app = app.merge(novnc);
 
         // When webui serving is enabled, merge the static asset router as a
