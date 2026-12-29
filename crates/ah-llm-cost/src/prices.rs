@@ -595,6 +595,109 @@ mod tests {
         assert!(close(rates.cache_write_5m, 0.625));
     }
 
+    /// The rows added 2026-12-28 give the figures the pricing page publishes
+    /// (https://platform.claude.com/docs/en/about-claude/pricing, "Model
+    /// pricing" and "Fast mode pricing", retrieved 2026-12-28), column by
+    /// column, so a row typed with a neighbour's rate fails here.
+    #[test]
+    fn the_newest_claude_models_reproduce_the_published_prices() {
+        let table = PriceTable::builtin().expect("table");
+        /// One model's row of the page: $ per million tokens.
+        struct Published {
+            id: &'static str,
+            input: f64,
+            write_5m: f64,
+            write_1h: f64,
+            hit: f64,
+            output: f64,
+            /// Fast-mode input and output, where the page lists them.
+            fast: Option<(f64, f64)>,
+        }
+        let fable = |id| Published {
+            id,
+            input: 8.0,
+            write_5m: 10.0,
+            write_1h: 16.0,
+            hit: 0.20,
+            output: 40.0,
+            fast: Some((16.0, 80.0)),
+        };
+        let published = [
+            fable("claude-fable-5-2"),
+            fable("claude-mythos-5-2"),
+            Published {
+                id: "claude-opus-5-6",
+                input: 4.0,
+                write_5m: 5.0,
+                write_1h: 8.0,
+                hit: 0.20,
+                output: 20.0,
+                fast: Some((8.0, 40.0)),
+            },
+            Published {
+                id: "claude-sonnet-5-6",
+                input: 2.0,
+                write_5m: 2.50,
+                write_1h: 4.0,
+                hit: 0.10,
+                output: 10.0,
+                fast: None,
+            },
+        ];
+        for Published {
+            id,
+            input,
+            write_5m,
+            write_1h,
+            hit,
+            output,
+            fast,
+        } in published
+        {
+            let rates = table.rates(id, 1000, None).unwrap_or_else(|| panic!("{id} priced"));
+            assert_eq!(rates.provider, "anthropic", "{id}");
+            assert!(close(rates.input, input), "{id} input {}", rates.input);
+            assert!(
+                close(rates.cache_write_5m, write_5m),
+                "{id} 5m {}",
+                rates.cache_write_5m
+            );
+            assert!(
+                close(rates.cache_write_1h, write_1h),
+                "{id} 1h {}",
+                rates.cache_write_1h
+            );
+            assert!(
+                close(rates.cache_read, hit),
+                "{id} hit {}",
+                rates.cache_read
+            );
+            assert!(close(rates.output, output), "{id} output {}", rates.output);
+            assert!(!rates.long_context, "{id}: one rate across the 1M window");
+            let fast_modifiers = PricingModifiers {
+                fast: true,
+                ..PricingModifiers::default()
+            };
+            let fast_rates = table
+                .rates_with(id, 1000, &fast_modifiers, None)
+                .unwrap_or_else(|| panic!("{id} priced fast"));
+            let (fast_input, fast_output) = fast.unwrap_or((input, output));
+            assert!(
+                close(fast_rates.input, fast_input),
+                "{id} fast input {}",
+                fast_rates.input
+            );
+            assert!(
+                close(fast_rates.output, fast_output),
+                "{id} fast output {}",
+                fast_rates.output
+            );
+            // Past the old 200K default, so a missing window fails.
+            let (_, row) = table.find(id, None).unwrap_or_else(|| panic!("{id} row"));
+            assert_eq!(row.context_window, Some(1_000_000), "{id} context window");
+        }
+    }
+
     #[test]
     fn snapshot_and_platform_spellings_match_and_aliases_do_not() {
         let table = PriceTable::builtin().expect("table");

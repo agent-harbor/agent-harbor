@@ -54,7 +54,7 @@
 # guessed.
 
 schema_version = 1
-version = "2026-11-10.1"
+version = "2026-12-28.1"
 currency = "USD"
 unit = "per_million_tokens"
 
@@ -97,7 +97,28 @@ fast_retrieved = "2026-11-10"
 # context window".
 context_window_source = "https://platform.claude.com/docs/en/build-with-claude/context-windows"
 context_window_retrieved = "2026-11-09"
+# Rows added 2026-12-28 (Fable 5.2 with Mythos 5.2, Opus 5.6, Sonnet 5.6): every
+# figure read that day from the "Model pricing", "Fast mode pricing" and
+# "Prompt caching" tables of https://platform.claude.com/docs/en/about-claude/pricing,
+# their API ids from https://platform.claude.com/docs/en/about-claude/models/overview
+# (Mythos 5.2's from .../build-with-claude/fast-mode) and their 1M context
+# windows from that overview's "Context window" row, all retrieved 2026-12-28.
+# The other Anthropic rows were checked against the same page that day: their
+# standard rates match; the page no longer lists Opus 4.8's fast rates nor
+# Claude Haiku 3.5, whose rows are kept as they were.
 omitted = "Claude Mythos models are access-program only; the pricing table lists them at their Fable counterparts' rates, as the aliases below do."
+
+[[provider.model]]
+# Pricing page, retrieved 2026-12-28: input $8, 5m writes $10, 1h writes $16,
+# hits $0.20 (footnote 1: 0.025x base input), output $40; "Fast mode
+# pricing" $16 / $80. "Claude Mythos 5.2" is listed at the same rates.
+id = "claude-fable-5-2"
+fast = { input = 16.0, output = 80.0 }
+context_window = 1000000
+aliases = ["claude-mythos-5-2"]
+input = 8.0
+output = 40.0
+cache_read_multiplier = 0.025
 
 [[provider.model]]
 id = "claude-fable-5-1"
@@ -114,6 +135,18 @@ context_window = 1000000
 aliases = ["claude-mythos-5"]
 input = 10.0
 output = 50.0
+
+[[provider.model]]
+# Pricing page, retrieved 2026-12-28: input $4, 5m writes $5, 1h writes $8,
+# hits $0.20 (footnote 2: 0.05x base input), output $20; "Fast mode pricing"
+# $8 / $40, which the page says apply on Claude Models on Google Cloud
+# (the fast-mode page lists no first-party Messages API fast mode for it).
+id = "claude-opus-5-6"
+fast = { input = 8.0, output = 40.0 }
+context_window = 1000000
+input = 4.0
+output = 20.0
+cache_read_multiplier = 0.05
 
 [[provider.model]]
 id = "claude-opus-5-5"
@@ -170,6 +203,15 @@ context_window = 200000
 aliases = ["claude-opus-4"]
 input = 15.0
 output = 75.0
+
+[[provider.model]]
+# Pricing page, retrieved 2026-12-28: input $2, 5m writes $2.50, 1h writes $4,
+# hits $0.10 (footnote 2: 0.05x base input), output $10; no fast mode.
+id = "claude-sonnet-5-6"
+context_window = 1000000
+input = 2.0
+output = 10.0
+cache_read_multiplier = 0.05
 
 [[provider.model]]
 id = "claude-sonnet-5-5"
