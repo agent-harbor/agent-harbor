@@ -629,7 +629,7 @@
       # This intentionally avoids heavy platform-specific runtime deps from the default shell.
       # Uses prek (Rust-based pre-commit alternative) for fast hook execution.
       hooksPackages = [
-        pkgs.git
+        pkgs.git-from-nixpkgs-agents
         pkgs.prek
       ];
 
@@ -1257,7 +1257,7 @@
         buildInputs = [
           pkgs.just
           pkgs.nodejs
-          pkgs.git
+          pkgs.git-from-nixpkgs-agents
           pkgs.rsync
           pkgs.neovim
           # `pkgs.emacs` directly rather than `textEditorsWithTerminal`: that
@@ -1285,7 +1285,7 @@
           pkgs.just
           pkgs.nodejs
           pkgs.yarn-berry
-          pkgs.git
+          pkgs.git-from-nixpkgs-agents
           pkgs.p7zip
           pkgs.fpm
           pkgs.rpm

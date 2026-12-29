@@ -60,3 +60,8 @@ ah-notification-routing = { workspace = true }
 # process tree to the background process manager, so it is torn down through an
 # `ah-test-process-tree`.
 ah-test-process-tree = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# Opening the small files the removal policy reads without following a link
+# or waiting on a FIFO (O_NOFOLLOW, O_NONBLOCK, O_NOCTTY).
+libc = { workspace = true }

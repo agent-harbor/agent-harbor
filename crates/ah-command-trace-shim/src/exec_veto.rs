@@ -57,7 +57,13 @@ use ah_command_trace_proto::exec_veto::{
     DEFAULT_EXEC_VETO_TIMEOUT, EXEC_VETO_ENV, EXEC_VETO_SESSION_ENV, EXEC_VETO_SOCKET_ENV,
     EXEC_VETO_TIMEOUT_ENV, classify, render_refusal_line, veto_enabled_by,
 };
-use ah_command_trace_proto::{ExecCheckRequest, command_id_for_pid};
+use ah_command_trace_proto::exec_veto::{
+    environment_names, environment_sent_when_unset, select_environment,
+};
+use ah_command_trace_proto::{
+    ENVIRONMENT_HANDSHAKE_VERSION, ExecCheckEnvironmentRequest, ExecCheckRequest,
+    command_id_for_pid,
+};
 use once_cell::sync::OnceCell;
 
 use crate::passthrough::collect_args;
@@ -177,9 +183,51 @@ pub enum Lookup {
 pub unsafe fn refuse_before_exec(
     program: *const c_char,
     argv: *const *mut c_char,
+    environment: Environment,
     lookup: Lookup,
 ) -> bool {
-    unsafe { refuse_in(program, argv, None, lookup) }
+    unsafe { refuse_in(program, argv, environment, None, lookup) }
+}
+
+/// The environment an exec or spawn gives the program it runs.
+#[derive(Clone, Copy, Debug)]
+pub enum Environment {
+    /// The `envp` the call passes: a NULL-terminated array of `NAME=VALUE`
+    /// strings, or NULL for an empty one.
+    Given(*const *mut c_char),
+    /// This process's own (`execv`, `execvp`).
+    Inherited,
+}
+
+/// The `NAME=VALUE` entries of `environment` whose name is one of `names`
+/// ([`select_environment`]). `Err`, with the refusal's reason, for one that
+/// cannot be judged.
+///
+/// # Safety
+///
+/// A [`Environment::Given`] array must be NULL or NULL-terminated, of valid
+/// C strings.
+pub unsafe fn selected_environment(
+    environment: Environment,
+    names: &[&str],
+) -> Result<Vec<Vec<u8>>, String> {
+    let mut entries = unsafe {
+        match environment {
+            Environment::Given(envp) => envp as *const *const c_char,
+            Environment::Inherited => crate::posix::environment_block(),
+        }
+    };
+    let mut named = Vec::new();
+    if !entries.is_null() {
+        // SAFETY: a NULL-terminated array of C strings, per the contract.
+        unsafe {
+            while !(*entries).is_null() {
+                named.push(CStr::from_ptr(*entries).to_bytes());
+                entries = entries.add(1);
+            }
+        }
+    }
+    select_environment(named, names)
 }
 
 /// [`refuse_before_exec`] for a `posix_spawn`: when the spawn's file actions
@@ -193,6 +241,7 @@ pub unsafe fn refuse_before_exec(
 pub unsafe fn refuse_before_spawn(
     program: *const c_char,
     argv: *const *mut c_char,
+    environment: Environment,
     file_actions: *const libc::posix_spawn_file_actions_t,
     lookup: Lookup,
 ) -> bool {
@@ -203,7 +252,7 @@ pub unsafe fn refuse_before_spawn(
         let _ = file_actions;
         None
     };
-    unsafe { refuse_in(program, argv, directory, lookup) }
+    unsafe { refuse_in(program, argv, environment, directory, lookup) }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -220,6 +269,7 @@ use spawn_directory::SpawnDirectory;
 unsafe fn refuse_in(
     program: *const c_char,
     argv: *const *mut c_char,
+    environment: Environment,
     directory: Option<SpawnDirectory>,
     lookup: Lookup,
 ) -> bool {
@@ -294,9 +344,28 @@ unsafe fn refuse_in(
     // The destructive-class test: basename comparisons — the image, then
     // `argv[0]`, then a wrapper chain — plus an argv scan for `find` and
     // `git`. Everything else returns here.
-    if classify(&program_bytes, &args).is_none() {
+    let Some(classified) = classify(&program_bytes, &args) else {
         return false;
-    }
+    };
+
+    // The values of the exec's own environment the check needs
+    // (`environment_names`: `HOME` for an rsync, git's location variables
+    // for a git removal), read for that check alone; one that cannot be read
+    // is a refusal. A git removal with none of them set is the plain exec
+    // check, which an older server reads too.
+    let names = environment_names(classified);
+    let environment = if names.is_empty() {
+        None
+    } else {
+        match unsafe { selected_environment(environment, names) } {
+            Ok(entries) if entries.is_empty() && !environment_sent_when_unset(classified) => None,
+            Ok(entries) => Some(entries),
+            Err(reason) => {
+                write_refusal(&args, &reason);
+                return true;
+            }
+        }
+    };
 
     // Where relative operands resolve: the spawn's directory when its file
     // actions change it, this process's otherwise.
@@ -315,7 +384,7 @@ unsafe fn refuse_in(
         }
     };
 
-    let reason = match verdict(config, &program_bytes, &args, &cwd) {
+    let reason = match verdict(config, &program_bytes, &args, &cwd, environment) {
         Ok(None) => return false,
         Ok(Some(reason)) => reason,
         Err(reason) => reason,
@@ -332,6 +401,7 @@ fn verdict(
     program: &[u8],
     args: &[Vec<u8>],
     cwd: &[u8],
+    environment: Option<Vec<Vec<u8>>>,
 ) -> Result<Option<String>, String> {
     if config.socket_path.is_empty() {
         return Err(
@@ -340,7 +410,10 @@ fn verdict(
                 .to_string(),
         );
     }
+    // The handshake says this shim sends the environment its checks need, so
+    // a server can tell an older shim's exec checks apart.
     let client_config = ClientConfig::builder("ah-command-trace-shim", env!("CARGO_PKG_VERSION"))
+        .handshake_version(ENVIRONMENT_HANDSHAKE_VERSION)
         .read_timeout(config.timeout)
         .write_timeout(config.timeout)
         .build()
@@ -357,17 +430,28 @@ fn verdict(
     .map_err(|e| format!("the exec check could not reach the trace server: {e}"))?;
     // SAFETY: getpid/getppid have no preconditions.
     let (pid, ppid) = unsafe { (libc::getpid() as u32, libc::getppid() as u32) };
-    let response = client
-        .exec_check(ExecCheckRequest {
-            command_id: command_id_for_pid(pid),
-            pid,
-            ppid,
-            cwd: cwd.to_vec(),
-            executable: program.to_vec(),
-            args: args.to_vec(),
-            session_id: config.session_id.clone(),
-        })
-        .map_err(|e| format!("the exec check got no verdict: {e}"))?;
+    let check = ExecCheckRequest {
+        command_id: command_id_for_pid(pid),
+        pid,
+        ppid,
+        cwd: cwd.to_vec(),
+        executable: program.to_vec(),
+        args: args.to_vec(),
+        session_id: config.session_id.clone(),
+    };
+    let response = match environment {
+        None => client
+            .exec_check(check)
+            .map_err(|e| format!("the exec check got no verdict: {e}"))?,
+        Some(environment) => client
+            .exec_check_with_environment(ExecCheckEnvironmentRequest { check, environment })
+            .map_err(|e| {
+                format!(
+                    "the exec check, which carries values from this command's environment, got \
+                     no verdict (a trace server older than this shim cannot read it): {e}"
+                )
+            })?,
+    };
     if response.allow {
         Ok(None)
     } else {
@@ -445,6 +529,33 @@ mod tests {
         // The second call returns without writing; the flag is already set.
         write_refusal(&[b"rm".to_vec()], "second");
         assert!(REFUSAL_WRITTEN.load(Ordering::SeqCst));
+    }
+
+    /// The entries a check needs are read from the `envp` an exec passes:
+    /// only the names asked for, a NULL `envp` as an empty environment, and
+    /// a name given twice refused.
+    #[test]
+    fn the_environment_a_check_needs_is_read_from_the_exec() {
+        let entries = [c"PATH=/bin", c"HOME=/h", c"HOMEX=/x", c"XHOME=/y"];
+        let mut envp: Vec<*mut c_char> = entries.iter().map(|e| e.as_ptr().cast_mut()).collect();
+        envp.push(std::ptr::null_mut());
+        // SAFETY: a NULL-terminated array of C strings that outlives the call.
+        let selected =
+            unsafe { selected_environment(Environment::Given(envp.as_ptr()), &["HOME"]) };
+        assert_eq!(selected, Ok(vec![b"HOME=/h".to_vec()]));
+        // SAFETY: NULL is an empty environment.
+        let empty =
+            unsafe { selected_environment(Environment::Given(std::ptr::null()), &["HOME"]) };
+        assert_eq!(empty, Ok(Vec::new()));
+        let twice = [c"HOME=/a", c"HOME=/b"];
+        let mut envp: Vec<*mut c_char> = twice.iter().map(|e| e.as_ptr().cast_mut()).collect();
+        envp.push(std::ptr::null_mut());
+        // SAFETY: as above.
+        let refused = unsafe { selected_environment(Environment::Given(envp.as_ptr()), &["HOME"]) };
+        assert!(
+            refused.as_ref().is_err_and(|reason| reason.contains("appears more than once")),
+            "{refused:?}"
+        );
     }
 
     /// `eperm` reports what a kernel refusal reports.

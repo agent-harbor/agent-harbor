@@ -889,7 +889,8 @@ impl LiveInput {
             Request::Handshake(_)
             | Request::AllowlistInsert(_)
             | Request::AllowlistMatchConsume(_)
-            | Request::ExecCheck(_) => return None,
+            | Request::ExecCheck(_)
+            | Request::ExecCheckWithEnvironment(_) => return None,
         };
         Some(input)
     }

@@ -36,13 +36,14 @@ pub use windows_command_line::split_windows_command_line;
 
 // Re-export key types
 pub use exec_veto::{
-    Classified, FindInvocation, GitInvocation, RemovalOp, classify, parse_find, parse_git,
-    render_refusal_line,
+    Classified, FindInvocation, GitInvocation, RemovalOp, RsyncInvocation, classify,
+    is_remote_rsync_operand, parse_find, parse_git, parse_rsync, render_refusal_line,
 };
 pub use messages::{
     AllowlistInsert, AllowlistInsertResponse, AllowlistMatchConsume, AllowlistMatchConsumeResponse,
     COMMAND_END_FRAME_LEN, CommandChunk, CommandEnd, CommandEvent, CommandStart,
-    CommandTraceMessage, ExecCheckRequest, ExecCheckResponse, FileWrite, HandshakeMessage,
+    CommandTraceMessage, ENVIRONMENT_HANDSHAKE_VERSION, EXEC_CHECK_SELECTORS,
+    ExecCheckEnvironmentRequest, ExecCheckRequest, ExecCheckResponse, FileWrite, HandshakeMessage,
     HandshakeResponse, REPORTS_END_SECCOMP_FILTER, ReportsEnd, Request, Response,
 };
 

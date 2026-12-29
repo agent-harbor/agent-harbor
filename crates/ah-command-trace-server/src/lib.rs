@@ -45,8 +45,8 @@
 
 use ah_cmdtrace_allowlist::{Allowlist, AllowlistEntry};
 use ah_command_trace_proto::{
-    AllowlistInsertResponse, AllowlistMatchConsumeResponse, Request, Response, decode_ssz,
-    encode_ssz,
+    AllowlistInsertResponse, AllowlistMatchConsumeResponse, ENVIRONMENT_HANDSHAKE_VERSION,
+    EXEC_CHECK_SELECTORS, Request, Response, decode_ssz, encode_ssz,
 };
 use ah_ipc::{BoxedIpcStream, IpcListener as PlatformListener};
 use futures::future::Future;
@@ -56,7 +56,7 @@ use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 // Anti-halting subsystem for hang detection and diagnosis
 pub mod anti_halting;
@@ -143,6 +143,13 @@ pub fn handle_allowlist_request(
 /// between its connection handlers. See [`CommandTraceServer::with_exec_policy`].
 pub type SharedExecPolicy = Arc<RemovalPolicy>;
 
+/// The refusal a server gives an exec check it cannot decode: the frame
+/// starts with an exec-check index ([`EXEC_CHECK_SELECTORS`]) but is not one
+/// this server can read, so the shim waiting on it gets a denial instead of
+/// a closed connection.
+pub const UNREADABLE_EXEC_CHECK_REASON: &str = "the command-trace server could not read this exec \
+     check (the shim and the server may be different versions), so the command cannot be judged";
+
 /// The refusal a server with no removal policy attached gives an
 /// [`Request::ExecCheck`]. Not an error and not an allow: the shim is waiting
 /// with a destructive-class command, and "I cannot judge this" is a denial.
@@ -165,6 +172,11 @@ pub struct CommandTraceServer {
     /// @spec specs/Agent-Safety-Prompts.md § "Exec-time veto" ("Fail closed")
     exec_policy: Option<SharedExecPolicy>,
 }
+
+/// Set once a shim that does not send the environment its check needs has
+/// been logged: the warning is given once per server process, as each check
+/// opens its own connection.
+static OLDER_PEER_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 impl CommandTraceServer {
     /// Create a new server that will listen on the given socket path
@@ -271,6 +283,10 @@ impl CommandTraceServer {
         F: Fn(Request) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Option<Response>> + Send + 'static,
     {
+        // The handshake version this connection's peer sent: a shim that does
+        // not send the environment its exec checks need says so by
+        // an older version, and its exec checks are logged.
+        let mut peer_version: Option<Vec<u8>> = None;
         loop {
             // Read message length (4 bytes, little endian)
             let mut len_buf = [0u8; 4];
@@ -290,7 +306,31 @@ impl CommandTraceServer {
             stream.read_exact(&mut msg_buf).await?;
 
             // Decode the request
-            let request: Request = decode_ssz(&msg_buf).map_err(|_| ServerError::SszDecode)?;
+            let request: Request = match decode_ssz(&msg_buf) {
+                Ok(request) => request,
+                Err(_) => {
+                    // A shim is blocked on an exec check: answer it with a
+                    // refusal it can show, then drop the connection as for
+                    // any frame that cannot be read.
+                    if msg_buf.first().is_some_and(|index| EXEC_CHECK_SELECTORS.contains(index)) {
+                        let response =
+                            Response::ExecCheck(ah_command_trace_proto::ExecCheckResponse {
+                                allow: false,
+                                reason: UNREADABLE_EXEC_CHECK_REASON.as_bytes().to_vec(),
+                                policy_version: REMOVAL_POLICY_VERSION,
+                            });
+                        let response_bytes = encode_ssz(&response);
+                        let response_len = (response_bytes.len() as u32).to_le_bytes();
+                        stream.write_all(&response_len).await?;
+                        stream.write_all(&response_bytes).await?;
+                        stream.flush().await?;
+                    }
+                    return Err(ServerError::SszDecode);
+                }
+            };
+            if let Request::Handshake(handshake) = &request {
+                peer_version = Some(handshake.version.clone());
+            }
 
             // Server-owned allowlist ops (Proxy-Driven-Command-Routing): when an
             // allowlist is attached, answer AllowlistInsert / AllowlistMatchConsume
@@ -311,9 +351,22 @@ impl CommandTraceServer {
             // blocked on this answer with a destructive-class command in
             // hand, so it is answered here, ahead of the user handler, and
             // answered even when no policy is attached — with a denial.
-            if let Request::ExecCheck(_) = &request {
+            if let Request::ExecCheck(_) | Request::ExecCheckWithEnvironment(_) = &request {
+                if matches!(request, Request::ExecCheck(_))
+                    && peer_version.as_deref() != Some(ENVIRONMENT_HANDSHAKE_VERSION.as_bytes())
+                    && !OLDER_PEER_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    let version = peer_version.as_deref().unwrap_or_default();
+                    warn!(
+                        peer_version = %String::from_utf8_lossy(version),
+                        "an exec check from a shim that does not send the environment its check \
+                         needs: such checks from it are refused until the shim is updated"
+                    );
+                }
                 let response = match exec_policy.as_ref() {
-                    Some(policy) => handle_exec_check_request(policy, &request),
+                    Some(policy) => {
+                        handle_exec_check_request(policy, &request, peer_version.as_deref())
+                    }
                     None => Some(Response::ExecCheck(
                         ah_command_trace_proto::ExecCheckResponse {
                             allow: false,
@@ -627,7 +680,8 @@ pub mod test_utils {
                         | Request::AllowlistInsert(_)
                         | Request::AllowlistMatchConsume(_)
                         | Request::ExecCheck(_)
-                        | Request::ReportsEnd(_) => None,
+                        | Request::ReportsEnd(_)
+                        | Request::ExecCheckWithEnvironment(_) => None,
                     }
                 }
             };
@@ -763,6 +817,47 @@ mod exec_check_dispatch_tests {
         argv: &[&str],
         cwd: &Path,
     ) -> ExecCheckResponse {
+        let request = Request::ExecCheck(check(executable, argv, cwd));
+        match answer_to(policy, encode_ssz(&request)).await {
+            Some(Response::ExecCheck(response)) => response,
+            other => panic!("expected an ExecCheck response, got {other:?}"),
+        }
+    }
+
+    fn check(executable: &str, argv: &[&str], cwd: &Path) -> ExecCheckRequest {
+        ExecCheckRequest {
+            command_id: command_id_for_pid(4242),
+            pid: 4242,
+            ppid: 4241,
+            cwd: cwd.as_os_str().as_encoded_bytes().to_vec(),
+            executable: executable.as_bytes().to_vec(),
+            args: argv.iter().map(|word| word.as_bytes().to_vec()).collect(),
+            session_id: b"dispatch-test".to_vec(),
+        }
+    }
+
+    /// Send one frame holding `bytes` to a server built with `policy`, over a
+    /// real socket, and return its answer: `None` when the server closed the
+    /// connection without one.
+    async fn answer_to(policy: Option<RemovalPolicy>, bytes: Vec<u8>) -> Option<Response> {
+        answer_after(policy, vec![bytes]).await
+    }
+
+    /// A handshake frame naming `version`, as a shim sends first.
+    fn handshake(version: &str) -> Vec<u8> {
+        encode_ssz(&Request::Handshake(
+            ah_command_trace_proto::HandshakeMessage {
+                version: version.as_bytes().to_vec(),
+                pid: 4242,
+                platform: b"linux".to_vec(),
+            },
+        ))
+    }
+
+    /// Send `frames` in order on one connection to a server built with
+    /// `policy` and return its first answer: `None` when the server closed
+    /// the connection without one. A handshake gets no answer.
+    async fn answer_after(policy: Option<RemovalPolicy>, frames: Vec<Vec<u8>>) -> Option<Response> {
         let dir = tempfile::tempdir().expect("a temporary directory for the socket");
         let socket = dir.path().join("v.sock");
         let mut server = CommandTraceServer::new(&socket);
@@ -787,35 +882,228 @@ mod exec_check_dispatch_tests {
                 }
             }
         };
-
-        let request = Request::ExecCheck(ExecCheckRequest {
-            command_id: command_id_for_pid(4242),
-            pid: 4242,
-            ppid: 4241,
-            cwd: cwd.as_os_str().as_encoded_bytes().to_vec(),
-            executable: executable.as_bytes().to_vec(),
-            args: argv.iter().map(|word| word.as_bytes().to_vec()).collect(),
-            session_id: b"dispatch-test".to_vec(),
-        });
-        let bytes = encode_ssz(&request);
-        stream
-            .write_all(&(bytes.len() as u32).to_le_bytes())
-            .await
-            .expect("send the request length");
-        stream.write_all(&bytes).await.expect("send the request");
+        for bytes in &frames {
+            stream
+                .write_all(&(bytes.len() as u32).to_le_bytes())
+                .await
+                .expect("send the request length");
+            stream.write_all(bytes).await.expect("send the request");
+        }
         stream.flush().await.expect("flush");
 
         let mut len = [0u8; 4];
-        stream.read_exact(&mut len).await.expect("read the response length");
-        let mut payload = vec![0u8; u32::from_le_bytes(len) as usize];
-        stream.read_exact(&mut payload).await.expect("read the response");
-        let response: Response = decode_ssz(&payload).expect("decode the response");
+        let answer = match stream.read_exact(&mut len).await {
+            Ok(_) => {
+                let mut payload = vec![0u8; u32::from_le_bytes(len) as usize];
+                stream.read_exact(&mut payload).await.expect("read the response");
+                Some(decode_ssz(&payload).expect("decode the response"))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => None,
+            Err(e) => panic!("reading the answer failed: {e}"),
+        };
         drop(stream);
         let _ = shutdown_tx.send(());
         let _ = serving.await;
-        match response {
-            Response::ExecCheck(response) => response,
+        answer
+    }
+
+    /// An exec check the server cannot decode is still answered, with a
+    /// refusal a person can read, at both exec-check indices; any other frame
+    /// it cannot decode ends the connection without an answer, as before.
+    #[tokio::test]
+    async fn an_exec_check_that_cannot_be_decoded_is_refused_with_a_reason() {
+        let workspace = tempfile::tempdir().expect("a workspace");
+        for selector in EXEC_CHECK_SELECTORS {
+            let answer = answer_to(
+                Some(RemovalPolicy::for_workspace(workspace.path())),
+                vec![selector, 1, 2, 3],
+            )
+            .await;
+            match answer {
+                Some(Response::ExecCheck(response)) => {
+                    assert!(!response.allow, "an unreadable exec check must be refused");
+                    assert_eq!(
+                        String::from_utf8_lossy(&response.reason),
+                        UNREADABLE_EXEC_CHECK_REASON
+                    );
+                    assert_eq!(response.policy_version, REMOVAL_POLICY_VERSION);
+                }
+                other => panic!("index {selector}: expected a refusal, got {other:?}"),
+            }
+        }
+        // A frame that is no exec check gets no answer: the refusal is for
+        // the exec checks, not for anything that fails to decode.
+        assert_eq!(
+            answer_to(
+                Some(RemovalPolicy::for_workspace(workspace.path())),
+                vec![200, 1, 2, 3]
+            )
+            .await,
+            None
+        );
+        // A readable exec check still reaches the policy.
+        let readable = encode_ssz(&Request::ExecCheck(check(
+            "rm",
+            &["rm", "-rf", "./build"],
+            workspace.path(),
+        )));
+        match answer_to(
+            Some(RemovalPolicy::for_workspace(workspace.path())),
+            readable,
+        )
+        .await
+        {
+            Some(Response::ExecCheck(response)) => assert!(response.allow),
+            other => panic!("expected an allow, got {other:?}"),
+        }
+    }
+
+    /// The exec check carrying the environment is answered by the policy,
+    /// ahead of the user handler, and judged with that environment: here the
+    /// `HOME` whose `.popt` may rewrite an rsync's options.
+    #[tokio::test]
+    async fn an_exec_check_with_its_environment_is_judged_by_the_policy() {
+        let workspace = tempfile::tempdir().expect("a workspace");
+        let system = tempfile::tempdir().expect("a system directory with no alias file");
+        let home = tempfile::tempdir().expect("a stand-in HOME");
+        std::fs::write(
+            home.path().join(".popt"),
+            "rsync alias -a --remove-source-files\n",
+        )
+        .expect("an alias file");
+        let policy = || {
+            RemovalPolicy::for_workspace(workspace.path()).with_option_alias_dirs([system.path()])
+        };
+        let with_home = |home: &Path| {
+            let mut entry = b"HOME=".to_vec();
+            entry.extend_from_slice(home.as_os_str().as_encoded_bytes());
+            encode_ssz(&Request::ExecCheckWithEnvironment(
+                ah_command_trace_proto::ExecCheckEnvironmentRequest {
+                    check: check("rsync", &["rsync", "-a", "src/", "dst/"], workspace.path()),
+                    environment: vec![entry],
+                },
+            ))
+        };
+        // Sent by a shim of this handshake, as every check with the
+        // environment is.
+        let current = |frame: Vec<u8>| vec![handshake(ENVIRONMENT_HANDSHAKE_VERSION), frame];
+        match answer_after(Some(policy()), current(with_home(home.path()))).await {
+            Some(Response::ExecCheck(response)) => {
+                assert!(!response.allow);
+                assert!(
+                    String::from_utf8_lossy(&response.reason)
+                        .contains("holds an option alias for rsync"),
+                    "{}",
+                    String::from_utf8_lossy(&response.reason)
+                );
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        match answer_after(Some(policy()), current(with_home(system.path()))).await {
+            Some(Response::ExecCheck(response)) => {
+                assert!(
+                    response.allow,
+                    "{}",
+                    String::from_utf8_lossy(&response.reason)
+                );
+                assert!(response.reason.is_empty(), "the user handler answered");
+            }
+            other => panic!("expected an allow, got {other:?}"),
+        }
+        match answer_to(None, with_home(system.path())).await {
+            Some(Response::ExecCheck(response)) => {
+                assert!(!response.allow);
+                assert_eq!(String::from_utf8_lossy(&response.reason), NO_POLICY_REASON);
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        // The same rsync as a plain exec check, which no shim of this
+        // handshake sends: refused, saying to update, whatever the HOME holds
+        // and whatever handshake came first.
+        let without = encode_ssz(&Request::ExecCheck(check(
+            "rsync",
+            &["rsync", "-a", "src/", "dst/"],
+            workspace.path(),
+        )));
+        for (peer, frames) in [
+            (
+                ENVIRONMENT_HANDSHAKE_VERSION,
+                vec![handshake(ENVIRONMENT_HANDSHAKE_VERSION), without.clone()],
+            ),
+            ("no handshake", vec![without]),
+        ] {
+            match answer_after(Some(policy()), frames).await {
+                Some(Response::ExecCheck(response)) => {
+                    assert!(!response.allow, "{peer}: a plain rsync check is refused");
+                    assert_eq!(
+                        String::from_utf8_lossy(&response.reason),
+                        crate::exec_policy::NO_ENVIRONMENT_REASON,
+                        "{peer}"
+                    );
+                }
+                other => panic!("{peer}: expected a refusal, got {other:?}"),
+            }
+        }
+        // A git removal with none of its variables set is sent as the plain
+        // exec check by a shim of this handshake, and judged by the policy:
+        // not refused for the missing environment.
+        let plain_git = encode_ssz(&Request::ExecCheck(check(
+            "git",
+            &["git", "clean", "-xdf"],
+            workspace.path(),
+        )));
+        match answer_after(
+            Some(policy()),
+            vec![handshake(ENVIRONMENT_HANDSHAKE_VERSION), plain_git.clone()],
+        )
+        .await
+        {
+            Some(Response::ExecCheck(response)) => assert_ne!(
+                String::from_utf8_lossy(&response.reason),
+                crate::exec_policy::NO_ENVIRONMENT_REASON,
+                "a plain git check from a current shim is judged, not refused for its environment"
+            ),
             other => panic!("expected an ExecCheck response, got {other:?}"),
+        }
+        // From a shim with an older handshake, or none, the same check is
+        // refused: such a shim does not send the variables when they are set.
+        for (peer, frames) in [
+            ("1.1", vec![handshake("1.1"), plain_git.clone()]),
+            ("no handshake", vec![plain_git]),
+        ] {
+            match answer_after(Some(policy()), frames).await {
+                Some(Response::ExecCheck(response)) => {
+                    assert!(!response.allow, "{peer}: a plain git check is refused");
+                    assert_eq!(
+                        String::from_utf8_lossy(&response.reason),
+                        crate::exec_policy::NO_ENVIRONMENT_REASON,
+                        "{peer}"
+                    );
+                }
+                other => panic!("{peer}: expected a refusal, got {other:?}"),
+            }
+        }
+        // A check sent with its environment by a shim of an older handshake,
+        // or none, is refused too: it may not send every value the check
+        // needs (a git removal's index file).
+        for (peer, frames) in [
+            ("1.2", vec![handshake("1.2"), with_home(system.path())]),
+            ("no handshake", vec![with_home(system.path())]),
+        ] {
+            match answer_after(Some(policy()), frames).await {
+                Some(Response::ExecCheck(response)) => {
+                    assert!(
+                        !response.allow,
+                        "{peer}: a check with the environment is refused"
+                    );
+                    assert_eq!(
+                        String::from_utf8_lossy(&response.reason),
+                        crate::exec_policy::NO_ENVIRONMENT_REASON,
+                        "{peer}"
+                    );
+                }
+                other => panic!("{peer}: expected a refusal, got {other:?}"),
+            }
         }
     }
 

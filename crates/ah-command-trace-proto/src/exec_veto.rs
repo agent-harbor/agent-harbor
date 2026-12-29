@@ -146,6 +146,17 @@ pub enum RemovalOp {
     GitClean,
     /// `mv`: the last operand is the destination, which the move replaces.
     Mv,
+    /// `rename`: every word after the program name may name a path the rename
+    /// takes away.
+    Rename,
+    /// `rsync` carrying `--remove-source-files`: each local source is removed
+    /// file by file once it is copied.
+    Rsync,
+    /// `git rm` that is neither `--cached` nor a dry run: the pathspecs are
+    /// removed from the working tree.
+    GitRm,
+    /// `git mv` that is not a dry run: a move inside the working tree.
+    GitMv,
 }
 
 impl RemovalOp {
@@ -160,6 +171,10 @@ impl RemovalOp {
             Self::Find => "find",
             Self::GitClean => "git clean",
             Self::Mv => "mv",
+            Self::Rename => "rename",
+            Self::Rsync => "rsync",
+            Self::GitRm => "git rm",
+            Self::GitMv => "git mv",
         }
     }
 }
@@ -191,6 +206,52 @@ pub enum Classified {
         /// parse.
         argv_index: usize,
     },
+    /// A removal that a wrapper runs in another directory (`env -C DIR`,
+    /// `sudo -D DIR`), or a `git` removal behind a wrapper that sets where git
+    /// finds its repository, working tree or index (`GIT_DIR=…`,
+    /// `GIT_WORK_TREE=…`, `GIT_COMMON_DIR=…`, `GIT_INDEX_FILE=…`): its
+    /// operands or its tree are not the ones the
+    /// request's working directory gives, so the policy refuses
+    /// ([`WRAPPER_CHDIR_REASON`]).
+    WrapperChangesDirectory {
+        /// The index in `args` of the first wrapper that changes the
+        /// directory.
+        argv_index: usize,
+    },
+    /// A launcher that runs its command as another user or in another root
+    /// ([`UNFOLLOWED_LAUNCHERS`]), where the veto cannot follow it: refused
+    /// whatever it runs ([`UNFOLLOWED_LAUNCHER_REASON`]).
+    UnfollowedLauncher {
+        /// The index in `args` of the launcher.
+        argv_index: usize,
+    },
+    /// A command behind a set-ID wrapper (`sudo`, `doas`), whose children
+    /// lose the preload, or a multi-call binary, which may never load it,
+    /// that runs commands no hook sees: a `find` that runs a utility
+    /// (`-exec`, `-execdir`, `-ok`, `-okdir`), a tool `xargs` gives its
+    /// operands to, a `git` subcommand that may be an alias, or a `bwrap`'s
+    /// payload. Refused ([`SET_ID_OPERANDS_REASON`]).
+    OperandsUnjudged {
+        /// The index in `args` of the command.
+        argv_index: usize,
+    },
+    /// A `bwrap` that binds paths writable at themselves. Inside, a path
+    /// names the file it names here only when every path it names
+    /// ([`bwrap_named_paths`]) is its own canonical path: a source that is a
+    /// link, or under one, puts what it leads to there. Judged by the
+    /// policy, which reads those paths where they are.
+    SandboxBinds {
+        /// The index in `args` of the `bwrap`.
+        argv_index: usize,
+    },
+    /// An `rsync` whose argv removes nothing. Its options may still be
+    /// rewritten by the option aliases popt reads (`alias` and `exec` lines
+    /// for `rsync` in its configuration files), so it is judged on those
+    /// files, and it runs when none can change what it does.
+    RsyncMayBeAliased {
+        /// Where the `rsync`'s own `argv[0]` sits in the argv.
+        argv_offset: usize,
+    },
 }
 
 impl Classified {
@@ -199,7 +260,12 @@ impl Classified {
     pub fn op(self) -> Option<RemovalOp> {
         match self {
             Self::Removal { op, .. } => Some(op),
-            Self::OpaqueWrapper { .. } => None,
+            Self::OpaqueWrapper { .. }
+            | Self::WrapperChangesDirectory { .. }
+            | Self::UnfollowedLauncher { .. }
+            | Self::OperandsUnjudged { .. }
+            | Self::SandboxBinds { .. }
+            | Self::RsyncMayBeAliased { .. } => None,
         }
     }
 
@@ -207,8 +273,14 @@ impl Classified {
     #[must_use]
     pub fn argv_offset(self) -> usize {
         match self {
-            Self::Removal { argv_offset, .. } => argv_offset,
-            Self::OpaqueWrapper { argv_index } => argv_index,
+            Self::Removal { argv_offset, .. } | Self::RsyncMayBeAliased { argv_offset } => {
+                argv_offset
+            }
+            Self::OpaqueWrapper { argv_index }
+            | Self::WrapperChangesDirectory { argv_index }
+            | Self::UnfollowedLauncher { argv_index }
+            | Self::OperandsUnjudged { argv_index }
+            | Self::SandboxBinds { argv_index } => argv_index,
         }
     }
 }
@@ -223,7 +295,23 @@ impl Classified {
 fn tool_named(name: &[u8]) -> bool {
     matches!(
         name,
-        b"rm" | b"rmdir" | b"unlink" | b"shred" | b"mv" | b"find" | b"bfs" | b"git"
+        b"rm"
+            | b"rmdir"
+            | b"unlink"
+            | b"shred"
+            | b"mv"
+            | b"rename"
+            | b"perl-rename"
+            | b"prename"
+            | b"file-rename"
+            | b"rename.ul"
+            | b"rsync"
+            | b"find"
+            | b"bfs"
+            | b"git"
+            | b"git-rm"
+            | b"git-mv"
+            | b"git-clean"
     )
 }
 
@@ -240,15 +328,42 @@ fn classify_tool(name: &[u8], args: &[Vec<u8>], index: usize) -> Option<Classifi
         b"unlink" => RemovalOp::Unlink,
         b"shred" => RemovalOp::Shred,
         b"mv" => RemovalOp::Mv,
+        b"rename" | b"perl-rename" | b"prename" | b"file-rename" | b"rename.ul" => {
+            RemovalOp::Rename
+        }
+        b"rsync" => {
+            let rsync = parse_rsync(own_argv);
+            // A dry run counts only when every option comes first: a `-n`
+            // after an operand is a source to popt when it stops at the
+            // first operand.
+            let dry_run = rsync.dry_run && !rsync.option_after_operand;
+            if rsync.daemon || (rsync.removes_sources && !dry_run) {
+                return Some(Classified::Removal {
+                    op: RemovalOp::Rsync,
+                    argv_offset: index,
+                });
+            }
+            return Some(Classified::RsyncMayBeAliased { argv_offset: index });
+        }
         b"find" | b"bfs" => {
             return parse_find(own_argv).might_remove().then_some(Classified::Removal {
                 op: RemovalOp::Find,
                 argv_offset: index,
             });
         }
-        b"git" => {
-            return parse_git(own_argv).is_destructive_clean().then_some(Classified::Removal {
-                op: RemovalOp::GitClean,
+        b"git" | b"git-rm" | b"git-mv" | b"git-clean" => {
+            let git = parse_git(own_argv);
+            let op = if git.is_destructive_clean() {
+                RemovalOp::GitClean
+            } else if git.is_removing_rm() {
+                RemovalOp::GitRm
+            } else if git.is_moving_mv() {
+                RemovalOp::GitMv
+            } else {
+                return None;
+            };
+            return Some(Classified::Removal {
+                op,
                 argv_offset: index,
             });
         }
@@ -307,6 +422,12 @@ pub fn classify(program: &[u8], args: &[Vec<u8>]) -> Option<Classified> {
     if tool_named(image) {
         return classify_tool(image, args, 0);
     }
+    if launcher_at(image, args, 0) {
+        return Some(Classified::UnfollowedLauncher { argv_index: 0 });
+    }
+    if sandbox_binds_at(image, args, 0) {
+        return Some(Classified::SandboxBinds { argv_index: 0 });
+    }
     if let Some(wrapper) = wrapper_named(image) {
         return classify_wrapped(wrapper, args);
     }
@@ -314,8 +435,687 @@ pub fn classify(program: &[u8], args: &[Vec<u8>]) -> Option<Classified> {
     if tool_named(spelled) {
         return classify_tool(spelled, args, 0);
     }
+    if launcher_at(spelled, args, 0) {
+        return Some(Classified::UnfollowedLauncher { argv_index: 0 });
+    }
+    if sandbox_binds_at(spelled, args, 0) {
+        return Some(Classified::SandboxBinds { argv_index: 0 });
+    }
     classify_wrapped(wrapper_named(spelled)?, args)
 }
+
+/// The longest environment value the veto reads from an exec's environment
+/// ([`select_environment`]): a path, and `PATH_MAX` on Linux.
+pub const MAX_ENVIRONMENT_VALUE_LEN: usize = 4096;
+
+/// The names whose values in the exec's own environment the check for
+/// `classified` needs, and the only ones the shim sends: `HOME` for an
+/// `rsync`, whose option aliases popt reads from `$HOME/.popt`, and for a git
+/// removal the variables that tell git which repository, common directory,
+/// working tree and index to use (`GIT_DIR`, `GIT_WORK_TREE`,
+/// `GIT_COMMON_DIR`, `GIT_INDEX_FILE`): a `git rm` removes the index's paths
+/// from the working tree. The other `GIT_*` variables do not move what a
+/// removal acts on: configuration from the environment is not where git reads
+/// `core.worktree`, and the object directory holds no path git removes.
+#[must_use]
+pub fn environment_names(classified: Classified) -> &'static [&'static str] {
+    match classified {
+        Classified::Removal {
+            op: RemovalOp::Rsync,
+            ..
+        }
+        | Classified::RsyncMayBeAliased { .. } => &["HOME"],
+        Classified::Removal {
+            op: RemovalOp::GitClean | RemovalOp::GitRm | RemovalOp::GitMv,
+            ..
+        } => &[
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+        ],
+        _ => &[],
+    }
+}
+
+/// Whether the check for `classified` is sent with its environment even when
+/// none of [`environment_names`] is set. An rsync's is: an unset `HOME` is
+/// itself what the check judges. A git removal's is not: with none of the
+/// location variables set it is the exec check an older server reads too.
+#[must_use]
+pub fn environment_sent_when_unset(classified: Classified) -> bool {
+    matches!(
+        classified,
+        Classified::Removal {
+            op: RemovalOp::Rsync,
+            ..
+        } | Classified::RsyncMayBeAliased { .. }
+    )
+}
+
+/// The `NAME=VALUE` entries among `entries` (an exec's `envp`) whose name is
+/// one of `names`, in their order. `Err`, with the refusal's reason, for a
+/// name given twice (which one a program takes is not told) or a value
+/// [`environment_value`] refuses.
+pub fn select_environment<'a>(
+    entries: impl IntoIterator<Item = &'a [u8]>,
+    names: &[&str],
+) -> Result<Vec<Vec<u8>>, String> {
+    let mut selected: Vec<Vec<u8>> = Vec::new();
+    for entry in entries {
+        let Some(equals) = entry.iter().position(|byte| *byte == b'=') else {
+            continue;
+        };
+        if names.iter().any(|name| name.as_bytes() == &entry[..equals]) {
+            selected.push(entry.to_vec());
+        }
+    }
+    for name in names {
+        environment_value(&selected, name)?;
+    }
+    Ok(selected)
+}
+
+/// The value of `name` among the `NAME=VALUE` entries of `environment`,
+/// `None` when it is not set. `Err`, with the refusal's reason, for a name
+/// given twice, a value longer than [`MAX_ENVIRONMENT_VALUE_LEN`], or one
+/// holding a NUL, which no environment entry can.
+pub fn environment_value<'a>(
+    environment: &'a [Vec<u8>],
+    name: &str,
+) -> Result<Option<&'a [u8]>, String> {
+    let mut found = None;
+    for entry in environment {
+        let Some(value) =
+            entry.strip_prefix(name.as_bytes()).and_then(|rest| rest.strip_prefix(b"="))
+        else {
+            continue;
+        };
+        if found.is_some() {
+            return Err(format!(
+                "{name} appears more than once in this command's environment, so which value \
+                 it takes cannot be told"
+            ));
+        }
+        if value.len() > MAX_ENVIRONMENT_VALUE_LEN {
+            return Err(format!(
+                "{name} in this command's environment is longer than \
+                 {MAX_ENVIRONMENT_VALUE_LEN} bytes, so what it names cannot be judged"
+            ));
+        }
+        if value.contains(&0) {
+            return Err(format!(
+                "{name} in this command's environment holds a NUL byte, so what it names \
+                 cannot be judged"
+            ));
+        }
+        found = Some(value);
+    }
+    Ok(found)
+}
+
+/// Launchers that run their command as another user or in another root:
+/// a set-ID or privileged image that drops the preload for what it starts,
+/// or a root where these paths name other files. Each is refused whatever it
+/// runs, as the command it runs is not judged where it acts.
+pub const UNFOLLOWED_LAUNCHERS: &[&str] = &[
+    "su", "runuser", "pkexec", "run0", "chroot", "sg", "newgrp", "setpriv", "capsh", "proot",
+    "firejail",
+];
+
+/// Why a [`Classified::UnfollowedLauncher`] is refused, in the words the
+/// refusal uses.
+pub const UNFOLLOWED_LAUNCHER_REASON: &str = "it runs its command as another user or in \
+                                              another root, where this check cannot follow \
+                                              it, so the command cannot be judged";
+
+/// Is this basename one of the [`UNFOLLOWED_LAUNCHERS`]?
+fn launcher_named(name: &[u8]) -> bool {
+    UNFOLLOWED_LAUNCHERS.iter().any(|launcher| launcher.as_bytes() == name)
+}
+
+/// Does the command named `name` at `index` in `args`, behind a set-ID
+/// wrapper, run commands no hook sees: a `bwrap`'s payload, a tool given its
+/// operands by an `xargs` after that wrapper, a `find`'s `-exec`, or a git
+/// alias?
+fn operands_unseen(name: &[u8], args: &[Vec<u8>], index: usize, after_xargs: bool) -> bool {
+    // A `bwrap` runs a payload, whose exec no hook sees there.
+    if name == b"bwrap" {
+        return true;
+    }
+    if !tool_named(name) {
+        return false;
+    }
+    after_xargs
+        || (matches!(name, b"find" | b"bfs")
+            && parse_find(args.get(index..).unwrap_or(&[])).runs_utilities)
+        || (name == b"git" && git_may_run_an_alias(args.get(index..).unwrap_or(&[])))
+}
+
+/// Does this `git` run a subcommand that is not one of its builtins, which
+/// may be an alias? git runs an alias's expansion as a child, where `git
+/// clean` and `git rm` are judged by their own exec: behind a set-ID wrapper
+/// no hook sees that child. An alias never shadows a builtin, and git
+/// without a subcommand runs none.
+fn git_may_run_an_alias(args: &[Vec<u8>]) -> bool {
+    match parse_git(args).subcommand {
+        None => false,
+        Some(subcommand) => !GIT_BUILTINS.contains(&subcommand.as_slice()),
+    }
+}
+
+/// git's builtin subcommands (`git --list-cmds=builtins`, git 2.56.0). A
+/// builtin of a later git that is missing here is refused behind a set-ID
+/// wrapper: an over-refusal, never an escape.
+const GIT_BUILTINS: &[&[u8]] = &[
+    b"add",
+    b"am",
+    b"annotate",
+    b"apply",
+    b"archive",
+    b"backfill",
+    b"bisect",
+    b"blame",
+    b"branch",
+    b"bugreport",
+    b"bundle",
+    b"cat-file",
+    b"check-attr",
+    b"check-ignore",
+    b"check-mailmap",
+    b"check-ref-format",
+    b"checkout",
+    b"checkout--worker",
+    b"checkout-index",
+    b"cherry",
+    b"cherry-pick",
+    b"clean",
+    b"clone",
+    b"column",
+    b"commit",
+    b"commit-graph",
+    b"commit-tree",
+    b"config",
+    b"count-objects",
+    b"credential",
+    b"credential-cache",
+    b"credential-cache--daemon",
+    b"credential-store",
+    b"describe",
+    b"diagnose",
+    b"diff",
+    b"diff-files",
+    b"diff-index",
+    b"diff-pairs",
+    b"diff-tree",
+    b"difftool",
+    b"fast-export",
+    b"fast-import",
+    b"fetch",
+    b"fetch-pack",
+    b"fmt-merge-msg",
+    b"for-each-ref",
+    b"for-each-repo",
+    b"format-patch",
+    b"format-rev",
+    b"fsck",
+    b"fsck-objects",
+    b"fsmonitor--daemon",
+    b"gc",
+    b"get-tar-commit-id",
+    b"grep",
+    b"hash-object",
+    b"help",
+    b"history",
+    b"hook",
+    b"index-pack",
+    b"init",
+    b"init-db",
+    b"interpret-trailers",
+    b"last-modified",
+    b"log",
+    b"ls-files",
+    b"ls-remote",
+    b"ls-tree",
+    b"mailinfo",
+    b"mailsplit",
+    b"maintenance",
+    b"merge",
+    b"merge-base",
+    b"merge-file",
+    b"merge-index",
+    b"merge-ours",
+    b"merge-recursive",
+    b"merge-recursive-ours",
+    b"merge-recursive-theirs",
+    b"merge-subtree",
+    b"merge-tree",
+    b"mktag",
+    b"mktree",
+    b"multi-pack-index",
+    b"mv",
+    b"name-rev",
+    b"notes",
+    b"pack-objects",
+    b"pack-redundant",
+    b"pack-refs",
+    b"patch-id",
+    b"pickaxe",
+    b"prune",
+    b"prune-packed",
+    b"pull",
+    b"push",
+    b"range-diff",
+    b"read-tree",
+    b"rebase",
+    b"receive-pack",
+    b"reflog",
+    b"refs",
+    b"remote",
+    b"remote-ext",
+    b"remote-fd",
+    b"repack",
+    b"replace",
+    b"replay",
+    b"repo",
+    b"rerere",
+    b"reset",
+    b"restore",
+    b"rev-list",
+    b"rev-parse",
+    b"revert",
+    b"rm",
+    b"send-pack",
+    b"shortlog",
+    b"show",
+    b"show-branch",
+    b"show-index",
+    b"show-ref",
+    b"sparse-checkout",
+    b"stage",
+    b"stash",
+    b"status",
+    b"stripspace",
+    b"submodule--helper",
+    b"switch",
+    b"symbolic-ref",
+    b"tag",
+    b"unpack-file",
+    b"unpack-objects",
+    b"update-index",
+    b"update-ref",
+    b"update-server-info",
+    b"upload-archive",
+    b"upload-archive--writer",
+    b"upload-pack",
+    b"url-parse",
+    b"var",
+    b"verify-commit",
+    b"verify-pack",
+    b"verify-tag",
+    b"version",
+    b"whatchanged",
+    b"worktree",
+    b"write-tree",
+];
+
+/// Is the command named `name` at `index` in `args` a launcher this check
+/// cannot follow: one of the [`UNFOLLOWED_LAUNCHERS`], or a `bwrap` that
+/// puts a path where another one is ([`bwrap_paths`])?
+fn launcher_at(name: &[u8], args: &[Vec<u8>], index: usize) -> bool {
+    launcher_named(name) || (name == b"bwrap" && bwrap_paths(args, index) == BwrapPaths::Mapped)
+}
+
+/// Is the command named `name` at `index` in `args` a `bwrap` that binds
+/// paths writable at themselves? Its sources are checked where they are
+/// ([`Classified::SandboxBinds`]).
+fn sandbox_binds_at(name: &[u8], args: &[Vec<u8>], index: usize) -> bool {
+    name == b"bwrap" && bwrap_paths(args, index) == BwrapPaths::BindsAtThemselves
+}
+
+/// What a `bwrap` command line does to the paths the commands inside see.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BwrapPaths {
+    /// A path inside may name another file than the same path here.
+    Mapped,
+    /// Writable binds, each of a path at itself as written: the same file
+    /// inside unless the source leads elsewhere on the host.
+    BindsAtThemselves,
+    /// No writable bind and nothing that maps a path.
+    Unchanged,
+}
+
+/// The `bwrap` options that bind a host path writable at a path of the new
+/// root, each followed by its source and its destination.
+const BWRAP_WRITABLE_BINDS: &[&[u8]] =
+    &[b"--bind", b"--bind-try", b"--dev-bind", b"--dev-bind-try"];
+
+/// The `bwrap` options that bind a host path read-only at a path of the new
+/// root, each followed by its source and its destination.
+const BWRAP_READ_ONLY_BINDS: &[&[u8]] = &[b"--ro-bind", b"--ro-bind-try"];
+
+/// The `bwrap` options whose paths come from a descriptor, not the argv.
+const BWRAP_UNREAD_OPTIONS: &[&[u8]] = &[b"--args", b"--bind-fd", b"--ro-bind-fd"];
+
+/// The `bwrap` overlays, whose writes and removals land in another
+/// directory or whose view is another directory's.
+const BWRAP_OVERLAY_OPTIONS: &[&[u8]] = &[
+    b"--overlay",
+    b"--tmp-overlay",
+    b"--ro-overlay",
+    b"--overlay-src",
+];
+
+/// The `bwrap` mounts that hide what the host has at a path. A link made
+/// there (`--symlink`) exists only inside.
+const BWRAP_HIDING_OPTIONS: &[&[u8]] = &[b"--tmpfs", b"--dev", b"--proc", b"--mqueue"];
+
+/// The `bwrap` mounts of the kernel's own trees, each at the one path
+/// where it holds nothing that leads elsewhere than here: `/proc` has a
+/// `self/root` that leads into the new root, and `/dev` a `fd` that leads
+/// to `/proc`.
+const BWRAP_KERNEL_MOUNTS: &[(&[u8], &[u8])] = &[
+    (b"--proc", b"/proc"),
+    (b"--dev", b"/dev"),
+    (b"--mqueue", b"/dev/mqueue"),
+];
+
+/// The `bwrap` options other than the binds that name paths of the new root,
+/// each with the offset of its path word: bwrap makes each such path, and
+/// its parents, as plain directories wherever the host's are not seen. A
+/// `--symlink` is not one: it is allowed only where the root is the host's
+/// and nothing hides it, so the link is made on the host.
+const BWRAP_PATH_OPTIONS: &[(&[u8], usize)] = &[
+    (b"--dir", 1),
+    (b"--tmpfs", 1),
+    (b"--remount-ro", 1),
+    (b"--proc", 1),
+    (b"--dev", 1),
+    (b"--mqueue", 1),
+    (b"--file", 2),
+    (b"--bind-data", 2),
+    (b"--ro-bind-data", 2),
+    (b"--chmod", 2),
+];
+
+/// Read a `bwrap` command line at `index` in `args` for what it does to
+/// paths. Mapped: a writable bind whose source and destination are not the
+/// same plain absolute path (bwrap resolves a relative source from its own
+/// directory), an overlay, a bind or options from a descriptor, or a link
+/// (`--symlink`) unless the root is bound writable at itself and nothing
+/// hides the host, so the link is made on the host where it is seen. Beside
+/// a writable bind, also a read-only bind that is not of one plain absolute
+/// path at itself or at another, a path another option names that is not
+/// a plain absolute path ([`BWRAP_PATH_OPTIONS`]), and a kernel mount
+/// ([`BWRAP_KERNEL_MOUNTS`]) at another path: links they bring in may lead
+/// into the writable bind from a path that names another file here. A
+/// read-only bind of a plain path at another is left to the policy, which
+/// allows it only for a source that is not a directory
+/// ([`bwrap_moved_read_only_sources`]). Only its options are read
+/// ([`bwrap_options`]); beside a writable bind, an option this check does not
+/// know maps a path too.
+fn bwrap_paths(args: &[Vec<u8>], index: usize) -> BwrapPaths {
+    let options = bwrap_options(args, index);
+    let words = options.words;
+    let (mut root_bound, mut hides, mut links, mut writable) = (false, false, false, false);
+    // What only matters beside a writable bind.
+    let mut leads_elsewhere = options.unknown;
+    for &at in &options.starts {
+        let word = words[at].as_slice();
+        if BWRAP_UNREAD_OPTIONS.contains(&word) {
+            return BwrapPaths::Mapped;
+        }
+        if BWRAP_OVERLAY_OPTIONS.contains(&word) {
+            return BwrapPaths::Mapped;
+        }
+        if BWRAP_HIDING_OPTIONS.contains(&word) {
+            hides = true;
+        }
+        links |= word == b"--symlink";
+        let next = words.get(at + 1).and_then(|path| plain_absolute(path));
+        if let Some((_, home)) = BWRAP_KERNEL_MOUNTS.iter().find(|(option, _)| *option == word) {
+            leads_elsewhere |= next != Some(*home);
+        }
+        if let Some((_, offset)) = BWRAP_PATH_OPTIONS.iter().find(|(option, _)| *option == word) {
+            leads_elsewhere |=
+                words.get(at + offset).and_then(|path| plain_absolute(path)).is_none();
+        }
+        let read_only = BWRAP_READ_ONLY_BINDS.contains(&word);
+        if !read_only && !BWRAP_WRITABLE_BINDS.contains(&word) {
+            continue;
+        }
+        let destination = words.get(at + 2).and_then(|path| plain_absolute(path));
+        match (next, destination) {
+            (Some(source), Some(destination)) if source == destination => {
+                if !read_only {
+                    writable = true;
+                    root_bound |= source == b"/";
+                }
+            }
+            (Some(_), Some(_)) if read_only => {}
+            _ if read_only => leads_elsewhere = true,
+            _ => return BwrapPaths::Mapped,
+        }
+    }
+    if links && (hides || !root_bound) {
+        return BwrapPaths::Mapped;
+    }
+    if writable && leads_elsewhere {
+        return BwrapPaths::Mapped;
+    }
+    if writable {
+        BwrapPaths::BindsAtThemselves
+    } else {
+        BwrapPaths::Unchanged
+    }
+}
+
+/// Every path of the new root or of the host that the `bwrap` at `index` in
+/// `args` names: the source and destination of each bind, and the path of
+/// each option in [`BWRAP_PATH_OPTIONS`]; the plain absolute ones only (the
+/// classifier refuses the others beside a writable bind). Beside a writable
+/// bind each must be its own canonical path where it is, so that every
+/// directory bwrap makes, under a `--tmpfs` or a fresh root, is one the host
+/// has at that path and not a link.
+#[must_use]
+pub fn bwrap_named_paths(args: &[Vec<u8>], index: usize) -> Vec<Vec<u8>> {
+    let options = bwrap_options(args, index);
+    let words = options.words;
+    let mut paths = Vec::new();
+    for &at in &options.starts {
+        let word = words[at].as_slice();
+        let offsets: &[usize] =
+            if BWRAP_WRITABLE_BINDS.contains(&word) || BWRAP_READ_ONLY_BINDS.contains(&word) {
+                &[1, 2]
+            } else if let Some((_, offset)) =
+                BWRAP_PATH_OPTIONS.iter().find(|(option, _)| *option == word)
+            {
+                std::slice::from_ref(offset)
+            } else {
+                &[]
+            };
+        for offset in offsets {
+            if let Some(path) = words.get(at + offset).and_then(|path| plain_absolute(path)) {
+                paths.push(path.to_vec());
+            }
+        }
+    }
+    paths
+}
+
+/// The sources of the read-only binds of one plain absolute path at another
+/// of the `bwrap` at `index` in `args`. Beside a writable bind each must not
+/// be a directory, whose links bwrap would follow inside.
+#[must_use]
+pub fn bwrap_moved_read_only_sources(args: &[Vec<u8>], index: usize) -> Vec<Vec<u8>> {
+    bind_sources(args, index, BWRAP_READ_ONLY_BINDS, |source, destination| {
+        plain_absolute(destination).is_some_and(|destination| destination != source)
+    })
+}
+
+/// The plain absolute sources of the binds named by `options` whose
+/// destination `keep` accepts.
+fn bind_sources(
+    args: &[Vec<u8>],
+    index: usize,
+    options: &[&[u8]],
+    keep: impl Fn(&[u8], &[u8]) -> bool,
+) -> Vec<Vec<u8>> {
+    let read = bwrap_options(args, index);
+    let words = read.words;
+    read.starts
+        .iter()
+        .filter(|at| options.contains(&words[**at].as_slice()))
+        .filter_map(|at| {
+            let source = plain_absolute(words.get(at + 1)?)?;
+            keep(source, words.get(at + 2)?).then(|| source.to_vec())
+        })
+        .collect()
+}
+
+/// The options of a `bwrap` command line, read by their arity
+/// ([`BWRAP_OPTION_ARITY`]) up to its payload: the first word that is not an
+/// option, or `--`. A payload word that spells an option is not one.
+struct BwrapOptions<'a> {
+    /// The words after `bwrap`, up to where reading stopped.
+    words: &'a [Vec<u8>],
+    /// Where in `words` each option starts.
+    starts: Vec<usize>,
+    /// Reading stopped at an option this check does not know, whose
+    /// arity, and so where the payload starts, is unknown.
+    unknown: bool,
+}
+
+/// Read the options of the `bwrap` at `index` in `args` ([`BwrapOptions`]).
+fn bwrap_options(args: &[Vec<u8>], index: usize) -> BwrapOptions<'_> {
+    let words = args.get(index + 1..).unwrap_or(&[]);
+    let mut starts = Vec::new();
+    let mut at = 0;
+    while let Some(word) = words.get(at) {
+        let word = word.as_slice();
+        if word == b"--" || !word.starts_with(b"-") {
+            return BwrapOptions {
+                words: &words[..at],
+                starts,
+                unknown: false,
+            };
+        }
+        let Some((_, arity)) = BWRAP_OPTION_ARITY.iter().find(|(option, _)| *option == word) else {
+            return BwrapOptions {
+                words: &words[..at],
+                starts,
+                unknown: true,
+            };
+        };
+        starts.push(at);
+        at += 1 + arity;
+    }
+    BwrapOptions {
+        words,
+        starts,
+        unknown: false,
+    }
+}
+
+/// Every option `bwrap` takes, with the number of words after it that are
+/// its values.
+const BWRAP_OPTION_ARITY: &[(&[u8], usize)] = &[
+    (b"--help", 0),
+    (b"--version", 0),
+    (b"--level-prefix", 0),
+    (b"--unshare-all", 0),
+    (b"--share-net", 0),
+    (b"--unshare-user", 0),
+    (b"--unshare-user-try", 0),
+    (b"--unshare-ipc", 0),
+    (b"--unshare-pid", 0),
+    (b"--unshare-net", 0),
+    (b"--unshare-uts", 0),
+    (b"--unshare-cgroup", 0),
+    (b"--unshare-cgroup-try", 0),
+    (b"--disable-userns", 0),
+    (b"--assert-userns-disabled", 0),
+    (b"--die-with-parent", 0),
+    (b"--as-pid-1", 0),
+    (b"--new-session", 0),
+    (b"--clearenv", 0),
+    (b"--args", 1),
+    (b"--argv0", 1),
+    (b"--userns", 1),
+    (b"--userns2", 1),
+    (b"--pidns", 1),
+    (b"--uid", 1),
+    (b"--gid", 1),
+    (b"--hostname", 1),
+    (b"--chdir", 1),
+    (b"--unsetenv", 1),
+    (b"--lock-file", 1),
+    (b"--sync-fd", 1),
+    (b"--remount-ro", 1),
+    (b"--exec-label", 1),
+    (b"--file-label", 1),
+    (b"--proc", 1),
+    (b"--dev", 1),
+    (b"--tmpfs", 1),
+    (b"--mqueue", 1),
+    (b"--dir", 1),
+    (b"--seccomp", 1),
+    (b"--add-seccomp-fd", 1),
+    (b"--block-fd", 1),
+    (b"--userns-block-fd", 1),
+    (b"--info-fd", 1),
+    (b"--json-status-fd", 1),
+    (b"--cap-add", 1),
+    (b"--cap-drop", 1),
+    (b"--perms", 1),
+    (b"--size", 1),
+    (b"--overlay-src", 1),
+    (b"--tmp-overlay", 1),
+    (b"--ro-overlay", 1),
+    (b"--setenv", 2),
+    (b"--bind", 2),
+    (b"--bind-try", 2),
+    (b"--dev-bind", 2),
+    (b"--dev-bind-try", 2),
+    (b"--ro-bind", 2),
+    (b"--ro-bind-try", 2),
+    (b"--bind-fd", 2),
+    (b"--ro-bind-fd", 2),
+    (b"--file", 2),
+    (b"--bind-data", 2),
+    (b"--ro-bind-data", 2),
+    (b"--symlink", 2),
+    (b"--chmod", 2),
+    (b"--overlay", 3),
+];
+
+/// `path` as one plain absolute path without the slashes it ends in (`/`
+/// itself kept): `None` for a relative path or one with an empty, `.` or
+/// `..` component, which another reader may resolve differently.
+fn plain_absolute(path: &[u8]) -> Option<&[u8]> {
+    if !path.starts_with(b"/") {
+        return None;
+    }
+    let mut end = path.len();
+    while end > 1 && path[end - 1] == b'/' {
+        end -= 1;
+    }
+    let path = &path[..end];
+    if path.len() > 1
+        && path[1..]
+            .split(|byte| *byte == b'/')
+            .any(|part| matches!(part, b"" | b"." | b".."))
+    {
+        return None;
+    }
+    Some(path)
+}
+
+/// Why a [`Classified::OperandsUnjudged`] is refused, in the words the
+/// refusal uses.
+pub const SET_ID_OPERANDS_REASON: &str = "behind sudo, doas or a multi-call binary it runs \
+                                          commands no later check sees (-exec, xargs, a git \
+                                          alias, a bwrap payload), so it cannot be judged";
 
 // ── Wrappers ──────────────────────────────────────────────────────────────
 
@@ -323,6 +1123,12 @@ pub fn classify(program: &[u8], args: &[Vec<u8>]) -> Option<Classified> {
 /// refusal uses.
 pub const OPAQUE_WRAPPER_REASON: &str =
     "its options cannot be read, so the command it would run is unknown";
+
+/// Why a [`Classified::WrapperChangesDirectory`] is refused, in the words the
+/// refusal uses.
+pub const WRAPPER_CHDIR_REASON: &str = "it runs the removal in another directory or working \
+                                        tree than the request names, so what it removes \
+                                        cannot be resolved here";
 
 /// A command that execs another command named in its own argv.
 ///
@@ -430,7 +1236,12 @@ enum Wrapped {
 /// assignment and `timeout -- 60 cmd` still reads the duration, so
 /// `env -- A=1 rm -rf /` and `timeout -- 60 rm -rf /` really do remove and
 /// were classified as nothing at all.
-fn step_over_wrapper(wrapper: Wrapper, args: &[Vec<u8>], mut index: usize) -> Wrapped {
+fn step_over_wrapper(
+    wrapper: Wrapper,
+    args: &[Vec<u8>],
+    mut index: usize,
+    effects: &mut WrapperEffects,
+) -> Wrapped {
     // `timeout` takes a positional DURATION before the command; the others
     // take none.
     let mut positionals_before_command = usize::from(wrapper == Wrapper::Timeout);
@@ -446,9 +1257,20 @@ fn step_over_wrapper(wrapper: Wrapper, args: &[Vec<u8>], mut index: usize) -> Wr
             continue;
         }
         if options_ended || !word.starts_with(b"-") {
-            // `env` assignments come before the command and are the one
-            // non-option word that is not it.
-            if wrapper == Wrapper::Env && is_assignment(word) {
+            // `env` and `sudo` assignments come before the command and are
+            // the one non-option word that is not it. Both read any word with
+            // an `=` as one (`./x=y` and `=x` included), so a word with an `=`
+            // that is not plainly `NAME=VALUE` cannot be read; and options end
+            // at the first assignment, so a later `-u` is the command.
+            let assigns = matches!(wrapper, Wrapper::Env | Wrapper::Sudo);
+            if assigns && word.contains(&b'=') && !is_assignment(word) {
+                return Wrapped::Opaque;
+            }
+            if assigns && is_assignment(word) {
+                if sets_git_location(word) {
+                    effects.sets_git_location = true;
+                }
+                options_ended = true;
                 index += 1;
                 continue;
             }
@@ -459,8 +1281,11 @@ fn step_over_wrapper(wrapper: Wrapper, args: &[Vec<u8>], mut index: usize) -> Wr
             }
             return Wrapped::At(index);
         }
+        if option_changes_directory(wrapper, word) {
+            effects.changes_directory = true;
+        }
         match option_arity(wrapper, word) {
-            OptionArity::Flag => index += 1,
+            OptionArity::Flag | OptionArity::ValueAttached => index += 1,
             OptionArity::Value => {
                 index += 1;
                 if args.get(index).is_none() {
@@ -483,11 +1308,42 @@ fn is_assignment(word: &[u8]) -> bool {
     }
 }
 
+/// What a wrapper's own words do to the command it runs.
+#[derive(Default)]
+struct WrapperEffects {
+    /// An option changes the directory (`env -C`, `sudo -D`).
+    changes_directory: bool,
+    /// An assignment sets where git finds its repository or working tree.
+    sets_git_location: bool,
+}
+
+/// The variables that tell git which repository, working tree and index to
+/// use. The common directory is among them: its configuration can name the
+/// working tree; and the index, whose paths a `git rm` removes. The
+/// `GIT_CONFIG…` variables are not: git reads `core.worktree` only from the
+/// repository's own configuration.
+const GIT_LOCATION_VARIABLES: &[&[u8]] = &[
+    b"GIT_DIR",
+    b"GIT_WORK_TREE",
+    b"GIT_COMMON_DIR",
+    b"GIT_INDEX_FILE",
+];
+
+/// Does this `NAME=VALUE` assignment set where git finds its repository or
+/// working tree?
+fn sets_git_location(word: &[u8]) -> bool {
+    let name = word.split(|byte| *byte == b'=').next().unwrap_or_default();
+    GIT_LOCATION_VARIABLES.contains(&name)
+}
+
 enum OptionArity {
     /// Takes no separate value.
     Flag,
     /// Takes the next word.
     Value,
+    /// Takes a value only after `=` or attached to its letter
+    /// (`--block-signal[=SIG]`, `xargs -i[R]`); the next word is not it.
+    ValueAttached,
     /// Cannot be read, or hides the command.
     Opaque,
 }
@@ -507,16 +1363,68 @@ fn option_arity(wrapper: Wrapper, word: &[u8]) -> OptionArity {
     short_options(wrapper, &word[1..])
 }
 
+/// `env`'s signal options, whose value is optional and only ever after `=`.
+const ENV_SIGNAL_OPTIONS: &[&[u8]] = &[b"--block-signal", b"--default-signal", b"--ignore-signal"];
+
+/// Does this option word change the directory the wrapped command runs in:
+/// `env -C DIR`/`--chdir`, `sudo -D DIR`/`--chdir`, with the value attached
+/// or not, and inside a cluster (`env -iC DIR`)? A letter after one that
+/// takes a value is that value, not an option (`env -uC` unsets `C`).
+fn option_changes_directory(wrapper: Wrapper, word: &[u8]) -> bool {
+    let letter = match wrapper {
+        Wrapper::Env => b'C',
+        Wrapper::Sudo => b'D',
+        _ => return false,
+    };
+    if let Some(body) = word.strip_prefix(b"--") {
+        let name = body.split(|byte| *byte == b'=').next().unwrap_or_default();
+        return name == b"chdir";
+    }
+    for flag in word.iter().skip(1) {
+        if *flag == letter {
+            return true;
+        }
+        if !matches!(short_option(wrapper, *flag), OptionArity::Flag) {
+            return false;
+        }
+    }
+    false
+}
+
+/// A removal run behind a wrapper that changed the directory, or a `git`
+/// removal behind one that set where git finds its repository, is refused as
+/// [`Classified::WrapperChangesDirectory`]; anything else is what it was.
+fn in_changed_directory(
+    classified: Option<Classified>,
+    changed_at: Option<usize>,
+    git_moved_at: Option<usize>,
+) -> Option<Classified> {
+    let is_git = match &classified {
+        Some(Classified::Removal { op, .. }) => {
+            matches!(
+                op,
+                RemovalOp::GitClean | RemovalOp::GitRm | RemovalOp::GitMv
+            )
+        }
+        // A relative HOME, and so the alias file popt reads, is taken from
+        // the directory rsync runs in.
+        Some(Classified::RsyncMayBeAliased { .. }) => false,
+        _ => return classified,
+    };
+    match changed_at.or(git_moved_at.filter(|_| is_git)) {
+        Some(argv_index) => Some(Classified::WrapperChangesDirectory { argv_index }),
+        None => classified,
+    }
+}
+
 fn long_option(wrapper: Wrapper, name: &[u8]) -> OptionArity {
     match (wrapper, name) {
         (
             Wrapper::Env,
             b"--ignore-environment" | b"--null" | b"--debug" | b"--version" | b"--help",
         ) => OptionArity::Flag,
-        (
-            Wrapper::Env,
-            b"--unset" | b"--chdir" | b"--block-signal" | b"--default-signal" | b"--ignore-signal",
-        ) => OptionArity::Value,
+        (Wrapper::Env, name) if ENV_SIGNAL_OPTIONS.contains(&name) => OptionArity::ValueAttached,
+        (Wrapper::Env, b"--unset" | b"--chdir") => OptionArity::Value,
         // The command lives inside the string, so nothing here can see it.
         (Wrapper::Env, b"--split-string") => OptionArity::Opaque,
         (Wrapper::Nice | Wrapper::Ionice, b"--adjustment") => OptionArity::Value,
@@ -530,13 +1438,11 @@ fn long_option(wrapper: Wrapper, name: &[u8]) -> OptionArity {
             b"--null" | b"--no-run-if-empty" | b"--interactive" | b"--open-tty" | b"--verbose"
             | b"--exit" | b"--show-limits",
         ) => OptionArity::Flag,
+        (Wrapper::Xargs, b"--eof" | b"--replace" | b"--max-lines") => OptionArity::ValueAttached,
         (
             Wrapper::Xargs,
             b"--arg-file"
             | b"--delimiter"
-            | b"--eof"
-            | b"--replace"
-            | b"--max-lines"
             | b"--max-args"
             | b"--max-procs"
             | b"--max-chars"
@@ -584,6 +1490,9 @@ fn short_options(wrapper: Wrapper, cluster: &[u8]) -> OptionArity {
         rest = tail;
         match short_option(wrapper, *flag) {
             OptionArity::Flag => {}
+            // The rest of the cluster, if any, is the value; the next word
+            // is not.
+            OptionArity::ValueAttached => return OptionArity::Flag,
             // The value is the remainder of the cluster when there is one,
             // and the next word otherwise.
             OptionArity::Value => {
@@ -611,7 +1520,8 @@ fn short_option(wrapper: Wrapper, flag: u8) -> OptionArity {
         (Wrapper::Timeout, b'k' | b's') => OptionArity::Value,
         (Wrapper::Timeout, b'f' | b'v') => OptionArity::Flag,
         (Wrapper::Xargs, b'0' | b'p' | b'r' | b't' | b'x') => OptionArity::Flag,
-        (Wrapper::Xargs, b'a' | b'd' | b'E' | b'I' | b'i' | b'L' | b'l' | b'n' | b'P' | b's') => {
+        (Wrapper::Xargs, b'i' | b'l') => OptionArity::ValueAttached,
+        (Wrapper::Xargs, b'a' | b'd' | b'E' | b'I' | b'L' | b'n' | b'P' | b's') => {
             OptionArity::Value
         }
         (Wrapper::Sudo, b'b' | b'E' | b'H' | b'K' | b'k' | b'n' | b'A' | b'l' | b'S' | b'v') => {
@@ -634,14 +1544,35 @@ fn short_option(wrapper: Wrapper, flag: u8) -> OptionArity {
 fn classify_wrapped(wrapper: Wrapper, args: &[Vec<u8>]) -> Option<Classified> {
     let mut wrapper = wrapper;
     let mut index = 0usize;
+    // The first wrapper in the chain that changes the directory, and the first
+    // that sets where git finds its repository, if any.
+    let mut changed_at = None;
+    let mut git_moved_at = None;
+    // Behind `sudo`/`doas` the children lose the preload, and a multi-call
+    // binary may be linked statically and never load it: an `xargs` after
+    // one, and the utilities a `find` after one runs, are judged nowhere.
+    let mut set_id = false;
+    let mut xargs_after_set_id = false;
     // A chain longer than this is not a spelling anyone writes; stopping with
     // a refusal is the fail-closed answer.
     for _ in 0..MAX_WRAPPER_DEPTH {
+        let mut effects = WrapperEffects::default();
         let (step, spelled_as) = match wrapper {
             Wrapper::Linker => linker_payload(args, index + 1),
             Wrapper::MultiCall => (multi_call_applet(args, index + 1), None),
-            _ => (step_over_wrapper(wrapper, args, index + 1), None),
+            _ => (
+                step_over_wrapper(wrapper, args, index + 1, &mut effects),
+                None,
+            ),
         };
+        if effects.changes_directory && changed_at.is_none() {
+            changed_at = Some(index);
+        }
+        if effects.sets_git_location && git_moved_at.is_none() {
+            git_moved_at = Some(index);
+        }
+        xargs_after_set_id |= set_id && wrapper == Wrapper::Xargs;
+        set_id |= matches!(wrapper, Wrapper::Sudo | Wrapper::MultiCall);
         match step {
             Wrapped::Nothing => return None,
             Wrapped::Opaque => return Some(Classified::OpaqueWrapper { argv_index: index }),
@@ -650,12 +1581,35 @@ fn classify_wrapped(wrapper: Wrapper, args: &[Vec<u8>]) -> Option<Classified> {
                 // by the `--argv0` name it will run under: either one deciding,
                 // as `classify` does for an image and its `argv[0]`.
                 let name = basename(&args[next]);
+                let names = [Some(name), spelled_as.map(|at| basename(&args[at]))];
+                let names = names.iter().flatten();
+                if names.clone().any(|name| launcher_at(name, args, next)) {
+                    return Some(Classified::UnfollowedLauncher { argv_index: next });
+                }
+                if set_id
+                    && names
+                        .clone()
+                        .any(|name| operands_unseen(name, args, next, xargs_after_set_id))
+                {
+                    return Some(Classified::OperandsUnjudged { argv_index: next });
+                }
+                if names.clone().any(|name| sandbox_binds_at(name, args, next)) {
+                    return Some(Classified::SandboxBinds { argv_index: next });
+                }
                 if tool_named(name) {
-                    return classify_tool(name, args, next);
+                    return in_changed_directory(
+                        classify_tool(name, args, next),
+                        changed_at,
+                        git_moved_at,
+                    );
                 }
                 if let Some(spelled) = spelled_as.map(|at| basename(&args[at])) {
                     if tool_named(spelled) {
-                        return classify_tool(spelled, args, next);
+                        return in_changed_directory(
+                            classify_tool(spelled, args, next),
+                            changed_at,
+                            git_moved_at,
+                        );
                     }
                 }
                 let next_wrapper = wrapper_named(name)
@@ -776,6 +1730,17 @@ pub struct GitInvocation {
     /// among them: on its own it leaves the working tree where the process
     /// already is.
     pub directories: Vec<Vec<u8>>,
+    /// The `-C` directories alone, in order: git changes into each in turn.
+    pub chdirs: Vec<Vec<u8>>,
+    /// The `--work-tree` values, in both spellings and in order. The last one
+    /// given is the working tree, a relative one taken from the directory the
+    /// `-C`s lead to; it does not compose with the one before.
+    pub work_trees: Vec<Vec<u8>>,
+    /// The command line sets configuration that may move the working tree
+    /// where the argv does not show it: `--config-env` (a value from the
+    /// environment), or `-c core.worktree=…`, which git may or may not honour
+    /// from the command line.
+    pub config_may_move_the_tree: bool,
     /// `-x`, `-X`, `-d` or `--directories` on the subcommand: a `clean`
     /// carrying one of these really removes something.
     ///
@@ -795,8 +1760,19 @@ pub struct GitInvocation {
     /// cluster or a pathspec is exactly the drift this type exists to stop.
     pub excludes: Vec<Vec<u8>>,
     /// The subcommand's operands: for `clean`, the pathspecs it limits the
-    /// removal to. Everything after a `--` is one, whatever it looks like.
+    /// removal to; for `rm`, the pathspecs it removes; for `mv`, its sources
+    /// and, last, its destination. Everything after a `--` is one, whatever
+    /// it looks like.
     pub pathspecs: Vec<Vec<u8>>,
+    /// `--cached`: a `git rm` that removes from the index only and leaves
+    /// the working tree alone.
+    pub cached: bool,
+    /// `--pathspec-from-file`, in either spelling: the pathspecs are read
+    /// from a file, so they are not in the argv.
+    pub pathspecs_from_file: bool,
+    /// Every `--git-dir`, in order, `--git-dir DIR` and `--git-dir=DIR`: the
+    /// repository whose configuration may name the working tree.
+    pub git_dirs: Vec<Vec<u8>>,
 }
 
 impl GitInvocation {
@@ -809,12 +1785,58 @@ impl GitInvocation {
     pub fn is_destructive_clean(&self) -> bool {
         self.subcommand.as_deref() == Some(b"clean".as_slice()) && self.removes && !self.dry_run
     }
+
+    /// Is this a `git rm` that removes from the working tree? `--cached`
+    /// touches the index only, and a dry run removes nothing.
+    #[must_use]
+    pub fn is_removing_rm(&self) -> bool {
+        self.subcommand.as_deref() == Some(b"rm".as_slice()) && !self.cached && !self.dry_run
+    }
+
+    /// Is this a `git mv` that moves something? A dry run moves nothing.
+    #[must_use]
+    pub fn is_moving_mv(&self) -> bool {
+        self.subcommand.as_deref() == Some(b"mv".as_slice()) && !self.dry_run
+    }
 }
 
 /// `--work-tree=DIR`, the spelling that carries its value.
 const WORK_TREE_EQUALS: &[u8] = b"--work-tree=";
-/// `--exclude=PATTERN`, likewise.
-const EXCLUDE_EQUALS: &[u8] = b"--exclude=";
+/// `--git-dir=DIR`, likewise.
+const GIT_DIR_EQUALS: &[u8] = b"--git-dir=";
+
+/// Is `word` the long option `name` as git reads it: `--` and the name or a
+/// non-empty prefix of it, with or without `=VALUE`? git expands a unique
+/// prefix; one that is not unique is an error there, so reading it as `name`
+/// costs nothing.
+fn git_long_option(word: &[u8], name: &[u8]) -> bool {
+    let Some(body) = word.strip_prefix(b"--") else {
+        return false;
+    };
+    let spelled = body.split(|byte| *byte == b'=').next().unwrap_or_default();
+    !spelled.is_empty() && name.starts_with(spelled)
+}
+
+/// The value a git long option carries after its `=`, if it does.
+fn git_attached_value(word: &[u8]) -> Option<&[u8]> {
+    word.iter().position(|byte| *byte == b'=').map(|equals| &word[equals + 1..])
+}
+
+/// Is `word` a spelling of the negated option `negated` (`--no-…`): the
+/// whole option or a prefix of it that is longer than `--no-`?
+fn is_negation_of(word: &[u8], negated: &[u8]) -> bool {
+    word.len() > b"--no-".len() && negated.starts_with(word)
+}
+
+/// Does this `-c` setting set `core.worktree` (the key is case-insensitive,
+/// with or without a value)?
+fn sets_core_worktree(setting: &[u8]) -> bool {
+    let key = match setting.iter().position(|byte| *byte == b'=') {
+        Some(equals) => &setting[..equals],
+        None => setting,
+    };
+    key.eq_ignore_ascii_case(b"core.worktree")
+}
 
 /// Read a `git` command line. `args` is the git command's own argv,
 /// `argv[0]` included — `args[argv_offset..]` where a wrapper was stepped
@@ -824,24 +1846,66 @@ pub fn parse_git(args: &[Vec<u8>]) -> GitInvocation {
     let mut parsed = GitInvocation::default();
     let mut words = args.iter().skip(1);
 
+    // A dashed builtin (`git-rm`, run from `git --exec-path`) is its
+    // subcommand already, and takes no global options.
+    let program = args.first().map_or(&b""[..], |word| basename(word));
+    if let Some(subcommand) = program.strip_prefix(b"git-") {
+        if matches!(subcommand, b"rm" | b"mv" | b"clean") {
+            parsed.subcommand = Some(subcommand.to_vec());
+        }
+    }
+
     // ── The global options, up to and including the subcommand ──────────
-    while let Some(word) = words.next() {
-        match word.as_slice() {
-            b"-C" | b"--work-tree" => {
-                if let Some(directory) = words.next() {
-                    parsed.directories.push(directory.clone());
+    if parsed.subcommand.is_none() {
+        while let Some(word) = words.next() {
+            match word.as_slice() {
+                b"-C" => {
+                    if let Some(directory) = words.next() {
+                        parsed.directories.push(directory.clone());
+                        parsed.chdirs.push(directory.clone());
+                    }
                 }
-            }
-            b"-c" | b"--git-dir" | b"--namespace" | b"--exec-path" => {
-                let _ = words.next();
-            }
-            word if word.starts_with(WORK_TREE_EQUALS) => {
-                parsed.directories.push(word[WORK_TREE_EQUALS.len()..].to_vec());
-            }
-            word if word.starts_with(b"-") => {}
-            word => {
-                parsed.subcommand = Some(word.to_vec());
-                break;
+                b"--work-tree" => {
+                    if let Some(directory) = words.next() {
+                        parsed.directories.push(directory.clone());
+                        parsed.work_trees.push(directory.clone());
+                    }
+                }
+                b"-c" => {
+                    if let Some(setting) = words.next() {
+                        if sets_core_worktree(setting) {
+                            parsed.config_may_move_the_tree = true;
+                        }
+                    }
+                }
+                b"--config-env" => {
+                    parsed.config_may_move_the_tree = true;
+                    let _ = words.next();
+                }
+                word if word.starts_with(b"--config-env=") => {
+                    parsed.config_may_move_the_tree = true
+                }
+                b"--git-dir" => {
+                    if let Some(directory) = words.next() {
+                        parsed.git_dirs.push(directory.clone());
+                    }
+                }
+                word if word.starts_with(GIT_DIR_EQUALS) => {
+                    parsed.git_dirs.push(word[GIT_DIR_EQUALS.len()..].to_vec());
+                }
+                b"--namespace" | b"--exec-path" | b"--attr-source" | b"--super-prefix" => {
+                    let _ = words.next();
+                }
+                word if word.starts_with(WORK_TREE_EQUALS) => {
+                    let tree = word[WORK_TREE_EQUALS.len()..].to_vec();
+                    parsed.directories.push(tree.clone());
+                    parsed.work_trees.push(tree);
+                }
+                word if word.starts_with(b"-") => {}
+                word => {
+                    parsed.subcommand = Some(word.to_vec());
+                    break;
+                }
             }
         }
     }
@@ -860,16 +1924,30 @@ pub fn parse_git(args: &[Vec<u8>]) -> GitInvocation {
         match word {
             // Operands follow, and a pathspec is never read as a flag: a
             // `git clean -xdf -- -n` is a clean of a path called `-n`.
-            b"--" => only_operands = true,
+            b"--" | b"--end-of-options" => only_operands = true,
             b"--directories" => parsed.removes = true,
             b"--dry-run" => parsed.dry_run = true,
-            b"--exclude" => {
-                if let Some(pattern) = words.next() {
-                    parsed.excludes.push(pattern.clone());
-                }
+            b"--cached" => parsed.cached = true,
+            // git's options can be negated and abbreviated, and the last one
+            // given wins: `--no-cached` and `--no-dry-run`, in any unique
+            // prefix, undo what came before them.
+            word if is_negation_of(word, b"--no-cached") => parsed.cached = false,
+            word if is_negation_of(word, b"--no-dry-run") => parsed.dry_run = false,
+            // The two long options that take a value, in any prefix git
+            // expands, and with the value in the next word when it is not
+            // attached: `--exc -n` excludes `-n`, it is not a dry run.
+            word if git_long_option(word, b"exclude") => {
+                let pattern = match git_attached_value(word) {
+                    Some(attached) => Some(attached.to_vec()),
+                    None => words.next().cloned(),
+                };
+                parsed.excludes.extend(pattern);
             }
-            word if word.starts_with(EXCLUDE_EQUALS) => {
-                parsed.excludes.push(word[EXCLUDE_EQUALS.len()..].to_vec());
+            word if git_long_option(word, b"pathspec-from-file") => {
+                parsed.pathspecs_from_file = true;
+                if git_attached_value(word).is_none() {
+                    let _list_file = words.next();
+                }
             }
             word if word.starts_with(b"--") => {}
             // A short cluster, read left to right. `-e` takes a value — the
@@ -900,6 +1978,218 @@ pub fn parse_git(args: &[Vec<u8>]) -> GitInvocation {
             word if word.starts_with(b"-") => {}
             word => parsed.pathspecs.push(word.to_vec()),
         }
+    }
+    parsed
+}
+
+/// An `rsync` command line, read once for both sides of the veto.
+///
+/// The shim reads [`Self::removes_sources`]; the server judges
+/// [`Self::local_sources`] and refuses what [`Self::unparsable`] names.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RsyncInvocation {
+    /// `--remove-source-files` (or its old spelling `--remove-sent-files`)
+    /// before any `--`: each source file is removed once it is copied.
+    pub removes_sources: bool,
+    /// `-L`/`--copy-links`, `-k`/`--copy-dirlinks` or
+    /// `--copy-unsafe-links`: links are followed, at the top of a source and
+    /// anywhere inside it, and the files removed are the ones they lead to.
+    pub follows_links: bool,
+    /// `-n`/`--dry-run`: nothing is transferred, so nothing is removed.
+    pub dry_run: bool,
+    /// `--server`: the far end of a transfer another `rsync` started, whose
+    /// operands are not the sources and destination of a command line (with
+    /// `-e` naming a local command, that end runs on this host).
+    pub server: bool,
+    /// `--daemon`, in any form: a daemon takes its options and paths from its
+    /// configuration and from the protocol, never from this argv. Over a
+    /// remote shell it runs as `rsync --server --daemon .`.
+    pub daemon: bool,
+    /// An option word, or `--`, came after an operand (before any earlier
+    /// `--`). popt reads it as an option only while it permutes; with
+    /// `POSIXLY_CORRECT` or `POSIX_ME_HARDER` set it stops at the first
+    /// operand and reads the word as a source. A dry run then counts only
+    /// when it comes first.
+    pub option_after_operand: bool,
+    /// The operands, in order: the sources, then the destination.
+    pub operands: Vec<Vec<u8>>,
+    /// The sources on this host: every operand but the last, without the
+    /// remote ones ([`is_remote_rsync_operand`]). Empty when there is one
+    /// operand, which only lists and moves nothing.
+    pub local_sources: Vec<Vec<u8>>,
+    /// Why the paths this command removes are not all in the argv:
+    /// `--files-from` names them in a file, and `--read-batch` replays a
+    /// recorded transfer.
+    pub unparsable: Option<&'static str>,
+}
+
+/// The `rsync` short options that take a value: `-e COMMAND`, `-T DIR`,
+/// `-B SIZE`, `-M OPTION`, `-f RULE` and `-@ SECONDS`. Only options that
+/// really take one are listed: a word wrongly read as a value would be a
+/// source the policy never sees, while an unlisted option's value read as an
+/// operand is only one more path judged.
+const RSYNC_SHORT_VALUES: &[u8] = b"eTBMf@";
+
+/// The `rsync` long options that take a value as the next word (rsync 3.4;
+/// `--name=value` is always read as one word). Listed by the same rule as
+/// [`RSYNC_SHORT_VALUES`].
+const RSYNC_LONG_VALUES: &[&[u8]] = &[
+    b"address",
+    b"backup-dir",
+    b"block-size",
+    b"bwlimit",
+    b"cc",
+    b"checksum-choice",
+    b"checksum-seed",
+    b"chmod",
+    b"chown",
+    b"compare-dest",
+    b"compress-choice",
+    b"compress-level",
+    b"contimeout",
+    b"copy-as",
+    b"copy-dest",
+    b"debug",
+    b"early-input",
+    b"exclude",
+    b"exclude-from",
+    b"files-from",
+    b"filter",
+    b"groupmap",
+    b"iconv",
+    b"include",
+    b"include-from",
+    b"info",
+    b"link-dest",
+    b"log-file",
+    b"log-file-format",
+    b"log-format",
+    b"max-alloc",
+    b"max-delete",
+    b"max-size",
+    b"min-size",
+    b"modify-window",
+    b"only-write-batch",
+    b"out-format",
+    b"outbuf",
+    b"partial-dir",
+    b"password-file",
+    b"port",
+    b"protocol",
+    b"read-batch",
+    b"remote-option",
+    b"rsh",
+    b"rsync-path",
+    b"skip-compress",
+    b"sockopts",
+    b"stop-after",
+    b"stop-at",
+    b"suffix",
+    b"temp-dir",
+    b"timeout",
+    b"usermap",
+    b"write-batch",
+    b"zc",
+];
+
+/// Is this `rsync` operand on another host? rsync reads `host:path`,
+/// `host::module` and `rsync://host/…` as remote, and a word is one when a
+/// colon comes before its first slash; `./a:b` and `/a:b` are local files.
+/// A word that starts with the colon names no host and is judged as local.
+#[must_use]
+pub fn is_remote_rsync_operand(operand: &[u8]) -> bool {
+    if operand.starts_with(b"rsync://") {
+        return true;
+    }
+    if operand.starts_with(b":") {
+        return false;
+    }
+    let colon = operand.iter().position(|byte| *byte == b':');
+    let slash = operand.iter().position(|byte| *byte == b'/');
+    match (colon, slash) {
+        (Some(colon), Some(slash)) => colon < slash,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
+/// Read an `rsync` command line. `args` is rsync's own argv, `argv[0]`
+/// included.
+#[must_use]
+pub fn parse_rsync(args: &[Vec<u8>]) -> RsyncInvocation {
+    let mut parsed = RsyncInvocation::default();
+    let mut words = args.iter().skip(1);
+    let mut only_operands = false;
+    while let Some(word) = words.next() {
+        let word = word.as_slice();
+        if only_operands {
+            parsed.operands.push(word.to_vec());
+            continue;
+        }
+        if word == b"--" {
+            parsed.option_after_operand |= !parsed.operands.is_empty();
+            only_operands = true;
+            continue;
+        }
+        if word.len() > 1 && word[0] == b'-' && !parsed.operands.is_empty() {
+            parsed.option_after_operand = true;
+        }
+        if let Some(body) = word.strip_prefix(b"--") {
+            let name = match body.iter().position(|byte| *byte == b'=') {
+                Some(equals) => &body[..equals],
+                None => {
+                    if RSYNC_LONG_VALUES.contains(&body) {
+                        let _ = words.next();
+                    }
+                    body
+                }
+            };
+            match name {
+                b"remove-source-files" | b"remove-sent-files" => parsed.removes_sources = true,
+                b"copy-links" | b"copy-dirlinks" | b"copy-unsafe-links" => {
+                    parsed.follows_links = true;
+                }
+                b"dry-run" => parsed.dry_run = true,
+                b"server" => parsed.server = true,
+                b"daemon" => parsed.daemon = true,
+                _ => {}
+            }
+            match name {
+                b"files-from" => {
+                    parsed.unparsable = Some("--files-from takes its paths from a file");
+                }
+                b"read-batch" => {
+                    parsed.unparsable = Some("--read-batch replays a recorded transfer");
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if word.len() > 1 && word[0] == b'-' {
+            let cluster = &word[1..];
+            for (offset, letter) in cluster.iter().enumerate() {
+                match letter {
+                    b'L' | b'k' => parsed.follows_links = true,
+                    b'n' => parsed.dry_run = true,
+                    _ => {}
+                }
+                if RSYNC_SHORT_VALUES.contains(letter) {
+                    if offset + 1 == cluster.len() {
+                        let _ = words.next();
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        parsed.operands.push(word.to_vec());
+    }
+    if let Some((_destination, sources)) = parsed.operands.split_last() {
+        parsed.local_sources = sources
+            .iter()
+            .filter(|source| !is_remote_rsync_operand(source))
+            .cloned()
+            .collect();
     }
     parsed
 }
@@ -975,8 +2265,11 @@ pub struct FindInvocation {
     /// written down here rather than rediscovered by a second walk.
     ///
     /// Words inside an `-exec` block are **not** among them: they belong to
-    /// the utility, which [`exec_utility_removes`] judges on its own.
+    /// the utility, which [`exec_utility`] judges on its own.
     pub shadowed_removing_word: bool,
+    /// The expression runs a utility (`-exec`, `-execdir`, `-ok`, `-okdir`),
+    /// whatever it is.
+    pub runs_utilities: bool,
     /// Why this command line cannot be enumerated, when it cannot. The
     /// policy judges the start points it *did* find first — so a
     /// `find / -delete` keeps the reason it already had — and refuses on this
@@ -1092,6 +2385,7 @@ pub fn parse_find(args: &[Vec<u8>]) -> FindInvocation {
     // not a question about the language.
     let expression: Vec<Vec<u8>> = words[index..].iter().map(|word| word.to_vec()).collect();
     let mut removes = false;
+    let mut runs_utilities = false;
     let mut cursor = 0usize;
     while cursor < expression.len() {
         let word = expression[cursor].as_slice();
@@ -1106,6 +2400,7 @@ pub fn parse_find(args: &[Vec<u8>]) -> FindInvocation {
             b"-exec" | b"-execdir" | b"-ok" | b"-okdir" => {
                 // `UTILITY [arg...] ;` or `UTILITY [arg...] {} +`. Its words
                 // are the utility's, never paths of this `find`.
+                runs_utilities = true;
                 let block_start = cursor;
                 let mut terminated = false;
                 while cursor < expression.len() {
@@ -1118,8 +2413,18 @@ pub fn parse_find(args: &[Vec<u8>]) -> FindInvocation {
                     cursor += 1;
                 }
                 let block_end = if terminated { cursor - 1 } else { cursor };
-                if exec_utility_removes(&expression[block_start..block_end]) {
-                    removes = true;
+                match exec_utility(&expression[block_start..block_end]) {
+                    ExecUtility::Keeps => {}
+                    ExecUtility::Removes => removes = true,
+                    ExecUtility::Unjudged(why) => {
+                        removes = true;
+                        if unparsable.is_none() {
+                            unparsable = Some(format!(
+                                "the utility of {} {why}",
+                                String::from_utf8_lossy(word)
+                            ));
+                        }
+                    }
                 }
                 if !terminated && unparsable.is_none() {
                     unparsable = Some(format!(
@@ -1210,6 +2515,7 @@ pub fn parse_find(args: &[Vec<u8>]) -> FindInvocation {
         expression,
         removes,
         shadowed_removing_word,
+        runs_utilities,
         unparsable,
     }
 }
@@ -1349,49 +2655,68 @@ pub const FIND_FLAGS: &[&[u8]] = &[
     b"-xattr",
 ];
 
-/// Does the utility of one `-exec` block remove things?
+/// What the utility of one `-exec` block does.
+enum ExecUtility {
+    /// It removes nothing.
+    Keeps,
+    /// It may remove things, where the `find` runs it.
+    Removes,
+    /// It may remove things somewhere the `find`'s own judgement does not
+    /// reach: behind a wrapper that changes the directory, one that cannot be
+    /// read, or a launcher the veto cannot follow. Its own exec may be the
+    /// only one any hook sees (`sudo find …`), so the `find` is refused.
+    Unjudged(&'static str),
+}
+
+/// What the utility of one `-exec` block does.
 ///
 /// `block` is the words between the `-exec` and its `;`/`+`. The utility is
-/// the first of them, read through the wrapper chain: an unreadable wrapper
-/// answers **true**, because "this `-exec` might remove things" is the
-/// fail-closed answer and its only cost is one round trip for a `find` the
-/// policy then judges on its start points.
-fn exec_utility_removes(block: &[Vec<u8>]) -> bool {
+/// the first of them, read through the wrapper chain.
+fn exec_utility(block: &[Vec<u8>]) -> ExecUtility {
+    let removing = |name: &[u8]| matches!(name, b"rm" | b"rmdir" | b"unlink" | b"shred" | b"mv");
     let Some(first) = block.first() else {
-        return false;
+        return ExecUtility::Keeps;
     };
     let mut index = 0usize;
-    let mut wrapper = match wrapper_named(basename(first)) {
-        Some(wrapper) => wrapper,
-        None => {
-            return matches!(
-                basename(first),
-                b"rm" | b"rmdir" | b"unlink" | b"shred" | b"mv"
-            );
-        }
-    };
+    let mut changes_directory = false;
+    let mut name = basename(first);
     for _ in 0..MAX_WRAPPER_DEPTH {
-        match step_over_wrapper(wrapper, block, index + 1) {
+        if launcher_at(name, block, index) {
+            return ExecUtility::Unjudged("runs as another user or in another root");
+        }
+        if removing(name) {
+            return if changes_directory {
+                ExecUtility::Unjudged("runs in another directory")
+            } else {
+                ExecUtility::Removes
+            };
+        }
+        let Some(wrapper) = wrapper_named(name) else {
+            return ExecUtility::Keeps;
+        };
+        let mut effects = WrapperEffects::default();
+        let step = match wrapper {
+            Wrapper::Linker => match linker_payload(block, index + 1) {
+                // The name it runs under is another word to read: not read.
+                (_, Some(_)) => Wrapped::Opaque,
+                (step, None) => step,
+            },
+            Wrapper::MultiCall => multi_call_applet(block, index + 1),
+            _ => step_over_wrapper(wrapper, block, index + 1, &mut effects),
+        };
+        changes_directory |= effects.changes_directory;
+        match step {
             // A wrapper with nothing after it removes nothing (`-exec env ;`
             // prints the environment for every match).
-            Wrapped::Nothing => return false,
-            Wrapped::Opaque => return true,
+            Wrapped::Nothing => return ExecUtility::Keeps,
+            Wrapped::Opaque => return ExecUtility::Unjudged("cannot be read"),
             Wrapped::At(next) => {
-                let name = basename(&block[next]);
-                if matches!(name, b"rm" | b"rmdir" | b"unlink" | b"shred" | b"mv") {
-                    return true;
-                }
-                match wrapper_named(name) {
-                    Some(next_wrapper) => {
-                        wrapper = next_wrapper;
-                        index = next;
-                    }
-                    None => return false,
-                }
+                index = next;
+                name = basename(&block[next]);
             }
         }
     }
-    true
+    ExecUtility::Unjudged("cannot be read")
 }
 
 /// Render one argument for a refusal line: printable bytes as they are,
@@ -1451,6 +2776,12 @@ mod tests {
             ("unlink", RemovalOp::Unlink),
             ("shred", RemovalOp::Shred),
             ("mv", RemovalOp::Mv),
+            ("rename", RemovalOp::Rename),
+            ("/usr/bin/rename", RemovalOp::Rename),
+            ("perl-rename", RemovalOp::Rename),
+            ("prename", RemovalOp::Rename),
+            ("file-rename", RemovalOp::Rename),
+            ("rename.ul", RemovalOp::Rename),
         ] {
             assert_eq!(
                 classify(program.as_bytes(), &argv(&[program, "x"])),
@@ -1555,6 +2886,13 @@ mod tests {
             (&["git", "status"], None),
             (&["git", "clean", "-f"], None),
             (&["git", "clean", "-xdf"], clean),
+            (&["git-clean", "-xdf"], clean),
+            (&["git-clean", "-f"], None),
+            // git expands a unique prefix: `--exc` is `--exclude`, so `-n` is
+            // its pattern, not a dry run. After `--end-of-options` a `-n` is
+            // a pathspec.
+            (&["git", "clean", "-xdf", "--exc", "-n"], clean),
+            (&["git", "clean", "-xdf", "--end-of-options", "-n"], clean),
             (&["git", "clean", "-d"], clean),
             // A dry run removes nothing, so it is not in the class at all —
             // bundled or not, short or long.
@@ -1599,6 +2937,239 @@ mod tests {
                 classify(words[0].as_bytes(), &argv(words)),
                 expected,
                 "{words:?}"
+            );
+        }
+    }
+
+    /// The tools that take a path away by moving it are in the class
+    /// exactly when they remove something: `rsync` only with
+    /// `--remove-source-files`, `git rm` unless `--cached` or a dry run,
+    /// `git mv` unless a dry run.
+    #[test]
+    fn the_tools_that_move_a_path_away_are_classified_by_what_they_do() {
+        let removal = |op| Some(Classified::Removal { op, argv_offset: 0 });
+        let rsync = removal(RemovalOp::Rsync);
+        // An rsync that removes nothing by its argv is still asked about:
+        // option aliases may rewrite what its options do.
+        let aliasable = Some(Classified::RsyncMayBeAliased { argv_offset: 0 });
+        let git_rm = removal(RemovalOp::GitRm);
+        let git_mv = removal(RemovalOp::GitMv);
+        let checked: Vec<(&[&str], Option<Classified>)> = vec![
+            (&["rsync", "-a", "src/", "dst/"], aliasable),
+            (
+                &["rsync", "-a", "--remove-source-files", "src/", "dst/"],
+                rsync,
+            ),
+            (&["rsync", "--remove-sent-files", "src", "dst"], rsync),
+            (&["rsync", "--remove-source-files=yes", "src", "dst"], rsync),
+            // After `--` it is a file name, not the option.
+            (
+                &["rsync", "-a", "--", "--remove-source-files", "dst"],
+                aliasable,
+            ),
+            // The value of `-e` is a command, not an option of rsync's own.
+            (
+                &["rsync", "-e", "--remove-source-files", "src", "dst"],
+                aliasable,
+            ),
+            // A dry run removes nothing, short or long.
+            (
+                &["rsync", "-an", "--remove-source-files", "src", "dst"],
+                aliasable,
+            ),
+            // ... but only when it comes first: after an operand, popt reads
+            // `-n` as a source when it stops at the first operand.
+            (
+                &["rsync", "--remove-source-files", "/outside/f", "-n", "ws/"],
+                rsync,
+            ),
+            (
+                &["rsync", "--dry-run", "--remove-source-files", "src", "dst"],
+                aliasable,
+            ),
+            (&["git", "rm", "file"], git_rm),
+            (&["git", "-C", "/w", "rm", "-r", "dir"], git_rm),
+            (&["git", "rm", "--cached", "file"], None),
+            (&["git", "rm", "-n", "file"], None),
+            (&["git", "rm", "-rn", "dir"], None),
+            (&["git", "rm", "--dry-run", "file"], None),
+            (&["git", "rm", "--", "--cached"], git_rm),
+            // The last of an option and its negation wins, in any unique
+            // prefix of the negation.
+            (&["git", "rm", "--cached", "--no-cached", "f"], git_rm),
+            (&["git", "rm", "--cached", "--no-cach", "f"], git_rm),
+            (&["git", "rm", "--no-cached", "--cached", "f"], None),
+            (&["git", "rm", "-n", "--no-dry-run", "f"], git_rm),
+            (&["git", "rm", "--dry-run", "--no-dry", "f"], git_rm),
+            (&["git", "mv", "-n", "--no-dry-run", "a", "b"], git_mv),
+            // `--attr-source` takes a value, so the subcommand is the word
+            // after it.
+            (&["git", "--attr-source", "HEAD", "rm", "f"], git_rm),
+            (&["git", "mv", "a", "b"], git_mv),
+            (&["git", "mv", "-n", "a", "b"], None),
+            (&["git", "mv", "--dry-run", "a", "b"], None),
+            (&["git", "status", "--", "rm"], None),
+            // A daemon takes its options and paths from elsewhere, in any
+            // form, a remote shell's included.
+            (&["rsync", "--server", "--daemon", "."], rsync),
+            (&["rsync", "--daemon"], rsync),
+            // git's dashed builtins are the subcommands they name.
+            (&["/usr/libexec/git-core/git-rm", "file"], git_rm),
+            (&["git-rm", "-r", "dir"], git_rm),
+            (&["git-rm", "--cached", "file"], None),
+            (&["git-mv", "a", "b"], git_mv),
+            (&["git", "rm", "-r", "--end-of-options", "-n", "."], git_rm),
+            (&["git", "rm", "--pathspec-from-file", "-n"], git_rm),
+            (&["git-mv", "-n", "a", "b"], None),
+            (&["git-status", "rm"], None),
+        ];
+        for (words, expected) in checked {
+            assert_eq!(
+                classify(words[0].as_bytes(), &argv(words)),
+                expected,
+                "{words:?}"
+            );
+        }
+        // git chooses the builtin by its own argv[0], whatever binary runs.
+        assert_eq!(
+            classify(b"/usr/bin/git", &argv(&["git-rm", "file"])),
+            git_rm
+        );
+    }
+
+    /// The facts [`parse_rsync`] reads, written out by hand: which words are
+    /// operands, which sources are on this host, and when the paths come
+    /// from somewhere else.
+    #[test]
+    fn one_parse_reads_an_rsync_command_line_for_both_sides() {
+        let parsed = |words: &[&str]| parse_rsync(&argv(words));
+        let local = |words: &[&str]| -> Vec<Vec<u8>> { parsed(words).local_sources };
+
+        assert_eq!(local(&["rsync", "-a", "a", "b", "dst"]), argv(&["a", "b"]));
+        // A value-taking option's value is not a source, in every spelling.
+        assert_eq!(
+            local(&[
+                "rsync",
+                "-e",
+                "ssh",
+                "--exclude",
+                "x",
+                "--suffix=~",
+                "a",
+                "dst"
+            ]),
+            argv(&["a"])
+        );
+        assert_eq!(local(&["rsync", "-avT", "tmp", "a", "dst"]), argv(&["a"]));
+        assert_eq!(local(&["rsync", "-Ttmp", "a", "dst"]), argv(&["a"]));
+        // Remote operands are not this host's; a colon after a slash is
+        // part of a local file name.
+        assert_eq!(
+            local(&[
+                "rsync",
+                "host:a",
+                "host::m/b",
+                "rsync://h/c",
+                "./d:e",
+                "/f:g",
+                "dst"
+            ]),
+            argv(&["./d:e", "/f:g"])
+        );
+        // One operand lists and moves nothing.
+        assert!(local(&["rsync", "--remove-source-files", "a"]).is_empty());
+        assert!(local(&["rsync", "--remove-source-files"]).is_empty());
+        // `--` ends the options.
+        assert_eq!(local(&["rsync", "--", "-a", "dst"]), argv(&["-a"]));
+
+        assert!(parsed(&["rsync", "--files-from=list", "/", "dst"]).unparsable.is_some());
+        assert!(parsed(&["rsync", "--files-from", "list", "/", "dst"]).unparsable.is_some());
+        assert!(parsed(&["rsync", "--read-batch=b", "dst"]).unparsable.is_some());
+        assert!(parsed(&["rsync", "-a", "a", "dst"]).unparsable.is_none());
+
+        assert!(!parsed(&["rsync", "-a", "a", "dst"]).follows_links);
+        for follows in [
+            &["rsync", "-aL", "a", "dst"][..],
+            &["rsync", "--copy-links", "a", "dst"],
+            &["rsync", "--copy-dirlinks", "a", "dst"],
+            &["rsync", "--copy-unsafe-links", "a", "dst"],
+        ] {
+            assert!(parsed(follows).follows_links, "{follows:?}");
+        }
+        // The `L` of a `-T` value is not the option.
+        assert!(!parsed(&["rsync", "-TL", "a", "dst"]).follows_links);
+        // `-K` is `--keep-dirlinks`, on the receiving side; `-k` follows.
+        assert!(!parsed(&["rsync", "-aK", "a", "dst"]).follows_links);
+        assert!(parsed(&["rsync", "-rk", "a", "dst"]).follows_links);
+
+        assert!(parsed(&["rsync", "-an", "a", "dst"]).dry_run);
+        assert!(parsed(&["rsync", "--dry-run", "a", "dst"]).dry_run);
+        assert!(!parsed(&["rsync", "-a", "a", "dst"]).dry_run);
+        assert!(
+            parsed(&[
+                "rsync",
+                "--server",
+                "--sender",
+                "-logDtpre.iLsfxC",
+                ".",
+                "/x"
+            ])
+            .server
+        );
+        assert!(!parsed(&["rsync", "-a", "a", "dst"]).server);
+        assert!(parsed(&["rsync", "--server", "--daemon", "."]).daemon);
+        // An option after an operand is a source where popt stops at the
+        // first operand; after `--` a word is an operand however it starts.
+        assert!(parsed(&["rsync", "a", "-e", "/b", "dst"]).option_after_operand);
+        assert!(!parsed(&["rsync", "-e", "ssh", "a", "dst"]).option_after_operand);
+        assert!(!parsed(&["rsync", "--", "a", "-b", "dst"]).option_after_operand);
+        assert!(parsed(&["rsync", "a", "--", "-b", "dst"]).option_after_operand);
+        assert!(!parsed(&["rsync", "--server", "--sender", "-e.Lsfx", ".", "/x"]).daemon);
+        // A long option's value as the next word is not an operand.
+        assert_eq!(
+            parsed(&["rsync", "--compare-dest", "/b", "a", "dst"]).operands,
+            argv(&["a", "dst"])
+        );
+        // A leading colon names no host: the operand is judged as local.
+        assert_eq!(local(&["rsync", ":a", "dst"]), argv(&[":a"]));
+    }
+
+    /// git changes into every `-C` in turn, but the working tree is the last
+    /// one named, in any of its spellings: [`parse_git`] keeps the two apart
+    /// so the server can apply git's own rule.
+    #[test]
+    fn the_directories_git_changes_into_are_kept_apart_from_its_working_tree() {
+        let git = parse_git(&argv(&[
+            "git",
+            "-C",
+            "a",
+            "--work-tree=w1",
+            "-C",
+            "b",
+            "-c",
+            "user.name=x",
+            "--work-tree",
+            "w3",
+            "rm",
+            "f",
+        ]));
+        assert_eq!(git.chdirs, argv(&["a", "b"]));
+        assert_eq!(git.work_trees, argv(&["w1", "w3"]));
+        assert!(!git.config_may_move_the_tree);
+        assert_eq!(git.subcommand.as_deref(), Some(b"rm".as_slice()));
+        assert_eq!(git.pathspecs, argv(&["f"]));
+        for spelling in [
+            &["git", "--config-env=core.worktree=W", "rm", "f"][..],
+            &["git", "--config-env", "core.worktree=W", "rm", "f"],
+            &["git", "-c", "Core.WorkTree=w2", "rm", "f"],
+            &["git", "-c", "core.worktree", "rm", "f"],
+        ] {
+            let git = parse_git(&argv(spelling));
+            assert!(git.config_may_move_the_tree, "{spelling:?}");
+            assert_eq!(
+                git.subcommand.as_deref(),
+                Some(b"rm".as_slice()),
+                "{spelling:?}"
             );
         }
     }
@@ -1927,6 +3498,50 @@ mod tests {
                 &["find", "/w", "-exec", "echo", "{}", ";"],
                 expect(&["/w"], false, false, false, false),
             ),
+            // A removing utility the `find`'s own judgement does not reach is
+            // unparsable: behind a change of directory, an unreadable
+            // wrapper, or a launcher the veto cannot follow.
+            (
+                &[
+                    "find", "/w", "-exec", "env", "-C", "/", "rm", "-rf", "{}", "+",
+                ],
+                expect(&["/w"], true, false, false, true),
+            ),
+            (
+                &["find", "/w", "-exec", "sudo", "-D", "/", "rm", "{}", ";"],
+                expect(&["/w"], true, false, false, true),
+            ),
+            (
+                &["find", "/w", "-exec", "env", "-S", "rm -rf /", "{}", ";"],
+                expect(&["/w"], true, false, false, true),
+            ),
+            (
+                &["find", "/w", "-exec", "env", "./x=y", "rm", "{}", ";"],
+                expect(&["/w"], true, false, false, true),
+            ),
+            (
+                &["find", "/w", "-execdir", "env", "-C", "/", "rm", "{}", ";"],
+                expect(&["/w"], true, false, false, true),
+            ),
+            (
+                &["find", "/w", "-ok", "sudo", "--chdir=/", "rm", "{}", ";"],
+                expect(&["/w"], true, false, false, true),
+            ),
+            (
+                &[
+                    "find", "/w", "-exec", "bwrap", "--bind", "/a", "/w", "rm", "{}", ";",
+                ],
+                expect(&["/w"], true, false, false, true),
+            ),
+            (
+                &["find", "/w", "-exec", "su", "-c", "rm", "{}", ";"],
+                expect(&["/w"], true, false, false, true),
+            ),
+            // A change of directory around a utility that removes nothing.
+            (
+                &["find", "/w", "-exec", "env", "-C", "/", "ls", "{}", ";"],
+                expect(&["/w"], false, false, false, false),
+            ),
             // An unterminated `-exec` is unparsable, and its utility still
             // counts.
             (
@@ -2131,6 +3746,22 @@ mod tests {
                 argv_offset: offset,
             })
         };
+        let moved_at = |argv_index: usize| Some(Classified::WrapperChangesDirectory { argv_index });
+        let launcher_at = |argv_index: usize| Some(Classified::UnfollowedLauncher { argv_index });
+        let unseen_at = |argv_index: usize| Some(Classified::OperandsUnjudged { argv_index });
+        let binds_at = |argv_index: usize| Some(Classified::SandboxBinds { argv_index });
+        let find_at = |offset: usize| {
+            Some(Classified::Removal {
+                op: RemovalOp::Find,
+                argv_offset: offset,
+            })
+        };
+        let git_clean_at = |offset: usize| {
+            Some(Classified::Removal {
+                op: RemovalOp::GitClean,
+                argv_offset: offset,
+            })
+        };
         let checked: Vec<(&[&str], Option<Classified>)> = vec![
             (&["env", "rm", "-rf", "/"], rm_at(1)),
             (&["/usr/bin/env", "rm", "-rf", "/"], rm_at(1)),
@@ -2165,10 +3796,487 @@ mod tests {
             (&["stdbuf", "-o0", "rm", "-rf", "/"], rm_at(2)),
             (&["xargs", "-0", "rm", "-rf", "/"], rm_at(2)),
             (&["xargs", "-I", "{}", "rm", "-rf", "/"], rm_at(3)),
+            // A value only after `=`, or attached for xargs's `-i` and `-l`:
+            // the next word is the command. Behind a setuid wrapper the
+            // command's own exec is not seen, so this read is the only one.
+            (
+                &["sudo", "env", "--default-signal", "rm", "/etc/passwd"],
+                rm_at(3),
+            ),
+            (&["env", "--block-signal", "rm", "-rf", "/"], rm_at(2)),
+            (&["env", "--ignore-signal=INT", "rm", "-rf", "/"], rm_at(2)),
+            (&["sudo", "xargs", "-i", "rm", "/etc/passwd"], unseen_at(3)),
+            (&["xargs", "-i{}", "rm", "{}"], rm_at(2)),
+            (&["xargs", "-l5", "rm"], rm_at(2)),
+            (&["xargs", "-0l", "rm"], rm_at(2)),
+            (&["xargs", "--replace", "rm", "-rf", "/"], rm_at(2)),
+            (&["xargs", "--eof", "rm", "-rf", "/"], rm_at(2)),
+            (&["xargs", "--max-lines", "rm", "-rf", "/"], rm_at(2)),
+            // A wrapper that changes the directory runs the removal where the
+            // request's working directory is not: refused, in every spelling.
+            (
+                &["sudo", "env", "-C", "/", "rm", "-rf", "home/u"],
+                moved_at(1),
+            ),
+            (&["env", "-C", "/", "rm", "-rf", "home/u"], moved_at(0)),
+            // A relative HOME, and the alias file it names, is taken from the
+            // directory a non-removing rsync runs in.
+            (&["env", "-C", "/x", "rsync", "-a", "a", "b"], moved_at(0)),
+            (&["env", "-C/", "rm", "-rf", "home/u"], moved_at(0)),
+            (&["env", "-iC", "/", "rm", "x"], moved_at(0)),
+            (&["env", "--chdir", "/", "rm", "x"], moved_at(0)),
+            (&["env", "--chdir=/", "rm", "x"], moved_at(0)),
+            (&["sudo", "-D", "/", "rm", "-rf", "home/u"], moved_at(0)),
+            (&["sudo", "-D/", "rm", "x"], moved_at(0)),
+            (&["sudo", "--chdir=/", "rm", "x"], moved_at(0)),
+            (&["sudo", "--chdir", "/", "rm", "x"], moved_at(0)),
+            (&["sudo", "-nD", "/", "rm", "x"], moved_at(0)),
+            (&["timeout", "5", "env", "-C", "/", "rm", "x"], moved_at(2)),
+            (&["xargs", "env", "-C", "/", "rm"], moved_at(1)),
+            (&["nice", "env", "-C", "/", "nice", "rm", "x"], moved_at(1)),
+            // `-u` takes `C` as its value: no change of directory.
+            (&["env", "-uC", "rm", "x"], rm_at(2)),
+            // An abbreviation is unreadable, as every unknown option is.
+            (
+                &["env", "--chd=/", "rm", "x"],
+                Some(Classified::OpaqueWrapper { argv_index: 0 }),
+            ),
+            // A command that removes nothing may run anywhere.
+            (&["env", "-C", "/", "ls"], None),
+            // An assignment that tells git which repository or working tree
+            // to use moves a git removal elsewhere too; it is refused at the
+            // wrapper that sets it. Other removals, and other variables, are
+            // read as before.
+            (
+                &["env", "GIT_WORK_TREE=/srv/u", "git", "clean", "-xdf"],
+                moved_at(0),
+            ),
+            (
+                &["env", "GIT_DIR=moved/.git", "git", "rm", "file"],
+                moved_at(0),
+            ),
+            (
+                &["env", "GIT_COMMON_DIR=/x", "git", "mv", "a", "b"],
+                moved_at(0),
+            ),
+            (
+                &["env", "GIT_INDEX_FILE=/x", "git", "rm", "-rf", "."],
+                moved_at(0),
+            ),
+            // Configuration from the environment cannot name the working
+            // tree: these are the git removals they were.
+            (
+                &["env", "GIT_CONFIG_COUNT=1", "git", "clean", "-xdf"],
+                git_clean_at(2),
+            ),
+            (
+                &["env", "GIT_CONFIG_PARAMETERS=x", "git", "clean", "-xdf"],
+                git_clean_at(2),
+            ),
+            (
+                &["env", "GIT_CONFIG_NOSYSTEM=1", "git", "clean", "-xdf"],
+                git_clean_at(2),
+            ),
+            (
+                &["sudo", "GIT_WORK_TREE=/", "git", "clean", "-xdf"],
+                moved_at(0),
+            ),
+            (
+                &["nice", "env", "GIT_DIR=x", "git", "clean", "-xdf"],
+                moved_at(1),
+            ),
+            (&["env", "GIT_DIR=x", "rm", "-rf", "y"], rm_at(2)),
+            (
+                &["env", "GIT_TRACE=1", "git", "clean", "-xdf"],
+                git_clean_at(2),
+            ),
+            // `sudo` takes assignments before the command, as `env` does; a
+            // word with an `=` that is not plainly one cannot be read.
+            (&["sudo", "A=1", "rm", "-rf", "/"], rm_at(2)),
+            (
+                &["sudo", "-u", "u", "A=1", "B=2", "rm", "-rf", "/"],
+                rm_at(5),
+            ),
+            (&["sudo", "--", "A=1", "rm", "-rf", "/"], rm_at(3)),
+            (
+                &["sudo", "./a=b/rm", "-rf", "/"],
+                Some(Classified::OpaqueWrapper { argv_index: 0 }),
+            ),
+            (&["sudo", "A=1", "ls"], None),
+            // `env` reads any word with an `=` as an assignment too.
+            (
+                &["env", "./x=y", "rm", "-rf", "/abs"],
+                Some(Classified::OpaqueWrapper { argv_index: 0 }),
+            ),
+            (
+                &["env", "=x", "rm", "-rf", "/abs"],
+                Some(Classified::OpaqueWrapper { argv_index: 0 }),
+            ),
+            (
+                &["sudo", "env", "/a=b/rm", "-rf", "/abs"],
+                Some(Classified::OpaqueWrapper { argv_index: 1 }),
+            ),
+            // Options end at the first assignment: the `-u` is the command.
+            (&["env", "A=1", "-u", "X", "rm", "-rf", "/"], None),
+            (&["sudo", "A=1", "-D", "/", "rm", "-rf", "/"], None),
             (&["sudo", "rm", "-rf", "/"], rm_at(1)),
             (&["sudo", "-u", "root", "rm", "-rf", "/"], rm_at(3)),
             (&["doas", "--", "rm", "-rf", "/"], rm_at(2)),
             (&["setsid", "rm", "-rf", "/"], rm_at(1)),
+            // A launcher that runs its command as another user or in another
+            // root is refused whatever it runs, also behind a wrapper.
+            (&["su", "-c", "rm -rf /"], launcher_at(0)),
+            (&["/usr/bin/pkexec", "ls"], launcher_at(0)),
+            (&["runuser", "-u", "u", "--", "ls"], launcher_at(0)),
+            (&["run0", "-D", "/", "rm", "x"], launcher_at(0)),
+            (&["sudo", "chroot", "/x", "rm", "-rf", "y"], launcher_at(1)),
+            (&["env", "-i", "su"], launcher_at(2)),
+            (&["sg", "wheel", "rm x"], launcher_at(0)),
+            (&["newgrp", "wheel"], launcher_at(0)),
+            (&["setpriv", "--reuid=0", "rm", "x"], launcher_at(0)),
+            (&["capsh", "--", "-c", "rm x"], launcher_at(0)),
+            (&["proot", "-r", "/x", "rm", "-rf", "/y"], launcher_at(0)),
+            (&["firejail", "rm", "x"], launcher_at(0)),
+            // bwrap puts host paths where it is told: a writable bind of a
+            // path at another path, or a bind or options from a descriptor,
+            // makes a path inside name another file than here.
+            (
+                &["bwrap", "--bind", "/home/u", "/w", "rm", "-rf", "/w/x"],
+                launcher_at(0),
+            ),
+            (&["bwrap", "--dev-bind", "/", "/x", "ls"], launcher_at(0)),
+            (&["bwrap", "--bind-try", "/a", "/b", "ls"], launcher_at(0)),
+            (
+                &["bwrap", "--dev-bind-try", "/a", "/b", "ls"],
+                launcher_at(0),
+            ),
+            (&["bwrap", "--bind-fd", "3", "/w", "ls"], launcher_at(0)),
+            (&["bwrap", "--args", "3", "ls"], launcher_at(0)),
+            (
+                &[
+                    "bwrap",
+                    "--tmpfs",
+                    "/w",
+                    "--symlink",
+                    "/home/u",
+                    "/w/l",
+                    "ls",
+                ],
+                launcher_at(0),
+            ),
+            (
+                &[
+                    "bwrap",
+                    "--overlay-src",
+                    "/w",
+                    "--overlay",
+                    "/home/u",
+                    "/t",
+                    "/w",
+                    "ls",
+                ],
+                launcher_at(0),
+            ),
+            (&["bwrap", "--bind", "/w"], launcher_at(0)),
+            (
+                &["sudo", "bwrap", "--bind", "/a", "/b", "ls"],
+                launcher_at(1),
+            ),
+            // ...and a path bound at itself as written is judged by the
+            // policy, which checks that each source is its own canonical
+            // path; a read-only bind changes nothing a removal can reach.
+            (
+                &[
+                    "bwrap",
+                    "--ro-bind",
+                    "/",
+                    "/",
+                    "--bind",
+                    "/w/",
+                    "/w",
+                    "rm",
+                    "x",
+                ],
+                binds_at(0),
+            ),
+            (&["env", "bwrap", "--bind", "/w", "/w", "ls"], binds_at(1)),
+            // A source bwrap resolves another way than the argv reads: from
+            // its own directory, or through a `.`, `..` or empty component.
+            (&["bwrap", "--bind", "tmp", "tmp", "ls"], launcher_at(0)),
+            (
+                &["bwrap", "--bind", "/w/../h", "/w/../h", "ls"],
+                launcher_at(0),
+            ),
+            (
+                &["bwrap", "--bind", "/w/./x", "/w/./x", "ls"],
+                launcher_at(0),
+            ),
+            (&["bwrap", "--bind", "/w//x", "/w//x", "ls"], launcher_at(0)),
+            (&["bwrap", "--ro-bind-fd", "3", "/w", "ls"], launcher_at(0)),
+            (&["bwrap", "--tmp-overlay", "/w", "ls"], launcher_at(0)),
+            // Only bwrap's options are read, by their arity, up to the payload
+            // or `--`: a payload word that spells an option binds nothing, and
+            // so does an option's value.
+            (
+                &[
+                    "bwrap",
+                    "--bind",
+                    "/w",
+                    "/w",
+                    "--symlink",
+                    "/h",
+                    "/w/l",
+                    "ls",
+                    "--dev-bind",
+                    "/",
+                    "/",
+                ],
+                launcher_at(0),
+            ),
+            (
+                &[
+                    "bwrap",
+                    "--bind",
+                    "/w",
+                    "/w",
+                    "--",
+                    "ls",
+                    "--symlink",
+                    "/h",
+                    "/w/l",
+                ],
+                binds_at(0),
+            ),
+            (
+                &["bwrap", "--setenv", "A", "--bind", "ls", "/a", "/b"],
+                None,
+            ),
+            // Beside a writable bind, an option this check does not know may
+            // map a path, and hides where the payload starts.
+            (
+                &["bwrap", "--bind", "/w", "/w", "--frobnicate", "ls"],
+                launcher_at(0),
+            ),
+            (&["bwrap", "--frobnicate", "ls"], None),
+            // A link made in the root bound at itself is made on the host;
+            // anything that hides the host keeps it inside.
+            (
+                &[
+                    "bwrap",
+                    "--dev-bind",
+                    "/",
+                    "/",
+                    "--symlink",
+                    "/a",
+                    "/bin/sh",
+                    "--",
+                    "x",
+                ],
+                binds_at(0),
+            ),
+            (
+                &[
+                    "bwrap",
+                    "--dev-bind",
+                    "/",
+                    "/",
+                    "--tmpfs",
+                    "/w",
+                    "--symlink",
+                    "/h",
+                    "/w/l",
+                ],
+                launcher_at(0),
+            ),
+            (
+                &["bwrap", "--bind", "/w", "/w", "--symlink", "/h", "/w/l"],
+                launcher_at(0),
+            ),
+            // Beside a writable bind, a read-only bind of a plain path at
+            // another goes to the policy, which allows only a source that is
+            // not a directory (a file hidden by /dev/null); one that is not
+            // plain is refused here.
+            (
+                &[
+                    "bwrap",
+                    "--ro-bind",
+                    "/",
+                    "/",
+                    "--ro-bind",
+                    "/w/evil",
+                    "/home",
+                    "--bind",
+                    "/home/u",
+                    "/home/u",
+                    "rm",
+                    "x",
+                ],
+                binds_at(0),
+            ),
+            (
+                &["bwrap", "--ro-bind", "/x", "/w", "--bind", "/w", "/w", "ls"],
+                binds_at(0),
+            ),
+            (
+                &["bwrap", "--ro-bind", "x", "/y", "--bind", "/w", "/w", "ls"],
+                launcher_at(0),
+            ),
+            // A kernel mount beside a writable bind only where its links lead
+            // nowhere else: /proc's self/root and /dev's fd lead back in.
+            (
+                &["bwrap", "--bind", "/w", "/w", "--proc", "/w/p", "ls"],
+                launcher_at(0),
+            ),
+            (
+                &["bwrap", "--bind", "/w", "/w", "--dev", "/w/d", "ls"],
+                launcher_at(0),
+            ),
+            (
+                &["bwrap", "--bind", "/w", "/w", "--mqueue", "/w/q", "ls"],
+                launcher_at(0),
+            ),
+            (&["bwrap", "--bind", "/w", "/w", "--proc"], launcher_at(0)),
+            (
+                &[
+                    "bwrap",
+                    "--bind",
+                    "/w",
+                    "/w",
+                    "--proc",
+                    "/proc",
+                    "--dev",
+                    "/dev",
+                    "--mqueue",
+                    "/dev/mqueue",
+                    "ls",
+                ],
+                binds_at(0),
+            ),
+            (&["bwrap", "--proc", "/w/p", "ls"], None),
+            // Beside a writable bind every path an option names is plain, so
+            // the policy can check that each is its own canonical path.
+            (
+                &["bwrap", "--bind", "/w", "/w", "--dir", "rel", "ls"],
+                launcher_at(0),
+            ),
+            (
+                &["bwrap", "--bind", "/w", "/w", "--tmpfs", "/w/../x", "ls"],
+                launcher_at(0),
+            ),
+            (
+                &["bwrap", "--bind", "/w", "/w", "--file", "3", "x", "ls"],
+                launcher_at(0),
+            ),
+            (
+                &[
+                    "bwrap", "--bind", "/w", "/w", "--tmpfs", "/w/t", "--dir", "/w/t/d", "ls",
+                ],
+                binds_at(0),
+            ),
+            (&["bwrap", "--dir", "rel", "ls"], None),
+            (
+                &["bwrap", "--ro-bind", "/x", "y", "--bind", "/w", "/w", "ls"],
+                launcher_at(0),
+            ),
+            (
+                &[
+                    "bwrap",
+                    "--ro-bind",
+                    "/dev/null",
+                    "/w/.env",
+                    "--bind",
+                    "/w",
+                    "/w",
+                    "ls",
+                ],
+                binds_at(0),
+            ),
+            (
+                &[
+                    "bwrap",
+                    "--ro-bind",
+                    "/x",
+                    "/w",
+                    "--bind",
+                    "/wx",
+                    "/wx",
+                    "ls",
+                ],
+                binds_at(0),
+            ),
+            (&["bwrap", "--ro-bind", "/x", "/w", "ls"], None),
+            // Behind sudo bwrap's payload is judged nowhere.
+            (&["sudo", "bwrap", "--bind", "/w", "/w", "ls"], unseen_at(1)),
+            (
+                &["sudo", "bwrap", "--ro-bind", "/", "/", "ls"],
+                unseen_at(1),
+            ),
+            (&["bwrap", "--ro-bind", "/home/u", "/w", "ls"], None),
+            // Behind sudo or doas the children lose the preload: a find that
+            // runs a utility, and a tool xargs gives its operands, take
+            // operands no later check sees.
+            (
+                &[
+                    "sudo",
+                    "find",
+                    "/w",
+                    "-maxdepth",
+                    "0",
+                    "-exec",
+                    "rm",
+                    "-rf",
+                    "/home",
+                    ";",
+                ],
+                unseen_at(1),
+            ),
+            (
+                &["sudo", "find", "/w", "-exec", "ls", "{}", "+"],
+                unseen_at(1),
+            ),
+            (
+                &["doas", "bfs", "/w", "-ok", "git", "clean", "-xdf", ";"],
+                unseen_at(1),
+            ),
+            (&["sudo", "xargs", "rm", "-rf"], unseen_at(2)),
+            (&["sudo", "xargs", "git"], unseen_at(2)),
+            (
+                &["sudo", "-u", "u", "nice", "xargs", "env", "rsync"],
+                unseen_at(6),
+            ),
+            // ...but not otherwise: find's and xargs's own execs are checked.
+            (&["sudo", "find", "/w", "-delete"], find_at(1)),
+            (
+                &["find", "/w", "-exec", "rm", "-rf", "/home", ";"],
+                find_at(0),
+            ),
+            (&["xargs", "sudo", "rm", "-rf"], rm_at(2)),
+            (&["sudo", "xargs", "ls"], None),
+            // git runs an alias as a child, which no hook sees behind sudo;
+            // a builtin is judged as it is.
+            (&["sudo", "git", "nuke"], unseen_at(1)),
+            (
+                &["doas", "git", "-C", "/w", "submodule", "foreach", "rm x"],
+                unseen_at(1),
+            ),
+            (&["sudo", "git", "-C", "/w", "status"], None),
+            (&["sudo", "git"], None),
+            (&["sudo", "git", "clean", "-xdf"], git_clean_at(1)),
+            (&["git", "nuke"], None),
+            (
+                &["busybox", "find", "/w", "-exec", "rm", "-rf", "/home", ";"],
+                unseen_at(1),
+            ),
+            (&["busybox", "xargs", "rm", "-rf"], unseen_at(2)),
+            // The linker's payload is judged by the name it runs under too.
+            (
+                &["ld.so", "--argv0", "su", "/bin/x", "-c", "rm x"],
+                launcher_at(3),
+            ),
+            (
+                &["sudo", "ld.so", "--argv0", "xargs", "/bin/x", "rm"],
+                unseen_at(5),
+            ),
             (&["nohup", "rm", "-rf", "/"], rm_at(1)),
             // The dynamic linker maps its payload into its own process, so its
             // exec is the only one there is (Agent-Safety-Prompts.md, the
@@ -2322,12 +4430,95 @@ mod tests {
                 "{name} must not be read as a wrapper"
             );
         }
+        for name in UNFOLLOWED_LAUNCHERS {
+            assert!(launcher_named(name.as_bytes()) && wrapper_named(name.as_bytes()).is_none());
+        }
+        assert!(!launcher_named(b"sudo") && !launcher_named(b"sux"));
 
         // A `NAME=VALUE` is an assignment; a path with an `=` in it is not.
         assert!(is_assignment(b"A=1"));
         assert!(!is_assignment(b"=1"));
         assert!(!is_assignment(b"./a=b/rm"));
         assert!(!is_assignment(b"rm"));
+    }
+
+    /// The environment the check needs is chosen by the classification, and
+    /// read exactly: the names asked for and no other, a value as given, a
+    /// name given twice or a value that cannot be judged refused.
+    #[test]
+    fn the_environment_a_check_needs_is_read_exactly() {
+        let rsync = classify(b"rsync", &argv(&["rsync", "-a", "a", "b"])).expect("asked");
+        assert_eq!(environment_names(rsync), ["HOME"]);
+        let removing = classify(
+            b"rsync",
+            &argv(&["rsync", "--remove-source-files", "a", "b"]),
+        )
+        .expect("asked");
+        assert_eq!(environment_names(removing), ["HOME"]);
+        let wrapped = classify(b"env", &argv(&["env", "rsync", "a", "b"])).expect("asked");
+        assert_eq!(wrapped, Classified::RsyncMayBeAliased { argv_offset: 1 });
+        assert_eq!(environment_names(wrapped), ["HOME"]);
+        assert!(environment_sent_when_unset(wrapped));
+        let rm = classify(b"rm", &argv(&["rm", "x"])).expect("asked");
+        assert!(environment_names(rm).is_empty());
+        let git_names = [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+        ];
+        for git in [
+            &["git", "clean", "-xdf"][..],
+            &["git", "rm", "file"],
+            &["git", "mv", "a", "b"],
+        ] {
+            let classified = classify(b"git", &argv(git)).expect("asked");
+            assert_eq!(environment_names(classified), git_names, "{git:?}");
+            assert!(!environment_sent_when_unset(classified), "{git:?}");
+        }
+        let git = |entries: &[&[u8]]| select_environment(entries.iter().copied(), &git_names);
+        assert_eq!(
+            git(&[
+                b"GIT_DIR=/r/.git",
+                b"GIT_INDEX_FILE=/i",
+                b"GIT_CONFIG_COUNT=1",
+                b"GIT_WORK_TREE=/w"
+            ]),
+            Ok(vec![
+                b"GIT_DIR=/r/.git".to_vec(),
+                b"GIT_INDEX_FILE=/i".to_vec(),
+                b"GIT_WORK_TREE=/w".to_vec()
+            ])
+        );
+
+        let read = |entries: &[&[u8]]| select_environment(entries.iter().copied(), &["HOME"]);
+        assert_eq!(
+            read(&[b"PATH=/bin", b"HOME=/h", b"HOMEX=/x", b"XHOME=/y"]),
+            Ok(vec![b"HOME=/h".to_vec()])
+        );
+        assert_eq!(read(&[b"PATH=/bin", b"HOME"]), Ok(Vec::new()));
+        assert_eq!(read(&[b"HOME="]), Ok(vec![b"HOME=".to_vec()]));
+        let twice = read(&[b"HOME=/a", b"HOME=/b"]).expect_err("twice");
+        assert!(twice.contains("HOME appears more than once"), "{twice}");
+        let mut long = b"HOME=".to_vec();
+        long.resize(long.len() + MAX_ENVIRONMENT_VALUE_LEN + 1, b'a');
+        let too_long = read(&[&long]).expect_err("too long");
+        assert!(too_long.contains("is longer than 4096 bytes"), "{too_long}");
+        let mut longest = b"HOME=".to_vec();
+        longest.resize(longest.len() + MAX_ENVIRONMENT_VALUE_LEN, b'a');
+        assert!(
+            read(&[&longest]).is_ok(),
+            "a value of the bound itself is read"
+        );
+
+        let environment = vec![b"HOME=/h".to_vec(), b"HOMES=/x".to_vec()];
+        assert_eq!(
+            environment_value(&environment, "HOME"),
+            Ok(Some(&b"/h"[..]))
+        );
+        assert_eq!(environment_value(&environment, "PATH"), Ok(None));
+        let nul = vec![b"HOME=/a\0b".to_vec()];
+        assert!(environment_value(&nul, "HOME").expect_err("a NUL").contains("holds a NUL byte"));
     }
 
     /// A refusal line is one line whatever bytes the argv carried: an argument

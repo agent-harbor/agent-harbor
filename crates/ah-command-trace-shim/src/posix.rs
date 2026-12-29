@@ -49,6 +49,17 @@ extern "C" {
     static mut environ: *mut *mut libc::c_char;
 }
 
+/// This process's environment block, `environ`, as the exec veto reads it
+/// for an `execv`/`execvp`, which pass it on.
+///
+/// # Safety
+///
+/// The block must not be changed while the caller reads it.
+pub unsafe fn environment_block() -> *const *const libc::c_char {
+    // SAFETY: reading the pointer itself; the caller reads what it points to.
+    unsafe { environ as *const *const libc::c_char }
+}
+
 // Macro to convert i32 to usize only on macOS to avoid unnecessary conversion warnings on Linux
 #[cfg(target_os = "macos")]
 macro_rules! macos_i32_to_usize {
@@ -1129,7 +1140,7 @@ stackable_hooks::hook! {
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_exec(path, argv, crate::exec_veto::Lookup::AsGiven) } {
+        if unsafe { crate::exec_veto::refuse_before_exec(path, argv, crate::exec_veto::Environment::Given(envp), crate::exec_veto::Lookup::AsGiven) } {
             return crate::exec_veto::eperm();
         }
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
@@ -1180,7 +1191,7 @@ stackable_hooks::hook! {
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_exec(file, argv, crate::exec_veto::Lookup::Search { shell_fallback: true }) } {
+        if unsafe { crate::exec_veto::refuse_before_exec(file, argv, crate::exec_veto::Environment::Inherited, crate::exec_veto::Lookup::Search { shell_fallback: true }) } {
             return crate::exec_veto::eperm();
         }
         let envp_ptr = environ as *const *mut libc::c_char;
@@ -1228,7 +1239,7 @@ stackable_hooks::hook! {
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_exec(file, argv, crate::exec_veto::Lookup::AsGiven) } {
+        if unsafe { crate::exec_veto::refuse_before_exec(file, argv, crate::exec_veto::Environment::Inherited, crate::exec_veto::Lookup::AsGiven) } {
             return crate::exec_veto::eperm();
         }
         let envp_ptr = environ as *const *mut libc::c_char;
@@ -1283,7 +1294,7 @@ stackable_hooks::hook! {
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_exec(pathname, argv, crate::exec_veto::Lookup::At { dirfd, flags }) } {
+        if unsafe { crate::exec_veto::refuse_before_exec(pathname, argv, crate::exec_veto::Environment::Given(envp), crate::exec_veto::Lookup::At { dirfd, flags }) } {
             return crate::exec_veto::eperm();
         }
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
@@ -1325,7 +1336,7 @@ stackable_hooks::hook! {
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_exec(file, argv, crate::exec_veto::Lookup::Search { shell_fallback: true }) } {
+        if unsafe { crate::exec_veto::refuse_before_exec(file, argv, crate::exec_veto::Environment::Given(envp), crate::exec_veto::Lookup::Search { shell_fallback: true }) } {
             return crate::exec_veto::eperm();
         }
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
@@ -1372,7 +1383,7 @@ stackable_hooks::hook! {
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_spawn(path, argv, file_actions, crate::exec_veto::Lookup::AsGiven) } {
+        if unsafe { crate::exec_veto::refuse_before_spawn(path, argv, crate::exec_veto::Environment::Given(envp), file_actions, crate::exec_veto::Lookup::AsGiven) } {
             return libc::EPERM;
         }
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
@@ -1501,7 +1512,7 @@ stackable_hooks::hook! {
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_spawn(file, argv, file_actions, crate::exec_veto::Lookup::Search { shell_fallback: false }) } {
+        if unsafe { crate::exec_veto::refuse_before_spawn(file, argv, crate::exec_veto::Environment::Given(envp), file_actions, crate::exec_veto::Lookup::Search { shell_fallback: false }) } {
             return libc::EPERM;
         }
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
@@ -2374,7 +2385,7 @@ stackable_hooks::hook! {
             return libc::ENOSYS;
         }
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_spawn(path, argv, file_actions, crate::exec_veto::Lookup::AsGiven) } {
+        if unsafe { crate::exec_veto::refuse_before_spawn(path, argv, crate::exec_veto::Environment::Given(envp), file_actions, crate::exec_veto::Lookup::AsGiven) } {
             return libc::EPERM;
         }
         stackable_hooks::call_next!(pidfd, path, file_actions, attrp, argv, envp)
@@ -2391,7 +2402,7 @@ stackable_hooks::hook! {
             return libc::ENOSYS;
         }
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_spawn(file, argv, file_actions, crate::exec_veto::Lookup::Search { shell_fallback: false }) } {
+        if unsafe { crate::exec_veto::refuse_before_spawn(file, argv, crate::exec_veto::Environment::Given(envp), file_actions, crate::exec_veto::Lookup::Search { shell_fallback: false }) } {
             return libc::EPERM;
         }
         stackable_hooks::call_next!(pidfd, file, file_actions, attrp, argv, envp)
