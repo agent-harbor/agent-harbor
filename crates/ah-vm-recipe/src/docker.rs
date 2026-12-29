@@ -242,8 +242,12 @@ pub(crate) fn build_devcontainer_image_with_source_plan(
         // The recipe ships a hand-authored Dockerfile. Use it
         // verbatim as the canonical body; the recipe's stages
         // contribute a sanity-probe suffix.
-        let body =
-            std::fs::read_to_string(&sibling_dockerfile).map_err(|e| DockerBuildError::Io {
+        let body = crate::outside::open_beneath(recipe_root, &sibling_dockerfile)
+            .and_then(|mut file| {
+                let mut body = String::new();
+                std::io::Read::read_to_string(&mut file, &mut body).map(|_| body)
+            })
+            .map_err(|e| DockerBuildError::Io {
                 message: format!("read {sibling_dockerfile:?}: {e}"),
             })?;
         render_dockerfile_with_sibling_and_host_files(&body, recipe, &stage_host_files, scope)
@@ -327,8 +331,13 @@ pub(crate) fn build_devcontainer_image_with_source_plan(
                     message: format!("copy frozen stage script {script}: {error:#}"),
                 })?;
             } else {
-                std::fs::copy(&src, &dest).map_err(|e| DockerBuildError::Io {
-                    message: format!("copy {src:?} -> {dest:?}: {e}"),
+                // Beneath the checkout and through no link, whatever changed
+                // since the gate (specs/Project-VM-Recipes.md § "Secret +
+                // host-file hygiene").
+                crate::outside::copy_beneath(recipe_root, &src, &dest).map_err(|e| {
+                    DockerBuildError::Io {
+                        message: format!("copy {src:?} -> {dest:?}: {e}"),
+                    }
                 })?;
             }
         }
@@ -1471,8 +1480,10 @@ fn materialize_stage_host_files(
                     message: format!("mkdir {parent:?}: {e}"),
                 })?;
             }
-            std::fs::copy(&source_path, &context_abs).map_err(|e| DockerBuildError::Io {
-                message: format!("copy host_file {source_path:?} -> {context_abs:?}: {e}"),
+            crate::outside::copy_beneath(recipe_root, &source_path, &context_abs).map_err(|e| {
+                DockerBuildError::Io {
+                    message: format!("copy host_file {source_path:?} -> {context_abs:?}: {e}"),
+                }
             })?;
             if host_file.strip {
                 strip_host_file(&context_abs, &source_path)?;
@@ -1978,7 +1989,10 @@ fn embedded_share_destination(
     Some((build_root.clone(), source_root.clone()))
 }
 
-fn sibling_dockerfile_for_recipe(recipe: &Recipe, recipe_root: &Path) -> Option<PathBuf> {
+pub(crate) fn sibling_dockerfile_for_recipe(
+    recipe: &Recipe,
+    recipe_root: &Path,
+) -> Option<PathBuf> {
     if let Some(flavor) = recipe.base.flavor {
         let flavored = recipe_root.join(flavor_dockerfile_name(flavor));
         if flavored.is_file() {
@@ -3574,7 +3588,12 @@ tags = ["latest"]
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         write_file(&root.join("stages").join("bootstrap.sh"), "#!/bin/sh\n");
-        let source = std::env::current_exe().expect("current test executable");
+        // A recipe may name only files beneath its checkout, so the test
+        // executable is copied in first.
+        let exe = std::env::current_exe().expect("current test executable");
+        let source = root.join("bin").join(exe.file_name().unwrap());
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::copy(&exe, &source).expect("copy the test executable in");
         let source_size = std::fs::metadata(&source).expect("source metadata").len();
         let recipe = Recipe::from_str(&format!(
             r#"

@@ -108,7 +108,10 @@ where
     Ok(path)
 }
 
-fn expand_path<F>(source: &str, environment: &mut F) -> Result<OsString, HostFileSourceError>
+pub(crate) fn expand_path<F>(
+    source: &str,
+    environment: &mut F,
+) -> Result<OsString, HostFileSourceError>
 where
     F: FnMut(&str) -> Option<OsString>,
 {

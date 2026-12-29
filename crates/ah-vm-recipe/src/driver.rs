@@ -994,6 +994,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         }
 
         // 6. Run stages.
+        let host_copies = HostCopies::new(&self.work_dir)?;
         let mut stage_outcomes: Vec<StageOutcome> = Vec::new();
         let mut stage_reports: Vec<StageReport> = Vec::new();
         let from_stage_idx = opts
@@ -1058,6 +1059,9 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                 else {
                     continue;
                 };
+                let src = host_copies.copy(&recipe_root, &src).with_context(|| {
+                    format!("stage '{}': host_file '{}'", stage.name, hf.source)
+                })?;
                 self.orch.copy_to_vm(&vm_id, &src, &hf.dest).map_err(|e| {
                     anyhow::anyhow!(
                         "stage '{}': copy host_file '{}' to '{}': {e}",
@@ -1124,7 +1128,15 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                                 file
                             )
                         })?;
-                        match std::fs::read_to_string(&path) {
+                        // Beneath the checkout and through no link; a relative
+                        // path is taken from the recipe root.
+                        let read = crate::outside::open_beneath(&recipe_root, &path).and_then(
+                            |mut file| {
+                                let mut text = String::new();
+                                file.read_to_string(&mut text).map(|_| text)
+                            },
+                        );
+                        match read {
                             Ok(v) => Some(v.trim_end().to_string()),
                             Err(_) if secret.optional => None,
                             Err(e) => {
@@ -1165,7 +1177,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                     StageScriptSource::FrozenDependency(plan)
                 }
                 Some(plan) => StageScriptSource::FrozenCheckout(plan),
-                None => StageScriptSource::Live(&recipe_root),
+                None => StageScriptSource::Live(&recipe_root, &host_copies),
             };
             let stage_scripts = materialize_stage_action_scripts(
                 self.orch.as_ref(),
@@ -1305,7 +1317,16 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             if let Some(finalize_script) = &recipe.shutdown.finalize_script {
                 let script_path = match source_plan.as_ref() {
                     Some(plan) => plan.frozen_checkout_file_path(Path::new(finalize_script))?,
-                    None => recipe_root.join(finalize_script),
+                    None => {
+                        let live = recipe_root.join(finalize_script);
+                        // A missing script keeps the old skip; one that is
+                        // there is copied through no link.
+                        if std::fs::symlink_metadata(&live).is_ok() {
+                            host_copies.copy(&recipe_root, &live)?
+                        } else {
+                            live
+                        }
+                    }
                 };
                 let dest_script = "/tmp/ah-vm-finalize.sh";
                 if self.orch.copy_to_vm(&vm_id, &script_path, dest_script).is_ok() {
@@ -2187,9 +2208,45 @@ struct MaterializedStageScripts {
 
 #[derive(Clone, Copy)]
 enum StageScriptSource<'a> {
-    Live(&'a Path),
+    Live(&'a Path, &'a HostCopies),
     FrozenDependency(&'a Layer3SourcePlan),
     FrozenCheckout(&'a Layer3SourcePlan),
+}
+
+/// Private copies of the recipe-named host files and scripts, each taken
+/// through a descriptor opened beneath the checkout without following links
+/// ([`crate::outside::copy_beneath`]). `copy_to_vm` is handed these, never the
+/// live path: a transport opens its path again, so a program of an earlier
+/// stage that swaps a checkout path for a link could otherwise redirect a
+/// later copy (`specs/Project-VM-Recipes.md` § "Secret + host-file hygiene").
+/// The folder is private (0700) and removed with the build.
+struct HostCopies {
+    dir: tempfile::TempDir,
+    next: std::sync::atomic::AtomicUsize,
+}
+
+impl HostCopies {
+    fn new(work_dir: &Path) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(work_dir)
+            .with_context(|| format!("create {}", work_dir.display()))?;
+        let dir = tempfile::Builder::new()
+            .prefix("host-copies-")
+            .tempdir_in(work_dir)
+            .with_context(|| format!("create a private folder in {}", work_dir.display()))?;
+        Ok(Self {
+            dir,
+            next: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn copy(&self, recipe_root: &Path, source: &Path) -> anyhow::Result<PathBuf> {
+        let index = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = source.file_name().unwrap_or(std::ffi::OsStr::new("blob"));
+        let dest = self.dir.path().join(index.to_string()).join(name);
+        crate::outside::copy_beneath(recipe_root, source, &dest)
+            .with_context(|| format!("copy {}", source.display()))?;
+        Ok(dest)
+    }
 }
 
 fn materialize_stage_action_scripts<O: VmOrchestrator + ?Sized>(
@@ -2244,7 +2301,9 @@ fn copy_stage_action_script<O: VmOrchestrator + ?Sized>(
     source: StageScriptSource<'_>,
 ) -> anyhow::Result<()> {
     let script_path = match source {
-        StageScriptSource::Live(recipe_root) => recipe_root.join(script),
+        StageScriptSource::Live(recipe_root, copies) => {
+            copies.copy(recipe_root, &recipe_root.join(script))?
+        }
         StageScriptSource::FrozenDependency(plan) => {
             plan.frozen_dependency_file_path(std::path::Path::new(script))?
         }
@@ -3291,6 +3350,9 @@ tags = ["latest"]
                             arg == &root.display().to_string()
                                 || arg.ends_with("/source.txt")
                                 || arg.ends_with("/target/debug/ah")
+                                // The VM gets a private copy of the host
+                                // file, so its destination identifies it.
+                                || arg == "/tmp/ah-vm-build/host-ah"
                         }),
                         "full source or host ah entered pre-warmup context: {call:?}"
                     );

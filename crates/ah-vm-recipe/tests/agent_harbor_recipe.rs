@@ -980,7 +980,7 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
     }
     assert!(
         stage.host_files.iter().any(|host_file| {
-            host_file.source == "${CARGO_TARGET_DIR:-target}/debug/ah"
+            host_file.source == "target/debug/ah"
                 && host_file.dest == "/tmp/ah-vm-build/host-ah"
                 && host_file.strip
                 && host_file.optional
@@ -989,7 +989,7 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
     );
     assert!(
         stage.host_files.iter().any(|host_file| {
-            host_file.source == "${CARGO_TARGET_DIR:-target}/debug/agentharborfs-daemon"
+            host_file.source == "target/debug/agentharborfs-daemon"
                 && host_file.dest == "/tmp/ah-vm-build/host-agentharborfs-daemon"
                 && host_file.strip
                 && host_file.optional
@@ -1279,9 +1279,9 @@ fn assert_production_host_file_source_contract(log: &mut Vec<u8>) -> anyhow::Res
                     "scripts/dev-vm/stages/agent-harbor-project-common.sh",
                     "/tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-project-common.sh",
                 ),
-                (HOST_FILE_TARGET_SOURCE, "/tmp/ah-vm-build/host-ah"),
+                ("target/debug/ah", "/tmp/ah-vm-build/host-ah"),
                 (
-                    "${CARGO_TARGET_DIR:-target}/debug/agentharborfs-daemon",
+                    "target/debug/agentharborfs-daemon",
                     "/tmp/ah-vm-build/host-agentharborfs-daemon",
                 ),
             ],
@@ -1293,7 +1293,7 @@ fn assert_production_host_file_source_contract(log: &mut Vec<u8>) -> anyhow::Res
                     "scripts/dev-vm/stages/agent-harbor-project-common.sh",
                     "/tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-project-common.sh",
                 ),
-                (HOST_FILE_TARGET_SOURCE, "/tmp/ah-vm-build/host-ah"),
+                ("target/debug/ah", "/tmp/ah-vm-build/host-ah"),
             ],
         ),
         (
@@ -1303,7 +1303,7 @@ fn assert_production_host_file_source_contract(log: &mut Vec<u8>) -> anyhow::Res
                     "scripts/dev-vm/stages/agent-harbor-project-common.sh",
                     "/tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-project-common.sh",
                 ),
-                (HOST_FILE_TARGET_SOURCE, "/tmp/ah-vm-build/host-ah"),
+                ("target/debug/ah", "/tmp/ah-vm-build/host-ah"),
             ],
         ),
     ] {
@@ -1318,7 +1318,7 @@ fn assert_production_host_file_source_contract(log: &mut Vec<u8>) -> anyhow::Res
         writeln!(log, "recipe={relative} host_files={actual:?}")?;
         anyhow::ensure!(
             actual == expected,
-            "{relative} host carriers must exactly match the project helper and target-dir fallback contract"
+            "{relative} host carriers must exactly match the project helper and inside target contract"
         );
     }
     Ok(())
@@ -1385,15 +1385,17 @@ fn run_host_file_selection_probe(root: &Path, scenario: &str) -> anyhow::Result<
             },
             "sha256:test-ah",
         )?;
+    // The driver hands the VM a private copy, so the bytes show which
+    // target it took.
     let copied = mock
-        .copied_host_files()
+        .copied_host_file_bytes()
         .into_iter()
-        .find(|(_, guest)| guest == "/tmp/host-file-probe-ah")
+        .find(|(guest, _)| guest == "/tmp/host-file-probe-ah")
         .ok_or_else(|| anyhow::anyhow!("VM driver did not materialize the host carrier"))?;
     anyhow::ensure!(
-        copied.0 == selected,
-        "VM selected {}, expected {}",
-        copied.0.display(),
+        copied.1.as_deref() == Some(expected_bytes),
+        "VM copied {:?}, expected the bytes of {}",
+        copied.1,
         selected.display()
     );
 
@@ -1435,9 +1437,9 @@ fn run_host_file_selection_probe(root: &Path, scenario: &str) -> anyhow::Result<
 
     writeln!(
         std::io::stdout().lock(),
-        "scenario={scenario} selected={} vm_copy={} docker_bytes={} cache_tracks_selected=true",
+        "scenario={scenario} selected={} vm_copy_bytes={} docker_bytes={} cache_tracks_selected=true",
         selected.display(),
-        copied.0.display(),
+        copied.1.map_or(0, |bytes| bytes.len()),
         expected_bytes.len()
     )?;
     Ok(())
@@ -1692,10 +1694,7 @@ fn dependency_warmup_recipes_cover_nix_cargo_yarn_and_platform_inputs() {
             );
             anyhow::ensure!(
                 recipe.layer4_stages().iter().any(|stage| {
-                    stage
-                        .host_files
-                        .iter()
-                        .any(|file| file.source == "${CARGO_TARGET_DIR:-target}/debug/ah")
+                    stage.host_files.iter().any(|file| file.source == "target/debug/ah")
                 }),
                 "{relative} must keep target/debug/ah post-warmup"
             );
@@ -5309,7 +5308,7 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
         );
         assert!(
             stage.host_files.iter().any(|host_file| {
-                host_file.source == "${CARGO_TARGET_DIR:-target}/debug/ah"
+                host_file.source == "target/debug/ah"
                     && host_file.dest == "/tmp/ah-vm-build/host-ah"
                     && host_file.mode == "0755"
                     && host_file.strip

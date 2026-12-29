@@ -237,6 +237,17 @@ fn every_outside_form_is_refused_before_a_runtime_call_or_a_read() {
             }),
         ),
         (
+            // An unset variable reads as nothing: `${UNSET}/abs/path` names
+            // `/abs/path`, refused because it exists.
+            "unset-variable-then-absolute",
+            Box::new(|l: &Layout| {
+                host_file(&format!(
+                    "${{AH_GATE_TEST_UNSET}}{}",
+                    l.outside.join("pipe").display()
+                ))
+            }),
+        ),
+        (
             "variable-fallback",
             Box::new(|_: &Layout| host_file("${AH_GATE_TEST_UNSET:-../outside}/pipe")),
         ),
@@ -285,36 +296,47 @@ fn every_outside_form_is_refused_before_a_runtime_call_or_a_read() {
     }
 }
 
-// Falsifying mutation: drop the tracked-link scan from the gate; the share
-// copy then carries a link to the outside file into the VM.
+fn git(checkout: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .args(args)
+        .current_dir(checkout)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(Stdio::null())
+        .status()
+        .expect("git is needed by this test");
+    assert!(status.success(), "git {args:?}");
+}
+
+// A tracked link that points outside stops a recipe only when something the
+// build takes in holds it, and the refusal names it. Falsifying mutations:
+// drop the link scan from the gate (the second build is not refused), or
+// scan the whole repository (the first one is).
 #[test]
 #[serial_test::serial(env)]
-fn a_tracked_link_that_points_outside_is_refused() {
+fn a_tracked_outside_link_is_refused_only_inside_a_build_input() {
     let _env = env_snapshot::EnvSnapshot::take();
     let l = layout();
     isolate(&l);
+    std::fs::create_dir_all(l.checkout.join("docs")).unwrap();
+    std::os::unix::fs::symlink("../../outside/secret", l.checkout.join("docs/away")).unwrap();
+    std::fs::write(l.checkout.join("work/readme"), "inside\n").unwrap();
+    git(&l.checkout, &["init", "-q"]);
+    git(&l.checkout, &["add", "docs/away", "work/readme"]);
+    let share = "[[stage.share]]\nhost = \"work\"\ntag = \"work\"\nmode = \"ro\"\n";
+    write_recipe(&l, share, "");
+    let mock = Arc::new(MockOrchestrator::new());
+    build(&l, mock).expect("a link outside every build input does not stop the recipe");
+
     std::os::unix::fs::symlink("../../outside/secret", l.checkout.join("work/creds")).unwrap();
-    for args in [&["init", "-q"][..], &["add", "work/creds"][..]] {
-        let status = Command::new("git")
-            .args(args)
-            .current_dir(&l.checkout)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .stdin(Stdio::null())
-            .status()
-            .expect("git is needed by this test");
-        assert!(status.success(), "git {args:?}");
-    }
-    write_recipe(
-        &l,
-        "[[stage.share]]\nhost = \"work\"\ntag = \"work\"\nmode = \"ro\"\n",
-        "",
-    );
+    git(&l.checkout, &["add", "work/creds"]);
     let mock = Arc::new(MockOrchestrator::new());
     let result = build(&l, mock.clone());
-    assert_refused("tracked link", &result, &mock);
+    assert_refused("tracked link in a share", &result, &mock);
+    let error = result.unwrap_err();
+    assert!(error.contains("work/creds"), "the link is named: {error}");
     assert!(
-        result.unwrap_err().contains("work/creds"),
-        "the link is named"
+        !error.contains("docs/away"),
+        "only links in build inputs: {error}"
     );
 }
 

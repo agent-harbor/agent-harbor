@@ -169,7 +169,7 @@ CARGO_BUILD_JOBS = "2"
 CARGO_PROFILE_DEV_DEBUG = "0"
 
 [[layer4.stage.host_file]]
-source = "${CARGO_TARGET_DIR:-target}/debug/ah"
+source = "target/debug/ah"
 dest = "/tmp/ah-vm-build/host-ah"
 mode = "0755"
 strip = true
