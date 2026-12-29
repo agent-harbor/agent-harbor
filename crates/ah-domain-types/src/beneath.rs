@@ -208,6 +208,27 @@ impl Root {
         &self.path
     }
 
+    /// The root `path` as it was when its identity `identity` was recorded
+    /// ([`Self::identity`]): every step refuses another directory in its
+    /// place ([`DeliveryError::NotPlannedRoot`]).
+    #[cfg(unix)]
+    pub fn recorded(path: impl Into<PathBuf>, identity: DirIdentity) -> Self {
+        Self {
+            path: path.into(),
+            identity: Some(sys::Identity::from_parts(identity.device, identity.inode)),
+        }
+    }
+
+    /// The identity recorded for the root, if it was a directory when it
+    /// was planned.
+    #[cfg(unix)]
+    pub fn identity(&self) -> Option<DirIdentity> {
+        self.identity.map(|identity| {
+            let (device, inode) = identity.parts();
+            DirIdentity { device, inode }
+        })
+    }
+
     /// Open the root as delivery does and return it with the identity it
     /// has now, refusing a symbolic link in its place and, when an identity
     /// was recorded, another directory. Delivery pins each root before its
@@ -220,6 +241,17 @@ impl Root {
             identity,
         })
     }
+}
+
+/// A directory's identity (device and inode numbers), as [`Root::identity`]
+/// reports it and [`Root::recorded`] checks it.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DirIdentity {
+    /// The device number.
+    pub device: u64,
+    /// The inode number.
+    pub inode: u64,
 }
 
 /// The roots one delivery has pinned (SEC-899). Each root is pinned once,
@@ -309,6 +341,20 @@ impl FileIdentity {
         let metadata = file.metadata().map_err(|error| io_error(path.to_path_buf(), error))?;
         Ok(Self(sys::file_id(&metadata)))
     }
+}
+
+/// What an entry of a [`Dir`] is ([`Dir::entries`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EntryKind {
+    /// A directory.
+    Directory,
+    /// A regular file.
+    File,
+    /// A symbolic link, never followed.
+    SymbolicLink,
+    /// Anything else (a device, a FIFO, a socket), or an entry that could not
+    /// be examined.
+    Other,
 }
 
 /// A directory reached from a root without following a symbolic link below
@@ -492,6 +538,43 @@ impl Dir {
         self.inner.lock(wait)?;
         Ok(DirLock { dir: self })
     }
+
+    /// What the entry `name` here is, as `fstatat(2)` with
+    /// `AT_SYMLINK_NOFOLLOW` sees it, and, for a regular file, whether it has
+    /// another name (a hard link) besides this one (`false` for anything
+    /// else); `None` when there is no such entry or it cannot be examined.
+    #[cfg(unix)]
+    pub fn entry(&self, name: &OsStr) -> Result<Option<(EntryKind, bool)>, DeliveryError> {
+        self.inner.entry(name)
+    }
+
+    /// Remove the name `name` here when it is not a directory
+    /// (`unlinkat(2)` without `AT_REMOVEDIR`): a symbolic link itself, never
+    /// what it names, or one name of a file, its other names left. A missing
+    /// name is not an error; a directory is refused and left.
+    #[cfg(unix)]
+    pub fn unlink(&self, name: &OsStr) -> Result<(), DeliveryError> {
+        self.inner.unlink(name)
+    }
+
+    /// The entries here (without `.` and `..`), each with what it is as
+    /// `fstatat(2)` with `AT_SYMLINK_NOFOLLOW` sees it.
+    #[cfg(unix)]
+    pub fn entries(&self) -> Result<Vec<(OsString, EntryKind)>, DeliveryError> {
+        self.inner.entries()
+    }
+
+    /// Move the entry `name` here, whatever it is, to the same name in the
+    /// directory `to` (a rename between the two descriptors that refuses to
+    /// replace), unless `to` already has an entry by that name: then nothing
+    /// moves and the answer is `false`. A symbolic link is moved as the link
+    /// itself, and nothing is followed on either side. Where the system has
+    /// no rename that refuses to replace, nothing moves and the error is of
+    /// kind `Unsupported`.
+    #[cfg(unix)]
+    pub fn move_entry(&self, name: &OsStr, to: &Dir) -> Result<bool, DeliveryError> {
+        self.inner.move_entry(name, &to.inner)
+    }
 }
 
 /// An exclusive lock on a [`Dir`], released when it is dropped (and, should
@@ -625,11 +708,11 @@ mod sys {
     use std::os::fd::{
         AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, IntoRawFd as _, OwnedFd,
     };
-    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     use std::path::{Path, PathBuf};
 
-    use super::{DeliveryError, io_error, not_regular};
+    use super::{DeliveryError, EntryKind, io_error, not_regular};
 
     /// A directory's or a file's identity: its device and inode numbers.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -639,6 +722,14 @@ mod sys {
     }
 
     impl Identity {
+        pub fn from_parts(dev: u64, ino: u64) -> Self {
+            Self { dev, ino }
+        }
+
+        pub fn parts(self) -> (u64, u64) {
+            (self.dev, self.ino)
+        }
+
         fn of(metadata: &Metadata) -> Self {
             Self {
                 dev: metadata.dev(),
@@ -765,6 +856,19 @@ mod sys {
         (result == 0).then(|| unsafe { stat.assume_init() })
     }
 
+    /// What `stat` describes.
+    fn entry_kind(stat: &libc::stat) -> EntryKind {
+        if is_symlink(stat) {
+            EntryKind::SymbolicLink
+        } else if is_dir(stat) {
+            EntryKind::Directory
+        } else if is_regular(stat) {
+            EntryKind::File
+        } else {
+            EntryKind::Other
+        }
+    }
+
     /// Whether `stat` describes a directory.
     fn is_dir(stat: &libc::stat) -> bool {
         stat.st_mode & libc::S_IFMT == libc::S_IFDIR
@@ -773,6 +877,59 @@ mod sys {
     /// Whether `stat` describes a symbolic link.
     fn is_symlink(stat: &libc::stat) -> bool {
         stat.st_mode & libc::S_IFMT == libc::S_IFLNK
+    }
+
+    /// Rename `name` in `from` to the same name in `to`, failing with
+    /// `AlreadyExists` rather than replacing an entry `to` has under that
+    /// name: `renameat2(2)` with `RENAME_NOREPLACE` on Linux,
+    /// `renameatx_np(2)` with `RENAME_EXCL` on macOS.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn rename_no_replace(
+        from: BorrowedFd<'_>,
+        name: &CStr,
+        to: BorrowedFd<'_>,
+    ) -> std::io::Result<()> {
+        // SAFETY: both descriptors are open and the name is NUL-terminated.
+        check(unsafe {
+            libc::renameat2(
+                from.as_raw_fd(),
+                name.as_ptr(),
+                to.as_raw_fd(),
+                name.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn rename_no_replace(
+        from: BorrowedFd<'_>,
+        name: &CStr,
+        to: BorrowedFd<'_>,
+    ) -> std::io::Result<()> {
+        // SAFETY: both descriptors are open and the name is NUL-terminated.
+        check(unsafe {
+            libc::renameatx_np(
+                from.as_raw_fd(),
+                name.as_ptr(),
+                to.as_raw_fd(),
+                name.as_ptr(),
+                libc::RENAME_EXCL,
+            )
+        })
+    }
+
+    /// Elsewhere there is no rename that refuses to replace: nothing moves.
+    #[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
+    fn rename_no_replace(
+        _from: BorrowedFd<'_>,
+        _name: &CStr,
+        _to: BorrowedFd<'_>,
+    ) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "this system has no rename that refuses to replace an entry",
+        ))
     }
 
     /// `unlinkat(2)` of `name` in the directory `dir`; it removes a symbolic
@@ -1055,6 +1212,46 @@ mod sys {
                 let _ignored = self.unlinkat(&c_temporary, 0);
             }
             written
+        }
+
+        pub fn entry(&self, name: &OsStr) -> Result<Option<(EntryKind, bool)>, DeliveryError> {
+            let c = c_name(name, &self.path)?;
+            Ok(stat_in(self.fd.as_fd(), &c)
+                .map(|stat| (entry_kind(&stat), is_regular(&stat) && stat.st_nlink > 1)))
+        }
+
+        pub fn unlink(&self, name: &OsStr) -> Result<(), DeliveryError> {
+            let c = c_name(name, &self.path)?;
+            match self.unlinkat(&c, 0) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(io_error(self.path.join(name), error)),
+            }
+        }
+
+        pub fn entries(&self) -> Result<Vec<(std::ffi::OsString, EntryKind)>, DeliveryError> {
+            let names =
+                names_in(self.fd.as_fd()).map_err(|error| io_error(self.path.clone(), error))?;
+            Ok(names
+                .into_iter()
+                .map(|name| {
+                    let kind = stat_in(self.fd.as_fd(), &name)
+                        .map_or(EntryKind::Other, |stat| entry_kind(&stat));
+                    (std::ffi::OsString::from_vec(name.into_bytes()), kind)
+                })
+                .collect())
+        }
+
+        pub fn move_entry(&self, name: &OsStr, to: &Self) -> Result<bool, DeliveryError> {
+            let c = c_name(name, &self.path)?;
+            if stat_in(to.fd.as_fd(), &c).is_some() {
+                return Ok(false);
+            }
+            match rename_no_replace(self.fd.as_fd(), &c, to.fd.as_fd()) {
+                Ok(()) => Ok(true),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                Err(error) => Err(io_error(to.path.join(name), error)),
+            }
         }
 
         fn unlinkat(&self, name: &CString, flags: libc::c_int) -> std::io::Result<()> {
@@ -1834,5 +2031,84 @@ mod tests {
         );
         drop(held);
         let _taken = second.lock(wait).unwrap();
+    }
+
+    /// An entry moves between two held directories as itself: a link moves
+    /// as the link and is never followed, and an entry the destination has
+    /// already is left on both sides.
+    #[test]
+    fn an_entry_moves_as_itself_and_never_over_another() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        let target = tmp.path().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::write(&outside, "outside").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("home/link")).unwrap();
+        std::fs::write(root.join("home/new"), "new").unwrap();
+        std::fs::write(root.join("home/both"), "home's").unwrap();
+        std::fs::write(target.join("both"), "target's").unwrap();
+
+        let planned = Root::planned(&root);
+        let home = Dir::open(&planned, &root.join("home"), None).unwrap();
+        let mut entries = home.entries().unwrap();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![
+                (OsString::from("both"), EntryKind::File),
+                (OsString::from("link"), EntryKind::SymbolicLink),
+                (OsString::from("new"), EntryKind::File),
+            ]
+        );
+        let to = Dir::open(&Root::planned(&target), &target, None).unwrap();
+        assert!(home.move_entry(OsStr::new("link"), &to).unwrap());
+        assert!(home.move_entry(OsStr::new("new"), &to).unwrap());
+        assert!(!home.move_entry(OsStr::new("both"), &to).unwrap());
+        assert_eq!(std::fs::read_link(target.join("link")).unwrap(), outside);
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside");
+        assert_eq!(std::fs::read_to_string(target.join("new")).unwrap(), "new");
+        assert_eq!(
+            std::fs::read_to_string(target.join("both")).unwrap(),
+            "target's"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("home/both")).unwrap(),
+            "home's"
+        );
+    }
+
+    /// An entry is examined without following a link, and a file with a
+    /// second name says so; a name that is not a directory can be removed
+    /// as itself.
+    #[test]
+    fn an_entry_is_examined_as_itself() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        std::fs::write(root.join("one"), "one").unwrap();
+        std::fs::write(root.join("two"), "two").unwrap();
+        std::fs::hard_link(root.join("two"), root.join("two-again")).unwrap();
+        std::os::unix::fs::symlink(root.join("dir"), root.join("link")).unwrap();
+
+        let dir = Dir::open(&Root::planned(&root), &root, None).unwrap();
+        let entry = |name: &str| dir.entry(OsStr::new(name)).unwrap();
+        assert_eq!(entry("one"), Some((EntryKind::File, false)));
+        assert_eq!(entry("two"), Some((EntryKind::File, true)));
+        assert_eq!(entry("dir"), Some((EntryKind::Directory, false)));
+        assert_eq!(entry("link"), Some((EntryKind::SymbolicLink, false)));
+        assert_eq!(entry("missing"), None);
+
+        dir.unlink(OsStr::new("link")).unwrap();
+        assert!(std::fs::symlink_metadata(root.join("link")).is_err());
+        assert!(
+            root.join("dir").is_dir(),
+            "a link goes, never what it names"
+        );
+        dir.unlink(OsStr::new("two-again")).unwrap();
+        assert_eq!(entry("two"), Some((EntryKind::File, false)));
+        assert!(dir.unlink(OsStr::new("dir")).is_err(), "a directory stays");
+        dir.unlink(OsStr::new("missing")).unwrap();
     }
 }
