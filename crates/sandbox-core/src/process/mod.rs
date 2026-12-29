@@ -59,6 +59,9 @@ use crate::namespaces::NamespaceConfig;
 pub mod dns_filter;
 /// Termination signals sent to a launcher reach the command it waits for.
 use ah_proc_contain::forward_signals;
+/// The credential folders of a home folder: hidden in every sandbox, and no
+/// place for a launch to work in or be given.
+pub mod credential_folders;
 mod fs_policy;
 /// The setup helper's part of a nested-sandbox cgroup delegation.
 mod nested_cgroup;
@@ -1957,6 +1960,7 @@ impl ProcessManager {
         if self.namespace_config.as_ref().is_some_and(|c| c.mount_ns)
             && self.mount_namespace_scope == MountNamespaceScope::Sandbox
         {
+            self.refuse_credential_folders(&credential_folders::credential_homes())?;
             let daemon_dir = self.launch_options.agent_harbor_daemon_dir.as_deref();
             let state_root = self.launch_options.agent_harbor_state_root.as_deref();
             if let Some(root) = state_root.filter(|root| !root.is_absolute()) {
@@ -3416,17 +3420,10 @@ impl ProcessManager {
         // List of sensitive directories relative to home
         // These contain credentials, keys, and other secrets that should not
         // be accessible inside the sandbox
-        let sensitive_paths = [
-            ".ssh",           // SSH keys
-            ".gnupg",         // GPG keys
-            ".aws",           // AWS credentials
-            ".config/gcloud", // Google Cloud credentials
-            ".kube",          // Kubernetes credentials
-            ".docker",        // Docker credentials
-        ];
+        let sensitive_paths = credential_folders::HOME_CREDENTIAL_FOLDERS;
 
         let mut protected_count = 0;
-        for rel_path in &sensitive_paths {
+        for rel_path in sensitive_paths {
             let full_path = format!("{}/{}", home, rel_path);
             let path = Path::new(&full_path);
 

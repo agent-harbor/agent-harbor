@@ -4,7 +4,8 @@
 //! What a Linux `local` sandbox hides of the logins Agent Harbor keeps on the
 //! host (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.2): the homes it
 //! manages for agents, and the credential registry where the host's
-//! configuration puts it.
+//! configuration puts it. And the launches it refuses because they name a
+//! credential folder, or copy a workspace that holds a hidden place.
 //!
 //! Each case runs the real `ah` binary, `ah sandbox` and `ah agent start`, on
 //! a planted login. A small shell script reads the login and reports yes or
@@ -141,7 +142,13 @@ impl Harness {
         let number = self.launches.get() + 1;
         self.launches.set(number);
         let workspace = self.path(&format!("workspace-{number}"));
-        std::fs::create_dir_all(&workspace).expect("workspace");
+        self.make_repository(&workspace);
+        workspace
+    }
+
+    /// Make `workspace` a git repository with one commit.
+    fn make_repository(&self, workspace: &Path) {
+        std::fs::create_dir_all(workspace).expect("workspace");
         let commit = [
             "-c",
             "user.name=T",
@@ -156,7 +163,7 @@ impl Harness {
         for args in [&["init", "-q"][..], &commit[..]] {
             let status = Command::new("git")
                 .args(args)
-                .current_dir(&workspace)
+                .current_dir(workspace)
                 .env("HOME", self.path("home"))
                 .status()
                 .expect("git");
@@ -164,7 +171,78 @@ impl Harness {
                 self.fail(format!("git {args:?} in {}", workspace.display()));
             }
         }
-        workspace
+    }
+
+    /// Have every Git worktree of `workspace` leave a mark when it is made, at
+    /// the path returned. The mark stays when the worktree is removed again.
+    fn mark_copies(&self, workspace: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let number = self.launches.get() + 1;
+        self.launches.set(number);
+        let mark = self.path(&format!("copied-{number}"));
+        let hooks = workspace.join(".git/hooks");
+        std::fs::create_dir_all(&hooks).expect("folder of hooks");
+        let hook = hooks.join("post-checkout");
+        std::fs::write(&hook, format!("#!/bin/sh\n: > {}\n", quoted(&mark))).expect("hook");
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        mark
+    }
+
+    /// [`Self::launch_with`], on a Git worktree that the launch makes of
+    /// `workspace`.
+    fn launch_on_a_copy(
+        &self,
+        launcher: Launcher,
+        workspace: &Path,
+        script: &str,
+        prepare: &dyn Fn(&mut Command),
+    ) -> Output {
+        let mut command = match launcher {
+            Launcher::Sandbox => {
+                let mut command = self.ah(workspace);
+                command.args(["sandbox", "--fs-snapshots", "git", "--", "/bin/sh", "-c"]);
+                command.arg(script);
+                command
+            }
+            Launcher::AgentStart => {
+                let copy = ["worktree", "--fs-snapshots", "git"];
+                self.agent_start_on(workspace, &copy, &[], script)
+            }
+        };
+        // The worktrees lie in the test's folder, and no daemon is started.
+        command.env("AH_CACHE_HOME", self.path("cache")).env("AH_DAEMON_INPROC", "1");
+        prepare(&mut command);
+        let output = command.reliable_output().expect("ah");
+        self.note(format!(
+            "== {launcher:?} on a copy of {}: {:?}\n{}",
+            workspace.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ));
+        output
+    }
+
+    /// A launch on a copy of `workspace` that must be refused, saying
+    /// `reason`, before the copy is made.
+    fn refused_before_the_copy(
+        &self,
+        launcher: Launcher,
+        workspace: &Path,
+        reason: &str,
+        prepare: &dyn Fn(&mut Command),
+    ) {
+        let copied = self.mark_copies(workspace);
+        let ran = copied.with_extension("ran");
+        let script = format!(": > {}", quoted(&ran));
+        let output = self.launch_on_a_copy(launcher, workspace, &script, prepare);
+        self.check_refusal(launcher, &[], &ran, &output, reason);
+        if copied.exists() {
+            self.fail(format!(
+                "{launcher:?}: {} was copied before the refusal",
+                workspace.display()
+            ));
+        }
     }
 
     /// An `ah` command in the temporary home, without the caller's session,
@@ -206,6 +284,8 @@ impl Harness {
             "AH_NOTIFICATION_SOCKET",
             "AH_BRANCH_ID",
             "AH_BRANCH_PATH",
+            "AH_BRANCH_EXEC_PATH",
+            "AH_BRANCH_BINDING",
             "IN_AGENT_SHELL",
         ] {
             command.env_remove(name);
@@ -263,10 +343,34 @@ impl Harness {
         reason: &str,
         prepare: &dyn Fn(&mut Command),
     ) {
-        let workspace = self.workspace();
+        self.refused_in(launcher, &self.workspace(), flags, reason, prepare);
+    }
+
+    /// [`Self::refused`], in `workspace`.
+    fn refused_in(
+        &self,
+        launcher: Launcher,
+        workspace: &Path,
+        flags: &[&str],
+        reason: &str,
+        prepare: &dyn Fn(&mut Command),
+    ) {
         let ran = workspace.join("ran");
         let script = format!(": > {}", quoted(&ran));
-        let output = self.launch_with(launcher, &workspace, flags, &script, prepare);
+        let output = self.launch_with(launcher, workspace, flags, &script, prepare);
+        self.check_refusal(launcher, flags, &ran, &output, reason);
+    }
+
+    /// The command that would have left `ran` did not run, and the error says
+    /// `reason`.
+    fn check_refusal(
+        &self,
+        launcher: Launcher,
+        flags: &[&str],
+        ran: &Path,
+        output: &Output,
+        reason: &str,
+    ) {
         if ran.exists() || output.status.success() {
             self.fail(format!("{launcher:?} {flags:?}: the sandbox started"));
         }
@@ -280,6 +384,17 @@ impl Harness {
 
     /// `ah agent start` of a stand-in `claude` whose only act is `script`.
     fn agent_start(&self, workspace: &Path, flags: &[&str], script: &str) -> Command {
+        self.agent_start_on(workspace, &["in-place"], flags, script)
+    }
+
+    /// [`Self::agent_start`], with `working_copy` after `--working-copy`.
+    fn agent_start_on(
+        &self,
+        workspace: &Path,
+        working_copy: &[&str],
+        flags: &[&str],
+        script: &str,
+    ) -> Command {
         use std::os::unix::fs::PermissionsExt as _;
 
         let agent = self.path(&format!("bin/claude-{}", self.launches.get()));
@@ -297,15 +412,9 @@ impl Harness {
         command
             .args(["agent", "start", "--agent", "claude", "--sandbox"])
             .args(flags)
-            .args([
-                "--non-interactive",
-                "--no-record",
-                "--working-copy",
-                "in-place",
-                "--prompt",
-                "hi",
-                "--cwd",
-            ])
+            .args(["--non-interactive", "--no-record", "--working-copy"])
+            .args(working_copy)
+            .args(["--prompt", "hi", "--cwd"])
             .arg(workspace)
             // Without the wrapper that records the agent's requests: its
             // program lies outside the narrow host view.
@@ -1619,4 +1728,208 @@ fn a_process_outside_the_sandbox_leads_to_no_hidden_login() {
             Probe::absent("process", &process),
         ],
     );
+}
+
+/// How the launches below word a refusal of a credential folder.
+const IN_A_CREDENTIAL_FOLDER: &str = "a credential folder that every sandbox hides";
+
+/// Grant a credential folder, a folder in one and a link to that with `flag`.
+/// The home is made up, and so is what lies in it.
+fn credential_folder_refused_with_flag(test: &str, flag: &str, launchers: &[Launcher]) {
+    let harness = Harness::new(test, true);
+    let folder = harness.path("home/.kube");
+    let inner = folder.join("cluster");
+    std::fs::create_dir_all(&inner).expect("credential folder");
+    let link = harness.path("home/shared");
+    std::os::unix::fs::symlink(&inner, &link).expect("link");
+    for launcher in launchers {
+        for place in [&folder, &inner, &link] {
+            let flags = [flag, place.to_str().expect("a UTF-8 path")];
+            harness.refused(*launcher, &flags, IN_A_CREDENTIAL_FOLDER, &|_| ());
+        }
+    }
+}
+
+#[test]
+fn a_writable_grant_of_a_credential_folder_is_refused() {
+    credential_folder_refused_with_flag("credential-rw", "--mount-rw", &BOTH);
+}
+
+#[test]
+fn an_overlay_grant_of_a_credential_folder_is_refused() {
+    credential_folder_refused_with_flag("credential-overlay", "--overlay", &BOTH);
+}
+
+/// `ah sandbox` has no read-only grants.
+#[test]
+fn a_read_only_grant_of_a_credential_folder_is_refused() {
+    credential_folder_refused_with_flag("credential-ro", "--mount-ro", &[Launcher::AgentStart]);
+}
+
+/// A sandbox works in no credential folder, without a copy too: neither as
+/// the workspace, nor as the folder that `ah agent start` is started from.
+#[test]
+fn a_start_in_a_credential_folder_is_refused() {
+    let harness = Harness::new("credential-start", true);
+    let folder = harness.path("home/.gnupg/keys");
+    harness.make_repository(&folder);
+    let elsewhere = harness.workspace();
+    harness.refused_in(
+        Launcher::Sandbox,
+        &folder,
+        &[],
+        IN_A_CREDENTIAL_FOLDER,
+        &|_| (),
+    );
+    for (workspace, start) in [(&folder, &elsewhere), (&elsewhere, &folder)] {
+        harness.refused_in(
+            Launcher::AgentStart,
+            workspace,
+            &[],
+            IN_A_CREDENTIAL_FOLDER,
+            &|command| {
+                command.current_dir(start);
+            },
+        );
+    }
+}
+
+/// A launch with a Git worktree of its own shows when the worktree is made:
+/// the repository's hook leaves a mark. An ordinary workspace is copied, or
+/// the cases below would prove nothing.
+#[test]
+fn an_ordinary_workspace_is_copied() {
+    let harness = Harness::new("copied", true);
+    for launcher in BOTH {
+        let workspace = harness.workspace();
+        let copied = harness.mark_copies(&workspace);
+        harness.launch_on_a_copy(launcher, &workspace, ":", &|_| ());
+        if !copied.exists() {
+            harness.fail(format!("{launcher:?}: the workspace was not copied"));
+        }
+    }
+}
+
+/// A workspace in a credential folder, reached by the folder's name and by the
+/// folder it links to, is refused before it is copied.
+#[test]
+fn a_workspace_in_a_credential_folder_is_refused_before_it_is_copied() {
+    let harness = Harness::new("credential-workspace", true);
+    let kept = harness.path("kept");
+    std::fs::create_dir_all(&kept).expect("the folder's target");
+    std::os::unix::fs::symlink(&kept, harness.path("home/.aws")).expect("link");
+    for workspace in ["home/.config/gcloud/project", "kept/project"] {
+        let workspace = harness.path(workspace);
+        harness.make_repository(&workspace);
+        for launcher in BOTH {
+            harness.refused_before_the_copy(launcher, &workspace, IN_A_CREDENTIAL_FOLDER, &|_| ());
+        }
+    }
+}
+
+/// A workspace in a folder of logins is refused before it is copied.
+#[test]
+fn a_workspace_in_a_folder_of_logins_is_refused_before_it_is_copied() {
+    let harness = Harness::new("login-workspace", true);
+    let workspace = harness.path("ah/agents/codex");
+    harness.make_repository(&workspace);
+    for (launcher, reason) in [
+        (Launcher::Sandbox, "holds credentials and is hidden"),
+        (Launcher::AgentStart, "which holds logins"),
+    ] {
+        harness.refused_before_the_copy(launcher, &workspace, reason, &|_| ());
+    }
+}
+
+/// A workspace that holds the home folder is refused before it is copied, and
+/// a command works in it without a copy.
+#[test]
+fn a_workspace_around_the_home_is_refused_before_it_is_copied() {
+    let harness = Harness::new("around-home", false);
+    let workspace = harness.path("").canonicalize().expect("resolve the scratch folder");
+    harness.make_repository(&workspace);
+    let reason = format!("holds {}, which", harness.path("home").display());
+    for launcher in BOTH {
+        harness.refused_before_the_copy(launcher, &workspace, &reason, &|_| ());
+    }
+    let ran = workspace.join("ran-in-place");
+    let script = format!(": > {}", quoted(&ran));
+    harness.launch(Launcher::Sandbox, &workspace, &[], &script);
+    if !ran.exists() {
+        harness.fail("without a copy the command must run");
+    }
+}
+
+/// A workspace that holds a credential folder, but not the home.
+#[test]
+fn a_workspace_around_a_credential_folder_is_refused_before_it_is_copied() {
+    let harness = Harness::new("around-credentials", true);
+    let folder = harness.path("home/.config/gcloud");
+    std::fs::create_dir_all(&folder).expect("credential folder");
+    let workspace = harness.path("home/.config");
+    harness.make_repository(&workspace);
+    let reason = format!("holds {}, which", folder.display());
+    for launcher in BOTH {
+        harness.refused_before_the_copy(launcher, &workspace, &reason, &|_| ());
+    }
+}
+
+/// A workspace that holds the credential registry.
+#[test]
+fn a_workspace_around_a_registry_is_refused_before_it_is_copied() {
+    let harness = Harness::new("around-registry", true);
+    let workspace = harness.path("data");
+    let registry = workspace.join("accounts");
+    std::fs::create_dir_all(&registry).expect("registry");
+    harness.configure_registry(registry.to_str().expect("a UTF-8 path"));
+    harness.make_repository(&workspace);
+    let registry = registry.canonicalize().expect("resolve the registry");
+    let reason = format!("holds {}, which", registry.display());
+    for launcher in BOTH {
+        harness.refused_before_the_copy(launcher, &workspace, &reason, &|_| ());
+    }
+}
+
+/// A repository around a state folder of Agent Harbor, and what sets it.
+fn around_a_state_folder(harness: &Harness) -> (PathBuf, String, impl Fn(&mut Command)) {
+    let workspace = harness.path("data");
+    let base = workspace.join("state");
+    let folder = base.join("agent-harbor");
+    std::fs::create_dir_all(&folder).expect("state folder");
+    harness.make_repository(&workspace);
+    let reason = format!("holds {}, which", folder.display());
+    (workspace, reason, move |command: &mut Command| {
+        command.env("XDG_STATE_HOME", &base);
+    })
+}
+
+/// A workspace that holds a state folder of Agent Harbor.
+#[test]
+fn a_workspace_around_a_state_folder_is_refused_before_it_is_copied() {
+    let harness = Harness::new("around-state", true);
+    let (workspace, reason, prepare) = around_a_state_folder(&harness);
+    for launcher in BOTH {
+        harness.refused_before_the_copy(launcher, &workspace, &reason, &prepare);
+    }
+}
+
+/// A launch in a branch that is seen at its source's path is refused as one
+/// that makes the copy. The provider's path is a link to the workspace here:
+/// it leads to the same folder, which is what a launch compares to find out
+/// that it is inside the branch.
+#[test]
+fn a_launch_in_a_branch_of_a_workspace_around_a_state_folder_is_refused() {
+    let harness = Harness::new("in-a-branch", true);
+    let (workspace, reason, prepare) = around_a_state_folder(&harness);
+    let copy = harness.path("copy");
+    std::os::unix::fs::symlink(&workspace, &copy).expect("link");
+    for launcher in BOTH {
+        harness.refused_in(launcher, &workspace, &[], &reason, &|command| {
+            prepare(command);
+            command
+                .env("AH_BRANCH_ID", "a-branch")
+                .env("AH_BRANCH_PATH", &workspace)
+                .env("AH_BRANCH_EXEC_PATH", &copy);
+        });
+    }
 }

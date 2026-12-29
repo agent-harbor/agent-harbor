@@ -1935,6 +1935,14 @@ impl SandboxRunArgs {
         let _stop_signals_held = ah_proc_contain::forward_signals::Forwarding::install()
             .context("failed to install the launch's stop-signal handling")?;
 
+        #[cfg(target_os = "linux")]
+        crate::credentials::sandbox_hiding::launch_places::check_command(
+            &launch_path,
+            native_source.as_deref().unwrap_or(&workspace_path),
+            &effective_config,
+            &self.overrides.paths_named_by_the_user(),
+            fs_snapshots,
+        )?;
         let prepared = prepare_workspace_with_fallback_owned(
             &workspace_path,
             fs_snapshots,

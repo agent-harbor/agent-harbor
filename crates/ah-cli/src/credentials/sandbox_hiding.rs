@@ -24,6 +24,8 @@ use anyhow::{Context as _, Result};
 
 use crate::agent::start::AgentStartArgs;
 
+pub(crate) mod launch_places;
+
 /// Folders of a configuration folder that a sandbox hides whole, so that a file
 /// written or replaced in them while it runs is covered: the default credential
 /// registry and Claude Code's setup token

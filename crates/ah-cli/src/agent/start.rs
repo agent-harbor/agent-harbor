@@ -10082,6 +10082,8 @@ impl AgentStartArgs {
         };
 
         #[cfg(target_os = "linux")]
+        self.check_launch_places(attached_branch.as_ref())?;
+        #[cfg(target_os = "linux")]
         let delegated_cgroup_root = if self.sandboxed_locally() {
             Some(self.acquire_delegated_cgroup_root().await?)
         } else {
