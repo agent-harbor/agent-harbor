@@ -324,7 +324,7 @@ impl<S: Read + Write> Driver<S> {
                 HostEvent::PlanDecided { plan, approval } if plan == plan_id => {
                     return approval.ok_or_else(|| step(what, "the user rejected the plan"));
                 }
-                HostEvent::PlanDecided { .. } | HostEvent::IntentCaptured { .. } => {}
+                HostEvent::PlanDecided { .. } | HostEvent::IntentCaptured(_) => {}
             }
         }
     }
@@ -365,7 +365,7 @@ pub fn run_agent_v1<S: Read + Write>(inv: &Invocation, stream: S) -> Result<(), 
         })?
         .body
     {
-        ResponseBody::Ok => {}
+        ResponseBody::Attached { .. } => {}
         other => return Err(step("attach", format!("{other:?}"))),
     }
     // 2. Check out the fixture package.

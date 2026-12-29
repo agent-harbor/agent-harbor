@@ -23,7 +23,7 @@ use std::io::{Read, Write};
 
 use crate::cbor::{self, Value};
 use crate::error::{Refusal, RefusalReason};
-use crate::model::{self, Digest32, MAX_FRAME_BYTES, Plan};
+use crate::model::{self, ContextEntry, ContextItemRef, Digest32, MAX_FRAME_BYTES, Plan};
 use crate::vocab::{Family, OpStatus};
 
 /// The most events the client keeps unread. A host that sends more while
@@ -43,6 +43,14 @@ pub enum ProviderRequest {
     Hello { families: Vec<Family> },
     /// Bind this connection to the session the consent surface created.
     Attach { session: String, secret: String },
+    /// Read the contents of an item an intent of the session cites. The
+    /// host authorizes and audits each fetch. Only the item's identity is
+    /// sent; the response is refused as malformed unless its bytes match
+    /// the digest the intent cites.
+    Fetch {
+        session: String,
+        item: ContextItemRef,
+    },
     /// Submit a plan; the host answers with its identity and which
     /// operations wait for the user's approval.
     SubmitPlan(Plan),
@@ -82,6 +90,11 @@ impl ProviderRequest {
                 ("kind", Value::text("session.attach")),
                 ("session", Value::text(session.clone())),
                 ("secret", Value::text(secret.clone())),
+            ]),
+            ProviderRequest::Fetch { session, item } => Value::text_map([
+                ("kind", Value::text("context.fetch")),
+                ("session", Value::text(session.clone())),
+                ("item", Value::Bytes(item.item.to_vec())),
             ]),
             ProviderRequest::SubmitPlan(plan) => Value::text_map([
                 ("kind", Value::text("plan.submit")),
@@ -152,6 +165,18 @@ pub struct OpResult {
     pub previous: Option<String>,
 }
 
+/// A user request the host captured for the session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedIntent {
+    pub intent: Digest32,
+    pub text: String,
+    /// What the user gave with the request; empty when they gave nothing.
+    /// `None` when the host didn't say, as a host that predates context
+    /// entries doesn't in its events: the request may have context the
+    /// provider can't see.
+    pub context: Option<Vec<ContextEntry>>,
+}
+
 /// A message the host sends on its own initiative, to the session's
 /// current attachment only, never queued (spec §"Messages", events).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,7 +188,7 @@ pub enum HostEvent {
         approval: Option<String>,
     },
     /// The consent surface captured a new intent for the session.
-    IntentCaptured { intent: Digest32, text: String },
+    IntentCaptured(CapturedIntent),
 }
 
 /// Whether a decoded frame from the host is an event: `kind`, no `outcome`.
@@ -179,6 +204,24 @@ fn digest_field(v: &Value, key: &str) -> Result<Digest32, Refusal> {
             .map_err(|_| Refusal::malformed(format!("{key} is not 32 bytes"))),
         _ => Err(Refusal::malformed(format!("{key} is not a digest"))),
     }
+}
+
+fn captured_intent(v: &Value) -> Result<CapturedIntent, Refusal> {
+    Ok(CapturedIntent {
+        intent: digest_field(v, "intent")?,
+        text: text_field(v, "text")?,
+        context: v.get("context").map(model::decode_context).transpose()?,
+    })
+}
+
+/// An intent of the `session.attach` list. Every host that sends the list
+/// sends each intent's context with it.
+fn listed_intent(v: &Value) -> Result<CapturedIntent, Refusal> {
+    let intent = captured_intent(v)?;
+    if intent.context.is_none() {
+        return Err(Refusal::malformed("a listed intent has no context"));
+    }
+    Ok(intent)
 }
 
 /// Decode a host event.
@@ -202,10 +245,7 @@ pub fn decode_event(bytes: &[u8]) -> Result<HostEvent, Refusal> {
                 other => Err(Refusal::malformed(format!("unknown decision {other:?}"))),
             }
         }
-        "intent.captured" => Ok(HostEvent::IntentCaptured {
-            intent: digest_field(&v, "intent")?,
-            text: text_field(&v, "text")?,
-        }),
+        "intent.captured" => Ok(HostEvent::IntentCaptured(captured_intent(&v)?)),
         other => Err(Refusal::malformed(format!("unknown event {other:?}"))),
     }
 }
@@ -232,6 +272,15 @@ pub struct Response {
 pub enum ResponseBody {
     /// `hello`: the families the host will serve.
     Hello { families: Vec<Family> },
+    /// `session.attach`: the session's intents so far, oldest first. The
+    /// host leaves out the oldest when the list would be too long. `None`
+    /// when the host predates the list, which doesn't mean that the
+    /// session has no intents.
+    Attached {
+        intents: Option<Vec<CapturedIntent>>,
+    },
+    /// `context.fetch`: the item's bytes, which match the cited digest.
+    Fetched { bytes: Vec<u8> },
     /// `plan.submit`: the plan identity and the operation indices that
     /// need approval.
     Submitted {
@@ -242,8 +291,6 @@ pub enum ResponseBody {
     Executed { results: Vec<OpResult> },
     /// `plan.cancel`.
     Cancel { state: CancelState },
-    /// Any other successful request.
-    Ok,
     /// The host refused, with its reason code and detail.
     Refused(Refusal),
 }
@@ -373,7 +420,30 @@ pub fn decode_response(request: &ProviderRequest, bytes: &[u8]) -> Result<Respon
             };
             ResponseBody::Cancel { state }
         }
-        ProviderRequest::Attach { .. } => ResponseBody::Ok,
+        ProviderRequest::Attach { .. } => {
+            let intents = match v.get("intents") {
+                None => None,
+                Some(Value::Array(items)) => {
+                    Some(items.iter().map(listed_intent).collect::<Result<_, _>>()?)
+                }
+                Some(_) => return Err(Refusal::malformed("intents is not an array")),
+            };
+            ResponseBody::Attached { intents }
+        }
+        ProviderRequest::Fetch { item, .. } => {
+            let Some(Value::Bytes(bytes)) = v.get("bytes") else {
+                return Err(Refusal::malformed("fetch response has no bytes"));
+            };
+            let digest = digest_field(&v, "digest")?;
+            if digest != item.digest || model::context_digest(bytes) != item.digest {
+                return Err(Refusal::malformed(
+                    "the fetched bytes are not the ones the intent cites",
+                ));
+            }
+            ResponseBody::Fetched {
+                bytes: bytes.clone(),
+            }
+        }
     };
     Ok(Response {
         audit_seq,
@@ -420,6 +490,10 @@ pub enum ClientError {
 /// A connection to `provider.sock`. One response frame per request frame,
 /// in request order, except that the host answers `plan.cancel` as soon as
 /// it reads it (`call_pipelined`).
+///
+/// After a [`ClientError`] the connection must not be used again, because
+/// responses to earlier requests may still be on it: connect and attach
+/// anew. A host's refusal is a response, not such an error.
 pub struct ProviderClient<S: Read + Write> {
     stream: S,
     /// Events read while waiting for a response, oldest first.
