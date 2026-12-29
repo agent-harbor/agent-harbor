@@ -713,9 +713,10 @@ fn viewer_cost(path: &str, request: &str, response: &str, day: chrono::NaiveDate
 }
 
 /// RUM-T-3: the dollars equal the session viewer's `request_cost` for one
-/// exchange per dialect; an unknown model, or a model past its price's
-/// `valid_until`, raises the unpriced count and not the dollars; a
-/// provider's `usage.cost` is counted verbatim as `provider_reported`.
+/// exchange per dialect; a model whose price changes on a date is priced by
+/// the row of the exchange's day; an unknown model raises the unpriced count
+/// and not the dollars; a provider's `usage.cost` is counted verbatim as
+/// `provider_reported`.
 #[test]
 fn test_usage_list_price_dollars_match_request_cost() {
     let mut log = TestLog::new("test_usage_list_price_dollars_match_request_cost");
@@ -749,29 +750,27 @@ fn test_usage_list_price_dollars_match_request_cost() {
                 .all(|(i, a)| figures.iter().skip(i + 1).all(|b| (a - b).abs() > 1e-12)),
         format!("the dialects price differently: {expected:?}"),
     );
-    // A model priced until 2026-12-31, answered on each side of that day.
+    // A model whose price doubles on 2027-01-01 (gemini-3.8-flash: input
+    // $0.75 -> $1.50, output $3.75 -> $7.50), answered on each side of it.
     let dated = br#"{"model":"gemini-3.8-flash"}"#;
     let gemini = br#"{"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":100}}"#;
     let gemini_path = "/v1beta/models/gemini-3.8-flash:generateContent";
     let gemini_host = "generativelanguage.googleapis.com";
     let before = chrono::NaiveDate::from_ymd_opt(2026, 12, 31).expect("day");
     let after = chrono::NaiveDate::from_ymd_opt(2027, 1, 5).expect("day");
-    log.check(
+    let dated_cost = |on| {
         viewer_cost(
             gemini_path,
             r#"{"model":"gemini-3.8-flash"}"#,
             std::str::from_utf8(gemini).expect("utf8"),
-            before,
+            on,
         )
-        .is_some()
-            && viewer_cost(
-                gemini_path,
-                r#"{"model":"gemini-3.8-flash"}"#,
-                std::str::from_utf8(gemini).expect("utf8"),
-                after,
-            )
-            .is_none(),
-        "vacuity: the dated row prices the request only up to its valid_until",
+        .expect("gemini-3.8-flash priced")
+    };
+    let (cost_before, cost_after) = (dated_cost(before), dated_cost(after));
+    log.check(
+        cost_before > 0.0 && (cost_after - 2.0 * cost_before).abs() < 1e-12,
+        format!("vacuity: each day's row prices the request: {cost_before} then {cost_after}"),
     );
     counters.record_on(
         &exchange("account-E", gemini_host, gemini_path, 200, dated, gemini),
@@ -822,18 +821,18 @@ fn test_usage_list_price_dollars_match_request_cost() {
             format!("{account} is priced"),
         );
     }
-    log.check(
-        total(&text, DOLLARS, &[("account", "account-E")]) > 0.0
-            && total(&text, UNPRICED, &[("account", "account-E")]) == 0.0,
-        "priced on its last valid day",
-    );
-    for account in ["account-F", "account-G"] {
+    for (account, usd) in [("account-E", cost_before), ("account-F", cost_after)] {
+        let found = total(&text, DOLLARS, &[("account", account)]);
         log.check(
-            total(&text, DOLLARS, &[("account", account)]) == 0.0
-                && total(&text, UNPRICED, &[("account", account)]) == 1.0,
-            format!("{account}: unpriced, and no dollar"),
+            (found - usd).abs() < 1e-9 && total(&text, UNPRICED, &[("account", account)]) == 0.0,
+            format!("{account}: priced by its day's row, {found} == {usd}"),
         );
     }
+    log.check(
+        total(&text, DOLLARS, &[("account", "account-G")]) == 0.0
+            && total(&text, UNPRICED, &[("account", "account-G")]) == 1.0,
+        "account-G: unpriced, and no dollar",
+    );
     log.check(
         total(
             &text,
