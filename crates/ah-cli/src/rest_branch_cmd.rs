@@ -192,6 +192,12 @@ pub struct RestBranchCreateArgs {
     /// second one.
     #[arg(long = "branch-id", value_name = "ID", hide = true)]
     pub branch_id: Option<String>,
+    /// The branch is the workspace of a sandboxed session
+    /// (`ah_core::branch_ops::FOR_SANDBOX_OPTION`): refuse a workspace whose
+    /// copy would show a place that every sandbox hides, before a hook runs or
+    /// anything is copied. Local provisioning only; only Linux judges it.
+    #[arg(long = "for-sandbox", hide = true)]
+    pub for_sandbox: bool,
 
     // ---- Provider-agnostic local provisioning (M17; supersedes the removed
     // `ah agent workspace prepare`). Active when no `--remote-server` is given. ----
@@ -1423,6 +1429,14 @@ impl RestBranchCreateArgs {
 
         let source_dir = dunce::canonicalize(&source_dir)
             .with_context(|| format!("resolve branch source {}", source_dir.display()))?;
+
+        #[cfg(target_os = "linux")]
+        if self.for_sandbox && self.working_copy != Some(WorkingCopyMode::InPlace) {
+            let root = ah_core::repository_isolation::workspace_root(&source_dir);
+            crate::credentials::sandbox_hiding::launch_places::refuse_copy(
+                root.as_deref().unwrap_or(&source_dir),
+            )?;
+        }
 
         // Refused before any hook runs, any id is reserved or anything is
         // allocated (WA3b A6, until WA3d).

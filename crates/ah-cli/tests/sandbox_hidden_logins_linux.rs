@@ -1933,3 +1933,48 @@ fn a_launch_in_a_branch_of_a_workspace_around_a_state_folder_is_refused() {
         });
     }
 }
+
+/// `ah branch create` makes the workspace of a session that a server or a
+/// task launches. Told that the session runs in a sandbox, it refuses such a
+/// workspace before it runs a hook or copies it. A person's own branch is made.
+#[test]
+fn a_branch_for_a_sandboxed_session_is_refused_before_the_copy() {
+    let harness = Harness::new("branch-for-a-session", true);
+    let (workspace, reason, prepare) = around_a_state_folder(&harness);
+    let copied = harness.mark_copies(&workspace);
+    let hooked = harness.path("hooked");
+    let hook = format!(": > {}", quoted(&hooked));
+    let create = |sandboxed: bool| {
+        let mut command = harness.ah(&workspace);
+        prepare(&mut command);
+        command.env("AH_CACHE_HOME", harness.path("cache")).env("AH_DAEMON_INPROC", "1");
+        command.args(["branch", "create", "--json", "--working-copy", "worktree"]);
+        command.args(["--fs-snapshots", "git", "--branch-pre-create"]).arg(&hook);
+        if sandboxed {
+            command.arg("--for-sandbox");
+        }
+        let output = command.reliable_output().expect("ah");
+        let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+        harness.note(format!(
+            "== branch, sandboxed {sandboxed}: {:?}\n{errors}",
+            output.status
+        ));
+        (output.status.success(), errors)
+    };
+    let (made, errors) = create(true);
+    if made || !errors.contains(&reason) {
+        harness.fail(format!(
+            "a branch for a sandboxed session: the refusal does not say {reason:?}: {errors}"
+        ));
+    }
+    if copied.exists() {
+        harness.fail("a branch for a sandboxed session: the workspace was copied");
+    }
+    if hooked.exists() {
+        harness.fail("a branch for a sandboxed session: a hook ran before the refusal");
+    }
+    let (made, errors) = create(false);
+    if !made || !copied.exists() || !hooked.exists() {
+        harness.fail(format!("a person's own branch must be made: {errors}"));
+    }
+}
