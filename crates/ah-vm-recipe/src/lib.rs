@@ -27,6 +27,7 @@ pub mod driver;
 pub mod expr;
 mod git_seed;
 mod host_file;
+pub mod outside;
 pub mod schema;
 
 pub use cache::{

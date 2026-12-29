@@ -409,6 +409,17 @@ fn main() -> Result<()> {
             let _ = writeln!(std::io::stderr(), "Error: {error}");
             std::process::exit(exit.code);
         }
+        // A repository recipe that names anything outside its checkout is
+        // refused with exit 3, `approval_required` (specs/Project-VM-Recipes.md
+        // § "Secret + host-file hygiene").
+        if error
+            .downcast_ref::<ah_vm_recipe::outside::OutsideReferencesRefused>()
+            .is_some()
+        {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "Error: {error}");
+            std::process::exit(ah_vm_recipe::outside::OutsideReferencesRefused::EXIT_STATUS);
+        }
         // A Manager tool run outside a Manager session (specs/CLI/manager.md:
         // "refused (exit 2, naming the reason)").
         if error.downcast_ref::<ah_cli::agent_manager_cmd::ManagerOnlyRefused>().is_some() {

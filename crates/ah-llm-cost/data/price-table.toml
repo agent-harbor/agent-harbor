@@ -39,7 +39,9 @@
 #     multiplied by the geography;
 #   * `valid_until`: a price announced to change on a date is NOT applied to
 #     traffic after it — the model is then unpriced, which refuses USD budgets
-#     rather than guessing.
+#     rather than guessing. A price announced with its start date is a second
+#     row of the same id after the dated one: rows of one id are read in
+#     order, and the first whose `valid_until` has not passed applies.
 #
 # Model ids match exactly, or followed by a `-YYYYMMDD` / `@YYYYMMDD` snapshot
 # suffix, or behind an `anthropic.` / `models/` / `<provider>/` prefix. An
@@ -54,7 +56,7 @@
 # guessed.
 
 schema_version = 1
-version = "2026-11-10.1"
+version = "2026-12-29.1"
 currency = "USD"
 unit = "per_million_tokens"
 
@@ -97,7 +99,28 @@ fast_retrieved = "2026-11-10"
 # context window".
 context_window_source = "https://platform.claude.com/docs/en/build-with-claude/context-windows"
 context_window_retrieved = "2026-11-09"
+# Rows added 2026-12-28 (Fable 5.2 with Mythos 5.2, Opus 5.6, Sonnet 5.6): every
+# figure read that day from the "Model pricing", "Fast mode pricing" and
+# "Prompt caching" tables of https://platform.claude.com/docs/en/about-claude/pricing,
+# their API ids from https://platform.claude.com/docs/en/about-claude/models/overview
+# (Mythos 5.2's from .../build-with-claude/fast-mode) and their 1M context
+# windows from that overview's "Context window" row, all retrieved 2026-12-28.
+# The other Anthropic rows were checked against the same page that day: their
+# standard rates match; the page no longer lists Opus 4.8's fast rates nor
+# Claude Haiku 3.5, whose rows are kept as they were.
 omitted = "Claude Mythos models are access-program only; the pricing table lists them at their Fable counterparts' rates, as the aliases below do."
+
+[[provider.model]]
+# Pricing page, retrieved 2026-12-28: input $8, 5m writes $10, 1h writes $16,
+# hits $0.20 (footnote 1: 0.025x base input), output $40; "Fast mode
+# pricing" $16 / $80. "Claude Mythos 5.2" is listed at the same rates.
+id = "claude-fable-5-2"
+fast = { input = 16.0, output = 80.0 }
+context_window = 1000000
+aliases = ["claude-mythos-5-2"]
+input = 8.0
+output = 40.0
+cache_read_multiplier = 0.025
 
 [[provider.model]]
 id = "claude-fable-5-1"
@@ -114,6 +137,18 @@ context_window = 1000000
 aliases = ["claude-mythos-5"]
 input = 10.0
 output = 50.0
+
+[[provider.model]]
+# Pricing page, retrieved 2026-12-28: input $4, 5m writes $5, 1h writes $8,
+# hits $0.20 (footnote 2: 0.05x base input), output $20; "Fast mode pricing"
+# $8 / $40, which the page says apply on Claude Models on Google Cloud
+# (the fast-mode page lists no first-party Messages API fast mode for it).
+id = "claude-opus-5-6"
+fast = { input = 8.0, output = 40.0 }
+context_window = 1000000
+input = 4.0
+output = 20.0
+cache_read_multiplier = 0.05
 
 [[provider.model]]
 id = "claude-opus-5-5"
@@ -170,6 +205,15 @@ context_window = 200000
 aliases = ["claude-opus-4"]
 input = 15.0
 output = 75.0
+
+[[provider.model]]
+# Pricing page, retrieved 2026-12-28: input $2, 5m writes $2.50, 1h writes $4,
+# hits $0.10 (footnote 2: 0.05x base input), output $10; no fast mode.
+id = "claude-sonnet-5-6"
+context_window = 1000000
+input = 2.0
+output = 10.0
+cache_read_multiplier = 0.05
 
 [[provider.model]]
 id = "claude-sonnet-5-5"
@@ -234,12 +278,16 @@ caching_source = "https://developers.openai.com/api/docs/guides/prompt-caching"
 retrieved = "2026-10-12"
 verified = "table"
 # Rows are the page's Standard-tier tables (not Batch, Flex or Fast): the
-# flagship table (short and long context), the "All models" table and, for
-# gpt-5.6-sol's long-context rates, the Cyber models table. The All models
-# table gives no long-context columns; where a row is published only as
-# "(<272K context length)" or its long-context rate is otherwise not shown,
-# `max_prompt_tokens = 272000` leaves a longer prompt unpriced instead of
-# billing it at the short-prompt rate ("Short context: <=272K input tokens").
+# flagship table (short and long context) and the "All models" table. Where a
+# row's long-context rate is not shown, `max_prompt_tokens = 272000` leaves a
+# longer prompt unpriced instead of billing it at the short-prompt rate
+# ("Short context: <=272K input tokens"); since 2026-12-29 no row needs it.
+#
+# Retrieved 2026-12-29: the All models table, set to "Long" (prompts over
+# 272,000 input tokens), gives the long-context rates of gpt-6-sol,
+# gpt-6.2-astra, gpt-6.1-terra, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna,
+# gpt-5.5 and gpt-5.4, read with their short rates that day; the rows below
+# carry them.
 #
 # Earlier models: "No additional cache-write charge" — a write is billed as
 # ordinary input (1x). GPT-5.6 and later: "cache writes cost 1.25x the
@@ -248,7 +296,47 @@ verified = "table"
 # expressed below as that model's read multiplier (cached input / input).
 cache_read_multiplier = 0.1
 cache_write_multipliers = { "default" = 1.0 }
-omitted = "Pro models (gpt-5.5-pro, gpt-5.4-pro, gpt-5.2-pro, gpt-5-pro, o1-pro, o3-pro) list no cached-input price and are omitted rather than given an invented one. Dated snapshots priced differently from their family (gpt-4o-2024-05-13) are not matched. gpt-5.6-sol's published price is promotional, 'available at least through November 21, 2026'; re-check it after that date."
+omitted = "Pro models (gpt-5.5-pro, gpt-5.4-pro, gpt-5.2-pro, gpt-5-pro, o1-pro, o3-pro) list no cached-input price and are omitted rather than given an invented one. Dated snapshots priced differently from their family (gpt-4o-2024-05-13) are not matched. gpt-5.6-sol's promotional price ('available at least through November 21, 2026') ends at its row's valid_until; see its second row."
+
+# gpt-6.3-astra and gpt-6.2-sol: the page's Standard flagship table, short and
+# long context, retrieved 2026-12-29 (gpt-5.6-luna's long-context rates are
+# the All models table's, below). The write rate is the default
+# 30-minute lifetime's (1.25x); the 12-hour lifetime's 2.5x is not modelled.
+[[provider.model]]
+id = "gpt-6.3-astra"
+input = 8.00
+output = 40.00
+cache_read_multiplier = 0.05
+cache_write_multipliers = { "default" = 1.25 }
+long_context = { threshold_tokens = 272000, input = 16.00, output = 60.00 }
+
+[[provider.model]]
+id = "gpt-6.2-sol"
+input = 2.00
+output = 10.00
+cache_read_multiplier = 0.05
+cache_write_multipliers = { "default" = 1.25 }
+long_context = { threshold_tokens = 272000, input = 4.00, output = 15.00 }
+
+# Standard, retrieved 2026-12-29: input $8.00, cached $0.40, 30m write $10.00,
+# output $40.00; Long $16.00 / $0.80 / $20.00 / $60.00.
+[[provider.model]]
+id = "gpt-6.2-astra"
+input = 8.00
+output = 40.00
+cache_read_multiplier = 0.05
+cache_write_multipliers = { "default" = 1.25 }
+long_context = { threshold_tokens = 272000, input = 16.00, output = 60.00 }
+
+# Standard, retrieved 2026-12-29: input $1.00, cached $0.05, 30m write $1.25,
+# output $5.00; Long $2.00 / $0.10 / $2.50 / $7.50.
+[[provider.model]]
+id = "gpt-6.1-terra"
+input = 1.00
+output = 5.00
+cache_read_multiplier = 0.05
+cache_write_multipliers = { "default" = 1.25 }
+long_context = { threshold_tokens = 272000, input = 2.00, output = 7.50 }
 
 [[provider.model]]
 id = "gpt-6-astra"
@@ -277,7 +365,9 @@ id = "gpt-6-sol"
 input = 2.00
 output = 10.00
 cache_write_multipliers = { "default" = 1.25 }
-max_prompt_tokens = 272000
+# Long, retrieved 2026-12-29: input $4.00, cached $0.40,
+# write $5.00, output $15.00.
+long_context = { threshold_tokens = 272000, input = 4.00, output = 15.00 }
 
 [[provider.model]]
 id = "gpt-5.6-sol"
@@ -285,32 +375,49 @@ input = 4.00
 output = 20.00
 cache_write_multipliers = { "default" = 1.25 }
 long_context = { threshold_tokens = 272000, input = 8.00, output = 30.00 }
+valid_until = "2026-12-28"
+
+[[provider.model]]
+# The page showed this price on 29 December 2026 (Standard: input $5.00,
+# cached $0.50, 30m write $6.25, output $30.00; Long $10.00 / $1.00 / $12.50 /
+# $45.00) in place of the promotional one above. The exact day of the change
+# is not known: the row above ends 2026-12-28 and this one applies from
+# 2026-12-29, the day it was read.
+id = "gpt-5.6-sol"
+input = 5.00
+output = 30.00
+cache_write_multipliers = { "default" = 1.25 }
+long_context = { threshold_tokens = 272000, input = 10.00, output = 45.00 }
 
 [[provider.model]]
 id = "gpt-5.6-terra"
 input = 2.00
 output = 12.00
 cache_write_multipliers = { "default" = 1.25 }
-max_prompt_tokens = 272000
+# Long, retrieved 2026-12-29: input $4.00, cached $0.40,
+# write $5.00, output $18.00.
+long_context = { threshold_tokens = 272000, input = 4.00, output = 18.00 }
 
 [[provider.model]]
 id = "gpt-5.6-luna"
 input = 0.20
 output = 1.20
 cache_write_multipliers = { "default" = 1.25 }
-max_prompt_tokens = 272000
+long_context = { threshold_tokens = 272000, input = 0.40, output = 1.80 }
 
 [[provider.model]]
 id = "gpt-5.5"
 input = 5.00
 output = 30.00
-max_prompt_tokens = 272000
+# Long, retrieved 2026-12-29: input $10.00, cached $1.00, output $45.00.
+long_context = { threshold_tokens = 272000, input = 10.00, output = 45.00 }
 
 [[provider.model]]
 id = "gpt-5.4"
 input = 2.50
 output = 15.00
-max_prompt_tokens = 272000
+# Long, retrieved 2026-12-29: input $5.00, cached $0.50, output $22.50.
+long_context = { threshold_tokens = 272000, input = 5.00, output = 22.50 }
 
 [[provider.model]]
 id = "gpt-5.4-mini"
@@ -414,13 +521,85 @@ caching_source = "https://ai.google.dev/gemini-api/docs/caching"
 retrieved = "2026-10-12"
 verified = "table"
 # Paid Tier, Standard rows. "Context caching price" = 0.1x input for every
-# listed row. Implicit caching has no write charge; the explicit-cache STORAGE
-# price per million tokens per hour is not a per-request cost and is not
-# modelled. Text/image/video input rates are used; audio input rates are not
-# modelled. "prompts > 200k tokens" is the long-context threshold.
+# listed row but the Gemini 4 ones (0.05x). Implicit caching has no write
+# charge; the explicit-cache STORAGE price per million tokens per hour is not
+# a per-request cost and is not modelled. Text/image/video input rates are
+# used; audio input rates are not modelled. "prompts > 200k tokens" is the
+# long-context threshold.
 cache_read_multiplier = 0.1
 cache_write_multipliers = { "default" = 1.0 }
 omitted = "Live, TTS, transcription, image and Omni models are not text-token priced here."
+
+[[provider.model]]
+id = "gemini-4-neon"
+# Retrieved 2026-12-29. "Starting January 12, 2027, cache writes on all Gemini 4
+# models cost 1.25x your service tier's base input rate"; until then writes are
+# free. Cached reads are $0.15 (0.05x).
+input = 3.00
+output = 15.00
+cache_read_multiplier = 0.05
+valid_until = "2027-01-11"
+
+[[provider.model]]
+id = "gemini-4-carbon"
+# Gemini Carbon, retrieved 2026-12-29: input $4.00, context caching $0.20,
+# output $20.00.
+input = 4.00
+output = 20.00
+cache_read_multiplier = 0.05
+valid_until = "2027-01-11"
+
+[[provider.model]]
+id = "gemini-4-hydrogen"
+# Gemini Hydrogen, retrieved 2026-12-29: input $1.50, context caching $0.075,
+# output $7.50.
+input = 1.50
+output = 7.50
+cache_read_multiplier = 0.05
+valid_until = "2027-01-11"
+
+[[provider.model]]
+id = "gemini-helium"
+# Gemini Helium, retrieved 2026-12-29: input $1.50, context caching $0.075,
+# output $7.50.
+input = 1.50
+output = 7.50
+cache_read_multiplier = 0.05
+valid_until = "2027-01-11"
+
+# From 2027-01-12, the same rates with paid cache writes, as Google published
+# them on https://ai.google.dev/gemini-api/docs/pricing and
+# https://ai.google.dev/gemini-api/docs/caching (read 2026-12-29): "Starting
+# January 12, 2027, cache writes on all Gemini 4 models cost 1.25x your
+# service tier's base input rate". The caching page lists Neon, Carbon, Helium
+# and Hydrogen among the Gemini 4 models.
+[[provider.model]]
+id = "gemini-4-neon"
+input = 3.00
+output = 15.00
+cache_read_multiplier = 0.05
+cache_write_multipliers = { "default" = 1.25 }
+
+[[provider.model]]
+id = "gemini-4-carbon"
+input = 4.00
+output = 20.00
+cache_read_multiplier = 0.05
+cache_write_multipliers = { "default" = 1.25 }
+
+[[provider.model]]
+id = "gemini-4-hydrogen"
+input = 1.50
+output = 7.50
+cache_read_multiplier = 0.05
+cache_write_multipliers = { "default" = 1.25 }
+
+[[provider.model]]
+id = "gemini-helium"
+input = 1.50
+output = 7.50
+cache_read_multiplier = 0.05
+cache_write_multipliers = { "default" = 1.25 }
 
 [[provider.model]]
 id = "gemini-3.8-flash"
@@ -430,11 +609,25 @@ output = 3.75
 valid_until = "2026-12-31"
 
 [[provider.model]]
+# From 2027-01-01, the prices the page publishes for that day (retrieved
+# 2026-12-29): input $1.50, context caching $0.15, output $7.50.
+id = "gemini-3.8-flash"
+input = 1.50
+output = 7.50
+
+[[provider.model]]
 id = "gemini-3.6-flash"
 # "$0.75 through December 31, 2026. $1.50 starting January 1, 2027."
 input = 0.75
 output = 3.75
 valid_until = "2026-12-31"
+
+[[provider.model]]
+# From 2027-01-01, the prices the page publishes for that day (retrieved
+# 2026-12-29): input $1.50, context caching $0.15, output $7.50.
+id = "gemini-3.6-flash"
+input = 1.50
+output = 7.50
 
 [[provider.model]]
 id = "gemini-3.5-flash-lite"
