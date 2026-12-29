@@ -874,6 +874,176 @@ fn test_usage_list_price_dollars_match_request_cost() {
     );
 }
 
+/// A tracing writer that keeps what the code under test logs.
+#[derive(Clone, Default)]
+struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("log lock").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+    type Writer = CapturedLog;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+impl CapturedLog {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().expect("log lock")).into_owned()
+    }
+
+    /// The lines of event `event`.
+    fn events(&self, event: &str) -> Vec<String> {
+        let marker = format!("event=\"{event}\"");
+        self.text()
+            .lines()
+            .filter(|line| line.contains(&marker))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+/// One Anthropic exchange of `model` on `account`: a million input and a
+/// million output tokens, so its list price is the row's input plus output
+/// rate.
+fn anthropic_exchange<'a>(account: &'a str, request: &'a [u8]) -> UsageExchange<'a> {
+    exchange(
+        account,
+        "api.anthropic.com",
+        "/v1/messages",
+        200,
+        request,
+        br#"{"usage":{"input_tokens":1000000,"output_tokens":1000000}}"#,
+    )
+}
+
+/// RUM-T-9: the newest Claude models are priced at the published rates and
+/// log nothing; a model no table has raises the unpriced counter and logs
+/// exactly one `llm_proxy_model_unpriced` naming it, however often it is
+/// seen; a hostile name is logged bounded; past the cap one `capped` event.
+#[test]
+fn test_usage_unpriced_model_is_logged_once() {
+    let mut log = TestLog::new("test_usage_unpriced_model_is_logged_once");
+    let captured = CapturedLog::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(captured.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 28).expect("day");
+    let counters = UsageCounters::default();
+
+    // Known new models: input + output rate of the pricing page
+    // (https://platform.claude.com/docs/en/about-claude/pricing, 2026-12-28).
+    let known: [(&str, &[u8], f64); 4] = [
+        ("account-K1", br#"{"model":"claude-opus-5-6"}"#, 4.0 + 20.0),
+        (
+            "account-K2",
+            br#"{"model":"claude-sonnet-5-6"}"#,
+            2.0 + 10.0,
+        ),
+        ("account-K3", br#"{"model":"claude-fable-5-2"}"#, 8.0 + 40.0),
+        (
+            "account-K4",
+            br#"{"model":"claude-mythos-5-2"}"#,
+            8.0 + 40.0,
+        ),
+    ];
+    for (account, request, _) in known {
+        counters.record_on(&anthropic_exchange(account, request), day);
+    }
+    // An unknown model, twice, on two accounts.
+    let unknown = br#"{"model":"claude-unreleased-9-9"}"#;
+    counters.record_on(&anthropic_exchange("account-U1", unknown), day);
+    counters.record_on(&anthropic_exchange("account-U2", unknown), day);
+
+    let text = render(&counters);
+    log.line(&text);
+    log.line(captured.text());
+    for (account, _, usd) in known {
+        let found = total(
+            &text,
+            DOLLARS,
+            &[("account", account), ("source", "price_table")],
+        );
+        log.check(
+            (found - usd).abs() < 1e-9 && total(&text, UNPRICED, &[("account", account)]) == 0.0,
+            format!("{account}: priced at {usd}, found {found}, and not unpriced"),
+        );
+    }
+    log.check(
+        total(&text, UNPRICED, &[("model", OTHER_MODEL)]) == 2.0
+            && total(&text, DOLLARS, &[("account", "account-U1")]) == 0.0,
+        "the unknown model raises the unpriced counter twice and adds no dollar",
+    );
+    let named = captured.events("llm_proxy_model_unpriced");
+    log.check(
+        named.len() == 1,
+        format!("exactly one warning for two unpriced exchanges: {named:?}"),
+    );
+    log.check(
+        named.iter().all(|line| {
+            line.contains(" WARN ")
+                && line.contains("model=\"claude-unreleased-9-9\"")
+                && line.contains("provider=\"anthropic\"")
+                && !line.contains("account-U")
+        }),
+        "the warning names the model and provider and no account",
+    );
+    log.check(
+        !captured.text().contains("claude-opus-5-6")
+            && !captured.text().contains("claude-fable-5-2"),
+        "a priced model logs nothing",
+    );
+
+    // A hostile name: a line break, a control character and 5,000 more
+    // characters is logged once, on one line, bounded.
+    let hostile_model = format!("evil\nFAKE event=\"x\"\u{7}{}", "y".repeat(5_000));
+    let hostile = serde_json::json!({"model": hostile_model}).to_string();
+    counters.record_on(&anthropic_exchange("account-U3", hostile.as_bytes()), day);
+    let named = captured.events("llm_proxy_model_unpriced");
+    let hostile_line = named.iter().find(|line| line.contains("evil")).cloned().unwrap_or_default();
+    log.line(&hostile_line);
+    log.check(
+        named.len() == 2
+            && hostile_line.contains("evil?FAKE")
+            && hostile_line.contains("...")
+            && hostile_line.len() < 600
+            && !captured.text().lines().any(|line| line.starts_with("FAKE")),
+        format!(
+            "the hostile name is bounded to one short line: {} bytes",
+            hostile_line.len()
+        ),
+    );
+
+    // The cap: 40 more names log only up to 32 in all, then one cap event.
+    for n in 0..40 {
+        let request = format!(r#"{{"model":"claude-unknown-{n}"}}"#);
+        counters.record_on(&anthropic_exchange("account-U4", request.as_bytes()), day);
+    }
+    let named = captured.events("llm_proxy_model_unpriced");
+    let capped = captured.events("llm_proxy_unpriced_models_capped");
+    log.check(
+        named.len() == llm_api_proxy::remote::usage_metrics::MAX_UNPRICED_MODELS_LOGGED
+            && capped.len() == 1
+            && capped[0].contains("logged=32"),
+        format!("{} names and {} cap events", named.len(), capped.len()),
+    );
+    log.check(
+        total(&render(&counters), UNPRICED, &[("account", "account-U4")]) == 40.0,
+        "every capped exchange is still counted",
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Rate-limit headroom (RUM-T-4)
 // ---------------------------------------------------------------------------
