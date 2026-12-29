@@ -619,8 +619,11 @@ impl HangDiagnosticEngine {
         };
         report.degrade(self.backend.standing_limitations());
         let mut session = self.backend.session();
-        let mut progress =
-            TreeProgress::new(self.config.scoring.clone(), request.output_bytes.clone());
+        let mut progress = TreeProgress::new(
+            self.config.scoring.clone(),
+            request.output_bytes.clone(),
+            request.output_unknown.clone(),
+        );
         let notify_start = |level| {
             observer(DiagnosisProgress::LevelStarted {
                 pid: root_pid,
@@ -698,7 +701,7 @@ impl HangDiagnosticEngine {
             }
             report.classification = classification;
         }
-        self.apply_output_patterns(&mut report, request);
+        self.apply_output_patterns(&mut report, request, &progress);
         report.record(
             level,
             "completed",
@@ -752,7 +755,7 @@ impl HangDiagnosticEngine {
                 && self.await_progress_window(&mut report, &progress, &budget, cancel);
             self.refresh_tree_pids(root_pid, &mut tree_pids);
             progress.sample(self.backend.progress_sampler(), &tree_pids);
-            self.apply_output_patterns(&mut report, request);
+            self.apply_output_patterns(&mut report, request, &progress);
             report.record(
                 level,
                 "completed",
@@ -813,7 +816,7 @@ impl HangDiagnosticEngine {
             }
             self.refresh_tree_pids(root_pid, &mut tree_pids);
             progress.sample(self.backend.progress_sampler(), &tree_pids);
-            self.apply_output_patterns(&mut report, request);
+            self.apply_output_patterns(&mut report, request, &progress);
             // Settled before the level reports and before the stop decision,
             // so that a reading set aside neither shows as L2's nor ends the
             // ladder before L3.
@@ -1045,9 +1048,20 @@ impl HangDiagnosticEngine {
     }
 
     /// A prompt in the command's last output corroborates an interactive
-    /// reading.
-    fn apply_output_patterns(&self, report: &mut Report, request: &DiagnosisRequest) {
-        if report.classification.category != BlockedCategory::Interactive {
+    /// reading — only while that output is known: once a process of the tree
+    /// stopped reporting, what it printed last may not be the last output.
+    /// Known means known throughout the diagnosis: the request's output was
+    /// taken at its start, before a state that ended since.
+    fn apply_output_patterns(
+        &self,
+        report: &mut Report,
+        request: &DiagnosisRequest,
+        progress: &TreeProgress,
+    ) {
+        if report.classification.category != BlockedCategory::Interactive
+            || request.output_is_unknown()
+            || progress.output_unknown_seen()
+        {
             return;
         }
         let Some(output) = request.recent_output.as_deref() else {
@@ -1131,7 +1145,22 @@ impl HangDiagnosticEngine {
         bundle.network = report.network;
         bundle.stacks = report.stacks;
         bundle.runtime_diagnostics = report.runtime;
-        bundle.progress = progress.evidence();
+        // One answer for the evidence and the degradation: the output was
+        // unknown for this diagnosis if it was at any sample, or is now (the
+        // state may begin or end while the ladder runs).
+        let output_unknown = progress.output_unknown_seen() || request.output_is_unknown();
+        bundle.progress = progress.evidence().map(|mut evidence| {
+            evidence.output_unknown |= output_unknown;
+            evidence
+        });
+        if output_unknown {
+            bundle = bundle.with_degradation(
+                "output unknown: a process of the command's tree stopped reporting while it goes \
+                 on (it installed a seccomp filter); its output is not counted, and the output \
+                 sample may not be the last thing the command printed"
+                    .to_string(),
+            );
+        }
         bundle.levels = report.levels;
         for reason in report.degraded {
             bundle = bundle.with_degradation(reason);

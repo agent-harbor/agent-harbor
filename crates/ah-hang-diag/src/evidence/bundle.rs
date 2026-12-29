@@ -280,10 +280,30 @@ pub struct ProgressEvidence {
     pub syscalls: Option<u64>,
     /// File-system I/O over the window, in bytes.
     pub io_bytes: u64,
-    /// Output bytes the command printed over the window.
+    /// Output bytes the command printed over the window, as far as they were
+    /// reported: see [`Self::output_unknown`].
     pub output_bytes: u64,
+    /// Whether the command's output was unknown during the window: a process
+    /// of its tree stopped reporting while it went on (`ReportsEnd`), so
+    /// [`Self::output_bytes`] is not what it printed and the output signal
+    /// left the score (`specs/Agent-Anti-Halting.md`, "Output unknown").
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub output_unknown: bool,
     /// How long the window was, in milliseconds.
     pub window_ms: u64,
+}
+
+impl ProgressEvidence {
+    /// The output part of a description: "N bytes of output", or "output
+    /// unknown" when [`Self::output_unknown`], never a count that would read
+    /// as the command printing nothing.
+    pub fn describe_output(&self) -> String {
+        if self.output_unknown {
+            "output unknown".to_string()
+        } else {
+            format!("{} bytes of output", self.output_bytes)
+        }
+    }
 }
 
 /// A complete evidence bundle for a hang diagnosis.

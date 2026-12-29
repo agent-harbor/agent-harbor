@@ -951,11 +951,15 @@ test-group = 'shared-pgcrypto-authority'
 
 [[profile.default.overrides]]
 # See the `hang-diagnosis-fixtures` group: every test that classifies a real
-# stuck fixture process. `profile.single` falls through to this entry. It
+# stuck fixture process, and the live monitor's tests of a tree whose output
+# is unknown: a quiet tree, measured as one core of `yes` against the
+# busy-call floor, and one that prints, whose deadlines must be extended in
+# time (`specs/Agent-Anti-Halting.md`, "Output unknown"). `profile.single`
+# falls through to this entry. It
 # follows the shared-pgcrypto authority override, which must be the first to
 # set a test-group (the packages do not overlap, so the order changes nothing
 # for these tests).
-filter = '(package(=ah-hang-diag) & test(/^(macos::tests|engine::tests_macos)::/)) | (package(=ah-command-trace-server) & test(/^anti_halting::tests::test_(monitor_runs_real_hang_diagnostic_engine|a_progressing_command|an_exhausted_ladder|anti_halt_triggers|a_vanished_process)/)) | (package(=ah-notification-routing) & binary(=agent_session_anti_halting))'
+filter = '(package(=ah-hang-diag) & test(/^(macos::tests|engine::tests_macos)::/)) | (package(=ah-command-trace-server) & test(/^anti_halting::tests::test_(monitor_runs_real_hang_diagnostic_engine|a_progressing_command|an_exhausted_ladder|anti_halt_triggers|a_vanished_process)/)) | (package(=ah-notification-routing) & binary(=agent_session_anti_halting)) | (package(=ah-agents) & test(/^command_trace_bridge::live_anti_halting::tests::reports_end::(a_quiet_working_tree_with_unknown_output_is_not_a_stall|a_silent_helper_beside_a_process_that_prints_is_not_a_stall)$/))'
 test-group = 'hang-diagnosis-fixtures'
 
 [[profile.default.overrides]]

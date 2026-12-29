@@ -853,8 +853,98 @@ stacks, `sock_diag`), and on other platforms one that answers `UnsupportedPlatfo
   the descriptor's `mnt_id` and `/proc/<pid>/mountinfo`, never by `stat` or `statfs` on the file,
   which on a FUSE or NFS file wait for its server and would hang the sampler on the very hang it
   is diagnosing.
+- **Output unknown**: a process whose command-trace reports stopped while it goes on
+  (`ReportsEnd`, [Command-Execution-Tracing.md](Command-Execution-Tracing.md) § "10. Images that
+  run under a seccomp filter (Linux)") makes its command's output **unknown**, never zero. The
+  process belongs to the command its `command_id` places it in, or, for a child forked without
+  an exec that never reported a start, to the command its `ppid` places it in. That command is
+  resolved when the record arrives, or at the first check that can place the process, and kept
+  until the state ends: a parent that exits later does not take it away. A record is not about
+  the process now under its pid, and is ignored, when that process is already gone or a zombie,
+  has another parent than the record's `ppid` (the shim ran in another PID namespace), or
+  started more than a second after the record. While a live process of a command's tree is in
+  that state:
+  - the output signal leaves the score: it is not a zero. The other weights are scaled up to
+    the full weight, so losing the signal neither lowers nor raises the score by itself. Unknown
+    output is at least what was seen: output still printed by the processes that report is
+    work by the rule below, never nothing. A tree with no activity at all is still concluded
+    stalled;
+  - a tree that demonstrably works is progressing, and its deadline is extended by the minimum
+    extension even when its score is too low, like that of any progressing command, which is
+    never concluded however many extensions it has had. A command that computes and prints was
+    extended through its output alone, since CPU with system calls weighs too little to extend
+    by itself; without this rule it would be called stuck exactly when its reports end. The
+    tree works when, between the last two progress samples, it printed output that is still
+    seen, changed a file, did file I/O or network traffic, or made a **busy call**: a system call made by a unit of execution over an
+    interval in which that same unit used at least 5% of a core, judged only over intervals of
+    at least 250 ms (one 10 ms scheduler tick in a few milliseconds would read as a large share).
+    On Linux the unit is a thread and its calls are its read and write calls (`syscr` and
+    `syscw` in `/proc/<pid>/task/<tid>/io`, CPU from that thread's `stat`), so a process that
+    computes and writes to a pipe whose reader keeps up counts, although it never blocks. Where
+    the sampler counts no busy calls but counts each process's system calls (macOS), the unit
+    is the process and it needs more than `busyloop_syscall_threshold` (100) calls. A loop that
+    spins on its own code makes no such call, so the rule does not extend it and it is
+    diagnosed as before; and since each unit is judged on its own, a thread that waits and makes calls (a Go or JVM
+    runtime's timer thread) does not excuse another that spins. Linux's other system-call
+    reading cannot serve here: it counts changes of the call seen at each sample, and a process
+    whose calls never block always reads "running", the same as a busy loop;
+  - the progress evidence and its description say "output unknown", never "0 bytes of
+    output", and the bundle is marked degraded with the reason. Both follow from one answer: the
+    output was unknown at a progress sample of the diagnosis, or is when it is assembled;
+  - a prompt pattern in the output seen before counts for nothing (below): it may no longer be
+    the last thing printed. The same answer decides it, so a diagnosis during which the state
+    ended still takes none from the output it started with. When the state ends that output is
+    dropped, and the output after it is the command's last output.
+
+  Silence is inherited and shared as § 10 describes, and the state covers it so:
+  - a child the silent process **forks** inherits the silence and sends no record. Every check
+    takes the live descendants of a silent process as silent with it, in its command, so that
+    its exit does not end the state while they run on; one that does report ends its own state
+    by its next output or file write. A descendant that reports for itself did not inherit the
+    silence, and neither did anything below it: one for which a `CommandStart` was reported (by
+    itself, or by a parent that reports), one that reported output or a file write stamped more
+    than 10 ms after the silence began, and the root of a monitored command. Neither it nor its
+    subtree is taken, and one taken earlier that reports is not taken again, so a silence never
+    spreads past the processes that share it. Such a process that then stops reporting of its
+    own is silent in turn, and its own subtree is taken with it. A descendant forked and orphaned between two
+    checks is not found;
+  - after **`vfork`** parent and child share memory, and a filter installed in the child
+    silences the parent too. A record whose executable is the parent's own image (a vfork
+    child runs it until its exec) makes the parent silent as well; a forked child that installs
+    a filter before any exec looks the same and is taken alike, erring towards unknown. A child
+    that exec'ed an image of its own leaves its parent as it is. Only a parent inside a
+    monitored command's tree is taken: an agent that re-executes its own binary (as a sandbox
+    helper) must not make every command under it unknown;
+  - an image silent from its load sends no record, and its output is not known to be unknown.
+
+  The state ends for a process when it reports again, judged by the messages' timestamps and
+  never by their arrival: output or a file write of the process stamped more than 10 ms after
+  the record. An earlier one is a late arrival from before the reports stopped: it counts as
+  output, and the state goes on. A `CommandStart` never ends it: the parent of a `posix_spawn`ed
+  child reports the child's start after the spawn returns, so that start can be stamped after
+  the child's own record, and the message does not say who sent it. A process that ended or is
+  gone no longer makes its command's output unknown. The message itself concludes nothing,
+  extends nothing and ends nothing.
+
+  The rule leaves these limits:
+  - **extended for ever although stuck**: a loop that spins on a read or write failing at once
+    (`EAGAIN`) makes busy calls; and a small spinner that makes calls keeps extending a tree
+    whose real work hangs beside it;
+  - **concluded although working**: one thread computes while another, with under 5% of a core,
+    does the writing (neither is busy on its own); output sent through a socket's `send`, which
+    `syscw` does not count; work done by processes that each live shorter than one interval,
+    which are never judged over a whole one;
+  - **cannot judge**: a process that made itself non-dumpable hides its `io` files from the
+    sampler, which then gives no busy calls for it ("cannot judge", never a count of 0). It adds
+    no evidence of work, its tree is judged on the rest (seen output, file changes, file I/O,
+    network and the other processes' busy calls) and may be concluded although working; the
+    evidence still says the output is unknown;
+  - **output still counted as none**: when the parent of a child forked without an exec exits
+    before the child's record, nothing places the child; and when a record is ignored because
+    the process has another parent here (a PID namespace).
+
 - **Prompts**: an interactive reading is corroborated (+0.05) when the command's last output
-  matches an interactive prompt pattern.
+  matches an interactive prompt pattern, and only while that output is known (above).
 - **Runtime probes** run at L2 only when they apply to a process of the tree **and** are
   non-destructive for it (`RuntimeProbe::capture_is_safe`): `jcmd` thread dumps always;
   Node.js reports only with `--report-on-signal` on the command line; the Python
@@ -3752,6 +3842,7 @@ Static `long_running_patterns` matching is brittle (wrappers like `make test` or
 | File changes     | inotify/fanotify, `ReadDirectoryChangesW`       | Modifying workspace   | Yes            |
 | Network activity | `sock_diag`, `GetTcpTable2`                     | Downloading/uploading | Yes            |
 | Syscall rate     | `/proc/<pid>/syscall` sampling, ETW             | Kernel interaction    | Yes            |
+| Busy calls       | `syscr`/`syscw` and CPU of each thread          | Computing and calling | Linux, macOS   |
 
 On macOS the per-process signals are `PROC_PIDTASKALLINFO` CPU time and system-call counts
 (real counts, not sampled) and `proc_pid_rusage` disk-read plus logical-write bytes
@@ -3762,7 +3853,9 @@ the writes themselves rather than a directory watcher. On Linux the I/O signal i
 file descriptors, which `write_bytes` does not charge (`LinuxProgressSampler`); on both
 platforms it is file-system I/O only, never pipe, terminal or socket traffic (§
 "Implementation: `HangDiagnosticEngine`", "Progress"). The engine sums the signals over the
-command's whole process tree.
+command's whole process tree. Busy calls (on macOS judged per process from the CPU time and
+system-call counts above) are not scored: they serve only the rule for a tree whose output is
+unknown (§ "Implementation: `HangDiagnosticEngine`", "Output unknown").
 
 **Negative Progress Signals (Stuck Indicators):**
 
