@@ -1760,7 +1760,7 @@ command **refuses** with a message that names the choices (`--launched-by <ALIAS
 or `--session <ID>`) unless one of them is given. The lone own-`--session` form is
 what the proxy bootstrap and re-arm commands already run
 ([Agent-Notification-Channel.md](Agent-Notification-Channel.md) § The bound
-command), so they need no change, and the monitor they start becomes a manager's
+command), so they need no change (☐ planned: without `--database`), and the monitor they start becomes a manager's
 fleet monitor the moment it launches a session. The process evaluates membership
 continuously, also while it has launched nothing, but **lazily**: while the set of
 sessions it launched is empty it holds no feed subscription, only a local check
@@ -1895,7 +1895,8 @@ unchanged machine form. What the repository showed when this was written:
 --database=<path>` with no `--format`
   ([Agent-Notification-Channel.md](Agent-Notification-Channel.md) § The bound
   command). Its output is read by the agent as a tool result, not parsed, so it
-  simply becomes cheaper. The command string does not change.
+  simply becomes cheaper. The command string does not change (☐ planned: without
+  `--database`).
 - The only parsers of the default output in the repository are tests, which decode
   one JSON object per line: `crates/ah-cli/tests/monitor_bootstrap_harness.rs`
   (the `one event per line` check) and the `ah agent notifications` tests in

@@ -53,15 +53,34 @@ handshake. The channel is also the build type of
 a `release`-channel build reports the plain version (`0.7.2`), tagged or not,
 and a `dev` build `0.7.2-dev` with its git metadata.
 
-A dev build carries a **checkout id**, fixed at build time: the first 12 hex
+A dev build carries a **checkout id**. A Cargo build fixes it at build time: the first 12 hex
 digits of the SHA-256 of the canonical absolute path of the Cargo workspace
-root it was built from, or, for a Nix build, of the flake revision
-(`self.rev`, else `self.dirtyRev`; a source without git metadata, or a
-clean tree evaluated with a lock-changing `--override-input`, has neither
-and uses its `self.narHash`), which the derivation passes to the build script as
-`AH_BUILD_CHECKOUT_REVISION`. A `release` build has no checkout id. Two worktrees therefore never share dev
+root it was built from. A `release` build has no checkout id. Two worktrees therefore never share dev
 state, and one worktree keeps its dev state across rebuilds and branch
 switches.
+
+A Nix build gets its checkout id when it **starts**, by the same rule, from the
+worktree it is started for. The dev shell and the wrappers of the dev outputs pass
+that path. It is never an input of the build, so worktrees at one revision still
+share one build. Four details are added here:
+
+- Only a Nix `dev` build reads the passed path or id; a Cargo build keeps its own. A
+  value that is not an absolute path, or 12 hex digits, is refused. It only chooses
+  among dev state directories: the channel stays a compile-time constant
+  (DBISO-REQ2).
+- A dev shell sets the path on entry and replaces an inherited path or id. A Nix
+  build started from another worktree's shell uses that shell's dev state.
+- A launch that strips AH's environment variables, as `ah agent start` does, passes
+  the id on to the AH processes below it.
+- A Nix build that is started for no worktree uses one fixed id, `000000000000`, and
+  says so in its [dev state notice](Local-State-Messages.md). It does not guess a
+  worktree from the working directory.
+
+_Design choice, 2026-12-21._ ☐ Not yet built: today a Nix build takes its id at build time from the flake
+revision (`self.rev`, else `self.dirtyRev`, else `self.narHash`), which the
+derivation passes to the build script as `AH_BUILD_CHECKOUT_REVISION`. No
+state directory uses the id yet; with this one, two worktrees at one revision would
+share dev state, and each commit would start with an empty one.
 
 The `AH_DEV_MODE` worktree suffix
 ([`get_worktree_suffix`](../crates/ah-domain-types/src/workspace.rs)) stops

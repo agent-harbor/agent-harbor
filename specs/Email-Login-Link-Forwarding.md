@@ -1995,7 +1995,9 @@ it:
   `unexpected-page`. Besides the broad-match lexicon, the checker refuses a rule naming the address
   whose text negates or excepts its sender condition ("not from", "is not", "except", "unless",
   "other than", …; `filter-not-sender-scoped`), which would forward every other sender.
-- **The positive probe** probes the first requested login sender profile.
+- **The positive probe** probes the first requested login sender profile. The positive probe sends
+  one login mail for each requested login sender profile (☐ planned), because unattended logins
+  rely on each of them.
 - **Activation.** The server checks the record against its own records: the record's positive
   probe must be the probe it saw taken (the take of a `purpose: probe` login records its nonce on
   the owner row), and no arrival since the record's `negativeProbe.sentAt` may come from a domain
@@ -2016,8 +2018,8 @@ verification-incomplete`, `409 verification-failed`, `409 login-mailbox-active`,
 - **CLI.** `--surface <browser|desktop>` and `--allow-page-content-to-model` are added; the default
   confirmation sender domain is the last two labels of the web-mail's host (no Public Suffix List),
   which the operator confirms with the origins.
-- **Rotation** of a Tier-2 mailbox keeps its channel state; the provider's rule then points at the
-  old address until the operator updates it.
+- **Rotation** of a Tier-2 mailbox returns it to `pending-verification` (☐ planned), because the
+  provider's rule points at the old address until the operator updates it. _Design choice, 2026-12-23._
 
 #### Part T2B implementation notes
 
@@ -2409,7 +2411,12 @@ it:
   mailbox (one set up by `--mode manual` or `--mode playbook`, or before this change) `verify`
   runs the same probes as a re-verification and reports `"activation": "already-active"`; a
   failed probe there is reported but does not demote the mailbox (no route demotes one; the
-  report names `revoke`). The `--json` document is `{action, account, error?, gate: {readBack:
+  report names `revoke`). A mailbox that the Tier-2 gate activated is different: a failed probe
+  returns it to `pending-verification` and closes its open login, until `verify` passes
+  (☐ planned). ☐ Planned as
+  well: the server records the start of such a check before the first probe is sent. Until the
+  check concludes, the mailbox serves no unattended login, and a check that doesn't conclude
+  within its bound, cancelled or not, counts as failed. The `--json` document is `{action, account, error?, gate: {readBack:
 null, operatorConfirmed, positiveProbe, negativeProbe, channelState, activation}}`.
 - **IMAP-read options.** `--imap-tls <implicit|none>` (default `implicit`) makes the transport
   explicit; `none` is refused unless the host is a loopback address (`localhost`, `127.0.0.0/8`,
@@ -2501,6 +2508,19 @@ controls; a seventh, hosted custody, is planned and is marked ☐ below:
   or code ([Platform-Login-and-Credential-Sync.md § Threat
   model](Platform-Login-and-Credential-Sync.md#threat-model), [Communication-Channels.md § Email
   Channel](Communication-Channels.md#email-channel)).
+  The owner's public key is the X25519 identity key of their vault. The owner's client gives it to
+  the instance at `setup` and again whenever the vault replaces it, each time after verifying the
+  instance's attestation. ☐ Planned. The instance accepts a key only when it carries a signature, over
+  the key, the instance and a counter, by a device key that the instance's own device list shows as
+  enrolled and not revoked, or by the owner's offline recovery key. A device joins that list only
+  with such a signature. A revocation takes effect at once, cancels every change the revoked device
+  signed that is not yet in effect, and a revoked device can sign nothing. A new key takes effect
+  after a waiting period in which every enrolled device is told. Neither a list nor a key that the
+  platform signs is proof.
+  The credential broker opens held mail on an enrolled device of the owner whose vault is unlocked. An unattended host unlocks as
+  [Platform-Login-and-Credential-Sync.md](Platform-Login-and-Credential-Sync.md) § Headless / SSH
+  executors describes. Where the vault is locked, the sign-in fails with a reason that names the
+  locked vault, and no mail is requested. _Design choice, 2026-12-27._
 - **Agent isolation:** Both `EmailLinkAuthenticator` and `ForwardingSetupSession` run inside the
   trusted credential broker outside the coding LLM agent's sandbox. A task coding agent never sees
   the inbound address, raw emails, or login links. The interactive Tier-2 setup agent's model
@@ -2622,8 +2642,8 @@ Runtime flow:
    mailbox over `LoginMailboxes` and calls `resolve`. That replica takes the held mail and
    consumes the login in one transaction, audits the take, and returns the link or code to the
    driver. On the hosted platform the replica returns the held mail still sealed to the owner's
-   public key, and a device or executor where the owner is logged in opens it and extracts the
-   link or code.
+   public key, and a device or executor of the owner whose vault is unlocked opens it and extracts
+   the link or code.
 5. The driver follows the link (or enters the code) in its own browser and seals the new soft
    credential, as in [Runtime Login-Link Flow](#runtime-login-link-flow). On timeout or failure
    it calls `close`.
@@ -2808,7 +2828,7 @@ or the code. Dispatch audit (`inbound_email_dispatch`) is unchanged.
 - The link or code is returned only by `take`, only to the owner, and only once: the take consumes
   the login in the same transaction. The CLI prints it only with `--reveal`. On the hosted
   platform `take` returns the held mail still sealed to the owner's public key, and a device or
-  executor where the owner is logged in opens it.
+  executor of the owner whose vault is unlocked opens it.
 - What a mailbox accepts is fixed by product or deployment profiles, never by a client. It accepts
   mail only while one owner-initiated login is open, for at most 15 minutes.
 - An opaque, deployment-unique `mailbox_id` keys every tenant-less row, so no account name
@@ -2944,10 +2964,11 @@ imap-read` (the verified `ImapLoginLinkInbox`, scoped to the account's address),
   pending verification is refused (`channel-refused`). An Apple Mail store the process may not
   read is refused with `full-disk-access-missing`.
 - **The sign-in site**: `https://claude.ai` (sign-in page `/login`, signed-in page `/new`).
-  `--sign-in-url <URL>` names another `https` origin, which becomes the only origin the window
-  loads and the only one a mailed link may be on. Loopback is refused there: a loopback mock is a
-  library-level `ClaudeSignInSite::hermetic`, which only tests construct. No test contacts
-  claude.ai.
+  It comes from the provider definition in the binary, and the CLI takes no other: `--sign-in-url`
+  is removed (☐ planned). It is the only origin the window loads and the only one a mailed link may
+  be on. A second real sign-in origin of a provider is added to that definition. Only a test names
+  another site, through the library-level `ClaudeSignInSite::hermetic`, with a loopback mock, a
+  synthetic mailbox and a synthetic account. No test contacts claude.ai. _Design choice, 2026-12-23._
 
 ### Window
 

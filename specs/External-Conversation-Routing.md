@@ -371,6 +371,14 @@ revocation only stops that specific user's outbound messages from
 routing as them, not the entire room. To unbind, an admin uses the
 workspace settings page or `ah manager rooms revoke <room-id>`.
 
+### Issue assignment and label triggers
+
+☐ Planned. An assignment of the bot to an issue, or its trigger label, starts
+work only when the person who made it is linked to an Agent Harbor account that may
+launch tasks in the bound workspace. A platform-role mapping alone is not enough. This is checked when the event is handled, not when the
+binding is made. The default policy of the RBAC mapping, under which every room
+member may use the agent, doesn't apply to these triggers. _Design choice, 2026-12-27._
+
 ### Group attention model
 
 Bots receive **all** messages in a group (privacy mode off; see the
@@ -825,7 +833,10 @@ resolved AH role is `"deny"` or below the role required by the
 attempted operation.
 
 Default policy: empty mappings table → "every room member can invoke
-the agent as the workspace's service account." Tenants opt into
+the agent as the workspace's service account." It doesn't cover issue
+assignments and label triggers
+([§ Issue assignment and label triggers](#issue-assignment-and-label-triggers)).
+Tenants opt into
 tighter policies by populating the table. The mappings are
 hot-reloadable (no bot restart) because the dispatcher reads them per
 message via a small TTL cache.

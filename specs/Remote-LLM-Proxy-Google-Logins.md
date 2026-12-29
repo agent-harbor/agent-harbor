@@ -459,7 +459,9 @@ agent's header and any `key=` query parameter.
 from the working directory up, and the home's); a variable there that the
 launch removed (`CODE_ASSIST_ENDPOINT`, say) would take its requests
 elsewhere. They would carry only the placeholder: the proxy presents the
-account only on its own hosts. Gemini CLI's telemetry (`play.googleapis.com`)
+account only on its own hosts. The launch's check of such settings is specified
+in [Remote-LLM-Proxy-Launch.md](Remote-LLM-Proxy-Launch.md#settings-that-would-take-the-session-off-the-proxy)
+(☐ planned). Gemini CLI's telemetry (`play.googleapis.com`)
 is not intercepted (Q8); it carries no credential of the proxy's.
 
 ## Verification

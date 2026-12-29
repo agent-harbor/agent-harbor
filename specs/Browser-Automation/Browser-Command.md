@@ -796,10 +796,16 @@ name="ah-view-ticket">`, sixty seconds, one socket, that notification
   process. No credential, an agent's session or SDK token, an invalid UI
   token, or the cookie on a cross-site request is refused (`403`) and
   audited (`ah_audit` event `person_answer_refused`), and the request stays
-  open. A multi-tenant deployment defines no person credential for handoffs,
-  so a handoff there is not raised: `requestHumanAttention` rejects at once
-  with `HANDOFF_UNAVAILABLE` instead of parking the script until
-  `HANDOFF_TIMEOUT`.
+  open. On a multi-tenant deployment, opening the view and answering the
+  handoff both need the person credential of
+  [APR-REQ6](../Interactive-Login-Requests.md) (☐ planned): a WebAuthn
+  assertion with user verification, bound to the handoff's request id, the
+  organization, the answering person, the view's generation, the
+  handoff's expiry and, for an answer, the answer itself. Without it both are refused. Each assertion is used once. Until a
+  deployment offers that credential, or when nobody who may answer has
+  registered a passkey, a handoff there is not raised: `requestHumanAttention`
+  rejects at once with `HANDOFF_UNAVAILABLE` instead of parking the script
+  until `HANDOFF_TIMEOUT`. _Design choice, 2026-12-23._
 
 What the person's answer is bound to: the view's URL is the handoff's
 secret. It goes to the script's host and to the person's delivery
@@ -1053,7 +1059,10 @@ whole value of an attribute of an element of the top-level document
 image is read by the host from the `<img>` or `<canvas>` the script names
 (`image_selector`; a script cannot pass an image), and one it cannot read
 (missing, not loaded, cross-origin) goes to the person
-(`image_not_on_page`). The probes run in an isolated world, so no page
+(`image_not_on_page`). The host sends the provider only the image of a
+challenge widget that it recognizes itself, read from that widget's own frame
+and origin, together with the site's host and no path (☐ planned). An image in
+any other element goes to the person (`challenge_not_recognized`). _Design choice, 2026-12-23._ The probes run in an isolated world, so no page
 script, the run's own `browser.evaluate` included, can replace the DOM
 methods they call; the DOM itself is shared, so they bind the request to
 what the page holds, not to who put it there. A token is bound to its site

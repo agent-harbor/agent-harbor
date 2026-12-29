@@ -1172,7 +1172,9 @@ before any side effect, naming the workflow commands that replace it.
 
 ### The server's own filesystem
 
-A hosted server never reads or writes its own filesystem for a tenant. A
+A hosted server never reads or writes its own filesystem for a tenant. The
+same rule holds for a self-hosted server in multi-tenant mode (☐ planned): its
+tenants are no more trusted by each other. A
 hosted session's workspace path, and a hosted task's, name a directory on the
 organization's executor and are never validated against the server. Reading
 them here once handed whatever the hosted server held at that path to the

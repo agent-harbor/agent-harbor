@@ -4852,17 +4852,20 @@ address-template = "agents+{slug}.{purpose}@example.com"
   the domain is a plain DNS name without placeholders. Templates are case-insensitive and
   normalised to lowercase. Anything else is refused when the template is parsed.
 
-Three further keys tune the server's provider-neutral inbound message API
+Six further keys (three of them ☐ planned) tune the server's provider-neutral inbound message API
 (`POST /api/v1/inbound-email/messages`, [Communication-Channels.md §"The inbound
 message API"](Communication-Channels.md#inbound-email-agent-mailboxes)). The server
 reads the whole section from its own TOML file (`ah-rest-server --config`) and refuses
 to start when a value is out of range:
 
-| Key                                         | Type    | Purpose                                                                                                                                                                              | Default           |
-| ------------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------- |
-| `inbound-email.max-message-bytes`           | integer | Largest raw message the API accepts; larger requests are answered `413`. 65536 to 104857600.                                                                                         | 26214400 (25 MiB) |
-| `inbound-email.signature-window-seconds`    | integer | How far a request's signature timestamp may be from the server clock, either way. 30 to 3600.                                                                                        | 300               |
-| `inbound-email.adapter-requests-per-minute` | integer | Front-door rate limit of one adapter key on the API (requests naming a configured, unrevoked key with a fresh timestamp); other requests keep the per-client-IP limit. 1 to 1000000. | 3000              |
+| Key                                         | Type    | Purpose                                                                                                                                 | Default           |
+| ------------------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------- | ----------------- |
+| `inbound-email.max-message-bytes`           | integer | Largest raw message the API accepts; larger requests are answered `413`. 65536 to 104857600.                                            | 26214400 (25 MiB) |
+| `inbound-email.signature-window-seconds`    | integer | How far a request's signature timestamp may be from the server clock, either way. 30 to 3600.                                           | 300               |
+| `inbound-email.adapter-requests-per-minute` | integer | Front-door rate limit of one configured, unrevoked adapter key. ☐ Planned: charged only after the signature has verified. 1 to 1000000. | 3000              |
+| `inbound-email.bad-signatures-per-minute`   | integer | ☐ Planned. Failed signatures allowed for one pair of key id and client address; past it the pair gets `429`. 1 to 1000000.              | 60                |
+| `inbound-email.max-unverified-reads`        | integer | ☐ Planned. Request bodies read at the same time before their signatures are checked. 1 to 1024.                                         | 32                |
+| `inbound-email.max-unverified-bytes`        | integer | ☐ Planned. Bytes that these bodies may hold together before their signatures are checked.                                               | 268435456         |
 
 A self-hosted deployment may also have the server poll a dedicated catch-all mailbox
 of its mail domain over IMAP ([Communication-Channels.md §"IMAP source"](Communication-Channels.md#inbound-email-agent-mailboxes);

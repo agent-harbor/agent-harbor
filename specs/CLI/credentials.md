@@ -2273,7 +2273,8 @@ DESCRIPTION
            link is wiped, never followed), and a check mail from another sender must not
            (Tier 2's probes). A `pending-verification` mailbox is then activated (record mode
            `verify`); an `active` one is re-verified without an activation and is not demoted
-           when a probe fails. Needs a terminal. --sender-profile (default `claude`),
+           when a probe fails (☐ planned: one that the Tier-2 gate activated returns to
+           pending). Needs a terminal. --sender-profile (default `claude`),
            --account-email (the check mail's recipient), --probe-timeout-seconds (60-900,
            default 600), --negative-window-seconds (30-1800, default 300). With --imap-read:
            the IMAP read channel's positive probe (the negative probe does not apply), which
@@ -2298,8 +2299,8 @@ DESCRIPTION
            the link in the same browser or enters the code on the requesting page, and confirms
            the signed-in page. A human check pauses for you (--step-up-timeout-seconds); Agent
            Harbor never solves one. --attempts (1-3, default 2) bounds the resends;
-           --window-seconds (60-900, default 300) each login's window. --sign-in-url names another
-           https origin. The session stays in the profile; its metadata records the authenticated
+           --window-seconds (60-900, default 300) each login's window. --sign-in-url is being removed
+           (☐ planned). The session stays in the profile; its metadata records the authenticated
            origin. Never prints the address, the link, the code or a cookie; --json prints the
            report (account, outcome, shape, nonce, senderDomain, attempts, stepUps, channel).
 ```

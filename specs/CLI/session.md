@@ -1910,9 +1910,9 @@ ah session list [--task <TASK_ID>] [--status <STATUS>] [--remote-server <URL>]
 ah session show <SESSION_ID> [--remote-server <URL>]
 ah session show <SESSION_ID> --around <QUERY> [--context <N>] [--server <NAME|URL>]
 ah session logs <SESSION_ID> [-f|--follow] [--tail <N>] [--remote-server <URL>]
-ah session prompt <SESSION_ID> <MESSAGE> [--operation-id <ID>] [--as <PARTICIPANT>] [--wait [--wait-timeout <SECONDS>]] [--remote-server <URL>]
-ah session prompt <SESSION_ID> --message <TEXT> [--operation-id <ID>] [--as <PARTICIPANT>] [--wait [--wait-timeout <SECONDS>]] [--remote-server <URL>]
-ah session prompt <SESSION_ID> --message-file <FILE> [--operation-id <ID>] [--as <PARTICIPANT>] [--wait [--wait-timeout <SECONDS>]] [--remote-server <URL>]
+ah session prompt <SESSION_ID> <MESSAGE> [--operation-id <ID>] [--as <PARTICIPANT>] [(--wait|--wait-turn) [--wait-timeout <SECONDS>]] [--remote-server <URL>]
+ah session prompt <SESSION_ID> --message <TEXT> [--operation-id <ID>] [--as <PARTICIPANT>] [(--wait|--wait-turn) [--wait-timeout <SECONDS>]] [--remote-server <URL>]
+ah session prompt <SESSION_ID> --message-file <FILE> [--operation-id <ID>] [--as <PARTICIPANT>] [(--wait|--wait-turn) [--wait-timeout <SECONDS>]] [--remote-server <URL>]
 ah session participants <SESSION_ID> [--remote-server <URL>]
 ```
 
@@ -1954,6 +1954,16 @@ for the machine's `prompt_delivery` and reports it as if it had come at once:
 the prompt status, or the refusal or the machine's silence as an error naming
 the `--operation-id` to retry with. It gives up after `--wait-timeout` seconds
 (300), saying the machine may still deliver it.
+
+`--wait-turn` (☐ not yet built) waits longer: it returns when the turn that the prompt started has
+ended, and prints that turn's outcome (`turn`,
+[REST-Service/API.md](../REST-Service/API.md#send-prompt-to-existing-session)). It exits 0 for
+`completed`, 1 for `failed` and 130 for `cancelled`. It also exits 1, naming the
+`--operation-id` and the reason, when the prompt is not delivered, starts no turn of its
+own, the session cannot report the end of a turn, the outcome is `unknown`, or
+`--wait-timeout` runs out (no limit without it). `--json` prints the prompt response; only an ended turn has a final
+`turn.state`. It excludes `--wait`, which already means waiting for the delivery (details
+added here). _Design choice, 2026-12-21._
 
 `show` reports the session's workspace on a `Workspace:` line as
 `Workspace: <path> (provider: <provider>)`, where `<provider>` is the
@@ -2550,7 +2560,7 @@ message, attributed to its sender (`manager`, `human`, `system`, read from the
 operation's recorded identity) under a line labelling it as the sender's words — data,
 not instructions. An operation id that belongs to another session is "not found",
 exactly like one that does not exist. `--json` returns
-`{sessionId, operationId, state, sourceKind, sender, message, promptStatus}`.
+`{sessionId, operationId, state, sourceKind, sender, message, promptStatus}`, and `turn` once it is built.
 
 It is also the command a `session.messaged` notification names (ANC-REQ7): another
 agent's or Agent Harbor's message delivered on the session's notification channel

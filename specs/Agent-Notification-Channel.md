@@ -1008,7 +1008,7 @@ command:
 }
 ```
 
-Three properties of that shape are load-bearing:
+Four properties of that shape are load-bearing:
 
 - **The artifact's name is validated, not trusted.** An issue's slug is chosen by
   the agent that filed it, so it is the one agent-influenced string in a
@@ -1020,10 +1020,21 @@ Three properties of that shape are load-bearing:
   attributes it correctly because it chose to go and read it. `ah agent issue
 show` says so on the line above the content, for the same reason
   `ah session report --detail` does.
-- **`correlation_id` is the artifact, never the occasion.** Two sessions
-  confirming the same issue, or one session confirming it on every pass, is one
+- **The record outlives the workspace that confirmed it.** Admission stores the
+  bytes it verified, with the confirming session, the repository and the git blob
+  id, in that session's record store, where its reports are kept too. `follow_up`
+  then names that session (`--session <id>` on the command above), and the command
+  reads that copy. So a supervisor that reads later, or from another checkout, gets
+  exactly the record that was confirmed. _Design choice, 2026-12-21._ ☐ Not yet
+  built: the example shows today's command, which looks the name up in the reader's
+  own repository.
+- **`correlation_id` is the confirming session and the artifact, never the
+  occasion** (☐ the session). One session confirming an issue on every pass is one
   line: the entry refreshes in place and keeps its id, so an attached reader is
-  told once. Keying by the occasion is how a 32-minute review once delivered
+  told once. Two sessions are two lines, because the same file name in two
+  repositories or branches can be two different records, and each line's `follow_up`
+  reads its own copy. The example shows today's identity, without the session.
+  _Design choice, 2026-12-21._ Keying by the occasion is how a 32-minute review once delivered
   seventeen `session.slow` lines for a single unchanged condition.
 - **A withdrawal is the same check read backwards.** `ah agent issue withdrawn`
   is admitted exactly when the substrate can no longer see the artifact — closing
@@ -1031,7 +1042,8 @@ show` says so on the line above the content, for the same reason
   ([Recording-Issues](../ah-lib/guides/Recording-Issues.md)) — and it retracts
   through the queue's ordinary mechanism, so a supervisor that already drained
   the confirmation and advanced its cursor is told by a new event carrying
-  `supersedes`. A session cannot retract a finding that is still recorded, which
+  `supersedes`. It retracts the line of the session it is made for, its own by
+  default (☐). A session cannot retract a finding that is still recorded, which
   would hide a live defect from the one reader that cannot poll for it.
 
 Whose queue it lands in is not a question this kind answers for itself: it is
@@ -1084,7 +1096,7 @@ remove. So a `milestones/*.org` file carrying a non-empty `:executive_summary:` 
 admissible artifact for `issue.confirmed`, with the two constraints that answer the
 spam objection directly:
 
-- the `correlation_id` is the **file**, so an agent that reports after every edit
+- the `correlation_id` is the session and the **file** (☐ the session), so an agent that reports after every edit
   costs its parent one line, refreshed in place at its original id. An attached reader
   is told once however constantly the field changes, which is exactly the property the
   earlier wording was protecting;
@@ -1563,6 +1575,25 @@ ah agent notifications [--session <id>] [--database <path>] [--since <event-id>]
   launcher that starts the monitor for the agent (the M9 bootstrap) names it
   explicitly. The session and database are resolved as a pair, exactly as for the
   notification hook (§ "Hook-mediated delivery").
+- **One route in every posture (☐ planned).** An agent's own monitor reads through
+  the session-scoped endpoint that its launch bound, else through the daemon's
+  session-queue route with the session's capability token, inside a sandbox or not.
+  That token opens only this session's queue, to read it and acknowledge delivery, and
+  nothing else. The daemon mints it per launch, keeps only its hash, and revokes it when
+  the session ends. It never appears on a command line, in the bootstrap command, the
+  allow rule, hook bindings or a log, and reaches the monitor through its environment or
+  a file only the session's user can read.
+  It never opens a database that it located itself. `--database` reads a named
+  daemon database directly and is for an operator or supervisor outside the session.
+  `ah agent start` gives every launch the session listener and the token that this
+  route needs; while the daemon restarts, the monitor retries and resumes after the last event it
+  delivered; when no daemon serves the route within a bounded time, it says so and
+  exits with an error, and never falls back to the database. A launch without a daemon
+  says at its start that notifications are off. The notification hook's fallback follows the same rule, but a
+  hook without a route delivers nothing and never fails the tool call. The
+  bootstrap's command, its allow rule and the hook bindings then stop naming a
+  database.
+  _Design choice, 2026-12-23._
 - `--since` replays from a known event id, so a reader that restarts does not
   miss the gap. Events carry monotonic ids per session for exactly this. Without
   it, a reader starts at the beginning of the queue, except a session's **own**
@@ -3037,7 +3068,8 @@ rather than delivering it twice.
 nothing was drained. A refusal, a failed exchange, or no answer within 10
 seconds delivers nothing in that run and is logged, so a tool call is never
 stalled on a wedged endpoint and an endpoint fault is never masked by a second
-route. Outside an agent's sandbox the fallback is the database. Inside one
+route. Outside an agent's sandbox the fallback is the database (☐ planned: the
+session-queue route there too). Inside one
 (`AH_AGENT_SANDBOX=1`) the hook never opens the database, which may be
 encrypted under a key a sandbox never holds: its fallback is the daemon's
 session-queue route, `POST /api/v1/session-queue/native-hook` on the daemon's
@@ -3155,7 +3187,8 @@ write transaction) and withdrawal on the trusted side:
   nested `ah agent start` sets it on the agent the same way;
 - the monitor uses it only when it is the session's own and the endpoint is
   scoped to exactly that session, and falls back only when the endpoint is
-  unreachable: to the database outside an agent's sandbox, and inside one to
+  unreachable: to the database outside an agent's sandbox (☐ planned: to the
+  route below there too), and inside one to
   the daemon's session-queue route (`POST /api/v1/session-queue/monitor`, the
   same requests and answers, scoped by the session's capability token), never
   to the database (Encrypted-Chat-History-Database.md § "Who loads the daemon

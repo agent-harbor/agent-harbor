@@ -2283,7 +2283,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 *** Spec Changes
     - =specs/CLI/review.md= (`--shared-context-fork` in `COMMON REVIEW OPTIONS` and `ah review milestone`)
     - =specs/Manager-Agent.md= (`FM-REQ9`, `FM-REQ10`, `FM-REQ26`, `FM-REQ27`, `FM-REQ28`)
-    - =specs/External-Conversation-Routing.md= (`§Zero-Ceremony @ah PR & Issue Bot`, `§ah connect`)
+    - =specs/External-Conversation-Routing.md= (`§Issue assignment and label triggers`; `§Zero-Ceremony @ah PR & Issue Bot` and `§ah connect` are still to be written)
 
 *** Deliverables
     - [ ] Implement `--shared-context-fork` (`FM-REQ9`) end-to-end across CLI, SDK, and review loops:

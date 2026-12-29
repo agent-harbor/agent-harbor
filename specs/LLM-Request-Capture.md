@@ -757,7 +757,9 @@ decide _whether the request may leave the boundary_. Before **every** upstream
 connect and before routing to any custom backend, the proxy performs a mandatory
 **egress-authorization** step against the residency policy engine. The
 "forward original by default" fallthrough above is subordinate to this gate:
-an unknown endpoint is forwarded only if egress authorization allows it.
+an unknown endpoint is forwarded only if egress authorization allows it, and on a
+budget-capped or `third_party_no_store` grant it is refused (☐ planned)
+([Preflight token-budget gate](#preflight-token-budget-gate-and-exactly-once-egress-accounting)).
 
 ```text
 for each outbound provider request (inference OR non-inference OR unknown):
@@ -914,6 +916,15 @@ Persisting the provider request id, client idempotency key, and retry lineage on
 crash-recovery. For a `third_party_no_store` grant the preflight reservation is
 mandatory and fail-closed: a request that cannot be reserved against the ledger is
 blocked, not forwarded on optimism.
+
+**Unclassified endpoints (☐ planned).** On a budget-capped or `third_party_no_store` grant, a
+request to an endpoint that the provider profile classifies neither as inference nor as
+non-billable is refused with `budget_unclassified_endpoint` before any bytes egress. The egress
+gate alone doesn't cover it, because permission to leave the boundary is no budget reservation.
+Other grants forward such a request under the egress gate, and it is counted. The refusal
+ships only together with each provider profile's list of non-billable endpoints. A grant on a
+profile without that list refuses every request that isn't inference. An endpoint is classified
+only by exact method and normalized path, never by prefix. _Design choice, 2026-12-23._
 
 ## Outbound Secret Shielding
 
@@ -1314,7 +1325,8 @@ The first production integration is in place:
   plus the provider bootstrap endpoints required to reach inference, to
   `backend`. Only inference exchanges become `LlmApiCall` records; unrelated
   and unknown endpoints on configured provider hosts continue to the original
-  upstream.
+  upstream, except where a grant refuses (☐ planned) an unclassified endpoint
+  ([Preflight token-budget gate](#preflight-token-budget-gate-and-exactly-once-egress-accounting)).
 - The MITM emits expected tool-use, tool-result, and `LlmApiCall`
   notifications over the same notification socket protocol used by the
   explicit proxy path.

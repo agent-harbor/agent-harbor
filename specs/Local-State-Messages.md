@@ -113,7 +113,8 @@ Printed on stderr by a dev build when the release channel's default location
 of a store holds a database and the build is not under an explicit override
 (`AH_HOME`, `AH_DAEMON_DB_PATH`) or in a test process. A build from a
 workspace prints it once, when it creates its own store. A packaged dev build
-(its checkout id comes from a flake revision, as for the default Nix output)
+(it is a Nix build that was started for no worktree; ☐ until the id is resolved
+at start, every Nix build, whose id comes from a flake revision)
 prints it on every command, and `ah health` reports `warn` for it, because a
 packaged build beside release state is usually a host that should have been
 given `ah-release`
