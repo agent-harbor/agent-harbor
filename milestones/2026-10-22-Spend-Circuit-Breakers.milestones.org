@@ -2168,3 +2168,85 @@
     - [X] Operator question q-20261224T135008-815697 (M12-a): how a proxy learns the total it is checked against. Settled by the operator's decision of 2026-12-27 (q-20261226T101027-c36406): the proxy keeps a budget from the server's last answer.
     - [ ] Decide which configured roles count as the operator for raising the organization's own windows (Spec Changes, pending entry).
     - [ ] The code follow-up: make the dispatch path, the proxy gate and task creation cost nothing when no cap applies (one no-cap check at the front of the dispatch path; see the Deliverables), with the tests above.
+
+** M16: Caps have files of their own
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M11 M12
+   :END:
+
+   Added 2026-12-29 on the operator's decision of 2026-12-27
+   (q-20261226T094137-54a4ce): "We can put spending caps in a separate
+   configuration file perhaps. If such a file doesn't exist, we operate without
+   caps. If it is broken, we fail closed". Spec:
+   =specs/Spend-Circuit-Breakers.md= § "Caps have a file of their own". The
+   caps and their top-ups are two pieces of one release: this milestone closes
+   with both.
+
+*** Deliverables
+    - [ ] The reader: a level's =spend.toml= is absent, read, or broken; a broken one is named by its key or line, never by a value or a path (items 1 to 4).
+    - [ ] The ledger's scopes =server=, =user= and =repository=, and the level of the cap in every stored key that the caps create, so that the top-ups need no second migration of the same rows (items 1 and 12).
+    - [ ] The caps: each level's caps are weighed against that level's spend, none merged with another's; a department's or role's cap in a server's own file counts for each organization by itself (items 1 and 11).
+    - [ ] A broken file, and a cap left in a settings file, hold the work of that level alone, and the message names =spend.toml= (items 5, 7 and 10).
+    - [ ] The top-ups of a file's cap: an approval raises one level's cap for its window, by a person with authority over that level (item 12).
+    - [ ] A file that disappears (item 8); the sandbox keeps agents from writing a spend file (item 9); =ah config --explain spend= shows each level.
+    - [ ] The upgrade copies the role budgets of the =org= settings and leaves the old rows; the release notes say how to move a cap and how to go back (item 10).
+
+*** Verification
+    - test_name: test_each_levels_spend_file_is_weighed_by_itself
+      description: The system file caps the server at $10 a day and the user file at $50; the organization's settings cap it at $5. Work is refused at $5 by the organization's cap; with that cap removed, at $10 by the server's. The refusal names the level.
+      status: pending
+      file: crates/ah-rest-server/tests/sdk_budget.rs
+      vacuity_guard: Asserts the ledger's rows of each level before each refusal, and that a dispatch below every cap is admitted.
+      negative_control: Without any spend file and any stored cap, the same spend refuses nothing.
+      falsifying_mutation: Merging the levels into the smallest cap keeps the first refusal but names the wrong level in the second, and fails.
+      allowed_mocks: None. Real server, files and SQLite ledger.
+
+    - test_name: test_a_department_cap_in_the_servers_file_counts_per_organization
+      description: Two organizations each have a team =docs=; the system file caps the department =docs= at $100 a day. One organization's =docs= uses up its $100 and is refused; the other's is admitted.
+      status: pending
+      file: crates/ah-rest-server/tests/sdk_budget.rs
+      vacuity_guard: Asserts both teams' recorded spend, and that the first is at its cap.
+      negative_control: The server's own cap, once reached by both together, refuses both.
+      falsifying_mutation: Summing the slug over all organizations refuses the second team and fails.
+      allowed_mocks: None. Real server, files and SQLite ledger.
+
+    - test_name: test_a_broken_spend_file_holds_only_its_own_level
+      description: A repository's broken file refuses new sub-sessions in that repository with =503 spend_policy_unreadable= and holds a new task's first agent; work in another repository goes on. The repaired file counts at the next decision.
+      status: pending
+      file: crates/ah-rest-server/tests/sdk_budget.rs
+      vacuity_guard: Asserts that the task exists and its session is =queued= while the file is broken.
+      negative_control: A missing file holds nothing.
+      falsifying_mutation: Reading a broken file as an absent one admits the sub-session and fails.
+      allowed_mocks: None. Real server, files and SQLite ledger.
+
+    - test_name: test_role_budgets_hold_on_an_old_and_a_new_server_of_one_database
+      description: A server of the release before and a new one share a database whose =org= settings hold a role budget. The upgrade copies it. Once the budget is used up, both servers refuse the role's next dispatch, and the new one reports no cap in the old place.
+      status: pending
+      file: crates/ah-rest-server/tests/spend_admission_across_servers.rs
+      vacuity_guard: Asserts that the old rows are still there and that both servers admitted the role before the budget was used up.
+      negative_control: A role without a budget is admitted by both.
+      falsifying_mutation: Moving the rows instead of copying them lets the old server admit the role and fails.
+      allowed_mocks: The old server is the reader of the release before over the same database; everything else is real.
+
+    - test_name: test_a_top_up_raises_one_levels_cap_only
+      description: The system file's and the organization's daily cap have both tripped. The refusal names both. An approval for the organization's cap leaves the work refused by the server's; an approval by the owner of a single-user server for the server's cap lets it go on, and the file is unchanged.
+      status: pending
+      file: crates/ah-rest-server/tests/sdk_budget.rs
+      vacuity_guard: Asserts the level stored with each approval.
+      negative_control: On a multi-tenant server an approval for the system file's cap is refused and the refusal names the file.
+      falsifying_mutation: Adding a top-up to every level of the window admits the work after the first approval and fails.
+      allowed_mocks: None. Real server, files and SQLite ledger.
+
+*** Implementation Details
+    (Populated when milestone work begins.)
+
+*** Key Source Files
+    - =crates/config-core/src/spend_file.rs= — the reader
+    - =crates/ah-domain-types/src/spend.rs= — =SpendScopeKind=
+    - =crates/ah-local-db/src/spend_ledger.rs= — the scopes, the level in the stored keys
+    - =crates/ah-rest-server/src/spend_dispatch.rs= — =scope_caps=
+    - =crates/ah-rest-server/src/budget_approval.rs= — the top-ups
+
+*** Outstanding Tasks
+    - [ ] Before the release that brings the spend files (item 10): every server of ours is checked for a cap left in a =config.toml= or in the database, and the cap is written into its =spend.toml=. The old key is removed in the switch to that release.

@@ -19,7 +19,7 @@ last_updated: 2026-10-22
 > approval); ◐ M6
 > (the Workspace-Template breaker at dispatch, §"Workspace-Template Circuit
 > Breaker"; branch promotion waits on Enabled Practices EP9); ◐ M7 (the trip's escalation page and its escalation down the chain, item 10 of that section, and the
-> approval of the trip's window through the REST route and the CLI, item 11; the WebUI card waits on the currency rule and the WebUI approval path, the refusal of a capped workspace no one can be paged for waits on Workspace Templates, and the round H1 and round I Spec Changes await approval); ◐ M8 (the ledger's spend on the org chart, item 12 of that section; the per-person spend and the dollar figures in the WebUI wait on decisions, and its Spec Changes await approval); ◐ M10 (the task's own ceiling as a turn-gate scope, Boundary 1 item 1; how a raised ceiling resumes the paused session waits on a decision, installing the gate in the proxy that serves a session is an open issue, and its Spec Changes await approval); M11 (the ledger's workspace scope) is planned, its specification approved; M12 (the session's gate in its proxy) is planned, its specification awaiting approval. M15 (Shared Principle 21: one ledger, upfront refusal and the no-budget path) is planned; its specification is approved (2026-12-26 by operator, q-20261226T070351-1acd31) except the points listed apart in its Spec Changes. Milestones M0–M15 in
+> approval of the trip's window through the REST route and the CLI, item 11; the WebUI card waits on the currency rule and the WebUI approval path, the refusal of a capped workspace no one can be paged for waits on Workspace Templates, and the round H1 and round I Spec Changes await approval); ◐ M8 (the ledger's spend on the org chart, item 12 of that section; the per-person spend and the dollar figures in the WebUI wait on decisions, and its Spec Changes await approval); ◐ M10 (the task's own ceiling as a turn-gate scope, Boundary 1 item 1; how a raised ceiling resumes the paused session waits on a decision, installing the gate in the proxy that serves a session is an open issue, and its Spec Changes await approval); M11 (the ledger's workspace scope) is planned, its specification approved; M12 (the session's gate in its proxy) is planned, its specification awaiting approval. M15 (Shared Principle 21: one ledger, upfront refusal and the no-budget path) is planned; its specification is approved (2026-12-26 by operator, q-20261226T070351-1acd31) except the points listed apart in its Spec Changes. M16 (caps in files of their own) is planned. Milestones M0–M16 in
 > [2026-10-22-Spend-Circuit-Breakers.milestones.org](../milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org).
 
 ## Overview
@@ -660,18 +660,18 @@ _approval: pending_ for the rest:
    changes how they count does the same: `hard_limit_percent`,
    `subscription_accounting`, `unpriced_model_policy` or a pin of a spend key.
    Any other spend key there is reported and ignored. A `config.toml` that does
-   not parse cannot be searched for caps; its report says so. All this holds
-   from the release after the one that brings the spend files (item 10).
+   not parse cannot be searched for caps; its report says so. One that parses is
+   searched, also when it has another mistake.
 8. **A file that disappears.** Deleting the file is a way to remove the caps, so
    it is allowed. The server stores each level's last valid caps. When the file
    is gone at two looks 30 seconds apart, those caps end, and one inbox item
    says which level lost its caps and when. Until the second look the last valid
    caps hold, so an editor that replaces the file causes neither a gap nor an
-   item. The item appears once for each disappearance, also when the server was
-   not running then. It goes to the server's owner, for a repository's file to
-   the repository's organization. On a multi-tenant server the other files
-   belong to whoever runs it, who has no inbox there, and the server's log says
-   it instead.
+   item. The server records the end of the caps. The item appears once for each
+   disappearance, also when the server was not running then. It goes to the
+   server's owner, for a repository's file to the repository's organization. On a
+   multi-tenant server the other files belong to whoever runs it, who has no
+   inbox there, and the server's log says it instead.
 9. **No sandboxed agent can write it.** The sandbox makes the system, managed and
    user spend files read-only for the agent, and a missing one cannot be created.
    A repository's file counts only as it stands on the default branch, so what an
@@ -682,28 +682,54 @@ _approval: pending_ for the rest:
    without a sandbox, the caps belong in the system file, writable by the
    administrator only, or in the organization's settings.
 
-10. **An upgrade stops no work by itself.** It takes two releases, because a
-    settings file can be generated and read-only, and then nobody can repair it
-    on the spot.
-    - The first release reads the spend files and adds their caps as ceilings of
-      their own. The caps in the old place and those in the database are still
-      merged as before (§ "Layered Precedence", item 2). Where the merge lets a
-      local value raise a database cap, the reports below name that cap, because
-      it binds by itself from the next release on. The server's log, one inbox
-      item and `ah config --explain spend` name each old key, its file and the
-      place it moves to. The upgrade moves the role budgets in the database's
-      `org` settings to the organization's spend settings. `"both"` keeps its
-      meaning, the window cap included; the next release's upgrade turns a
-      stored one into `"api_equivalent"`. A stored `"quota_only"` keeps its
-      meaning and is named in the same reports, because replacing it by either
-      unit would hold subscription work to caps it is not held to today; saving
-      it anew is refused. A `subscription_window_max_percent` that does not
-      count today, because its mode is `"api_equivalent"`, is named as well and
-      counts from the next release on.
-    - The next release refuses, as item 7 and § "Which level decides, and the
-      unit of a cap on subscription work", item 7 say. A server that never ran
-      the first release behaves like it, reports included, until its next
-      upgrade.
+10. **No transition.** The release that brings the spend files applies items 1
+    to 9 at once. A server whose `config.toml` still holds a cap takes no new
+    work of that file's scope after the upgrade, until the cap is moved; the
+    refusal, the server's log, one inbox item and `ah config --explain spend`
+    name `spend.toml`, each old key and the place it moves to. The release notes
+    say so first. Work that already runs goes on.
+    - **Moving a cap in time.** Before the upgrade the cap is written into
+      `spend.toml` and the old key stays, because the release before does not
+      know `spend.toml`. The old key is removed together with the upgrade, in the
+      same switch.
+    - **Role budgets in the database.** The upgrade copies the role budgets of
+      the `org` settings into the organization's spend settings and leaves the
+      old rows, because a server of the release before may share the database and
+      reads them. The new release ignores the old rows, and they are no cap in
+      the old place (item 7). A later release removes them.
+    - **Going back.** The old rows keep the role budgets in force for the release
+      before. For the files the release notes say: put the caps back into
+      `config.toml` before going back.
+    - `"both"` and `"quota_only"` keep their meaning until the release that
+      brings the two units (§ "Which level decides, and the unit of a cap on
+      subscription work", item 7).
+
+11. **Departments and roles on a server with several organizations.** A cap for a
+    department or a role in a system, managed or user file counts for each
+    organization by itself, because a slug names a team only inside its
+    organization. Whoever wants one total for the server sets the server's own
+    cap.
+    _Approved 2026-12-29 by policy (routine Design, under the operator's ruling
+    of 2026-12-21)._
+12. **A top-up of a file's cap.** An approval can raise a cap that stands in a
+    file, for the current window, as it raises any other cap (§ "Resuming via
+    CLI, REST, and WebUI"). It is a row in the database that names the level, it
+    never changes the file, and it ends with its window.
+    - It raises that level's cap alone. An approval by an organization never
+      raises a server's cap. When the caps of two levels have tripped, the
+      refusal and the inbox card name both, and work goes on once both are free.
+    - It needs a person with authority over that level. On a single-user server
+      that is its owner, for every file. On a multi-tenant server it is the
+      holders of `spend.approve` in a repository's organization, for that
+      repository's file. For the system, managed and user files nobody can
+      approve one through Agent Harbor there: the refusal names the file, and
+      whoever runs the server edits it.
+    - What an agent or the Manager may approve does not change.
+    - Rows from before keep the level they were given for. A row whose level
+      cannot be told counts for none, and the release notes say so.
+
+    _Approved 2026-12-29 by policy (routine Design, under the operator's ruling
+    of 2026-12-21)._
 
 ### The proxy keeps a budget
 
@@ -929,13 +955,11 @@ _approval: pending_ for the rest:
    `subscription_window_max_percent`, not in dollars.
 7. **`quota_only` and `both` end.** The two units replace `"quota_only"`, and
    `subscription_window_max_percent` applies whenever it is set, under both
-   units, which is what `"both"` was for (from the second release on, where it
-   does not count today). From the second release on, `"both"` is read as
+   units, which is what `"both"` was for. `"both"` is read as
    `"api_equivalent"`. `"quota_only"` is refused when it is saved; one that is
    already stored, or in a spend file, makes that level's settings broken, with
-   a message that names the two units, from the second release on (§ "Caps have
-   a file of their own", item 10). Until this is built, both keep their present
-   meaning (§ "Precision and Accounting Rules", item 3).
+   a message that names the two units. Until this is built, both keep their
+   present meaning (§ "Precision and Accounting Rules", item 3).
 8. **How far "the organization decides" goes.** It covers
    `subscription_accounting` and `unpriced_model_policy`: a pin of the
    organization, or else of the team, replaces the managed file's mode, for the
