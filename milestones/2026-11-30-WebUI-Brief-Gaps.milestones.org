@@ -7,14 +7,14 @@
   :PROPERTIES:
   :next_steps: Nothing is started. Each milestone brings WebUI or CLI code in line with a design brief or spec section; take them in any order, each beginning with its failing test.
   :last_updated: 2026-12-29
-  :executive_summary: Planned: gaps between the WebUI design briefs or the cloud-coding notes and the code (WBG-M1 to WBG-M16).
+  :executive_summary: Planned: gaps between the WebUI design briefs or the cloud-coding notes and the code (WBG-M1 to WBG-M17).
   :current_milestone: WBG-M1
   :END:
 
 * Introduction
   :PROPERTIES:
   :initiative_goals: Make the code meet what the WebUI design briefs and their behaviour specs state, where a spec review found the two apart.
-  :related_specs: [[file:../specs/ArenaMode.md][ArenaMode.md]], [[file:../specs/Design-System/WebUI/activity-feed-gui.md][activity-feed-gui.md]], [[file:../specs/Design-System/WebUI/portal-and-admin.md][portal-and-admin.md]], [[file:../specs/Design-System/WebUI/feedback.md][feedback.md]], [[file:../specs/Design-System/WebUI/modals-and-popups.md][modals-and-popups.md]]
+  :related_specs: [[file:../specs/ArenaMode.md][ArenaMode.md]], [[file:../specs/Design-System/WebUI/activity-feed-gui.md][activity-feed-gui.md]], [[file:../specs/Design-System/WebUI/portal-and-admin.md][portal-and-admin.md]], [[file:../specs/Design-System/WebUI/feedback.md][feedback.md]], [[file:../specs/Design-System/WebUI/right-sidebar.md][right-sidebar.md]], [[file:../specs/Design-System/WebUI/modals-and-popups.md][modals-and-popups.md]]
   :END:
   Each milestone names the spec section that defines the behaviour; the
   milestone says only what is built and how it is verified. WebUI tests use
@@ -414,3 +414,25 @@
 
 *** Outstanding Tasks
     - [ ] Write the test above first, with =test.fails=; it fails on today's feed, which has no search.
+
+** WBG-M17: Approve during an inline edit approves the edited text
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =AreqCard= saves an unsaved edit before it approves, and approves with the saved card as the expected value; a save that fails or conflicts approves nothing and shows the failure on the card; Reject while editing discards the edit ([[file:../specs/Design-System/WebUI/right-sidebar.md][right-sidebar.md]] RSB-16, RSB-17).
+
+*** Verification
+    - test_name: approve_during_an_edit_approves_the_edited_text
+      file: webui/app/src/components/changes-sidebar/__tests__/AreqCard.test.tsx
+      description: A proposed REQ with its title in the editor holding an unsaved edit; Approve rewords the REQ with the edit, then approves it, and the approval's expected value is the saved card. A reword that fails, and one that conflicts, each send no approval, leave the REQ proposed and show the failure. Reject during an edit sends no reword and rejects the saved card. Control: Approve with no edit approves the card as it is, with no reword.
+      status: pending
+
+*** Key Source Files
+    - webui/app/src/components/changes-sidebar/AreqCard.tsx - Approve and Reject drop the unsaved edit today.
+    - webui/app/src/components/changes-sidebar/__tests__/AreqCard.test.tsx - "does not save when focus moves to Approve, and the click approves" asserts that the click approves without saving; its click half changes with this milestone (focus moving to Approve still does not save).
+
+*** Outstanding Tasks
+    - [ ] Write the test above first, with =test.fails=; it fails on today's card, which approves the saved text.
