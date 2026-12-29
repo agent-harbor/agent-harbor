@@ -393,7 +393,13 @@ persisted contract when the launch stopped before its task existed. Changed
 configuration defaults do not apply to a retry; a key reused for a different
 request is `409`. A key is the launching principal's in its team: a key
 already used by another team or principal is `409` too, and the answer names
-neither that launch nor its contract.
+neither that launch nor its contract. The server keeps a key for at least
+7 days after it admitted the launch. A client must not rely on a longer time:
+once a server has dropped a key, the same request under it is a new launch.
+A key the server made for a launch of its own (a schedule's run, a conversation
+dispatch, a supervised launch) is kept for as long as the server may still
+repeat that launch.
+_Design choice, 2026-12-27._
 
 **Dispatch.** When the executor launches a session it reads the session's
 contract (its own, or its task's — through the store's cache binding while
