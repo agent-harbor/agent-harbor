@@ -491,7 +491,7 @@ pub(crate) fn refuse_pinned_write(
     Ok(())
 }
 
-/// Refuse writing a daemon-wide key into a scope its declaration does not
+/// Refuse writing a key into a scope its declaration does not
 /// admit (`ah_config_types::key_scopes`; `specs/Configuration.md` §
 /// "Enforcement at load", "Writes"): the loader would remove the value, so
 /// reporting success would be reporting a value nothing reads. A write of a
@@ -507,6 +507,14 @@ pub(crate) fn refuse_scope_write(key: &str, target: config_core::Scope) -> Resul
     } else {
         Some(entry)
     };
+    if let Some(entry) = refused.filter(|entry| entry.not_from_workspace_or_repository) {
+        anyhow::bail!(
+            "Cannot set '{key}' in {} scope: {} is not read from a workspace or repository \
+             layer, so this scope's value would be ignored; use --scope user",
+            format_scope(target),
+            entry.prefix,
+        );
+    }
     if let Some(entry) = refused {
         anyhow::bail!(
             "Cannot set '{key}' in {} scope: {} is {} scope, read by the daemon from the \
@@ -1193,7 +1201,7 @@ fn refused_line(refusal: &config_core::provenance::ScopeRefusal) -> String {
     format!(
         "refused: {} requested {} — {}",
         refusal.layer_label(),
-        refusal.value,
+        ah_config_types::branch::visible(&refusal.value.to_string()),
         refusal.reason()
     )
 }
@@ -1586,6 +1594,45 @@ fn render_explain_security(
                     let _ = writeln!(out, "  consent: unknown (consent store unavailable)");
                 }
             }
+        }
+        let _ = writeln!(out);
+    }
+
+    // The `sudo` values and pins that were ignored. The keys have no row above: the
+    // floor has no rule for them, and the loader removed the values.
+    let refused_pins = || {
+        prov.refused_pins.iter().filter(|pin| {
+            pin.reason == config_core::provenance::PinRefusal::OutOfScope
+                && ah_config_types::key_scopes::entry_for(&pin.key).not_from_workspace_or_repository
+        })
+    };
+    let ignored: std::collections::BTreeSet<&str> = prov
+        .scope_refusals
+        .iter()
+        .filter(|refusal| refusal.not_from_workspace_or_repository)
+        .map(|refusal| refusal.key.as_str())
+        .chain(refused_pins().map(|pin| pin.key.as_str()))
+        .collect();
+    for key in ignored {
+        let _ = writeln!(out, "{}:", visible(key));
+        let _ = writeln!(out, "  key scope: {}", key_scope_description(key));
+        for refusal in prov.scope_refusals.iter().filter(|refusal| refusal.key == key) {
+            let _ = writeln!(out, "  {}", refused_line(refusal));
+        }
+        for pin in refused_pins().filter(|pin| pin.key == key) {
+            let _ = writeln!(
+                out,
+                "  pin refused: {}'s pin was not applied: {}",
+                format_scope(pin.scope),
+                pin.reason.describe()
+            );
+        }
+        // A profile's value is not in the merged document: its layers merge by the
+        // profile's own rules (`ah execution-profile preview` shows it).
+        if !key.starts_with(ah_config_types::execution_profiles::PROFILES_KEY) {
+            let effective = get_nested_json(json, key)
+                .map_or_else(|| "(unset)".to_string(), serde_json::Value::to_string);
+            let _ = writeln!(out, "  effective value: {effective}");
         }
         let _ = writeln!(out);
     }
@@ -3382,6 +3429,150 @@ mod key_scope_tests {
         );
     }
 
+    /// `ah config set` writes no `[sudo]` or `[sandbox.sudo]` into a repository's
+    /// file, nor a table that holds one; the user's file takes it.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn config_set_refuses_sudo_into_a_repository_scope() {
+        crate::unit_test_log::logged("config_set_refuses_sudo_into_a_repository_scope", |log| {
+            let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let paths = paths::Paths {
+                system: temp.path().join("system.toml"),
+                user: temp.path().join("user.toml"),
+                repo: Some(temp.path().join("repo.toml")),
+                repo_user: Some(temp.path().join("repo-user.toml")),
+                cli_config: None,
+            };
+            for (scope, target) in [
+                ("repo", config_core::Scope::Repo),
+                ("repo-user", config_core::Scope::RepoUser),
+            ] {
+                for key in [
+                    "sudo.run-as",
+                    "sandbox.sudo.run-as",
+                    "execution-profiles.p.sudo.run-as",
+                ] {
+                    let error = set_config_value_at(&paths, key, "made-up-account", scope)
+                        .err()
+                        .map(|e| format!("{e:#}"));
+                    log.line(format!("{scope}, {key}: {error:?}"));
+                    log.ensure(
+                        error.as_deref().is_some_and(|e| {
+                            e.contains(key)
+                                && e.contains("workspace or repository")
+                                && e.contains("--scope user")
+                                && !e.contains("made-up")
+                        }),
+                        format!("the write of {key} into {scope} is refused with the reason"),
+                    )?;
+                }
+                log.ensure(
+                    refuse_scope_write("sandbox", target).is_err()
+                        && refuse_scope_write("sandbox.containers", target).is_ok(),
+                    format!("{scope}: the table is refused, another key in it is not"),
+                )?;
+            }
+            log.ensure(
+                paths.repo.iter().chain(&paths.repo_user).all(|path| !path.exists()),
+                "no repository file was written",
+            )?;
+            for key in ["sudo.run-as", "sandbox.sudo.run-as"] {
+                set_config_value_at(&paths, key, "made-up-account", "user")
+                    .map_err(|e| format!("the user scope takes {key}: {e:#}"))?;
+            }
+            Ok(())
+        });
+    }
+
+    /// `ah config --explain-security` shows each ignored `sudo` value and pin once,
+    /// with its layer and the value that counts, and no entry without one. `ah
+    /// config --explain` shows a value's characters as escapes.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn explain_security_shows_an_ignored_sudo_value() {
+        crate::unit_test_log::logged("explain_security_shows_an_ignored_sudo_value", |log| {
+            let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let write = |name: &str, text: &str| -> std::result::Result<_, String> {
+                let path = temp.path().join(name);
+                std::fs::write(&path, text).map_err(|e| e.to_string())?;
+                Ok(path)
+            };
+            let mut paths = paths::Paths {
+                system: temp.path().join("system.toml"),
+                user: write("user.toml", "[sudo]\nrun-as = \"users-account\"\n")?,
+                repo: None,
+                repo_user: None,
+                cli_config: None,
+            };
+            let report = |paths: &paths::Paths| -> std::result::Result<String, String> {
+                let resolved = config_core::load_all(paths, None).map_err(|e| format!("{e:#}"))?;
+                let report = render_explain_security(
+                    &resolved.json,
+                    &resolved.provenance,
+                    &resolved.conflicts,
+                    &std::collections::HashMap::new(),
+                    SessionPolicy::UNRESTRICTED,
+                    &resolved.layer_errors,
+                    None,
+                );
+                Ok(report)
+            };
+            let without = report(&paths)?;
+            log.line(&without);
+            log.ensure(
+                !without.lines().any(|line| line.contains("sudo") && line.ends_with(':')),
+                "nothing was ignored, so the report has no entry",
+            )?;
+
+            let sudo = "[sudo]\nrun-as = \"other-account\"\n[sandbox.sudo]\nallow-dynamic = true\n";
+            let pinned = format!(
+                "enforced = [\"sudo\", \"execution-profiles\"]\n{sudo}\
+                 [execution-profiles.p.sudo]\nrun-as = \"x\\u202Ey\"\n"
+            );
+            paths.repo = Some(write("repo.toml", &pinned)?);
+            paths.repo_user = Some(write("repo-user.toml", sudo)?);
+            let report = report(&paths)?;
+            log.line(&report);
+            let entry = block(&report, "sudo.run-as");
+            for line in [
+                "  key scope: task (resolved for each task; not from a workspace or repository layer)",
+                "  refused: repo (untrusted) requested \"other-account\"",
+                "  refused: repo-user (untrusted) requested \"other-account\"",
+                "  effective value: \"users-account\"",
+            ] {
+                log.ensure(entry.contains(line), format!("the entry has {line:?}"))?;
+            }
+            let entry = block(&report, "sandbox.sudo.allow-dynamic");
+            log.ensure(
+                entry.contains("  effective value: (unset)"),
+                "a key that no other layer sets is unset",
+            )?;
+            log.ensure(
+                report.matches("\nsudo.run-as:\n").count() == 1,
+                "a key that two layers set has one entry",
+            )?;
+            for key in ["sudo", "execution-profiles.*.sudo"] {
+                log.ensure(
+                    block(&report, key).contains("  pin refused: repo's pin was not applied: "),
+                    format!("the refused pin on {key} is shown"),
+                )?;
+            }
+            let entry = block(&report, "execution-profiles.p.sudo.run-as");
+            log.ensure(
+                entry.contains("  refused: repo (untrusted) requested ")
+                    && !entry.contains("effective value"),
+                "a profile's value is shown, without an effective one",
+            )?;
+            let resolved = config_core::load_all(&paths, None).map_err(|e| format!("{e:#}"))?;
+            let explained = render_explain("execution-profiles.p.sudo.run-as", &resolved);
+            log.line(&explained);
+            log.ensure(
+                explained.contains("requested \"x\\u202ey\"") && !explained.contains('\u{202e}'),
+                "the value's character is shown as an escape",
+            )
+        });
+    }
+
     /// One value of each daemon-wide key for the user's file and another for
     /// the workspace and repository files.
     const SAMPLES: &[(&str, &str, &str)] = &[
@@ -3422,6 +3613,17 @@ mod key_scope_tests {
             r#"["claude:other"]"#,
         ),
         ("inbox.cache-boost", "true", "false"),
+        (
+            "active-proxy.rewrite-sync-questions.enabled",
+            "true",
+            "false",
+        ),
+        (
+            "inbound_policy",
+            r#"[{"name": "user"}]"#,
+            r#"[{"name": "other"}]"#,
+        ),
+        ("fleet-balance.burn-prior.five-hour", "0.2", "0.3"),
         ("supervision.heartbeat-interval", r#""5s""#, r#""9s""#),
     ];
 

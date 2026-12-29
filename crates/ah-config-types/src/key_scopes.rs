@@ -127,9 +127,11 @@ pub enum LayerClass {
     Host,
     /// The reading process's environment, `--config` file and flags.
     ProcessInput,
-    /// A workspace file (at any revision), a database layer, a repository's
-    /// file or the repo-user file.
-    WorkspaceOrDatabase,
+    /// An organization's or a team's database layer: set by its administrators.
+    OrganizationDatabase,
+    /// A workspace file (at any revision), a repository's file, the repo-user
+    /// file, or a workspace's or a repository's database layer.
+    WorkspaceOrRepository,
 }
 
 /// One declaration of [`KEY_SCOPES`].
@@ -153,6 +155,10 @@ pub struct KeyScopeEntry {
     /// whose value a repository must not choose (`l10n.dir`,
     /// `specs/Localization.md` § "Catalog providers selected at build time").
     pub host_files_only: bool,
+    /// Whether the key admits no [`LayerClass::WorkspaceOrRepository`] layer,
+    /// although its scope does: what an agent may run as another user
+    /// (`specs/Configuration.md` § "`[sudo]` Section").
+    pub not_from_workspace_or_repository: bool,
 }
 
 impl KeyScopeEntry {
@@ -164,6 +170,7 @@ impl KeyScopeEntry {
             narrowing: None,
             org_scoped: false,
             host_files_only: false,
+            not_from_workspace_or_repository: false,
         }
     }
 
@@ -201,6 +208,13 @@ impl KeyScopeEntry {
         }
     }
 
+    const fn not_from_workspace_or_repository(self) -> Self {
+        Self {
+            not_from_workspace_or_repository: true,
+            ..self
+        }
+    }
+
     const fn org_scoped(self) -> Self {
         Self {
             org_scoped: true,
@@ -213,6 +227,11 @@ impl KeyScopeEntry {
         if self.host_files_only {
             return matches!(class, LayerClass::Host);
         }
+        if self.not_from_workspace_or_repository
+            && matches!(class, LayerClass::WorkspaceOrRepository)
+        {
+            return false;
+        }
         if !self.scope.is_daemon_wide() {
             return true;
         }
@@ -221,7 +240,7 @@ impl KeyScopeEntry {
             LayerClass::ProcessInput => {
                 matches!(self.process_input, ProcessInput::Admitted(_))
             }
-            LayerClass::WorkspaceOrDatabase => false,
+            LayerClass::OrganizationDatabase | LayerClass::WorkspaceOrRepository => false,
         }
     }
 
@@ -249,6 +268,10 @@ impl KeyScopeEntry {
                     text.push_str("; org-scoped");
                 }
                 text
+            }
+            KeyScope::Task if self.not_from_workspace_or_repository => {
+                "task (resolved for each task; not from a workspace or repository layer)"
+                    .to_string()
             }
             KeyScope::Task => {
                 "task (resolved for each task in its workspace and repository)".to_string()
@@ -364,6 +387,8 @@ pub const KEY_SCOPES: &[KeyScopeEntry] = &[
     KeyScopeEntry::task("default-agents"),
     KeyScopeEntry::task("enforced"),
     KeyScopeEntry::task("execution-profiles"),
+    KeyScopeEntry::task("execution-profiles.*.sudo").not_from_workspace_or_repository(),
+    KeyScopeEntry::task("execution-profiles.*.sandbox.sudo").not_from_workspace_or_repository(),
     KeyScopeEntry::task("experimental"),
     KeyScopeEntry::task("experimental-features"),
     KeyScopeEntry::task("extensions"),
@@ -392,6 +417,7 @@ pub const KEY_SCOPES: &[KeyScopeEntry] = &[
     KeyScopeEntry::task("repo"),
     KeyScopeEntry::task("research"),
     KeyScopeEntry::task("sandbox"),
+    KeyScopeEntry::task("sandbox.sudo").not_from_workspace_or_repository(),
     KeyScopeEntry::task("sandbox-profile"),
     KeyScopeEntry::task("sandbox-profiles"),
     KeyScopeEntry::task("screen-activity"),
@@ -405,7 +431,7 @@ pub const KEY_SCOPES: &[KeyScopeEntry] = &[
     KeyScopeEntry::task("spend"),
     KeyScopeEntry::task("starting-points"),
     KeyScopeEntry::task("step-up"),
-    KeyScopeEntry::task("sudo"),
+    KeyScopeEntry::task("sudo").not_from_workspace_or_repository(),
     KeyScopeEntry::task("task"),
     KeyScopeEntry::task("telemetry"),
     KeyScopeEntry::task("upgrades"),
@@ -448,11 +474,22 @@ fn prefix_matches(pattern: &str, segments: &[&str]) -> bool {
 /// it, or `None` when no entry does. A `*` segment in `dotted` (a templated
 /// key, `data-sources.*.masking`) matches any one entry segment.
 pub fn declared_entry(dotted: &str) -> Option<&'static KeyScopeEntry> {
-    let segments: Vec<&str> = dotted.split('.').collect();
+    declared_entry_at(&dotted.split('.').collect::<Vec<_>>())
+}
+
+fn declared_entry_at(segments: &[&str]) -> Option<&'static KeyScopeEntry> {
     KEY_SCOPES
         .iter()
-        .filter(|entry| prefix_matches(entry.prefix, &segments))
+        .filter(|entry| prefix_matches(entry.prefix, segments))
         .max_by_key(|entry| entry.prefix.split('.').count())
+}
+
+/// The entry that decides the key at `segments`, the names of the tables in a
+/// document and of the key. A name may hold a dot
+/// (`[execution-profiles."a.b"]`), which a dotted key cannot tell from two
+/// names; whoever has the document asks here.
+pub fn entry_at(segments: &[&str]) -> &'static KeyScopeEntry {
+    declared_entry_at(segments).unwrap_or(&DEFAULT_SCOPE)
 }
 
 /// The entry that decides `dotted`, falling back to [`DEFAULT_SCOPE`].
@@ -470,7 +507,7 @@ pub fn admits(dotted: &str, class: LayerClass) -> bool {
     entry_for(dotted).admits(class)
 }
 
-/// The daemon-wide entries inside the table at `dotted` (strictly beneath
+/// The entries inside the table at `dotted` (strictly beneath
 /// it) that a layer of `class` may not set: what a pin on that table must not
 /// mask, because the pinning layer has no say over them.
 pub fn refused_entries_within(
@@ -517,7 +554,9 @@ impl std::error::Error for RefusedFragmentKey {}
 /// `host-narrowable`) key's scope does not admit, so the loader would remove
 /// such a value, or refuse such a pin, at load: a writer that stores a
 /// fragment a user or an administrator supplied calls this first and stores
-/// nothing when it answers. A pin on a table that merely contains such a key
+/// nothing when it answers. It asks for a key that **no** database layer may
+/// hold: `[sudo]`, which an organization's or a team's may, is refused from a
+/// workspace's or a repository's when it is loaded. A pin on a table that merely contains such a key
 /// is not refused (the loader applies it to the rest of the table), and a
 /// value is never part of the answer. Pure: no IO.
 pub fn refused_fragment_key(
@@ -545,7 +584,7 @@ pub fn refused_fragment_key(
     keys.extend(enforced.iter().cloned());
     keys.into_iter().find_map(|key| {
         let entry = entry_for(&key);
-        (!entry.admits(LayerClass::WorkspaceOrDatabase))
+        (!entry.admits(LayerClass::OrganizationDatabase))
             .then_some(RefusedFragmentKey { key, entry })
     })
 }
@@ -598,12 +637,18 @@ mod tests {
         for key in ["repository-fetcher.interval", "repository-fetcher.exclude"] {
             assert!(admits(key, Host), "{key}");
             assert!(!admits(key, ProcessInput), "{key}");
-            assert!(!admits(key, WorkspaceOrDatabase), "{key}");
+            assert!(!admits(key, OrganizationDatabase), "{key}");
+            assert!(!admits(key, WorkspaceOrRepository), "{key}");
         }
         assert!(admits("daemon.idle-timeout-secs", ProcessInput));
         assert!(!admits("daemon.autostart", ProcessInput));
         assert!(admits("user-config-location", ProcessInput));
-        for class in [Host, ProcessInput, WorkspaceOrDatabase] {
+        for class in [
+            Host,
+            ProcessInput,
+            OrganizationDatabase,
+            WorkspaceOrRepository,
+        ] {
             assert!(admits("sandbox.mode", class));
             assert!(admits("editor", class));
             assert!(admits("locale", class));
@@ -612,14 +657,70 @@ mod tests {
         assert_eq!(scope_of("l10n.dir"), KeyScope::Invocation);
         assert!(admits("l10n.dir", Host));
         assert!(!admits("l10n.dir", ProcessInput));
-        assert!(!admits("l10n.dir", WorkspaceOrDatabase));
+        assert!(!admits("l10n.dir", OrganizationDatabase));
+        assert!(!admits("l10n.dir", WorkspaceOrRepository));
+    }
+
+    /// `[sudo]` and `[sandbox.sudo]` come from every layer but a workspace's or
+    /// a repository's; the rest of `[sandbox]` from every layer.
+    #[test]
+    fn sudo_is_admitted_from_no_workspace_or_repository_layer() {
+        use LayerClass::*;
+        for key in [
+            "sudo",
+            "sudo.allowed-commands",
+            "sandbox.sudo",
+            "sandbox.sudo.run-as",
+            "execution-profiles.p.sudo",
+            "execution-profiles.p.sandbox.sudo.run-as",
+        ] {
+            assert_eq!(scope_of(key), KeyScope::Task, "{key}");
+            for class in [Host, ProcessInput, OrganizationDatabase] {
+                assert!(admits(key, class), "{key}, {class:?}");
+            }
+            assert!(!admits(key, WorkspaceOrRepository), "{key}");
+            let text = entry_for(key).describe();
+            assert!(
+                text.contains("not from a workspace or repository"),
+                "{text}"
+            );
+        }
+        assert!(admits("sudoers", WorkspaceOrRepository));
+        assert!(admits(
+            "execution-profiles.p.sandbox.mode",
+            WorkspaceOrRepository
+        ));
+        assert!(!entry_at(&["execution-profiles", "a.b", "sudo"]).admits(WorkspaceOrRepository));
+        let within = |class| -> Vec<&str> {
+            refused_entries_within("sandbox", class).map(|entry| entry.prefix).collect()
+        };
+        assert_eq!(within(WorkspaceOrRepository), ["sandbox.sudo"]);
+        assert_eq!(
+            refused_entries_within("execution-profiles.p", WorkspaceOrRepository)
+                .map(|entry| entry.prefix)
+                .collect::<Vec<_>>(),
+            [
+                "execution-profiles.*.sudo",
+                "execution-profiles.*.sandbox.sudo"
+            ]
+        );
+        assert!(within(OrganizationDatabase).is_empty());
+        assert_eq!(
+            refused_fragment_key(
+                &serde_json::json!({ "sudo": { "allow-dynamic": false } }),
+                &["sandbox.sudo".to_string()],
+            ),
+            None,
+            "an organization's database layer may set and pin them"
+        );
     }
 
     #[test]
     fn a_table_lists_the_entries_inside_it_a_layer_may_not_set() {
-        let within: Vec<&str> = refused_entries_within("servers", LayerClass::WorkspaceOrDatabase)
-            .map(|entry| entry.prefix)
-            .collect();
+        let within: Vec<&str> =
+            refused_entries_within("servers", LayerClass::WorkspaceOrRepository)
+                .map(|entry| entry.prefix)
+                .collect();
         assert_eq!(
             within,
             [
@@ -633,7 +734,7 @@ mod tests {
         assert!(
             refused_entries_within(
                 "repository-fetcher.interval",
-                LayerClass::WorkspaceOrDatabase
+                LayerClass::WorkspaceOrRepository
             )
             .next()
             .is_none()

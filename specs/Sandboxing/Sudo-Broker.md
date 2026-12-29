@@ -729,8 +729,10 @@ a second type.
 
 ## Configuration
 
-A new `[sudo]` section, following the standard precedence (CLI > `--config` >
-env > repo-user > repo > user > system) and dash/`AH_`-underscore mapping:
+A `[sudo]` section, following the standard precedence among the layers that may
+set it, and the dash/`AH_`-underscore mapping. No workspace or repository layer may,
+from a file or from the database, enrolled or not
+([Configuration.md § `[sudo]` Section](../Configuration.md#sudo-section)):
 
 ```toml
 [sudo]
