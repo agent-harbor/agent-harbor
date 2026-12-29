@@ -15,7 +15,7 @@ The TUI is built with **Ratatui**, a Rust library for building terminal user int
 
 See docs/research/TUI for helpful information for developing with Ratatui.
 
-The TUI follows the WebUI's product rules where both show the same data; in particular it shows money as the WebUI does ([WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1), operator's decision of 2026-10-13, amended 2026-11-25): where a cost matters, in subscription-equivalent dollars, with API-rate equivalents only in detail popups and labelled as such. The session viewer status row's cost and spending-rate widgets and the cost popup they open ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md) SVSB-AREQ6 and SVSB-AREQ10) are where the TUI shows it; the WebUI shows them too. Other TUI surfaces, such as the inbox, keep time-based signals.
+The TUI follows the WebUI's product rules where both show the same data; in particular it shows money as the WebUI does ([WebUI-PRD.md § WUI-REQ1](WebUI-PRD.md#wui-req1), operator's decision of 2026-10-13, amended 2026-11-25): where a cost matters, in subscription-equivalent dollars, with API-rate equivalents only in detail popups and labelled as such. The session viewer status row's cost and spending-rate widgets and the cost popup they open ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md) SVSB-REQ6 and SVSB-REQ10) are where the TUI shows it; the WebUI shows them too. Other TUI surfaces, such as the inbox, keep time-based signals.
 
 Backends:
 
@@ -39,7 +39,7 @@ The TUI properly manages terminal state to ensure clean restoration:
 - The TUI auto-attaches to the configured multiplexer session (creating one if needed) and launches the manager window in a single multiplexer window initially. Existing task windows are left intact.
 - The manager window (`ah tui dashboard`, the process `ah tui` runs inside the multiplexer) is the main interface for task management.
 - Launching a new task from the manager window opens **one pane per session, running a pinned
-  window** (TWK-AREQ2; [Agent-Activity-TUI-PRD.md](Agent-Activity-TUI-PRD.md)): the
+  window** (TWK-REQ2; [Agent-Activity-TUI-PRD.md](Agent-Activity-TUI-PRD.md)): the
   agent's native TUI and the Agent Activity view, switchable at run time. Where that pane
   goes — a new window, or a split beside the manager window — follows the launch split mode
   (`t`/`s`/`h`/`v`, below). No second pane is opened for a shell or an editor.
@@ -64,14 +64,14 @@ webui". The design's rationale and mockups are
 manager window) and the Storybook `TUI/Design Directions 4` stories. Both
 windows draw the same session column
 ([Agent-Activity-TUI-PRD.md → The Session Column](Agent-Activity-TUI-PRD.md#the-session-column),
-AAT-AREQ6..AAT-AREQ16), the same status bar
+AAT-REQ6..AAT-REQ16), the same status bar
 ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md)) and the same
 theme and fallback ladder ([TUI-Color-Theme.md](TUI-Color-Theme.md)
-TCT-AREQ3, TCT-AREQ4).
+TCT-REQ3, TCT-REQ4).
 
-<a id="twk-areq1"></a>
+<a id="twk-req1"></a>
 
-#### TWK-AREQ1: Two kinds of window
+#### TWK-REQ1: Two kinds of window
 
 _Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
 
@@ -87,9 +87,9 @@ _Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
   sessions sidebar and no left button, and the manager window draws both
   sidebars.
 
-<a id="twk-areq2"></a>
+<a id="twk-req2"></a>
 
-#### TWK-AREQ2: How each kind is started
+#### TWK-REQ2: How each kind is started
 
 _Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
 
@@ -97,7 +97,7 @@ _Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
 | :-------------------------------------------------------------------------------------------------------------------- | :------ |
 | `ah <agent> …` with a terminal ([CLI/direct-launchers.md](CLI/direct-launchers.md#the-session-viewer))                | pinned  |
 | `ah agent start` in interactive mode with a terminal ([CLI/server.md → ah agent start](CLI/server.md#ah-agent-start)) | pinned  |
-| a task launched from a manager window or the dashboard (the task's window, [TWT-AREQ1](#twt-areq1))                   | pinned  |
+| a task launched from a manager window or the dashboard (the task's window, [TWT-REQ1](#twt-req1))                     | pinned  |
 | `ah session attach <SESSION>` ([CLI/session.md](CLI/session.md#ah-session-attach))                                    | pinned  |
 | `ah tui`, `ah tui dashboard`, and bare `ah` when `ui = "tui"` ([CLI/tui.md](CLI/tui.md))                              | manager |
 
@@ -109,15 +109,15 @@ _Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
 - _Observed by:_ a test per row that captures the started process's first
   frame (TestBackend or a recorded PTY) and finds the layout of its kind.
 
-<a id="twk-areq3"></a>
+<a id="twk-req3"></a>
 
-#### TWK-AREQ3: The pinned window
+#### TWK-REQ3: The pinned window
 
 _Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
 
 - **Title bar** (row 0, the chrome surface): the session's static state mark
-  (AAT-AREQ13), its title, `∙` the workspace, `∙` the agent; at the right the
-  working clock, then the right sidebar button `◨` (TWK-AREQ7) at the row's
+  (AAT-REQ13), its title, `∙` the workspace, `∙` the agent; at the right the
+  working clock, then the right sidebar button `◨` (TWK-REQ7) at the row's
   end.
 - **The session column** takes the rest of the width above the status bar.
 - **The right sidebar** (hidden at first): when shown it takes 46 % of the
@@ -125,34 +125,34 @@ _Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
   Changes tabs, then each opened item
   ([Agent-Activity-TUI-PRD.md → The Right Sidebar](Agent-Activity-TUI-PRD.md#the-right-sidebar-context-changes-and-opened-items)).
 - **Status bar** (the last row): SVSB's template, with `n New conversation`
-  only under Agent Harbor's own multiplexer (SVSB-AREQ18).
+  only under Agent Harbor's own multiplexer (SVSB-REQ18).
 - _Observed by:_ a TestBackend golden of the `sidebar` state: a click on a
   path in the column shows the sidebar at 46 % with the path's diff, and the
   column's cells left of it are unchanged in content.
 
-<a id="twk-areq4"></a>
+<a id="twk-req4"></a>
 
-#### TWK-AREQ4: The manager window is the task details page
+#### TWK-REQ4: The manager window is the task details page
 
 _Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
 
 - **Top bar** (row 0, the chrome surface): the left sidebar button `◧` at the
   row's start; `agent harbor › workspace › title` (the hamburger menu of
-  destinations on `agent harbor`, TDP-AREQ8); the task's static state mark
+  destinations on `agent harbor`, TDP-REQ8); the task's static state mark
   with the deliverables as a waterline and `N of M`; the priority pips; the
   agent; `Ctrl+K search`; the right sidebar button `◨` at the row's end.
-  Row 1 is empty (no activity strip, AAT-AREQ6).
+  Row 1 is empty (no activity strip, AAT-REQ6).
 - **Left sidebar (sessions)**: the fleet tiles (sessions, tok/s) and `+ New`;
   the filter box; Conversations, then Active branches, each row with its
   static state mark, its title and its sub-session count, the selected one on
   the hover surface; History with its count. Its rows and order are the
-  WebUI's tree ([WebUI-PRD.md → WHOME-AREQ2](WebUI-PRD.md#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-active-branches);
+  WebUI's tree ([WebUI-PRD.md → WHOME-REQ2](WebUI-PRD.md#whome-req2-the-left-sidebar-is-a-tree-conversations-then-active-branches);
   [TUI-Dashboard-MVP.md → R13](TUI-Dashboard-MVP.md#r13-conversations-and-active-branches-head-the-tree-decided-2026-11-18-and-2026-11-19)).
   Selecting a row (a click, or `Enter`) shows that session in the centre.
-- **Centre**: the selected session's column (AAT-AREQ6); on start, the new
+- **Centre**: the selected session's column (AAT-REQ6); on start, the new
   conversation of [Home: the Conversation Layout](#home-the-conversation-layout).
 - **Right sidebar (details)**: the Requirements, Specs, Implementation
-  Details, Tests and Code tabs with count pills (RS-AREQ9); the filter; the
+  Details, Tests and Code tabs with count pills (RS-REQ9); the filter; the
   task's state mark; `N files changed +A −D`; each file with `A`, `M` or `D`
   and its counts; the context files; a clicked path opens its diff below the
   list, its file row selected
@@ -162,19 +162,19 @@ _Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
   (send and newline in the composer; open and back in a sidebar; a link's
   hint).
 - _Observed by:_ TestBackend goldens of the manager window at 160x48 and
-  120x40 in the states of the parity scenario (TWK-AREQ5's map row by row),
+  120x40 in the states of the parity scenario (TWK-REQ5's map row by row),
   and the Storybook parity stories beside the `mux4` mockups.
 
-<a id="twk-areq5"></a>
+<a id="twk-req5"></a>
 
-#### TWK-AREQ5: Where the specs are silent, the WebUI's task details page decides
+#### TWK-REQ5: Where the specs are silent, the WebUI's task details page decides
 
 _Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
 
 - Where the TUI specs leave a behaviour open, both windows behave as the
   WebUI's task details page does, as its owning specs state:
-  [WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md) (TDP-AREQ1..26),
-  [WebUI-PRD.md → Home](WebUI-PRD.md#home-the-conversation-page) (WHOME-AREQ1..9),
+  [WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md) (TDP-REQ1..26),
+  [WebUI-PRD.md → Home](WebUI-PRD.md#home-the-conversation-page) (WHOME-REQ1..9),
   [WebUI-Design-Brief.md → One layout on every page](Design-System/WebUI-Design-Brief.md#one-layout-on-every-page-wui-sh-10-wui-sh-11)
   (WUI-SH-10..12), and the element briefs
   [top-bar.md](Design-System/WebUI/top-bar.md) (TOP),
@@ -189,13 +189,13 @@ _Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
     (a double click: `Shift` with the target's key);
   - a tooltip is the status bar's left hint while the target is pointed at
     or selected;
-  - widths in pixels are widths in columns (TWK-AREQ6);
+  - widths in pixels are widths in columns (TWK-REQ6);
   - a setting saved in the browser is saved in the user's state directory
     (per machine), under the same name;
-  - motion follows AAT-AREQ14: a width or a size never animates; what the
+  - motion follows AAT-REQ14: a width or a size never animates; what the
     WebUI animates in size happens at once, and what it fades eases in
     colour;
-  - a modal dialog is an overlay with a thin border (AAT-AREQ8); `⌘` is
+  - a modal dialog is an overlay with a thin border (AAT-REQ8); `⌘` is
     `Ctrl`;
   - a pinned window has no left sidebar: a WebUI rule about it, or about the
     two sidebars together, applies to the right one alone.
@@ -213,11 +213,11 @@ _Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
 | Activity strip                                           | (none)                                                | (none; the row is space)                            |
 | Left sidebar: tiles, `+ New`, filter                     | (none)                                                | tiles, `+ New`, filter                              |
 | Left sidebar: rows with pie rings                        | (none)                                                | rows with static state marks                        |
-| Question strip (TDP-AREQ22)                              | rows at the top of the column, opening into the form  | the same                                            |
+| Question strip (TDP-REQ22)                               | rows at the top of the column, opening into the form  | the same                                            |
 | Sticky user message (FST-B-30)                           | the pin, under the questions                          | the same                                            |
 | Feed: prose, human messages                              | prose with its time right; the user's band            | the same                                            |
 | Feed: work strip, tool rows                              | consecutive `◆ Verb subject` rows, meta and `▸` right | the same                                            |
-| Feed: pipelines (FST-B-20..23)                           | AAT-AREQ16                                            | the same                                            |
+| Feed: pipelines (FST-B-20..23)                           | AAT-REQ16                                             | the same                                            |
 | Feed: expand one level in place                          | the well: an empty row, the band, an empty row        | the same                                            |
 | Feed: running row with elapsed and Stop                  | a dock line: swell, activity, subject, output, secs   | the same                                            |
 | Instructions Card: composer (grows upwards)              | the composer under the dock                           | the same                                            |
@@ -229,13 +229,13 @@ _Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
 | Clickable identifiers (TLINK, CLK)                       | underlined; `Enter` or a click opens in the sidebar   | the same                                            |
 | Status bar: inbox, next, new, shortcuts, hints           | `◉ N`, `Alt+]`, `n`, `?`, the focus's hint            | the same                                            |
 
-- _Observed by:_ the Storybook parity stories (TWK-AREQ5's map is their
+- _Observed by:_ the Storybook parity stories (TWK-REQ5's map is their
   checklist: each row a named capture of the real TUI beside the WebUI
   story), and review of every new TUI requirement against this rule.
 
-<a id="twk-areq6"></a>
+<a id="twk-req6"></a>
 
-#### TWK-AREQ6: Narrow terminals
+#### TWK-REQ6: Narrow terminals
 
 _Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
 
@@ -248,27 +248,27 @@ one at a time below it, full-screen overlays below 584 px) in columns:
 | 80–149  | one sidebar at a time beside the centre (the right one 38 columns): the window starts with the sessions sidebar folded to its rail, and showing either hides the other | the same as at ≥ 150                    |
 | < 80    | a button opens its sidebar as a full-screen overlay under the top bar, named after it (`Sessions`, `Details`) with `Close Esc` at its right; `Esc` closes it           | the same, under the title bar           |
 
-- The width never changes the user's saved choice (TWK-AREQ7): widening the
+- The width never changes the user's saved choice (TWK-REQ7): widening the
   terminal shows again the sidebars the user had shown.
 - **The sessions rail.** In the manager window at 80 columns or more, a
   hidden sessions sidebar folds to a rail 4 columns wide instead of leaving
   nothing (operator, 2026-12-09: "keep the sidebar with labels displayed on
   mouse over"). The rail has one row per session, in the sidebar's order
   (Conversations, then Active branches), with a blank row between them. Each
-  row is the session's static state mark (AAT-AREQ13), and the selected
+  row is the session's static state mark (AAT-REQ13), and the selected
   session sits on the hover surface. When the rows do not fit, the last one is
   `+N`.
   - When the pointer rests on a rail row, its label shows on that row,
     beside the rail and over the centre: the session's name and state on the
     TUI menu's current-item surface (reverse video without colour). It shows
-    at once and goes when the pointer leaves (AAT-AREQ14). Keyboard focus on
+    at once and goes when the pointer leaves (AAT-REQ14). Keyboard focus on
     a rail row (`Tab` into the rail, then the arrows) shows the same label.
-  - A click on a row selects that session (TWK-AREQ8), and `◧` shows the
+  - A click on a row selects that session (TWK-REQ8), and `◧` shows the
     sidebar.
   - The right sidebar and the pinned window have no rail. Under 80 columns
     the table's overlays apply.
 - As the room narrows, the status bar gives up widgets by priority
-  (SVSB-AREQ15) and the column keeps its order; the smallest supported
+  (SVSB-REQ15) and the column keeps its order; the smallest supported
   terminal is 80x24.
 - _Observed by:_ TestBackend tests that resize one scenario through 160, 120
   and 70 columns and assert each row of the table (at 120: opening the
@@ -280,36 +280,36 @@ one at a time below it, full-screen overlays below 584 px) in columns:
   clears it. As a negative control, hiding the right sidebar leaves no
   column of it.
 
-<a id="twk-areq7"></a>
+<a id="twk-req7"></a>
 
-#### TWK-AREQ7: Sidebar buttons that behave as the WebUI's toggles
+#### TWK-REQ7: Sidebar buttons that behave as the WebUI's toggles
 
 _Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
 
-The WebUI's toggles ([WebUI-PRD.md → WHOME-AREQ3](WebUI-PRD.md#whome-areq3-widening-a-sidebar-reflows-it-a-double-click-on-its-toggle-maximizes-it),
+The WebUI's toggles ([WebUI-PRD.md → WHOME-REQ3](WebUI-PRD.md#whome-req3-widening-a-sidebar-reflows-it-a-double-click-on-its-toggle-maximizes-it),
 [top-bar.md TOP-5, TOP-66, TOP-69](Design-System/WebUI/top-bar.md#22-sidebar-toggles),
 LSB-32, LSB-34, RSB-46, RSB-47, WUI-SH-11), with the terminal adaptations of
-TWK-AREQ5:
+TWK-REQ5:
 
 - **Placement.** The manager window draws the left button `◧` at the start of
   its top bar and the right button `◨` at its end; the pinned window draws
   only `◨`, at its title bar's end. Each is three cells (the glyph with one
-  cell of padding each side; `[` and `]` in ASCII, AAT-AREQ13) and keeps its
+  cell of padding each side; `[` and `]` in ASCII, AAT-REQ13) and keeps its
   place at every width.
 - **States.** A sidebar is _hidden_, _shown_ (its last width) or _maximized_
   (the window's width beside the other sidebar's button). Its button is off
   while its sidebar is hidden (the meta ink on the bar), on while it is
   shown (bold in the link colour on the hover surface), and on and reversed
-  (the hover surface in the link colour) while it is maximized; AAT-AREQ15
+  (the hover surface in the link colour) while it is maximized; AAT-REQ15
   gives the other rungs. A hidden right sidebar leaves no rail, strip or
   border, and the centre takes its columns (RSB-47). A hidden sessions
-  sidebar folds to its rail (TWK-AREQ6). This departs from LSB-34 by the
+  sidebar folds to its rail (TWK-REQ6). This departs from LSB-34 by the
   operator's choice.
 - **Gestures.** From hidden, a click shows it. From shown, a click hides it
   and a double click maximizes it. From maximized, a click restores it and a
   double click hides it. A double click acts once: its first click does not
   also toggle. Showing or maximizing one sidebar restores the other to shown
-  if it was maximized. Changes happen at once (AAT-AREQ14).
+  if it was maximized. Changes happen at once (AAT-REQ14).
 - **Keys.** `keys:toggle-sessions-sidebar` (`F8`) and
   `keys:toggle-changes-pane` (`F9`) are the left and right buttons' click;
   `keys:toggle-sidebar-fullscreen` (`Shift+F8`) and
@@ -319,7 +319,7 @@ TWK-AREQ5:
   `F8` in a pinned window says "This window has no sessions sidebar" in the
   status bar and does nothing else.
 - **Maximized content.** The maximized sessions sidebar reflows its rows into
-  cards (WHOME-AREQ3); the maximized right sidebar gives its diff and lists
+  cards (WHOME-REQ3); the maximized right sidebar gives its diff and lists
   the width (RSB-46).
 - **Opening an item shows the right sidebar.** A path or another clickable
   identifier opened from the column shows the right sidebar if it was hidden
@@ -334,9 +334,9 @@ TWK-AREQ5:
   TestBackend test that a click on a path shows a hidden right sidebar; a test
   that the choice survives a restart and a narrow start.
 
-<a id="twk-areq8"></a>
+<a id="twk-req8"></a>
 
-#### TWK-AREQ8: A window keeps its kind; only the manager changes its session
+#### TWK-REQ8: A window keeps its kind; only the manager changes its session
 
 _Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
 
@@ -346,7 +346,7 @@ _Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
   ([Agent-Activity-TUI-PRD.md → What Next does to the screen](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line)).
 - A manager window shows the session selected in its sessions sidebar; Next
   selects the target there and shows it in the centre, as the WebUI's Next is
-  a route change on the same page (TDP-AREQ1, TDP-AREQ14).
+  a route change on the same page (TDP-REQ1, TDP-REQ14).
 - **Between the kinds.** Neither window turns into the other. From a manager
   window, "Open in its own window" (the session row's menu and the command
   palette; no default key) focuses the session's pinned window when one is
@@ -358,16 +358,16 @@ _Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
   a new pane and leaves the window's session unchanged; a test that Next in a
   manager window changes the selected sidebar row and the centre.
 
-<a id="twk-areq9"></a>
+<a id="twk-req9"></a>
 
-#### TWK-AREQ9: Both windows show the session's TUI, its LLM traffic or the column
+#### TWK-REQ9: Both windows show the session's TUI, its LLM traffic or the column
 
 _Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
 
-- The status bar's centre (SVSB-AREQ21) switches the centre of both windows
+- The status bar's centre (SVSB-REQ21) switches the centre of both windows
   between the session column (Agent Harbor), the agent's own TUI (the native
   view) and the LLM traffic view, as the WebUI's GUI / TUI / LLM switch does
-  (TDP-AREQ11, TDP-AREQ24). Switching leaves the sidebars alone (TDP-AREQ16).
+  (TDP-REQ11, TDP-REQ24). Switching leaves the sidebars alone (TDP-REQ16).
 - In a manager window the agent's own TUI is rendered from the session's
   recorded terminal stream, as the WebUI's TUI view is, so it needs no local
   process; keys typed into it reach the agent as they do from the WebUI's TUI
@@ -388,43 +388,43 @@ shortcut for opening a configured VCS changes viewer (e.g. lazy git), another sh
 opening a configured editor … The shortcuts can be listed in the agent harbor session
 status bar".
 
-<a id="twt-areq1"></a>
+<a id="twt-req1"></a>
 
-#### TWT-AREQ1: A task window runs only the session TUI
+#### TWT-REQ1: A task window runs only the session TUI
 
 Launching a task opens one pane, running the session TUI; no shell or editor pane is
 opened beside it. _Why_: the session keeps the whole screen area, and the tools are a
-keystroke away (TWT-AREQ2). _Observed_: `ah task` under tmux creates one pane per task
+keystroke away (TWT-REQ2). _Observed_: `ah task` under tmux creates one pane per task
 window, marked `@ah_attach_session`.
 
-<a id="twt-areq2"></a>
+<a id="twt-req2"></a>
 
-#### TWT-AREQ2: One key each for a terminal, a changes viewer and an editor
+#### TWT-REQ2: One key each for a terminal, a changes viewer and an editor
 
 From the session TUI, `keys:open-workspace-terminal`, `keys:open-workspace-changes` and
 `keys:open-workspace-editor` open (or focus, when already open) a terminal, the configured
 VCS changes viewer and the configured editor in the task's workspace, in the session's
 runtime context, with the user's own rights. They are mnemonic followers of the leader
 (`Ctrl+6 t`, `Ctrl+6 g`, `Ctrl+6 e`; [ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)
-LRK-AREQ2), so no bare key is taken from the agent; the operator chose `t` for the
+LRK-REQ2), so no bare key is taken from the agent; the operator chose `t` for the
 terminal on 2026-11-17, and the switch to the AH TUI moved to leader `Tab`. The
 post-record viewer has no leader and the `.ahr` replay viewer's leader opens only its
-popups (LRK-AREQ9), so both open the tools from their status-bar chips. _Why_: the operator's request above.
+popups (LRK-REQ9), so both open the tools from their status-bar chips. _Why_: the operator's request above.
 _Observed_: pressing the key twice leaves one tool pane, focused; the tool's working
 directory is the session's workspace. A tool whose pane opens but cannot be marked, so that a
 later press cannot find it again, stays open, and the viewer says so on the status row (the tool
 opened but cannot be refocused) as well as in its log (operator, 2026-12-03).
 
-<a id="twt-areq3"></a>
+<a id="twt-req3"></a>
 
-#### TWT-AREQ3: The keys are listed in the status bar
+#### TWT-REQ3: The keys are listed in the status bar
 
 The session viewer's status row shows one clickable chip per configured tool, with its key
 from the live keymap ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md),
 widget `tools`). _Why_: with no second pane in the window, the status row is where the
 tools are discovered. _Observed_: with only `terminal` and `editor` configured the row
 shows `t Shell  e Editor` among its contextual shortcuts, the leader named once by the caption
-at the row's right end (SVSB-AREQ14), and a click on a chip does what its key does, without the
+at the row's right end (SVSB-REQ14), and a click on a chip does what its key does, without the
 leader.
 
 The tools:
@@ -469,7 +469,7 @@ first required use.
   `ah-mux-ah` view reached through the status-bar view switcher.
 - `split`: the tool opens beside the session through the viewer's one split routine
   ([Clickable-Identifiers.md § Split routine](Clickable-Identifiers.md#split-routine),
-  CLK-AREQ8), like an opened file or a follower pane: the session keeps half of the window
+  CLK-REQ8), like an opened file or a follower pane: the session keeps half of the window
   and the tool joins the side split, in the direction `session-viewer.side-split-direction`
   sets. The tool never splits the multiplexer itself.
 
@@ -515,11 +515,11 @@ can have a similar organization as well."; 2026-11-19: "The TUI and WebUI should
 use consistent workflows and terminology, so feel free to align the design of the
 TUI to the latest changes to the WebUI."). The TUI mirrors the WebUI's home
 ([WebUI-PRD.md → Home: the Conversation Page](WebUI-PRD.md#home-the-conversation-page),
-`WHOME-AREQ1`..`WHOME-AREQ6`), which owns the layout's requirements; this
+`WHOME-REQ1`..`WHOME-REQ6`), which owns the layout's requirements; this
 section says only where the TUI differs.
 
 - **Opens on a new conversation.** `ah tui` opens the manager window
-  (TWK-AREQ4) on the conversation layout: the sessions sidebar on the left
+  (TWK-REQ4) on the conversation layout: the sessions sidebar on the left
   (the tree of live work of
   [TUI-Dashboard-MVP.md → R12](TUI-Dashboard-MVP.md#r12-tree-view-of-live-work--proposed-2026-10-23),
   with Manager conversations at the top as
@@ -528,35 +528,35 @@ section says only where the TUI differs.
   the right sidebar on its Changes tabs.
 - **Maximizing is not the dashboard.** Maximizing the sessions sidebar
   (a double click on its button, or `keys:toggle-sidebar-fullscreen`;
-  TWK-AREQ7) reflows its rows into a card grid, as the
-  WebUI's maximized sidebar does (WHOME-AREQ3). The existing TUI dashboard, the
+  TWK-REQ7) reflows its rows into a card grid, as the
+  WebUI's maximized sidebar does (WHOME-REQ3). The existing TUI dashboard, the
   card grid of [Simplified Task-Centric Layout](#simplified-task-centric-layout)
   with its managers row and filters, stays a screen of its own, opened by
   `keys:open-dashboard` as the WebUI's hamburger menu opens `/dashboard`
-  (WHOME-AREQ1).
-- **Narrow terminals.** As TWK-AREQ6 states for the manager window.
-- **Input.** The composer (AAT-AREQ12) is the Task Entry component in its conversation layout
+  (WHOME-REQ1).
+- **Narrow terminals.** As TWK-REQ6 states for the manager window.
+- **Input.** The composer (AAT-REQ12) is the Task Entry component in its conversation layout
   ([Task-Entry-TUI-PRD.md → 2.6](Task-Entry-TUI-PRD.md#26-conversation-layout-new-conversation)):
   no repository, branch or agent chips; `≡ OPTIONS` (or
   `keys:show-launch-options`) opens the [Advanced Task Launch Options
   Modal](#advanced-task-launch-options-modal) with its **Send to** choice, and
   the router runs as in the WebUI.
-- **Actions are keys.** Edit, Approve, Reject and Comment on a proposed AREQ,
-  as on the WebUI's cards (RS-AREQ11), and settle a conversation, are keys in
+- **Actions are keys.** Edit, Approve, Reject and Comment on a proposed requirement,
+  as on the WebUI's cards (RS-REQ11), and settle a conversation, are keys in
   the right sidebar and the sessions sidebar
   ([TUI-Keyboard-Shortcuts.md](TUI-Keyboard-Shortcuts.md), the **Conversations
   and AREQs** group, which owns the key assignments). Editing is inline: the
-  AREQ's text opens in the composer, and the configured editor on
+  requirement's text opens in the composer, and the configured editor on
   `Ctrl+X Ctrl+E`. There is no separate reword step (operator decision,
-  2026-11-21, Q6: "AREQ editing in the TUI is inline, like the WebUI
-  (RS-AREQ11): no Reword dialog/key"; see
-  [Task-Details-Review-Sidebar.md → RS-AREQ11](Task-Details-Review-Sidebar.md#rs-areq11-edit-in-place-approve-with-one-click-comment-to-the-manager)).
+  2026-11-21, Q6: "requirement editing in the TUI is inline, like the WebUI
+  (RS-REQ11): no Reword dialog/key"; see
+  [Task-Details-Review-Sidebar.md → RS-REQ11](Task-Details-Review-Sidebar.md#rs-req11-edit-in-place-approve-with-one-click-comment-to-the-manager)).
 - **Same names.** The right sidebar's Changes tabs are Requirements, Specs,
-  Implementation Details, Tests and Code (RS-AREQ9); feedback requests are
-  Questions in the conversation, not in the pane (RS-AREQ12).
+  Implementation Details, Tests and Code (RS-REQ9); feedback requests are
+  Questions in the conversation, not in the pane (RS-REQ12).
 - **The centre's views.** The centre shows the session column, the agent's own
   TUI or the LLM traffic view, as the status bar's `TUI` and `LLM` buttons
-  choose (TWK-AREQ9).
+  choose (TWK-REQ9).
 
 #### Operator decisions of 2026-11-21 (session viewer status row)
 
@@ -570,7 +570,7 @@ the details) follows three operator decisions of 2026-11-21:
   WebUI bell popup does: navigate with arrows, Enter goes to the item, Esc
   closes. Prev/Next (`⌥[` / `⌥]` equivalents) keep jumping item by item."
 - **Q2.** "\"Switch to AH TUI\" is hidden in the native live recorder
-  (SVSB-AREQ4 stands). Remove the affordance from the recorder's status row
+  (SVSB-REQ4 stands). Remove the affordance from the recorder's status row
   only; the Agent Activity view and the post-record viewer keep it. It stays
   reachable through the leader key and the command palette."
 - **Q3.** "New conversation key in the TUI is `n` only. Replace `Ctrl+N` with
@@ -864,7 +864,7 @@ The settings dialog uses tabs to organize configuration options:
 ☐ Amended (operator, 2026-11-23): the dialog gains a **GUI styles** tab,
 always at user scope: the default GUI style, the Executive trigger and
 budget, the GUI style rules, and each style's collapsing behaviour with
-Reset ([Executive-Turn-Summary.md → ETS-AREQ15, ETS-AREQ16](Executive-Turn-Summary.md#ets-areq15-the-gui-style-settings-are-personal-configuration)).
+Reset ([Executive-Turn-Summary.md → ETS-REQ15, ETS-REQ16](Executive-Turn-Summary.md#ets-req15-the-gui-style-settings-are-personal-configuration)).
 
 ##### 1. General Options Tab
 
@@ -1110,7 +1110,7 @@ After new "thought" event (scrolls up, oldest row disappears):
 
 - Auto-detect terminal capabilities (check `$TERM_PROGRAM`, test glyph width)
 - Default to Unicode symbols, fall back to ASCII if Unicode support is limited
-- Users can override the dashboard's symbols with `tui-font-style`; `[tui]` `glyphs = "ascii"` (TCT-AREQ4) forces its `ascii` value. The pinned and manager windows draw the glyph vocabulary (AAT-AREQ13) and do not read `tui-font-style`
+- Users can override the dashboard's symbols with `tui-font-style`; `[tui]` `glyphs = "ascii"` (TCT-REQ4) forces its `ascii` value. The pinned and manager windows draw the glyph vocabulary (AAT-REQ13) and do not read `tui-font-style`
 - Always pair symbols with descriptive text for accessibility and grep-ability
 
 #### Footer Shortcuts (Lazygit-style)
@@ -1157,7 +1157,7 @@ When running in local mode with SQLite database:
 
 1. **Task Creation**: Dashboard collects repository, branch, agent, and task description from draft card
 2. **Local Command Execution**: Issues the equivalent of the `ah task` command locally with collected parameters by directly leveraging the `ah-core` crate.
-3. **Multiplexer Integration**: Upon successful task creation, the TUI opens one pane per session in the multiplexer, with no shell or editor pane beside it ([TWT-AREQ1](#twt-areq1)). The pane runs `ah agent record`, which records the agent and wraps the command that starts it: `ah <agent>`, `ah acp client` or `ah agent start --agent <type>` (see [ah-agent-record.md](ah-agent-record.md) for recording details)
+3. **Multiplexer Integration**: Upon successful task creation, the TUI opens one pane per session in the multiplexer, with no shell or editor pane beside it ([TWT-REQ1](#twt-req1)). The pane runs `ah agent record`, which records the agent and wraps the command that starts it: `ah <agent>`, `ah acp client` or `ah agent start --agent <type>` (see [ah-agent-record.md](ah-agent-record.md) for recording details)
 4. **Session Monitoring**: Task card in dashboard shows real-time updates via local state and SSE streams
 5. **Window Management**: Multiplexer provides windowing environment; TUI coordinates task creation and monitoring across windows
 
@@ -1168,7 +1168,7 @@ When running in Connected Servers Mode (with one or more servers configured unde
 1. **Daemon-Brokered Task Creation**: Draft cards allow selecting the target server authority (or local workstation). Submitting a task on a remote server calls the local daemon, which dispatches `POST /api/v1/tasks` to the designated upstream server.
 2. **Unified Task Feed**: The dashboard queries `TaskManager::get_initial_tasks()` from the local daemon, which aggregates tasks from all connected servers into a single chronological feed tagged with origin badges (`[local]`, `[work-server]`, etc.).
 3. **Multiplexer vs. Remote Attach Viewer**:
-   - For locally executed tasks: Opens one pane per session, with no shell or editor pane beside it, as in Local Mode ([TWT-AREQ1](#twt-areq1)).
+   - For locally executed tasks: Opens one pane per session, with no shell or editor pane beside it, as in Local Mode ([TWT-REQ1](#twt-req1)).
    - For remote tasks: Attaches to the remote session using the embedded remote attach viewer (`ah session attach <id>` / PTY stream proxied by the local daemon). Keystrokes are relayed back upstream, allowing full interactive terminal control without local checkout.
 4. **Adaptive Session Monitoring**:
    - The dashboard relies on the local daemon's adaptive event streaming. While viewing the task feed, only coarse status updates are consumed.
@@ -1637,11 +1637,11 @@ A similar pattern applies to repository and branch lists:
 
 #### Charm-Inspired Aesthetics
 
-The pinned and manager windows (their bars, sidebars and session column) follow the round-4 design: plain symmetric bands and no boxes (AAT-AREQ8), the glyph vocabulary (AAT-AREQ13), motion by colour (AAT-AREQ14) and the fallback ladder (AAT-AREQ15). The rules below apply to the dashboard screen's card grid and to modal dialogs.
+The pinned and manager windows (their bars, sidebars and session column) follow the round-4 design: plain symmetric bands and no boxes (AAT-REQ8), the glyph vocabulary (AAT-REQ13), motion by colour (AAT-REQ14) and the fallback ladder (AAT-REQ15). The rules below apply to the dashboard screen's card grid and to modal dialogs.
 
 The TUI follows Charm (Bubble Tea/Lip Gloss) design principles with multiple theme options:
 
-- **Default Theme**: the account's GUI theme in true colour ([TUI-Color-Theme.md → TCT-AREQ3](TUI-Color-Theme.md#tct-areq3-the-tui-follows-the-accounts-theme-in-true-colour-by-default)); Catppuccin Mocha is a named theme the user can pick, a dark theme with cohesive colors
+- **Default Theme**: the account's GUI theme in true colour ([TUI-Color-Theme.md → TCT-REQ3](TUI-Color-Theme.md#tct-req3-the-tui-follows-the-accounts-theme-in-true-colour-by-default)); Catppuccin Mocha is a named theme the user can pick, a dark theme with cohesive colors
   - Background: `color:bg`
   - Surface/Card backgrounds: `color:surface`
   - Text: `color:text`
@@ -1653,17 +1653,17 @@ The TUI follows Charm (Bubble Tea/Lip Gloss) design principles with multiple the
   - Other popular dark themes (Nord, Dracula, Solarized Dark, etc.)
   - High contrast accessibility theme
 - **Brand Identity**: See [Brand-Style-Guide.md](Brand-Style-Guide.md) for logo, gradient colors, and usage rules
-- **Rounded borders**: `BorderType::Rounded` on the dashboard's cards and on modal dialogs (never in the windows' bars, sidebars or session column, AAT-AREQ8)
+- **Rounded borders**: `BorderType::Rounded` on the dashboard's cards and on modal dialogs (never in the windows' bars, sidebars or session column, AAT-REQ8)
 - **Proper padding**: Generous spacing with `Padding::new()` for breathing room
 - **Powerline-style titles**: ` Title ` glyphs for card headers
-- **Truecolor support**: 24-bit RGB colors, reduced along the fallback ladder (TCT-AREQ4)
+- **Truecolor support**: 24-bit RGB colors, reduced along the fallback ladder (TCT-REQ4)
 
 #### Component Styling
 
 - **Cards**: Rounded borders, themed backgrounds, proper padding
 - **Buttons**: Background color changes on focus, bold text
 - **Modals**: Shadow effects, centered positioning, fuzzy search interface
-- **Status indicators**: the state marks of the glyph vocabulary (AAT-AREQ13): `✓` completed, `⠤` working, `◉` waiting, `◦` idle, `✕` failed; a draft is the word `Draft`
+- **Status indicators**: the state marks of the glyph vocabulary (AAT-REQ13): `✓` completed, `⠤` working, `◉` waiting, `◦` idle, `✕` failed; a draft is the word `Draft`
 
 #### Selection Dialog Styles
 
@@ -1705,7 +1705,7 @@ plus instance counts. A section that describes one instance states only what
 the instance adds: its items, its match fields, its default order, which items
 it disables and why, and what choosing does. It does not restate a rule below.
 
-###### TPK-AREQ1: One picker, two styles
+###### TPK-REQ1: One picker, two styles
 
 Every instance is drawn and behaves as the picker, in the style chosen by
 `tui.selection-dialog-style` ([Configuration option](#configuration-option)): a
@@ -1716,7 +1716,7 @@ mouse handling the same in every dialog. _Observed_: one view model
 and one renderer serve the repository, branch and account pickers, and a
 behaviour of the list (a key, a click, a disabled item) is changed in one place.
 
-###### TPK-AREQ2: A fuzzy filter at the top
+###### TPK-REQ2: A fuzzy filter at the top
 
 The filter box is at the top of the dialog, above a separator line, and has
 focus when the dialog opens. Each typed character refines the list at once; an
@@ -1742,20 +1742,20 @@ _Why_: the operator chooses by typing a few letters of what they mean.
 _Observed_: typing `ftr` lists `feature/new-ui` and `fix/tracker`, with `f`,
 `t` and `r` highlighted.
 
-###### TPK-AREQ3: Keyboard and mouse
+###### TPK-REQ3: Keyboard and mouse
 
-| Input                                              | Effect                                                                                        |
-| -------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| printable characters, `Backspace`                  | edit the filter (the filter box has focus)                                                    |
-| `keys:navigate-up` / `keys:navigate-down` (arrows) | move the highlight, in either focus                                                           |
-| `PageUp` / `PageDown`, `Home` / `End`              | move by a page, or to the first or last item                                                  |
-| `Tab`                                              | move focus from the filter box to the list (and back)                                         |
-| `j` / `k` (with focus on the list)                 | move the highlight down and up                                                                |
-| `/` (with focus on the list)                       | return focus to the filter box                                                                |
-| `keys:activate-current-item` (`Enter`)             | choose the highlighted item (an item that is disabled is not chosen: [TPK-AREQ4](#tpk-areq4)) |
-| `keys:dismiss-overlay` (`Esc`)                     | close the dialog without choosing                                                             |
-| mouse click on an item                             | highlight and choose it, as `Enter` does                                                      |
-| mouse wheel                                        | scroll the list                                                                               |
+| Input                                              | Effect                                                                                      |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| printable characters, `Backspace`                  | edit the filter (the filter box has focus)                                                  |
+| `keys:navigate-up` / `keys:navigate-down` (arrows) | move the highlight, in either focus                                                         |
+| `PageUp` / `PageDown`, `Home` / `End`              | move by a page, or to the first or last item                                                |
+| `Tab`                                              | move focus from the filter box to the list (and back)                                       |
+| `j` / `k` (with focus on the list)                 | move the highlight down and up                                                              |
+| `/` (with focus on the list)                       | return focus to the filter box                                                              |
+| `keys:activate-current-item` (`Enter`)             | choose the highlighted item (an item that is disabled is not chosen: [TPK-REQ4](#tpk-req4)) |
+| `keys:dismiss-overlay` (`Esc`)                     | close the dialog without choosing                                                           |
+| mouse click on an item                             | highlight and choose it, as `Enter` does                                                    |
+| mouse wheel                                        | scroll the list                                                                             |
 
 `j` and `k` are navigation only on the list: with focus on the filter box they
 are text, so a filter can contain them. Choosing an item closes the dialog and
@@ -1765,9 +1765,9 @@ Vim-style keys and the mouse all work, and none steals a character from the
 filter. _Observed_: with focus on the filter, `j` appears in the filter box;
 after `Tab`, `j` moves the highlight; a click on the third row chooses it.
 
-<a id="tpk-areq4"></a>
+<a id="tpk-req4"></a>
 
-###### TPK-AREQ4: Items can be disabled, with a reason
+###### TPK-REQ4: Items can be disabled, with a reason
 
 An instance can mark an item **disabled** and gives the reason in words. A
 disabled item stays in the list, in its place, drawn in the muted color
@@ -1779,7 +1779,7 @@ went; showing why it cannot be chosen answers that. _Observed_: in the account
 picker an account at its limit is listed, muted, with `5-hour limit, resets in
 1h12m`, and pressing `Enter` on it does nothing.
 
-###### TPK-AREQ5: An optional confirm step
+###### TPK-REQ5: An optional confirm step
 
 An instance may declare a **confirm step**, whose text it supplies for the
 chosen item (for example the account picker's confirmation of a switch). Choosing
@@ -1794,12 +1794,12 @@ happened before `Enter`.
 
 ###### The dialogs that are picker instances
 
-| Dialog                           | What the picker gives it and what the instance keeps                                                                                                                                                                                 |
-| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Repository selector              | One implementation of the filter ([TPK-AREQ2](#tpk-areq2-a-fuzzy-filter-at-the-top)) and of `Tab` and `j`/`k` ([TPK-AREQ3](#tpk-areq3-keyboard-and-mouse)); the instance keeps its sort orders, pinning and virtual scrolling.       |
-| Branch selector                  | The same filter; the instance keeps its state icons and ahead/behind counts. In `in-place` mode the other branches stay listed, disabled, with the reason "in-place mode works on the checked-out branch" ([TPK-AREQ4](#tpk-areq4)). |
-| Agent multi-selector, extensions | The filter, list keys and mouse come from the picker; the counts and checkboxes are the instance's.                                                                                                                                  |
-| Account picker                   | [Credentials-Management.md § Account picker](Credentials-Management.md#account-picker).                                                                                                                                              |
+| Dialog                           | What the picker gives it and what the instance keeps                                                                                                                                                                               |
+| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Repository selector              | One implementation of the filter ([TPK-REQ2](#tpk-req2-a-fuzzy-filter-at-the-top)) and of `Tab` and `j`/`k` ([TPK-REQ3](#tpk-req3-keyboard-and-mouse)); the instance keeps its sort orders, pinning and virtual scrolling.         |
+| Branch selector                  | The same filter; the instance keeps its state icons and ahead/behind counts. In `in-place` mode the other branches stay listed, disabled, with the reason "in-place mode works on the checked-out branch" ([TPK-REQ4](#tpk-req4)). |
+| Agent multi-selector, extensions | The filter, list keys and mouse come from the picker; the counts and checkboxes are the instance's.                                                                                                                                |
+| Account picker                   | [Credentials-Management.md § Account picker](Credentials-Management.md#account-picker).                                                                                                                                            |
 
 The picker is a pure view model (items, filter, highlight, focus, confirm
 state) with a pure renderer, so it is tested as the other dialogs are
@@ -2011,7 +2011,7 @@ An interactive dialog for creating new branches directly from the branch selecto
 
 The repository selector is an instance of the [picker dialog](#picker-dialog) and adds the following to it:
 
-- **Fuzzy Search**: the [picker's](#picker-dialog) filter (TPK-AREQ2) over the repository's name, filesystem path, and remote URL.
+- **Fuzzy Search**: the [picker's](#picker-dialog) filter (TPK-REQ2) over the repository's name, filesystem path, and remote URL.
 - **State Indicators**: Repositories display loading status, error messages, and current selection state.
 - **Pinning**: Repositories can be marked as pinned via metadata (`repo.get_metadata("pinned")`). Pin-first sorting is active in metadata-backed selector paths; the current dashboard integration path uses simple repository entries without pin metadata.
 - **Sort Orders**: RecentFirst (default), Alphabetical, ByPath, ByRelevance (when search is active).

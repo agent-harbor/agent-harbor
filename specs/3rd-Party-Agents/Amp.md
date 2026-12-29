@@ -443,7 +443,7 @@ Implemented for gap G6 of [Remote-LLM-Proxy-Coverage.md](../Remote-LLM-Proxy-Cov
 
 ### Credential switching
 
-Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-AREQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
+Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-REQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
 
 **Native login rewritten:** `~/.local/share/amp/secrets.json` (`apiKey@…`, `oauth-refresh-token@…`), which every pinned version reads; Amp 0.0.1792022479 adopts it as a "legacy" account in `accounts.json` and keeps logins made since in `accounts/secrets.json`. **Routing:** `HTTPS_PROXY` + `NODE_EXTRA_CA_CERTS`. **Sessions:** `amp -x` and the TUI (its welcome pages answered). Amp's turn runs on Amp's servers over a thread gateway WebSocket the probe does not emulate; the measured requests are its credentialed HTTP API calls (`POST /api/thread-actors`, `/api/user-actor-credentials`).
 

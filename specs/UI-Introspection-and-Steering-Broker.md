@@ -21,7 +21,7 @@ Agent Harbor's existing presence tracking ([`specs/Notification-Routing.md`](Not
 
 Moreover, when an agent completes work, diagnoses a bug, prepares a diff, or needs clarification, it needs to guide the user's attention. However, from **first principles**, how an agent guides human attention must strictly balance agent utility against developer ergonomics and cognitive flow.
 
-### Authoritative requirement: suggested UI actions (FES-AREQ6)
+### Requirement: suggested UI actions (FES-REQ6)
 
 ☐ Proposed, stated by the developer on 2026-11-04. An agent can suggest that
 the user take certain actions in the front-end they are using ("open recording
@@ -150,7 +150,7 @@ DELETE /api/v1/ui/clients/{client_id}       (on unload; best effort)
 - **`front_end_id`** is a front-end descriptor id as the Front-End Surfaces
   plan's FES-M0 defines it: `ah-webui` (the WebUI and the PWA), `ah-tui`,
   `ah-gui`, or an extension's front-end id from its `extension.toml`. It is
-  never a client instance, and it is not FES-AREQ10's `originFrontEnd`
+  never a client instance, and it is not FES-REQ10's `originFrontEnd`
   vocabulary (origin kinds; FES publishes the mapping between the two).
 - **Timing.** A report holds for `lease_secs`. The client re-reports every
   `report_every_secs` and at once when `visible`, `focused` or `locked`
@@ -329,7 +329,7 @@ _Approved 2026-11-30 by ZK (notif-routing question 6, revised)._
 4. **`comment` / `ask_code`**: Attach an interactive question or review comment to `<file>:<start_line>-<end_line>` (or diff hunk), rendered as an inline comment thread where the user can reply in-situ.
 5. **`question_get`**: Fetch the complete metadata, prompt, code coordinates, and response history of a question by ID when context was compacted or dropped.
 6. **`notify`**: Display a non-modal toast notification with an optional action button.
-7. **`suggest_actions`** (FES-AREQ6): Propose one or more actions taken from the
+7. **`suggest_actions`** (FES-REQ6): Propose one or more actions taken from the
    active front-end's **action vocabulary**: the actions its front-end descriptor
    advertises (opening a resource by URL, showing a panel, arranging a layout),
    each with arguments. The front-end shows them as one non-modal approval card
@@ -633,7 +633,7 @@ allowed_roles = ["manager", "supervisor", "coordinator"]
 allowed_actions = ["reveal_file", "open_diff", "comment", "notify", "suggest_actions"]
 
 # Front-end actions a suggest_actions request may perform without the approval
-# card, as "<front-end id>:<action id>" (FES-AREQ6); empty means always ask
+# card, as "<front-end id>:<action id>" (FES-REQ6); empty means always ask
 auto_approve_actions = []
 
 # Maximum idle duration (seconds) before reporting presence_status = "idle"

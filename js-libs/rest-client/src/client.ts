@@ -151,6 +151,8 @@ import type {
   FeedbackContentListResponse,
   FeedbackContentPutResponse,
   FeedbackListResponse,
+  FeedbackTagsChange,
+  FeedbackTagsResponse,
   FeedbackResponse,
   FeedbackResponseItem,
   FleetAvailabilityQuery,
@@ -1508,11 +1510,23 @@ export class ApiClient {
    * The items waiting for the operator, in the server's next-item selector
    * order (`GET /api/v1/inbox`, specs/Inbox-Prioritization.md).
    */
-  async getInbox(params?: { tenantId?: string; projectId?: string }): Promise<InboxResponse> {
+  async getInbox(params?: {
+    tenantId?: string;
+    projectId?: string;
+    /** The inbox search (specs/Inbox-Prioritization.md § Searching the inbox). */
+    q?: string;
+    /** Adds `tag:<tag>` to the search. */
+    tag?: string;
+    /** Adds `session:<session>` to the search. */
+    session?: string;
+  }): Promise<InboxResponse> {
     // The session list's scope, in its spellings.
     const searchParams = new URLSearchParams();
     if (params?.tenantId) searchParams.set('org_id', params.tenantId);
     if (params?.projectId) searchParams.set('project_id', params.projectId);
+    if (params?.q) searchParams.set('q', params.q);
+    if (params?.tag) searchParams.set('tag', params.tag);
+    if (params?.session) searchParams.set('session', params.session);
     const query = searchParams.toString();
     return this.request<InboxResponse>(`/inbox${query ? `?${query}` : ''}`);
   }
@@ -3920,6 +3934,8 @@ export class ApiClient {
       status?: string;
       type?: string;
       sessionId?: string;
+      /** Only the requests carrying this tag (AFB-REQ8). */
+      tag?: string;
       limit?: number;
       offset?: number;
     },
@@ -3928,6 +3944,7 @@ export class ApiClient {
     if (params?.status) searchParams.set('status', params.status);
     if (params?.type) searchParams.set('type', params.type);
     if (params?.sessionId) searchParams.set('sessionId', params.sessionId);
+    if (params?.tag) searchParams.set('tag', params.tag);
     if (params?.limit) searchParams.set('limit', params.limit.toString());
     if (params?.offset) searchParams.set('offset', params.offset.toString());
 
@@ -3969,6 +3986,38 @@ export class ApiClient {
     // `accepted: false` is a refusal with the server's reason (see answerQuestion).
     assertDeliveryAccepted(body);
     return body;
+  }
+
+  /**
+   * Changes a feedback request's tags at any time, whatever its status
+   * (`PATCH /api/v1/tasks/{taskId}/feedback/{feedbackId}/tags`;
+   * specs/Agent-Feedback.md § Tags, AFB-REQ8).
+   */
+  async updateFeedbackTags(
+    taskId: string,
+    feedbackId: string,
+    change: FeedbackTagsChange,
+  ): Promise<FeedbackTagsResponse> {
+    return this.request(
+      `/tasks/${encodeURIComponent(taskId)}/feedback/${encodeURIComponent(feedbackId)}/tags`,
+      { method: 'PATCH', body: JSON.stringify(change) },
+    );
+  }
+
+  /**
+   * Changes the tags of a feedback request a session raised, by the inbox
+   * item's session and `requestId`
+   * (`PATCH /api/v1/sessions/{sessionId}/feedback/{requestId}/tags`).
+   */
+  async updateSessionFeedbackTags(
+    sessionId: string,
+    requestId: string,
+    change: FeedbackTagsChange,
+  ): Promise<FeedbackTagsResponse> {
+    return this.request(
+      `/sessions/${encodeURIComponent(sessionId)}/feedback/${encodeURIComponent(requestId)}/tags`,
+      { method: 'PATCH', body: JSON.stringify(change) },
+    );
   }
 
   /**

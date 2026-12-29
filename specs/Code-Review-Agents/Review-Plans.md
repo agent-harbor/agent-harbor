@@ -12,7 +12,7 @@ and [CLI/review.md](../CLI/review.md).
 
 ## Requirements
 
-### RVB-AREQ16: How a review is conducted is configurable as ordered, conditional stages, and measurable as configured
+### RVB-REQ16: How a review is conducted is configurable as ordered, conditional stages, and measurable as configured
 
 `[status:proposed]`. An operator can describe how a review is conducted as an
 ordered sequence of stages. Within a stage, the reviews run in parallel. Each
@@ -41,7 +41,7 @@ resolves to the same recorded plan.
 
 ## What exists today, and stays the source of truth
 
-Serves: RVB-AREQ16.
+Serves: RVB-REQ16.
 
 How a review runs is already set by these layers, resolved through the standard
 chain of [Configuration.md](../Configuration.md) (flag, then environment, then
@@ -60,7 +60,7 @@ configuration scopes):
 
 ## Stages
 
-Serves: RVB-AREQ16.
+Serves: RVB-REQ16.
 
 A plan is an ordered list of stages. Each stage is a set of review entries
 that run concurrently, each in its own workspace. An entry is a reviewer role
@@ -125,7 +125,7 @@ report` names the stage and iteration each reviewer ran in.
 
 ## Conditions and control flow
 
-Serves: RVB-AREQ16.
+Serves: RVB-REQ16.
 
 Plans are designed to be as expressive as the operator needs, in two layers
 that compile to one interface.
@@ -165,7 +165,7 @@ applies to both.
 
 ## How plans meet measurement
 
-Serves: RVB-AREQ16, [RVB-AREQ1](../Review-Bench/Requirements.md#rvb-areq1-one-review-run-can-put-several-models-on-the-same-subject-reproducibly).
+Serves: RVB-REQ16, [RVB-REQ1](../Review-Bench/Requirements.md#rvb-req1-one-review-run-can-put-several-models-on-the-same-subject-reproducibly).
 
 - **Plans name their contestants.** A plan entry may pin its agent, model and
   effort, which is how one run puts several contestants on a subject

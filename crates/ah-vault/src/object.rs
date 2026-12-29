@@ -163,6 +163,16 @@ pub fn svc_secret_id(name: &str, service: &str) -> String {
     format!("svc/{name}/{service}")
 }
 
+/// Whether the service credential `payload` belongs under the object id `id`: the `name` and `service`
+/// sealed in it map to that id. `false` when it has no `name` or no `service`.
+pub fn service_payload_belongs_to(payload: &serde_json::Value, id: &str) -> bool {
+    let sealed = |field: &str| payload.get(field).and_then(serde_json::Value::as_str);
+    match (sealed("name"), sealed("service")) {
+        (Some(name), Some(service)) => svc_object_id(name, service) == id,
+        _ => false,
+    }
+}
+
 /// The registered credential kinds a **named service secret** may carry,
 /// alongside its `(name, service)` object id.
 ///

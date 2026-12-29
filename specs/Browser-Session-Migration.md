@@ -12,8 +12,8 @@ related:
 
 # Browser Session Capture, Personal-Browser Import & Cross-Executor Migration
 
-Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ6, CRED-AREQ9
-([Credential-Automation.md § Authoritative Requirements](Credential-Automation.md#authoritative-requirements)).
+Serves: CRED-REQ2, CRED-REQ3, CRED-REQ6, CRED-REQ9
+([Credential-Automation.md § Requirements](Credential-Automation.md#requirements)).
 
 ## Overview
 
@@ -51,7 +51,7 @@ This specification defines how Agent Harbor:
 
 ## Decryption at the Source Boundary
 
-Serves: CRED-AREQ2, CRED-AREQ3.
+Serves: CRED-REQ2, CRED-REQ3.
 
 On-disk cookie encryption (Chrome App-Bound Encryption, macOS Keychain, Linux keyring) blocks raw
 file copying between machines, because the target machine does not possess the source machine's OS
@@ -75,7 +75,7 @@ vault envelope, sync through the vault, and inject into the target executor's pr
 
 ## Portability Ceilings
 
-Serves: CRED-AREQ2, CRED-AREQ8.
+Serves: CRED-REQ2, CRED-REQ8.
 
 1. **Device-Bound Session Credentials (DBSC) and hardware-bound tokens:** Where a provider binds a
    session to a TPM-held private key (Google/Workspace accounts with DBSC, Microsoft Entra token
@@ -94,7 +94,7 @@ never silently ignored.
 
 ## The `SessionBundle` Artifact
 
-Serves: CRED-AREQ2, CRED-AREQ6.
+Serves: CRED-REQ2, CRED-REQ6.
 
 `SessionBundle` ([`session.rs`](../crates/browser-credentials-migration/src/session.rs)) is the
 provider-agnostic, versioned, portable browser-session payload:
@@ -134,7 +134,7 @@ When shared with a team, the session is signed by the designated authorized refr
 
 ## Multi-Profile Personal Browser Discovery
 
-Serves: CRED-AREQ9.
+Serves: CRED-REQ9.
 
 Power users commonly isolate multiple subscriptions for the same provider (for example, several
 Claude Pro/Max or ChatGPT Plus/Pro accounts) across separate personal browser profiles (`Default`,
@@ -170,7 +170,7 @@ profile:
 
 ## Collectors (Source Profile → `SessionBundle`)
 
-Serves: CRED-AREQ2, CRED-AREQ9.
+Serves: CRED-REQ2, CRED-REQ9.
 
 ### Collector A — AH-Managed Agent Browser Profiles
 
@@ -229,7 +229,7 @@ Collector B imports sessions from one or many personal browser profiles into Age
 
 ## Injector (`SessionBundle` → Target Executor Profile)
 
-Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ7.
+Serves: CRED-REQ2, CRED-REQ3, CRED-REQ7.
 
 When an executor pulls a `Migratable` `SessionBundle` from the vault (via `ah credentials pull` or
 daemon background sync):
@@ -251,7 +251,7 @@ daemon background sync):
 
 ## Security
 
-Serves: CRED-AREQ6, CRED-AREQ8.
+Serves: CRED-REQ6, CRED-REQ8.
 
 - **Never persist unencrypted bundles:** `SessionBundle` contains cleartext bearer cookies and
   `localStorage` tokens. Outside a live browser profile directory (`0700` / `0600` owner-only), it

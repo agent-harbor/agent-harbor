@@ -246,7 +246,7 @@ feedback API.
   §Session Roles: `startup_agent`, `planning`, `research`, `implementation`, `coordinator`,
   `reviewer`, `supervisor`.
 - **Data source.** The context occupancy of each `main` request, as
-  [`LLM-Request-Capture.md` § LRC-AREQ3](LLM-Request-Capture.md#lrc-areq3) defines it (the
+  [`LLM-Request-Capture.md` § LRC-REQ3](LLM-Request-Capture.md#lrc-req3) defines it (the
   figure the status bar's `N% ctx` shows).
 - **Cadence.** Per turn / per request (whenever occupancy changes materially).
 - **Unit.** Percent occupancy (and absolute tokens), as a 2-D heatmap (role × time, or

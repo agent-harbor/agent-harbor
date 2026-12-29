@@ -10,7 +10,7 @@
 use crate::cbor::{self, Value};
 use crate::error::{Refusal, RefusalReason};
 use crate::grant::{Grant, sorted_unique};
-use crate::vocab::{OpStatus, OperationKind};
+use crate::vocab::{CapabilityKind, OpStatus, OperationKind};
 
 pub const MAX_OPERATIONS_PER_PLAN: usize = 64;
 pub const MAX_GRANTS_PER_SESSION: usize = 64;
@@ -23,6 +23,7 @@ pub const PLAN_CONTEXT: &str = "reproos.agent.plan.v1";
 pub const APPROVAL_CONTEXT: &str = "reproos.agent.approval.v1";
 pub const AUDIT_CONTEXT: &str = "reproos.agent.audit.v1";
 pub const RESULT_CONTEXT: &str = "reproos.agent.result.v1";
+pub const CONTEXT_BYTES_CONTEXT: &str = "reproos.agent.context-bytes.v1";
 
 /// A 32-byte BLAKE3 identity.
 pub type Digest32 = [u8; 32];
@@ -89,13 +90,29 @@ impl Operation {
     }
 }
 
+/// A reference to content the consent surface captured (spec §"Context
+/// items"): which item, and the digest of its bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextItemRef {
+    pub item: Digest32,
+    pub digest: Digest32,
+}
+
+/// One context entry of an intent: the grant the context was captured
+/// under and, exactly when that is a `context.file` grant, the item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextEntry {
+    pub grant: Grant,
+    pub item: Option<ContextItemRef>,
+}
+
 /// A user request as the consent surface captured it. Providers decode
 /// these; only the host creates them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Intent {
     pub session_id: String,
     pub text: String,
-    pub context_items: Vec<Grant>,
+    pub context_items: Vec<ContextEntry>,
     pub captured_at: u64,
 }
 
@@ -221,6 +238,58 @@ fn decode_grants(v: &Value, what: &str, max: usize) -> Result<Vec<Grant>, Refusa
     Ok(out)
 }
 
+/// The digest of a captured item's bytes, which its context entry cites.
+pub fn context_digest(bytes: &[u8]) -> Digest32 {
+    id(CONTEXT_BYTES_CONTEXT, bytes)
+}
+
+fn context_value(entries: &[ContextEntry]) -> Value {
+    let mut sorted: Vec<(String, &ContextEntry)> =
+        entries.iter().map(|e| (e.grant.to_string(), e)).collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    Value::Array(
+        sorted
+            .into_iter()
+            .map(|(grant, e)| {
+                let mut fields = vec![("grant", Value::Text(grant))];
+                if let Some(r) = &e.item {
+                    fields.push(("item", Value::Bytes(r.item.to_vec())));
+                    fields.push(("digest", Value::Bytes(r.digest.to_vec())));
+                }
+                Value::text_map(fields)
+            })
+            .collect(),
+    )
+}
+
+/// Decode an array of context entries. They are in ascending order of the
+/// bytes of their grants' text (not the order grant arrays use), one per
+/// grant.
+pub fn decode_context(v: &Value) -> Result<Vec<ContextEntry>, Refusal> {
+    let mut out = Vec::new();
+    let mut previous: Option<String> = None;
+    for e in as_array(v, "context", MAX_GRANTS_PER_SESSION)? {
+        let text = as_text(need(e, "grant")?, "grant")?;
+        let grant = Grant::parse(&text)?;
+        let item = if grant.kind == CapabilityKind::ContextFile {
+            require_only_keys(e, &["grant", "item", "digest"])?;
+            Some(ContextItemRef {
+                item: as_digest(need(e, "item")?, "context item")?,
+                digest: as_digest(need(e, "digest")?, "context digest")?,
+            })
+        } else {
+            require_only_keys(e, &["grant"])?;
+            None
+        };
+        if previous.as_ref().is_some_and(|p| *p >= text) {
+            return Err(Refusal::malformed("context is not sorted and unique"));
+        }
+        previous = Some(text);
+        out.push(ContextEntry { grant, item });
+    }
+    Ok(out)
+}
+
 /// The CBOR map of an operation.
 pub fn operation_value(op: &Operation) -> Value {
     Value::text_map([
@@ -263,7 +332,7 @@ pub fn encode_intent(i: &Intent) -> Vec<u8> {
     cbor::encode(&Value::text_map([
         ("session", Value::text(i.session_id.clone())),
         ("text", Value::text(i.text.clone())),
-        ("context", grants_value(&i.context_items)),
+        ("context", context_value(&i.context_items)),
         ("capturedAt", Value::UInt(i.captured_at)),
     ]))
 }
@@ -282,7 +351,7 @@ pub fn decode_intent(bytes: &[u8]) -> Result<Intent, Refusal> {
     if text.len() > MAX_INTENT_TEXT_BYTES {
         return Err(Refusal::new(RefusalReason::BoundsExceeded, "intent text"));
     }
-    let context_items = decode_grants(need(&v, "context")?, "context", MAX_GRANTS_PER_SESSION)?;
+    let context_items = decode_context(need(&v, "context")?)?;
     let captured_at = as_uint(need(&v, "capturedAt")?, "capturedAt")?;
     Ok(Intent {
         session_id,

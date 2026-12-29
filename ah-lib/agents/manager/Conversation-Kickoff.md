@@ -1,7 +1,7 @@
 # Manager — Conversation Kick-Off (a turn in a Manager conversation)
 
 > Overridable prompt template (textual function). Specified by
-> `specs/Manager-Agent.md` `FM-AREQ47` (a continued conversation starts from the fresh
+> `specs/Manager-Agent.md` `FM-REQ47` (a continued conversation starts from the fresh
 > journal and is told where its history is). Static instruction body first
 > (cache-stable); injected context last.
 
@@ -38,7 +38,7 @@ history back.
 - Conversation: {{CONVERSATION_ID}} — "{{CONVERSATION_TITLE}}"
 - Origin: {{CONVERSATION_ORIGIN}}
 - Summary: {{CONVERSATION_SUMMARY}}
-- AREQs proposed in it and their stages: {{CONVERSATION_AREQS}}
+- requirements proposed in it and their stages: {{CONVERSATION_AREQS}}
 - Its last turns, oldest first ({{TURNS_SHOWN}} of {{TURNS_TOTAL}}):
 
 {{CONVERSATION_TURNS}}

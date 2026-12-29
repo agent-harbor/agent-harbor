@@ -1,10 +1,10 @@
 ---
 title: Agent Feedback Subsystem
 status: Draft
-last_updated: 2026-12-16
+last_updated: 2026-12-26
 ---
 
-<!-- cspell:ignore prenents implemneted configurators -->
+<!-- cspell:ignore prenents implemneted configurators WINBOX anwering changable -->
 
 # Agent Feedback Subsystem
 
@@ -69,13 +69,13 @@ shown and what they decided. The feedback subsystem exists to support
 all of that with one shape, so the TaskOrchestrationSDK is small, the WebUI has one
 renderer, and the server has one set of endpoints.
 
-## Authoritative requirements
+## Requirements
 
 Stated by the operator on 2026-12-16, relayed by agy-cloud-mgr (operator-requests
 ledger R78 and R79). Namespace `AFB`. Only the operator changes these; the design
 below serves them.
 
-### AFB-AREQ1: A request carries the files it mentions, shown in a sidebar
+### AFB-REQ1: A request carries the files it mentions, shown in a sidebar
 
 Every file a feedback request's content mentions is packaged with the request as a
 snapshot, and every surface that shows the request lists those files in a sidebar
@@ -88,12 +88,12 @@ the page or finding the files by hand. _Observed:_ a request whose page cites fi
 files lists five snapshots in the sidebar, and clicking each mention opens its file at
 the cited lines.
 
-### AFB-AREQ2: Mentions are found by the workspace's file-name recognizer, in plain text too
+### AFB-REQ2: Mentions are found by the workspace's file-name recognizer, in plain text too
 
 A mention is any path-shaped token in the page's visible text, plain or quoted prose
 as well as code, recognized by the same whole-workspace file index that makes paths
 clickable in session output ([Clickable-Identifiers.md](Clickable-Identifiers.md)
-CLK-AREQ1, CLK-AREQ5, CLK-AREQ9). Text that names no file of the workspace is not a
+CLK-REQ1, CLK-REQ5, CLK-REQ9). Text that names no file of the workspace is not a
 mention. Operator, verbatim: "I think files are quite often just mentioned as plain
 text or quoted. We need some kind of generic file name recognizer to find them. agent
 harbor itself has a similar spec. It looks for filenames within the whole workspace".
@@ -102,7 +102,7 @@ form and the session viewers from disagreeing about what a path is. _Observed:_ 
 citing `link_resolver.rs`, `"specs/Agent-Feedback.md"` and `ask/tui.nim:10-20` in
 prose packages all three; English prose and names of missing files package nothing.
 
-### AFB-AREQ3: Requests work across hosts
+### AFB-REQ3: Requests work across hosts
 
 A request asked from any host of a deployment, whatever executor or machine the
 asking session runs on, reaches the surfaces that serve it with all its content and
@@ -112,19 +112,19 @@ across the fleet". _Why:_ the person answering works in one place while the aske
 run everywhere. _Observed:_ a request asked from a remote executor shows its
 snapshots in the WebUI, and its answer reaches the session there.
 
-### AFB-AREQ4: A comment reaches the asker without answering the request
+### AFB-REQ4: A comment reaches the asker without answering the request
 
 The comment field of every feedback surface can send a message to the session that
 asked, without answering: the request stays pending, and the comment is delivered to
 that session in real time on its notification channel
-([Agent-Notification-Channel.md](Agent-Notification-Channel.md) ANC-AREQ7). Operator,
+([Agent-Notification-Channel.md](Agent-Notification-Channel.md) ANC-REQ7). Operator,
 verbatim: "The 'Comment' strip at the bottom of each question should allow me to send
 a message to the agent that posted the question without answering it." _Why:_ a
 question that lacks something is cheaper to fix by asking the agent than by answering
 it badly. _Observed:_ a comment on a pending request shows on the session's
 `ah agent notifications` within seconds, and the request is still pending.
 
-### AFB-AREQ5: The asker revises a pending request in place, and every surface reloads it
+### AFB-REQ5: The asker revises a pending request in place, and every surface reloads it
 
 The session that asked can replace a pending request's question, options, content
 and referenced files in place; each replacement is a new revision of the same
@@ -136,13 +136,39 @@ comment thread and the person's draft, instead of arriving as a second request.
 _Observed:_ revising an open request reloads it in the WebUI and the terminal client
 within a second, with revision 2 shown and the draft in an unchanged field kept.
 
-### AFB-AREQ6: FastHTML supports `<video>` and allows author scripting
+### AFB-REQ6: FastHTML supports `<video>` and allows author scripting
 
-The portable subset (FastHTML) supports `<video>` (and `<source>`, with standard playback/poster attributes) so video-review questions render without falling back to web-only, and allows inline/content-directory `<script>` so forms whose interactivity strongly improves a decision remain portable. Operator, 2026-12-18 (`q-20261217T231142-49bb0b`), verbatim: "I think it's important that videos are supported in FastHTML As I said previously, scripting should also be allowed." (Extending UIK-AREQ4, 2026-12-17: agents still prefer declarative markup/charts by default and use script only when interactivity strongly enhances decision-making.) _Why:_ short screen recordings and interactive parameter controls are often the fastest way for an operator to verify a change; forcing them out of FastHTML blocks native and terminal review. _Observed:_ `<video>` with local/content-directory sources and inline/local `<script>` pass `validatePortableForm` (external script URLs and unknown `ah-` classes remain violations), `notice-video` and `chart-with-control` validate as portable, and FastHTML renders `<video>` (poster/frame preview + playback/open controls) and runs sandboxed form scripts.
+The portable subset (FastHTML) supports `<video>` (and `<source>`, with standard playback/poster attributes) so video-review questions render without falling back to web-only, and allows inline/content-directory `<script>` so forms whose interactivity strongly improves a decision remain portable. Operator, 2026-12-18 (`q-20261217T231142-49bb0b`), verbatim: "I think it's important that videos are supported in FastHTML As I said previously, scripting should also be allowed." (Extending UIK-REQ4, 2026-12-17: agents still prefer declarative markup/charts by default and use script only when interactivity strongly enhances decision-making.) _Why:_ short screen recordings and interactive parameter controls are often the fastest way for an operator to verify a change; forcing them out of FastHTML blocks native and terminal review. _Observed:_ `<video>` with local/content-directory sources and inline/local `<script>` pass `validatePortableForm` (external script URLs and unknown `ah-` classes remain violations), `notice-video` and `chart-with-control` validate as portable, and FastHTML renders `<video>` (poster/frame preview + playback/open controls) and runs sandboxed form scripts.
 
-### AFB-AREQ7: FastHTML supports `<audio>` and safe inline/file `<svg>` via modular add-on capabilities
+### AFB-REQ7: FastHTML supports `<audio>` and safe inline/file `<svg>` via modular add-on capabilities
 
 The portable subset (FastHTML) supports `<audio>` (and `<source>`, with `controls`, `preload`, `muted`, `loop`, `src`, `type`) so audio-review questions render without falling back to web-only, and admits a safe vector subset of SVG, inline `<svg>` and `<img>` whose source is an SVG file of the content directory or a `data:image/svg+xml` URL, rendered by an existing mature in-process SVG library. Audio, video and SVG are add-on modules of the FastHTML runtime: a client app compiles in only the ones it needs, and a client without one treats a form that uses it as it treats a non-portable form. Operator, 2026-12-18 (R98), verbatim: "The FastHTML runtime also needs to support audio. If it can support SVG with reasonable performance through existing mature libraries, this is on the table too" and "it can benefit from a modular implementation where audio, video and SVG are add-on modules that don't have to be compiled in all client apps". _Why:_ spoken notes, sound regressions and diagrams are often the shortest evidence for a decision, and a vector diagram stays sharp at every size and theme; keeping the media modular keeps small clients small. _Observed:_ `<audio>` and `<source>` with content-directory or `data:` sources, an inline `<svg>` diagram of the safe subset, and `<img src="diagram.svg">` pass `validatePortableForm`, while an external (`http:`, `https:`, `javascript:`) media source, `<script>`, `<foreignObject>`, animation elements, `<filter>`, an external `<image>` and any `on*` attribute inside `<svg>` each report a violation; the `notice-audio` and `inline-svg-diagram` fixtures validate as portable.
+
+<a id="afb-req8-a-question-carries-free-form-tags-agents-change-at-any-time"></a>
+
+### AFB-REQ8: A question carries free-form tags agents change at any time `[status:approved]`
+
+A question carries free-form tags. Agents change them at any time, and the CLIs
+expose them. The inbox search takes a tag name or a session name. The search half is
+[WebUI-PRD.md → WINBOX-REQ4](WebUI-PRD.md#winbox-req4-the-inbox-is-searched-by-tag-or-session-and-next-and-back-walk-the-matches).
+Operator, 2026-12-23, verbatim: "free-form tags associated with the questions. This
+should be present both in the current old school fleet development question anwering
+system and in the future agent harbor inbox. The tagging can be exposed through the
+CLIs. The tags should be changable by the agents at any time. The search function
+within agent harbor's inbox path and the question answering webui should allow a tag
+name or a session name to be entered. Active search with matches then changes the set
+of questions the user iterates through with the next/back buttons. When a particular
+question is being displayed, the UI should show both its tags and the originating
+session. Both indicators are clickable which then focuses/navigates the UI to the
+equivalent of a search result for the particular session name or tag name ... and
+yes, the search should allow entering a session name too". This page covers the Agent
+Harbor half. The old-school fleet question-answering half (the fleet tooling and its
+FastHTML questions app) is tracked there, not here. The design is
+[§ Tags](#tags). _Why:_ an agent knows facts about its question that the operator
+wants to sort and walk work by, and those facts change while the question waits.
+_Observed:_ a question created with a tag is found by searching for that tag; an
+agent's CLI call that changes the tags changes what an open inbox shows and finds,
+without losing an unsent answer.
 
 ## Feedback types
 
@@ -197,7 +223,7 @@ carries `options` or `questions`, not both.
       "question": "Where does the retry budget apply?",
       "options": [
         { "label": "Per run", "description": "No spec change; …" },
-        { "label": "Fleet-wide", "description": "Adds an FM-AREQ; …" }
+        { "label": "Fleet-wide", "description": "Adds an FM-REQ; …" }
       ]
     },
     {
@@ -241,11 +267,11 @@ Everything else happens behind that surface:
     ([Design-System.md → Motion](Design-System/Design-System.md#motion)).
   - Each option's description (its implications) and its links show beside it. A
     workspace path opens in the files sidebar
-    ([WebUI-Terminal-Links.md → TLINK-AREQ3](WebUI-Terminal-Links.md)). A description is not
+    ([WebUI-Terminal-Links.md → TLINK-REQ3](WebUI-Terminal-Links.md)). A description is not
     session activity, so the server sends no link spans for it: the WebUI resolves its paths
     with the terminal's resolver and draws them with the activity feed's link renderer. This is
     the one place the WebUI finds paths in text itself
-    ([Clickable-Identifiers.md → CLK-AREQ9](Clickable-Identifiers.md)).
+    ([Clickable-Identifiers.md → CLK-REQ9](Clickable-Identifiers.md)).
 - **The CLI, the TUI, chat channels and voice** ask the questions in order as numbered
   questions with lettered options. An option's requirement is read as part of its
   description, and a question with no option available is skipped. `ah feedback show`,
@@ -612,7 +638,7 @@ WebUI and the editor extensions handle annotated responses identically.
 
 ☐ Proposed (operator, 2026-11-19). The WebUI shows open requests as
 **questions** at the top of the session's central column
-([WebUI-Task-Details-Page.md → TDP-AREQ22](WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
+([WebUI-Task-Details-Page.md → TDP-REQ22](WebUI-Task-Details-Page.md#tdp-req22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
 The point of the content directory is that "the agent working on a particular
 session can design something very custom when presenting the user with an
 input request. It can for example, plot some data, ask the user to choose
@@ -758,7 +784,7 @@ path or an inline string; the SDK uploads if needed.
 
 ## Referenced files
 
-_Serves: AFB-AREQ1, AFB-AREQ2, AFB-AREQ3._ ☐ Proposed, not built.
+_Serves: AFB-REQ1, AFB-REQ2, AFB-REQ3._ ☐ Proposed, not built.
 
 A request's content directory holds a snapshot of every file its page mentions, and
 the request lists them, so a surface can show them in a sidebar beside the form:
@@ -1061,7 +1087,7 @@ with the foundation's chart module.
   ([CSP applied to served content](#csp-applied-to-served-content)).
 - **Templates.** The kit ships template content directories, which are also
   the Storybook stand-ins' examples
-  ([WebUI-Task-Details-Page.md → TDP-AREQ22](WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)):
+  ([WebUI-Task-Details-Page.md → TDP-REQ22](WebUI-Task-Details-Page.md#tdp-req22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)):
   - a chart with a control;
   - three designs to compare;
   - a confirmation with a diff and a diagram;
@@ -1096,7 +1122,7 @@ own controls, so the form appears as fast as the rest of its screen and
 looks like the client.
 
 The subset is the feedback kit plus static content, `<video>` and `<audio>`
-media, the safe vector subset of SVG (AFB-AREQ7), and optional inline/content-directory `<script>` (per AFB-AREQ6 and UIK-AREQ4:
+media, the safe vector subset of SVG (AFB-REQ7), and optional inline/content-directory `<script>` (per AFB-REQ6 and UIK-REQ4:
 declarative markup and declarative charts stay the default; author script is
 allowed when interactivity strongly improves the operator's decision, and
 external script URLs remain disallowed):
@@ -1137,7 +1163,7 @@ external script URLs remain disallowed):
   child combinations. There are no `@import` rules, animations, transitions,
   fixed or absolute positioning, or pseudo-elements.
 
-- **Media & vector graphics (AFB-AREQ7).** `audio`, with `source`, whose
+- **Media & vector graphics (AFB-REQ7).** `audio`, with `source`, whose
   source is a file of the content directory or a `data:` URL (`controls`,
   `preload`, `muted`, `loop`, `src`, `type`). Inline `svg` limited to the
   safe vector subset: the elements `svg`, `g`, `rect`, `line`, `polyline`,
@@ -1186,12 +1212,12 @@ The WebUI keeps rendering every form in its sandboxed iframe, portable or
 not; nothing in this subsection changes how the WebUI renders a form.
 
 _Observed by:_ every kit template validates with its updated verdict under
-AFB-AREQ6 (`portable-decision`, `notice-video`, and scripted templates with
+AFB-REQ6 (`portable-decision`, `notice-video`, and scripted templates with
 allowed CSS/markup validate as portable; disallowed external script URLs,
 disallowed CSS properties or selectors, and unknown `ah-` classes report
 violations); a test form using each element, attribute and CSS property of the
 allowlist (including `<video>`/`<source>` and inline `<script>`) validates as
-portable. Under AFB-AREQ7 the `notice-audio` and `inline-svg-diagram` fixtures
+portable. Under AFB-REQ7 the `notice-audio` and `inline-svg-diagram` fixtures
 validate as portable, while an external `<audio>` source and an `<svg>` holding
 `foreignObject`, `script`, `filter`, an external `image` or an `on*` attribute
 each report a violation.
@@ -1298,7 +1324,7 @@ Error / timeout branches:
 
 ## Comments and in-place revisions
 
-_Serves: AFB-AREQ3, AFB-AREQ4, AFB-AREQ5._ ☐ Proposed, not built.
+_Serves: AFB-REQ3, AFB-REQ4, AFB-REQ5._ ☐ Proposed, not built.
 
 **A comment does not answer.** Every surface that shows a pending request has a
 comment strip below the form. Sending it records a comment on the request and leaves
@@ -1369,6 +1395,102 @@ _Observed by:_ a comment on a pending request appears on the session's
 pending; a revision bumps `revision`, keeps the thread and appends the note, re-packages
 the referenced files, and reloads the WebUI and the terminal client with the draft of an
 unchanged field kept; revising a responded or withdrawn request is refused with `409`.
+
+## Tags
+
+_Serves: AFB-REQ8, WINBOX-REQ4._ ☐ _Approved 2026-12-26 by ZK (AFB-REQ8, WINBOX-REQ4)._
+
+Tags are free-form strings such as `sitting-at:workstation`, `bios` or
+`release-gate`. The asking agent sets them when it creates the request. Any caller
+allowed to change them (see "Who changes them" below) may add, remove, replace or
+clear them at any time while the request exists. It does so through REST, the
+TypeScript REST client, or the CLI (`ah feedback tag`, `ah inbox tag`).
+Every surface that shows the question shows its tags, and the inbox is searched by
+them.
+
+A request's `tags` is an ordered list of free-form strings. The server normalizes
+every list it is given, the same way at creation and on every change:
+
+- each tag is trimmed of surrounding whitespace; a tag left empty is dropped;
+- a tag holding a character of the Unicode general categories `Cc` (control),
+  `Cf` (format: bidirectional embeddings, overrides, isolates and marks,
+  zero-width characters, the soft hyphen, the byte-order mark, tag characters),
+  `Zl` (U+2028) or `Zp` (U+2029) is refused (`400`), so a tag cannot inject
+  control, bidirectional or zero-width format, or line/paragraph-separator code
+  points; the refusal names the code point;
+- a tag with `#` right after whitespace inside it (`a #b`) is refused (`400`):
+  tags are shown as `#tag`, so it would read as two tags;
+- a tag longer than 128 bytes (UTF-8) is refused (`400`);
+- duplicates are dropped, compared ignoring case, keeping the first spelling and
+  its place (tags keep the case they were given: `BIOS` stays `BIOS`, and a later
+  `bios` is a duplicate of it);
+- a list of more than 32 tags after this is refused (`400`).
+
+A refusal names the tag and the rule. Tags carry no structure the server reads: a
+colon in `sitting-at:workstation` is part of the tag. A request created without
+`tags` has none (`[]`), as does every request stored before tags existed.
+
+**Changing them.** Tags change at any time while the request exists, whatever its
+status (a pending request's tags are what the inbox searches; an answered one's are
+its record). The change is one call:
+
+```
+PATCH /api/v1/tasks/{taskId}/feedback/{feedbackId}/tags
+PATCH /api/v1/sessions/{sessionId}/feedback/{requestId}/tags
+Content-Type: application/json
+
+{ "add"?: ["release-gate"], "remove"?: ["bios"], "set"?: ["a", "b"], "clear"?: true }
+
+→ 200 OK  { "id": "…", "taskId": "…", "sessionId": "…", "tags": ["a", "b", "release-gate"] }
+```
+
+The operations apply in this order: `clear` (empties the list) or `set` (replaces
+it; `clear` and `set` together are `400`), then `remove` (each tag that equals one
+of the list's, ignoring case), then `add` (appended in order, a duplicate dropped).
+The result is normalized as above, and a body that names no operation is `400`. The
+session route finds the request by its id among the requests that session raised
+(`404` otherwise), so `ah inbox tag` can act on an inbox item by its session and
+`requestId`. A change that leaves the list as it was writes nothing, wakes no
+reader, logs nothing, and still answers `200`. On a daemon, the session route
+forwards a change for a connected server's session to that server, which applies
+it ([REST-Service/API.md → List / get / respond / withdraw](REST-Service/API.md#list--get--respond--withdraw)).
+
+**Tags from other servers.** A connected server, or a hand-off target whose request
+is mirrored here, may not enforce these rules (an older server, or one not trusted).
+Its tags are cleaned wherever they enter: every `Cc`, `Cf`, `Zl` or `Zp` character is
+removed, and each tag is trimmed, cut to 128 bytes and dropped when empty, when it has
+`#` right after whitespace, or when it is a case duplicate, at most 32 kept
+(`ah_rest_api_contract::sanitize_remote_tags`). The CLI prints any such character as
+`\u{XXXX}`, never raw. A mirror's tags follow the remote request's while both wait; a
+local `PATCH` on a mirror is refused (`409`).
+
+A change wakes the inbox's live readers: `GET /api/v1/inbox/events` sends a
+`changed` frame with reason `rank` (an item's content changed), and every surface
+showing the item reads it again under its own refresh rule
+([WebUI-PRD.md → WINBOX-REQ1](WebUI-PRD.md#winbox-req1-show-all-in-the-bells-list-opens-the-inbox-page-every-item-as-a-long-list-of-cards-statusproposed),
+"A read never takes a form away"). The request's session log records a
+`feedback_tags_changed` event (`{ "feedbackId", "tags" }`).
+
+**Where tags show.** `tags` is on every feedback request the API returns
+(`FeedbackResponse`), on the inbox item of an `async_feedback` request, and on a
+`blocked_question` item whose `requestId` names a feedback request
+([REST-Service/API.md § Inbox](REST-Service/API.md#inbox)). `GET
+/api/v1/tasks/{taskId}/feedback?tag=<tag>` lists only the requests carrying the tag
+(ignoring case), and `GET /api/v1/inbox?q=` searches them
+([Inbox-Prioritization.md § Searching the inbox](Inbox-Prioritization.md#searching-the-inbox)).
+
+**Who changes them.** Any REST caller that may create or withdraw a request on the task
+may change its tags (`ah feedback tag`, `ah inbox tag`, `js-libs/rest-client`'s
+`updateFeedbackTags` and `updateSessionFeedbackTags`): an agent with REST access, a
+worker session, the operator. Neither a restricted Manager token (FM23) nor
+`TaskOrchestrationSDK`'s `AhSdkToken` (`crates/ah-rest-server/src/sdk_auth.rs`, which
+allows `GET`, `POST`, `PUT` and `DELETE` under `/feedback`, so `tags` on creation and
+reads work, while `PATCH` is refused `403`) may call `PATCH …/tags`: neither tags route
+is on the Manager-token or `AhSdkToken` `PATCH` allowlist
+(`crates/ah-rest-server/src/manager_consent.rs`, `sdk_auth.rs`), so both get `403`.
+Adding them is left to an explicit operator decision on token scope; until then a
+caller holding only a Manager or SDK token passes initial `tags` on creation and asks
+the operator or a REST-authenticated caller to re-tag.
 
 ## Speculative exploration
 
@@ -1457,7 +1579,7 @@ server gives a Manager's reframed question (`reframes`, below) whose original qu
 answered another way, or disappeared, before the reframed one was answered: the operator
 answered it in the agent's session or through **Ask the agent's question instead**, or the
 agent moved on or its session ended
-([Manager-Agent.md → A sub-agent's question](Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55);
+([Manager-Agent.md → A sub-agent's question](Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-req55);
 approved 2026-11-27 by ZK (ah-manager-questions q2); not built).
 
 (`responded` and `answered` are synonyms; the implementation uses
@@ -1490,7 +1612,8 @@ Content-Type: application/json
   "attachDiffs"?: ["3f2a9c1"],
   "autoAttach"?: true,                   // false: package only attachFiles / attachDiffs
   "priorityBoost"?: false,               // the asker asks for one level sooner (never urgent)
-  "boostReason"?: "string"               // why, at most 160 characters; implies priorityBoost
+  "boostReason"?: "string",              // why, at most 160 characters; implies priorityBoost
+  "tags"?: ["bios", "sitting-at:workstation"]  // free-form, normalized (§ Tags); default []
 }
 
 → 201 Created
@@ -1510,6 +1633,7 @@ Content-Type: application/json
   "delivery": { "channel": "launcher", "mode": "request", "needs": [...], "unmet": [], "link": "...", "state": "delivered", ... },
   "portable"?: { "conforms": false, "violations": [{ "file": "index.html", "line": 12, "kind": "element", "name": "script" }] },
   "revision": 1,
+  "tags": ["bios", "sitting-at:workstation"],
   "referencedFiles"?: [{ "id": "f1", "label": "crates/ah-recorder/src/link_resolver.rs", "origin": "host:/…/link_resolver.rs", "kind": "file", "src": "files/ah-recorder--src--link_resolver.rs", "size": 18211 }],
   "packaging"?: [{ "mention": "config/.env.local", "outcome": "blocked", "reason": ".env*" }]
 }
@@ -1819,10 +1943,14 @@ A request's speculative exploration (see "Speculative exploration") is part of
 the database row and is returned with the request, so it outlives the sessions
 it names.
 
+A request's tags (see "Tags") are a column of its row (`tags`, a JSON array, `[]`
+by default; the migration that adds it gives every existing row `[]`), so a
+change survives a restart and every reader of the row sees it.
+
 ## Asynchronous questions from the LLM proxy
 
 With [`active-proxy.rewrite-sync-questions`](Active-Proxy.md#asynchronous-question-rewrite)
-on (AP-AREQ1), the LLM proxy rewrites an agent's blocking question tool call
+on (AP-REQ1), the LLM proxy rewrites an agent's blocking question tool call
 into a shell call of `<target-cmd> --tool <name>`, with the raw JSON arguments
 in `--payload-file <path> --unlink` (a `0600` file the target reads and
 removes) or on stdin (a here-document). `ah feedback create --from-tool` is the
@@ -1830,7 +1958,7 @@ native target. It reads the payload, maps the tool's question shape
 (`AskUserQuestion` `questions[]` with `options[]`, `request_user_input`,
 `ask_question`) onto a `question` or `options` request of the session it runs
 in (`AH_SESSION_ID`), packages referenced files as any request does
-(AFB-AREQ1, AFB-AREQ2), and prints the request id, its status and the
+(AFB-REQ1, AFB-REQ2), and prints the request id, its status and the
 `ah feedback show --task <tid> <fid> --with-request` command to stdout. It
 exits 0 once the request is created. A payload's optional `priority_boost` and
 `boost_reason` become the request's `priorityBoost` and `boostReason`. The fleet

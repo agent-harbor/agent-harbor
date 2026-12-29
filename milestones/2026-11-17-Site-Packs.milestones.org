@@ -12,10 +12,10 @@
 * Introduction
 :PROPERTIES:
 :initiative_goals: The library of supported web sites grows over time and stays working: an agent-written site tool becomes a reviewable, promotable site pack; global sites ship as bundled add-ons, regional sites through the marketplace; health checks catch breakage.
-:related_specs: specs/Extensions.md (Site packs, SITE-AREQ1-SITE-AREQ6), specs/Browser-Automation/Browser-Command.md (BRW-AREQ1-BRW-AREQ3, real-site suite), specs/Organizational-Context.md, specs/Scheduled-Tasks.md, ah-lib/skills/Accounting-Operations.md
+:related_specs: specs/Extensions.md (Site packs, SITE-REQ1-SITE-REQ6), specs/Browser-Automation/Browser-Command.md (BRW-REQ1-BRW-REQ3, real-site suite), specs/Organizational-Context.md, specs/Scheduled-Tasks.md, ah-lib/skills/Accounting-Operations.md
 :END:
 
-The requirements are SITE-AREQ1-SITE-AREQ6 in specs/Extensions.md; this file
+The requirements are SITE-REQ1-SITE-REQ6 in specs/Extensions.md; this file
 plans the work and names the tests. Packs and fixtures in this repository use
 no real account data; real site lists stay in user configuration.
 
@@ -38,10 +38,10 @@ no real account data; real site lists stay in user configuration.
 :external_prereqs: milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org AQ10
 :END:
 
-Serves SITE-AREQ1 and SITE-AREQ3.
+Serves SITE-REQ1 and SITE-REQ3.
 
 *** Deliverables
-- [X] =[[site_packs]]= in =extension.toml= with the descriptor of SITE-AREQ1,
+- [X] =[[site_packs]]= in =extension.toml= with the descriptor of SITE-REQ1,
   validated on install; =ah browser= runs a pack's scripts by pack and
   script name (=ah browser run-script --pack <pack> <script>=;
   =crates/ah-extensions/src/site_pack.rs=, =crates/ah-cli/src/browser_site_pack.rs=).
@@ -171,7 +171,7 @@ Serves SITE-AREQ1 and SITE-AREQ3.
 :complexity: medium
 :END:
 
-Serves SITE-AREQ2.
+Serves SITE-REQ2.
 
 *** Deliverables
 - [X] Promote a workspace pack to the organization's set after a person's
@@ -242,7 +242,7 @@ Serves SITE-AREQ2.
 - Person-only and grants: both kinds have no session capability, the decision
   needs exactly the kind's category, agent credentials and agent-role JWTs are
   refused (=site_pack_promotion_and_publication_need_a_person_with_their_own_grant=).
-- Publication requiring a prior promotion is kept: SITE-AREQ2 asks for a
+- Publication requiring a prior promotion is kept: SITE-REQ2 asks for a
   person's review before a pack leaves the workspace in either direction and
   =publication.approve= on top for outward; the review is the =org.change=
   decision, so =publication.approve= alone never admits code. Documented in
@@ -279,7 +279,7 @@ Serves SITE-AREQ2.
 :external_prereqs: milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org AQ6
 :END:
 
-Serves SITE-AREQ5 (and the cross-reference in BRW-AREQ1).
+Serves SITE-REQ5 (and the cross-reference in BRW-REQ1).
 
 *** Deliverables
 - [X] The real-site suite takes its sites and flows from installed packs'
@@ -330,7 +330,7 @@ Serves SITE-AREQ5 (and the cross-reference in BRW-AREQ1).
 *** Status (2026-11-25, implementation agent)
 - What was built: =ah browser real-sites= runs every installed site pack's
   health check besides the suite file's sites, on the suite's existing
-  per-user schedule (BRW-AREQ1); a broken version raises one publisher issue
+  per-user schedule (BRW-REQ1); a broken version raises one publisher issue
   (bundled or Marketplace pack) or one repair task (a task draft for the
   workspace an unsigned local install came from), deduplicated by a locked
   health ledger; the fix is a new pack version that the SP1 gate holds until
@@ -431,7 +431,7 @@ Serves SITE-AREQ5 (and the cross-reference in BRW-AREQ1).
 :complexity: medium
 :END:
 
-Serves SITE-AREQ2, SITE-AREQ4 and SITE-AREQ6.
+Serves SITE-REQ2, SITE-REQ4 and SITE-REQ6.
 
 *** Deliverables
 - [X] Bundled, disabled-by-default packs in =ah-lib/extensions/= for an initial
@@ -502,7 +502,7 @@ Serves SITE-AREQ2, SITE-AREQ4 and SITE-AREQ6.
 :complexity: small
 :END:
 
-Serves SITE-AREQ3. Spec: specs/Browser-Automation/Browser-Command.md "Site
+Serves SITE-REQ3. Spec: specs/Browser-Automation/Browser-Command.md "Site
 packs", "Confinement in the host" and "Durable instances". Today the run's
 end disposes of the script sandbox and sets =instance.sitePackPolicy= to
 =undefined= (=electron-app/src/main/automation-rpc.ts=); a durable

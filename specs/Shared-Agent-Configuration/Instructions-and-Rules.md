@@ -11,8 +11,8 @@ last_updated: 2026-12-28
 # Instructions and scoped rules
 
 > ☐ Proposed. Part of [Shared Agent Configuration](README.md). Serves
-> [SAC-AREQ2](README.md#sac-areq2-every-configuration-concept-that-third-party-agents-share-has-agent-harbor-configuration-values)
-> and SAC-AREQ3.
+> [SAC-REQ2](README.md#sac-req2-every-configuration-concept-that-third-party-agents-share-has-agent-harbor-configuration-values)
+> and SAC-REQ3.
 
 Every surveyed agent reads standing instructions from Markdown files
 (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `QWEN.md`, `.goosehints`, …), at a user
@@ -91,9 +91,9 @@ left out.
 
 ### `agents-md`
 
-Serves: SAC-AREQ6, SAC-AREQ7; settled in design review on 2026-12-27, with
+Serves: SAC-REQ6, SAC-REQ7; settled in design review on 2026-12-27, with
 "measure first"; the principles are the operator's statements of 2026-12-16
-(SAC-AREQ7 to 10).
+(SAC-REQ7 to 10).
 Implemented except the proxy's read injection (SAC-M16 phase 2c for the
 session-start trigger, phase 2d for the nested one). The chain is `plan`
 in `crates/ah-agents/src/agent_config/agents_md.rs`; Antigravity CLI's flag
@@ -118,7 +118,7 @@ copy is not added blindly.
 
 **Delivery.** An agent that does not read the file natively, or whose
 condition does not hold, gets it through the first of these its facet record
-allows, in the order of SAC-AREQ7: configuring the agent (steps 1 to 3),
+allows, in the order of SAC-REQ7: configuring the agent (steps 1 to 3),
 then the proxy (step 4), and the last resort (steps 5 and 6) only where no
 proxy step is available. Steps 1 to 3 use the agent's own instruction
 mechanism under the
@@ -279,7 +279,7 @@ agent supports is delivered in its native rule form; any other is reported
 or `manual` rule is not loaded always).
 
 A `paths` rule the agent's native form cannot carry (no `paths` support, or a
-glob its form refuses, below) goes to the proxy (SAC-AREQ7, SAC-AREQ9): its
+glob its form refuses, below) goes to the proxy (SAC-REQ7, SAC-REQ9): its
 text is written to a session-private rule file, and the proxy injects a read
 of that file once the agent touches a workspace path its globs match
 ([Proxy-Delivery.md § The read injection](Proxy-Delivery.md#the-read-injection)).

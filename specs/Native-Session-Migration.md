@@ -94,12 +94,12 @@ restored. Recurring cron jobs expire after 7 days. A converted file carries no
 Claude Code cron jobs, so state from the source agent has to be re-armed
 explicitly (R7).
 
-## Authoritative Requirements
+## Requirements
 
 Namespace `NSM`. R1 to R8 below are the design requirements of the
 migration path; this section holds the operator's own decisions.
 
-### NSM-AREQ1: The AntiGravity conversation ID in the history of commit 1f209a047 stays; history is not rewritten `[status:approved]`
+### NSM-REQ1: The AntiGravity conversation ID in the history of commit 1f209a047 stays; history is not rewritten `[status:approved]`
 
 ✓ Holds today; nothing is to be done. Operator decision of 2026-11-11.
 

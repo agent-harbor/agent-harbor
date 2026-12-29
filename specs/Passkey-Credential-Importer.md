@@ -5,7 +5,7 @@
 > **Status:** ✓ Approved 2026-11-18 by Zahary Karadjov, on the decisions below
 > (§ Decisions 1-8). Nothing here is implemented yet; the operator wants a final
 > read of the text before implementation starts. This spec feeds the pool of
-> [VAR-AREQ3](Credentials-Management.md#var-areq3-an-accounts-pool-of-credentials-decides-which-accounts-are-admissible),
+> [VAR-REQ3](Credentials-Management.md#var-req3-an-accounts-pool-of-credentials-decides-which-accounts-are-admissible),
 > whose decisions Q120-Q126 are approved (2026-11-16).
 
 ## Summary
@@ -29,7 +29,7 @@ Three rules govern the whole design:
 3. **The vault is the one place.** A vaulted passkey follows the vault sync and
    held-entry rules of
    [Vault-Account-Registry.md](Vault-Account-Registry.md) and
-   [VAR-AREQ1](Credentials-Management.md#var-areq1-every-account-the-fleet-uses-is-managed-and-observed-in-the-vault).
+   [VAR-REQ1](Credentials-Management.md#var-req1-every-account-the-fleet-uses-is-managed-and-observed-in-the-vault).
 
 ## Caveat: which passkeys can be imported
 
@@ -116,7 +116,7 @@ TOTP seed and the AH-managed soft passkey of
   the run.
 - **Single-holder session.** The rule that stays single-holder is the session.
   A provider session minted by a passkey sign-in is one rotation family with one
-  holder, as any rotating credential is (CRED-AREQ6, Q84). It is never copied
+  holder, as any rotating credential is (CRED-REQ6, Q84). It is never copied
   to a second device.
 - **Vault object.** Sealed with the `ah-vault` stack
   (XChaCha20-Poly1305, commitment tag, the wrapped key of the vault), under a
@@ -239,7 +239,7 @@ Verified 2026-11-18 against the Codex source clone at `third-party/codex`
   (§ Decisions 5). The source check does not verify the page's behaviour.
 
 This linkage is why `chatgpt` is the first enabled provider: a passkey sign-in
-on the ChatGPT account mints the Codex session that the VAR-AREQ3 pool counts.
+on the ChatGPT account mints the Codex session that the VAR-REQ3 pool counts.
 
 ## Decisions (operator)
 
@@ -269,7 +269,7 @@ on the ChatGPT account mints the Codex session that the VAR-AREQ3 pool counts.
    is not a universal switch, and the earlier wording that dropped the
    provider-capability gate is superseded. `chatgpt` (OpenAI) is confirmed by the
    operator and enabled. It is the account the Codex session mints from, so it
-   covers the VAR-AREQ3 pool path (§ Provider linkage). Other providers, such as
+   covers the VAR-REQ3 pool path (§ Provider linkage). Other providers, such as
    Anthropic/Claude, are not assumed to support passkey login. For them the importer
    and the virtual authenticator apply only where the provider supports it, and
    their per-provider config stays off by default. AH keeps a lightweight first-run

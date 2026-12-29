@@ -10,7 +10,8 @@
 //! widens a plugin's intent requests stays pending under `only-manual-update`
 //! and `auto-update-only-with-the-same-capabilities` and installs under
 //! `auto-update-always`, while an update with the same requests installs under
-//! the second policy.
+//! the second policy. Adding or removing an Extension takes the same role: any
+//! other caller is refused and nothing is written.
 //!
 //! No mocks: a real server ([`RestHarness`], multi-tenant mode, its migrated
 //! SQLite), real signed artifacts in a real registry, signed tenant JWTs, and
@@ -23,6 +24,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use ah_extensions::capability::{CapabilityAccess, CapabilitySubject, PartType};
+use ah_extensions::site_pack_promotion::CapturedSitePacks;
 use ah_extensions::{
     PartGrant, PublisherIdentity, Registry, TrustedGrants, TrustedScope, load_extension,
 };
@@ -557,5 +559,356 @@ async fn an_update_that_widens_the_intents_waits_unless_the_policy_extends_grant
         popup_outcome(&fx, &mut log, &org_always).await,
         "deliver-session"
     );
+    fx.harness.shutdown();
+}
+
+/// The configuration file and the whole Extension store under `home`, as path
+/// and bytes: what adding or removing an Extension writes.
+fn written_state(home: &std::path::Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut state = std::collections::BTreeMap::new();
+    let mut pending = vec![
+        home.join("config.toml"),
+        home.join("extensions"),
+        home.join("extras"),
+    ];
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            pending.extend(std::fs::read_dir(&path).unwrap().map(|entry| entry.unwrap().path()));
+        } else if path.is_file() {
+            let bytes = std::fs::read(&path).unwrap();
+            state.insert(path, bytes);
+        }
+    }
+    state
+}
+
+/// `POST /extensions` and `DELETE /extensions/{name}` through the real router:
+/// a viewer, a member and a `user` get `403` and leave the configuration and
+/// the store byte for byte as they were, `purge` included; an owner and an
+/// operator add and remove. (A single-user server's caller is its owner:
+/// `extensions_rest_lifecycle` adds and removes there.)
+#[tokio::test]
+async fn adding_or_removing_an_extension_needs_the_owner_or_operator_role() {
+    use reqwest::Method;
+
+    let mut log = TestLog::new("adding_or_removing_an_extension_needs_the_owner_or_operator_role");
+    let fx = Fixture::start().await;
+    let home = fx.work.path().join("ah-home");
+    let source = |name: &str| {
+        let dir = fx.work.path().join(format!("add-{name}"));
+        std::fs::create_dir_all(dir.join("skills")).unwrap();
+        std::fs::write(dir.join("skills/note.md"), "# Note\n").unwrap();
+        std::fs::write(
+            dir.join("extension.toml"),
+            format!(
+                "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"A note.\"\n\
+                 [[skills]]\npath = \"skills/note.md\"\n"
+            ),
+        )
+        .unwrap();
+        dir
+    };
+    let add = |name: &str| json!({ "name": name, "from": source(name) });
+    let (owner, _, org) = fx.org();
+    let operator = bearer(&fx.secret, &format!("operator-{org}"), &org, "operator");
+
+    // One Extension is already there, so a removal has something to remove.
+    let (status, body) = fx
+        .send(
+            &mut log,
+            Method::POST,
+            "/extensions",
+            &owner,
+            Some(add("kept")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["default"], json!(["kept"]));
+    let before = written_state(&home);
+    assert!(
+        before.contains_key(&home.join("extensions/kept/extension.toml"))
+            && before.contains_key(&home.join("config.toml")),
+        "the snapshot must cover the configuration and the store: {:?}",
+        before.keys()
+    );
+
+    for role in ["viewer", "member", "user"] {
+        let caller = bearer(&fx.secret, &format!("{role}-{org}"), &org, role);
+        for (method, path, body) in [
+            (Method::POST, "/extensions", Some(add("other"))),
+            (Method::DELETE, "/extensions/kept", None),
+            (Method::DELETE, "/extensions/kept?purge=true", None),
+        ] {
+            let (status, answer) = fx.send(&mut log, method.clone(), path, &caller, body).await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{role} {method} {path}: {answer}"
+            );
+            assert!(
+                answer.to_string().contains("needs the organization owner or operator role"),
+                "{role} {method} {path}: {answer}"
+            );
+            assert_eq!(
+                written_state(&home),
+                before,
+                "{role} {method} {path} must write nothing"
+            );
+        }
+    }
+
+    // An operator adds and purges; the owner removes the first one.
+    let (status, body) = fx
+        .send(
+            &mut log,
+            Method::POST,
+            "/extensions",
+            &operator,
+            Some(add("other")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(home.join("extensions/other/extension.toml").is_file());
+    let (status, body) = fx
+        .send(
+            &mut log,
+            Method::DELETE,
+            "/extensions/other?purge=true",
+            &operator,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!home.join("extensions/other").exists());
+    let (status, body) = fx
+        .send(
+            &mut log,
+            Method::DELETE,
+            "/extensions/kept?purge=true",
+            &owner,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["default"], json!([]));
+    assert!(!home.join("extensions/kept").exists());
+    fx.harness.shutdown();
+}
+
+/// Every file below `roots`, as path and bytes.
+fn files_under(roots: &[PathBuf]) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut state = std::collections::BTreeMap::new();
+    let mut pending = roots.to_vec();
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            pending.extend(std::fs::read_dir(&path).unwrap().map(|entry| entry.unwrap().path()));
+        } else if path.is_file() {
+            state.insert(path.clone(), std::fs::read(&path).unwrap());
+        }
+    }
+    state
+}
+
+/// Restores the test process's working directory, which the server reads as
+/// its workspace root (`.ah/org/extensions` is the organization's registry).
+struct CwdGuard(PathBuf);
+
+impl Drop for CwdGuard {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.0);
+    }
+}
+
+/// `POST /extensions/publish` through the real router: a viewer, a member and
+/// a `user` get `403` for an organization-internal and an outward publish, and
+/// the store, the organization's registry and the Marketplace registry stay
+/// byte for byte as they were; so does an Extension that declares a valid site
+/// pack beside other content or beside one more manifest key, and one whose
+/// site pack does not load. An Extension that carries only site packs (scripts
+/// and a fixture directory) still takes the approval path without the role.
+/// An owner and an operator publish to both registries.
+#[tokio::test]
+async fn publishing_an_extension_needs_the_owner_or_operator_role() {
+    use reqwest::Method;
+
+    let mut log = TestLog::new("publishing_an_extension_needs_the_owner_or_operator_role");
+    let fx = Fixture::start().await;
+    let home = fx.work.path().join("ah-home");
+    let workspace = fx.work.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let _cwd = CwdGuard(std::env::current_dir().unwrap());
+    std::env::set_current_dir(&workspace).unwrap();
+    let org_registry = workspace.join(".ah/org/extensions");
+    let market = fx.work.path().join("market");
+    let source = |name: &str| {
+        let dir = fx.work.path().join(format!("publish-{name}"));
+        std::fs::create_dir_all(dir.join("skills")).unwrap();
+        std::fs::write(dir.join("skills/note.md"), "# Note\n").unwrap();
+        std::fs::write(
+            dir.join("extension.toml"),
+            format!(
+                "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"A note.\"\n\
+                 [[skills]]\npath = \"skills/note.md\"\n"
+            ),
+        )
+        .unwrap();
+        dir
+    };
+    // A site pack, alone, beside a skill or beside one more manifest key. A
+    // valid pack names a fixture directory; one without fixtures does not
+    // load (`capture` refuses it).
+    let site_pack_source = |name: &str, with_skill: bool, extra_key: &str, fixtures: bool| {
+        let dir = fx.work.path().join(format!("publish-{name}"));
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::write(dir.join("scripts/search.js"), "return 'listings';\n").unwrap();
+        let fixtures_line = if fixtures {
+            std::fs::create_dir_all(dir.join("fixtures/shop")).unwrap();
+            std::fs::write(dir.join("fixtures/shop/search.html"), "<p>results</p>\n").unwrap();
+            "fixtures = [\"fixtures/shop\"]\n"
+        } else {
+            ""
+        };
+        let mut manifest = format!(
+            "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"Shop tools.\"\n{extra_key}\n\
+             [[site_packs]]\nname = \"shop\"\nclass = \"dealer-shop\"\n\
+             domains = [\"shop.example\"]\nlogin = \"interactive\"\n\
+             terms_posture = \"allows-reading\"\n{fixtures_line}\
+             health_check = {{ script = \"search\", url = \"https://shop.example/\" }}\n\n\
+             [[site_packs.scripts]]\nname = \"search\"\npath = \"scripts/search.js\"\n"
+        );
+        if with_skill {
+            std::fs::create_dir_all(dir.join("skills")).unwrap();
+            std::fs::write(dir.join("skills/note.md"), "# Note\n").unwrap();
+            manifest.push_str("\n[[skills]]\npath = \"skills/note.md\"\n");
+        }
+        std::fs::write(dir.join("extension.toml"), manifest).unwrap();
+        dir
+    };
+    let internal = |dir: &std::path::Path| json!({ "path": dir, "requester": "rest-test", "orgInternal": true });
+    let outward = |dir: &std::path::Path| json!({ "path": dir, "requester": "rest-test", "marketplace": market });
+    let (owner, _, org) = fx.org();
+    let operator = bearer(&fx.secret, &format!("operator-{org}"), &org, "operator");
+    let snapshot = || files_under(&[home.clone(), workspace.join(".ah"), market.clone()]);
+
+    let refused = source("refused");
+    let mixed = site_pack_source("mixed-tools", true, "", true);
+    let extra_key = site_pack_source("keyed-tools", false, "default_enabled = true\n", true);
+    let unloadable = site_pack_source("unloadable-tools", true, "", false);
+    let packs_only = site_pack_source("shop-tools", false, "", true);
+    // The rows below are only meaningful if the site-pack branch is reached:
+    // every valid fixture loads, and the unloadable one does not.
+    for dir in [&mixed, &extra_key, &packs_only] {
+        if let Err(error) = CapturedSitePacks::capture(dir) {
+            panic!(
+                "{} must load as a site-pack Extension: {error}",
+                dir.display()
+            );
+        }
+    }
+    assert!(
+        CapturedSitePacks::capture(&unloadable).is_err(),
+        "a site pack without fixtures must not load"
+    );
+    let before = snapshot();
+    for role in ["viewer", "member", "user"] {
+        let caller = bearer(&fx.secret, &format!("{role}-{org}"), &org, role);
+        for (what, body) in [
+            ("internal", internal(&refused)),
+            ("outward", outward(&refused)),
+            ("mixed internal", internal(&mixed)),
+            ("mixed outward", outward(&mixed)),
+            ("extra key internal", internal(&extra_key)),
+            ("extra key outward", outward(&extra_key)),
+            ("unloadable mixed internal", internal(&unloadable)),
+            ("unloadable mixed outward", outward(&unloadable)),
+        ] {
+            let (status, answer) = fx
+                .send(
+                    &mut log,
+                    Method::POST,
+                    "/extensions/publish",
+                    &caller,
+                    Some(body),
+                )
+                .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{role} {what}: {answer}");
+            assert!(
+                answer.to_string().contains(
+                    "publishing an Extension needs the organization owner or operator role"
+                ),
+                "{role} {what}: {answer}"
+            );
+            assert_eq!(snapshot(), before, "{role} {what} must write nothing");
+        }
+    }
+
+    // An Extension that carries only a site pack (its scripts and a fixture
+    // directory) is not refused for the role: it waits for a person's approval
+    // of the pack. Nothing is published; the store gains only the server's
+    // publisher identity and the audit line that every refused promotion
+    // leaves.
+    let member = bearer(&fx.secret, &format!("member-{org}"), &org, "member");
+    let (status, answer) = fx
+        .send(
+            &mut log,
+            Method::POST,
+            "/extensions/publish",
+            &member,
+            Some(internal(&packs_only)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    assert!(
+        answer.to_string().contains("SITE_PACK_UNAPPROVED"),
+        "{answer}"
+    );
+    assert!(
+        !answer.to_string().contains("owner or operator role"),
+        "{answer}"
+    );
+    let publisher_seed = home.join("extensions/publisher.seed");
+    let audit_log = home.join("extensions/site-pack-audit.jsonl");
+    let mut waiting = snapshot();
+    assert!(
+        waiting.remove(&publisher_seed).is_some(),
+        "the server's publisher identity is created"
+    );
+    let audit = String::from_utf8(waiting.remove(&audit_log).unwrap_or_default()).unwrap();
+    assert_eq!(
+        audit.lines().count(),
+        1,
+        "one audit line for the refused promotion: {audit}"
+    );
+    assert!(audit.contains("\"promotion_refused\""), "{audit}");
+    assert_eq!(
+        waiting, before,
+        "a pack waiting for approval publishes nothing"
+    );
+
+    // An owner and an operator publish to both registries.
+    for (caller, name) in [(&owner, "owner-note"), (&operator, "operator-note")] {
+        let dir = source(name);
+        for (what, body, registry) in [
+            ("internal", internal(&dir), &org_registry),
+            ("outward", outward(&dir), &market),
+        ] {
+            let (status, answer) = fx
+                .send(
+                    &mut log,
+                    Method::POST,
+                    "/extensions/publish",
+                    caller,
+                    Some(body),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{name} {what}: {answer}");
+            let artifact = PathBuf::from(answer["artifactDir"].as_str().unwrap_or_default());
+            assert!(
+                artifact.starts_with(registry) && artifact.join("extension.toml").is_file(),
+                "{name} {what} is written into {}: {answer}",
+                registry.display()
+            );
+        }
+    }
     fx.harness.shutdown();
 }

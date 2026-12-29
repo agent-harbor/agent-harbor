@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # extension.toml - the bundled Hetzner server auction site pack
-# (specs/Extensions.md, "Site packs", SITE-AREQ2 and SITE-AREQ4; milestone SP4
+# (specs/Extensions.md, "Site packs", SITE-REQ2 and SITE-REQ4; milestone SP4
 # of milestones/2026-11-17-Site-Packs.milestones.org).
 #
 # Terms posture, from a reading on 2026-11-26 of Hetzner Online's public terms:

@@ -19,7 +19,7 @@ Users of Agent Harbor often manage multiple LLM accounts across different provid
 
 In Agent Harbor, a workspace is a collection of repositories (optionally governed by a workspace repository). When a task starts, a Manager session typically triages the work and reduces the workspace to a focused subset of repositories before launching or handing off to implementation agents. Once reduced, the **remaining list of repositories** in the session's workspace view—together with any repositories whose code has already entered the session's conversation history ($\text{GovernedRepos}(S) = \text{RemainingRepos}(S) \cup \text{HistoryExposedRepos}(S)$)—defines the code governed by the session's LLM policy.
 
-This campaign delivers end-to-end repository-scoped provider and account governance (`RAR-AREQ1`..`RAR-AREQ8` in `specs/Credentials-Management.md`), durable session-to-account affinity for prompt-cache preservation, and configurable 5-hour session limit wait-out semantics:
+This campaign delivers end-to-end repository-scoped provider and account governance (`RAR-REQ1`..`RAR-REQ8` in `specs/Credentials-Management.md`), durable session-to-account affinity for prompt-cache preservation, and configurable 5-hour session limit wait-out semantics:
 
 1. **Provider Prompt-Cache Account-Boundary Research (Upstream Docs + Empirical MITM)**:
    Audit upstream documentation across Anthropic (Claude), OpenAI (Codex), Google (Gemini), and xAI, and run empirical two-account MITM experiments via =llm-api-proxy raw-tls-mitm-launch= (testing both native agent resume/fork under Account $B$ and proxy-side header/body credential rewriting, across same-org and cross-account pairs) to verify how price-determining prompt caches are partitioned per account/organization and how cache TTLs and client HTTP timeouts interact with 5-hour session rate-limit wait-outs.
@@ -54,7 +54,7 @@ This campaign delivers end-to-end repository-scoped provider and account governa
 :complexity: medium
 :END:
 
-Conduct the upstream documentation review and empirical MITM research required to establish exact per-provider prompt-caching isolation boundaries (per-account / per-organization / per-subscription), cache TTL survival across rate-limit wait-outs, and per-agent HTTP timeout tolerances (`RAR-AREQ6`).
+Conduct the upstream documentation review and empirical MITM research required to establish exact per-provider prompt-caching isolation boundaries (per-account / per-organization / per-subscription), cache TTL survival across rate-limit wait-outs, and per-agent HTTP timeout tolerances (`RAR-REQ6`).
 
 *** Deliverables
 
@@ -122,7 +122,7 @@ Conduct the upstream documentation review and empirical MITM research required t
 :complexity: medium
 :END:
 
-Define the configuration schema for per-repository LLM provider and account restrictions (=[repo.llm-policy]=, workspace manifest per-repo entries, =[credentials.routing]= / =[[credentials.routing.rules]]=, and =[manager_agent.llm-policy]=), enforce security-critical monotonic narrowing across configuration scopes, and implement the pure intersection resolver over any governed repository set with detailed origin diagnostics (`RAR-AREQ1`..`RAR-AREQ4`).
+Define the configuration schema for per-repository LLM provider and account restrictions (=[repo.llm-policy]=, workspace manifest per-repo entries, =[credentials.routing]= / =[[credentials.routing.rules]]=, and =[manager_agent.llm-policy]=), enforce security-critical monotonic narrowing across configuration scopes, and implement the pure intersection resolver over any governed repository set with detailed origin diagnostics (`RAR-REQ1`..`RAR-REQ4`).
 
 *** Deliverables
 
@@ -192,7 +192,7 @@ Define the configuration schema for per-repository LLM provider and account rest
 :complexity: large
 :END:
 
-Connect workspace repository reduction (by a Manager session, =--repo= session view, or =ah repo select=) to =ExecutionProfile= contract resolution (=resolve_contract=) and both =ah-credentials= and =ah-cli= launch account selection so that implementation sessions derive their allowed providers and accounts strictly from $\text{GovernedRepos}(S)$ (`RAR-AREQ3`, `RAR-AREQ4`, `RAR-AREQ5`).
+Connect workspace repository reduction (by a Manager session, =--repo= session view, or =ah repo select=) to =ExecutionProfile= contract resolution (=resolve_contract=) and both =ah-credentials= and =ah-cli= launch account selection so that implementation sessions derive their allowed providers and accounts strictly from $\text{GovernedRepos}(S)$ (`RAR-REQ3`, `RAR-REQ4`, `RAR-REQ5`).
 
 *** Deliverables
 
@@ -275,7 +275,7 @@ Connect workspace repository reduction (by a Manager session, =--repo= session v
 :complexity: large
 :END:
 
-Persist the session-to-account association (=associated_account=, =associated_provider=, =account_lineage=, and =history_exposed_repositories=) in =SessionRecord= and =.ahr= archives, wire live =concurrent_sessions= accounting into credential selection, and preserve =associated_account= across session forks, crash recovery, and cross-executor leadership migration (=switch-os=) (`RAR-AREQ5`, `RAR-AREQ6`, `RAR-AREQ7`).
+Persist the session-to-account association (=associated_account=, =associated_provider=, =account_lineage=, and =history_exposed_repositories=) in =SessionRecord= and =.ahr= archives, wire live =concurrent_sessions= accounting into credential selection, and preserve =associated_account= across session forks, crash recovery, and cross-executor leadership migration (=switch-os=) (`RAR-REQ5`, `RAR-REQ6`, `RAR-REQ7`).
 
 *** Deliverables
 
@@ -391,7 +391,7 @@ Persist the session-to-account association (=associated_account=, =associated_pr
 :complexity: large
 :END:
 
-Implement configurable rate/usage-limit wait-out (=wait-out-session-limit-up-to = N= minutes) that checks the limit reset timestamp $\Delta t = t_{\text{reset}} - t_{\text{now}} \le N$ regardless of whether the limit is a 5-hour session limit or a weekly limit, client HTTP timeout =Dormant= parking fallback, and repository-policy-filtered runtime credential switching in =llm-api-proxy= and =ah-credentials= (`RAR-AREQ4`, `RAR-AREQ7`, `RAR-AREQ8`).
+Implement configurable rate/usage-limit wait-out (=wait-out-session-limit-up-to = N= minutes) that checks the limit reset timestamp $\Delta t = t_{\text{reset}} - t_{\text{now}} \le N$ regardless of whether the limit is a 5-hour session limit or a weekly limit, client HTTP timeout =Dormant= parking fallback, and repository-policy-filtered runtime credential switching in =llm-api-proxy= and =ah-credentials= (`RAR-REQ4`, `RAR-REQ7`, `RAR-REQ8`).
 
 *** Deliverables
 
@@ -478,7 +478,7 @@ Implement configurable rate/usage-limit wait-out (=wait-out-session-limit-up-to 
 :complexity: medium
 :END:
 
-Surface repository LLM policy resolution, session =associated_account= lineage, live 5-hour limit wait-out countdowns, and credential-switch history across CLI, REST API, TUI, and WebUI (`RAR-AREQ1`..`RAR-AREQ8`).
+Surface repository LLM policy resolution, session =associated_account= lineage, live 5-hour limit wait-out countdowns, and credential-switch history across CLI, REST API, TUI, and WebUI (`RAR-REQ1`..`RAR-REQ8`).
 
 *** Deliverables
 

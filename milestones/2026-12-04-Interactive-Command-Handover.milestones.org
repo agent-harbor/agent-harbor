@@ -7,13 +7,13 @@
   :current_milestone: ICH1
   :last_updated: 2026-12-10
   :next_steps: ICH1 complete; follow-ups: #723 (a terminal for Claude Code commands), #724 (real-agent tests and the LLM proxy), #726 (AH_HOME not passed to the agent); the WebUI card and relaying to a recorder on another host are not built
-  :executive_summary: The Rust half of AAH-AREQ5: an agent (or the fallback) hands a stuck interactive command to a person as an inbox item with a live terminal; the person answers, kills or hands it back, and the agent's monitor reports the outcome.
+  :executive_summary: The Rust half of AAH-REQ5: an agent (or the fallback) hands a stuck interactive command to a person as an inbox item with a live terminal; the person answers, kills or hands it back, and the agent's monitor reports the outcome.
   :END:
 
 * Introduction
   :PROPERTIES:
   :initiative_goals: Build `ah agent ask-user`, the recorder's suspended auto-termination and fallback routing, the AntiHaltBlock "ASK THE USER" text, the monitor event, and the REST routes and PTY stream reference the WebUI's inbox card (landed on ux-home at 058b3eef53) needs.
-  :related_specs: [[file:../specs/Agent-Anti-Halting.md][Agent Anti-Halting]] (AAH-AREQ5, AAH-AREQ2), [[file:../specs/CLI/server.md][CLI/server.md § Proposed: handing a command to a person]], [[file:../specs/Inbox-Prioritization.md][Inbox Prioritization § Inbox Items]], [[file:../specs/REST-Service/API.md][REST API § Inbox]], [[file:../specs/WebUI-PRD.md][WebUI PRD]] (WINBOX-AREQ2), [[file:../specs/Agent-Notification-Channel.md][Agent Notification Channel]]
+  :related_specs: [[file:../specs/Agent-Anti-Halting.md][Agent Anti-Halting]] (AAH-REQ5, AAH-REQ2), [[file:../specs/CLI/server.md][CLI/server.md § Proposed: handing a command to a person]], [[file:../specs/Inbox-Prioritization.md][Inbox Prioritization § Inbox Items]], [[file:../specs/REST-Service/API.md][REST API § Inbox]], [[file:../specs/WebUI-PRD.md][WebUI PRD]] (WINBOX-REQ2), [[file:../specs/Agent-Notification-Channel.md][Agent Notification Channel]]
   :END:
 
   Handed over by agent-upgrades on 2026-12-04 (the WebUI side of the inbox page is on
@@ -42,10 +42,10 @@
     - [x] D1 =ah agent ask-user <COMMAND_ID> [--session] [--reason] [--json]= (crates/ah-cli/src/agent/background.rs beside =pty-snapshot=, =send-keys=, =kill=): one request to the recorder's control endpoint, returns at once, exit statuses as CLI/server.md says. Rename the heading to =### ah agent ask-user= (=cli_doc_flag_parity=).
     - [x] D2 Recorder (=BackgroundProcessManager=, =crates/ah-background-proc=): a command with a person has no auto-termination deadline; hand-back restarts it; a second ask-user on the same command is refused.
     - [x] D3 Fallback routing: a prompt matching a secret pattern (=password:=, =passphrase=, =verification code=, =Are you sure you want to continue connecting=, =[sudo] password for=) or the timeout with no agent action makes the item with the reason "The agent did not hand it over" instead of terminating the command.
-    - [x] D4 =AntiHaltBlock= lists the "ASK THE USER" alternative after =send-keys=, with AAH-AREQ5's wording.
+    - [x] D4 =AntiHaltBlock= lists the "ASK THE USER" alternative after =send-keys=, with AAH-REQ5's wording.
     - [x] D5 Monitor event (=ah agent monitor=, the notification channel) when the command exits while with a person, or is handed back: the command id, the exit status (or "handed back"), and the last output, quoted as data.
     - [x] D6 REST: =POST /sessions/{id}/commands/{commandId}/keys=, =…/kill=, =…/hand-back=, and the PTY stream reference the WebUI terminal attaches to (use the existing background-PTY stream if one exists; record what you chose in API.md). Keys typed by the person are never written to the session's transcript.
-    - [x] D7 AAH-AREQ5's "Observed" line filled from a real run (below), the Gap sentence updated.
+    - [x] D7 AAH-REQ5's "Observed" line filled from a real run (below), the Gap sentence updated.
 
 *** Verification
     Test-first: each test shown failing before its deliverable and passing after.
@@ -79,7 +79,7 @@
       falsifying_mutation: Three mutations each make the test fail: logging the keys request body (the secrecy assertion), and breaking the routing in the REST route and in the recorder
     - test_name: python3 scripts/real-agent-sudo-handover.py
       file: scripts/real-agent-sudo-handover.py
-      description: A real Codex session (its exec_command runs a command on a terminal; Claude Code's Bash tool gives a command no terminal, so a password prompt there fails at once and never reaches a hand-over, see AAH-AREQ5's Gap), under a scenario that runs an interactive command needing a person (a password prompt from a test helper, not real sudo), gets the block, calls ask-user with a reason and ends its turn; the person's keys through REST answer it; the monitor reports exit 0 with the last output. Run outside the test harness, because a test run may not reach the off-host LLM proxy (#724); the in-tree test real_agent_sudo_handover (crates/ah-cli/tests/real_agent_sudo_handover.rs) is gated on AH_TEST_REQUIRE_REAL_AGENTS=1 and cannot run under that guard yet.
+      description: A real Codex session (its exec_command runs a command on a terminal; Claude Code's Bash tool gives a command no terminal, so a password prompt there fails at once and never reaches a hand-over, see AAH-REQ5's Gap), under a scenario that runs an interactive command needing a person (a password prompt from a test helper, not real sudo), gets the block, calls ask-user with a reason and ends its turn; the person's keys through REST answer it; the monitor reports exit 0 with the last output. Run outside the test harness, because a test run may not reach the off-host LLM proxy (#724); the in-tree test real_agent_sudo_handover (crates/ah-cli/tests/real_agent_sudo_handover.rs) is gated on AH_TEST_REQUIRE_REAL_AGENTS=1 and cannot run under that guard yet.
       status: passing (run-5, Codex 0.167.1 exec_command, 2026-12-10; evidence docs/evidence/ich1-d7-real-codex-handover/run-5)
       vacuity_guard: Every record searched for the password is first shown to hold the run's other traces (536 files scanned)
       negative_control: With ASK THE USER removed from the block the agent never calls ask-user (docs/evidence/ich1-d7-real-codex-handover/negative-control)

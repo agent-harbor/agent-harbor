@@ -29,7 +29,7 @@ and [`WebUI-PRD.md`](WebUI-PRD.md)),
 and it is one of the metrics rolled up by [`Session-Analytics.md`](Session-Analytics.md).
 Both of those surfaces only _display_ it: the count is computed once, where the
 session lives, and published to them
-([PHM-AREQ1](#phm-areq1-one-computation-in-the-daemon-or-the-sessions-host-the-uis-only-display-it-statusapproved)).
+([PHM-REQ1](#phm-req1-one-computation-in-the-daemon-or-the-sessions-host-the-uis-only-display-it-statusapproved)).
 
 ## Goals
 
@@ -51,20 +51,20 @@ session lives, and published to them
 - It does not define analytics storage, rollup, or UI layout beyond the counting rule; see
   [`Session-Analytics.md`](Session-Analytics.md) and the PRDs.
 
-## Authoritative requirements
+## Requirements
 
-Namespace `PHM`. PHM-AREQ1 records the operator's requirement of 2026-11-25
+Namespace `PHM`. PHM-REQ1 records the operator's requirement of 2026-11-25
 that the count is computed once, by this spec's derivation, in the daemon or in
 the process that hosts the session, and that every UI only displays what that
-process publishes. PHM-AREQ2 records the operator's decision of 2026-12-04 that
+process publishes. PHM-REQ2 records the operator's decision of 2026-12-04 that
 the count is kept per specific cause, each with a name a person can read, shown
-in a popup from the halts indicator. PHM-AREQ3 records the operator's decision
+in a popup from the halts indicator. PHM-REQ3 records the operator's decision
 of 2026-12-07 that an account switch is counted under one of two causes, a
 usage limit or a sign-in failure.
 
-<a id="phm-areq1"></a>
+<a id="phm-req1"></a>
 
-### PHM-AREQ1: One computation, in the daemon or the session's host; the UIs only display it `[status:approved]`
+### PHM-REQ1: One computation, in the daemon or the session's host; the UIs only display it `[status:approved]`
 
 Approved by the operator, 2026-11-25.
 
@@ -121,9 +121,9 @@ Distinguishing the two needs a third display state across both UIs, which is a
 presentation change the operator did not ask for. It is deliberately out of
 scope here; do not infer it from this clause.
 
-<a id="phm-areq2"></a>
+<a id="phm-req2"></a>
 
-### PHM-AREQ2: Leaf counters with readable names, shown in a popup; no event-log UI `[status:approved]`
+### PHM-REQ2: Leaf counters with readable names, shown in a popup; no event-log UI `[status:approved]`
 
 Approved by the operator, 2026-12-04.
 
@@ -158,9 +158,9 @@ diagnoses and the accepted safety prompts together. Clicking the halts
 indicator opens the Session Analytics view in the TUI and the analytics page in
 the WebUI rather than a popup.
 
-<a id="phm-areq3"></a>
+<a id="phm-req3"></a>
 
-### PHM-AREQ3: An account switch is counted as a usage limit or a sign-in failure `[status:approved]`
+### PHM-REQ3: An account switch is counted as a usage limit or a sign-in failure `[status:approved]`
 
 Approved by the operator, 2026-12-07.
 
@@ -213,7 +213,7 @@ the natural identity over which repeated/retried records fold into one count.
 | Session continued by the Manager           | Session lifecycle (`SessionResumed`, deliverer = Manager)           | the Manager kept the session progressing when it would otherwise have **required user action** to proceed — either by answering a question it was blocked on, **or by continuing/steering it after it ended its turn awaiting direction** (it would otherwise just sit there until the user acted, which is a halt)                                                                                                                                                                                                                                                | `(session_id, resume_seq)` — one per Manager-driven continuation                                                               |
 | Anti-halting intervention resumed progress | Anti-halting subsystem (resume-confirmed)                           | a stall was detected, the intervention (diagnostic feedback, interactive-prompt unblock, deadlock/network/busy-loop recovery, progress-aware timeout) followed, and the stalled command, or a re-run of it, then exited 0: the incident was **confirmed** ([`Agent-Anti-Halting.md`](Agent-Anti-Halting.md#live-command-execution-the-monitor-in-the-recorder), Recovery)                                                                                                                                                                                          | `(session_id, intervention_id)` — one count per stall incident, not per retry                                                  |
 | Safety prompt accepted behind the gate     | Safety-prompt gate (resume-confirmed, `stall_type = safety_prompt`) | a third-party agent stopped on its own destructive-command confirmation and Agent Harbor answered it, having established that its exec-time veto is live and its sandbox keeps the host's root and home read-only ([`Agent-Safety-Prompts.md`](Agent-Safety-Prompts.md)); a prompt the gate **refused** is a halt that was made visible, not one that was prevented, and is not counted                                                                                                                                                                            | `(session_id, intervention_id)` — the prompt's own request id, so one count per prompt however many settles it took to confirm |
-| Resumed after an overload                  | Recorder (`OverloadResume`, HD-AREQ6)                               | a provider overload the proxy could not absorb stopped the session's turn, and the recorder resumed it: the episode closed `llm_traffic_succeeded` after one of its wakes had the recorder type the resume prompt (a `wake` with `prompted`). An episode closed `human_input`, `session_ended`, `attempts_exhausted` or `abandoned`, and one whose traffic succeeded with no prompt typed, is not counted. A `ProxyRateLimitAbsorbed` recorded between that prompt and the episode's close is the resumed turn's own answer and folds into the episode (see below) | `(session_id, episode_id)` — one per episode, however many wakes and prompts it took                                           |
+| Resumed after an overload                  | Recorder (`OverloadResume`, HD-REQ6)                                | a provider overload the proxy could not absorb stopped the session's turn, and the recorder resumed it: the episode closed `llm_traffic_succeeded` after one of its wakes had the recorder type the resume prompt (a `wake` with `prompted`). An episode closed `human_input`, `session_ended`, `attempts_exhausted` or `abandoned`, and one whose traffic succeeded with no prompt typed, is not counted. A `ProxyRateLimitAbsorbed` recorded between that prompt and the episode's close is the resumed turn's own answer and folds into the episode (see below) | `(session_id, episode_id)` — one per episode, however many wakes and prompts it took                                           |
 
 Only `AntiHaltingResumeConfirmed` counts as a prevented halt. Other activity after an
 intervention (a different command succeeding, a file written) leaves the stall incident open
@@ -259,7 +259,7 @@ here — it is the `dispatcher_restart` row when applicable.)
 
 ## Leaf counters and their names
 
-Serves: [PHM-AREQ2](#phm-areq2).
+Serves: [PHM-REQ2](#phm-req2).
 
 A leaf is identified by a stable key, `<source>.<cause>`, and has one name.
 The names below are the text the TUI, the WebUI, the analytics views and the
@@ -276,9 +276,9 @@ the table by key. The popup writes a line as `<count> × <name>`.
 | ------------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------ |
 | `proxy.rate_limit`        | Rate limit waited out                        | Rate-limit absorbed, for a 429 or a provider's rate-limit answer                           |
 | `proxy.overload`          | Provider overload waited out                 | Rate-limit absorbed, for a capacity or overload answer (529, Codex `server_is_overloaded`) |
-| `proxy.rotation_limit`    | Switched accounts after a usage limit        | Credential rotation succeeded, `trigger_status = 429` ([PHM-AREQ3](#phm-areq3))            |
-| `proxy.rotation_auth`     | Switched accounts after a sign-in failure    | Credential rotation succeeded, `trigger_status = 401` or `403` ([PHM-AREQ3](#phm-areq3))   |
-| `proxy.overload_resume`   | Resumed after a provider outage              | Resumed after an overload ([Halt-Discovery.md HD-AREQ6](Halt-Discovery.md))                |
+| `proxy.rotation_limit`    | Switched accounts after a usage limit        | Credential rotation succeeded, `trigger_status = 429` ([PHM-REQ3](#phm-req3))              |
+| `proxy.rotation_auth`     | Switched accounts after a sign-in failure    | Credential rotation succeeded, `trigger_status = 401` or `403` ([PHM-REQ3](#phm-req3))     |
+| `proxy.overload_resume`   | Resumed after a provider outage              | Resumed after an overload ([Halt-Discovery.md HD-REQ6](Halt-Discovery.md))                 |
 | `loop.dispatcher_restart` | Work loop restarted                          | Dispatcher restarted                                                                       |
 | `manager.answer`          | Question answered by the Manager             | Session continued by the Manager, answering a question the session was blocked on          |
 | `manager.continue`        | Continued by the Manager                     | Session continued by the Manager after the agent ended its turn                            |
@@ -301,7 +301,7 @@ Rules:
   does, its episodes count under the leaf the event can prove, and the gap is
   written in [Implementation Status](#implementation-status).
 - **A rotation's leaf is decided by the status that triggered it**
-  ([PHM-AREQ3](#phm-areq3)). The counted `ProxyCredentialRotated` records
+  ([PHM-REQ3](#phm-req3)). The counted `ProxyCredentialRotated` records
   `trigger_status`: `429` is `proxy.rotation_limit`; `401` and `403` are
   `proxy.rotation_auth`. These are the only statuses the proxy rotates on.
   The event has one producer, `RequestWaitTiming::add_rotation`
@@ -347,7 +347,7 @@ The published level carries the leaves:
 `SessionEvent::PreventedHalts { count, leaves, timestamp }`, where `leaves` is
 the non-zero `(leaf key, count)` pairs and `count` is their sum. It stays a
 level (idempotent under reconnect, replay and late joiners), computed by the
-same fold in the same process ([PHM-AREQ1](#phm-areq1)); the surfaces still
+same fold in the same process ([PHM-REQ1](#phm-req1)); the surfaces still
 only render it. The store's `PreventedHalt` counter is keyed by the leaf key
 in place of today's five `kind`s, and the analytics breakdown and
 `ah.prevented_halts.count` use the same keys.
@@ -380,7 +380,7 @@ session published. It is a diagnostic tool, not a UI surface.
   `SessionPreventedHalts` (`crates/ah-analytics/src/prevented_halts.rs`), which owns no rule of
   its own and defers to `PreventedHaltsDerivation` for the selection and the dedup above. One
   instance belongs to one session stream, in the process that hosts it
-  ([PHM-AREQ1](#phm-areq1-one-computation-in-the-daemon-or-the-sessions-host-the-uis-only-display-it-statusapproved)),
+  ([PHM-REQ1](#phm-req1-one-computation-in-the-daemon-or-the-sessions-host-the-uis-only-display-it-statusapproved)),
   and it **publishes** the count as a derived level on the session channel the surfaces already
   consume — `SessionEvent::PreventedHalts { count, timestamp }`
   (`SessionPreventedHaltsEvent`). The publication is emphatically _not_ a counted event and not
@@ -397,9 +397,9 @@ session published. It is a diagnostic tool, not a UI surface.
 A codebase review (2026-06-30) confirmed there is **no** `HaltingPreventionEvent` today — and
 under this design there should not be one. The metric is built by (a) making each source
 record its objective event, (b) a small processor that selects + dedups them, and (c) the
-publication path of PHM-AREQ1 that carries the result to the surfaces.
+publication path of PHM-REQ1 that carries the result to the surfaces.
 
-### The publication path (PHM-AREQ1) — _implemented, 2026-11-25_
+### The publication path (PHM-REQ1) — _implemented, 2026-11-25_
 
 One fold, two hosts, one wire shape, and display layers that only render:
 
@@ -420,7 +420,7 @@ catch-up / hydration path (`crates/ah-tui/src/view_model/hydration.rs`) feeds th
 conversion and the same view models as a live session, and a recording opened directly with
 `ah replay` is folded by the replaying process itself.
 
-### The leaves (PHM-AREQ2) — _classification implemented, 2026-12-04_
+### The leaves (PHM-REQ2) — _classification implemented, 2026-12-04_
 
 `PreventedHaltsDerivation::episode_of` puts every counted episode in exactly one leaf, read
 from the one table in code, `ah_analytics::prevented_halts::leaf` (`LEAVES`, `GROUPS`,
@@ -493,7 +493,7 @@ Per source:
 - **Credential rotation** — _implemented._ The proxy records each successful silent rotation
   as `SessionEvent::ProxyCredentialRotated` (`RequestWaitTiming::add_rotation` and
   `PreventedHaltEvidence::to_session_events`, `crates/llm-api-proxy/src/proxy.rs`), with its
-  `trigger_status`, which picks its leaf (PHM-AREQ3).
+  `trigger_status`, which picks its leaf (PHM-REQ3).
 - **Rate-limit absorbed** — _plumbing._ The proxy holds a 429/529 and retries transparently,
   tracking attempts/cumulative wait, but only logs it. Work: record a typed event per absorbed
   episode.

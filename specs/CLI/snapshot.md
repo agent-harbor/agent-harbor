@@ -641,8 +641,9 @@ one moment.
 ### ah feedback
 
 ```text
-ah feedback list --task <TASK_ID> [--status <STATUS>] [--type <TYPE>] [--session <SESSION_ID>] [--remote-server <URL>]
+ah feedback list --task <TASK_ID> [--status <STATUS>] [--type <TYPE>] [--session <SESSION_ID>] [--tag <TAG>] [--remote-server <URL>]
 ah feedback show <FEEDBACK_ID> --task <TASK_ID> [--with-request] [--remote-server <URL>]
+ah feedback tag <FEEDBACK_ID> --task <TASK_ID> [--add <TAG>]... [--remove <TAG>]... [--set <TAG>]... [--clear] [--remote-server <URL>]
 ah feedback respond <FEEDBACK_ID> --task <TASK_ID> (--text <TEXT> | --response-json <JSON> | --response-file <FILE>) [--comment <TEXT>] [--remote-server <URL>]
 ah feedback withdraw <FEEDBACK_ID> --task <TASK_ID> [--remote-server <URL>]
 ah feedback content list <FEEDBACK_ID> --task <TASK_ID> [--remote-server <URL>]
@@ -652,6 +653,20 @@ ah feedback content delete <FEEDBACK_ID> <PATH> --task <TASK_ID> [--remote-serve
 ```
 
 These commands use the M17 feedback request, response, and content endpoints.
+
+**Tags** (☐ approved 2026-12-26;
+[Agent-Feedback.md → AFB-REQ8](../Agent-Feedback.md#afb-req8-a-question-carries-free-form-tags-agents-change-at-any-time)).
+`ah feedback tag` changes a request's tags at any time, whatever its status
+(`PATCH /api/v1/tasks/{id}/feedback/{fid}/tags`): `--add` and `--remove` (each
+repeatable) change them in place, `--set` (repeatable) replaces them, `--clear`
+removes them all; `--set` and `--clear` exclude each other and at least one option
+is required. It prints the tags after the change (`--json`: `{id, taskId, sessionId,
+tags}`). `ah feedback list --tag <TAG>` lists only the requests carrying the tag
+(`?tag=`), and its rows (and `--json` items) carry each request's tags. A request is
+created with tags by the `tags` field of `POST /api/v1/tasks/{id}/feedback` and the
+`tags` option of the TypeScript and Python wrappers
+([Agent-Feedback.md § Tags](../Agent-Feedback.md#tags)). The rules a tag must meet
+are the server's; a refused tag fails the command with the server's reason.
 
 `ah feedback show` is the retrieval command a `feedback.responded` notification names
 ([Agent-Notification-Channel.md](../Agent-Notification-Channel.md) § "3. Messages
@@ -733,6 +748,8 @@ must include a note and are not treated as implemented mappings.
 | implemented | POST /api/v1/agentharborfs/branches/{id}/prefetch            | none                                                                        | Warms imported branch blobs with prefix/glob/limit filters                                 |
 | implemented | GET /api/v1/tasks/{id}/feedback                              | ah feedback list --task <TASK_ID>                                           | -                                                                                          |
 | implemented | GET /api/v1/tasks/{id}/feedback/{fid}                        | ah feedback show <FEEDBACK_ID> --task <TASK_ID>                             | -                                                                                          |
+| implemented | PATCH /api/v1/tasks/{id}/feedback/{fid}/tags                 | ah feedback tag <FEEDBACK_ID> --task <TASK_ID> --add <TAG>                  | AFB-REQ8                                                                                   |
+| implemented | PATCH /api/v1/sessions/{id}/feedback/{request}/tags          | ah inbox tag <ITEM_ID> --add <TAG>                                          | AFB-REQ8; resolves the item's session and requestId                                        |
 | implemented | POST /api/v1/tasks/{id}/feedback/{fid}/respond               | ah feedback respond <FEEDBACK_ID> --task <TASK_ID>                          | -                                                                                          |
 | implemented | DELETE /api/v1/tasks/{id}/feedback/{fid}                     | ah feedback withdraw <FEEDBACK_ID> --task <TASK_ID>                         | -                                                                                          |
 | implemented | GET /api/v1/tasks/{id}/feedback/{fid}/content                | ah feedback content list <FEEDBACK_ID> --task <TASK_ID>                     | -                                                                                          |

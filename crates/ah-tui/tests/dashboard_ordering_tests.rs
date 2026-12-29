@@ -423,6 +423,7 @@ fn item(
         blocking_live: false,
         question_payload: None,
         rotation: None,
+        tags: Vec::new(),
     }
 }
 

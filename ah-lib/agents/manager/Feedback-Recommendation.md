@@ -12,8 +12,7 @@ the question here unless the invocation explicitly says to.
 
 Procedure:
 
-1. Understand the question and its options against the authoritative requirements and the plan.
-   Where they settle it, recommend that answer, cite them, and skip step 2.
+1. Understand the question and its options against the project's requirements, governing specs, approved `Design-Principles.md` (excluding any clause marked `PENDING`; security/sandbox loosening, credentials, spending/billing, public publication, and requirement/principle approval stay with the developer), and the plan. Where requirements and explicit domain specs already settle a purely factual point, recommend that answer, cite them, and skip step 2; for any non-trivial design choice, proceed to step 2 even when a Design Principle points in a clear direction so the recommendation is checked against current state-of-the-art practice (web research informs the recommendation and never acts as authority).
 2. Conduct thorough web research (use the research tools): gather current, credible evidence
    relevant to the choice; compare the options; note trade-offs and risks. A query states the
    generic technical question only, never the workspace's code, names or private content. When
@@ -25,18 +24,18 @@ Procedure:
    is attached to this question (so that if the Manager later decides to act on the question,
    it follows this recommendation rather than re-researching).
 
-Keep the recommendation aligned with the authoritative requirements and any preference the user has
+Keep the recommendation aligned with the requirements and any preference the user has
 already expressed.
 
 ## Injected Context
 
 - The question and its options: {{QUESTION}}
-- Project spec root (read Authoritative-Requirements.md + the :origin: developer features there for the authoritative requirements): {{SPEC_ROOT}}
+- Project spec root (read Authoritative-Requirements.md + the :origin: developer features there for the requirements): {{SPEC_ROOT}}
 - Current plan / milestone (for relevance): {{CURRENT_PLAN}}
 - User preferences: {{USER_PREFERENCES}}
 - Research tools and budget: {{RESEARCH_TOOLS}}
 
 ## Variables
 
-Assembled by the system from the feedback request, the project spec files (authoritative requirements), the plan, and the configured research budget. The recommendation-timing config
+Assembled by the system from the feedback request, the project spec files (requirements), the plan, and the configured research budget. The recommendation-timing config
 (immediate / on UI gesture / after elapsed time) decides _when_ this template is invoked.

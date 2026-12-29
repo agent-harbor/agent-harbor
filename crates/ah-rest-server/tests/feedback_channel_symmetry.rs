@@ -1774,6 +1774,7 @@ async fn test_a_handed_off_task_returns_its_requests_on_the_originating_channel(
                 "type": "question",
                 "question": "Keep the guest checkout?",
                 "sessionId": remote_session_id,
+                "tags": ["guest"],
             }),
         )
         .await?;
@@ -1801,6 +1802,32 @@ async fn test_a_handed_off_task_returns_its_requests_on_the_originating_channel(
         }
     })
     .await?;
+    // The mirror carries the remote request's tags, and follows a change the
+    // agent makes on the remote server while both wait
+    // (`specs/Agent-Feedback.md` § Tags; AFB-REQ8).
+    let mirrored = server.get_feedback(&task_id, &second_fid).await?;
+    assert_eq!(mirrored["tags"], json!(["guest"]), "{mirrored}");
+    let retagged = remote
+        .http
+        .patch(format!(
+            "{}/api/v1/tasks/{remote_task_id}/feedback/{second_remote_fid}/tags",
+            remote.base_url
+        ))
+        .json(&json!({ "add": ["checkout"] }))
+        .send()
+        .await?;
+    assert_eq!(retagged.status(), StatusCode::OK);
+    let followed = eventually("the relayed tags change", || {
+        let server = &server;
+        let task_id = task_id.clone();
+        let second_fid = second_fid.clone();
+        async move {
+            let mirror = server.get_feedback(&task_id, &second_fid).await?;
+            Ok((mirror["tags"] == json!(["guest", "checkout"])).then_some(mirror))
+        }
+    })
+    .await?;
+    log.record(format!("retagged mirror={followed}"));
     remote.withdraw(&remote_task_id, &second_remote_fid).await?;
     let withdrawn = eventually("the relayed withdrawal", || {
         let server = &server;
@@ -1872,7 +1899,9 @@ async fn commit_undelivered_request(
                 "remoteTaskId": "remote-task",
                 "remoteFeedbackId": remote_feedback_id,
             });
-            store.create_relayed(&params, &relayed_from, &relayed_from.to_string()).await?
+            store
+                .create_relayed(&params, &relayed_from, &relayed_from.to_string(), &[])
+                .await?
         }
     })
 }

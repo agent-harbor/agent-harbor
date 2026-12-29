@@ -1,16 +1,16 @@
-#+TITLE: Authoritative Requirements & Provenance Milestones
+#+TITLE: Requirements & Provenance Milestones
 
 * Document
   :PROPERTIES:
   :next_steps: M0 complete — the spec-generation process emits Authoritative-Requirements.md and sets :origin: provenance. Follow-up: exercise the full browser/CLI provider transport end-to-end once a deterministic provider harness is available in-sandbox.
   :last_updated: 2026-07-02
   :current_milestone: M0
-  :executive_summary: Implemented: the spec-generation process (ah research / ah spec) captures the developer's authoritative requirements as a designated, provenance-marked spec file (Authoritative-Requirements.md at the spec root, plus :origin: developer features) distinct from agent-decided content, which the Manager Agent reads and treats as binding.
+  :executive_summary: Implemented: the spec-generation process (ah research / ah spec) captures the developer's requirements as a designated, provenance-marked spec file (Authoritative-Requirements.md at the spec root, plus :origin: developer features) distinct from agent-decided content, which the Manager Agent reads and treats as binding.
   :END:
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Implement the spec-driven capture of the developer's authoritative requirements: the SPEC_WRITING / quickspec / deepspec process emits Authoritative-Requirements.md (the developer's certain intent, verbatim or explicitly confirmed) and sets :origin: developer|agent provenance on features, per Spec-Writing.md §Provenance and Feature-Catalog.md. This is what the Manager Agent reads (not injected content) and treats with the authority of a direct developer instruction.
+  :initiative_goals: Implement the spec-driven capture of the developer's requirements: the SPEC_WRITING / quickspec / deepspec process emits Authoritative-Requirements.md (the developer's certain intent, verbatim or explicitly confirmed) and sets :origin: developer|agent provenance on features, per Spec-Writing.md §Provenance and Feature-Catalog.md. This is what the Manager Agent reads (not injected content) and treats with the authority of a direct developer instruction.
   :related_specs: [[file:../specs/Spec-Writing.md][Spec Writing]], [[file:../specs/Feature-Catalog.md][Feature Catalog]], [[file:../specs/Glossary.md][Glossary]], [[file:../specs/Manager-Agent.md][Manager Agent]], [[file:../specs/Manager-Agent-Invocations.md][Manager Agent Invocations]], [[file:Manager-Decision-Making.milestones.org][Manager Decision-Making Milestones]], [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon Task Execution]]
   :END:
 
@@ -21,7 +21,7 @@
 
 * Milestones
 
-** M0: Capture Authoritative Requirements & Provenance in the Spec Process
+** M0: Capture Requirements & Provenance in the Spec Process
    :PROPERTIES:
    :status: completed
    :END:

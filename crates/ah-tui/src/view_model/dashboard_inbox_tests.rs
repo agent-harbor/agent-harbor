@@ -68,6 +68,7 @@ fn item(session: &str, position: u32, server: Option<&str>) -> InboxItem {
         blocking_live: false,
         question_payload: None,
         rotation: None,
+        tags: Vec::new(),
     }
 }
 

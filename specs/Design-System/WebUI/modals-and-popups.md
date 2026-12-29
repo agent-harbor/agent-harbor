@@ -12,18 +12,18 @@ named popups the weakest area ("The popup menus everywhere needs a bit more
 distinctive borders or they should use a different background. Right now,
 it's difficult to see their boundaries"), so this group is reviewed first.
 
-Specs: [WebUI-PRD.md → WUI-AREQ2](../../WebUI-PRD.md#wui-areq2-popups-stand-out-from-the-page)
+Specs: [WebUI-PRD.md → WUI-REQ2](../../WebUI-PRD.md#wui-req2-popups-stand-out-from-the-page)
 (one shared elevated surface), [Advanced Options Modal](../../WebUI-PRD.md#advanced-options-modal)
-and [WHOME-AREQ4](../../WebUI-PRD.md#whome-areq4-the-input-names-no-model-or-repository-settings-open-the-advanced-launch-task-dialog)
+and [WHOME-REQ4](../../WebUI-PRD.md#whome-req4-the-input-names-no-model-or-repository-settings-open-the-advanced-launch-task-dialog)
 (Advanced Launch), [Toast Notifications for Errors](../../WebUI-PRD.md#toast-notifications-for-errors),
-[TDP-AREQ18](../../WebUI-Task-Details-Page.md#tdp-areq18-the-top-bar-is-one-decluttered-row-shared-by-every-page)
-(every top-bar popup anchored with the WUI-AREQ2 look),
-[TDP-AREQ24](../../WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons)
+[TDP-REQ18](../../WebUI-Task-Details-Page.md#tdp-req18-the-top-bar-is-one-decluttered-row-shared-by-every-page)
+(every top-bar popup anchored with the WUI-REQ2 look),
+[TDP-REQ24](../../WebUI-Task-Details-Page.md#tdp-req24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons)
 (the instruction card's popups and the model dialog),
-[TDP-AREQ22](../../WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)
+[TDP-REQ22](../../WebUI-Task-Details-Page.md#tdp-req22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)
 (the "All N" questions list and the lightbox), and the behaviour model of
 [Session-Viewer-Status-Bar.md → The shared status-row popup](../../Session-Viewer-Status-Bar.md#the-shared-status-row-popup)
-(SVSB-AREQ11: one popup abstraction owns frame, placement, closing, focus,
+(SVSB-REQ11: one popup abstraction owns frame, placement, closing, focus,
 scrolling and resize), which the WebUI follows in spirit.
 
 The shared class today is `.popup-surface` in `webui/app/src/app.css`
@@ -57,7 +57,7 @@ modals are where they configure something larger. Top workflows:
   listbox, completion list, the strip's event popup, the inbox list, the
   shortcuts panel, the spend/context popups, the range-comment popover)
   carries `.popup-surface` and nothing that overrides its fill, border,
-  radius or shadow at the call site (WUI-AREQ2). Today's overrides to remove:
+  radius or shadow at the call site (WUI-REQ2). Today's overrides to remove:
   `rounded-md border border-bdr-subtle shadow-lg` (the LLM toolbar menu,
   the activity-row context menu — they **weaken** the border),
   `border-purple-400/30` (the Manager popover), `rounded-xl` on anchored panels, `backdrop-blur-sm` on
@@ -246,7 +246,7 @@ modals are where they configure something larger. Top workflows:
   ←/→ buttons (32 px, ≥ 3:1 against the dim) and keys moving between the
   request's items, a counter "2 / 5" and the caption at 13 px, Escape
   closes and returns focus to the attachment; a `custom_form` keeps working
-  inside it (TDP-AREQ22; [Agent-Feedback.md → WebUI presentation](../../Agent-Feedback.md#webui-presentation)).
+  inside it (TDP-REQ22; [Agent-Feedback.md → WebUI presentation](../../Agent-Feedback.md#webui-presentation)).
   Specified in detail in [feedback.md](feedback.md).
 
 ### 2.8 The modals and named overlays
@@ -267,7 +267,7 @@ modals are where they configure something larger. Top workflows:
 font-bold uppercase` — use POP-22's label style); the title 16 px 600.
   Deferred by the design campaign (2026-11-24) and then built on branch
   `ux-gaps` (the operator, 2026-11-24: "You should build the gaps that were
-  identified."): Account (one row per agent, the account picker, WPAR-AREQ4),
+  identified."): Account (one row per agent, the account picker, WPAR-REQ4),
   Fleet (Run on: This machine / a connected server, its executor, required
   features; with no server connected it says the task runs here, and an
   unreadable server list is an inline error) and Scheduling (after Task
@@ -275,7 +275,7 @@ font-bold uppercase` — use POP-22's label style); the title 16 px 600.
   keeps the dialog open with the reason) apply to a task: the dashboard's
   draft card, and the home page's Send to: Coding task, which also offers the
   task's Agent, Repository and Branch ([WebUI-PRD.md](../../WebUI-PRD.md),
-  WHOME-AREQ4). Stories: `task-feed-launchoptionsmodal--{account-fleet-scheduling,
+  WHOME-REQ4). Stories: `task-feed-launchoptionsmodal--{account-fleet-scheduling,
   scheduling-preview,schedule-refused,fleet-no-servers,fleet-unreadable}`,
   `pages-home--advanced-launch-{coding-task,scheduling,account-picker,
   nothing-configured,coding-task-unavailable}`, `pages-home--coding-task-chosen`.
@@ -329,7 +329,7 @@ font-bold uppercase` — use POP-22's label style); the title 16 px 600.
   hosted (falls back to the CLI command, copyable).
 - **POP-40 The other dialogs** follow POP-19 to POP-24 with no exceptions:
   the model selection dialog (`ModelSwitchDialog`, anchored to the model chip
-  — an anchored panel, not a centred modal, per TDP-AREQ24), the account
+  — an anchored panel, not a centred modal, per TDP-REQ24), the account
   picker (`AccountPickerDialog`), the step-up prompt (`StepUpPrompt`), the
   recorded-changes overlay (`SnapshotBrowser` in the task page) and its
   confirm dialogs, the API-key create/reveal/revoke dialogs
@@ -367,7 +367,7 @@ popup-open story (proposed id).
 | 19  | Context window tooltip (removed)           | — (removed 2026-11-24; replaced by the card's context pie, #16)                                                 | tooltip panel     | —                  | —                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | 20  | Questions "All N" list                     | `QuestionStrip`                                                                                                 | menu              | ✓                  | `pages-taskdetails-questions--all-questions-open`                                                                                                                                                                                                                                                                                                                                                                                   |
 | 21  | Feedback lightbox                          | `FeedbackFullScreen`                                                                                            | modal (full)      | ✗ own              | needs `pages-taskdetails--feedback-lightbox-open`, `pages-taskdetails--feedback-lightbox-form`                                                                                                                                                                                                                                                                                                                                      |
-| 22  | Range comment popover (AREQ card)          | `SelectionComment`                                                                                              | dialog            | ✓                  | `changes-areq-card--range-comment-open`, `changes-areq-card--comment-on-selection`                                                                                                                                                                                                                                                                                                                                                  |
+| 22  | Range comment popover (requirement card)   | `SelectionComment`                                                                                              | dialog            | ✓                  | `changes-areq-card--range-comment-open`, `changes-areq-card--comment-on-selection`                                                                                                                                                                                                                                                                                                                                                  |
 | 23  | Range comment popover (diff)               | `SelectionComment`                                                                                              | dialog            | ✓                  | `changes-files-panel--range-comment-open`                                                                                                                                                                                                                                                                                                                                                                                           |
 | 24  | Changed-files list dropdown                | `ChangedFilesPanel`                                                                                             | listbox           | ✓                  | `changes-files-panel--file-list-open`                                                                                                                                                                                                                                                                                                                                                                                               |
 | 25  | Left filter `?` key menu / history results | `HistorySearch`                                                                                                 | listbox           | ✓                  | needs `components-workspacesidebar--filter-help-open`                                                                                                                                                                                                                                                                                                                                                                               |

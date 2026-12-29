@@ -14,7 +14,7 @@
   :END:
 
   Operator decision of 2026-11-05 (ledger row R27). The requirements are
-  WTA-AREQ3 to WTA-AREQ9 in specs/WebUI-Testing-Architecture.md. Work goes page
+  WTA-REQ3 to WTA-REQ9 in specs/WebUI-Testing-Architecture.md. Work goes page
   by page, each slice keeping the existing route tests green; the terminal
   bridge, sizing and the dashboard's session data stay with the terminal work
   and enter through the services.
@@ -28,7 +28,7 @@
    :END:
 
 *** Deliverables
-    - [x] WTA-AREQ3 to WTA-AREQ9 with design and observable checks, mirrored in the PRD's Page Architecture section
+    - [x] WTA-REQ3 to WTA-REQ9 with design and observable checks, mirrored in the PRD's Page Architecture section
 
 *** Verification
     - test_name: just lint-specs
@@ -204,7 +204,7 @@
 
 *** Deliverables
     - [ ] Neither the task details page nor the dashboard is on the allowlist: the routes, Views and ViewModels are off it; Pages.stories.tsx stays on it for the pages it still hand-composes, which migrate under their owners
-    - [x] Each TDP-AREQ re-evaluated against the shared View and recorded as closed or still open in WebUI-Task-Details-Page.md (2026-11-06)
+    - [x] Each TDP-REQ re-evaluated against the shared View and recorded as closed or still open in WebUI-Task-Details-Page.md (2026-11-06)
 
 *** Verification
     - test_name: wta_areq6_allowlist_holds_no_task_details_or_dashboard_entry

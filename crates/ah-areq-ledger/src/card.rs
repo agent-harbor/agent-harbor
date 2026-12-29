@@ -165,7 +165,7 @@ pub const WITHDRAWN_LINE: &str = "Withdrawn:";
 /// Split an AREQ id into its namespace and number, if it is one:
 /// an uppercase-or-digit namespace, the literal `-AREQ`, then digits.
 pub fn split_areq_id(token: &str) -> Option<(&str, u64)> {
-    let (namespace, number) = token.split_once("-AREQ")?;
+    let (namespace, number) = token.split_once("-REQ").or_else(|| token.split_once("-AREQ"))?;
     let valid_namespace = !namespace.is_empty()
         && namespace.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
     let valid_number = !number.is_empty() && number.chars().all(|c| c.is_ascii_digit());
@@ -397,9 +397,9 @@ const MAX_RANGE: u64 = 200;
 pub fn cited_ids(text: &str) -> BTreeSet<String> {
     let found = find_ids(text);
     let mut ids = BTreeSet::new();
-    for (index, (_, end, namespace, number)) in found.iter().enumerate() {
-        ids.insert(format!("{namespace}-AREQ{number}"));
-        if let Some((next_start, _, next_namespace, next_number)) = found.get(index + 1) {
+    for (index, (start, end, marker_tag, namespace, number)) in found.iter().enumerate() {
+        ids.insert(text[*start..*end].to_string());
+        if let Some((next_start, _, _, next_namespace, next_number)) = found.get(index + 1) {
             let between = &text[*end..*next_start];
             let is_range = between.trim_matches(|c| c == '`' || c == '=' || c == ' ') == "..";
             if is_range
@@ -408,7 +408,7 @@ pub fn cited_ids(text: &str) -> BTreeSet<String> {
                 && next_number - number <= MAX_RANGE
             {
                 for n in number + 1..*next_number {
-                    ids.insert(format!("{namespace}-AREQ{n}"));
+                    ids.insert(format!("{namespace}{marker_tag}{n}"));
                 }
             }
         }
@@ -416,32 +416,44 @@ pub fn cited_ids(text: &str) -> BTreeSet<String> {
     ids
 }
 
-/// `(start, end, namespace, number)` of each AREQ id token in `text`.
-fn find_ids(text: &str) -> Vec<(usize, usize, String, u64)> {
+/// `(start, end, marker_tag, namespace, number)` of each REQ / legacy AREQ id token in `text`.
+fn find_ids(text: &str) -> Vec<(usize, usize, &'static str, String, u64)> {
     let bytes = text.as_bytes();
     let mut found = Vec::new();
     let mut search = 0;
-    while let Some(offset) = text[search..].find("-AREQ") {
-        let marker = search + offset;
-        // The namespace runs back from the marker over uppercase letters and digits.
+    let mut cached_req: Option<usize> = text.find("-REQ");
+    let mut cached_areq: Option<usize> = text.find("-AREQ");
+    while search < text.len() {
+        if cached_req.is_some_and(|pos| pos < search) {
+            cached_req = text[search..].find("-REQ").map(|o| search + o);
+        }
+        if cached_areq.is_some_and(|pos| pos < search) {
+            cached_areq = text[search..].find("-AREQ").map(|o| search + o);
+        }
+        let Some((marker, marker_tag)) = (match (cached_req, cached_areq) {
+            (Some(r), Some(a)) => Some(if r <= a { (r, "-REQ") } else { (a, "-AREQ") }),
+            (Some(r), None) => Some((r, "-REQ")),
+            (None, Some(a)) => Some((a, "-AREQ")),
+            (None, None) => None,
+        }) else {
+            break;
+        };
         let mut start = marker;
         while start > 0
             && (bytes[start - 1].is_ascii_uppercase() || bytes[start - 1].is_ascii_digit())
         {
             start -= 1;
         }
-        let mut end = marker + "-AREQ".len();
+        let mut end = marker + marker_tag.len();
         while end < bytes.len() && bytes[end].is_ascii_digit() {
             end += 1;
         }
-        // A token glued to a preceding letter of another word (`xFM-AREQ1`)
-        // or with no digits is not an id.
         let glued =
             start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'-');
         if let Some((namespace, number)) = split_areq_id(&text[start..end]).filter(|_| !glued) {
-            found.push((start, end, namespace.to_string(), number));
+            found.push((start, end, marker_tag, namespace.to_string(), number));
         }
-        search = marker + "-AREQ".len();
+        search = marker + marker_tag.len();
     }
     found
 }
@@ -648,5 +660,21 @@ mod tests {
     #[test]
     fn cited_ids_ignore_tokens_glued_to_words() {
         assert!(cited_ids("xFM-AREQ1 and AB-C-AREQ2").is_empty());
+    }
+
+    #[test]
+    fn req_headings_and_ranges_parse_alongside_legacy_areq() {
+        let cards =
+            parse_cards("### FM-REQ39: Every requirement is followed [status:approved]\n\nBody.\n");
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].id, "FM-REQ39");
+        assert_eq!(cards[0].namespace, "FM");
+        assert_eq!(cards[0].number, 39);
+        let ids = cited_ids("(`FM-REQ39`..`FM-REQ41`) and =CLK-REQ5=");
+        let expected: BTreeSet<String> = ["FM-REQ39", "FM-REQ40", "FM-REQ41", "CLK-REQ5"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(ids, expected);
     }
 }

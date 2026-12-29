@@ -221,7 +221,7 @@ ${project_name}` to see the tracked subsystems and their review history.
    spec, and add no explanation where the text was already clear; DEFER ones that
    depend on an unresolved decision. A finding that would
    change an owner requirement (anything the spec records as confirmed by its
-   owner or as an authoritative requirement) is an OWNER DECISION: DEFER it and
+   owner or as a requirement) is an OWNER DECISION: DEFER it and
    list it in your report — never apply it. Check a reviewer's factual claim
    about an external system before acting on it. Then APPLY the accepted
    survivors DIRECTLY by editing the spec files yourself, in design-as-planned

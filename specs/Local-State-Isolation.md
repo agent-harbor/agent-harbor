@@ -8,17 +8,17 @@ last_updated: 2026-10-25
 
 > **Status:** ☐ Planned. Milestones DBISO-M1 to DBISO-M11 in
 > [2026-10-24-Local-State-Isolation.milestones.org](../milestones/2026-10-24-Local-State-Isolation.milestones.org).
-> DBISO-AREQ1, DBISO-AREQ9, DBISO-AREQ14, DBISO-AREQ17 and DBISO-AREQ21
+> DBISO-REQ1, DBISO-REQ9, DBISO-REQ14, DBISO-REQ17 and DBISO-REQ21
 > quote the operator. The others are the planning agent's decomposition, which the
 > operator accepted on 2026-10-25 ("OK, sounds good. I think I don't have
 > objections to the other open items as well"), together with the restated
-> wording of DBISO-AREQ9, DBISO-AREQ14 and DBISO-AREQ17. The operator
+> wording of DBISO-REQ9, DBISO-REQ14 and DBISO-REQ17. The operator
 > accepted them as a set, in that one message, not one by one. The planning
-> agent reworded DBISO-AREQ10, DBISO-AREQ12 and DBISO-AREQ13 the same day to
+> agent reworded DBISO-REQ10, DBISO-REQ12 and DBISO-REQ13 the same day to
 > apply the operator's decisions (no interim freeze on `agents`; the fleet
-> recovery moved from DBISO-AREQ12 into the plan). DBISO-AREQ15,
-> DBISO-AREQ16, DBISO-AREQ18 and DBISO-AREQ19 are
-> [retired](#retired-areqs). Related files:
+> recovery moved from DBISO-REQ12 into the plan). DBISO-REQ15,
+> DBISO-REQ16, DBISO-REQ18 and DBISO-REQ19 are
+> [retired](#retired-requirements). Related files:
 > [Local-State-Channels.md](Local-State-Channels.md) (build channels, release
 > refs, state roots, sharing),
 > [Local-State-Recovery.md](Local-State-Recovery.md) (store creation, the
@@ -72,16 +72,16 @@ This spec makes that outcome impossible for a released build:
    databases of earlier releases
    ([Database-Promotion-Gates.md](Database-Promotion-Gates.md)).
 
-## Authoritative Requirements
+## Requirements
 
-DBISO-AREQ1, DBISO-AREQ9, DBISO-AREQ14 and DBISO-AREQ17 come first and quote
-the operator; so does DBISO-AREQ21, which follows DBISO-AREQ20. DBISO-AREQ2 to DBISO-AREQ8, DBISO-AREQ10 to DBISO-AREQ13 and
-DBISO-AREQ20 are the planning agent's decomposition of the operator's
+DBISO-REQ1, DBISO-REQ9, DBISO-REQ14 and DBISO-REQ17 come first and quote
+the operator; so does DBISO-REQ21, which follows DBISO-REQ20. DBISO-REQ2 to DBISO-REQ8, DBISO-REQ10 to DBISO-REQ13 and
+DBISO-REQ20 are the planning agent's decomposition of the operator's
 requirements, written from the root-cause investigation of 2026-10-24 and the
 operator's reviews of 2026-10-25, and accepted by the operator on 2026-10-25
 (see the status note above).
 
-### DBISO-AREQ1: A released build always opens its own state, whatever else ran on the machine
+### DBISO-REQ1: A released build always opens its own state, whatever else ran on the machine
 
 Operator requirement (2026-10-24), verbatim: "We need to find a solution that
 would ensure that this never happens again in real releases of the product."
@@ -99,7 +99,7 @@ each kind of other build against the same user account as a release build,
 and the release build's daemon starts and serves its sessions afterwards in
 every case.
 
-### DBISO-AREQ9: A migration that reached `dev` is never rewritten
+### DBISO-REQ9: A migration that reached `dev` is never rewritten
 
 Operator requirement (2026-10-25), verbatim: "I think we can allow rewriting
 migrations in agents, but if something reaches dev, it should not be
@@ -110,13 +110,13 @@ accepted recommendation): once a migration
 file is in a commit on `dev`, its version, file name and normalized SQL never
 change and it is never deleted, except by a [flatten](#lineages-and-flattens),
 which retires the whole migration set at once and resets every database of it
-(operator decision 2026-10-25, DBISO-AREQ17). Rationale: a flatten leaves no
+(operator decision 2026-10-25, DBISO-REQ17). Rationale: a flatten leaves no
 database running on a changed history; a rewrite of one migration does.
 Observed: the promotion gate refuses a pull request into `dev` that renames,
 renumbers, deletes or non-comment-edits a migration present at `dev`'s tip
 and is not a registered flatten, and no `SKIP` disables it (DBISO-M5).
 
-### DBISO-AREQ14: Promotion to `dev` proves upgrade and rollback from populated databases of earlier releases
+### DBISO-REQ14: Promotion to `dev` proves upgrade and rollback from populated databases of earlier releases
 
 Operator requirement (2026-10-25), verbatim: "Since dev have hard gates while
 agents should have minimal gates, the dev gates must also include realistic
@@ -136,7 +136,7 @@ fail on a seeded data-losing migration, on a seeded backward-incompatible
 migration and on a table without an import policy, and fail closed when the
 fixture corpus is missing.
 
-### DBISO-AREQ17: A database of a retired lineage is detected through its own records and reset, loudly, with its history kept
+### DBISO-REQ17: A database of a retired lineage is detected through its own records and reset, loudly, with its history kept
 
 Operator requirement (2026-10-25), verbatim: "previously I've asked for some
 kind of internal database mechanism to be used for detecting when the database
@@ -157,7 +157,7 @@ lineage break over untangling the current histories; keeping and importing
 the original means a break costs no session history. Observed: DBISO-M3's
 classification test and DBISO-M9's pre-flatten reset test.
 
-### DBISO-AREQ2: No build uses another channel's state by default
+### DBISO-REQ2: No build uses another channel's state by default
 
 A build reads and writes none of another channel's state (any database,
 credential, key file, recording, log, PID file, socket or lock) unless the
@@ -168,7 +168,7 @@ non-release build opening the default paths. Observed: a dev build run from a
 directory outside any checkout with `AH_HOME` and `AH_DAEMON_DB_PATH` unset
 leaves every file under the release roots byte-identical (DBISO-M9).
 
-### DBISO-AREQ3: Sharing release state from a dev build is explicit and cannot change the release schema
+### DBISO-REQ3: Sharing release state from a dev build is explicit and cannot change the release schema
 
 The operator can tell a dev build to use the release state (to test a fix
 against real data). The opt-in is a single documented switch; pointing a path
@@ -180,7 +180,7 @@ migration, run with the opt-in, does not open the release daemon database,
 names the pending version, and the release build opens the database unchanged
 afterwards.
 
-### DBISO-AREQ4: Tests never fall back to a real home directory (non-negotiable constraint)
+### DBISO-REQ4: Tests never fall back to a real home directory (non-negotiable constraint)
 
 A test process that has not been given an explicit state location fails
 loudly instead of resolving any default under the real home directory, for
@@ -190,7 +190,7 @@ non-negotiable constraint because the means (refuse, never default) is the
 requirement. Observed: a test that clears its explicit root and opens the
 default store gets a typed error, and no file appears under the real home.
 
-### DBISO-AREQ5: A build never silently uses a different database, and never writes one whose history it does not recognize
+### DBISO-REQ5: A build never silently uses a different database, and never writes one whose history it does not recognize
 
 Derived from the operator's review question of 2026-10-25: "Why would a
 release build silently start working with a different database?" Each
@@ -198,7 +198,7 @@ database a build uses has exactly one location: the one its channel
 defines, or the one an explicit override names. The build never puts another
 database in its place: not one at another path, not one of another channel,
 and not a rebuilt one, with one exception. The [lineage reset](#lineages-and-flattens)
-of DBISO-AREQ17 is not a substitute: it is a planned, versioned break that the
+of DBISO-REQ17 is not a substitute: it is a planned, versioned break that the
 database's own tracking table identifies, it happens at the same path, the
 original is kept and imported, and it is reported loudly. A database of the
 current genesis whose history the build does not
@@ -217,7 +217,7 @@ database would hide data from the operator; one that wrote an unknown schema
 could corrupt it. Observed: DBISO-M9's foreign-lineage test and its packaged
 dev build test.
 
-### DBISO-AREQ6: Every state problem names the store, the file, the versions and the fix
+### DBISO-REQ6: Every state problem names the store, the file, the versions and the fix
 
 Any message about a database that is unavailable, was reset, was imported or
 was repaired names the store (`daemon` or `state`), its absolute path, for a
@@ -228,7 +228,7 @@ Observed: tests match the exact message lines of
 [Local-State-Messages.md](Local-State-Messages.md) and the `ah health` JSON
 fields.
 
-### DBISO-AREQ7: An unusable daemon database never leads to blind account selection
+### DBISO-REQ7: An unusable daemon database never leads to blind account selection
 
 When the daemon database is unavailable, a launch that would choose among
 several stored accounts does not choose: it fails with an error that names the
@@ -239,7 +239,7 @@ removed all limit data without a word. Observed: with the daemon database
 refused, a host-home launch over two stored accounts exits non-zero with that
 error and starts no agent; the same launch with an explicit account starts.
 
-### DBISO-AREQ8: Releases of one lineage roll back and forward on one machine
+### DBISO-REQ8: Releases of one lineage roll back and forward on one machine
 
 Rolling back to an earlier release of the same lineage, or running two such
 releases side by side (a second install on `PATH`, a lagging executor image, a
@@ -249,7 +249,7 @@ the data the other wrote that its schema can represent. Rationale: the
 Observed: DBISO-M8's fixture rollback test, part of every promotion to `dev`,
 and DBISO-M9's end-to-end rollback test.
 
-### DBISO-AREQ10: No migration ordering accident reaches a released build
+### DBISO-REQ10: No migration ordering accident reaches a released build
 
 A change whose migrations would make a database created by one released
 commit unopenable by a later one (a version at or below a frozen one, a
@@ -263,7 +263,7 @@ back-dated migration is refused, and the push hook warns about a push to a
 release ref that adds one below a release tag's newest version without a
 flatten (DBISO-M5).
 
-### DBISO-AREQ11: A build embeds exactly the migration files in its source tree
+### DBISO-REQ11: A build embeds exactly the migration files in its source tree
 
 A build's embedded migration set equals the set of migration files in the tree
 it was built from, including files added since the previous incremental build,
@@ -273,29 +273,29 @@ were both observed. Observed: adding a migration file and rebuilding without
 touching any Rust source changes the embedded set digest that `ah health`
 reports.
 
-### DBISO-AREQ12: A database moved aside by hand can be imported on request, with its `-wal`
+### DBISO-REQ12: A database moved aside by hand can be imported on request, with its `-wal`
 
 A database that an operator moved aside by hand, together with its `-wal`
 sibling if it has one, can be imported into the store it came from on
 request, including the rows that exist only in the `-wal`. Rationale:
 moving a database aside is the operator's first reaction to a store that
 will not open, and the newest sessions of a live database are often still in
-its `-wal`. A database of a retired lineage needs no request: DBISO-AREQ17
+its `-wal`. A database of a retired lineage needs no request: DBISO-REQ17
 resets and imports it. Observed: DBISO-M9's recovery test, on a moved-aside
 database whose newest sessions exist only in its `-wal` file.
 
-### DBISO-AREQ13: Non-goal: compatibility guarantees for dev-channel state
+### DBISO-REQ13: Non-goal: compatibility guarantees for dev-channel state
 
 Dev-channel state carries no forward or backward compatibility guarantee: a
 migration rewritten outside the [freeze set](Database-Promotion-Gates.md#the-freeze-set)
 (on a branch, or on `agents`) can leave
 such a database with a history the next build does not recognize. What AH
-promises for it is detection, the loud refusal of DBISO-AREQ5 and the explicit
+promises for it is detection, the loud refusal of DBISO-REQ5 and the explicit
 repair that imports the readable data. Dev-channel quarantines are bounded in
-number. Rationale: DBISO-AREQ9 lets branches rewrite migrations. Observed:
+number. Rationale: DBISO-REQ9 lets branches rewrite migrations. Observed:
 DBISO-M9's dev rewrite test and the dev quarantine bound test (DBISO-M4).
 
-### DBISO-AREQ20: Non-goal: rollback across a flatten
+### DBISO-REQ20: Non-goal: rollback across a flatten
 
 A build that predates a flatten does not open a database that a build after
 the flatten created or reset. It refuses it with its runner's error and writes
@@ -306,7 +306,7 @@ Rationale: making old builds understand a new genesis would need a change to
 builds that already shipped. Observed: DBISO-M9's pre-flatten reset test runs
 the pre-flatten binary afterwards and checks that it refuses without writing.
 
-### DBISO-AREQ21: A production database is never flattened
+### DBISO-REQ21: A production database is never flattened
 
 Operator requirement (2026-11-30), verbatim: "schema flattens are acceptable
 only during development. Once we reach production, the practice should be
@@ -320,7 +320,7 @@ deployment's configuration declares it so, not because of what the database
 holds, and the database keeps that record. The local stores of a released
 build (`daemon.sqlite`, `state.db`) are production once a production release
 of their lineage has shipped, on every machine that runs one. The flatten of
-DBISO-AREQ17 stays available only until the first production release of its
+DBISO-REQ17 stays available only until the first production release of its
 lineage ships. From then on the lineage's PostgreSQL and SQLite roots are both
 listed in `production_geneses.toml`, and every store of that lineage, hosted
 or on a user's machine, moves only by forward migrations. Rationale: a flatten
@@ -332,33 +332,33 @@ override; flatten registration refuses to retire a listed genesis; and the
 commit a production release ships from lists the SQLite root's genesis
 (DBISO-M10).
 
-### Retired areqs
+### Retired requirements
 
-A retired areq keeps its heading, the title it had and the reason it was
+A retired requirement keeps its heading, the title it had and the reason it was
 retired, so its ID stays greppable; the ID is never reused.
 
-#### DBISO-AREQ15: Retired 2026-10-25 `[status:deprecated]`
+#### DBISO-REQ15: Retired 2026-10-25 `[status:deprecated]`
 
 Was "Upgrading to the first release with channel isolation keeps history and
 leaves earlier files untouched". Retired 2026-10-25, when the operator kept
 the database file names (a campaign constraint, recorded in the
 [milestone plan](../milestones/2026-10-24-Local-State-Isolation.milestones.org))
-and chose a flatten with reset (DBISO-AREQ17): the earlier files are now
+and chose a flatten with reset (DBISO-REQ17): the earlier files are now
 moved into quarantine and imported, not left in place.
 
-#### DBISO-AREQ16: Retired 2026-10-25 `[status:deprecated]`
+#### DBISO-REQ16: Retired 2026-10-25 `[status:deprecated]`
 
 Was "During the interim, no migration a released build contains is
 rewritten". Retired 2026-10-25, when the operator chose to keep flattening
 instead of freezing `agents` ("OK, until we stabilize things onto dev, we'll
 keep nuking the databases and flatted the migrations";
-[open question 2](#open-questions)). Its steady-state part is DBISO-AREQ9;
+[open question 2](#open-questions)). Its steady-state part is DBISO-REQ9;
 while `agents` is a release ref, a rewrite that affects a released build
-ships with a flatten and its databases are reset (DBISO-AREQ17), as
+ships with a flatten and its databases are reset (DBISO-REQ17), as
 [Database-Promotion-Gates.md § Release refs outside the `dev` gates](Database-Promotion-Gates.md#release-refs-outside-the-dev-gates)
 specifies.
 
-#### DBISO-AREQ18: Retired 2026-10-25 `[status:deprecated]`
+#### DBISO-REQ18: Retired 2026-10-25 `[status:deprecated]`
 
 Was "Database file names are unchanged (non-negotiable constraint)". Retired
 2026-10-25 on the operator's instruction ("AREQ18 is not a long-standing
@@ -368,11 +368,11 @@ constrains this campaign, not the product, so the constraint moved to the
 Introduction of the
 [milestone plan](../milestones/2026-10-24-Local-State-Isolation.milestones.org).
 
-#### DBISO-AREQ19: Retired 2026-10-25 `[status:deprecated]`
+#### DBISO-REQ19: Retired 2026-10-25 `[status:deprecated]`
 
 Was "Until `dev` is stabilised, releases are cut from `agents` and fleets pin
 `agents`". Retired 2026-10-25, when the operator accepted the recommendation
-to treat it as DBISO-AREQ18 ("OK, sounds good. I think I don't have
+to treat it as DBISO-REQ18 ("OK, sounds good. I think I don't have
 objections to the other open items as well"): an interim that ends when
 `dev` is stabilised constrains this campaign, not the product, so the
 constraint moved to the Introduction of the
@@ -382,7 +382,7 @@ The spec states the lasting behaviour: releases come only from commits on a
 
 ## Build channels and state roots
 
-Serves: DBISO-AREQ1, DBISO-AREQ2, DBISO-AREQ3, DBISO-AREQ4, DBISO-AREQ11.
+Serves: DBISO-REQ1, DBISO-REQ2, DBISO-REQ3, DBISO-REQ4, DBISO-REQ11.
 
 The build channels (`release`, `dev`), the checkout id, the
 [release refs](Local-State-Channels.md#release-refs) and their phases, test
@@ -393,7 +393,7 @@ overrides and the `AH_SHARE_RELEASE_STATE` opt-in are specified in
 
 ## Lineages and flattens
 
-Serves: DBISO-AREQ5, DBISO-AREQ8, DBISO-AREQ9, DBISO-AREQ17, DBISO-AREQ20.
+Serves: DBISO-REQ5, DBISO-REQ8, DBISO-REQ9, DBISO-REQ17, DBISO-REQ20.
 
 A **lineage** is the migration set that begins with one genesis migration. A
 **flatten** ends a lineage: it replaces every migration of a set with a new
@@ -446,7 +446,7 @@ creating the table). The current genesis row with its current checksum leads
 to the ordinary history check. Anything else is `unrecognized`: a lowest row
 that is neither a retired nor the current genesis, the current genesis
 version with another checksum, a genesis row of a version newer than the
-build's current genesis (a later flatten, see DBISO-AREQ20), and both
+build's current genesis (a later flatten, see DBISO-REQ20), and both
 `_sqlx_migrations` and `ah_schema_migrations` present.
 
 **What builds that predate a flatten see.** The new genesis is recorded in
@@ -464,12 +464,12 @@ would see product tables without their tracking table and delete the file.
 made consistent by new migrations, and the only way to make a change that is
 not backward compatible ([Database-Promotion-Gates.md § Rules](Database-Promotion-Gates.md#rules)
 rule 3). Each one costs every installation a reset and makes rollback across
-it unsupported (DBISO-AREQ20), so it needs an operator decision recorded in
+it unsupported (DBISO-REQ20), so it needs an operator decision recorded in
 the flatten commit.
 
 ## Store identity, classes and unavailable stores
 
-Serves: DBISO-AREQ5, DBISO-AREQ6, DBISO-AREQ7, DBISO-AREQ8, DBISO-AREQ13, DBISO-AREQ17.
+Serves: DBISO-REQ5, DBISO-REQ6, DBISO-REQ7, DBISO-REQ8, DBISO-REQ13, DBISO-REQ17.
 
 The identity stamp, the import record, the store classes and what a build
 does with each, and the rules for an unavailable store (nothing written, a
@@ -479,7 +479,7 @@ read-only serving) are specified in
 
 ## Migration discipline
 
-Serves: DBISO-AREQ9, DBISO-AREQ10, DBISO-AREQ11, DBISO-AREQ14.
+Serves: DBISO-REQ9, DBISO-REQ10, DBISO-REQ11, DBISO-REQ14.
 
 The rules that release builds rely on (the freeze set, what replaces it on
 `agents` while it is a release ref, version
@@ -502,14 +502,14 @@ contributor procedure is in
    migrations". Migrations on `agents` stay rewritable until the exit; a
    rewrite that affects a released or fleet-pinned `agents` build ships with
    a flatten, and that build's databases go through the loud reset and
-   import of DBISO-AREQ17
+   import of DBISO-REQ17
    ([Database-Promotion-Gates.md § Release refs outside the `dev` gates](Database-Promotion-Gates.md#release-refs-outside-the-dev-gates)).
-   The freeze set is `dev`'s tip only (DBISO-AREQ9). DBISO-AREQ16 is
+   The freeze set is `dev`'s tip only (DBISO-REQ9). DBISO-REQ16 is
    retired, and fleets pin untagged `agents` commits.
 3. **Resolved 2026-10-25 (operator): automatic reset.** A database of a
-   retired lineage is reset automatically and loudly (DBISO-AREQ17); one of
+   retired lineage is reset automatically and loudly (DBISO-REQ17); one of
    the current lineage that the build does not recognize is changed only by
-   `ah db repair` (DBISO-AREQ5).
+   `ah db repair` (DBISO-REQ5).
 4. **Resolved 2026-10-25 (operator): names and numbers.** The database file
    names are kept (a constraint of this campaign, recorded in the
    [milestone plan](../milestones/2026-10-24-Local-State-Isolation.milestones.org)),
@@ -536,7 +536,7 @@ contributor procedure is in
    ([Database-Promotion-Gates.md § Gates by branch](Database-Promotion-Gates.md#gates-by-branch)).
 8. **Resolved 2026-10-25 (operator, accepted recommendation): no restore
    command for rollback across a flatten.** The manual procedure is
-   documented (DBISO-AREQ20).
+   documented (DBISO-REQ20).
 
 The fixture corpus's questions are resolved in
 [Database-Promotion-Gates.md § Open questions](Database-Promotion-Gates.md#open-questions).

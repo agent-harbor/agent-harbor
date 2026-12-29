@@ -652,7 +652,7 @@ temporarily slower than its producer.
 
 #### Discovery wakeups
 
-**Authoritative requirement (operator, 2026-11-18): an idle recorder MUST NOT
+**Requirement (operator, 2026-11-18): an idle recorder MUST NOT
 rescan native session directories on a timer.** The reason: a recorder whose
 agent waits for input spent about half of its CPU rescanning Claude Code's
 `projects` tree and re-reading the live-session registry several times a
@@ -661,7 +661,7 @@ times session files until fleet hosts burned whole cores on it. Discovery
 semantics are unchanged by this: no native session event is lost or
 forwarded twice, and events keep their order.
 
-**Authoritative requirement (operator, 2026-11-25): a recorder MUST NOT watch
+**Requirement (operator, 2026-11-25): a recorder MUST NOT watch
 other sessions' transcripts.** The reason: with the first design below,
 every recorder watched Claude Code's whole `projects` tree, so every append
 of every session of the home reached every recorder. With 116 recorders on a
@@ -672,7 +672,7 @@ only what can hold its own launch's sessions, plus the entries of the
 directories above them, and the platform's notification service never
 carries other sessions' writes to it.
 
-**Authoritative requirement and direction (operator decision, 2026-11-25,
+**Requirement and direction (operator decision, 2026-11-25,
 relayed by agent-upgrades): native-session discovery watching moves into the
 one per-user daemon.** The operator's words: "The correct solution here seems
 to be to move the monitoring to the single instance of the daemon." The
@@ -896,7 +896,7 @@ Design (serves the requirements above):
 #### Discovery wakeups through the daemon
 
 Design (serves the operator decision of 2026-11-25 above, and
-[Auto-Daemonization.md AD-AREQ9](Auto-Daemonization.md)):
+[Auto-Daemonization.md AD-REQ9](Auto-Daemonization.md)):
 
 - **One watcher per host.** The per-user daemon holds a native-watch hub: one
   file-system watcher (the backends of [§ Discovery
@@ -1305,12 +1305,15 @@ in every AHR-visible and site-facing surface:
   are **never** included in site-facing session-event streams or in shared/exported AHR
   files by default.
 
-Because AHR records persist only the shielded form, replaying a session shows
-placeholders in the captured request/response payloads, never the real secret. Conformance:
+AHR records persist captured request/response payloads in the shielded form, so replaying a
+session shows placeholders there for the secrets that shielding found. What the other parts of a recording
+can contain is in [Outbound-Secret-Shielding.md](Outbound-Secret-Shielding.md) § "Security and
+audit"; a recording is handled as secret material in all cases. Conformance:
 an undeclared backstop hit MUST emit `SecretShielded` with a `pattern:*` signature id (or
 salted hash), never the matched value; a declared-secret event MUST NOT carry the
 operator-chosen name or a raw count in any AHR-visible or site-facing surface; a scan of
-exported AHR files for known sentinel secret values and names finds none.
+exported AHR files for registered sentinel secret values and for secret names finds none
+(☐ planned for output that isn't a captured payload).
 
 ### Security Audit Stream (tamper-evident) vs. AHR (observability)
 
@@ -1362,8 +1365,16 @@ audit sink is **unreachable** (network partition, storage outage, checkpoint sig
 down), the grant **fails closed** — new grant/relay/connector/tool-invoke actions that
 would emit a security-audit record are **blocked** with a typed
 `security_audit_unavailable` error rather than proceeding without an evidence record.
-A short bounded local durable buffer MAY absorb a transient blip, but once it is
-exhausted or its bound is exceeded the session blocks rather than dropping evidence.
+A protected action is authorized (☐ planned) only once the sink has acknowledged a
+sequenced **intent** record for it; the action's outcome is appended under the same id
+afterwards. A short bounded local durable buffer MAY hold **outcome** and revocation records
+through a transient blip. It never authorizes an intent, because a record that exists only
+there has no server-assigned sequence number, so its loss leaves no detectable gap.
+Once the buffer is exhausted or its bound is exceeded, the session blocks rather than
+dropping evidence. A revocation takes effect when it is decided and never waits for the
+sink; its record waits in the same buffer, which keeps room for it. After a restart,
+the buffer is sent first; an intent that still has no outcome is then recorded as
+"outcome unknown". _Design choice, 2026-12-23._
 Trusted local sessions (no third-party grant) MAY continue with a
 `SecurityAuditDegraded` marker, since AHR remains their observability record; a
 third-party grant MUST NOT.
@@ -1639,7 +1650,7 @@ which is why the fusion layer must handle both orderings.
 
 > ☐ **Remote mode.** A remote-mode launch (a remote LLM proxy) records no
 > request capture on the device today: its device relay forwards the agent's
-> TLS unopened. [Unified-Capture-Path.md](Unified-Capture-Path.md) (UCP-AREQ2)
+> TLS unopened. [Unified-Capture-Path.md](Unified-Capture-Path.md) (UCP-REQ2)
 > requires the same request-capture notifications, and so `event_fusion:
 "full"`, in remote mode as in local mode.
 
@@ -1907,4 +1918,4 @@ they should not become ordinary CI-gating tests.
 
 ## Related Specifications
 
-- [Cloud-Session-Event-Capture.md](Cloud-Session-Event-Capture.md) (`CACP-AREQ1..6`): writes normalized remote cloud-session and web-chat events into `events.ahr` through `AhrEventWriterRegistry` so cloud sessions share the same replay and WebUI SSE delivery path as locally fused sessions.
+- [Cloud-Session-Event-Capture.md](Cloud-Session-Event-Capture.md) (`CACP-REQ1..6`): writes normalized remote cloud-session and web-chat events into `events.ahr` through `AhrEventWriterRegistry` so cloud sessions share the same replay and WebUI SSE delivery path as locally fused sessions.

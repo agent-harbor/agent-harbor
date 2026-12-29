@@ -3,23 +3,23 @@
 <!-- cspell:words definiton diffstat neved swithing -->
 
 > **Status:** ◐ Partly implemented (requested by the operator, 2026-11-23).
-> Built in the WebUI: the four GUI styles (ETS-AREQ1), the `[[E] GUI]` control
-> (`GuiStyleControl`, ETS-AREQ2), Save as default (ETS-AREQ3) and the
-> Executive display in the feed (ETS-AREQ9) — with a placeholder: the turn's
+> Built in the WebUI: the four GUI styles (ETS-REQ1), the `[[E] GUI]` control
+> (`GuiStyleControl`, ETS-REQ2), Save as default (ETS-REQ3) and the
+> Executive display in the feed (ETS-REQ9) — with a placeholder: the turn's
 > own closing prose stands for the summary (FST-B-19). ☐ Not built yet: the
-> Manager invocation and its HTML contract, storage and fallbacks (ETS-AREQ4..8,
-> 10..12), the TUI Executive style (ETS-AREQ13), style rules and their
-> personal settings (ETS-AREQ14..16; no Settings section exists for them) and
-> the TUI style picker (ETS-AREQ17, 18). Amends the verbosity knob of
-> [Activity-Feed-Presentation.md → AFP-AREQ4](Activity-Feed-Presentation.md#afp-areq4-gui-styles-executive-compact-detailed-full)
+> Manager invocation and its HTML contract, storage and fallbacks (ETS-REQ4..8,
+> 10..12), the TUI Executive style (ETS-REQ13), style rules and their
+> personal settings (ETS-REQ14..16; no Settings section exists for them) and
+> the TUI style picker (ETS-REQ17, 18). Amends the verbosity knob of
+> [Activity-Feed-Presentation.md → AFP-REQ4](Activity-Feed-Presentation.md#afp-req4-gui-styles-executive-compact-detailed-full)
 > (its levels become the four **GUI styles**) and the view switch of
-> [WebUI-Task-Details-Page.md → TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons).
+> [WebUI-Task-Details-Page.md → TDP-REQ24](WebUI-Task-Details-Page.md#tdp-req24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons).
 > Adds one Manager invocation to
 > [Manager-Agent-Invocations.md](Manager-Agent-Invocations.md) and a GUI
 > style picker to the Agent Activity view's status row
 > ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md)). The style,
 > the rules and each style's behaviour are the user's personal
-> configuration (ETS-AREQ15). Everything not
+> configuration (ETS-REQ15). Everything not
 > quoted from the operator was decided by the spec-writing agent and is
 > marked "(default; the operator may revise)" where it is a number or a
 > threshold.
@@ -67,43 +67,43 @@ The operator, 2026-11-23, verbatim:
   called the **plan summary** below.
 - **Main manager**: the operator's point of contact, the fleet manager
   ([Manager-Agent.md → Manager Roles](Manager-Agent.md#manager-roles)). It
-  owns the invocation; ETS-AREQ5 says where it runs.
+  owns the invocation; ETS-REQ5 says where it runs.
 
-## ETS-AREQ1: Four GUI styles
+## ETS-REQ1: Four GUI styles
 
 The knob has four named styles. They replace the numbered verbosity levels
 outright: nothing of this has shipped, so no old name, number, key or URL
 value is kept or mapped (operator, 2026-11-23: "No need for backwards
 compatibility. We haven't shipped any of this even internally yet").
 
-| Style         | Initial | Shows                                                                                                                                                                                                                |
-| ------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Executive** | E       | the user's messages; for a turn that needs the user, its executive summary (ETS-AREQ9) as the turn's last message; for any other turn, its last agent message and its tool work as one line; questions as everywhere |
-| **Compact**   | C       | messages; consecutive tool activity coalesced across kinds (below); outputs and thoughts shortened; technical events hidden                                                                                          |
-| **Detailed**  | D       | every tool call on its own row; longer outputs; thoughts in full; `· N hidden ·` markers                                                                                                                             |
-| **Full**      | F       | technical events inline as quiet rows; full outputs                                                                                                                                                                  |
+| Style         | Initial | Shows                                                                                                                                                                                                               |
+| ------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Executive** | E       | the user's messages; for a turn that needs the user, its executive summary (ETS-REQ9) as the turn's last message; for any other turn, its last agent message and its tool work as one line; questions as everywhere |
+| **Compact**   | C       | messages; consecutive tool activity coalesced across kinds (below); outputs and thoughts shortened; technical events hidden                                                                                         |
+| **Detailed**  | D       | every tool call on its own row; longer outputs; thoughts in full; `· N hidden ·` markers                                                                                                                            |
+| **Full**      | F       | technical events inline as quiet rows; full outputs                                                                                                                                                                 |
 
 - **Default style.** Compact.
 - **Compact and cross-event coalescing.** The Default level this replaces
-  coalesced a run of one kind (`Read 4 files`) and merged the events of one fact (AFP-AREQ3,
-  AFP-AREQ3b). What it did not do was name a run of _mixed_ kinds: such a run
+  coalesced a run of one kind (`Read 4 files`) and merged the events of one fact (AFP-REQ3,
+  AFP-REQ3b). What it did not do was name a run of _mixed_ kinds: such a run
   read `Used 5 tools · Read ×2, Grep, Edit, Bash`. In Compact a mixed run is
   titled by its kinds, in the order each kind first appears, with the phrases
   of the per-turn work line (`summary.parts` in
   `assets/activity-presentation.json`): `Read 3 files, ran 5 commands,
 searched 2 times`, as Claude Code does. A run is still broken by the
-  AFP-AREQ3 rules (a message, a failure, a question, a sub-agent's start, a
+  AFP-REQ3 rules (a message, a failure, a question, a sub-agent's start, a
   gap).
 - **The work line.** A turn's work in one line
   (`Worked 2m · read 6 files · ran 4 commands`) is, in Executive, the
   label of a turn that has no executive summary by design (it did not need
-  the user), and the work line of the expandable row (ETS-AREQ9).
+  the user), and the work line of the expandable row (ETS-REQ9).
 - _Observed by:_ a unit test over the presentation table that the four
   styles have these names and initials in this order; a snapshot test over
-  each recording (AFP-AREQ6) that at Compact no row reads `Used N tools` and
+  each recording (AFP-REQ6) that at Compact no row reads `Used N tools` and
   a mixed run reads its kinds; a story per style.
 
-## ETS-AREQ2: The `[[E] GUI]` control
+## ETS-REQ2: The `[[E] GUI]` control
 
 The operator: "The GUI button will be drawn like [GUI [E]] where the E is a
 nested slightly tinted box which when clicked shows the popup menu for
@@ -115,7 +115,7 @@ selecting the GUI style."
   initial (`E`, `C`, `D` or `F`) and is tinted slightly: the brand color at
   a low alpha over the segment's fill, in both themes, with the segment's
   radius reduced to fit. It replaces the level glyph and the chevron of
-  AFP-AREQ4's 2026-11-21 amendment. The box's hit target is at least
+  AFP-REQ4's 2026-11-21 amendment. The box's hit target is at least
   24 × 24 px even where it is drawn smaller.
 - **Two targets.** Clicking `GUI` switches the center view to the GUI, as
   today. Clicking the box opens the **GUI style** menu, anchored to the box
@@ -124,8 +124,8 @@ selecting the GUI style."
 - **The menu.** A header `GUI style` with the key `⌥V` / `Alt+V cycles`;
   the four styles as radio items, each with its initial, its name and a
   one-line description, the current one checked; a separator; **Save as
-  default** (ETS-AREQ3), **Edit rules…** and **Customize styles…**
-  (ETS-AREQ15). The menu is reachable and navigable from the
+  default** (ETS-REQ3), **Edit rules…** and **Customize styles…**
+  (ETS-REQ15). The menu is reachable and navigable from the
   keyboard (Arrow keys on the box open it, Esc closes it and returns focus
   to the box).
 - **The key.** `Alt+V` (`⌥V`) still cycles the styles, Executive → Compact →
@@ -133,7 +133,7 @@ selecting the GUI style."
 - **Accessible names.** The box is a `button` with `aria-haspopup="menu"`,
   the name `GUI style: Executive` (the current style) and the tooltip
   `GUI style: Executive (⌥V cycles)`.
-- **Squeezed card.** The box is never dropped from the row (TDP-AREQ24's drop
+- **Squeezed card.** The box is never dropped from the row (TDP-REQ24's drop
   order drops the indicator group, not the view switch).
 - _Observed by:_ a component test that a click on `GUI` changes the view and
   not the style, a click on the box opens the menu, choosing `Detailed`
@@ -142,15 +142,15 @@ selecting the GUI style."
   that the box's bounding box is at least 24 × 24 px and inside the GUI
   segment.
 
-## ETS-AREQ3: Save as default
+## ETS-REQ3: Save as default
 
-- **Scope of a change.** As in AFP-AREQ4: a style chosen with the menu or
+- **Scope of a change.** As in AFP-REQ4: a style chosen with the menu or
   the key holds for this session's view until it is closed. The user's
-  style rules (ETS-AREQ14) sit between that choice and the saved default.
+  style rules (ETS-REQ14) sit between that choice and the saved default.
 - **Save as default** writes the style to the user's **personal
-  configuration** (ETS-AREQ15) as `ui.activity.style`: one of `executive`,
+  configuration** (ETS-REQ15) as `ui.activity.style`: one of `executive`,
   `compact`, `detailed`, `full`. The server reads it there, since Executive
-  makes the server do work when a turn ends (ETS-AREQ4). The browser keeps a
+  makes the server do work when a turn ends (ETS-REQ4). The browser keeps a
   copy under the local key `ah.ui.activity.style` so the page renders before
   the configuration arrives. The item is disabled, with a check, while the
   current style is the saved one.
@@ -161,7 +161,7 @@ selecting the GUI style."
   the personal configuration and nothing else; a test that `?style=full`
   opens the page in Full without saving it.
 
-## ETS-AREQ4: When the manager is asked
+## ETS-REQ4: When the manager is asked
 
 The operator: "When the executive style is used, the main manager will be
 told to render an HTML executive summary for the task."
@@ -172,17 +172,17 @@ told to render an HTML executive summary for the task."
   style is Executive when any of these holds at the moment the turn parks:
   - the saved `ui.activity.style` is `executive`; or
   - a WebUI or TUI view of the session is open in Executive (each view
-    reports its style with its presence, ETS-AREQ6); or
+    reports its style with its presence, ETS-REQ6); or
   - one of the user's style rules giving Executive matches the reader
-    hints (ETS-AREQ14).
+    hints (ETS-REQ14).
 - **Not every turn end.** A turn that does not need the user (it continues
   on a Manager's message, or ends with background work in flight) gets no
   executive summary (default; the operator may revise). Reason: such a turn
   is read, if at all, as part of a later one, and a summary per turn would
   multiply the cost of an autonomous campaign by its turn count. Executive
-  shows it as one line (ETS-AREQ1). The personal setting
+  shows it as one line (ETS-REQ1). The personal setting
   `ui.activity.executive.trigger` (`waiting` | `every-turn`, default
-  `waiting`; ETS-AREQ16) offers the other choice.
+  `waiting`; ETS-REQ16) offers the other choice.
 - **One per turn.** A turn has at most one executive summary that the
   system asked for. The Manager answering the item later, or the item
   leaving the inbox, does not remove it.
@@ -192,23 +192,23 @@ told to render an HTML executive summary for the task."
     stayed Executive for 2 s (default; the operator may revise), so that
     cycling through with `Alt+V` costs nothing.
   - Older turns are not summarized automatically. Each shows a quiet
-    **Write executive summary** action (ETS-AREQ12).
+    **Write executive summary** action (ETS-REQ12).
   - Switching away from Executive cancels nothing: a summary in progress
     completes and is kept, since it is a durable record.
-- **No tokens to render a screen.** FM-AREQ11 and
+- **No tokens to render a screen.** FM-REQ11 and
   [WebUI-PRD.md → No LLM-Generated Screens](WebUI-PRD.md#no-llm-generated-screens)
   allow tokens only for a durable artifact. The executive summary is one: it
   is written once per turn, when the turn parks, stored with the session
-  (ETS-AREQ8) and shown from storage to every later viewer. Opening,
+  (ETS-REQ8) and shown from storage to every later viewer. Opening,
   re-rendering or scrolling a view never writes one; only the trigger above
-  and the explicit action of ETS-AREQ12 do.
+  and the explicit action of ETS-REQ12 do.
 - _Observed by:_ a server test that a park of a session whose user has
   `ui.activity.style = executive` starts exactly one invocation, a park with
   `compact` and no Executive view starts none, and a turn end with a running
   sub-agent starts none; a component test that `Alt+V` passing through
   Executive within 2 s starts nothing.
 
-## ETS-AREQ5: The invocation and its instruction
+## ETS-REQ5: The invocation and its instruction
 
 A new Manager invocation, **Turn executive summary**, with the prompt
 template `manager/Write-Executive-Turn-Summary.md`
@@ -219,9 +219,9 @@ template `manager/Write-Executive-Turn-Summary.md`
   runs in a short-lived fork, so the writing does not spend the manager's
   context: a fork of the session's **campaign manager** when the session has
   one (it knows the campaign), else a journal-seeded event fork of the
-  **fleet manager** (FM-AREQ25) given the session's record. A workspace
+  **fleet manager** (FM-REQ25) given the session's record. A workspace
   with no configured Manager gets no executive summaries; its Executive
-  style falls back as ETS-AREQ12 says.
+  style falls back as ETS-REQ12 says.
 - **Same moment as the other park-time work.** The invocation starts when
   the item enters the inbox, the moment the Summary refresh and the Draft
   answer use, because the session's cache is warmest then. When both are
@@ -233,11 +233,11 @@ template `manager/Write-Executive-Turn-Summary.md`
   turn ended (the inbox item's kind, its question and options); the
   session's `ah session status`; the plan path, the plan summary with the
   time it last changed, and the current milestone; the operator's recent
-  messages to this session; the reader hints (ETS-AREQ6); the kit's
-  reference and the templates (ETS-AREQ10); the budgets (ETS-AREQ12).
-- **Desired outcome.** A published summary (ETS-AREQ8) that passes the
-  checker (ETS-AREQ7), chosen from a standard template or justified as
-  custom, and the milestone decision of ETS-AREQ11 recorded.
+  messages to this session; the reader hints (ETS-REQ6); the kit's
+  reference and the templates (ETS-REQ10); the budgets (ETS-REQ12).
+- **Desired outcome.** A published summary (ETS-REQ8) that passes the
+  checker (ETS-REQ7), chosen from a standard template or justified as
+  custom, and the milestone decision of ETS-REQ11 recorded.
 - **Tools.** `ah agent executive-summary check <dir>` runs the sanitizer and
   the budget lint and prints every violation; `ah agent executive-summary
 publish <dir> --turn <id>` stores it. The fork never writes the store
@@ -246,7 +246,7 @@ publish <dir> --turn <id>` stores it. The fork never writes the store
   filled; a scenario test (`tests/scenarios/`) of a parked session whose
   fork publishes a summary that the feed then shows.
 
-## ETS-AREQ6: The reader hints, from the existing user model
+## ETS-REQ6: The reader hints, from the existing user model
 
 The operator: the manager "will be hinted about the current whereabouts of
 the user and the device the user is most likely going to use to read the
@@ -258,34 +258,34 @@ by the server from signals the specs already define. A field whose source
 is missing is `"unknown"`, never guessed. The writer is told to write for
 the most constrained likely reader when a field is unknown.
 
-| Hint          | Values                                                                      | Computed from (existing)                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| ------------- | --------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `surface`     | `webui` · `tui` · `editor:<client>` · `chat:<network>` · `push` · `unknown` | the client where the user was last active: a WebUI or TUI viewer's activity ([WebUI-Terminal-Size.md → TSIZE-AREQ2, 3](WebUI-Terminal-Size.md#tsize-areq2-every-viewer-reports-its-grid-and-whether-it-is-active-statusproposed)); the UI broker's `active_client.client_type` ([CLI/agent-ui.md](CLI/agent-ui.md)); `PresenceTracker.active_channel` and `last_seen_channel` ([Notification-Routing.md → Presence-Aware Resolution](Notification-Routing.md#presence-aware-resolution)) |
-| `device`      | `desktop` · `phone` · `unknown`                                             | only `chat:*` and `push` imply `phone`; a WebUI viewer's device is **not** modelled today (gap G2); otherwise `unknown`                                                                                                                                                                                                                                                                                                                                                                  |
-| `viewport`    | `{width, height}` in CSS px, or `unknown`                                   | not modelled for the WebUI (gap G2); a TUI viewer's grid `cols × rows` is (TSIZE-AREQ2) and is given as `{cols, rows}`                                                                                                                                                                                                                                                                                                                                                                   |
-| `presence`    | `active` · `idle` (with minutes) · `offline` · `unknown`                    | the UI broker's `presence_status` and `idle_seconds`, a viewer's activity, `PresenceTracker.idle_since`                                                                                                                                                                                                                                                                                                                                                                                  |
-| `quiet_hours` | `true` · `false`                                                            | `[communication.quiet_hours]` ([Communication-Channels.md](Communication-Channels.md))                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `busyness`    | `light` · `moderate` · `heavy`, with the figures below                      | the autonomy telemetry of FM-AREQ30: `{{OPERATOR_RESPONSE_LATENCY}}` and `{{CONCURRENT_USER_SESSIONS}}`; the number of items in the user's inbox. Band: `heavy` when the inbox holds ≥ 8 items or the median response latency is ≥ 30 min, `light` when ≤ 2 items and ≤ 5 min, else `moderate` (defaults; the operator may revise)                                                                                                                                                       |
-| `familiarity` | `familiar` · `unfamiliar`                                                   | the operator's last interaction with this session ([Inbox-Prioritization.md → The Operator's Memory of a Session](Inbox-Prioritization.md#the-operators-memory-of-a-session))                                                                                                                                                                                                                                                                                                            |
-| `local_time`  | ISO time in the user's timezone                                             | the user profile's timezone (the `time_of_day` matcher's source)                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `whereabouts` | always `unknown` today                                                      | not modelled (gap G1)                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| Hint          | Values                                                                      | Computed from (existing)                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| ------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `surface`     | `webui` · `tui` · `editor:<client>` · `chat:<network>` · `push` · `unknown` | the client where the user was last active: a WebUI or TUI viewer's activity ([WebUI-Terminal-Size.md → TSIZE-REQ2, 3](WebUI-Terminal-Size.md#tsize-req2-every-viewer-reports-its-grid-and-whether-it-is-active-statusproposed)); the UI broker's `active_client.client_type` ([CLI/agent-ui.md](CLI/agent-ui.md)); `PresenceTracker.active_channel` and `last_seen_channel` ([Notification-Routing.md → Presence-Aware Resolution](Notification-Routing.md#presence-aware-resolution)) |
+| `device`      | `desktop` · `phone` · `unknown`                                             | only `chat:*` and `push` imply `phone`; a WebUI viewer's device is **not** modelled today (gap G2); otherwise `unknown`                                                                                                                                                                                                                                                                                                                                                                |
+| `viewport`    | `{width, height}` in CSS px, or `unknown`                                   | not modelled for the WebUI (gap G2); a TUI viewer's grid `cols × rows` is (TSIZE-REQ2) and is given as `{cols, rows}`                                                                                                                                                                                                                                                                                                                                                                  |
+| `presence`    | `active` · `idle` (with minutes) · `offline` · `unknown`                    | the UI broker's `presence_status` and `idle_seconds`, a viewer's activity, `PresenceTracker.idle_since`                                                                                                                                                                                                                                                                                                                                                                                |
+| `quiet_hours` | `true` · `false`                                                            | `[communication.quiet_hours]` ([Communication-Channels.md](Communication-Channels.md))                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `busyness`    | `light` · `moderate` · `heavy`, with the figures below                      | the autonomy telemetry of FM-REQ30: `{{OPERATOR_RESPONSE_LATENCY}}` and `{{CONCURRENT_USER_SESSIONS}}`; the number of items in the user's inbox. Band: `heavy` when the inbox holds ≥ 8 items or the median response latency is ≥ 30 min, `light` when ≤ 2 items and ≤ 5 min, else `moderate` (defaults; the operator may revise)                                                                                                                                                      |
+| `familiarity` | `familiar` · `unfamiliar`                                                   | the operator's last interaction with this session ([Inbox-Prioritization.md → The Operator's Memory of a Session](Inbox-Prioritization.md#the-operators-memory-of-a-session))                                                                                                                                                                                                                                                                                                          |
+| `local_time`  | ISO time in the user's timezone                                             | the user profile's timezone (the `time_of_day` matcher's source)                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `whereabouts` | always `unknown` today                                                      | not modelled (gap G1)                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 
 - **Device class for the budgets.** The writer picks the length budget of
-  ETS-AREQ10 by `device`: `phone`, `desktop`, or, when `unknown`, `phone`
+  ETS-REQ10 by `device`: `phone`, `desktop`, or, when `unknown`, `phone`
   for the part above the fold and `desktop` for the whole.
 - **New signal this spec needs.** A WebUI page reports, with the activity
-  it already reports for TSIZE-AREQ2, its viewport size, its primary pointer
+  it already reports for TSIZE-REQ2, its viewport size, its primary pointer
   (`coarse` | `fine`) and its GUI style. That gives `device`, `viewport`
-  and the Executive views of ETS-AREQ4. It is listed under gap G2 because
+  and the Executive views of ETS-REQ4. It is listed under gap G2 because
   none of it exists yet.
 - **Privacy.** The hints are given to the writer only; they are not stored
-  in the summary, and its metadata records only their digest (ETS-AREQ8).
+  in the summary, and its metadata records only their digest (ETS-REQ8).
 - _Observed by:_ a unit test of the hints function over fixtures: a user
   active in a WebUI tab, a user whose last activity is a Telegram message
   (`device: phone`), a user in quiet hours, a user with 10 waiting items
   (`heavy`), and a user with no signals (all `unknown`).
 
-## ETS-AREQ7: The output contract
+## ETS-REQ7: The output contract
 
 **Choice: a sanitized HTML subset rendered inline, not a sandboxed iframe.**
 Feedback forms use an iframe because they run the agent's scripts and post
@@ -299,7 +299,7 @@ makes hard:
   ([Clickable-Identifiers.md](Clickable-Identifiers.md)) must work in it;
 - the theme must follow the page at once, without a message round trip;
 - one iframe per turn in a long session is costly;
-- the TUI must render the same content (ETS-AREQ13), which a DOM subset
+- the TUI must render the same content (ETS-REQ13), which a DOM subset
   allows and arbitrary HTML does not.
 
 Without scripts, the risk an iframe contains is markup and CSS, which the
@@ -358,7 +358,7 @@ executive-summary check` before publishing and in the WebUI's renderer
   themes; a test that the page makes no network request when a summary
   renders, other than its own images from the store.
 
-## ETS-AREQ8: Storage and versioning
+## ETS-REQ8: Storage and versioning
 
 - **Where.** A summary is a directory in the session's store, beside the
   feedback content directories:
@@ -372,22 +372,22 @@ executive-summary check` before publishing and in the WebUI's renderer
   shared).
 - **`meta.json`.** `format: "ah.exec-summary.v1"`; `turnId`; `rev`;
   `template` (a template name or `custom`); `device_budget` used;
-  `milestone_summary` (ETS-AREQ11); `writer` (the manager role, the session
+  `milestone_summary` (ETS-REQ11); `writer` (the manager role, the session
   it forked, the model); `cost` and `duration_ms`; `hints_digest`;
   `checker` (the allowlist's version and the result, `valid` or the list of
   removals); `created_at`.
-- **Revisions.** A new summary for the same turn (Regenerate, ETS-AREQ12)
+- **Revisions.** A new summary for the same turn (Regenerate, ETS-REQ12)
   is `r<N+1>`; the feed shows the latest valid one, and earlier revisions
   are kept and listed in the summary's `⋯` menu.
 - **Format versions.** A renderer shows the `format` major versions it
   knows. A summary of an unknown major version is treated as missing
-  (ETS-AREQ12). A change to the allowlist that removes an element is a new
+  (ETS-REQ12). A change to the allowlist that removes an element is a new
   major version.
 - _Observed by:_ a store test that publish writes the directory and appends
   the event once, and that a second publish for the turn is `r2` with `r1`
   kept; a renderer test that `format: "ah.exec-summary.v2"` falls back.
 
-## ETS-AREQ9: Display in the feed
+## ETS-REQ9: Display in the feed
 
 The operator: "it would be displayed as the last message in feed with an
 expandable row at the bottom that can be used to expand everything that
@@ -397,7 +397,7 @@ happened during the turn."
   message that started the turn; the summary, as the turn's **last
   message**; the expandable row. The agent's own messages and tool work of
   that turn are inside the expandable row. Open questions stay in the strip
-  at the top of the column (TDP-AREQ22), not in the summary.
+  at the top of the column (TDP-REQ22), not in the summary.
 - **The summary's header.** The manager's avatar and `Executive summary`,
   the template's name as a chip (`Decision needed`), the time, and a `⋯`
   menu: Regenerate, earlier revisions, Copy as text, Open in LLM (the
@@ -405,15 +405,15 @@ happened during the turn."
 - **The expandable row.** It reads **Show everything in this turn
   (N events)** followed by the turn's work line
   (`Worked 2m · read 6 files · ran 4 commands`). N is the number of the
-  turn's events after the AFP-AREQ3b merges, technical events not counted.
+  turn's events after the AFP-REQ3b merges, technical events not counted.
   Activating it expands the turn's rows **below the row**, in Compact form,
-  each with its own expansion (AFP-AREQ1); the row then reads **Hide this
+  each with its own expansion (AFP-REQ1); the row then reads **Hide this
   turn's events** and a second copy of it closes the list at its end.
   Expanding below keeps the summary where it was.
 - **Other turns.** A turn that did not need the user shows its last agent
   message and its work line, which expands into its Compact rows in place.
   A running turn shows the turn's spinner line with the elapsed time and the
-  latest step (AFP-AREQ5).
+  latest step (AFP-REQ5).
 - **Other styles.** In Compact, Detailed and Full the summary is shown too,
   as the turn's last row, collapsed to its first heading and lead paragraph
   with `… show summary` (default; the operator may revise), since it is part
@@ -423,7 +423,7 @@ happened during the turn."
   the right N; activating the row adds the Compact rows below it and leaves
   the summary's bounding box unchanged; a story per template.
 
-## ETS-AREQ10: Standard styles and writing guidelines
+## ETS-REQ10: Standard styles and writing guidelines
 
 The operator: "Like with the feedback requests, we should offer some
 standard styles and guidelines for writing the executive summary contents."
@@ -432,7 +432,7 @@ This mirrors the feedback kit
 ([Agent-Feedback.md → The feedback kit](Agent-Feedback.md#the-feedback-kit-a-stylesheet-and-declarative-helpers)):
 
 - **The executive kit.** `GET /api/v1/executive-kit.css` (the kit classes of
-  ETS-AREQ7, both themes), its one-page reference `executive-kit.md` at
+  ETS-REQ7, both themes), its one-page reference `executive-kit.md` at
   `GET /api/v1/executive-kit.md`, and template directories under
   `ah-lib/executive-summaries/templates/`, overridable with
   `--ah-lib-overlay`. The templates are also the Storybook stand-ins'
@@ -469,7 +469,7 @@ This mirrors the feedback kit
   ended turn whose last message asks a question is Decision needed). A
   summary that fits none is `custom`, keeps every rule above, and records
   its reason in `meta.json`.
-- **Who writes it.** The fork of ETS-AREQ5 writes it directly; unlike a
+- **Who writes it.** The fork of ETS-REQ5 writes it directly; unlike a
   custom form it is small enough not to need a further sub-agent. It
   renders the summary with the headless check of
   [Visual-Design-Iteration.md](../ah-lib/guides/Visual-Design-Iteration.md)
@@ -478,7 +478,7 @@ This mirrors the feedback kit
   data, passes the checker and its budgets at both device classes; the
   budget lint in `check` fails a summary 10% over its budget.
 
-## ETS-AREQ11: The plan summary, and the manager's say
+## ETS-REQ11: The plan summary, and the manager's say
 
 The operator: the milestone file's executive summary field "can potentially
 used for the same purpose in sessions working on milestones files (but care
@@ -501,7 +501,7 @@ It decides, per turn, one of:
 
 - **The rule that settles it.** The plan summary is the lead only when the
   turn ended _because of_ the plan's progress. Whenever the turn needs a
-  decision, an action or an answer, the lead is that need (ETS-AREQ10).
+  decision, an action or an answer, the lead is that need (ETS-REQ10).
 - **What is recorded.** `meta.json` `milestone_summary`:
   `{decision, plan, text_digest, last_changed, reason}`, the reason being one
   line in the writer's words. An `adapt` that refreshes the plan summary is
@@ -514,21 +514,21 @@ It decides, per turn, one of:
   completes a milestone with a current plan summary records `reuse` and its
   lead equals the plan summary.
 
-## ETS-AREQ12: Failures, fallbacks and budgets
+## ETS-REQ12: Failures, fallbacks and budgets
 
 The fallback for a turn whose summary is missing is its **Compact**
 rendering, with one quiet line saying why. A fallback never shows the
 Compact rows of other turns, and never changes the user's style.
 
-| Case                                                       | What the feed shows                                                                                                                                        |
-| ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| writing (not yet published)                                | the turn in Compact and a row `Writing executive summary… 12 s`                                                                                            |
-| published while the reader is looking at the turn's rows   | a pill `Executive summary ready · Show`; the swap waits for the pill, or for the turn to leave the viewport, so nothing moves under the reader (AFP-AREQ4) |
-| the writer failed, or no Manager is configured             | Compact and `Executive summary unavailable: <reason> · Retry` (Retry only when a Manager is configured)                                                    |
-| invalid after one repair attempt (ETS-AREQ7)               | Compact and `Executive summary failed its check · Retry`; the rejected file is kept in the revision list for diagnosis                                     |
-| an older turn, or one ended while Executive was not active | Compact and a quiet `Write executive summary` action, which runs the invocation for that turn on request                                                   |
-| the budget is exhausted                                    | Compact and `Executive summaries paused: daily budget reached`                                                                                             |
-| an unknown `format` major version                          | as a missing summary                                                                                                                                       |
+| Case                                                       | What the feed shows                                                                                                                                       |
+| ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| writing (not yet published)                                | the turn in Compact and a row `Writing executive summary… 12 s`                                                                                           |
+| published while the reader is looking at the turn's rows   | a pill `Executive summary ready · Show`; the swap waits for the pill, or for the turn to leave the viewport, so nothing moves under the reader (AFP-REQ4) |
+| the writer failed, or no Manager is configured             | Compact and `Executive summary unavailable: <reason> · Retry` (Retry only when a Manager is configured)                                                   |
+| invalid after one repair attempt (ETS-REQ7)                | Compact and `Executive summary failed its check · Retry`; the rejected file is kept in the revision list for diagnosis                                    |
+| an older turn, or one ended while Executive was not active | Compact and a quiet `Write executive summary` action, which runs the invocation for that turn on request                                                  |
+| the budget is exhausted                                    | Compact and `Executive summaries paused: daily budget reached`                                                                                            |
+| an unknown `format` major version                          | as a missing summary                                                                                                                                      |
 
 - **Repair.** When `check` reports removals or budget overruns, the fork
   gets its messages and one more attempt (default; the operator may
@@ -545,22 +545,22 @@ Compact rows of other turns, and never changes the user's style.
   the timeout produces the unavailable state and that the 31st park of a
   day starts no invocation.
 
-## ETS-AREQ13: Executive in the TUI
+## ETS-REQ13: Executive in the TUI
 
 The TUI's Agent Activity view has the same four styles, picked from its
-status row (ETS-AREQ17). In Executive a summary is rendered as text from
+status row (ETS-REQ17). In Executive a summary is rendered as text from
 the same sanitized DOM: headings bold, lists and definition lists indented,
 tables as aligned columns clipped to the width, `ah-x-status` as colored
 words, `details` collapsed as `▸`, an image as `[image: <alt>]`, links as
 OSC 8 hyperlinks. Its header line offers **Open in WebUI** (an OSC 8 link
 to the turn). The expandable row is the same row, opening the turn's
 Compact rows below it. The TUI never writes a summary on its own; a TUI
-viewer open in Executive counts as an Executive view for ETS-AREQ4.
+viewer open in Executive counts as an Executive view for ETS-REQ4.
 
 - _Observed by:_ a snapshot test of each template rendered at 80 and 120
   columns.
 
-## ETS-AREQ14: Style rules chosen by the user
+## ETS-REQ14: Style rules chosen by the user
 
 The operator, 2026-11-23, verbatim: "I think the user should be able to
 specify rules such as "I want to use the executive summary UI if the screen
@@ -569,7 +569,7 @@ executive UI is not a general rule. It's something that the user must be
 able to configure in their personal configuration."
 
 - **Personal, never a product policy.** Style rules exist only in the
-  user's personal configuration (ETS-AREQ15). Agent Harbor ships **no
+  user's personal configuration (ETS-REQ15). Agent Harbor ships **no
   rules**: the list is empty until the user adds one, and no system,
   managed, workspace or repository layer can set or append rules. The rule
   used as an example below is the operator's example, not a default.
@@ -578,28 +578,28 @@ able to configure in their personal configuration."
   whose condition holds** gives the style. A condition is one or more of the
   clauses below, all of which must hold.
 
-| Clause                          | Values                                 | Evaluated from                                                                                                                  | Available                                                |
-| ------------------------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
-| `viewport_width` `<` / `≥` N px | CSS px                                 | the page's own window, in the browser                                                                                           | yes                                                      |
-| `columns` `<` / `≥` N           | terminal columns                       | the TUI's own grid                                                                                                              | yes                                                      |
-| `device`                        | `phone` · `desktop`                    | in the browser: `phone` when the primary pointer is `coarse` and the width is < 768 px (default), else `desktop`                | yes, locally; server-side only once gap G2 closes        |
-| `presence`                      | `active` · `idle` (for at least N min) | the view's own activity, as TSIZE-AREQ3 defines it for a viewer (input, focus, Page Visibility)                                 | yes for the view; a joined per-user presence waits on G3 |
-| `busyness`                      | `light` · `moderate` · `heavy`         | the band of ETS-AREQ6, served to the page by `GET /api/v1/user/reader-hints` (the ETS-AREQ6 block, without the per-view fields) | yes                                                      |
-| `quiet_hours`                   | `true` · `false`                       | the same response                                                                                                               | yes                                                      |
-| `whereabouts`                   | —                                      | not modelled (gap G1)                                                                                                           | no; the editor does not offer it                         |
+| Clause                          | Values                                 | Evaluated from                                                                                                                | Available                                                |
+| ------------------------------- | -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
+| `viewport_width` `<` / `≥` N px | CSS px                                 | the page's own window, in the browser                                                                                         | yes                                                      |
+| `columns` `<` / `≥` N           | terminal columns                       | the TUI's own grid                                                                                                            | yes                                                      |
+| `device`                        | `phone` · `desktop`                    | in the browser: `phone` when the primary pointer is `coarse` and the width is < 768 px (default), else `desktop`              | yes, locally; server-side only once gap G2 closes        |
+| `presence`                      | `active` · `idle` (for at least N min) | the view's own activity, as TSIZE-REQ3 defines it for a viewer (input, focus, Page Visibility)                                | yes for the view; a joined per-user presence waits on G3 |
+| `busyness`                      | `light` · `moderate` · `heavy`         | the band of ETS-REQ6, served to the page by `GET /api/v1/user/reader-hints` (the ETS-REQ6 block, without the per-view fields) | yes                                                      |
+| `quiet_hours`                   | `true` · `false`                       | the same response                                                                                                             | yes                                                      |
+| `whereabouts`                   | —                                      | not modelled (gap G1)                                                                                                         | no; the editor does not offer it                         |
 
 - **Precedence**, highest first:
   1. **an explicit choice** for this view, from the menu or `Alt+V`; it
      holds until the view is closed or the user chooses **Follow rules**;
   2. **the first matching rule**;
-  3. **the saved default** (`ui.activity.style`, ETS-AREQ3), then Compact.
+  3. **the saved default** (`ui.activity.style`, ETS-REQ3), then Compact.
 
   **Save as default** sets only level 3: it does not edit or disable a rule,
   and while a rule matches, the menu says that the saved style applies when
   no rule does.
 
 - **Storage.** The rules are `[[ui.activity.style-rules]]` in the personal
-  configuration (ETS-AREQ15), so the WebUI and the TUI read one list:
+  configuration (ETS-REQ15), so the WebUI and the TUI read one list:
 
   ```toml
   [[ui.activity.style-rules]]
@@ -613,7 +613,7 @@ able to configure in their personal configuration."
   `viewport-width-*`, a browser and `columns-*`) makes the rule not match on
   that client.
 
-- **Editing.** In the personal Settings screens (ETS-AREQ15), **GUI style
+- **Editing.** In the personal Settings screens (ETS-REQ15), **GUI style
   rules**: a list of rules, each read as a sentence (`When the window is
 narrower than 600 px, use Executive`), with add, edit (clause pickers and
   a style picker), reorder (drag, or `Alt+↑/↓`) and delete; a live line
@@ -625,14 +625,14 @@ narrower than 600 px, use Executive`), with add, edit (clause pickers and
   width threshold so a window dragged across it does not flap), when the
   view's presence changes, and when the reader hints change (polled with the
   inbox stream, at most once a minute). A change of style by a rule keeps
-  the reader's place as a manual change does (AFP-AREQ4) and is announced
+  the reader's place as a manual change does (AFP-REQ4) and is announced
   to screen readers (`GUI style: Executive, by rule`). A rule switching to
-  Executive asks for a summary only under ETS-AREQ4's 2 s rule; resizing
+  Executive asks for a summary only under ETS-REQ4's 2 s rule; resizing
   never writes one by itself.
-- **The server's view of the rules.** For the trigger of ETS-AREQ4, the
+- **The server's view of the rules.** For the trigger of ETS-REQ4, the
   server counts the user's style as Executive when the saved default is
   Executive, an open view is in Executive, or a rule giving Executive
-  matches the reader hints of ETS-AREQ6. A clause on a field the hints hold
+  matches the reader hints of ETS-REQ6. A clause on a field the hints hold
   as `unknown` (the viewport and device today, gap G2) **does not match**:
   the cheaper choice, so no summary is written for a rule until a client
   reports the field. A user with only "narrower than 600 px → Executive"
@@ -659,7 +659,7 @@ overridden in this view · Follow rules`.
   starts no invocation while no view is open, and starts one while a
   500 px view is open.
 
-## ETS-AREQ15: The GUI style settings are personal configuration
+## ETS-REQ15: The GUI style settings are personal configuration
 
 The operator, 2026-11-23, verbatim: "The rule for using the executive UI is
 not a general rule. It's something that the user must be able to configure
@@ -686,7 +686,7 @@ of the user's **personal configuration**:
   file, so it keeps the same table, with the same schema, in that user's
   preferences document as `ui_activity`
   ([REST-Service/API.md → User Preferences](REST-Service/API.md#user-preferences));
-  that copy is what the server's trigger (ETS-AREQ4) and the WebUI use
+  that copy is what the server's trigger (ETS-REQ4) and the WebUI use
   there.
 - **Automatic sync** (operator, 2026-11-23: "Sync automatically"). The
   file and each hub the user is signed in to keep `[ui.activity]` in step,
@@ -715,14 +715,14 @@ of the user's **personal configuration**:
   - **Several hubs.** Each hub syncs with the file on its own; the file is
     the meeting point, so a change made on one hub reaches the others
     through it.
-  - **Invalid values** (ETS-AREQ16) sync as written and are rejected where
+  - **Invalid values** (ETS-REQ16) sync as written and are rejected where
     they are read, so neither side drops the other's work.
 - **The Settings screens.**
   - WebUI: Settings (`/settings`) → **Personal → GUI styles**, with three
     parts: the default style and the Executive trigger and budget; **GUI
-    style rules** (ETS-AREQ14); and one tab per style (`E`, `C`, `D`, `F`)
-    with its behaviour (ETS-AREQ16) beside a live preview of a recorded
-    session (AFP-AREQ6) in that style. The GUI style menu links here
+    style rules** (ETS-REQ14); and one tab per style (`E`, `C`, `D`, `F`)
+    with its behaviour (ETS-REQ16) beside a live preview of a recorded
+    session (AFP-REQ6) in that style. The GUI style menu links here
     (**Edit rules…**, **Customize styles…**).
   - TUI: the Settings dialog ([TUI-PRD.md → Settings Dialog](TUI-PRD.md#settings-dialog))
     gains a **GUI styles** tab with the same three parts as forms. Its
@@ -736,13 +736,13 @@ of the user's **personal configuration**:
   different keys both survive; a reset on one side removes the key on the
   other.
 
-## ETS-AREQ16: Each style's collapsing behaviour is user-configurable
+## ETS-REQ16: Each style's collapsing behaviour is user-configurable
 
 The operator, 2026-11-23, verbatim: "I think the user should also be able
 to modify the collapsing behaviors of the UI styles modes (again, through
 the configuration screens)."
 
-The four built-in definitions (ETS-AREQ1, the levels of
+The four built-in definitions (ETS-REQ1, the levels of
 `assets/activity-presentation.json`) are the **defaults**. A user overrides
 any part of a style in `[ui.activity.styles.<style>]`; what is not
 overridden stays the built-in value, so a later change of a default reaches
@@ -755,7 +755,7 @@ everyone who did not override that key.
   [ui.activity.styles.compact]
   # How each event kind is shown: "row" (its own row), "coalesce" (joins a
   # run), "stub" (a one-line row that expands), or "hide" (no row; reached
-  # by the hidden marker and the row menu, AFP-AREQ2).
+  # by the hidden marker and the row menu, AFP-REQ2).
   kinds = { read = "coalesce", search = "coalesce", edit = "row", command = "coalesce", thought = "stub", technical = "hide" }
   output-lines = 4          # 0–200, or "all"
   thought-lines = 1         # 0–200, or "all"
@@ -794,7 +794,7 @@ everyone who did not override that key.
     rest of the override applies. The WebUI shows the errors on the Settings
     page and once as a notice in the GUI style menu; the TUI shows them in
     its Settings dialog and in `ah config --explain`.
-  - Some things cannot be configured away, because AFP-AREQ1 and AFP-AREQ3
+  - Some things cannot be configured away, because AFP-REQ1 and AFP-REQ3
     say so: `user` and `question` events are always rows; a failure is
     never coalesced and always breaks a run; `hide` still leaves the event
     reachable. A value that would break these (`kinds.question = "hide"`)
@@ -812,13 +812,13 @@ everyone who did not override that key.
   `webui/shared`, `activity_presentation.rs` in `ah-tui`) takes that merged
   level, never the raw configuration. A conformance test feeds the same
   override fixtures to both and compares their rows over the recordings
-  (AFP-AREQ6).
+  (AFP-REQ6).
 - _Observed by:_ unit tests of the schema (each error case names its key;
   the protected values are rejected); the conformance test above; a story
   per style with an override; a test that Reset this style removes exactly
   its table.
 
-## ETS-AREQ17: A GUI style picker in the Agent Harbor TUI's status row
+## ETS-REQ17: A GUI style picker in the Agent Harbor TUI's status row
 
 The operator, 2026-11-23, verbatim: "The TUI should also gain a picked for
 the UI mode displayed as the leftmost item in the status bar"; and,
@@ -833,7 +833,7 @@ or `keys:cycle-gui-style` exists in the code yet, and the status row's
 default templates do not name the widget
 ([Session-Viewer-Status-Bar.md → Layout](Session-Viewer-Status-Bar.md#layout)).
 Today `Alt+V` is `keys:cycle-verbosity`, a key of the Agent Activity view
-that cycles the verbosity levels of AFP-AREQ4.
+that cycles the verbosity levels of AFP-REQ4.
 
 - **Only in the Agent Harbor TUI.** A new status-row widget, `gui-style`,
   is shown only in the Agent Activity view, the one view a GUI style
@@ -844,13 +844,13 @@ that cycles the verbosity levels of AFP-AREQ4.
   `{inbox} {next} {new} {help} {gui-style} {spacer} …`
   ([Session-Viewer-Status-Bar.md → Layout](Session-Viewer-Status-Bar.md#layout)).
   It is padded to its widest style name, so picking a style moves no other
-  item (ETS-AREQ18).
+  item (ETS-REQ18).
 - **The look.** `[E] Executive`: the style's initial in a cell tinted like
   the WebUI's box (the theme's selection background,
   [TUI-Color-Theme.md](TUI-Color-Theme.md)) and the style's name, padded to
   the width of the longest name so that changing the style moves nothing
   either. Compact form: `[E]`. Its default priority is 40, All shortcuts'
-  (SVSB-AREQ15), and it is shortened to `[E]` before any widget is dropped.
+  (SVSB-REQ15), and it is shortened to `[E]` before any widget is dropped.
 - **As the WebUI's control.** The same names, initials, order and one-line
   descriptions, from one table; the same rule marker: when a rule chose the
   style the widget reads `[E•] Executive` (`•` in the brand color), and
@@ -858,12 +858,12 @@ that cycles the verbosity levels of AFP-AREQ4.
 - **Opening it.** A click on the widget, or the key `keys:pick-gui-style`
   (default `v`, a key of the Agent Activity view), opens the picker.
   `Alt+V` (`keys:cycle-gui-style`) still cycles without opening it.
-- **The picker** is a list in the shared status-row popup (SVSB-AREQ11),
+- **The picker** is a list in the shared status-row popup (SVSB-REQ11),
   anchored above the widget: the four styles, each `[E] Executive` with its
   one-line description, the current one marked `●`; under a rule, the
   matching rule's sentence; then **Save as default**, **Follow rules**
   (only when overridden), **Edit rules…** and **Customize styles…** (both
-  open the Settings dialog's GUI styles tab, ETS-AREQ15). `↑`/`↓` or
+  open the Settings dialog's GUI styles tab, ETS-REQ15). `↑`/`↓` or
   `j`/`k` move, `1`–`4` choose directly, Enter chooses, Esc or a click
   outside closes; a click on a row chooses it.
 - _Observed by:_ a snapshot test that the Agent Activity view's row at 160
@@ -872,7 +872,7 @@ that cycles the verbosity levels of AFP-AREQ4.
   click on the widget and the key open the same popup, and that `3`
   chooses Detailed and the widget then reads `[D] Detailed`.
 
-## ETS-AREQ18: Using a status-row control never moves the row's other items
+## ETS-REQ18: Using a status-row control never moves the row's other items
 
 The operator, 2026-11-23, verbatim: "I don't want to have the status bar
 items be reshuffled too much when changing modes". Clarified by the
@@ -900,14 +900,14 @@ items:
 
 ## Gaps in the user model
 
-Found while defining ETS-AREQ6. None of these is invented here; each is a
+Found while defining ETS-REQ6. None of these is invented here; each is a
 gap to close in the spec that owns the signal.
 
 - **G1, whereabouts.** Nothing models where the user is (home, office,
   commuting). The only "location" in the specs is a chat attachment kind.
 - **G2, the WebUI's device and viewport.** A WebUI page reports no viewport
   size, pointer type or device class; a terminal viewer reports its grid
-  only (TSIZE-AREQ2). The proposal of ETS-AREQ6 (viewport, pointer and GUI
+  only (TSIZE-REQ2). The proposal of ETS-REQ6 (viewport, pointer and GUI
   style with the activity report) belongs in
   [WebUI-Terminal-Size.md](WebUI-Terminal-Size.md) or a presence spec.
 - **G3, presence is unbuilt and fragmented.** `PresenceTracker` and the
@@ -924,32 +924,32 @@ gap to close in the spec that owns the signal.
 
 The operator answered this spec's open questions:
 
-1. **Trigger:** "Only when the turn needs me" (ETS-AREQ4).
+1. **Trigger:** "Only when the turn needs me" (ETS-REQ4).
 2. **Compatibility:** "No need for backwards compatibility. We haven't
    shipped any of this even internally yet". The styles replace the levels
-   with no mapping (ETS-AREQ1, ETS-AREQ3).
-3. **Writer:** "Campaign mgr if any" (ETS-AREQ5).
-4. **Settings sync:** "Sync automatically" (ETS-AREQ15).
+   with no mapping (ETS-REQ1, ETS-REQ3).
+3. **Writer:** "Campaign mgr if any" (ETS-REQ5).
+4. **Settings sync:** "Sync automatically" (ETS-REQ15).
 5. **A rule on an unknown device** was left open. The spec takes the
    cheaper default: such a rule does not match on the server until a
-   client reports the field (ETS-AREQ14). Flagged for the operator.
+   client reports the field (ETS-REQ14). Flagged for the operator.
 
 ## Amendments to other specs
 
-- [Activity-Feed-Presentation.md](Activity-Feed-Presentation.md): AFP-AREQ4
+- [Activity-Feed-Presentation.md](Activity-Feed-Presentation.md): AFP-REQ4
   renamed to the GUI styles, configurable per user; the expansion ladder,
-  pipelines and line numbers (AFP-AREQ7, AFP-AREQ8, the AFP-AREQ1
+  pipelines and line numbers (AFP-REQ7, AFP-REQ8, the AFP-REQ1
   amendment).
-- [WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md): TDP-AREQ24's GUI
-  choice is drawn as ETS-AREQ2 says.
+- [WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md): TDP-REQ24's GUI
+  choice is drawn as ETS-REQ2 says.
 - [Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md): the
-  `gui-style` widget and stable widget widths (ETS-AREQ17, ETS-AREQ18).
+  `gui-style` widget and stable widget widths (ETS-REQ17, ETS-REQ18).
 - [TUI-PRD.md](TUI-PRD.md): the Settings dialog's GUI styles tab
-  (ETS-AREQ15).
+  (ETS-REQ15).
 - [Manager-Agent-Invocations.md](Manager-Agent-Invocations.md): the Turn
   executive summary invocation.
 - [Milestones-Files.md](Milestones-Files.md): the `:executive_summary:` row
-  points to ETS-AREQ11.
+  points to ETS-REQ11.
 - [LLM-Traffic-Visualizer.md](LLM-Traffic-Visualizer.md): the Events tab.
 - [REST-Service/API.md](REST-Service/API.md): `ui_activity` in the user
   preferences of a multi-user server, and `GET /api/v1/user/reader-hints`.

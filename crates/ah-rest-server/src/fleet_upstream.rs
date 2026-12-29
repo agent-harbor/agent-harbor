@@ -418,6 +418,23 @@ pub trait FleetUpstream: Send + Sync {
         Err(FleetUpstreamError::UnknownServer(server.to_string()))
     }
 
+    /// Change the tags of the feedback request `request_id` that `server`'s
+    /// session `session_id` raised (its
+    /// `PATCH /api/v1/sessions/{id}/feedback/{request}/tags`), as the daemon's
+    /// own tags route does for a fleet session (`specs/Agent-Feedback.md`
+    /// § Tags, "Changing them"). The owner applies and normalizes the change;
+    /// its answer is relayed, its refusal (`400`, `404`) too.
+    async fn set_question_tags(
+        &self,
+        server: &str,
+        session_id: &str,
+        request_id: &str,
+        change: &ah_rest_api_contract::FeedbackTagsChange,
+    ) -> Result<ah_rest_api_contract::FeedbackTagsResponse, FleetUpstreamError> {
+        let _ = (session_id, request_id, change);
+        Err(FleetUpstreamError::UnknownServer(server.to_string()))
+    }
+
     /// Follow `server`'s PTY stream of `session_id` (its
     /// `GET /api/v1/sessions/{id}/pty`), the session raised to its full
     /// stream for as long as the returned stream is held; the stream ends

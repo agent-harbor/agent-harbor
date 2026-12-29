@@ -1,5 +1,5 @@
 {
-  "_comment": "The app-icon master: the colouring every icon asset is generated from (python3 -m scripts.app_icon.generate). The palette is BSG-AREQ1 in specs/Brand-Style-Guide.md; change both together.",
+  "_comment": "The app-icon master: the colouring every icon asset is generated from (python3 -m scripts.app_icon.generate). The palette is BSG-REQ1 in specs/Brand-Style-Guide.md; change both together.",
   "key": "agent-harbor",
   "name": "Brand cyan on navy",
   "tile": ["#12304A", "#0A121C"],

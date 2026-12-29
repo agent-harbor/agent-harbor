@@ -193,7 +193,7 @@ Adapter notes per platform:
   with an error that names the rendered size and the 8 KiB limit.
   Anything large travels after enrollment, over the enrolled channel,
   never in `UserData`: session secrets and credentials (as
-  [Cloud-VM-Adapters.md CVA-AREQ2](Cloud-VM-Adapters.md#cva-areq2-a-cloud-vm-image-launch-carries-only-the-sessions-own-provider-key)
+  [Cloud-VM-Adapters.md CVA-REQ2](Cloud-VM-Adapters.md#cva-req2-a-cloud-vm-image-launch-carries-only-the-sessions-own-provider-key)
   requires for a session's provider key), and starting-point
   carriers and bundles. The AWS adapter therefore advertises
   `bootstrap_supports_second_stage = false` (§7) and an in-band
@@ -201,7 +201,7 @@ Adapter notes per platform:
 
   A launch of the **plain base image** carries no bootstrap payload in
   `UserData` (amended 2026-11-22, with the implementation of
-  [Cloud-VM-Adapters.md CVA-AREQ3](Cloud-VM-Adapters.md#cva-areq3-a-session-whose-image-is-absent-falls-back-to-the-plain-base-image-and-a-bundle)).
+  [Cloud-VM-Adapters.md CVA-REQ3](Cloud-VM-Adapters.md#cva-req3-a-session-whose-image-is-absent-falls-back-to-the-plain-base-image-and-a-bundle)).
   Its `UserData` is the per-launch SSH access document only, under the
   same 8 KiB in-band limit. The payload travels over the launcher's
   pinned SSH channel once the instance is reachable, as a §4
@@ -211,7 +211,7 @@ Adapter notes per platform:
   oneshot, which stages the payload and deletes the handoff (§4 steps
   5 and 6). The payload therefore never reaches the instance metadata
   service
-  ([Running a session on a plain base instance](Cloud-VM-Adapters.md#running-a-session-on-a-plain-base-instance-cva-areq3)).
+  ([Running a session on a plain base instance](Cloud-VM-Adapters.md#running-a-session-on-a-plain-base-instance-cva-req3)).
   _Why:_ a plain base image runs no Agent Harbor bootstrap at boot, so
   a payload in its `UserData` would sit unread in the metadata service
   for the instance's lifetime. The pinned channel exists anyway, to

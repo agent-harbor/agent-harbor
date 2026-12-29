@@ -10,7 +10,7 @@
 > (milestones M0 to M2 and M4 of
 > `milestones/2026-10-14-Inbox-Prioritization.milestones.org`). Option names,
 > the recency boost, the four priority levels and the no-money UI rule were decided
-> on 2026-10-13 (the money rule amended on 2026-11-25, WUI-AREQ1); keeping a cache warm through a fork is under investigation
+> on 2026-10-13 (the money rule amended on 2026-11-25, WUI-REQ1); keeping a cache warm through a fork is under investigation
 > ([Keeping the cache warm](#keeping-the-cache-warm-experimental)).
 
 ## Overview
@@ -73,7 +73,7 @@ manager's **draft answer** is shown on the item once it exists
   prices are API prices, and what a subscriber pays is not their sum, so the
   inbox shows time left, never a cost, and the stake below is an internal
   ranking weight only. The product-wide rule this became,
-  [WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1), was amended by the
+  [WebUI-PRD.md § WUI-REQ1](WebUI-PRD.md#wui-req1), was amended by the
   operator on 2026-11-25: where a cost matters, money is shown in
   subscription-equivalent dollars, the estimate of what a subscriber pays that
   the separate plan delivered
@@ -93,14 +93,14 @@ manager's **draft answer** is shown on the item once it exists
 | Async feedback request       | still working              | no            |
 | Budget approval required     | paused by budget           | yes           |
 | Security approval            | stopped on the gate        | yes           |
-| AREQ approval                | the Manager waits          | no            |
+| requirement approval         | the Manager waits          | no            |
 | ☐ Interactive command        | a command waits on a TTY   | yes           |
 | Call verdict to confirm      | none (the call has ended)  | no            |
 | Unreviewed note              | none (no agent waits)      | no            |
 
 Only a **stopped** session lets its cache age: a running agent keeps refreshing its
 prefix with every request. The cache-warmth boost below therefore applies to every
-kind but the async feedback request and the AREQ approval. The recency boost applies
+kind but the async feedback request and the requirement approval. The recency boost applies
 to the same kinds.
 
 A budget approval is a session (or every session of a campaign, or of a higher
@@ -110,7 +110,7 @@ scope) that a hard spend circuit-breaker paused
 is, and it says how long the prompt cache stays warm.
 
 An approval request is an irreversible outward step an agent prepared and waits
-to take (`Interactive-Login-Requests.md`, APR-AREQ1). Its item shows what will
+to take (`Interactive-Login-Requests.md`, APR-REQ1). Its item shows what will
 happen, the evidence and the expiry, and the person approves it, edits a text
 step and approves it, or rejects it with a reason. Only a person holding the
 request's category decides it, so the Manager never answers one on its own
@@ -133,17 +133,17 @@ session's page.
   not inbox items, so a person sees them only on the session's page. The item
   carries `security {gate: 'sudo'|'egress', requestId, summary}`; it is decided
   through the gate's own decision route, as on the task page.
-- **AREQ approval** (`areq_approval`; listed since 2026-12-05, on the Manager
+- **requirement approval** (`areq_approval`; listed since 2026-12-05, on the Manager
   session behind the proposal, see
-  [REST-Service/API.md § Inbox](REST-Service/API.md#inbox)): an AREQ the Manager proposed that needs a
-  person's approval ([Manager-Agent.md → FM-AREQ40](Manager-Agent.md)), also shown
+  [REST-Service/API.md § Inbox](REST-Service/API.md#inbox)): a requirement the Manager proposed that needs a
+  person's approval ([Manager-Agent.md → FM-REQ40](Manager-Agent.md)), also shown
   under "Needs your approval" in the changes sidebar. The item carries
   `areq {key, title}`; approve, reject and reword use `/api/v1/areqs/{key}/…`.
   It is `normal`, `high` when the session it is listed on is high or urgent. The
   Manager's session keeps running, so no cache ages.
 - **Interactive command** (`interactive_command`): a command the agent started
   that waits on a terminal prompt and was handed to a person
-  ([Agent-Anti-Halting.md → AAH-AREQ5](Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved)).
+  ([Agent-Anti-Halting.md → AAH-REQ5](Agent-Anti-Halting.md#aah-req5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved)).
   The item carries `command {id, commandLine, classification, reason,
 lastOutput, pty}`; the agent may be working or stopped, and a stopped agent's
   cache ages.
@@ -181,11 +181,11 @@ reaches the inbox as its blocked question.
 A **call verdict to confirm** (`call_verdict`) is the verdict of a call that the
 user has not yet confirmed or discarded
 ([Voice-Channel.md → The Prepared Call](Voice-Channel.md#the-prepared-call),
-"How it ends"; [WebUI-PRD.md → WCALL-AREQ5](WebUI-PRD.md#wcall-areq5-after-the-call-the-verdict-is-reviewed-statusproposed)).
+"How it ends"; [WebUI-PRD.md → WCALL-REQ5](WebUI-PRD.md#wcall-req5-after-the-call-the-verdict-is-reviewed-statusproposed)).
 
 - **It does not await input.** No agent waits on it, so it is not one of the
   kinds that raise the desktop app's "needs input" notification
-  ([Agent-Harbor-GUI.md → DAPP-AREQ3](Agent-Harbor-GUI.md#dapp-areq3-the-app-shows-the-configured-hub-like-the-hubs-own-webui),
+  ([Agent-Harbor-GUI.md → DAPP-REQ3](Agent-Harbor-GUI.md#dapp-req3-the-app-shows-the-configured-hub-like-the-hubs-own-webui),
   item 4), and it raises no `SessionCacheExpiring`.
 - **It is ranked by the existing rules** ([Order](#order)). Its level is the
   priority of the session or conversation that raised the call, and `normal`
@@ -243,7 +243,7 @@ not yet reviewed ([Communication-Channels.md → Rough Notes](Communication-Chan
   `session`, and every client shows an item without one.
 - **Only the user acts on it.** Opening it opens the Notes page focused on that note
   (`/notes?note=<note id>`,
-  [WebUI-PRD.md → WNOTES-AREQ1](WebUI-PRD.md#wnotes-areq1-the-notes-page-lists-the-rough-notes)),
+  [WebUI-PRD.md → WNOTES-REQ1](WebUI-PRD.md#wnotes-req1-the-notes-page-lists-the-rough-notes)),
   on the hub that holds it. It cannot be claimed and has no Manager to stop: the Manager's
   evaluation scheduler skips it, and distilling runs on the user's request or schedule.
 - **Whose inbox.** Notes are the user's own, so the item is in the inbox of the user who
@@ -537,7 +537,7 @@ How the REST server does it (`crates/ah-rest-server/src/cache_warmth.rs`):
   mode is API key when the session names its own endpoint and key, else the mode
   of the request's serving credentials account, else API key when the server
   hands the agent its provider's API-key variable. A direct session (one a
-  daemon registers, AD-AREQ6) takes its mode from its registration's
+  daemon registers, AD-REQ6) takes its mode from its registration's
   `authMode` (operator decision, 2026-11-10). The registration carries no plan
   or plan state: the server takes those from its account-limits ledger. A
   direct session whose registration names no mode has an unknown mode, and so
@@ -610,7 +610,7 @@ one level.
 Each boost has an end time, called its **deadline** below; a session with both
 reasons uses the later one. The selector orders the inbox as follows:
 
-0. **Live blocking questions first** (IP-AREQ-R94 below). A `blocked_question`
+0. **Live blocking questions first** (IP-REQ-R94 below). A `blocked_question`
    whose agent process is running now (`blockingLive`) comes before every other
    item, whatever its level.
 1. **Effective priority.** It starts as the session's priority level. A boost raises
@@ -637,7 +637,7 @@ be saved.
 
 ### Live blocking questions
 
-#### IP-AREQ-R94: a question a running agent is blocked on leads the inbox [status:approved]
+#### IP-REQ-R94: a question a running agent is blocked on leads the inbox [status:approved]
 
 _Approved 2026-12-18 by the operator (Ledger R94): "answering a native question
 unblocks the delivery of notifications"._
@@ -721,8 +721,8 @@ whether or not one is.
 ### How the server serves it
 
 A session is a candidate only in the `waiting_on_operator` state of
-[Session-Activity-States.md](Session-Activity-States.md) (NI-AREQ1 in
-[WebUI-PRD.md](WebUI-PRD.md#needs-input-authoritative-requirements)): a
+[Session-Activity-States.md](Session-Activity-States.md) (NI-REQ1 in
+[WebUI-PRD.md](WebUI-PRD.md#needs-input-requirements)): a
 turn end while sub-agents or background work run is not a wait. The
 recorder emits the park only in that state, and a `session.activity.state`
 other than `waiting_on_operator` releases a wait (☐ NI-M3), except that an
@@ -810,7 +810,7 @@ in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inb
   boost. Its id is `<sessionId>@<createdAt ms>` under the item-identity rules of FM25 S1b,
   and `requestId` names the request. It leaves the inbox when the request is `answered`,
   `expired` or `withdrawn`. It reaches the Manager by the path a blocking question takes
-  ([Manager-Agent.md → FM-AREQ55](Manager-Agent.md#fm-areq55-the-manager-answers-reframes-or-passes-on-a-sub-agents-question-as-the-answering-modes-allow)),
+  ([Manager-Agent.md → FM-REQ55](Manager-Agent.md#fm-req55-the-manager-answers-reframes-or-passes-on-a-sub-agents-question-as-the-answering-modes-allow)),
   with the `feedback` category of `auto-answer` and `auto-draft` deciding the mode. The
   operator's words (2026-11-27): "Once the request enters the system, it still goes throught
   the typical manager review and reframing as the standard blocking questions that the
@@ -846,7 +846,7 @@ in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inb
 
   ☐ An item the Manager owns while its reframed question is open is not listed; the
   reframed question takes its place, with its priority and entry time
-  ([Manager-Agent.md → A sub-agent's question](Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55)).
+  ([Manager-Agent.md → A sub-agent's question](Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-req55)).
 
 - **Entered time.** The first park of the wait; the item's id is the session and
   that time, so it stays the same while the wait is refined.
@@ -856,7 +856,7 @@ in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inb
 
 ### A fleet's inbox through the local daemon
 
-✓ Implemented (2026-11-05, Inbox Prioritization M11; the operator's expectation R30, DAPP-AREQ3 in
+✓ Implemented (2026-11-05, Inbox Prioritization M11; the operator's expectation R30, DAPP-REQ3 in
 [Agent-Harbor-GUI.md](Agent-Harbor-GUI.md): the desktop app shows the hub's
 inbox as its own; the details delegated by the operator through the
 agent-upgrades manager). A daemon connected to fleet servers (`[servers.<name>]`, the
@@ -906,7 +906,11 @@ on its `GET /api/v1/inbox`: its own items and every connected server's.
   serve fleet sessions), and a priority change (`PATCH /api/v1/sessions/{id}`
   of a fleet session) is the server's own, as is an answer to a held
   question (`POST /api/v1/sessions/{id}/feedback/{request}/respond`, relayed
-  with the server's answer body), sent with the catalog entry's
+  with the server's answer body), as is a change of its question's tags
+  (`PATCH /api/v1/sessions/{id}/feedback/{request}/tags`, ☐ approved
+  2026-12-26, `ah inbox tag`; its answer's tags cleaned as every connected
+  server's tags are, [Agent-Feedback.md § Tags](Agent-Feedback.md#tags)),
+  sent with the catalog entry's
   credential and answered with the server's session plus its origin labels;
   the daemon refuses an invalid body itself, and relays the server's refusal
   or answers 503 when the server is not reachable. An item with no `session`
@@ -971,18 +975,18 @@ Manager conversation and task-details pages the bell, with its count, opens the
 status bar's left group, followed by a **Next in inbox** button
 (`⌥] Next in inbox`, disabled when nothing waits); Prev has no button and is the
 Alt+[ key, listed in the shortcut help
-([WebUI-Task-Details-Page.md → TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)).
+([WebUI-Task-Details-Page.md → TDP-REQ21](WebUI-Task-Details-Page.md#tdp-req21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)).
 
 - **Next** opens the top item of the selector's order (excluding the one on screen)
   on its own page: the task-details page of the waiting session, focused on the
   waiting session and scrolled to the question card in the GUI view (a coding
   session opens on its TUI view, where the agent's own TUI shows the question and
   takes the answer; see
-  [TDP-AREQ4](WebUI-Task-Details-Page.md#tdp-areq4-no-instructions-card-under-the-terminal));
+  [TDP-REQ4](WebUI-Task-Details-Page.md#tdp-req4-no-instructions-card-under-the-terminal));
   or, for an async feedback request, its session's page with the request's row
   opened at the top of the central column, where its prepared content
   ([Agent-Feedback.md](Agent-Feedback.md)) is shown
-  ([TDP-AREQ22](WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column));
+  ([TDP-REQ22](WebUI-Task-Details-Page.md#tdp-req22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column));
   ☐ or, for a request that names no session (q6), its task's page the same way.
   _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)._
 - **Prev** walks back through the items visited in this inbox session, as before.
@@ -998,7 +1002,7 @@ was first drawn as `⌥[ ‹ Prev 🔔 Next › ⌥]` and rearranged the same da
 above). The TUI
 dashboard gets the same two actions.
 
-**Instant Next** (✓ Implemented 2026-11-08: the warm pages and the route change in WebUI-Task-Details-Page M5 and M9, the navigator's answers in Inbox Prioritization M5 and M10; [TDP-AREQ1](WebUI-Task-Details-Page.md#tdp-areq1-next-is-a-visibility-swap),
+**Instant Next** (✓ Implemented 2026-11-08: the warm pages and the route change in WebUI-Task-Details-Page M5 and M9, the navigator's answers in Inbox Prioritization M5 and M10; [TDP-REQ1](WebUI-Task-Details-Page.md#tdp-req1-next-is-a-visibility-swap),
 stated by the operator on 2026-11-05: "The UI should perform some pre-loading
 and off-screen rendering, so when I click the Next button, this is an immediate
 change (just something in the DOM gets hidden and another thing gets
@@ -1017,7 +1021,7 @@ the inbox owns which items they are:
   open the same item, with the place Prev walks back through. When the cache
   holds no entry for it (the order changed in the same instant), the page opens
   it as any link would. A feedback request would open the same way, on its
-  session's page with its row opened (TDP-AREQ22); async feedback requests are
+  session's page with its row opened (TDP-REQ22); async feedback requests are
   not collected into the inbox yet ([How the server serves it](#how-the-server-serves-it)), so
   every item today is a task page.
 - Preloading changes when an item shows, never which item: `peekNext()` is what
@@ -1026,7 +1030,7 @@ the inbox owns which items they are:
   item already visited is offered again when it is on top). The operator
   confirmed on 2026-11-05 that Next follows this spec and no separate rule.
 
-**Auto-switch** (☐ FES-AREQ7, stated by the developer on 2026-11-04; off by
+**Auto-switch** (☐ FES-REQ7, stated by the developer on 2026-11-04; off by
 default, a per-surface option). As soon as the item on screen leaves its
 waiting state because of the operator's own action (an instruction sent, a
 question answered, a permission granted, so the session is working again), the
@@ -1045,10 +1049,99 @@ in the status bar
 ([status-bar.md → STAT-22](Design-System/WebUI/status-bar.md#26-inbox-item-explanation-strip))
 while the operator arrived through Next, with the position ("2 of 5").
 
+## Searching the inbox
+
+☐ _Approved 2026-12-26 by ZK (AFB-REQ8, WINBOX-REQ4)._ Serves
+[Agent-Feedback.md → AFB-REQ8](Agent-Feedback.md#afb-req8-a-question-carries-free-form-tags-agents-change-at-any-time)
+and [WebUI-PRD.md → WINBOX-REQ4](WebUI-PRD.md#winbox-req4-the-inbox-is-searched-by-tag-or-session-and-next-and-back-walk-the-matches).
+One grammar, one matcher, every surface: the server's `GET /api/v1/inbox?q=`
+([API.md § Inbox](REST-Service/API.md#inbox)), `ah inbox list --search`
+([CLI/inbox.md](CLI/inbox.md#ah-inbox-list)), the WebUI's `/inbox` page and the
+bell's list. The Rust matcher (`ah_rest_api_contract::inbox_search`) and the
+TypeScript one (`webui/shared/src/viewmodel/inbox-search.ts`) are proven to agree by
+one table of cases both test suites read
+(`crates/ah-rest-api-contract/tests/fixtures/inbox_search_cases.json`).
+
+**The query.** A search is a string of terms separated by whitespace: ASCII TAB
+through CR (U+0009..U+000D) and the Unicode space separators (`Zs`), and nothing
+else (not U+0085, U+2028, U+2029 or U+FEFF). Tags are trimmed at the same characters
+([Agent-Feedback.md § Tags](Agent-Feedback.md#tags)), so the server and the WebUI split
+and trim alike. A term is
+
+- `tag:<value>`: the item carries a tag equal to the value;
+- `session:<value>`: the value is a whole-token part of the item's originating
+  session (below);
+- a bare `<value>`: the value is part of one of the item's tags, or of its
+  originating session.
+
+A value may be written in double quotes to hold spaces (`tag:"release gate"`,
+`"Fix the parser"`); an unterminated quote runs to the end of the query. Inside
+quotes `\"` is a literal `"` and `\\` a literal `\` (`tag:"say \"hi\""` is the tag
+`say "hi"`); any other backslash is itself. A prefix is read only before the first
+quote (`"tag:x"` is the bare value `tag:x`). The prefixes `tag:` and `session:` are
+case-insensitive, and a term whose value is empty (`tag:`, `""`) is ignored. A query
+with no terms is no search. A surface that writes a term for a value (a tag pill, a
+session indicator) writes it bare when it holds no whitespace, quote or backslash,
+and otherwise quoted with `\` and `"` escaped, so it parses back as that value.
+
+**Matching.** Comparison ignores case (Unicode lower case). "Part of" is a substring
+test. "Whole-token part of" is a substring test at token boundaries: the character
+right before the value and the one right after it, where there are any, are outside
+`[A-Za-z0-9_-]` (`session:fix` matches a session titled "Fix the parser" but not
+one whose only name is `fix-parser`; `session:fix-parser` matches
+`host-a:fix-parser`). An item's **originating session** is the session that raised it, named by
+its id, its title, its handle's full form (`<qualifier>:<name>`) and name, and its
+`label`; an item no session raised is named by its `taskId` and `taskTitle`
+instead, and an item with neither (an unreviewed note, a call verdict no session
+started) has no originating session and matches no `session:` term. An item
+matches the query when it matches every term. Tags are those of the feedback
+request behind the item (its `tags`, [Agent-Feedback.md § Tags](Agent-Feedback.md#tags)):
+an `async_feedback` item's, and a `blocked_question`'s whose `requestId` names a
+feedback request; every other item has none.
+
+**Order and positions.** A search removes items and moves none: the matches keep
+the selector's order ([Order](#order), with its priority, boost, cache-warmth and
+recency rules) and each keeps its `position` in the whole inbox, as every other
+filter does. "k of M matching" counts in the matching set.
+
+**Search scopes Next and Back.** While a search is active and has matches, every
+way of stepping through the inbox steps through the matches only:
+
+- **Next** (the button beside the bell, Alt+], the `/inbox` page's Next, `ah inbox
+next`) opens the top of the recomputed matching set, excluding the item on
+  screen ([Stability](#stability) otherwise unchanged);
+- **Back** (Prev, Alt+[, the `/inbox` page's Back, `ah inbox prev`) walks back
+  through the visited items that match, skipping those that do not;
+- `j` / `k` on the `/inbox` page move through the matching cards, and the move to
+  the next card after an answer (and Auto-switch) lands on the next match;
+- the position strip says "k of M matching".
+
+While a search has no matches, Next and Back are disabled and the surface says so
+("No waiting item matches tag:bios") with a one-click **Clear search**; nothing
+falls back to the unsearched order. Clearing the search restores the whole order;
+the WebUI's Back skips the visited items that do not match without forgetting them,
+so after clearing it walks back through all of them. The server's cursors take the
+search on each move ([API.md § Inbox cursors](REST-Service/API.md#inbox-cursors-fes-m0-for-fes-m13)),
+where Back past a visited item that is not listed forgets it as it forgets an item
+that left.
+
+**Where the search lives.** The WebUI keeps one search per tab, shared by the
+`/inbox` page and the bell: the page's `?q=` is the search (a link with `?q=`
+opens it), and the bell's list shows it with its clear control, so leaving the
+page keeps Next walking the matches until it is cleared. A click on a tag pill or
+an originating-session indicator anywhere an item is shown sets the search to
+`tag:<tag>` or `session:<session id>` and opens `/inbox?q=…` on it, the first match
+focused. The session id is matched as a whole token, so the search finds that
+session and no other session whose id or name merely contains the id inside a longer
+token (bounded by characters in `[A-Za-z0-9_-]`); it does also find another session
+whose title or label holds the id as a whole token (a session titled "follow-up of
+<id>"). The bell's list shows the search with **Clear search**, which on `/inbox`
+also drops `?q=`.
+
 ## CLI and Streaming
 
 ☐ Proposed (2026-10-23). The inbox is a server feature other tools build on, not
-something each tool re-implements (FM-AREQ16): a terminal tool that shows the
+something each tool re-implements (FM-REQ16): a terminal tool that shows the
 operator their waiting sessions, a manager watching its campaign, a status line.
 They all read the selector's order and move a shared **cursor**:
 
@@ -1158,7 +1251,7 @@ _Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, sto
 - **Next in inbox beside the bell**, with Alt+[ for Prev, replaces the Input
   Required Modal ([Navigation](#navigation-prev-and-next-beside-the-bell)); on
   the home, Manager conversation and task-details pages both are in the status
-  bar (TDP-AREQ21). Each item's page shows
+  bar (TDP-REQ21). Each item's page shows
   its priority chip, the warmth chip with the countdown, the explanation line and a
   priority control.
 - **Auto-show inbox** is retired with the modal: nothing takes over the screen when
@@ -1189,7 +1282,7 @@ merges its fleet's inboxes into its own
   `generatedAt`. Chips and countdowns use the WebUI's wording. A card has no
   chips while its session is not in the inbox.
 - **Keys** (☐ amended 2026-11-19: Alt+] and Alt+[ in the WebUI, also from text
-  fields, [WebUI-Task-Details-Page.md → TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)), when no text field has focus: `]` focuses the shown card of the top
+  fields, [WebUI-Task-Details-Page.md → TDP-REQ21](WebUI-Task-Details-Page.md#tdp-req21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)), when no text field has focus: `]` focuses the shown card of the top
   item excluding the focused card (Next), and `[` walks back through the cards
   Next left (Prev). Next uses the order last read: the dashboard reads it again
   whenever it can have changed (below), so that order is the recomputed one. On a focused card, `1`–`4` set its session's priority, `urgent`
@@ -1400,7 +1493,7 @@ test and its harness.
   task-details page focused on its question card, or the feedback request's row
   opened at the top of its session's central column;
   Prev walks visit history; answering does not navigate; Alt+[ and Alt+] work
-  inside and outside text fields (amended 2026-11-19, TDP-AREQ21); no modal exists.
+  inside and outside text fields (amended 2026-11-19, TDP-REQ21); no modal exists.
 - **Familiarity.** Unit tests of the interaction rules (message, attach, dwell
   threshold) with a test clock; a REST test that an item entering the inbox for an
   unfamiliar session with a stale summary schedules exactly one refresh and a

@@ -4,7 +4,7 @@
 > `just` recipes and the coverage gate; measured 2026-10-26 for every pinned
 > version of the agents below, and 2026-11-03 for Claude Code 2.1.287 – 2.1.316
 > (its window refresh) and the methods of 2.1.312. _Serves:_
-> [ACS-AREQ1](Credential-Switching.md#acs-areq1-the-proxy-touches-an-agents-auth-headers-only-where-that-agents-version-allows-it):
+> [ACS-REQ1](Credential-Switching.md#acs-req1-the-proxy-touches-an-agents-auth-headers-only-where-that-agents-version-allows-it):
 > the selected strategies of
 > [Credential-Switching.md](Credential-Switching.md#selected-strategy) rest on
 > these records.
@@ -190,7 +190,7 @@ Not measured:
 
 - **Qwen Code**: its OAuth login was discontinued (2026-04-15); it signs in with
   API keys only, which carry no client identity, so switching one is a key
-  substitution that ACS-AREQ1 does not concern.
+  substitution that ACS-REQ1 does not concern.
 - **GitHub Copilot CLI**: its login is in the OS keychain unless the user
   agrees to a plaintext file whose format was not verified on a pinned
   release ([GitHub-Copilot-CLI.md § Credential switching](GitHub-Copilot-CLI.md#credential-switching)).

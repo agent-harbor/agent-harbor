@@ -324,7 +324,7 @@ Implemented for gap G5 of [Remote-LLM-Proxy-Coverage.md](../Remote-LLM-Proxy-Cov
 
 ### Credential switching
 
-Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-AREQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
+Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-REQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
 
 **Native login rewritten:** `~/.local/share/opencode/auth.json` (`openai`, `type: oauth`, the ChatGPT login). **Routing:** `HTTPS_PROXY` + `NODE_EXTRA_CA_CERTS`. **Sessions:** `opencode run` and the TUI. OpenCode sends a title request beside the turn; the probe answers it and holds the turn's own request.
 

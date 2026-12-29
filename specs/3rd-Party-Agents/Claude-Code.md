@@ -473,7 +473,7 @@ multi_executor: shareable
 
 ### Credential switching
 
-Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-AREQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
+Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-REQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
 
 **Native login rewritten:** `~/.claude/.credentials.json` (`claudeAiOauth`). First-run state the probe writes as a logged-in user has it: `~/.claude.json` `oauthAccount` and `hasCompletedOnboarding` (without the latter, releases up to at least 2.1.272 start the onboarding over and ask for a login method). **Routing:** `HTTPS_PROXY` + `NODE_EXTRA_CA_CERTS` (Bun honours both). **Sessions:** `claude -p` (headless), the TUI (`claude`, its theme, security-notes and folder-trust screens answered), and the SDK stream (`-p --input-format stream-json --output-format stream-json`).
 
@@ -501,7 +501,7 @@ Measured 2026-10-26, 2026-11-03 (2.1.287 – 2.1.316 and the methods of 2.1.312)
 - **UI login** (`/login` typed while the turn is pending), 2.1.272 and 2.1.300: the busy prompt queues it behind the turn ("Press up to edit queued messages"; `ctrl+x ctrl+s` does not send a slash command); no login dialog appears until the turn ends. With the file unchanged, the `401` of that run made Claude Code **refresh the old login** (a refresh grant for account A): if a shim's write has not landed when the `401` arrives, M1′ spends the old account's refresh token. The shim therefore answers the `401` only after its `switched` acknowledgement ([Credential-Switching-Shim.md § Sequence](Credential-Switching-Shim.md#sequence)).
 - **UI login on 2.1.312** differs: the queued `/login` is sent with `ctrl+x ctrl+s` while the turn is pending, the login dialog opens and the login completes as account B (an `authorization_code` grant), and the pending turn then fails without a retry, on a `529` and on a `401` alike. The native-file, second-session and programmatic results are unchanged, so the selected strategy is too.
 
-**Selected strategy:** Every measured version: **M1′** in the pending turn (rewrite the file, answer `401`; the allowed alternative of ACS-AREQ1, approved by the operator on 2026-10-28, Credential-Switching.md Q1), **M2** from the next turn. Implemented for remote-mode launches on a held claude.ai login, on Linux: the shim rewrites the `claudeAiOauth` entry of the placeholder `.credentials.json` in the secure-storage directory, and the proxy answers the pending request with `{"type": "error", "error": {"type": "authentication_error", "message": "OAuth token has expired."}}` only after the shim acknowledged the write ([Credential-Switching-Shim.md § M1′](Credential-Switching-Shim.md#m1-implemented-2026-10-28-remote-mode)). Checked with the real Claude Code 2.1.300 on 2026-10-28: the turn was retried about a second after the `401` with the rewritten login. Other versions are substituted.
+**Selected strategy:** Every measured version: **M1′** in the pending turn (rewrite the file, answer `401`; the allowed alternative of ACS-REQ1, approved by the operator on 2026-10-28, Credential-Switching.md Q1), **M2** from the next turn. Implemented for remote-mode launches on a held claude.ai login, on Linux: the shim rewrites the `claudeAiOauth` entry of the placeholder `.credentials.json` in the secure-storage directory, and the proxy answers the pending request with `{"type": "error", "error": {"type": "authentication_error", "message": "OAuth token has expired."}}` only after the shim acknowledged the write ([Credential-Switching-Shim.md § M1′](Credential-Switching-Shim.md#m1-implemented-2026-10-28-remote-mode)). Checked with the real Claude Code 2.1.300 on 2026-10-28: the turn was retried about a second after the `401` with the rewritten login. Other versions are substituted.
 
 **Needs a real test account:** The real authorize page of `claude auth login` / `/login`; whether a `401` answered by the proxy with a valid new login in the file is ever followed by a refresh grant against the real token endpoint.
 
@@ -756,7 +756,7 @@ records for each version range.
 ## Composer paste limit
 
 The largest paste Claude Code's composer takes whole, as one draft that a single
-Enter submits. Agent-Notification-Channel.md ANC-AREQ7's idle backstop types
+Enter submits. Agent-Notification-Channel.md ANC-REQ7's idle backstop types
 a message with the events queued before it in one paste and relies on this
 limit; each record names the version range, the date and the method.
 

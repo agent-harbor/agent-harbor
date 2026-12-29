@@ -342,6 +342,37 @@ X-AH-Signature: keyid=<id>, ts=<unix>, nonce=<random>, sig=<hex>
   then refused `401`; it cannot get a message accepted, and the adapter
   retries the `429`. Implementation: `middleware::rate_limit`
   (`RateLimitState::bucket_for`), `InboundEmailApi::rate_limit_key_id`.
+- **Failed signatures (☐ planned).** The key's allowance is charged only after
+  the signature has verified, and before the nonce is claimed. Requests whose
+  signature doesn't verify are counted for each pair of key id and client
+  address (for IPv6, its /64 prefix) against
+  `inbound-email.bad-signatures-per-minute` (default 60). A pair past that limit
+  is refused with a retryable `429` before the body is read, and the nonce stays
+  unclaimed. This count doesn't affect requests with the same key from other
+  addresses.
+  - The table of pairs is bounded, and its entries expire after a minute without
+    a failure. When it is full, the entry that has been idle longest makes room.
+  - The client address is found as for the web sign-in
+    ([WebUI-PRD.md](WebUI-PRD.md)): behind a proxy listed in
+    `webui.trusted-proxies` it is the address which that proxy added, otherwise
+    the peer's own. `ah-rest-server --config` reads this key too. Behind an
+    unlisted proxy all clients count as one address, so the server logs a warning,
+    at most once a minute, when an unlisted peer sends a forwarded address.
+  - At most `inbound-email.max-unverified-reads` bodies (default 32) are read at
+    the same time before their signatures are checked, and together they hold at
+    most `inbound-email.max-unverified-bytes` (☐ planned, default 256 MiB); a
+    request that would pass it is answered `429` without its body being read. One
+    client address holds at most a quarter of these places (at least one), and a
+    body has to arrive within 30 seconds. A read
+    that ends without a verified signature counts as a failure. A request past
+    either limit on places is answered `429` without its body being read.
+  - An adapter that shares its address with a sender of failing requests is
+    refused with it and retries. Tests cover this case: another address with the
+    same key is accepted, a refused request can be sent again with its nonce, and
+    the delay is measured against the time for which a login waits for its mail.
+
+  _Design choice, 2026-12-28._ The numbers and ranges, the /64 prefix, the expiry and
+  eviction rules and the names of the keys are details added here.
 
 Implementation: `ah_rest_server::inbound_email` (request verification, keys,
 replay store, dispatch seam), `handlers::inbound_email` (the route),
@@ -425,14 +456,16 @@ request is authenticated:
    form: `400` (a missing `X-AH-Signature` is `401`).
 2. The key must be configured and not revoked, and `ts` within the window of
    the server clock (`inbound-email.signature-window-seconds`, default ±300 s):
-   otherwise `401`. The body has not been read yet.
+   otherwise `401`. The body has not been read yet. ☐ Planned: a pair of key and
+   address with too many failed signatures is answered `429` here.
 3. The body is read up to `inbound-email.max-message-bytes` (default 25 MiB,
    Cloudflare Email Routing's maximum message size; the existing relay webhooks
    inherit the 2 MiB default of the HTTP framework): `413` beyond it, whether
    declared by `Content-Length` or discovered while a chunked body streams. An
    empty body is `400`. The HMAC is then compared in constant time: `401` on
    mismatch.
-4. The nonce is claimed (retry semantics below).
+4. The nonce is claimed (retry semantics below). ☐ Planned: the key's allowance
+   is charged just before, `429` when it is used up.
 5. The body must parse as an RFC 5322 message with a header section (`400`);
    the sender is verified (below) and the recipients routed through the address
    model.
@@ -751,7 +784,7 @@ that fails or panics costs only its own recipient:
   naming the variable at startup. On the hosted platform no server holds
   login mail under this key: the login-mail instance (§ Adapters) seals each
   held mail to the mailbox owner's X25519 public key, and only a device or
-  executor where the owner is logged in opens it. A held mail that does not
+  executor of the owner whose vault is unlocked opens it. A held mail that does not
   open with the server's key is left in place and expires with its login;
   until then the account's authenticator reports the key mismatch instead of
   taking a later held mail of the same account.
@@ -828,7 +861,7 @@ It terminates SMTP itself (STARTTLS ends inside the TEE, and an MTA-STS policy
 in `enforce` mode makes senders require TLS to it), runs the login-mail steps
 of the pipeline (DKIM and DMARC, correlation, extraction) inside the instance,
 and seals each held mail to its owner's public key (§ "Held mail is
-encrypted"). Apart from a device or executor where the owner is logged in, which
+encrypted"). Apart from a device or executor of the owner whose vault is unlocked, which
 opens it, nothing outside the instance sees a login link or code in the clear
 ([Platform-Login-and-Credential-Sync.md § Threat model](Platform-Login-and-Credential-Sync.md#threat-model)).
 The instance answers the sender's `250` only once the mail is sealed and
@@ -952,7 +985,7 @@ login-mailbox operation after that on any replica. In memory the text is wiped
 when dropped. Copies the MIME parser makes while extracting the text are freed,
 not wiped.
 
-#### Correspondence with outside parties (EML-AREQ1–EML-AREQ3)
+#### Correspondence with outside parties (EML-REQ1–EML-REQ3)
 
 Stated by the operator on 2026-11-12. The motivating case: an agent that
 acquires compute for an organization finds sellers, dealers and hosting
@@ -964,7 +997,7 @@ silently), and the Email Channel has no agent dispatch yet
 ([External-Conversation-Routing.md § Conversation dispatch](External-Conversation-Routing.md)),
 so today a seller can neither receive an agent's message nor answer it.
 
-##### EML-AREQ1: A reply to a thread an agent started reaches that agent `[status:approved]`
+##### EML-REQ1: A reply to a thread an agent started reaches that agent `[status:approved]`
 
 When an agent sends a message from an agent mailbox, Agent Harbor records the
 message and its thread. A message from a sender with no binding that replies
@@ -980,7 +1013,7 @@ thread an agent started is still dropped. A counterparty who replies from
 another address of the same organization, or forwards the thread to a
 colleague, is matched by the thread, not by the address.
 
-##### EML-AREQ2: An agent can start a thread with a new address `[status:approved]`
+##### EML-REQ2: An agent can start a thread with a new address `[status:approved]`
 
 An agent can send a first message from its mailbox to an address that has no
 binding, such as a dealer's sales address. The message goes out from the
@@ -988,11 +1021,11 @@ organization's own domain: an organization can use a mailbox it already runs
 (the IMAP/SMTP install of Email Channel M2) for this, so counterparties see a
 sender they can verify. The first message to a counterparty the person has
 not approved, and any message the session holds no capability for, waits on an
-approval request ([Interactive-Login-Requests.md § Approval requests and session capabilities](Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-areq1apr-areq5)).
+approval request ([Interactive-Login-Requests.md § Approval requests and session capabilities](Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-req1apr-req5)).
 Bounces and complaints suppress further sends to that address as they do for
 bound users.
 
-##### EML-AREQ3: Every thread an agent conducts is tracked, with its next step `[status:approved]`
+##### EML-REQ3: Every thread an agent conducts is tracked, with its next step `[status:approved]`
 
 Each thread an agent starts or answers on an organization's behalf has a
 record the person can read in the inbox: the counterparty, what was asked,
@@ -1270,7 +1303,7 @@ loops and the agent-mailbox handoff.
 
 The other fields the Email Channel acts on are not yet held to their
 signature's `h=`: thread routing by `In-Reply-To:` / `References:`
-(EML-AREQ1) and the `To:` / `Cc:` the dispatcher reads trust the fields as
+(EML-REQ1) and the `To:` / `Cc:` the dispatcher reads trust the fields as
 parsed, signed or not; and no path checks that a message is addressed to the
 bot at all, so a message a bound sender's domain signed for any other
 recipient can be forwarded unchanged to the bot and is dispatched as that

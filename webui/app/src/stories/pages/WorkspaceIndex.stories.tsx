@@ -92,7 +92,8 @@ function page(opts: PageOptions) {
 
 const newestOpenIssue = AGENT_HARBOR_INDEX.issues.find(i => i.status === 'open')!.name;
 const ownAreq =
-  AGENT_HARBOR_INDEX.areqs.find(a => a.id === 'WSIX-AREQ1')?.id ?? AGENT_HARBOR_INDEX.areqs[0]!.id;
+  AGENT_HARBOR_INDEX.areqs.find(a => a.id === 'WSIX-REQ1' || a.id === 'WSIX-AREQ1')?.id ??
+  AGENT_HARBOR_INDEX.areqs[0]!.id;
 const plannedAreq = AGENT_HARBOR_INDEX.areqs.find(
   a => a.status === 'planned' && a.milestones.length > 0,
 )?.id;

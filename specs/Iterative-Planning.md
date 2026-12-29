@@ -197,7 +197,8 @@ For **generation**, `ah plan new` builds a `POST /api/v1/tasks` request per
 - `prompt`: the substituted outer-agent prompt (the agent reads this
   and follows the embedded Phase A–F instructions itself, using its
   built-in tools)
-- `taskExecutor.engine`: `"agent-harbor"`
+- `taskExecutor.engine`: `"agent-harbor"`, or `"manager-harness"` on a hosted
+  server (☐; [CLI/task.md](CLI/task.md#ah-task), "The engine follows the deployment")
 - `manager.autoAnswer`: only `safety-prompts`, when the launch names it
   (approval: pending). What the Manager may answer is its mandate, not the
   launch (_Approved 2026-12-27 by ZK (Manager mandate)._), read only from the

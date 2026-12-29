@@ -14,7 +14,7 @@ Use the strategy menu and mode behavior from the active mode prompt
 PLANNING, RESEARCH → PLANNING, SPEC_WRITING, ITERATIVE LOOP, or CUSTOM. Choose the smallest
 strategy that fits the task, then launch it with the corresponding CLI command.
 
-Ground the choice in the project context and the authoritative requirements; if the task is a
+Ground the choice in the project context and the requirements; if the task is a
 new-product request described by comparison or at a high level, prefer RESEARCH → PLANNING so
 feature discovery fills gaps before implementation.
 
@@ -22,7 +22,7 @@ feature discovery fills gaps before implementation.
 
 - User task prompt: {{TASK_DESCRIPTION}}
 - Workspace + project summary: {{PROJECT_SUMMARY}}
-- Project spec root (read Authoritative-Requirements.md + the :origin: developer features there for the authoritative requirements): {{SPEC_ROOT}}
+- Project spec root (read Authoritative-Requirements.md + the :origin: developer features there for the requirements): {{SPEC_ROOT}}
 - Relevant specs / prior decisions (Semantic Index + Agent Memory): {{RELEVANT_CONTEXT}}
 - Active mode prompt + available CLI commands: {{MODE_PROMPT}} / {{AVAILABLE_CLI_TOOLS}}
 

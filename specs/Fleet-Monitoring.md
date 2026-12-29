@@ -76,7 +76,7 @@ Out of scope:
   [CLI/session.md](CLI/session.md)), which makes them searchable and resumable
   through the existing machinery; they are not live-monitored.
 - **Agent-contributed properties** such as owner names and labels (see
-  FMON-AREQ10). Projects that want extra properties can add them later through
+  FMON-REQ10). Projects that want extra properties can add them later through
   the Practices extensibility model ([Enabled-Practices.md](Enabled-Practices.md)):
   a practice would declare the properties and the linters Agent Harbor runs during
   development would enforce their schema. That is a separate spec.
@@ -86,20 +86,20 @@ Out of scope:
   future source of the same rule set, which is platform territory.
 - Changing the inbox beyond the selectors and the ended-turn item this spec relies
   on (§ Dependencies), and any operator's own tooling or machines
-  ([Manager-Agent.md](Manager-Agent.md) FM-AREQ15).
+  ([Manager-Agent.md](Manager-Agent.md) FM-REQ15).
 
-## Authoritative Requirements
+## Requirements
 
 Every requirement is `[status:proposed]`, as its heading says: no person has
-approved the spec. FMON-AREQ1, 2, 3, 5, 6 and 9 restate the operator's request of
+approved the spec. FMON-REQ1, 2, 3, 5, 6 and 9 restate the operator's request of
 2026-11-03 ("the right architecture, and the right CLI flags for `ah agent notifications`,
 so it's very easy for every agent to set up monitoring and the system to just work")
-and the needs list given with it. FMON-AREQ8 and 10 to 21 are the operator's
-statements of 2026-11-04, numbered in the order the spec states them. FMON-AREQ4 and
+and the needs list given with it. FMON-REQ8 and 10 to 21 are the operator's
+statements of 2026-11-04, numbered in the order the spec states them. FMON-REQ4 and
 7 are **author proposals** the operator has not stated; they are here so the
 operator can confirm or strike them.
 
-### FMON-AREQ1: Monitoring just works `[status:proposed]`
+### FMON-REQ1: Monitoring just works `[status:proposed]`
 
 A session that has launched other sessions learns when any of them needs
 something, with no configuration beyond a documented one-line command, the same
@@ -107,30 +107,30 @@ for every supported agent harness that can run a command. Where the active proxy
 injects the call, it may pass explicit and non-standard parameters; the default
 form serves agents that learned the command from the skill files.
 
-### FMON-AREQ2: Many sessions at once `[status:proposed]`
+### FMON-REQ2: Many sessions at once `[status:proposed]`
 
 A reader can follow everything it launched, or select by executor or status,
 across the fleet through the hub or on the local executor only.
 
-### FMON-AREQ3: Every need that stops a session is an event `[status:proposed]`
+### FMON-REQ3: Every need that stops a session is an event `[status:proposed]`
 
 A session waiting for input (question, approval, menu), stopped on a
 provider/proxy/account error (including a usage-limit menu), ended its turn and
 waiting, exited or crashed, stalled, with dead sub-agents or background runs, and
 an executor-level problem each reach the reader with a reason it can act on.
 
-### FMON-AREQ4: At-least-once, deduplicated, never silent (author proposal) `[status:proposed]`
+### FMON-REQ4: At-least-once, deduplicated, never silent (author proposal) `[status:proposed]`
 
 Across reader, daemon, hub and network failures a reader loses no event, a repeat
 is recognizable as a repeat, and when completeness cannot be guaranteed the stream
 says so in-band. An unreachable source never looks like a quiet fleet.
 
-### FMON-AREQ5: What needs a reply is a state, not a history `[status:proposed]`
+### FMON-REQ5: What needs a reply is a state, not a history `[status:proposed]`
 
 A reader that attaches, joins a session to its selection, or lost its place can
 learn what needs something now without replaying history.
 
-### FMON-AREQ6: An event leads to the session `[status:proposed]`
+### FMON-REQ6: An event leads to the session `[status:proposed]`
 
 From an event, on any executor, the reader can show, read the logs of, prompt and
 attach to the session by an id that means the same session everywhere. Answering a
@@ -138,11 +138,11 @@ modal menu is as robust as the software can make it (time-of-check/time-of-use
 included): the software provides the safety machinery, so an agent need not supply
 precise responses to avoid technical errors (operator, 2026-11-04).
 
-### FMON-AREQ7: No reading of terminals by the reader (author proposal) `[status:proposed]`
+### FMON-REQ7: No reading of terminals by the reader (author proposal) `[status:proposed]`
 
 Detecting a session's state does not require the reader to poll a multiplexer pane.
 
-### FMON-AREQ8: Cheap to read (operator, 2026-11-04) `[status:proposed]`
+### FMON-REQ8: Cheap to read (operator, 2026-11-04) `[status:proposed]`
 
 Anything that lowers the number of tokens an agent consumes is an improvement. The
 default output is the most token-efficient format, which is plain text. A line is
@@ -150,33 +150,33 @@ one self-contained event in a stable format. A reader is woken only by events th
 change what it should do next; a burst of the same issue across sessions is
 presented as one line.
 
-### FMON-AREQ9: One CLI vocabulary `[status:proposed]`
+### FMON-REQ9: One CLI vocabulary `[status:proposed]`
 
 Selection, ids, `--hub`, `--since` and `--json` mean the same in
 `ah agent notifications`, `ah session` and `ah inbox`; no flag lacks a stated purpose. (`--hub`
-is the spelling once FOBS-AREQ16 lands; until then the three commands spell it
+is the spelling once FOBS-REQ16 lands; until then the three commands spell it
 `--server` and agree with one another.)
 The words _executor_ and _hub_ are used consistently in the spec and in every
 UX surface; _host_ is not a term of this spec (operator, 2026-11-04). _Hub_ is the
 operator's later decision of the same day for the central side that this requirement
 first called a server ([Fleet-Observability.md](Fleet-Observability.md)
-FOBS-AREQ16, with `ah session` becoming `ah sessions` under FOBS-AREQ6; § Vocabulary,
+FOBS-REQ16, with `ah session` becoming `ah sessions` under FOBS-REQ6; § Vocabulary,
 Names).
 
-### FMON-AREQ10: Mechanically tracked properties only (operator, 2026-11-04) `[status:proposed]`
+### FMON-REQ10: Mechanically tracked properties only (operator, 2026-11-04) `[status:proposed]`
 
 Selection and ownership use properties the substrate tracks itself, such as who
 launched a session and where it runs. Agent-contributed properties are not free
 (they cost context) and are error-prone, so no agent is asked to name, tag or
 label anything for monitoring to work.
 
-### FMON-AREQ11: Everything goes to the hub; the topology is a star (operator, 2026-11-04) `[status:proposed]`
+### FMON-REQ11: Everything goes to the hub; the topology is a star (operator, 2026-11-04) `[status:proposed]`
 
 Every event and attention state is relayed to the hub. Federated hubs are
 star-shaped: connections are established toward the central hub to establish
 presence, and information flows in both directions over them.
 
-### FMON-AREQ12: Visibility follows access to the session's resources (operator, 2026-11-04) `[status:proposed]`
+### FMON-REQ12: Visibility follows access to the session's resources (operator, 2026-11-04) `[status:proposed]`
 
 A reader sees a session only when it can access **all** of the session's resources
 (its repositories and the other sensitive resources defined in
@@ -186,18 +186,18 @@ membership; deriving them from a VCS forge is commercial-platform work and not p
 of this open spec. The spec defines the decision seam and extends the existing
 team and org-role model (§ Session visibility).
 
-### FMON-AREQ13: One combined stream, or focused streams (operator, 2026-11-04) `[status:proposed]`
+### FMON-REQ13: One combined stream, or focused streams (operator, 2026-11-04) `[status:proposed]`
 
 The same command can deliver event streams focused on different things, and a
 combined stream so an integration launches a single `ah agent notifications` instead of
 several.
 
-### FMON-AREQ14: A session can be marked complete (operator, 2026-11-04) `[status:proposed]`
+### FMON-REQ14: A session can be marked complete (operator, 2026-11-04) `[status:proposed]`
 
 There is a way to mark a session complete, so its resources can be cleaned up.
 (The precise semantics are an author proposal, D3.)
 
-### FMON-AREQ15: No separate retention (operator, 2026-11-04) `[status:proposed]`
+### FMON-REQ15: No separate retention (operator, 2026-11-04) `[status:proposed]`
 
 The monitor's results are not retained as a store of their own, and the monitor has
 no retention setting. The stream derives from data Agent Harbor already retains
@@ -207,32 +207,32 @@ the executors relayed to it, as the hub's copy of the session's retained history
 Its lifetime is that of the session's retained history on the hub, not a figure of
 this spec (§ Resumption, No retention of its own; D17).
 
-### FMON-AREQ16: Sessions without resources are visible unless incognito (operator, 2026-11-04) `[status:proposed]`
+### FMON-REQ16: Sessions without resources are visible unless incognito (operator, 2026-11-04) `[status:proposed]`
 
 A session that accesses no resources is visible to every reader the hub's rules
 admit to the workspace, unless it is marked **incognito**. An incognito session is
 visible only to its launcher and to those who may drive it (the one definition is the
 _incognito audience_ of § Vocabulary, which reads "launcher" as the launcher chain).
 
-### FMON-AREQ17: An ended session is not gone (operator, 2026-11-04) `[status:proposed]`
+### FMON-REQ17: An ended session is not gone (operator, 2026-11-04) `[status:proposed]`
 
 A session that ended with `outcome: done` can still be resurrected. It is cleared
 from the standard UX views after a while, its resources may be cleaned up after some
 additional delay, and its AHR recordings persist even longer. The delays and their
 names are author proposals (D3).
 
-### FMON-AREQ18: A launcher sees what it launched (operator, 2026-11-04) `[status:proposed]`
+### FMON-REQ18: A launcher sees what it launched (operator, 2026-11-04) `[status:proposed]`
 
 A reader always sees the sessions it launched, directly or transitively, whatever
 their resource set (§ Session visibility, the launcher exception).
 
-### FMON-AREQ19: The user controls whether agents may complete (operator, 2026-11-04) `[status:proposed]`
+### FMON-REQ19: The user controls whether agents may complete (operator, 2026-11-04) `[status:proposed]`
 
 The user controls whether **agents** may complete sessions, by a setting that applies
 to calls made from inside a session (a capability-token or `AH_SESSION_ID` caller)
 and not to a human user. The default is launcher-chain only, which the operator approved (§ Completing a session).
 
-### FMON-AREQ20: Completion is a privilege in team workspaces (operator, 2026-11-04) `[status:proposed]`
+### FMON-REQ20: Completion is a privilege in team workspaces (operator, 2026-11-04) `[status:proposed]`
 
 In a team workspace not every user may mark sessions complete. Completion is its own
 request category, separate from driving a session, granted through the existing team
@@ -240,7 +240,7 @@ and org-role model ([Organizational-Context.md](Organizational-Context.md) reque
 categories, [Organizations-and-Teams.md](Organizations-and-Teams.md) team roles). The
 category is `session.complete` (operator-approved name).
 
-### FMON-AREQ21: Extend the team access model, do not invent one (operator, 2026-11-04) `[status:proposed]`
+### FMON-REQ21: Extend the team access model, do not invent one (operator, 2026-11-04) `[status:proposed]`
 
 Access control extends the existing team ACL specs: team membership gate, org-role
 request-category grants scoped by `projects`, and the consent boundary for agents.
@@ -266,8 +266,8 @@ request-category grants scoped by `projects`, and the consent boundary for agent
 
 **Names.** Two operator decisions of 2026-11-04 in
 [Fleet-Observability.md](Fleet-Observability.md) change names this spec uses:
-FOBS-AREQ6 renames the command group `ah session` to `ah sessions` (the singular is
-removed), and FOBS-AREQ16 calls the central side a **hub** in every command, option
+FOBS-REQ6 renames the command group `ah session` to `ah sessions` (the singular is
+removed), and FOBS-REQ16 calls the central side a **hub** in every command, option
 and setting, with `--hub <NAME>` replacing `--server`. [CLI/session.md](CLI/session.md)
 states the first at its head and keeps `ah session <subcommand>` in its body until the
 rename lands, and this spec follows it: commands are written as that spec writes them
@@ -276,7 +276,7 @@ side is a hub, and the option is `--hub`. Quotations of
 [Auto-Daemonization.md](Auto-Daemonization.md) keep that spec's word "server". The
 rest of the rename is not this spec's to make. The `follow_up` commands that lines
 carry come from **one command-name constant** in the implementation (today
-`ah session`, `ah sessions` once FOBS-AREQ6 lands), so the rename changes the golden
+`ah session`, `ah sessions` once FOBS-REQ6 lands), so the rename changes the golden
 lines in one place and no line hard-codes the group name.
 
 ### Membership
@@ -331,10 +331,10 @@ notification channel uses for its recipient rules), and lists that as a pending
 amendment (§ Dependencies).
 
 **Rolling restart (assumption).** The reader chain above generalises this case. A
-manager that re-points its alias to a replacement session ([Manager-Agent.md](Manager-Agent.md) FM-AREQ24) keeps the
+manager that re-points its alias to a replacement session ([Manager-Agent.md](Manager-Agent.md) FM-REQ24) keeps the
 sessions the previous session launched only if the replacement is recorded as the
 **successor** of the retired session and the selector expands an alias to the whole
-successor chain. FM-AREQ24 re-points the alias and retires the old session; it does
+successor chain. FM-REQ24 re-points the alias and retires the old session; it does
 not record a successor, so this is a pending amendment to that requirement. Without
 it, sessions launched by the retired manager are not "mine" of the replacement.
 **Who may record a successor** (author proposal, D1): the principal the retired
@@ -369,7 +369,7 @@ Membership has one definition, used by the selector, the default scope and the
 snapshot. Monitors are independent, so a session visible to two monitors (a manager
 and its parent) is delivered to each.
 
-Serves: FMON-AREQ1, FMON-AREQ2, FMON-AREQ10.
+Serves: FMON-REQ1, FMON-REQ2, FMON-REQ10.
 
 ### The selector flags
 
@@ -402,7 +402,7 @@ the reader's visibility of it begins, § Session visibility) and its attention i
 actionable, the stream emits an `attention.snapshot` line for it, so an edge fired
 before it joined is not lost.
 
-Serves: FMON-AREQ2, FMON-AREQ5, FMON-AREQ9.
+Serves: FMON-REQ2, FMON-REQ5, FMON-REQ9.
 
 ### Attention
 
@@ -555,31 +555,31 @@ too asks `ah session list --status ended`.
 hub and daemon, so `ah session list|show --json` agree with the stream; `awaiting_input`
 stays and equals `state == input`.
 
-Serves: FMON-AREQ3, FMON-AREQ5.
+Serves: FMON-REQ3, FMON-REQ5.
 
 ### Detectors
 
 Admission is by detector (§ "Keeping the bar high" of the channel spec). Honest
 status of each:
 
-| Kind                                                                                                        | Attention                                  | Detected by                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Status     |
-| ----------------------------------------------------------------------------------------------------------- | ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
-| `session.awaiting_input`                                                                                    | `input`                                    | an inbox item entering; hook-sourced when the agent has a hook, else a screen recognizer, labelled heuristic in `awaiting_input_source`                                                                                                                                                                                                                                                                                                                                                                                                        | ☐          |
-| `session.provider_blocked`                                                                                  | `provider`                                 | the Active Proxy classifying upstream responses (401/403, 429 with a limit body and its reset time, 5xx/overload) and the recognizer registry for what the proxy cannot see (proxy tunnel failure banner, usage-limit menu, login screen)                                                                                                                                                                                                                                                                                                      | ☐          |
-| `session.idle`                                                                                              | `idle`                                     | the inbox item for an ended turn entering ([Inbox-Prioritization.md](Inbox-Prioritization.md): "ended turn awaiting the user"); `done_reported` when the report states `outcome: done`. No timer of its own                                                                                                                                                                                                                                                                                                                                    | ☐          |
-| `session.finished`                                                                                          | `ended`                                    | terminal state; gains `outcome`, `abnormal`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | ✓ (extend) |
-| `session.lost`                                                                                              | `ended/lost`                               | reconciliation ([Agent-Session-Supervision.md](Agent-Session-Supervision.md) §4) finding the agent process gone with no recorded exit                                                                                                                                                                                                                                                                                                                                                                                                          | ☐          |
-| `session.children_lost`                                                                                     | `degraded`                                 | a child session or background run reaching failed/vanished while its parent runs (`ah session tree --observed`, `ah agent list-background`)                                                                                                                                                                                                                                                                                                                                                                                                    | ☐          |
-| `stall.concluded`, `thinking.stall`, `loop.detected`                                                        | `stalled`                                  | existing detectors                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | ✓          |
-| `safety.prompt.parked`                                                                                      | `input/approval`                           | existing recognizer                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | ✓          |
-| `process.timeout`                                                                                           | `stalled/command`                          | existing                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | ✓          |
-| `session.slow`, `issue.confirmed`, `manager.corrected`, `workflow.milestone_landed`, other registered kinds | none                                       | existing; delivered unchanged on the own queue, and on the fleet stream only with the `info` focus                                                                                                                                                                                                                                                                                                                                                                                                                                             | ✓          |
-| `session.marked_complete`                                                                                   | none                                       | `ah session complete`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | ☐          |
-| `session.resumed`                                                                                           | none (attention returns to its live level) | the existing lifecycle event `SessionResumed` ([Session-Lifecycle.md](Session-Lifecycle.md): a Dormant session left Dormant, in place, same id), already mirrored in the workspace feed ([Workspace-Feed.md](Workspace-Feed.md)); reused deliberately and not renamed                                                                                                                                                                                                                                                                          | ✓ (relay)  |
-| `session.continued`                                                                                         | the continuation's own level               | the registration of a continuation of an ended session (`continuesFrom`, new id), written once to the continuation's attention journal with `continues_from`                                                                                                                                                                                                                                                                                                                                                                                   | ☐          |
-| `session.hidden`                                                                                            | none                                       | synthesized **per reader** by the delivering side (the hub for the hub feed, the local daemon for the local feed) when the visibility decision stops admitting a session that reader was shown (§ Session visibility); **never stored** in any queue, journal or feed log                                                                                                                                                                                                                                                                      | ☐          |
-| `executor.problem`                                                                                          | `executor`                                 | daemon self-checks: free space of volumes sessions use below `disk_low`; a daemon restart that orphaned sessions; the process that hosts a session's terminal gone (not a multiplexer probe: the daemon supervises that process)                                                                                                                                                                                                                                                                                                               | ☐          |
-| `executor.unreachable`, `executor.recovered`                                                                | `unknown`                                  | the **hub**, when an executor goes silent without a clean deregistration (a dead daemon cannot report its own death): for an enrolled executor the transition of its presence state into or out of `degraded` (Executor-Enrollment.md § 6.7.1) ([Fleet-Observability.md](Fleet-Observability.md) FOBS-AREQ11); for a direct daemon the loss and return of its reverse stream with a "last heard" older than the threshold (FOBS-AREQ10). One notion of an executor being gone; the threshold is FOBS-AREQ11's count of missed heartbeats (D16) | ☐          |
+| Kind                                                                                                        | Attention                                  | Detected by                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | Status     |
+| ----------------------------------------------------------------------------------------------------------- | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
+| `session.awaiting_input`                                                                                    | `input`                                    | an inbox item entering; hook-sourced when the agent has a hook, else a screen recognizer, labelled heuristic in `awaiting_input_source`                                                                                                                                                                                                                                                                                                                                                                                                     | ☐          |
+| `session.provider_blocked`                                                                                  | `provider`                                 | the Active Proxy classifying upstream responses (401/403, 429 with a limit body and its reset time, 5xx/overload) and the recognizer registry for what the proxy cannot see (proxy tunnel failure banner, usage-limit menu, login screen)                                                                                                                                                                                                                                                                                                   | ☐          |
+| `session.idle`                                                                                              | `idle`                                     | the inbox item for an ended turn entering ([Inbox-Prioritization.md](Inbox-Prioritization.md): "ended turn awaiting the user"); `done_reported` when the report states `outcome: done`. No timer of its own                                                                                                                                                                                                                                                                                                                                 | ☐          |
+| `session.finished`                                                                                          | `ended`                                    | terminal state; gains `outcome`, `abnormal`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | ✓ (extend) |
+| `session.lost`                                                                                              | `ended/lost`                               | reconciliation ([Agent-Session-Supervision.md](Agent-Session-Supervision.md) §4) finding the agent process gone with no recorded exit                                                                                                                                                                                                                                                                                                                                                                                                       | ☐          |
+| `session.children_lost`                                                                                     | `degraded`                                 | a child session or background run reaching failed/vanished while its parent runs (`ah session tree --observed`, `ah agent list-background`)                                                                                                                                                                                                                                                                                                                                                                                                 | ☐          |
+| `stall.concluded`, `thinking.stall`, `loop.detected`                                                        | `stalled`                                  | existing detectors                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | ✓          |
+| `safety.prompt.parked`                                                                                      | `input/approval`                           | existing recognizer                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | ✓          |
+| `process.timeout`                                                                                           | `stalled/command`                          | existing                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | ✓          |
+| `session.slow`, `issue.confirmed`, `manager.corrected`, `workflow.milestone_landed`, other registered kinds | none                                       | existing; delivered unchanged on the own queue, and on the fleet stream only with the `info` focus                                                                                                                                                                                                                                                                                                                                                                                                                                          | ✓          |
+| `session.marked_complete`                                                                                   | none                                       | `ah session complete`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | ☐          |
+| `session.resumed`                                                                                           | none (attention returns to its live level) | the existing lifecycle event `SessionResumed` ([Session-Lifecycle.md](Session-Lifecycle.md): a Dormant session left Dormant, in place, same id), already mirrored in the workspace feed ([Workspace-Feed.md](Workspace-Feed.md)); reused deliberately and not renamed                                                                                                                                                                                                                                                                       | ✓ (relay)  |
+| `session.continued`                                                                                         | the continuation's own level               | the registration of a continuation of an ended session (`continuesFrom`, new id), written once to the continuation's attention journal with `continues_from`                                                                                                                                                                                                                                                                                                                                                                                | ☐          |
+| `session.hidden`                                                                                            | none                                       | synthesized **per reader** by the delivering side (the hub for the hub feed, the local daemon for the local feed) when the visibility decision stops admitting a session that reader was shown (§ Session visibility); **never stored** in any queue, journal or feed log                                                                                                                                                                                                                                                                   | ☐          |
+| `executor.problem`                                                                                          | `executor`                                 | daemon self-checks: free space of volumes sessions use below `disk_low`; a daemon restart that orphaned sessions; the process that hosts a session's terminal gone (not a multiplexer probe: the daemon supervises that process)                                                                                                                                                                                                                                                                                                            | ☐          |
+| `executor.unreachable`, `executor.recovered`                                                                | `unknown`                                  | the **hub**, when an executor goes silent without a clean deregistration (a dead daemon cannot report its own death): for an enrolled executor the transition of its presence state into or out of `degraded` (Executor-Enrollment.md § 6.7.1) ([Fleet-Observability.md](Fleet-Observability.md) FOBS-REQ11); for a direct daemon the loss and return of its reverse stream with a "last heard" older than the threshold (FOBS-REQ10). One notion of an executor being gone; the threshold is FOBS-REQ11's count of missed heartbeats (D16) | ☐          |
 
 Recognizers are fixture-tested per agent and version; they key on structure, not
 on text that may be a suggested prompt, and a recognizer that cannot decide yields
@@ -762,7 +762,7 @@ for the session, the highest the hub has accepted for the session + 1)` and send
      keys, each dropped after `dedup_horizon` (default 1
      hour). There are no prefixes, no per-queue state and no watermarks, so a hidden
      queue is named nowhere. Past the bound the reader gets `feed.gap` and a snapshot
-     (announced, FMON-AREQ4 permits it); a duplicate that outlives the horizon prints
+     (announced, FMON-REQ4 permits it); a duplicate that outlives the horizon prints
      again, and the two prints carry the same session, kind and `ts`, which makes the
      repeat recognizable, though not by `c=` (the two hubs' cursors differ). A monitor
      of one hub plus the local feed holds no set at all.
@@ -998,18 +998,18 @@ dedup prefixes and `settled_through` watermarks, the four derived subkeys, the
 why; the section "Cursor and delivery machinery: what it buys" before the Open Decisions
 sets the table against simpler designs and recommends:
 
-| Part                                                                       | Serves                  | What breaks without it                                                                                                                                                                    |
-| -------------------------------------------------------------------------- | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Cursor with one entry per feed and `~<g>`                                  | FMON-AREQ4, FMON-AREQ5  | A stateless restart cannot continue exactly, so it either replays everything or skips events                                                                                              |
-| Fold-buffer rule on the cursor (`pos` and `before`)                        | FMON-AREQ4, FMON-AREQ8  | Folding saves tokens but a crash inside a window would skip the held events                                                                                                               |
-| Permuted hub positions with a 16-bit check, `before` under its own label   | FMON-AREQ12, FMON-AREQ4 | A plain `seq` hands every reader the event rate of sessions it cannot see; a reused permutation lets a reader chain adjacent events; a damaged cursor resumes silently at the wrong place |
-| Visibility generation `<g>`, applied-only, flip markers                    | FMON-AREQ4, FMON-AREQ12 | A reader who gained or lost sight of sessions while away would miss or keep them with no signal                                                                                           |
-| Random `eid` on every event                                                | FMON-AREQ12, FMON-AREQ4 | `queue` and `id` name sessions and queues the reader may not see; a session routed to two hubs would print twice                                                                          |
-| One master key per feed, domain-separated labels                           | FMON-AREQ12             | One undifferentiated use of a key lets a value minted for one purpose pass for another                                                                                                    |
-| Origin-held epoch in event keys and question ids                           | FMON-AREQ4, FMON-AREQ6  | A restart or move could reissue an id an agent still holds, defeating "an id is its own staleness check"                                                                                  |
-| Hub ingest dedup (`accepted_through` per queue), one commit with the level | FMON-AREQ4              | An outbox resend after a lost acknowledgement would repeat an event, and an event could reach the feed without its level                                                                  |
-| Reader-side `eid` set, only for a session routed to two hubs               | FMON-AREQ4, FMON-AREQ15 | The same event arrives through two hub feeds and would print twice                                                                                                                        |
-| `reconcile` and the `AH ended` count                                       | FMON-AREQ5              | A restart without state either leaves the model stale or hangs a manager waiting for "all done"                                                                                           |
+| Part                                                                       | Serves                | What breaks without it                                                                                                                                                                    |
+| -------------------------------------------------------------------------- | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Cursor with one entry per feed and `~<g>`                                  | FMON-REQ4, FMON-REQ5  | A stateless restart cannot continue exactly, so it either replays everything or skips events                                                                                              |
+| Fold-buffer rule on the cursor (`pos` and `before`)                        | FMON-REQ4, FMON-REQ8  | Folding saves tokens but a crash inside a window would skip the held events                                                                                                               |
+| Permuted hub positions with a 16-bit check, `before` under its own label   | FMON-REQ12, FMON-REQ4 | A plain `seq` hands every reader the event rate of sessions it cannot see; a reused permutation lets a reader chain adjacent events; a damaged cursor resumes silently at the wrong place |
+| Visibility generation `<g>`, applied-only, flip markers                    | FMON-REQ4, FMON-REQ12 | A reader who gained or lost sight of sessions while away would miss or keep them with no signal                                                                                           |
+| Random `eid` on every event                                                | FMON-REQ12, FMON-REQ4 | `queue` and `id` name sessions and queues the reader may not see; a session routed to two hubs would print twice                                                                          |
+| One master key per feed, domain-separated labels                           | FMON-REQ12            | One undifferentiated use of a key lets a value minted for one purpose pass for another                                                                                                    |
+| Origin-held epoch in event keys and question ids                           | FMON-REQ4, FMON-REQ6  | A restart or move could reissue an id an agent still holds, defeating "an id is its own staleness check"                                                                                  |
+| Hub ingest dedup (`accepted_through` per queue), one commit with the level | FMON-REQ4             | An outbox resend after a lost acknowledgement would repeat an event, and an event could reach the feed without its level                                                                  |
+| Reader-side `eid` set, only for a session routed to two hubs               | FMON-REQ4, FMON-REQ15 | The same event arrives through two hub feeds and would print twice                                                                                                                        |
+| `reconcile` and the `AH ended` count                                       | FMON-REQ5             | A restart without state either leaves the model stale or hangs a manager waiting for "all done"                                                                                           |
 
 The generation and the `eid` serve the same requirement seen twice (a reader sees only
 what it may), which is why they share one decision point and are not separate
@@ -1025,7 +1025,7 @@ differently-focused monitors can run when a harness prefers them.
 | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `attention` | events that enter or change an actionable state, their retractions, **the one-time event of a non-actionable ending** (`done`, `killed`: how a manager learns that a worker it waits for has finished), and `session.resumed` / `session.continued` (the session is live again) |
 | `executor`  | `executor.*` events                                                                                                                                                                                                                                                             |
-| `journal`   | Manager Journal entries and context deltas ([Manager-Agent.md](Manager-Agent.md) FM-AREQ23; `--scope` narrows within it)                                                                                                                                                        |
+| `journal`   | Manager Journal entries and context deltas ([Manager-Agent.md](Manager-Agent.md) FM-REQ23; `--scope` narrows within it)                                                                                                                                                         |
 | `info`      | the non-actionable remainder (`session.slow`, `issue.confirmed`, `session.marked_complete`, …); **not** the ending of a worker, which is in `attention`                                                                                                                         |
 
 The default is `attention,executor,journal`; `--focus` replaces the default list
@@ -1049,11 +1049,11 @@ session (the Manager; its resource set is checked as for any session), and an en
 that names a session the reader may not see is withheld. Entries are never delivered
 to every monitor by default.
 
-Serves: FMON-AREQ13.
+Serves: FMON-REQ13.
 
 ### Cost control
 
-The aim is the fewest tokens the agent must read (FMON-AREQ8).
+The aim is the fewest tokens the agent must read (FMON-REQ8).
 
 By default a fleet-scope stream delivers events that enter or change an actionable
 state, their retractions, and control lines; the own-queue part of the default
@@ -1112,7 +1112,7 @@ before it prints its batch and exits.
    dropped were never printed, and the reader may not see them under today's rules, so
    nothing it is entitled to is lost.
 
-Serves: FMON-AREQ8.
+Serves: FMON-REQ8.
 
 ### Snapshot
 
@@ -1190,7 +1190,7 @@ lost without a cursor:** an ending older than the window, and the identity of en
 beyond the count. A caller that must not miss an ending keeps the cursor
 (§ Resumption).
 
-Serves: FMON-AREQ5, FMON-AREQ8.
+Serves: FMON-REQ5, FMON-REQ8.
 
 ### Architecture and data flow
 
@@ -1456,7 +1456,7 @@ that goes away is `source.degraded`, then `unknown` for its sessions (D14).
 | Failure                                                                               | Reader sees                                                                                                                                                                                                                                  |
 | ------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Hub unreachable from the reader's daemon                                              | `source.degraded` once; local sessions keep flowing; hub-sourced sessions become `unknown` after `source_timeout`; on return, retraction and a resume from its cursor                                                                        |
-| Hub unreachable from executor A                                                       | once the executor's presence threshold passes (FOBS-AREQ10/11; `source_timeout` only where none exists) the hub raises `executor.unreachable` for A's sessions; on reconnect the outbox drains (`late`) and `executor.recovered` follows     |
+| Hub unreachable from executor A                                                       | once the executor's presence threshold passes (FOBS-REQ10/11; `source_timeout` only where none exists) the hub raises `executor.unreachable` for A's sessions; on reconnect the outbox drains (`late`) and `executor.recovered` follows      |
 | Executor A down, daemon killed                                                        | `executor.unreachable`; sessions `unknown`                                                                                                                                                                                                   |
 | Executor A shut down cleanly                                                          | deregistration: its sessions are `ended` or `unknown/deregistered` without an alarm                                                                                                                                                          |
 | Hub database replaced, or restored from an older backup                               | new `feed_id` (a restore keeps the old one only if it replicated every acknowledged event): `feed.gap`, snapshot; the executors resend the full attention level of each session on re-registration                                           |
@@ -1480,38 +1480,38 @@ alignments this spec proposes (D16):
   `executor_heartbeat_rejected`, …) read with `ah daemon logs`. The events here are
   notification-queue events a reader subscribes to. They share no names and no store;
   one condition can appear in both (an executor going away is a log line there and
-  `executor.unreachable` here). FOBS-AREQ15 (the daemon keeps no in-memory history of
+  `executor.unreachable` here). FOBS-REQ15 (the daemon keeps no in-memory history of
   events) is not touched: the local feed is an index over events the queues already
   retain, not a ring of log events.
-- _One notion of an executor being gone._ FOBS-AREQ11 makes the hub's presence state
+- _One notion of an executor being gone._ FOBS-REQ11 makes the hub's presence state
   for each **enrolled** executor (`available`, `stale`, `degraded`, `lost`, with
   `lastHeartbeatAt`) the executor's health, and `executor.unreachable` and
   `executor.recovered` are derived from that state's transitions into and out of `degraded`,
   not from a second detector. A **direct** (non-enrolled) daemon has no such state:
-  FOBS-AREQ10 gives only its "last heard" (the latest of registration, accepted upload
+  FOBS-REQ10 gives only its "last heard" (the latest of registration, accepted upload
   and the origin's reverse stream being connected now), defined per direct **session**, and no
   transition; this spec applies it per direct **daemon** (the origin device, whose sessions
   share one reverse stream). For a direct
   daemon `executor.unreachable` is raised when its reverse stream is not connected and
   its last heard is older than the threshold, and `executor.recovered` when either
-  returns. The threshold is FOBS-AREQ11's count of missed heartbeats (3 for `degraded`), which this spec does not restate, and `source_timeout`
+  returns. The threshold is FOBS-REQ11's count of missed heartbeats (3 for `degraded`), which this spec does not restate, and `source_timeout`
   (90 s) is only the monitor's own figure for a source that has no presence threshold,
-  such as a hub as seen from a reader's daemon (FOBS-AREQ10 and
-  FOBS-AREQ11, amended 2026-11-05: the transition source for both kinds of executor, the "last heard" per origin
+  such as a hub as seen from a reader's daemon (FOBS-REQ10 and
+  FOBS-REQ11, amended 2026-11-05: the transition source for both kinds of executor, the "last heard" per origin
   device rather than per session, and the threshold).
 - _Routing._ A session's events are relayed to the hub(s) the session is routed to,
   the ones it is "owed" to ([Session-Routing.md](Session-Routing.md); FOBS § 3
   `upstream_session_owed`), so a session routed to one hub appears only in that hub's
   feed, which is why a reader may read several hubs. Whether the event outbox shares
-  the session-upload outbox machinery is open; FOBS-AREQ6 puts a session's upload
+  the session-upload outbox machinery is open; FOBS-REQ6 puts a session's upload
   state in `ah sessions show`, and the event relay's state (outbox depth, last
   acknowledged position) would appear beside it under its own key, **`event_relay`**: the
   existing `relay` of FOBS means the live recorder's watchdog state
   (`live_relay_stalled`), and the two must not share a name.
-- _Executor health on the wire._ `GET /api/v1/executors` (FOBS-AREQ11) and the
+- _Executor health on the wire._ `GET /api/v1/executors` (FOBS-REQ11) and the
   `executor.*` events report one state; neither is the other's source of truth.
 
-Serves: FMON-AREQ4, FMON-AREQ7, FMON-AREQ11, FMON-AREQ15.
+Serves: FMON-REQ4, FMON-REQ7, FMON-REQ11, FMON-REQ15.
 
 ### Session visibility
 
@@ -1563,7 +1563,7 @@ launcher exception is evaluated on.
   Rule 1", except for the launcher exception below.
   A driver who is not granted the session's resources therefore does not see an
   incognito resource-bearing session.
-- **Launcher exception (operator requirement, FMON-AREQ18).** A reader always sees the sessions it
+- **Launcher exception (operator requirement, FMON-REQ18).** A reader always sees the sessions it
   launched, directly or transitively, whatever their resource set: it created them
   and may already drive them, so Rule 1 cannot hide a worker from the manager that
   started it, and a zero-setup manager need not be granted every resource its
@@ -1602,7 +1602,7 @@ agent's consent boundary, compiled from the Manager's mandate, and the person's 
 grants; approval: pending, replacing "the session's consent boundary") and
 [Session-Sharing.md](Session-Sharing.md) (§ Access Control, Baseline: Drive needs
 `task.steer` for the session's project, and an under-granted caller is capped at
-Suggest). The operator approved this design (2026-11-04, FMON-AREQ21): a reader may see a session when all three hold:
+Suggest). The operator approved this design (2026-11-04, FMON-REQ21): a reader may see a session when all three hold:
 
 1. **Team gate.** The reader is a member of the session's team at `viewer` or above
    (`team_members`, resolved at the `grantee_resolver` seam). A session in a personal
@@ -1721,7 +1721,7 @@ with `--no-incognito` and `resolve_incognito_with_env`), so the rename is a pend
 code change that this spec does not make; none of the specs promises compatibility
 for it, so no deprecated alias is specified.
 
-Serves: FMON-AREQ12, FMON-AREQ16.
+Serves: FMON-REQ12, FMON-REQ16.
 
 ### The command
 
@@ -1737,7 +1737,7 @@ ah agent notifications [SELECTOR] [--session <ID>...] [--local | --hub <NAME>]
 | selector flags                 | § The selector flags                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `--session <ID>` (repeatable)  | Exactly these sessions (id, prefix, `@alias`). One id and nothing else is today's command: its `--since <event-id>` and exit-at-end                                                                                                                                                                                                                                                                                                                                   |
 | `--local`                      | This executor's sessions only, never contacting a hub                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `--hub <NAME>`                 | One hub's feed, resolved as for `ah sessions --hub`; default: the federated view (the option is spelled `--hub` once FOBS-AREQ16 lands and `--server` until then, in all three commands)                                                                                                                                                                                                                                                                              |
+| `--hub <NAME>`                 | One hub's feed, resolved as for `ah sessions --hub`; default: the federated view (the option is spelled `--hub` once FOBS-REQ16 lands and `--server` until then, in all three commands)                                                                                                                                                                                                                                                                               |
 | `--focus <FOCUS>`              | Narrow the combined stream to these groups (§ Focus); comma-separated or repeated                                                                                                                                                                                                                                                                                                                                                                                     |
 | `--since <CURSOR\|start\|now>` | Resume from a cursor a line carried (the command stores nothing, so passing the last cursor read to the next `--until-event` is how a caller acknowledges what it read). A bare integer is an **own-queue event id** (so existing re-arm instructions keep working): in the default scope it applies to the own-queue part only (§ Resumption), and it is refused with an explicit selector or several `--session`. Extends the id-only `--since` of `ah inbox watch` |
 | `--snapshot`                   | The attach output of § Snapshot and exit: the actionable set in the stream's own line format, **plus** executor-level alarms, the `AH ended` count, and always the snapshot line with the cursor to continue from (also when nothing is actionable). Stateless and idempotent. This is what `ah session list --actionable` cannot give: a cursor consistent with the stream, so a scheduled agent can follow it with `--until-event --since <cursor>` without a gap   |
@@ -1746,7 +1746,7 @@ ah agent notifications [SELECTOR] [--session <ID>...] [--local | --hub <NAME>]
 | `--json`                       | Alias of `--format json`, so the flag reads as in `ah session` and `ah inbox`                                                                                                                                                                                                                                                                                                                                                                                         |
 | `--database <PATH>`            | As today; single `--session` on this executor only. Refused with a fleet scope **except** the lone own-session form below                                                                                                                                                                                                                                                                                                                                             |
 
-(`--scope` of [Manager-Agent.md](Manager-Agent.md) FM-AREQ23 filters Manager Journal
+(`--scope` of [Manager-Agent.md](Manager-Agent.md) FM-REQ23 filters Manager Journal
 entries inside the `journal` focus; the selector uses other names so the two never
 collide.)
 
@@ -1760,7 +1760,7 @@ command **refuses** with a message that names the choices (`--launched-by <ALIAS
 or `--session <ID>`) unless one of them is given. The lone own-`--session` form is
 what the proxy bootstrap and re-arm commands already run
 ([Agent-Notification-Channel.md](Agent-Notification-Channel.md) § The bound
-command), so they need no change, and the monitor they start becomes a manager's
+command), so they need no change (☐ planned: without `--database`), and the monitor they start becomes a manager's
 fleet monitor the moment it launches a session. The process evaluates membership
 continuously, also while it has launched nothing, but **lazily**: while the set of
 sessions it launched is empty it holds no feed subscription, only a local check
@@ -1888,14 +1888,15 @@ today (it is the notification hook, not a monitor). **Garbage collection and the
 
 **The default format changes.** Today the command defines only `json`, as its
 default. The default becomes `line` for every scope, because the plain-text line is
-the most token-efficient form (FMON-AREQ8); `--format json` is the explicit,
+the most token-efficient form (FMON-REQ8); `--format json` is the explicit,
 unchanged machine form. What the repository showed when this was written:
 
 - The proxy's bootstrap runs `AH_SESSION_ID=<id> <ah> agent monitor --session=<id>
 --database=<path>` with no `--format`
   ([Agent-Notification-Channel.md](Agent-Notification-Channel.md) § The bound
   command). Its output is read by the agent as a tool result, not parsed, so it
-  simply becomes cheaper. The command string does not change.
+  simply becomes cheaper. The command string does not change (☐ planned: without
+  `--database`).
 - The only parsers of the default output in the repository are tests, which decode
   one JSON object per line: `crates/ah-cli/tests/monitor_bootstrap_harness.rs`
   (the `one event per line` check) and the `ah agent notifications` tests in
@@ -1904,7 +1905,7 @@ unchanged machine form. What the repository showed when this was written:
 - **This is a breaking change for any external script** that parses the default
   output; it must add `--format json`. Release notes say so (D6).
 
-Serves: FMON-AREQ1, FMON-AREQ8, FMON-AREQ9, FMON-AREQ13.
+Serves: FMON-REQ1, FMON-REQ8, FMON-REQ9, FMON-REQ13.
 
 ### Line format
 
@@ -2093,7 +2094,7 @@ show`). Never cut: ids, the cursor, option ids, `+K` and the `follow_up`. A line
 
 Two monitors over one scope deliver each event twice, once to each; that is the caller's choice and costs tokens.
 
-Serves: FMON-AREQ1.
+Serves: FMON-REQ1.
 
 ### Completing a session
 
@@ -2102,7 +2103,7 @@ ah session complete <SESSION_ID>...
 ```
 
 The operator needs a way to mark a session complete so its resources can be cleaned
-up (FMON-AREQ14). Because an ended session can be resurrected (FMON-AREQ17),
+up (FMON-REQ14). Because an ended session can be resurrected (FMON-REQ17),
 complete is a **mark, not a destruction**. The semantics below are an author
 proposal (D3):
 
@@ -2123,7 +2124,7 @@ proposal (D3):
   detected session. `complete` is refused while the ending is only `lost` and accepted once
   the reconciler has confirmed it (the ending becomes `crashed` or `killed`); the
   early-cleanup rule below never applies to `lost`.
-- **Who may call it** (FMON-AREQ19, FMON-AREQ20, FMON-AREQ21; the category name, the flag and its
+- **Who may call it** (FMON-REQ19, FMON-REQ20, FMON-REQ21; the category name, the flag and its
   default are operator-approved). Completion is the new request category **`session.complete`**, added
   to the categories of [Organizational-Context.md](Organizational-Context.md):
   - **A human user** needs the grant on their org role for the session's project
@@ -2193,11 +2194,11 @@ Answering a question or menu (`prompt --answer`) is governed in the same way for
 agent callers: Drive, intersected with the consent boundary (§ Acting on events, Who
 may answer).
 
-Serves: FMON-AREQ14, FMON-AREQ17, FMON-AREQ19, FMON-AREQ20, FMON-AREQ21.
+Serves: FMON-REQ14, FMON-REQ17, FMON-REQ19, FMON-REQ20, FMON-REQ21.
 
 ### After a session ends
 
-An ended session passes through three stages, each later than the last (FMON-AREQ17).
+An ended session passes through three stages, each later than the last (FMON-REQ17).
 The delays are configuration (§ Configuration) and their defaults are open (D3).
 
 | Stage                 | What happens                                                                                                                                                                                                                                                  | Owned by                                                                                       |
@@ -2246,9 +2247,9 @@ in the `AH ended` line of the next attach that carries a cursor (§ Snapshot). A
 normally ended session was never actionable and clears without a line. A reader that
 attaches later without a cursor learns of abnormal endings older than the window from
 nobody, which § Snapshot states; that is the price of keeping no store of results
-(FMON-AREQ15).
+(FMON-REQ15).
 
-Serves: FMON-AREQ17.
+Serves: FMON-REQ17.
 
 ### Acting on events
 
@@ -2541,7 +2542,7 @@ This answering path covers the agents the recorder's pipe supports. A session wh
 agent has no native-TUI recognizer, or that is not recorded by `ah agent record`, has no
 record and no `--answer` (the line shows no `q=`).
 
-Serves: FMON-AREQ6.
+Serves: FMON-REQ6.
 
 ### Configuration
 
@@ -2566,7 +2567,7 @@ end. It is named here only because this spec proposes the figure; it is read fro
 reaper's configuration ([Task-Resource-Management.md](Task-Resource-Management.md)), not
 from `[monitor]`.
 
-There is no retention setting (FMON-AREQ15). The answering-timeline knobs
+There is no retention setting (FMON-REQ15). The answering-timeline knobs
 (`time-to-prepare-draft`, `time-to-answer`, `auto-draft`, `auto-answer`) belong to
 [Agent-Question-Automation.md](Agent-Question-Automation.md) and are not repeated.
 
@@ -2593,7 +2594,7 @@ first slice (§ Implementation gap) is written to need neither idle nor the inbo
 **Pending amendments** (not yet made, each needed before implementation; the amendments to the team ACL specs, the migration spec, Fleet-Observability.md and `CLI/inbox.md` were made on 2026-11-05 and are listed under "Amendments made" below): REST
 `/api/v1/feed/*` in `REST-Service/API.md`; the recorded launcher session id (and the
 alias successor of a rolling restart, [Manager-Agent.md](Manager-Agent.md)
-FM-AREQ24) on the session registration and the REST session object; a daemon-channel
+FM-REQ24) on the session registration and the REST session object; a daemon-channel
 request for the verified key send, beside the requests of Auto-Daemonization item 6;
 the widened list of what a hub learns in that item (the spec says "server") (resource ids, launcher id,
 incognito flag; § Architecture, step 2); the capability-token route in
@@ -2659,7 +2660,7 @@ for a verified answer, since today the link carries `InjectInput` and `Signal` f
 that reach the PTY without the question pipe's verification (§ Acting on events,
 Dependency); recording a successor and re-pointing an alias
 bumping the generation of the scope of the sessions they move (Manager-Agent.md
-FM-AREQ24);
+FM-REQ24);
 copying `launched_by` to a continuation and recording
 `resumed_by` at registration, and a live continuation holding its original's workspace
 against the reaper ([CLI/session.md](CLI/session.md#ah-session-resume),
@@ -2670,8 +2671,8 @@ note for `session.observe` (§ Session visibility); and the corrected status par
 of [Agent-Question-Automation.md](Agent-Question-Automation.md) § Status & Known Gaps
 (§ Acting on events, Dependency); and the alignment with
 [Fleet-Observability.md](Fleet-Observability.md) (D16): `executor.unreachable` and
-`executor.recovered` derived from the executor presence state of FOBS-AREQ11 for an
-enrolled executor and from the "last heard" and reverse stream of FOBS-AREQ10 for a
+`executor.recovered` derived from the executor presence state of FOBS-REQ11 for an
+enrolled executor and from the "last heard" and reverse stream of FOBS-REQ10 for a
 direct daemon, which needs those two requirements to name the transition source, to define "last
 heard" per origin device rather than per session, and the threshold (the threshold is
 theirs to set), and the event relay's state under
@@ -2691,7 +2692,7 @@ example with `data_sources`, the categories `session.observe` and `session.compl
 [Organizations-and-Teams.md](Organizations-and-Teams.md) (§ Membership and Access: the
 viewer-or-above gate), [Session-Leadership-Migration.md](Session-Leadership-Migration.md)
 (§ Notification feed and registration), [Fleet-Observability.md](Fleet-Observability.md)
-(FOBS-AREQ10 and FOBS-AREQ11: the executor transition source, "last heard" per origin
+(FOBS-REQ10 and FOBS-REQ11: the executor transition source, "last heard" per origin
 device, and the threshold left unset; the D1 row reads `ah hubs`) and
 [CLI/inbox.md](CLI/inbox.md) (`--server` to `--hub`). Not made: the amendments listed above
 as pending, the Agent-Question-Automation.md status paragraph and Auto-Daemonization.
@@ -2701,7 +2702,7 @@ form; new kinds; delivery to a launcher on another executor is by the feed, sinc
 queue lives in one executor's database; the campaign-manager wording at the
 `session.awaiting_input` paragraph), `CLI/session.md` (selectors, `attention`,
 `complete`, `prompt --answer`, `--incognito`), `CLI/inbox.md` (selectors),
-`Manager-Agent.md` (FM-AREQ16, a sentence under the Triggers table, and the successor
+`Manager-Agent.md` (FM-REQ16, a sentence under the Triggers table, and the successor
 note at the rolling restart; the Triggers table itself is not amended),
 `Encrypted-Chat-History-Database.md` and the other specs that named `ah ask
 --incognito` (renamed `--private`).
@@ -2720,20 +2721,20 @@ changes while the monitor is away.
 
 **What each mechanism buys.**
 
-| Mechanism                                                                                   | Requirement it serves          | What the simpler alternative reintroduces                                                                                                                                                                                                            |
-| ------------------------------------------------------------------------------------------- | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Compact cursor `c=` on every line, `--since <cursor>`                                       | FMON-AREQ4, operator-confirmed | A restart either replays the whole retained history or skips what happened while the monitor was down; an `--until-event` re-arm loses the events between two runs                                                                                   |
-| Positions assigned in commit order, served up to a committed watermark                      | FMON-AREQ4                     | A cursor can pass a lower position that had not yet committed, so an event is skipped on resume                                                                                                                                                      |
-| Fold-buffer rule (a line's cursor never passes the oldest held event) with a `before` token | FMON-AREQ4, FMON-AREQ8         | Folding saves tokens, but a crash inside a fold window skips the held events                                                                                                                                                                         |
-| `before` tokens under their own label                                                       | FMON-AREQ12                    | Reusing the position permutation lets a reader chain adjacent events and so estimate the event rate of sessions it cannot see                                                                                                                        |
-| Permuted hub positions                                                                      | FMON-AREQ12                    | A plain global `seq` hands every reader the event rate of the whole hub                                                                                                                                                                              |
-| 16-bit check value on every entry                                                           | FMON-AREQ4                     | A cursor mangled by an agent that copies text resumes silently at the wrong position                                                                                                                                                                 |
-| Visibility generation `<g>`, `visibility.flip` markers, applied-only rule                   | FMON-AREQ4, FMON-AREQ12        | A reader that gained or lost sight of sessions while away (a grant added, a session turned incognito, a manager's successor recorded) resumes from a cursor and never learns; a pending question stays unseen or a hidden session stays in its model |
-| Atomic snapshot (position, generation and level in one read)                                | FMON-AREQ4, FMON-AREQ12        | A flip between the evaluation and the cursor shows a session twice, or loses its pending question                                                                                                                                                    |
-| Shown-set in the monitor                                                                    | FMON-AREQ12                    | A marker delivered twice (a reconnect, two monitors) re-prints `[entered]` and `session.hidden`                                                                                                                                                      |
-| Hub ingest dedup (`accepted_through`), one commit with the level                            | FMON-AREQ4                     | A resend after a lost acknowledgement repeats an event; an event can commit without its attention level, so a snapshot says `ok` for a question the cursor has passed                                                                                |
-| `eid`                                                                                       | FMON-AREQ4, FMON-AREQ12        | Either the launcher's session id and event count are shown to readers who may not see it, or a session routed to two hubs prints twice                                                                                                               |
-| Epoch in event keys and in question and option ids                                          | FMON-AREQ4, FMON-AREQ6         | After a restart or a move an id an agent still holds names a different option of a different question                                                                                                                                                |
+| Mechanism                                                                                   | Requirement it serves         | What the simpler alternative reintroduces                                                                                                                                                                                                            |
+| ------------------------------------------------------------------------------------------- | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Compact cursor `c=` on every line, `--since <cursor>`                                       | FMON-REQ4, operator-confirmed | A restart either replays the whole retained history or skips what happened while the monitor was down; an `--until-event` re-arm loses the events between two runs                                                                                   |
+| Positions assigned in commit order, served up to a committed watermark                      | FMON-REQ4                     | A cursor can pass a lower position that had not yet committed, so an event is skipped on resume                                                                                                                                                      |
+| Fold-buffer rule (a line's cursor never passes the oldest held event) with a `before` token | FMON-REQ4, FMON-REQ8          | Folding saves tokens, but a crash inside a fold window skips the held events                                                                                                                                                                         |
+| `before` tokens under their own label                                                       | FMON-REQ12                    | Reusing the position permutation lets a reader chain adjacent events and so estimate the event rate of sessions it cannot see                                                                                                                        |
+| Permuted hub positions                                                                      | FMON-REQ12                    | A plain global `seq` hands every reader the event rate of the whole hub                                                                                                                                                                              |
+| 16-bit check value on every entry                                                           | FMON-REQ4                     | A cursor mangled by an agent that copies text resumes silently at the wrong position                                                                                                                                                                 |
+| Visibility generation `<g>`, `visibility.flip` markers, applied-only rule                   | FMON-REQ4, FMON-REQ12         | A reader that gained or lost sight of sessions while away (a grant added, a session turned incognito, a manager's successor recorded) resumes from a cursor and never learns; a pending question stays unseen or a hidden session stays in its model |
+| Atomic snapshot (position, generation and level in one read)                                | FMON-REQ4, FMON-REQ12         | A flip between the evaluation and the cursor shows a session twice, or loses its pending question                                                                                                                                                    |
+| Shown-set in the monitor                                                                    | FMON-REQ12                    | A marker delivered twice (a reconnect, two monitors) re-prints `[entered]` and `session.hidden`                                                                                                                                                      |
+| Hub ingest dedup (`accepted_through`), one commit with the level                            | FMON-REQ4                     | A resend after a lost acknowledgement repeats an event; an event can commit without its attention level, so a snapshot says `ok` for a question the cursor has passed                                                                                |
+| `eid`                                                                                       | FMON-REQ4, FMON-REQ12         | Either the launcher's session id and event count are shown to readers who may not see it, or a session routed to two hubs prints twice                                                                                                               |
+| Epoch in event keys and in question and option ids                                          | FMON-REQ4, FMON-REQ6          | After a restart or a move an id an agent still holds names a different option of a different question                                                                                                                                                |
 
 **Simpler designs, and exactly what each gives up.**
 
@@ -2772,7 +2773,7 @@ changes while the monitor is away.
   exact continuation. After a restart nothing is replayed, so an edge that already stopped
   needing action is gone: a worker that went `input` and was answered while the monitor was
   down, every `info` event and journal entry, and the identity of a normal ending (only
-  the `AH ended` count of the view-clearing window remains). FMON-AREQ4 then holds for what
+  the `AH ended` count of the view-clearing window remains). FMON-REQ4 then holds for what
   still needs action, not for edges, and an `--until-event` loop that wakes an agent on each
   exit pays the preface on every run. It also contradicts the operator's confirmation that
   `--since <cursor>` is good.
@@ -2786,9 +2787,9 @@ the costly parts are built only when they pay**: first the local feed with its c
 case and the harness that restarts its monitor; then the hub feed with permuted
 positions, the check value, `before` tokens and ingest dedup, which a fleet needs. The
 visibility generation and flip markers **cannot be deferred to a last slice**: `<g>` also
-moves on team-membership changes, on a session turning incognito (FMON-AREQ16), on a
+moves on team-membership changes, on a session turning incognito (FMON-REQ16), on a
 successor or alias re-point (the rolling-restart re-arm, test 26d) and on key rotation,
-none of which needs per-session access rules. Deferring it costs FMON-AREQ16
+none of which needs per-session access rules. Deferring it costs FMON-REQ16
 incognito-on-resume and the rolling-restart re-arm, and a rotation then has to force a
 reconcile by another route. So the corrected order is: local cursor; hub feed; then the
 generation together with the first release that has team membership, incognito sessions
@@ -2907,7 +2908,7 @@ a scenario and the reviewer's suggested fix.
 
 ## Open Decisions
 
-The operator's 2026-11-04 decisions are in § Authoritative Requirements and are no
+The operator's 2026-11-04 decisions are in § Requirements and are no
 longer open. What remains are author proposals the operator should confirm or
 change; the draft implements the first option of each.
 
@@ -2936,7 +2937,7 @@ successor record made by anyone but the principal the retired session ran as is 
 and a continuation resumed by someone else is registered with no launcher).
 
 **D2. Details of the approved access design.** The design itself is approved
-(FMON-AREQ21): team membership gate, `session.observe` over every project, a
+(FMON-REQ21): team membership gate, `session.observe` over every project, a
 `data_sources` scope key, incognito and the launcher exception on top, evaluated by
 the hub per event from the organization configuration. What remains are details:
 which team roles count as the "viewer or above" gate for a session whose team has
@@ -3164,11 +3165,11 @@ truncation order of the 400-character cap, and the severity set of the channel
 **D16. Alignment with Fleet Observability** ([Fleet-Observability.md](Fleet-Observability.md),
 whose decisions of 2026-11-04 are the operator's). (a) Names: this spec adopts _hub_ and
 `--hub <NAME>`, and writes `ah session` as [CLI/session.md](CLI/session.md) does until the
-rename to `ah sessions` lands (FOBS-AREQ6, FOBS-AREQ16) _(recommended)_; the alternative
+rename to `ah sessions` lands (FOBS-REQ6, FOBS-REQ16) _(recommended)_; the alternative
 is to write every command here as `ah sessions` now, ahead of the CLI spec. (b)
 `executor.unreachable` and `executor.recovered` are derived from the hub's executor
-presence state (entering and leaving `degraded`, FOBS-AREQ11 and Executor-Enrollment.md § 6.7.1) for an enrolled executor and from the "last
-heard" and reverse stream of FOBS-AREQ10 for a direct daemon, with the threshold FOBS-AREQ11's missed-heartbeat count (3 missed heartbeats for `degraded`; a manager decision)
+presence state (entering and leaving `degraded`, FOBS-REQ11 and Executor-Enrollment.md § 6.7.1) for an enrolled executor and from the "last
+heard" and reverse stream of FOBS-REQ10 for a direct daemon, with the threshold FOBS-REQ11's missed-heartbeat count (3 missed heartbeats for `degraded`; a manager decision)
 and `source_timeout` only the monitor's figure where no presence threshold exists
 _(recommended: one notion of an executor being gone)_; the alternative is an
 independent silent-channel detector, which can disagree with `GET /api/v1/executors`. (c)
@@ -3178,13 +3179,13 @@ Session-Routing's "owed" sessions, and shows its state under `event_relay` (not 
 session is routed to)_. (d) Monitor events and FOBS key events (log lines) stay two
 things with no shared names _(recommended)_.
 
-**D17. What backs replay on the hub.** FMON-AREQ15 says the monitor keeps no store of
+**D17. What backs replay on the hub.** FMON-REQ15 says the monitor keeps no store of
 results. Replay across executors nevertheless needs the hub to hold the events its
 executors relayed. No spec read for this draft says how long a hub keeps per-session
 notification-queue events. (a) Assume the hub keeps a session's relayed events for as
 long as it keeps the session's record and recording, with no expiry setting of its own
 _(decided by the operator, 2026-11-05: it adds no knob and cannot outlive the history it copies)_; (b) give the
-hub log its own lifetime, which is then a retention setting that FMON-AREQ15 argued
+hub log its own lifetime, which is then a retention setting that FMON-REQ15 argued
 against; (c) keep no hub log and replay only from each origin, which makes `--since`
 depend on every executor being reachable. The operator did not name the spec that owns
 the hub's session-history lifetime, and this spec cannot; that remains a stated gap,
@@ -3731,12 +3732,12 @@ object is faked.
     default hub first, then by name), one `scope.narrowed` line naming the other two, a
     cursor of at most 103 characters, and exit status 0 (no failed attach); `--hub <NAME>`
     reads exactly that hub, including a hub outside the first three.
-44. **No multiplexer (FMON-AREQ7):** the detectors and the monitor run with `tmux` and
+44. **No multiplexer (FMON-REQ7):** the detectors and the monitor run with `tmux` and
     `screen` replaced on `PATH` by a shim that fails the test when executed; nothing
     invokes it, and the recognizers read the recorded PTY stream.
-45. **One vocabulary (FMON-AREQ9):** the help text and output of `ah agent notifications` and
+45. **One vocabulary (FMON-REQ9):** the help text and output of `ah agent notifications` and
     the help text of the selector flags on `ah session list` and `ah inbox list|watch`
-    use _executor_ and _hub_, take `--hub <NAME>` (the spelling of FOBS-AREQ16: until it
+    use _executor_ and _hub_, take `--hub <NAME>` (the spelling of FOBS-REQ16: until it
     lands the test asserts instead that the three commands spell the option alike, as
     `--server`, and `CLI/inbox.md` states the pending rename) and contain no _host_
     outside quoted physical-machine prose; the `host` field that `ah inbox list`
@@ -3748,11 +3749,11 @@ object is faked.
     from the one command-name constant, so changing it (`ah session` to `ah sessions`)
     changes the golden lines and no line hard-codes the group name; `CLI/inbox.md` states
     the pending `--hub` rename.
-46. **Combined and focused streams (FMON-AREQ13):** a combined monitor and three
+46. **Combined and focused streams (FMON-REQ13):** a combined monitor and three
     differently-focused monitors run on one scope; the union of the focused streams
     equals the combined stream, each carrying the control lines; `--focus` applies to
     the own-queue part and the fleet part alike.
-47. **No retention of its own (FMON-AREQ15):** the only monitoring state besides the
+47. **No retention of its own (FMON-REQ15):** the only monitoring state besides the
     in-memory shown-set and `eid` set is the hub's: the visibility-generation counters, the
     `visibility.flip` markers, `accepted_through` per queue, the attention per session and
     the outbox on each executor (all bounded as § Events states), and the index over
@@ -3806,7 +3807,7 @@ object is faked.
     monitor's `executor.*` events and `GET /api/v1/executors` agree on the executor's
     state at every step of the sequence. **Direct daemon:** a direct (non-enrolled)
     daemon whose reverse stream drops and whose last heard passes the threshold yields
-    `executor.unreachable`, and `executor.recovered` when the stream returns (FOBS-AREQ10,
+    `executor.unreachable`, and `executor.recovered` when the stream returns (FOBS-REQ10,
     which has no `offline` state for it); the `event_relay` key, not `relay`, carries the
     event outbox state in `ah sessions show --json`.
 
@@ -3823,14 +3824,14 @@ object is faked.
     once; a daemon whose `cur` key was lost prints `feed.gap` and the attach output and no
     `reconcile`.
 
-56. **Hub receives every event (FMON-AREQ11):** with a recording hub, every event and
+56. **Hub receives every event (FMON-REQ11):** with a recording hub, every event and
     attention upsert a daemon admits, including `info` kinds and `trust: external`
     summaries, reaches the hub (nothing is withheld by the executor), and the hub's
     visibility decision, not the executor, narrows what a reader gets.
 57. **`--hub <NAME>`:** `ah agent notifications --hub b` reads only hub b's feed with a
     cursor of one hub entry; an unknown name exits 1 naming the choices; the same
     option parses identically in `ah session list` and `ah inbox list|watch` (gated on
-    FOBS-AREQ16 like test 45: before it lands the test runs with `--server`).
+    FOBS-REQ16 like test 45: before it lands the test runs with `--server`).
 58. **Epoch authority:** a registrant restarted with the hub unreachable **continues its
     epoch** and its persisted counters and issues ids in that namespace (no `own epoch + 1`
     is taken offline); a routine re-registration by the current registrant presents its
@@ -3979,7 +3980,7 @@ and idle detectors, executor events, `complete` and daemon-verified `--answer`
 
 - [Agent-Notification-Channel.md](Agent-Notification-Channel.md) — queue, event shape, delivery policy.
 - [Notification-Routing.md](Notification-Routing.md) — the router the queue is a sink of.
-- [Manager-Agent.md](Manager-Agent.md) — FM-AREQ16, FM-AREQ23, Triggers.
+- [Manager-Agent.md](Manager-Agent.md) — FM-REQ16, FM-REQ23, Triggers.
 - [Inbox-Prioritization.md](Inbox-Prioritization.md), [CLI/inbox.md](CLI/inbox.md) — the inbox this reuses.
 - [Agent-Question-Automation.md](Agent-Question-Automation.md) — the answering timeline for an ended turn.
 - [CLI/session.md](CLI/session.md) — session commands and ids.

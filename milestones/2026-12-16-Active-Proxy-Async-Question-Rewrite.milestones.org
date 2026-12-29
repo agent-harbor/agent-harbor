@@ -7,13 +7,13 @@
   :current_milestone: AQR1
   :last_updated: 2026-12-16
   :next_steps: AQR1 and AQR2 completed 2026-12-16 (landed at a68fa0c1f7). Follow-ups, not built: `ah feedback create --from-tool` (the native target), the rewrite on the Responses WebSocket transport, and a real-agent run against `fleet-ask submit-from-tool` once R81 lands it.
-  :executive_summary: AP-AREQ1, an opt-in LLM-proxy option. It rewrites a blocking question tool call (AskUserQuestion, ask_question, request_user_input) into a shell call of the asynchronous question command, whose receipt (the question id and status pointers) becomes the tool result. On the agent's host the history keeps only a payload-file path (~20 tokens); elsewhere the JSON travels once in a single-quoted here-document. Neither lets model text reach the shell.
+  :executive_summary: AP-REQ1, an opt-in LLM-proxy option. It rewrites a blocking question tool call (AskUserQuestion, ask_question, request_user_input) into a shell call of the asynchronous question command, whose receipt (the question id and status pointers) becomes the tool result. On the agent's host the history keeps only a payload-file path (~20 tokens); elsewhere the JSON travels once in a single-quoted here-document. Neither lets model text reach the shell.
   :END:
 
 * Introduction
   :PROPERTIES:
   :initiative_goals: The codec engine for the Anthropic, OpenAI Chat, OpenAI Responses and Gemini wires; its configuration (file, environment, proxy flags); and wiring into the transparent-capture MITM over HTTP/1.1 and HTTP/2, proven end to end with a mock target command.
-  :related_specs: [[file:../specs/Active-Proxy.md][Active Proxy]] (AP-AREQ1, § "Asynchronous question rewrite"), [[file:../specs/Agent-Feedback.md][Agent Feedback § Asynchronous questions from the LLM proxy]], [[file:../specs/Proxy-Driven-Command-Routing.md][Proxy-Driven Command Routing]]
+  :related_specs: [[file:../specs/Active-Proxy.md][Active Proxy]] (AP-REQ1, § "Asynchronous question rewrite"), [[file:../specs/Agent-Feedback.md][Agent Feedback § Asynchronous questions from the LLM proxy]], [[file:../specs/Proxy-Driven-Command-Routing.md][Proxy-Driven Command Routing]]
   :END:
 
   Operator directive, 2026-12-16 15:52 EET, relayed by agy-cloud-mgr. The fleet
@@ -38,7 +38,7 @@
    :END:
 
 *** Deliverables
-    - [x] D1 AP-AREQ1 and § "Asynchronous question rewrite" in =specs/Active-Proxy.md=; the =ah feedback create --from-tool= contract in =specs/Agent-Feedback.md=.
+    - [x] D1 AP-REQ1 and § "Asynchronous question rewrite" in =specs/Active-Proxy.md=; the =ah feedback create --from-tool= contract in =specs/Agent-Feedback.md=.
     - [x] D2 =crates/llm-api-proxy/src/question_rewrite/mod.rs=: live tool catalog (Anthropic, Chat, Responses incl. namespaces, Gemini incl. the Code Assist envelope), shell-tool selection, schema-driven shell arguments (required fields filled only from the fixed table, =SafeToAutoRun= always =false=), the payload as a 0600 file (=--payload-file <path> --unlink=, the agent-host default) or a single-quoted here-document on stdin, and the ledger written before delivery.
     - [x] D3 =crates/llm-api-proxy/src/question_rewrite/stream.rs=: the complete-tool-call gate and re-encoder for Anthropic SSE, Chat SSE, Responses SSE (every repeated representation, sequence numbers kept), Gemini SSE, and every wire's JSON body. A call that does not complete, or a response over the hold limit, is released unchanged.
 

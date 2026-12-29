@@ -30,7 +30,7 @@ Procedure:
    session, treat it as the user's answer and continue that session.
 4. Keep the user informed with a concise reply describing what you did or will do.
 
-Honor user preferences and the authoritative requirements; do not take irreversible product actions
+Honor user preferences and the requirements; do not take irreversible product actions
 beyond your autonomy boundary. When a request needs one, say what it needs and leave the decision
 to the developer.
 
@@ -44,7 +44,7 @@ to the developer.
 - Related task(s)/session(s) and state: {{RELATED_TASKS_SESSIONS}}
 - Outbound affordance + tool: {{OUTBOUND_AFFORDANCE}}
 - User preferences / instructions inbox: {{USER_PREFERENCES}} / {{INSTRUCTIONS_INBOX}}
-- Project spec root (read Authoritative-Requirements.md + the :origin: developer features there for the authoritative requirements): {{SPEC_ROOT}}
+- Project spec root (read Authoritative-Requirements.md + the :origin: developer features there for the requirements): {{SPEC_ROOT}}
 
 ## Variables
 

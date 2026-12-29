@@ -40,7 +40,7 @@ professional developers with a slight bias towards power users". In practice:
   criterion ([Evaluation criteria](#evaluation-criteria), item 7).
 - **One calm background is a direction, not a rule.** The shell's sections
   share one background with very subtle 1 px section borders
-  ([TDP-AREQ23](../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-activity-feed-on-one-background)).
+  ([TDP-REQ23](../WebUI-Task-Details-Page.md#tdp-req23-the-central-column-is-a-cardless-activity-feed-on-one-background)).
   Tonal separation (a slightly different fill for an input, a selected row, a
   popup, the instruction card) is allowed wherever it makes an element or an
   affordance recognizable. Borders still never dominate the content.
@@ -54,7 +54,7 @@ The competitor screenshots that calibrate this target are indexed in
 
 The home page, the Manager conversation page and the task details page are
 **one shell** with one definition
-([WebUI-PRD.md → WHOME-AREQ7](../WebUI-PRD.md#whome-areq7-the-home-page-is-the-task-details-pages-shell-views-and-viewmodels-with-one-definition)):
+([WebUI-PRD.md → WHOME-REQ7](../WebUI-PRD.md#whome-req7-the-home-page-is-the-task-details-pages-shell-views-and-viewmodels-with-one-definition)):
 the same top bar, status bar, sidebars, resize handles and toggles. The
 dashboard (`/dashboard`) and the secondary pages (Settings, Portal, Auth,
 Arena, Leaderboard, Admin) use the app layout's `Navbar` and the same status
@@ -78,15 +78,15 @@ bar. Each part below has its own brief in [WebUI/](WebUI/README.md); the
 ### Top bar — brief: [WebUI/top-bar.md](WebUI/top-bar.md)
 
 One row shared by every page of the shell
-([TDP-AREQ18](../WebUI-Task-Details-Page.md#tdp-areq18-the-top-bar-is-one-decluttered-row-shared-by-every-page),
-[Header model](../WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9-18)),
+([TDP-REQ18](../WebUI-Task-Details-Page.md#tdp-req18-the-top-bar-is-one-decluttered-row-shared-by-every-page),
+[Header model](../WebUI-Task-Details-Page.md#header-model-shared-by-tdp-req2-5-6-8-9-18)),
 left to right: left sidebar toggle, hamburger menu, workspace switcher (the
-first breadcrumb, with its issue and AREQ counters), the title (the only
+first breadcrumb, with its issue and requirement counters), the title (the only
 element that shrinks; title first, TOP-63), pie (progress + activity; opens
 the progress popup), priority chevrons, active-agent icons, a separator, Share and Open in IDE, the search box with its completion
 dropdown, the right sidebar toggle. The session timeline is a thin activity
 strip on the viewport's top edge
-([TDP-AREQ7](../WebUI-Task-Details-Page.md#tdp-areq7-the-session-timeline-is-a-discreet-activity-strip-on-the-top-bar)).
+([TDP-REQ7](../WebUI-Task-Details-Page.md#tdp-req7-the-session-timeline-is-a-discreet-activity-strip-on-the-top-bar)).
 A Manager conversation and the new-conversation page show only the
 "every page" slots.
 
@@ -126,7 +126,7 @@ A Manager conversation and the new-conversation page show only the
 
 ### Three-column layout, resizable and maximizable
 
-([WHOME-AREQ3](../WebUI-PRD.md#whome-areq3-widening-a-sidebar-reflows-it-a-double-click-on-its-toggle-maximizes-it))
+([WHOME-REQ3](../WebUI-PRD.md#whome-req3-widening-a-sidebar-reflows-it-a-double-click-on-its-toggle-maximizes-it))
 
 - **WUI-SH-4** Left sidebar, centre, right sidebar, separated by 4 px resize
   handles that are invisible at rest (the section border only), show the
@@ -158,7 +158,7 @@ Decided (operator, 2026-11-24, verbatim, typo kept):
 > out.
 
 - **WUI-SH-10 The left sidebar is open by default on every page.** The
-  workspace tree (the left sidebar of WHOME-AREQ2) is the left column of
+  workspace tree (the left sidebar of WHOME-REQ2) is the left column of
   every page in the shell, not only of the home, conversation, task and
   workspace-index pages: settings, arena, leaderboard, marketplace,
   dashboard, org chart, analytics, traffic, plan, the portal and the admin
@@ -184,7 +184,7 @@ Decided (operator, 2026-11-24, verbatim, typo kept):
   and its right toggle disabled (TOP-66). Forms and confirmations (create an
   API key, invite a member, change the plan, revoke) stay modals. Today's
   side panels: task (files and changes), home and conversation (changes),
-  workspace index (the selected issue or AREQ), org chart (the role or
+  workspace index (the selected issue or requirement), org chart (the role or
   person inspector).
 - **WUI-SH-12 Narrow windows: one sidebar at a time, then full screen.**
   Decided (operator, 2026-11-24, verbatim, typo kept): "When the screen
@@ -229,14 +229,14 @@ Decided (operator, 2026-11-24, verbatim, typo kept):
 ### Left sidebar — brief: [WebUI/left-sidebar.md](WebUI/left-sidebar.md)
 
 The tree
-([WHOME-AREQ2](../WebUI-PRD.md#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-active-branches)):
+([WHOME-REQ2](../WebUI-PRD.md#whome-req2-the-left-sidebar-is-a-tree-conversations-then-active-branches)):
 New Conversation and the Manager conversations, then **Active Branches** (one
 row per branch: pie, title, sub-session count;
-[WHOME-AREQ8](../WebUI-PRD.md#whome-areq8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count)),
+[WHOME-REQ8](../WebUI-PRD.md#whome-req8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count)),
 their live sessions as an indented tree, then a collapsed History. A filter
 box at the top speaks the filter language and ends its placeholder with
 "Type ? for help"
-([WHOME-AREQ9](../WebUI-PRD.md#whome-areq9-the-sidebar-filter-box-speaks-the-filter-language-and-says-how-to-get-help)).
+([WHOME-REQ9](../WebUI-PRD.md#whome-req9-the-sidebar-filter-box-speaks-the-filter-language-and-says-how-to-get-help)).
 
 ### Central column — briefs: [WebUI/activity-feed.md](WebUI/activity-feed.md), [WebUI/feedback.md](WebUI/feedback.md), [WebUI/instruction-card.md](WebUI/instruction-card.md), [WebUI/center-views.md](WebUI/center-views.md)
 
@@ -245,11 +245,11 @@ box at the top speaks the filter language and ends its placeholder with
   `Questions 1–3 of N` paging; opening one expands its form (rich, agent-
   written HTML) downward as an overlay, the feed and card not moving; every
   attachment opens in a lightbox
-  ([TDP-AREQ22](../WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
+  ([TDP-REQ22](../WebUI-Task-Details-Page.md#tdp-req22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
 - **The cardless feed** (GUI view): the activity feed on the shell background, no card
   borders, unified command display for shell runs, hidden/coalesced events
   and a verbosity knob
-  ([TDP-AREQ23](../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-activity-feed-on-one-background),
+  ([TDP-REQ23](../WebUI-Task-Details-Page.md#tdp-req23-the-central-column-is-a-cardless-activity-feed-on-one-background),
   [Activity-Feed-Presentation.md](../Activity-Feed-Presentation.md)). The
   operator's 2026-11-21 direction applies: the model is **not a row of its
   own** but an avatar-like provider/model mark at the event's top-right (name
@@ -264,7 +264,7 @@ box at the top speaks the filter language and ends its placeholder with
   GUI / TUI / LLM switch at the left, the centred indicator chips
   (`[model | spend rate ◔]`, `[N halts prevented]`, `[N changes recorded · S]`)
   and the composer buttons before Go
-  ([TDP-AREQ24](../WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons)).
+  ([TDP-REQ24](../WebUI-Task-Details-Page.md#tdp-req24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons)).
   In TUI and LLM the card is only that row.
 
 ### Right sidebar — brief: [WebUI/right-sidebar.md](WebUI/right-sidebar.md)
@@ -273,12 +273,12 @@ The changes sidebar, managed by the system: five tabs — **Requirements,
 Specs, Implementation Details, Tests, Code** — in one row, a filter box below
 the tab bar whose top edge is level with the left sidebar's filter box,
 prose cards at a reading measure, the diff viewer in Code, range comments
-([Task-Details-Review-Sidebar.md → RS-AREQ19](../Task-Details-Review-Sidebar.md#rs-areq19-the-tab-bar-fits-one-row-and-the-filter-box-sits-below-it)).
+([Task-Details-Review-Sidebar.md → RS-REQ19](../Task-Details-Review-Sidebar.md#rs-req19-the-tab-bar-fits-one-row-and-the-filter-box-sits-below-it)).
 
 ### Status bar — brief: [WebUI/status-bar.md](WebUI/status-bar.md)
 
 - **WUI-SH-8** One 32 px row, never two
-  ([TDP-AREQ21](../WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)):
+  ([TDP-REQ21](../WebUI-Task-Details-Page.md#tdp-req21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)):
   left the bell with its count, `⌥] Next in inbox`, `⌘N New conversation`,
   `⌘? All shortcuts`; right-aligned the focused element's hints. Every hint is
   a button; every text in the bar is ≥ 12 px.
@@ -289,8 +289,8 @@ prose cards at a reading measure, the diff viewer in Code, range comments
   new-conversation page: tree on the left, an empty activity-feed column with the
   input focused (no model or repository named; a settings icon opens the
   Advanced Launch dialog), the changes sidebar on the right
-  ([WHOME-AREQ1](../WebUI-PRD.md#whome-areq1-the-app-opens-on-the-new-conversation-page-the-dashboard-is-a-page-of-its-own),
-  [WHOME-AREQ4](../WebUI-PRD.md#whome-areq4-the-input-names-no-model-or-repository-settings-open-the-advanced-launch-task-dialog)).
+  ([WHOME-REQ1](../WebUI-PRD.md#whome-req1-the-app-opens-on-the-new-conversation-page-the-dashboard-is-a-page-of-its-own),
+  [WHOME-REQ4](../WebUI-PRD.md#whome-req4-the-input-names-no-model-or-repository-settings-open-the-advanced-launch-task-dialog)).
   The first message turns it into the conversation's page.
 - **Task details** — brief: [WebUI/task-details.md](WebUI/task-details.md).
 - **Dashboard** — brief: [WebUI/dashboard.md](WebUI/dashboard.md). A page of
@@ -301,11 +301,11 @@ prose cards at a reading measure, the diff viewer in Code, range comments
   reached from **Show all** in the bell's list: every waiting item as a card
   in the workspace index's card list, in the server's order, the focused
   item in the right sidebar
-  ([WINBOX-AREQ1](../WebUI-PRD.md#winbox-areq1-show-all-in-the-bells-list-opens-the-inbox-page-every-item-as-a-long-list-of-cards-statusproposed)).
+  ([WINBOX-REQ1](../WebUI-PRD.md#winbox-req1-show-all-in-the-bells-list-opens-the-inbox-page-every-item-as-a-long-list-of-cards-statusproposed)).
 - **Popups and modals** — brief:
   [WebUI/modals-and-popups.md](WebUI/modals-and-popups.md). Every popup has
   the one shared look
-  ([WUI-AREQ2](../WebUI-PRD.md#wui-areq2-popups-stand-out-from-the-page)).
+  ([WUI-REQ2](../WebUI-PRD.md#wui-req2-popups-stand-out-from-the-page)).
 - **Secondary pages** — [WebUI/settings.md](WebUI/settings.md),
   [WebUI/auth.md](WebUI/auth.md),
   [WebUI/arena-leaderboard.md](WebUI/arena-leaderboard.md),
@@ -375,7 +375,7 @@ the actual surface the element sits on (the chrome surface
   segmented control's selected segment, a checkbox, a popup's edge against
   what it overlaps) and every focus
   indicator reach ≥ 3:1 against the adjacent colour. Section dividers between
-  regions are decorative and exempt — they stay subtle (TDP-AREQ23). Measured
+  regions are decorative and exempt — they stay subtle (TDP-REQ23). Measured
   today: dark `--border-popup` #34476d on the chrome surface 1.87:1 (popup
   fill vs chrome 1.08:1), dark `--border-interactive` 1.20:1, light
   `--border-popup` #b8c2d0 on white 1.80:1, light `--border-interactive`
@@ -430,7 +430,7 @@ the actual surface the element sits on (the chrome surface
   (fade + ≤ 4 px translate or 0.98→1 scale), ≤ 150 ms for sidebar maximize,
   ≤ 200 ms for colour/height changes. Nothing bounces. No infinite animation
   runs while the terminal is shown
-  ([TDP-AREQ15](../WebUI-Task-Details-Page.md#tdp-areq15-no-infinite-animation-runs-while-the-terminal-is-shown));
+  ([TDP-REQ15](../WebUI-Task-Details-Page.md#tdp-req15-no-infinite-animation-runs-while-the-terminal-is-shown));
   running pies rotate slowly (twice the 2026-11-18 period).
 - **WUI-HF-12 Reduced motion.** While motion is off (`data-motion="off"`:
   `ui.motion` is Off, or System on an OS that asks for reduced motion;
@@ -525,7 +525,7 @@ product; the same stories at 1280 dark with `--window-controls` `macos`,
 `windows`, `linux-right` and `linux-left` check WUI-SH-9.
 
 The `phone` group (also owned by this brief) is the installed app on a phone
-(WebUI-PRD.md WUI-PHONE-AREQ1): `pages-home--new-conversation-i-phone`,
+(WebUI-PRD.md WUI-PHONE-REQ1): `pages-home--new-conversation-i-phone`,
 `pages-taskdetails--default-i-phone`, `pages-notes--new-note-i-phone` and
 `pages-settings--notifications-i-phone` at `mobile` (390 × 844), and
 `pages-home--new-conversation-pixel`, `pages-taskdetails--default-pixel`,
@@ -535,7 +535,7 @@ The `phone` group (also owned by this brief) is the installed app on a phone
 with a simulated on-screen keyboard) at `phone360` (360 × 640), dark and
 light. Each story sets the shell's
 `--safe-area-inset-*` tokens to its phone's insets, because Storybook cannot
-create real ones. It checks WUI-PHONE-AREQ1: 44 px targets that do not
+create real ones. It checks WUI-PHONE-REQ1: 44 px targets that do not
 overlap, the bands padded once by the insets, and no sideways scroll.
 
 Exit (per group): rating ≥ 8/10, only minor or subjective notes left, every
@@ -583,7 +583,7 @@ lets a token change sweep the app.
   shell's one chrome/column background), `surface-card`, `surface-overlay`,
   `surface-hover`, `surface-elevated` (raised elements), `surface-inset`
   (recessed areas, code blocks), `surface-input` (filter boxes and the
-  search box, WHOME-AREQ9), `surface-popup` (every popup, with
+  search box, WHOME-REQ9), `surface-popup` (every popup, with
   `--border-popup` and `--shadow-popup` through `.popup-surface`)
 - `--text-*` — text: `text-primary`, `text-secondary`, `text-muted`,
   `text-ghost` (decorative only after WUI-HF-4), `text-heading`,
@@ -611,7 +611,7 @@ frequently has issues. I'd love to have it accessible while I'm away and the
 UIs definitely need to improve their support for working well on small
 screens."_
 
-### MOBILE-AREQ1: Responsive single-column shell at phone widths (`<= 768px`) `[status:proposed]`
+### MOBILE-REQ1: Responsive single-column shell at phone widths (`<= 768px`) `[status:proposed]`
 
 - **Outcome:** At viewport widths `<= 768px` (covering 390×844 and 375×812
   phones in portrait), the WebUI shell collapses to a single-column layout
@@ -625,7 +625,7 @@ screens."_
   `document.documentElement.scrollWidth <= window.innerWidth`, closed
   sidebars on initial load, overlay open/close, and auto-close on navigation.
 
-### MOBILE-AREQ2: Touch-safe controls and non-zooming inputs on phones `[status:proposed]`
+### MOBILE-REQ2: Touch-safe controls and non-zooming inputs on phones `[status:proposed]`
 
 - **Outcome:** At phone viewports (`<= 768px`), every primary interactive
   control (navigation toggles, tab switches, inbox actions, submit/send
@@ -640,7 +640,7 @@ screens."_
   390×844 verify `>= 44px` interactive hit targets and `>= 16px` composer
   font sizes without altering `>= 1280px` desktop layout.
 
-### MOBILE-AREQ3: Top bar, inbox, session feed, and feedback frames stay usable on small screens `[status:proposed]`
+### MOBILE-REQ3: Top bar, inbox, session feed, and feedback frames stay usable on small screens `[status:proposed]`
 
 - **Outcome:** On phone viewports (`<= 768px`), the top bar wraps or moves
   secondary metadata into an overflow/drawer control without clipping the
@@ -655,7 +655,7 @@ screens."_
   submission at 390×844 and 375×812, plus a `1280×800` negative control
   confirming desktop layout is unchanged.
 
-### MOBILE-AREQ4: Mobile layout regression coverage `[status:proposed]`
+### MOBILE-REQ4: Mobile layout regression coverage `[status:proposed]`
 
 - **Outcome:** Phone-viewport regressions at 390×844 and 375×812 (both Neon
   Cyan and Figma Clean themes) run in the WebUI test suite, failing if any

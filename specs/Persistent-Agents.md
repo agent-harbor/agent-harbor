@@ -42,7 +42,7 @@ its persisted records. Its base context learns of changes to them through delta
 notifications, each input is answered by a fork of that base, and at the reset
 threshold the base is rebuilt from the records, never compacted. The Manager's
 three file groups (Workspace Index, Manager Behavior Files, Manager Journal) are
-one such configuration (`FM-AREQ22`..`FM-AREQ25`).
+one such configuration (`FM-REQ22`..`FM-REQ25`).
 
 An accumulating agent's knowledge exists only in its context, so losing context
 loses knowledge. A materialized agent's knowledge is a file, so its session can be
@@ -55,12 +55,12 @@ A persistent agent is addressed by its **handle**, written short, rather than by
 its session ID: `@coordinator`, `@spec-index`. The handle is the session's name,
 unique among the live sessions of its scope
 ([Session-Handles.md](Session-Handles.md)). The part declares it, and it resolves
-wherever `ah session` accepts a `SESSION_ID` (SH-AREQ7). An earlier draft called
+wherever `ah session` accepts a `SESSION_ID` (SH-REQ7). An earlier draft called
 this an alias; the `agent-upgrades` manager's 2026-11-06 decision D1 under R32
 made the alias and the handle one concept ("--name replaces the planned --alias,
 including Persistent-Agents.md"). When the server replaces the session behind a
 handle (a materialized rebuild, or a reset), it moves the handle to the
-replacement atomically (SH-AREQ5), so callers never track session IDs. Every move
+replacement atomically (SH-REQ5), so callers never track session IDs. Every move
 is recorded.
 The part also declares a one-line **description** ("Workspace overview and
 interventions", "Which specs matter for a task"), shown by `ah session list`
@@ -117,7 +117,7 @@ prompt cache is read rather than rewritten. Per agent, in order of preference:
    without restoring a filesystem snapshot. It covers agents that keep one
    native session file per session ID — Claude Code, Gemini CLI and Qwen Code.
 3. ☐ **A fork in TUI mode**
-   ([Manager Agent, FM-AREQ33](Manager-Agent.md#fm-areq33-manager-forks-can-run-in-an-agents-terminal-ui)).
+   ([Manager Agent, FM-REQ33](Manager-Agent.md#fm-req33-manager-forks-can-run-in-an-agents-terminal-ui)).
    Where the parent runs in its terminal UI, the fork runs in one too, so that
    the multiplexer shows the TUI behind each fork. It is a new TUI process
    started on the forked session, through the agent's own fork entry point: Claude

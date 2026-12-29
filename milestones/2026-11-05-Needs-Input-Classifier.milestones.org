@@ -14,7 +14,7 @@
   :related_specs: [[file:../specs/Session-Activity-States.md][Session-Activity-States.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/Inbox-Prioritization.md][Inbox-Prioritization.md]], [[file:../specs/Live-Upgrades.md][Live-Upgrades.md]], [[file:../specs/Scenario-Format.md][Scenario-Format.md]]
   :END:
 
-  The requirements are NI-AREQ1 and NI-AREQ2 in WebUI-PRD.md (operator
+  The requirements are NI-REQ1 and NI-REQ2 in WebUI-PRD.md (operator
   request R15, 2026-11-05). Today the recorder emits =SessionAwaitingInput=
   on every Claude Code =Stop= hook (crates/ah-tui/src/record.rs, the hook
   task), and the REST server folds it into =awaiting_input= and the inbox
@@ -42,16 +42,16 @@
    :END:
 
 *** Deliverables
-    - [X] NI-AREQ1 and NI-AREQ2 in WebUI-PRD.md § Needs Input: Authoritative Requirements.
+    - [X] NI-REQ1 and NI-REQ2 in WebUI-PRD.md § Needs Input: Requirements.
     - [X] Session-Activity-States.md: the states, the per-agent signals, the Claude Code task ledger (T1 to T8), the wire, the scenario list, the evidence and NI-OD1 to NI-OD4.
     - [X] Inbox-Prioritization.md § How the server serves it and Live-Upgrades.md § Safe checkpoint point to the state; Scenario-Format.md gains § Session-state scenarios.
     - [ ] NI-OD1 to NI-OD4 decided by the operator.
 
 *** Spec Changes
     - spec: specs/WebUI-PRD.md
-      sections: Needs Input: Authoritative Requirements
+      sections: Needs Input: Requirements
       summary: A session whose sub-agents or background work run does not need input; scenario files prove the classification at every step.
-      approval: pending (operator request R15; the question clause of NI-AREQ1 is a reading, NI-OD4)
+      approval: pending (operator request R15; the question clause of NI-REQ1 is a reading, NI-OD4)
     - spec: specs/Session-Activity-States.md
       sections: all
       summary: New. One activity state per session, computed by the recorder; needs input and the safe checkpoint are two predicates over it.
@@ -905,7 +905,7 @@
     Decision 3 had stayed on =wip/ni-m8-d3= since 2026-11-14 (its =agents= push never happened). Rebased onto =agents= at f56f7d043. The one conflict was in =run_watch_loop= (recorder_ingest.rs), where =agents= had added discovery's =unsettled= flag (e189868bb, wake discovery on changes) to the same two rule 3 verdict sites and the fork exclusion to the pin site: both kept; =unsettled= is computed from the reason's =followed()=, as it was from the old =follow=, and a fork's main transcript is logged on start as before.
     Evidence on the rebased tree: ah-agents and ah-tui NI-M8, answer 1, /clear and late-root tests 15/15; ah-cli =runner_prepare_upgrade_lu_m6= NI-M8 tests 4/4 (both recorders' attribution tests and the sub-agent counts); clippy =-D warnings= on ah-agents, ah-tui and ah-cli, all targets.
 
-** NI-M9: An expired login waits on the operator and goes to credential rotation (NI-AREQ3)
+** NI-M9: An expired login waits on the operator and goes to credential rotation (NI-REQ3)
    :PROPERTIES:
    :status: completed
    :depends_on: NI-M8
@@ -921,7 +921,7 @@
 
 *** Spec Changes
     - spec: specs/WebUI-PRD.md
-      sections: Needs Input: Authoritative Requirements (NI-AREQ3)
+      sections: Needs Input: Requirements (NI-REQ3)
       summary: A session whose agent's login expired waits on the operator, and its wait goes to credential rotation.
       commits: eefcdbea34 410f044cf7
       approval: approved 2026-12-10 by ZK (relayed by fm-mgr)
@@ -1002,17 +1002,17 @@
       commits: b770753b0e
       approval: approved 2026-12-18 by ZK (feedback q-20261218T191348-453867)
     - spec: specs/Agent-Anti-Halting.md
-      sections: AAH-AREQ6; Edit Drought Detector
+      sections: AAH-REQ6; Edit Drought Detector
       summary: No edit for [anti_halting.edit_drought] after (default 15m) wakes the session's Manager as a stalled task; it runs on the hub and is never an inbox item.
       commits: b770753b0e
       approval: approved 2026-12-18 by ZK (feedback q-20261218T191348-453867)
     - spec: specs/Manager-Agent.md
-      sections: FM-AREQ56; Triggers
+      sections: FM-REQ56; Triggers
       summary: A Manager sets quiet_until, edit_drought off and expect_input_by on a session (REST and ah session expect, on the card, cleared at session end); an edit drought and a passed expect_input_by wake it.
       commits: b770753b0e
       approval: approved 2026-12-18 by ZK (feedback q-20261218T191348-453867)
     - spec: specs/Session-Activity-States.md
-      sections: NI-OD2; Agent-Anti-Halting.md Edit Drought Detector; Manager-Agent.md FM-AREQ56, Triggers; Workspace-Feed.md What the feed carries
+      sections: NI-OD2; Agent-Anti-Halting.md Edit Drought Detector; Manager-Agent.md FM-REQ56, Triggers; Workspace-Feed.md What the feed carries
       summary: An optional Claude Haiku 5.5 pre-filter in front of the Manager's event fork drops a working attention signal; a session without a Manager raises its edit drought and attention signals in the operator's inbox; the threshold stays 15m; both wakes are workspace feed events delivered as fork triggers.
       commits: fe3e446a57 and the commit that records these decisions
       approval: approved 2026-12-19 by ZK (NI wake delivery; NI-OD2 attention pre-filter, signals of a session without a Manager, 15-minute drought)

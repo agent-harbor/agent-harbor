@@ -5111,7 +5111,7 @@ fn sandbox_parent_env_is_allowed(key: &str) -> bool {
         // `${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-target/<id>`, inside the
         // cache root `XDG_CACHE_HOME` already admits. See
         // specs/FS-Snapshots/FS-Snapshots-Overview.md § "Build-Cache Warmth in
-        // Isolated Branches" (FSS-AREQ-WARM5).
+        // Isolated Branches" (FSS-REQ-WARM5).
         || key == "CARGO_TARGET_DIR"
         || key.starts_with("LC_")
         || key.starts_with("AH_CMDTRACE_")

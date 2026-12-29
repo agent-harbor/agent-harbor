@@ -10,8 +10,8 @@ last_updated: 2026-12-28
 
 > ✓ Settled in design review on 2026-12-27, with "measure first"; the
 > principles are the operator's statements of 2026-12-16
-> ([SAC-AREQ7](README.md#sac-areq7-agent-harbor-supplies-through-its-proxy-only-what-the-agent-does-not-read-and-cannot-be-configured-to-read)
-> to [SAC-AREQ10](README.md#sac-areq10-the-proxy-intervenes-only-in-llm-responses-and-delivers-files-as-read-tool-calls));
+> ([SAC-REQ7](README.md#sac-req7-agent-harbor-supplies-through-its-proxy-only-what-the-agent-does-not-read-and-cannot-be-configured-to-read)
+> to [SAC-REQ10](README.md#sac-req10-the-proxy-intervenes-only-in-llm-responses-and-delivers-files-as-read-tool-calls));
 > Antigravity CLI's experiment-flag edit implemented (SAC-M16 phase 2b); the
 > read injection not implemented yet: the workspace's `AGENTS.md` at session
 > start on Anthropic Messages, Chat Completions and OpenAI Responses (and
@@ -36,7 +36,7 @@ never pastes a file's content into a response. A file reaches the model as
 the agent's own tool result of a **read tool call** the proxy injected,
 naming the file's real absolute path, so the path is part of the agent's
 context and the model knows which file to edit if it decides to
-(SAC-AREQ10).
+(SAC-REQ10).
 
 This page states the principles. The per-agent and per-protocol data they
 apply to (read-tool names, conversation identifiers, wire events, stop
@@ -45,7 +45,7 @@ facet's records and the proxy's writers, each measured per agent version.
 
 ## Where proxy delivery ranks
 
-Serves: SAC-AREQ7.
+Serves: SAC-REQ7.
 
 For each value, the chain of
 [Instructions-and-Rules.md § `agents-md`](Instructions-and-Rules.md#agents-md)
@@ -124,7 +124,7 @@ fold:
 
 ## The read injection
 
-Serves: SAC-AREQ9, SAC-AREQ10.
+Serves: SAC-REQ9, SAC-REQ10.
 
 ### Triggers
 
@@ -528,7 +528,7 @@ the test. The harness checks the capture:
 
 ## Antigravity CLI's experiment flag
 
-Serves: SAC-AREQ8 (on 2026-12-16 the operator chose "Approve the proxy
+Serves: SAC-REQ8 (on 2026-12-16 the operator chose "Approve the proxy
 flag", in a question that named Google's terms); settled in design review
 on 2026-12-27; implemented by SAC-M16 phase 2b (`edit_answer` and
 `AgentConfigDelivery` in `crates/llm-api-proxy/src/agent_config_delivery.rs`,
@@ -541,7 +541,7 @@ Antigravity CLI loads its rules and instruction files only when its
 whose doc comment names the files it gates and the agent version it was
 measured on. The stand-in's answer is
 [Scenario-Format.md § Antigravity CLI's experiment flags](../Scenario-Format.md#antigravity-clis-experiment-flags).
-The edit is a response edit, within SAC-AREQ10.
+The edit is a response edit, within SAC-REQ10.
 
 - **When.** The proxy turns the flag on in the `listExperiments` answer it
   relays to agy when the launch delivers something agy reads only under it:

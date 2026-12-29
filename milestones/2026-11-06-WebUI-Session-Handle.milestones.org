@@ -14,7 +14,7 @@
   :END:
 
   Operator decision of 2026-11-06 (ledger row R32). The requirement is
-  WSID-AREQ1 in specs/WebUI-PRD.md. The handle is defined by
+  WSID-REQ1 in specs/WebUI-PRD.md. The handle is defined by
   hub-session-identity and resolved in the terminal by webui-term-links; the
   WebUI only shows what the server sends.
 
@@ -27,7 +27,7 @@
    :END:
 
 *** Deliverables
-    - [x] WSID-AREQ1 with design and observable checks in specs/WebUI-PRD.md
+    - [x] WSID-REQ1 with design and observable checks in specs/WebUI-PRD.md
     - [ ] The handle field of the session record confirmed by hub-session-identity
 
 *** Verification
@@ -49,7 +49,7 @@
     - [ ] Handle chip with copy button in the task details header, stories first
     - [ ] Handle line on the sidebar rows and the dashboard cards
     - [ ] The sidebar search matches the handle
-    - [x] A session holding a handle is titled by it (operator, 2026-11-30, amending WSID-AREQ1): the sidebar row by the name part, never truncated, with the host and old title in its tooltip; the session cards, the task page header and the inbox item by the full host:name; a session without one keeps today's title
+    - [x] A session holding a handle is titled by it (operator, 2026-11-30, amending WSID-REQ1): the sidebar row by the name part, never truncated, with the host and old title in its tooltip; the session cards, the task page header and the inbox item by the full host:name; a session without one keeps today's title
 
 *** Verification
     - test_name: wsid_areq1_displayed_handle_equals_the_tmux_slug

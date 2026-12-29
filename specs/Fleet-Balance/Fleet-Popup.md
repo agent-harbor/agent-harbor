@@ -9,8 +9,8 @@ last_updated: 2026-11-26
 # Fleet Popup
 
 > **Status:** Approved by the operator, 2026-11-18, as written and not staged. Proposed 2026-11-09. Serves
-> [FBAL-AREQ2](Fleet-Balance.md#fbal-areq2-the-tray-icon-opens-a-fleet-popup) and
-> [FBAL-AREQ1](Fleet-Balance.md#fbal-areq1-the-balance-of-inference-compute-and-backlog-is-measured-and-shown).
+> [FBAL-REQ2](Fleet-Balance.md#fbal-req2-the-tray-icon-opens-a-fleet-popup) and
+> [FBAL-REQ1](Fleet-Balance.md#fbal-req1-the-balance-of-inference-compute-and-backlog-is-measured-and-shown).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite.
 >
 > ☐ **Amended (proposed 2026-11-24; operator answers of 2026-11-25 recorded in [Operator-Capacity.md](Operator-Capacity.md); dialog under redesign).** This popup
@@ -169,7 +169,7 @@ differ, Fleet-Summary.md's content and this document's presentation hold.
   neutral surfaces, one accent, amber for warnings and red for errors, macOS
   translucency, system light and dark themes, no nested cards.
 - Money follows
-  [WUI-AREQ1](../WebUI-PRD.md#wui-areq1) (amended 2026-11-25): what the
+  [WUI-REQ1](../WebUI-PRD.md#wui-req1) (amended 2026-11-25): what the
   subscriptions saved against API rates, the subscription spend where there is
   room, and API-rate equivalents labelled as such, in the Token burn details
   ([Fleet-Summary.md → The tree of details](Fleet-Summary.md#the-tree-of-details)).
@@ -235,7 +235,7 @@ remedies phrased as outcomes and the four capacity rows of the amended
 layout ([Fleet-Summary.md → Tray presentation](Fleet-Summary.md#tray-presentation));
 the headline, bars and square below are superseded and kept as the approved
 record.
-_Amended 2026-11-25_ ([FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):
+_Amended 2026-11-25_ ([FBAL-REQ16](Fleet-Balance.md#fbal-req16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):
 the section reads in three states, `normal`, `remedies-left` (the bottleneck
 sentence, then "What's left before the practical limit" without
 `backlog.unblock`, the first highlighted) and `near-practical-limit` (the
@@ -260,7 +260,7 @@ its own "Going to waste" line under them, in every state
   chart because lengths on a common axis can be compared at a glance, and the
   slack reads directly as the part past the rule.
   _Amended 2026-11-24 (proposed; operator answers of 2026-11-25 recorded in Operator-Capacity.md;
-  [FBAL-AREQ12](Fleet-Balance.md#fbal-areq12-operator-capacity-is-the-fourth-capacity)):_
+  [FBAL-REQ12](Fleet-Balance.md#fbal-req12-operator-capacity-is-the-fourth-capacity)):_
   the bars are replaced by the **balance square** of the four capacities
   (inference, compute, backlog and operator) at 96 px, with four factor rows
   beside it: name, sustainable sessions, "limiting" on the binding ones.

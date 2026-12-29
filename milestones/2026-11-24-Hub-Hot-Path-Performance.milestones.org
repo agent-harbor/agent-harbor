@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: HHP-M1 (hub-perf-obs), HHP-M2 (hub-perf-quick) and HHP-M4 (hub-perf-fanout, the ActiveSession interface first) are running since 2026-11-24. The lead builds the harness and measures the baseline at aab7e28ff0 (the tip before any HHP-M2 fix), so nothing waits for it. When HHP-M4's interface lands, the lead tells agent-upgrades, who launches hub-perf-roster (HHP-M3) and hub-perf-ingest (HHP-M5). HHP-M6 follows HHP-M4 and HHP-M5 on hub-perf-fanout. HHP-M0 is decided (targets approved; SQLite stays FULL until batching is measured); HPA-AREQ3 (the harness and its CI gate) awaits the operator's approval.
+  :next_steps: HHP-M1 (hub-perf-obs), HHP-M2 (hub-perf-quick) and HHP-M4 (hub-perf-fanout, the ActiveSession interface first) are running since 2026-11-24. The lead builds the harness and measures the baseline at aab7e28ff0 (the tip before any HHP-M2 fix), so nothing waits for it. When HHP-M4's interface lands, the lead tells agent-upgrades, who launches hub-perf-roster (HHP-M3) and hub-perf-ingest (HHP-M5). HHP-M6 follows HHP-M4 and HHP-M5 on hub-perf-fanout. HHP-M0 is decided (targets approved; SQLite stays FULL until batching is measured); HPA-REQ3 (the harness and its CI gate) awaits the operator's approval.
   :last_updated: 2026-11-24
   :current_milestone: HHP-M2
   :executive_summary: The hub on macbook-2012 spends 3.3 of its 4 cores and reads about 1,400 bytes per byte it ingests, to serve 37 KB/s of appends. Its common requests rebuild whole session histories: every session-list row, every watch card every 2 s, every authorization of a session request, every SSE (re)connect. They also walk the process table on async workers, and run full-history SQL over 40 GB SQLCipher databases through a 10-connection pool that requests wait seconds for (p50 3.0 s). The plan replaces this with a chat-server architecture: an in-memory topic per active session, per-topic fan-out serialized once, a ring buffer plus indexed log for late joiners, group-committed writes, push instead of poll, and timing on every request and job.
@@ -10,11 +10,11 @@
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Implement HPA-AREQ1 (approved 2026-11-24): the hub's hot paths (ingest, load, follow, list, the inbox and session-list polls, daemon streams) work from in-memory state for active sessions, with chat-server performance; measure them against HPA-AREQ2's targets with HPA-AREQ3's harness.
+  :initiative_goals: Implement HPA-REQ1 (approved 2026-11-24): the hub's hot paths (ingest, load, follow, list, the inbox and session-list polls, daemon streams) work from in-memory state for active sessions, with chat-server performance; measure them against HPA-REQ2's targets with HPA-REQ3's harness.
   :related_specs: [[file:../specs/REST-Service/API.md::#### Hot-path performance architecture][REST-Service/API.md § Hot-path performance architecture]], [[file:../specs/Fleet-Session-Archive.md][Fleet-Session-Archive.md]], [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]], [[file:../specs/Session-Lifecycle.md][Session-Lifecycle.md]], [[file:../specs/Fleet-Observability.md][Fleet-Observability.md]], [[file:../specs/CLI/server.md][CLI/server.md]]
   :END:
 
-  Operator requirement (2026-11-24), verbatim, recorded as HPA-AREQ1 in
+  Operator requirement (2026-11-24), verbatim, recorded as HPA-REQ1 in
   =specs/REST-Service/API.md= § "Hot-path performance architecture": "I've
   tried to interact with the hub as currently deployed on macbook-2012 and
   it feels very sluggish. [...] the hub is just a glorified chat server IMO.
@@ -287,13 +287,13 @@
    :END:
 
 *** Deliverables
-    - [X] HPA-AREQ2's targets approved by the operator as proposed (2026-11-24, relayed by agent-upgrades); marked =[status:approved]= in the spec.
-    - [ ] HPA-AREQ3 (the harness and its CI gate): approval pending.
+    - [X] HPA-REQ2's targets approved by the operator as proposed (2026-11-24, relayed by agent-upgrades); marked =[status:approved]= in the spec.
+    - [ ] HPA-REQ3 (the harness and its CI gate): approval pending.
     - [X] Durability: the hub's SQLite keeps =synchronous=FULL=. The operator's words (2026-11-24): "Let's try batching first and reassess". HHP-M5's group commit and batching must reach the append targets under =FULL=. =NORMAL= is reconsidered only with measurements after batching.
 
 *** Verification
     - test_name: hpa_areq2_marked_approved_in_the_spec
-      description: specs/REST-Service/API.md carries HPA-AREQ2 as [status:approved] with the operator's approval date, and the synchronous=FULL decision in the operator's words.
+      description: specs/REST-Service/API.md carries HPA-REQ2 as [status:approved] with the operator's approval date, and the synchronous=FULL decision in the operator's words.
       status: passed
 
 ** HHP-M1: Every request and job is timed, and the harness measures the targets
@@ -305,13 +305,13 @@
 
 *** Deliverables
     - [X] Export (observability-mgr, 2026-11-24): Prometheus pull, not OTel. =GET /metrics= in Prometheus text format on its own listener, =--metrics-listen=, default off (the NixOS module binds it to loopback; infra opens it to the Prometheus host). Names exactly as metacraft-pm =infrastructure/fleet-observability.md= §4.7 and infra =docs/Hub-Profiling-Agent-Harbor-Handoff.md= give them, so the gated scrape job, the recording rule =fleet:ah_hub_db_pool:occupancy= and the dashboards work unedited: =ah_hub_http_requests_total{method,route,status_class}=, =ah_hub_http_request_duration_seconds{method,route}= (5 ms .. 60 s), =ah_hub_http_requests_in_flight{route}= (an SSE stream counts when it ends and is in flight while open), =ah_hub_db_pool_connections{pool,state}=, =ah_hub_db_pool_max_connections{pool}=, =ah_hub_db_pool_acquire_duration_seconds{pool,workload}=, =ah_hub_db_pool_acquire_timeouts_total{pool,workload}=, =ah_hub_db_budget_in_flight{workload}= / =ah_hub_db_budget_limit{workload}=, =ah_hub_db_admission_shed_total{class}=. =route= is the matched template, never a raw path or a session id; base units; counters end in =_total=. Landed in agents 9f8f05e3c2 (hub-perf-obs d2e71681a7). Deviations sent to observability-mgr: =stalls_total= has =detector=tick|poll=; =acquire_timeouts_total= is =pool=unknown=; =db_budget_*= absent; extra =runtime_*= and =build_info=; 1 ms and 2.5 ms buckets.
-    - [X] Requests: one structured line per request slower than its route's HPA-AREQ2 target (default 250 ms) at INFO on stdout/stderr, so it reaches the journal and Loki (not only =acp-access-point.log=, which nothing ships): route template, method, status, duration, pool-wait share, request id. Landed in 9f8f05e3c2.
+    - [X] Requests: one structured line per request slower than its route's HPA-REQ2 target (default 250 ms) at INFO on stdout/stderr, so it reaches the journal and Loki (not only =acp-access-point.log=, which nothing ships): route template, method, status, duration, pool-wait share, request id. Landed in 9f8f05e3c2.
     - [X] Jobs: every periodic and background job (summary folds, session index, cache warmth, evaluation scheduler, GC, migrations, checkpoints) logs its name and duration when slower than 1 s, and exports =ah_hub_job_duration_seconds{job,outcome}= (=job= a fixed enum). Landed: summary_fold, evaluation_scheduler, cache_warmth, session_index in 9f8f05e3c2; gc, migration, reconciler in 2c4262e09b.
     - [X] Runtime: named threads, =max_blocking_threads= capped; a watchdog task ticking every 100 ms logs at WARN when a tick is more than 100 ms late (a blocked worker) and exports =ah_hub_runtime_watchdog_lateness_seconds= (1 ms .. 30 s) and =ah_hub_runtime_stalls_total{threshold}= (="100ms"=, ="1s"=); =tokio-metrics= worker busy ratio and blocking-pool queue depth exported. Landed in 9f8f05e3c2 (=max_blocking_threads= 256, =AH_MAX_BLOCKING_THREADS=; per-poll blocked-worker WARNs as well as the tick).
     - [ ] SQLite: =ah_hub_db_commit_duration_seconds{pool}=, =ah_hub_db_checkpoint_duration_seconds{pool,mode}=; =HISTORY_LOADS= and =PROCESS_TABLE_READS= exported as =ah_hub_history_loads_total{source}=, =ah_hub_history_load_events_total=, =ah_hub_process_walks_total= and =ah_hub_process_walk_duration_seconds=. Counters and the recording API landed in 9f8f05e3c2; the commit and checkpoint call sites come with HHP-M5.
-    - [ ] Handoff: when the build that exports =/metrics= is pinned on macbook-2012, its pin goes to observability-mgr. It enables the gated scrape job and its day-one alerts (OBS-AREQ7 noise budget): PAGE on the DB-pool deadlock signature and on runtime stalls over 1 s for 5 min. DIGEST on watchdog lateness p99 over 100 ms for 15 min, and on a route's p99 over its target for 15 min at ≥ 0.1 req/s. Pool wait over 1 s starts as a dashboard and rule only, until HHP brings its p99 under about 2 s. A missing scrape for 10 min warns.
+    - [ ] Handoff: when the build that exports =/metrics= is pinned on macbook-2012, its pin goes to observability-mgr. It enables the gated scrape job and its day-one alerts (OBS-REQ7 noise budget): PAGE on the DB-pool deadlock signature and on runtime stalls over 1 s for 5 min. DIGEST on watchdog lateness p99 over 100 ms for 15 min, and on a route's p99 over its target for 15 min at ≥ 0.1 req/s. Pool wait over 1 s starts as a dashboard and rule only, until HHP brings its p99 under about 2 s. A missing scrape for 10 min warns.
     - [X] "Server listening" and the log file's path printed through tracing as well as stdout; the log path stated in =specs/CLI/server.md= § =ah server start=. Landed in 9f8f05e3c2.
-    - [ ] Harness (lead): =crates/ah-hub-loadgen= and =bench/hub-hot-paths/= per HPA-AREQ3: seeds a hub, replays the reference workload (appends, SSE followers, late joiners, watch cards, the sidebar, =SessionContext=, inbox and TUI polls), reports p50/p99/p99.9 per target, and samples the hub's CPU, read bytes, RSS and the watchdog's lateness.
+    - [ ] Harness (lead): =crates/ah-hub-loadgen= and =bench/hub-hot-paths/= per HPA-REQ3: seeds a hub, replays the reference workload (appends, SSE followers, late joiners, watch cards, the sidebar, =SessionContext=, inbox and TUI polls), reports p50/p99/p99.9 per target, and samples the hub's CPU, read bytes, RSS and the watchdog's lateness.
     - [X] Baseline (lead): the harness run on =agents= at the tip before HHP-M2, recorded in this file.
 
       Measured 2026-11-25 08:20–08:27 local on xps-nixos (12 cores, load
@@ -348,7 +348,7 @@
       missed by one to three orders of magnitude, as in production on
       2026-11-24 (3.3 cores, about 1,400 bytes read per byte ingested).
       JSON report: xps-nixos:/var/tmp/hub-perf-baseline/report-20261125T062022Z.json.
-    - [ ] CI: a scaled-down harness run (factor 0.05) in CI, failing on a regression of more than 25 % against the CI host's stored baseline. Owner: hub-perf-obs (branch hub-perf-obs-ci-wip). =bench/hub-hot-paths/ci_gate.py= takes the median p99 of 3 repeats, gates paths with ≥ 50 samples, and fails on > 25 % and > 2 ms over the runner host's baseline, or on an error rate > 1 %. It lands report-only (=HUB_PERF_GATE= unset) and blocks once HPA-AREQ3 is approved (=HUB_PERF_GATE=enforce=). Decided 2026-11-25:
+    - [ ] CI: a scaled-down harness run (factor 0.05) in CI, failing on a regression of more than 25 % against the CI host's stored baseline. Owner: hub-perf-obs (branch hub-perf-obs-ci-wip). =bench/hub-hot-paths/ci_gate.py= takes the median p99 of 3 repeats, gates paths with ≥ 50 samples, and fails on > 25 % and > 2 ms over the runner host's baseline, or on an error rate > 1 %. It lands report-only (=HUB_PERF_GATE= unset) and blocks once HPA-REQ3 is approved (=HUB_PERF_GATE=enforce=). Decided 2026-11-25:
       - Errors over 1 % on a gated path keep any baseline from being stored; they mean a broken harness or setup.
       - Incomplete requests are stored with the first baseline, because on today's hub they are what is being tracked. A rise in a path's incomplete count fails the gate, the same as a p99 regression.
       - The baseline is lowered after a fix only by =workflow_dispatch= =update_baseline=, never automatically.
@@ -362,7 +362,7 @@
       description: A test handler that blocks a worker for 300 ms makes the watchdog log one WARN with the lateness, and the exported lateness metric records it.
       status: pending
     - test_name: harness_reports_every_target
-      description: ah-hub-loadgen at factor 0.01 against a local hub completes and its JSON report has p50/p99/p99.9 for every HPA-AREQ2 target and the whole-hub samples.
+      description: ah-hub-loadgen at factor 0.01 against a local hub completes and its JSON report has p50/p99/p99.9 for every HPA-REQ2 target and the whole-hub samples.
       status: pending
 
 ** HHP-M2: Stop the bleeding — no history rebuild or process walk per poll
@@ -384,7 +384,7 @@
     - [ ] F8: the watch facts reader reads status and awaiting-input from the session row.
     - [ ] L3: =WHERE org_id = ?= (no =CAST=), using =idx_sessions_tenant*=; the exact =COUNT(*)= cached or dropped for the sidebar.
     - [ ] F10, F11: the AHR download streamed with =ReaderStream= after copying the flushed length under the lock; the recording RPCs' =load_local_recording= on =spawn_blocking=, with a cache keyed by (path, length, mtime).
-    - [-] L8: =/sessions/resolve= answers from metadata, without a history load. Subsumed by F1 (HHP-M3, hub-perf-roster; lead's decision 2026-11-27): SH-AREQ7 requires resolve to answer with the view "as =GET /api/v1/sessions/{id}= shows it", so resolve inherits F1's metadata-built view and keeps that contract; no interim path (=SessionDetail::Registration= would drop =cacheWarmth=, a contract change). Test added to HHP-M3's list: =resolve_answers_as_get_session_does=.
+    - [-] L8: =/sessions/resolve= answers from metadata, without a history load. Subsumed by F1 (HHP-M3, hub-perf-roster; lead's decision 2026-11-27): SH-REQ7 requires resolve to answer with the view "as =GET /api/v1/sessions/{id}= shows it", so resolve inherits F1's metadata-built view and keeps that contract; no interim path (=SessionDetail::Registration= would drop =cacheWarmth=, a contract change). Test added to HHP-M3's list: =resolve_answers_as_get_session_does=.
     - [ ] X6: compression at the fastest level; =application/x-ahr= and SSE excluded.
 
 *** Verification
@@ -461,7 +461,7 @@
 
 *** Verification
     - test_name: resolve_answers_as_get_session_does
-      description: For one session, the body of GET /api/v1/sessions/resolve?ref=<id, full handle, short handle, id prefix> equals the body of GET /api/v1/sessions/{id} (SH-AREQ7, with F1's metadata view), and neither loads the session's history (HISTORY_LOADS unchanged). L8 of HHP-M2 is subsumed by this.
+      description: For one session, the body of GET /api/v1/sessions/resolve?ref=<id, full handle, short handle, id prefix> equals the body of GET /api/v1/sessions/{id} (SH-REQ7, with F1's metadata view), and neither loads the session's history (HISTORY_LOADS unchanged). L8 of HHP-M2 is subsumed by this.
       status: pending
     - test_name: running_list_is_constant_in_history
       description: With 10 running sessions and 10,000 historical sessions, GET /sessions?status=running issues no SQL query and returns the 10 running sessions.
@@ -543,7 +543,7 @@
       | hub CPU (cores)     | 0.77-0.96         | 0.92-0.98           |
       | max RSS             | 0.91 GB           | 1.05-1.09 GB        |
 
-      2b landed as agents 8d0911ba28 (2026-11-26T10:44Z). Fanout p99 meets HPA-AREQ2's 20 ms. The cost is about 15 % more RSS (the topic rings). The other paths move within noise for their sample counts. 2b covers F2, F3, F4 and F6 (resume by id from the ring, sequence dedupe, encode once, lagged), =?kinds== (R4) and direct-session producer numbering. Still open in HHP-M4: the wake of the legacy tail on publish (for sessions that stay on the legacy stream, which is the production hub's path today), 2b.1 (any increasing =event_idx=, for in-VM sessions), 2c (eviction F5, per-topic warmth F7, the bounded daemon queue D1) and F8 (watch cards from topic metadata, after the roster).
+      2b landed as agents 8d0911ba28 (2026-11-26T10:44Z). Fanout p99 meets HPA-REQ2's 20 ms. The cost is about 15 % more RSS (the topic rings). The other paths move within noise for their sample counts. 2b covers F2, F3, F4 and F6 (resume by id from the ring, sequence dedupe, encode once, lagged), =?kinds== (R4) and direct-session producer numbering. Still open in HHP-M4: the wake of the legacy tail on publish (for sessions that stay on the legacy stream, which is the production hub's path today), 2b.1 (any increasing =event_idx=, for in-VM sessions), 2c (eviction F5, per-topic warmth F7, the bounded daemon queue D1) and F8 (watch cards from topic metadata, after the roster).
     - The wake of the legacy recording tail (hub-perf-fanout 5a5e512387 on 2b; each topic has a recorded-event signal the store bumps when an upload or a hub event reaches the recording, and the tail waits on it, keeping the 500 ms poll only as the fallback for a writer outside the store). Measured 2026-11-26 13:40-14:04 on xps-nixos, before = df00a8f7da (2b), after = 5a5e512387, with =--upload-shape in-vm --fresh-appending=: the gapped =event_idx= keeps the followers on the legacy tail, the production hub's path today. All runs had 0 errors and 0 incomplete.
 
       | p50 / p99 (ms)      | before            | after (+ wake)  |
@@ -633,7 +633,7 @@
       3. The write time of each record is its =ts_ns= in D's =<recordings>/<id>/events.ahr=: the recorder stamps it as it writes the record (=session_event_to_record=, =now_ns()=). The record's 1-based ordinal is its upload sequence and, with 2b, its id on H's topic.
       4. The upload's acknowledgment: D's worker replaces =<recordings>/<id>/upstream/<server>.json= by an atomic rename after each acknowledged batch (=write_outbox=), and its =acked= field is the acknowledged record count. =inotifywait -m -e moved_to= on that directory, plus a read of the file at each event, gives the time ordinals (previous acked, acked] were acknowledged. On the M10 path the equivalent is =<events.ahr>.uploaded= (=write_marker_atomic=).
       5. The arrival at a follower: one read-only =GET /api/v1/sessions/{id}/events= (=Accept: text/event-stream=) to H from D, with a read-only credential, timestamping each SSE event as it arrives. The SSE =id= is the ordinal on a producer-numbered topic. Without 2b, match by the payload instead.
-      6. Take ~10 minutes, then read D's =events.ahr= read-only with an =AhrReader=-based dump of (ordinal, =ts_ns=) for agent events: a small tool built off-host, never writing to the file. Join the three times by ordinal. Report p50/p99 of: daemon write → acknowledged (the daemon's wait plus the upload; this is where 013ca5cb1f shows), acknowledged → follower (the hub's append and fan-out), and write → follower (end to end), against HPA-AREQ2's 20 ms fan-out p99.
+      6. Take ~10 minutes, then read D's =events.ahr= read-only with an =AhrReader=-based dump of (ordinal, =ts_ns=) for agent events: a small tool built off-host, never writing to the file. Join the three times by ordinal. Report p50/p99 of: daemon write → acknowledged (the daemon's wait plus the upload; this is where 013ca5cb1f shows), acknowledged → follower (the hub's append and fan-out), and write → follower (end to end), against HPA-REQ2's 20 ms fan-out p99.
       7. Caveats: the follower is one more connection on H, a read; agent-upgrades' go covers it. The last block of a live =events.ahr= may not be flushed yet, so it is read after the window. A session with idle stretches gives few samples, so pick a busy one.
       8. Approved by the lead (2026-11-26), with conditions:
          - it waits for both daemon fixes and 2b to be deployed, since the SSE id is the ordinal only with 2b. The lead then asks agent-upgrades for the go, naming the daemon host, the session and the one extra read-only follower;
@@ -673,10 +673,10 @@
 *** Deliverables
     - [ ] The full harness run (factor 1.0) on reference-class hardware after HHP-M2 and after HHP-M6, tables recorded here.
     - [ ] Production readings on macbook-2012 after each deploy (the same read-only readings as the introduction, plus the new latency histograms): CPU, bytes read per byte ingested, RSS, pool waits, watchdog lateness.
-    - [ ] HPA-AREQ2's targets marked met or not met, each with its reading.
+    - [ ] HPA-REQ2's targets marked met or not met, each with its reading.
 
 *** Verification
-    - harness: the full run (factor 1.0) on reference-class hardware meets every HPA-AREQ2 p99 target and whole-hub target; its JSON report and table are recorded here with the host, the load and both commits.
+    - harness: the full run (factor 1.0) on reference-class hardware meets every HPA-REQ2 p99 target and whole-hub target; its JSON report and table are recorded here with the host, the load and both commits.
     - production: a read-only reading on macbook-2012 after the HHP-M6 deploy shows the whole-hub targets (CPU, bytes read per byte ingested, RSS, no stall over 100 ms in the watchdog's histogram, pool wait p99) met for an hour of normal use.
     - Pin 25.2's hub step, measured 2026-11-26 on xps-nixos (hub on cores 0-3, the same seed, full production-shaped mix, 300 s runs, alternating order, all runs with 0 errors and 0 incomplete). Production e5bd801dca was compared with agents c990902cff (with L1) and with the 25.2 cut 40e5386e6e. GO, given to agent-upgrades.
 
@@ -691,7 +691,7 @@
       | hub CPU (cores)          | 2.57-2.78             | 0.85-0.88         | 0.77-0.78           |
       | max RSS                  | 0.98-1.03 GB          | 1.12-1.36 GB      | 1.17 GB             |
 
-      Without the account-limits pollers the CPU is the same (production 2.75-2.83, c990902cff 0.84-0.86 cores), so on both hubs the route is not where the CPU goes. The memory growth is the in-memory state; watch macbook-2012's memory after the deploy. Still over the HPA-AREQ2 targets: fanout (p50 about 255 ms) and append p99 (HHP-M4 and HHP-M5).
+      Without the account-limits pollers the CPU is the same (production 2.75-2.83, c990902cff 0.84-0.86 cores), so on both hubs the route is not where the CPU goes. The memory growth is the in-memory state; watch macbook-2012's memory after the deploy. Still over the HPA-REQ2 targets: fanout (p50 about 255 ms) and append p99 (HHP-M4 and HHP-M5).
 
 ** HHP-M8: R4 bound, the account limits view's staleness is bounded
    :PROPERTIES:

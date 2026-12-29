@@ -1768,6 +1768,29 @@ struct RankedInbox {
     /// How complete the persisted wait state is (`GET /api/v1/inbox`'s
     /// `backfill` and `unknown`); `None` on a server that keeps none.
     completeness: Option<ah_local_db::WaitStateProgress>,
+    /// The tags of each pending feedback request the read listed, by request
+    /// id: an item whose `requestId` names one carries its tags
+    /// ([`item_tags`]).
+    tags_by_request: HashMap<String, Vec<String>>,
+}
+
+/// The tags an item carries (`specs/Agent-Feedback.md` § Tags): those of the
+/// feedback request behind an `async_feedback` item, or behind a
+/// `blocked_question` parked under a feedback request's id; none for any other
+/// item, whose `requestId` (a gate's, a permission's) names no feedback
+/// request.
+fn item_tags(item: &InboxItem, tags_by_request: &HashMap<String, Vec<String>>) -> Vec<String> {
+    if !matches!(
+        item.kind,
+        InboxItemKind::AsyncFeedback | InboxItemKind::BlockedQuestion
+    ) {
+        return Vec::new();
+    }
+    item.request_id
+        .as_ref()
+        .and_then(|request| tags_by_request.get(request))
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// The inbox of the sessions `org_id` (and `team`) may see, narrowed by
@@ -1845,6 +1868,7 @@ pub(crate) async fn caller_inbox_for(
     } else {
         manager_dispositions(state).await
     };
+    let tags_by_request = ranked.tags_by_request;
     Ok(InboxResponse {
         items: ranked
             .items
@@ -1853,6 +1877,7 @@ pub(crate) async fn caller_inbox_for(
                 let mut item = wire_item(item, context);
                 item.manager_composing = manager_composing(state, &item.id, now_ms);
                 item.manager_disposition = dispositions.remove(&item.id);
+                item.tags = item_tags(&item, &tags_by_request);
                 item
             })
             .collect(),
@@ -2407,6 +2432,8 @@ struct FeedbackItem {
     since: chrono::DateTime<chrono::Utc>,
     question: String,
     origin: FeedbackOrigin,
+    /// The request's tags (`specs/Agent-Feedback.md` § Tags).
+    tags: Vec<String>,
 }
 
 /// How many pending requests one read lists. The inbox has no pages, so this
@@ -2522,6 +2549,7 @@ async fn caller_async_feedback(
             since,
             question: request.question,
             origin,
+            tags: request.tags,
         });
     }
     Ok(items)
@@ -3242,6 +3270,13 @@ async fn rank_waiting_sessions(
             },
         );
     }
+    // Read before the requests are placed: a request its session is held on
+    // is that session's item, and still lends it its tags.
+    let tags_by_request: HashMap<String, Vec<String>> = feedback
+        .iter()
+        .filter(|item| !item.tags.is_empty())
+        .map(|item| (item.request_id.clone(), item.tags.clone()))
+        .collect();
     place_feedback_items(feedback, &mut candidates, &mut contexts);
     for note in notes {
         let (candidate, context) = note_item(note);
@@ -3267,6 +3302,7 @@ async fn rank_waiting_sessions(
         now,
         next_change_at,
         completeness: None,
+        tags_by_request,
     }
 }
 
@@ -3442,7 +3478,7 @@ fn manager_composing(
 /// What the Manager did with each item it acted on, by item id: the
 /// evaluation scheduler's records (`crate::evaluation_scheduler`), served as
 /// the items' `managerDisposition` (`specs/REST-Service/API.md` § Inbox,
-/// FM-AREQ55). Only a server with a Manager installed keeps them; a record
+/// FM-REQ55). Only a server with a Manager installed keeps them; a record
 /// goes when its item leaves the inbox, and a session's next wait is another
 /// item. A read that fails serves none, as before any was recorded.
 async fn manager_dispositions(
@@ -3489,6 +3525,7 @@ fn wire_item(item: RankedItem, context: ItemContext) -> InboxItem {
         None => item.explanation,
     };
     InboxItem {
+        tags: Vec::new(),
         id: item.candidate.id,
         kind: wire_kind(item.candidate.kind),
         session: context.session,
@@ -4198,6 +4235,11 @@ async fn read_fleet_inboxes(
                     let origin = server_origin(&server.url);
                     for item in &mut inbox.items {
                         item.server_origin.clone_from(&origin);
+                        // Its tags are shown here whatever that server
+                        // allowed: what a tag may not hold (a terminal
+                        // escape, a bidirectional override) is removed
+                        // (`specs/Agent-Feedback.md` § Tags).
+                        item.tags = ah_rest_api_contract::sanitize_remote_tags(&item.tags);
                     }
                     Ok(inbox)
                 }

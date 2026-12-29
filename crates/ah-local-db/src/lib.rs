@@ -449,7 +449,7 @@ pub use workspace_breakers::{
 /// Per-session prompt snapshots (specs/Enabled-Practices.md "Prompt assembly").
 pub use prompt_snapshots::{PromptSnapshotStore, StoredPromptSnapshot};
 
-/// The installer of each Manager session (specs/Manager-Agent.md FM-AREQ52,
+/// The installer of each Manager session (specs/Manager-Agent.md FM-REQ52,
 /// FM23 step 5).
 pub use manager_session_installers::ManagerSessionInstallers;
 
@@ -1037,6 +1037,7 @@ pub use models::{
     FeedbackRequestRecord,
     FeedbackRequestStore,
     FeedbackStatus,
+    FeedbackTagsUpdate,
     FeedbackType,
     // Filesystem operation types
     FsOperation,

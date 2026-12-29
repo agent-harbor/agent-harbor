@@ -205,7 +205,7 @@ frame.
 
 **As implemented (M5 of the status-row campaign, 2026-11-11): the
 usage-timing carrier.** A usage record's first-usage time
-(`SessionLlmUsageEvent::first_usage_at_ms`, LLM-Request-Capture.md LRC-AREQ2
+(`SessionLlmUsageEvent::first_usage_at_ms`, LLM-Request-Capture.md LRC-REQ2
 "Spending rate") is a JSON-only field: the record's SSZ layout shipped
 without it. On this connection the runner sends it in a carrier, the
 `SessionEvent::LlmUsageTiming` variant (request id, time), inside a
@@ -797,7 +797,7 @@ hands over in place instead: no successor process is started
 overlapping hand-over described here
 (`crates/ah-cli/src/daemon/{activate,upgrade,upgrade_overlap,handover,shutdown}.rs`)
 is also how a daemon running as a CLI child on macOS is handed over to a
-launchd-started one (DMI-AREQ1 decision D6). Its one
+launchd-started one (DMI-REQ1 decision D6). Its one
 irreversible step is the successor asking the predecessor to drain (SIGTERM on
 Unix, `CTRL_BREAK_EVENT` on Windows): no released predecessor can resume
 serving after it. There is no hand-over when a live daemon that already runs what the activation would start is kept,
@@ -805,7 +805,7 @@ and only the current pointer is published: its identity executable is the
 daemon binary the activation would hand over to and, where the process's
 environment is readable (Linux), its `AH_RUNTIME_ROOT` names the installed
 version and its `AH_ACTIVATION_STORE` the store. Where the kernel refuses the
-environment (a non-dumpable daemon, APR-AREQ6), the `runtime_root` and
+environment (a non-dumpable daemon, APR-REQ6), the `runtime_root` and
 `activation_store` its PID file publishes must name them instead; a PID file
 that predates those fields leaves the identity executable to decide, as an
 unreadable environment does. `home-switch` activates on
@@ -819,7 +819,7 @@ Otherwise the phases are ordered around that step:
    can observe: it does not touch the PID file or the sockets, and it does not
    open the daemon database, because opening it migrates it and a migration
    the successor adds is one the predecessor's build refuses on its next start
-   ([Local-State-Isolation.md](Local-State-Isolation.md), DBISO-AREQ1). The
+   ([Local-State-Isolation.md](Local-State-Isolation.md), DBISO-REQ1). The
    coordinator bounds this phase (`AH_DAEMON_ACTIVATION_PREPARE_TIMEOUT_SECS`;
    by default the daemon discovery timeout, 120 s unless
    `AH_DAEMON_DISCOVERY_TIMEOUT` raises it, see
@@ -982,7 +982,7 @@ builds too (issue
 > app bundle is installed, the bundle wins. The fleet's pinned build reaches a
 > fleet Mac as that bundle, whose deploy installs the CI-signed full end-user
 > app and activates it
-> ([Packaging.md § PKG-AREQ8](Packaging.md#pkg-areq8-a-fleet-macs-deploy-installs-the-full-end-user-app-activates-every-part-of-it-and-checks-it-statusapproved);
+> ([Packaging.md § PKG-REQ8](Packaging.md#pkg-req8-a-fleet-macs-deploy-installs-the-full-end-user-app-activates-every-part-of-it-and-checks-it-statusapproved);
 > [Computer-Use.md](Computer-Use/Computer-Use.md) beside D6).
 
 Why: on macOS the daemon is the job of the LaunchAgent
@@ -999,7 +999,7 @@ A hub replica that shares its database with peers
 the operator on 2026-12-09, relayed by agent-upgrades). Its new build refuses the start before it
 touches the database, so the hand-over fails and the previous build keeps
 serving. Replicas upgrade by rolling restart
-([Durable-Execution-State-and-HA.md § FHA-AREQ4](Durable-Execution-State-and-HA.md#fha-areq4-a-hub-upgrade-is-a-rolling-restart-statusapproved-operator-2026-12-01)).
+([Durable-Execution-State-and-HA.md § FHA-REQ4](Durable-Execution-State-and-HA.md#fha-req4-a-hub-upgrade-is-a-rolling-restart-statusapproved-operator-2026-12-01)).
 
 1. **Target.** The grants survive only an in-place update of the signed app
    bundle, so a daemon that runs the bundle's own daemon binary
@@ -1066,7 +1066,7 @@ serving. Replicas upgrade by rolling restart
    A Unix-domain socket is keyed by its role and the path it is bound to
    (`getsockname(2)`), and the state names that path in an optional `path`
    field: an `AH_HOME` daemon has two task-manager sockets
-   ([Auto-Daemonization.md](Auto-Daemonization.md) AD-AREQ10), and both are
+   ([Auto-Daemonization.md](Auto-Daemonization.md) AD-REQ10), and both are
    registered, both stop accepting before the exec, and both pass. An image
    adopts a passed socket only where the socket itself says it is bound. The
    daemon binds every socket in a private staging directory beside its final
@@ -1078,7 +1078,7 @@ serving. Replicas upgrade by rolling restart
    directory owner-only first. When the directory exists and is not a
    `0700` directory of this user's, it binds nothing there but still
    starts, serving the transition path alone and reporting why
-   (AD-AREQ10). A passed socket it did not take is closed once it is ready,
+   (AD-REQ10). A passed socket it did not take is closed once it is ready,
    so nothing listens with nobody accepting. The sockets are listed in
    the order registered, the transition path `$AH_HOME/task-manager.sock`
    first, so an image that predates `path` and takes the first socket of a
@@ -1242,7 +1242,7 @@ start --no-access-point-loop --at-startup`). So the first step of every
    [Phase 1: New Daemon Initialization](#phase-1-new-daemon-initialization):
    migrations must stay compatible with the old daemon until commit), and it
    follows from
-   [DBISO-AREQ1](Local-State-Isolation.md#dbiso-areq1-a-released-build-always-opens-its-own-state-whatever-else-ran-on-the-machine):
+   [DBISO-REQ1](Local-State-Isolation.md#dbiso-req1-a-released-build-always-opens-its-own-state-whatever-else-ran-on-the-machine):
    a released build always opens its own state, so a rollback must not leave
    the previous build a database it refuses.
    - Until it commits, the image started as the new build opens its
@@ -1618,7 +1618,7 @@ The old daemon:
 - Never removes a socket's directory. It unlinks only a socket path that is
   still the inode it bound itself, and leaves `$AH_HOME/run/task-manager/`
   (and every other socket directory) in place for the new daemon, whose own
-  socket stays ([Auto-Daemonization.md](Auto-Daemonization.md) AD-AREQ10).
+  socket stays ([Auto-Daemonization.md](Auto-Daemonization.md) AD-REQ10).
 - Exits before the drain deadline.
 
 ### Phase 7: Rollback
@@ -1713,11 +1713,11 @@ A reconnect is not immediate on every failure. Decided (operator, 2026-11-18, ad
 reconnect after a drain close or a generation change is immediate. After
 that, every failed attempt (refused, closed before the first event, timed out,
 answered `5xx` or undecodable) backs off by the policy of
-[REST-Service/API.md HCC-AREQ4](REST-Service/API.md#hcc-areq4-against-a-peer-it-cannot-fully-serve-a-side-degrades-or-refuses-clearly-and-never-spins),
+[REST-Service/API.md HCC-REQ4](REST-Service/API.md#hcc-req4-against-a-peer-it-cannot-fully-serve-a-side-degrades-or-refuses-clearly-and-never-spins),
 whether the server is this machine's daemon or an upstream hub. A successor of
 another build is a server of another build like any other: the follower reads
 its version again before using a capability the predecessor had
-(HCC-AREQ2). _Observed 2026-11-18:_ recorder wrappers on m4 reconnected to the
+(HCC-REQ2). _Observed 2026-11-18:_ recorder wrappers on m4 reconnected to the
 hub's event stream with no pause after the hub moved to pin 22, on 6 to 7
 cores.
 
@@ -2239,7 +2239,7 @@ support directory:
 
 The LaunchAgent does not use double-fork daemonization or launchd `Sockets`
 entries; the daemon keeps its listeners across its in-place exec. A daemon
-running as a CLI child is handed over to a launchd-started one (DMI-AREQ1
+running as a CLI child is handed over to a launchd-started one (DMI-REQ1
 decision D6).
 
 The DMG/app bundle is the activation source. The install script must not

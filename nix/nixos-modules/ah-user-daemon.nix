@@ -318,6 +318,19 @@ in
         StartLimitBurst = 5;
       };
 
+      # The daemon starts host tools by name (git to record what a session
+      # changed), and its sessions and hand-over successors inherit its PATH.
+      # Without this the unit gets systemd's minimal default, which has no git
+      # (specs/Packaging.md, "The per-user startup service"). The user's and
+      # the system's profiles come first; git and ssh are there in any case.
+      path = [
+        "%h/.nix-profile"
+        "/etc/profiles/per-user/%u"
+        "/run/current-system/sw"
+        pkgs.git
+        pkgs.openssh
+      ];
+
       environment = {
         AH_STARTUP_SERVICE_MANAGER = "nixos";
         AH_ACTIVATION_STORE = activationStore;

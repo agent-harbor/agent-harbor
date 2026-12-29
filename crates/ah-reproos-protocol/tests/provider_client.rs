@@ -176,7 +176,11 @@ fn test_reproos_client_round_trip_over_a_socket() {
             secret: "c0ffee".into(),
         })
         .unwrap();
-    assert_eq!((r.audit_seq, r.body), (1, ResponseBody::Ok));
+    // This scripted host predates the list of intents and sends none.
+    assert_eq!(
+        (r.audit_seq, r.body),
+        (1, ResponseBody::Attached { intents: None })
+    );
     let r = client.call(&ProviderRequest::SubmitPlan(sample_plan())).unwrap();
     let ResponseBody::Submitted {
         plan_id: got,
@@ -320,7 +324,7 @@ fn test_reproos_client_pipelines_a_cancellation() {
 #[cfg(unix)]
 #[test]
 fn test_reproos_client_keeps_host_events_and_reads_typed_result_keys() {
-    use ah_reproos_protocol::client::HostEvent;
+    use ah_reproos_protocol::client::{CapturedIntent, HostEvent};
     use std::io::Write;
     use std::os::unix::net::UnixStream;
 
@@ -379,10 +383,11 @@ fn test_reproos_client_keeps_host_events_and_reads_typed_result_keys() {
     // The event read before the response was kept, not taken for it.
     assert_eq!(
         client.next_event().unwrap(),
-        HostEvent::IntentCaptured {
+        HostEvent::IntentCaptured(CapturedIntent {
             intent: [9u8; 32],
             text: "make it blue".into(),
-        }
+            context: None,
+        })
     );
     assert_eq!(
         client.next_event().unwrap(),
@@ -529,6 +534,260 @@ fn test_reproos_client_refuses_malformed_responses() {
         let err = decode_response(&req, &bytes).unwrap_err();
         assert_eq!(
             err.reason,
+            RefusalReason::Malformed,
+            "{name}; {}",
+            log.hint()
+        );
+    }
+}
+
+fn file_entry(path: &str, item: u8, digest: [u8; 32]) -> Value {
+    Value::text_map([
+        ("grant", Value::Text(format!("context.file:{path}"))),
+        ("item", Value::Bytes(vec![item; 32])),
+        ("digest", Value::Bytes(digest.to_vec())),
+    ])
+}
+
+fn plain_entry(grant: &str) -> Value {
+    Value::text_map([("grant", Value::text(grant))])
+}
+
+fn captured_with(context: Vec<Value>) -> Value {
+    Value::text_map([
+        ("kind", Value::text("intent.captured")),
+        ("intent", Value::Bytes(vec![9u8; 32])),
+        ("text", Value::text("fix this")),
+        ("context", Value::Array(context)),
+    ])
+}
+
+/// What an intent cites arrives whole, and a list that could be read two
+/// ways is refused, both in the event and in the attach response.
+#[test]
+fn test_reproos_client_reads_context_entries_and_refuses_bad_ones() {
+    use ah_reproos_protocol::client::{HostEvent, ResponseBody, decode_event};
+    use ah_reproos_protocol::{ContextEntry, ContextItemRef, Intent, intent_id};
+    let mut log = TestLog::new("test_reproos_client_reads_context_entries_and_refuses_bad_ones");
+    let attach = ProviderRequest::Attach {
+        session: "s".into(),
+        secret: "x".into(),
+    };
+    // Both readings of one list of entries; they must agree.
+    let read = |context: Vec<Value>| {
+        let event = decode_event(&cbor::encode(&captured_with(context.clone())));
+        let listed = Value::text_map([
+            ("intent", Value::Bytes(vec![9u8; 32])),
+            ("text", Value::text("fix this")),
+            ("context", Value::Array(context)),
+        ]);
+        let answer = decode_response(
+            &attach,
+            &ok(vec![("intents", Value::Array(vec![listed]))], 1),
+        );
+        match (event, answer) {
+            (Ok(HostEvent::IntentCaptured(a)), Ok(r)) => {
+                let ResponseBody::Attached { intents } = r.body else {
+                    panic!("unexpected {:?}", r.body);
+                };
+                assert_eq!(intents.as_deref(), Some(std::slice::from_ref(&a)));
+                Ok(a.context.expect("the host sent it"))
+            }
+            (Err(a), Err(b)) => {
+                assert_eq!(a.reason, b.reason);
+                Err(a.reason)
+            }
+            other => panic!("the event and the list disagree: {other:?}"),
+        }
+    };
+    // `context.file` sorts before `context.package` by text and after it
+    // by kind: entries are in the order of the text.
+    assert_eq!(
+        read(vec![
+            file_entry("/home/u/a", 1, [2; 32]),
+            plain_entry("context.package:hello"),
+        ]),
+        Ok(vec![
+            ContextEntry {
+                grant: Grant::parse("context.file:/home/u/a").unwrap(),
+                item: Some(ContextItemRef {
+                    item: [1; 32],
+                    digest: [2; 32],
+                }),
+            },
+            ContextEntry {
+                grant: Grant::parse("context.package:hello").unwrap(),
+                item: None,
+            },
+        ]),
+        "{}",
+        log.hint()
+    );
+    // An intent's identity does not depend on the order its entries are
+    // held in: the encoder writes them in the order above.
+    let mut intent = Intent {
+        session_id: "s1-00".into(),
+        text: "fix this".into(),
+        context_items: read(vec![
+            file_entry("/home/u/a", 1, [2; 32]),
+            plain_entry("context.package:hello"),
+        ])
+        .unwrap(),
+        captured_at: 1,
+    };
+    let id = intent_id(&intent);
+    intent.context_items.reverse();
+    assert_eq!(intent_id(&intent), id, "{}", log.hint());
+    let mut item_on_selection = file_entry("/home/u/a", 1, [2; 32]);
+    let mut extra_key = file_entry("/home/u/a", 1, [2; 32]);
+    if let Value::Map(fields) = &mut item_on_selection {
+        fields.retain(|(k, _)| *k != Value::text("grant"));
+        fields.push((Value::text("grant"), Value::text("context.selection")));
+    }
+    if let Value::Map(fields) = &mut extra_key {
+        fields.push((Value::text("bytes"), Value::Bytes(vec![1])));
+    }
+    let without_digest = Value::text_map([
+        ("grant", Value::text("context.file:/home/u/a")),
+        ("item", Value::Bytes(vec![1; 32])),
+    ]);
+    let short_item = Value::text_map([
+        ("grant", Value::text("context.file:/home/u/a")),
+        ("item", Value::Bytes(vec![1; 31])),
+        ("digest", Value::Bytes(vec![2; 32])),
+    ]);
+    let files = |n: usize| -> Vec<Value> {
+        (0..n).map(|i| file_entry(&format!("/f{i:02}"), 1, [2; 32])).collect()
+    };
+    assert_eq!(read(vec![]), Ok(vec![]), "{}", log.hint());
+    assert_eq!(read(files(64)).unwrap().len(), 64, "{}", log.hint());
+    // A listed intent says what its context is; only an older host's event
+    // may leave it out (see the test that keeps host events).
+    let silent = Value::text_map([
+        ("intent", Value::Bytes(vec![9u8; 32])),
+        ("text", Value::text("fix this")),
+    ]);
+    let listed = ok(vec![("intents", Value::Array(vec![silent]))], 1);
+    assert_eq!(
+        decode_response(&attach, &listed).unwrap_err().reason,
+        RefusalReason::Malformed,
+        "{}",
+        log.hint()
+    );
+    for (name, context, reason) in [
+        (
+            "a file without item and digest",
+            vec![plain_entry("context.file:/home/u/a")],
+            RefusalReason::Malformed,
+        ),
+        (
+            "a file without digest",
+            vec![without_digest],
+            RefusalReason::Malformed,
+        ),
+        (
+            "an item of 31 bytes",
+            vec![short_item],
+            RefusalReason::Malformed,
+        ),
+        (
+            "an item under another grant",
+            vec![item_on_selection],
+            RefusalReason::Malformed,
+        ),
+        ("an unknown key", vec![extra_key], RefusalReason::Malformed),
+        (
+            "the order of grant arrays",
+            vec![
+                plain_entry("context.package:hello"),
+                file_entry("/home/u/a", 1, [2; 32]),
+            ],
+            RefusalReason::Malformed,
+        ),
+        (
+            "two entries for one grant",
+            vec![
+                file_entry("/home/u/a", 1, [2; 32]),
+                file_entry("/home/u/a", 3, [4; 32]),
+            ],
+            RefusalReason::Malformed,
+        ),
+        (
+            "a path that is not canonical",
+            vec![file_entry("/home/../etc/a", 1, [2; 32])],
+            RefusalReason::BadScope,
+        ),
+        ("65 entries", files(65), RefusalReason::BoundsExceeded),
+    ] {
+        log.line(name);
+        assert_eq!(read(context), Err(reason), "{name}; {}", log.hint());
+    }
+}
+
+/// Fetched bytes are accepted only when they are the ones the intent cites.
+#[test]
+fn test_reproos_client_checks_fetched_bytes_against_the_intent() {
+    use ah_reproos_protocol::client::ResponseBody;
+    use ah_reproos_protocol::{ContextItemRef, context_digest};
+    let mut log = TestLog::new("test_reproos_client_checks_fetched_bytes_against_the_intent");
+    let cited = context_digest(b"what the user selected");
+    let other = context_digest(b"something else");
+    let request = ProviderRequest::Fetch {
+        session: "s1-00".into(),
+        item: ContextItemRef {
+            item: [1; 32],
+            digest: cited,
+        },
+    };
+    let answer = |bytes: &[u8], digest: [u8; 32]| {
+        let fields = vec![
+            ("bytes", Value::Bytes(bytes.to_vec())),
+            ("digest", Value::Bytes(digest.to_vec())),
+        ];
+        decode_response(&request, &ok(fields, 3))
+    };
+    assert_eq!(
+        answer(b"what the user selected", cited).unwrap().body,
+        ResponseBody::Fetched {
+            bytes: b"what the user selected".to_vec()
+        },
+        "{}",
+        log.hint()
+    );
+    for (name, got) in [
+        (
+            "other bytes under the cited digest",
+            answer(b"something else", cited),
+        ),
+        (
+            "another item, consistent in itself",
+            answer(b"something else", other),
+        ),
+        (
+            "the cited bytes under another digest",
+            answer(b"what the user selected", other),
+        ),
+        (
+            "no digest",
+            decode_response(
+                &request,
+                &ok(
+                    vec![("bytes", Value::Bytes(b"what the user selected".to_vec()))],
+                    3,
+                ),
+            ),
+        ),
+        (
+            "no bytes",
+            decode_response(
+                &request,
+                &ok(vec![("digest", Value::Bytes(cited.to_vec()))], 3),
+            ),
+        ),
+    ] {
+        log.line(name);
+        assert_eq!(
+            got.unwrap_err().reason,
             RefusalReason::Malformed,
             "{name}; {}",
             log.hint()

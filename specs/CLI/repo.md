@@ -543,23 +543,23 @@ OPTIONS
   --skip-fs                    Skip filesystem snapshot provider detection
   --starting-points            Run starting point health diagnostics
   --proxy-state-dir <DIR>      Also check the CA of the `llm-api-proxy serve-remote --state-dir` DIR on this host
-  --skip-desktop               Skip the desktop automation checks (proposed, HLTH-AREQ1)
+  --skip-desktop               Skip the desktop automation checks (proposed, HLTH-REQ1)
   --checks <ID,...|all>        Run only the named registry checks and print their issues; with
                                --json prints {schemaVersion, checks, issues} and nothing else
-                               (proposed, HLTH-AREQ1; the Electron Health page's contract)
+                               (proposed, HLTH-REQ1; the Electron Health page's contract)
 
 SUBCOMMANDS
   fix-proxy-trust              Install or repair proxy CA trust and key custody
-  fix-accessibility            macOS: raise the Accessibility grant prompt (proposed, HLTH-AREQ2)
-  fix-screen-recording         macOS: raise the Screen Recording grant prompt (proposed, HLTH-AREQ2)
+  fix-accessibility            macOS: raise the Accessibility grant prompt (proposed, HLTH-REQ2)
+  fix-screen-recording         macOS: raise the Screen Recording grant prompt (proposed, HLTH-REQ2)
   fix-daemon                   Restart the daemon from the current build, through launchd on macOS (proposed, D4)
 ```
 
 Behavior:
 
-- **Desktop automation** (☐ proposed, [HLTH-AREQ1](#hlth-areq1-ah-health-is-the-one-place-that-reports-desktop-automation-readiness)): the capability report that `ah desktop doctor` prints today, as the `desktop_automation` section of `ah health`. See [Check registry and issues](#check-registry-and-issues-proposed).
+- **Desktop automation** (☐ proposed, [HLTH-REQ1](#hlth-req1-ah-health-is-the-one-place-that-reports-desktop-automation-readiness)): the capability report that `ah desktop doctor` prints today, as the `desktop_automation` section of `ah health`. See [Check registry and issues](#check-registry-and-issues-proposed).
 
-- **Proxy trust** (🚧 implemented, macOS verification pending; [RLP-AREQ4](../Remote-LLM-Proxy.md#rlp-areq4-a-privileged-repair-command-named-by-ah-health)): one entry per proxy CA (the local proxy's device CA, the remote proxy's CA of the configured `[llm-proxy]` server, and the CA of `--proxy-state-dir`), reporting whether it is name-constrained, where its private key is kept (OS secret store, a systemd credential, a file, missing) and, on macOS, whether it is trusted for SSL, plus any stale CA Agent Harbor trusted earlier. What each check means is defined in [Remote-LLM-Proxy-Trust.md § CA trust and key custody](../Remote-LLM-Proxy-Trust.md#-ca-trust-and-key-custody). A failing entry is a warning that names `ah health fix-proxy-trust`; it does not change the exit status. With `--json` the section is the `proxy_trust` array, one object per CA with `ca` (`local`, `remote`, `serve-remote`), `sha256`, `name_constrained`, `key_storage` (`os-store`, `systemd-credential`, `file`, `missing`, `none`; `systemd-credential` is a serve-remote key kept as the encrypted systemd credential `agent-harbor.llm-proxy-ca-key`, known from the proxy's own record `ca-key-source.json` or read from `$CREDENTIALS_DIRECTORY` when the command runs inside the unit, decision Q62), `trusted` (macOS; `null` elsewhere) and `problems` (strings), plus `stale: true` on an entry for a CA Agent Harbor trusted earlier that is no longer current (the field is omitted otherwise), and `report_unavailable` (the reason) on an entry for a remote CA Agent Harbor trusted earlier whose currency cannot be told because the server's CA report is unavailable (decision Q105, [Remote-LLM-Proxy-Trust.md § The server's CA report is unavailable](../Remote-LLM-Proxy-Trust.md#the-servers-ca-report-is-unavailable); omitted otherwise). `ah health` asks no server: a remote CA is judged against the one the device last verified, and with none cached the report counts as unavailable. Such an entry passes, keeps its trust, and its line says why. On Linux there is no `local` entry: the local proxy signs with a per-session CA whose key never leaves the proxy process. If the checks cannot run at all, `proxy_trust` is `{ "error": "..." }`.
+- **Proxy trust** (🚧 implemented, macOS verification pending; [RLP-REQ4](../Remote-LLM-Proxy.md#rlp-req4-a-privileged-repair-command-named-by-ah-health)): one entry per proxy CA (the local proxy's device CA, the remote proxy's CA of the configured `[llm-proxy]` server, and the CA of `--proxy-state-dir`), reporting whether it is name-constrained, where its private key is kept (OS secret store, a systemd credential, a file, missing) and, on macOS, whether it is trusted for SSL, plus any stale CA Agent Harbor trusted earlier. What each check means is defined in [Remote-LLM-Proxy-Trust.md § CA trust and key custody](../Remote-LLM-Proxy-Trust.md#-ca-trust-and-key-custody). A failing entry is a warning that names `ah health fix-proxy-trust`; it does not change the exit status. With `--json` the section is the `proxy_trust` array, one object per CA with `ca` (`local`, `remote`, `serve-remote`), `sha256`, `name_constrained`, `key_storage` (`os-store`, `systemd-credential`, `file`, `missing`, `none`; `systemd-credential` is a serve-remote key kept as the encrypted systemd credential `agent-harbor.llm-proxy-ca-key`, known from the proxy's own record `ca-key-source.json` or read from `$CREDENTIALS_DIRECTORY` when the command runs inside the unit, decision Q62), `trusted` (macOS; `null` elsewhere) and `problems` (strings), plus `stale: true` on an entry for a CA Agent Harbor trusted earlier that is no longer current (the field is omitted otherwise), and `report_unavailable` (the reason) on an entry for a remote CA Agent Harbor trusted earlier whose currency cannot be told because the server's CA report is unavailable (decision Q105, [Remote-LLM-Proxy-Trust.md § The server's CA report is unavailable](../Remote-LLM-Proxy-Trust.md#the-servers-ca-report-is-unavailable); omitted otherwise). `ah health` asks no server: a remote CA is judged against the one the device last verified, and with none cached the report counts as unavailable. Such an entry passes, keeps its trust, and its line says why. On Linux there is no `local` entry: the local proxy signs with a per-session CA whose key never leaves the proxy process. If the checks cannot run at all, `proxy_trust` is `{ "error": "..." }`.
 
 - **Installation Self-Test** (`--self-test`): Runs quick verification that all installed components work correctly. This is ideal for verifying package installation. Tests include:
   - Binary execution tests (ah, ah-fs-snapshots-daemon, agentharborfs-fuse, codex, codex-acp, claude-code-acp)
@@ -597,15 +597,15 @@ Output and exit codes:
 
 - The command also prints the detected shell, terminal environment, and the availability of supported terminal multiplexers.
 
-### Authoritative requirements for `ah health` `[status:proposed]`
+### Requirements for `ah health` `[status:proposed]`
 
 Stated by the operator on 2026-11-02 and captured here as proposed. They become
 authoritative only when the developer confirms them
-([Spec-Driven-Development](../../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
+([Spec-Driven-Development](../../ah-lib/guides/Spec-Driven-Development.md#requirements-vs-design)).
 Nothing below is implemented unless marked ✓. Decisions awaiting the operator
 are in [Open design choices](#open-design-choices-for-ah-health-proposed).
 
-#### HLTH-AREQ1: `ah health` is the one place that reports desktop automation readiness
+#### HLTH-REQ1: `ah health` is the one place that reports desktop automation readiness
 
 ☐ Proposed. `ah health` reports everything `ah desktop doctor` reports, and
 `ah desktop doctor` stops being a second diagnostic surface. Observed: on a Mac
@@ -617,7 +617,7 @@ no grant issue. Why: the operator asked that the doctor surface be retired in
 favor of `ah health`; two surfaces for "is this host ready" disagree over time
 and a user has to know which one to run.
 
-#### HLTH-AREQ2: The macOS grants can be requested from `ah health`
+#### HLTH-REQ2: The macOS grants can be requested from `ah health`
 
 ☐ Proposed. `ah health fix-accessibility` and `ah health fix-screen-recording`
 make the OS ask the user for the grant, and say what the user must still do in
@@ -630,7 +630,7 @@ Why: today the only trigger is `ah desktop doctor --request-permissions`, which
 is a flag of a diagnostic command and not discoverable from the place a user
 is told the grant is missing.
 
-#### HLTH-AREQ3: The Electron app shows the same health, with a fix button per issue
+#### HLTH-REQ3: The Electron app shows the same health, with a fix button per issue
 
 ☐ Proposed. Design and states:
 [Agent-Harbor-GUI.md § Health page](../Agent-Harbor-GUI.md#health-page-proposed).
@@ -661,7 +661,7 @@ first written form.
 
 ### Check registry and issues `(proposed)`
 
-Serves: HLTH-AREQ1, HLTH-AREQ2, HLTH-AREQ3.
+Serves: HLTH-REQ1, HLTH-REQ2, HLTH-REQ3.
 
 The collectors of H1 are not rewritten. A registry is added beside them, and
 the checks the Electron page and the fix actions need are written against it.
@@ -853,7 +853,7 @@ enum Grant { Accessibility, ScreenRecording }
 Implementations: `DaemonGrants` (the CLI side: sends `DesktopGrants` and
 `RequestGrant` to the daemon over the control socket and maps the reply), which
 is the only one `ah health` and the fix actions use on macOS; inside the daemon,
-the `DesktopBackend` of DMI-AREQ1 implements the same operations with
+the `DesktopBackend` of DMI-REQ1 implements the same operations with
 `NativeMacBackend` (Accessibility through `AXIsProcessTrustedWithOptions`, already
 `is_trusted(prompt)` at `macos_substrate.rs:178`; Screen Recording through
 `CGPreflightScreenCaptureAccess` and `CGRequestScreenCaptureAccess`, new; the
@@ -869,13 +869,13 @@ attribute the grant to Agent Harbor.
 
 ### One grant target: Agent Harbor (daemon-mediated) `(proposed)`
 
-Serves: HLTH-AREQ1, HLTH-AREQ2. Supersedes the earlier per-terminal and
+Serves: HLTH-REQ1, HLTH-REQ2. Supersedes the earlier per-terminal and
 tmux-specific remedies. The operator's finding of 2026-11-02 (🚧 unverified, no
 Apple source found; the responsible-process model is relied on in
 `macos_isolated.rs:95-105`): an `ah` run inside tmux is attributed by TCC to the
 tmux server, so a grant to iTerm or to tmux does not reach it. The requirement
 that resolves it is
-[DMI-AREQ1](../Computer-Use/Computer-Use.md#dmi-areq1-one-grant-to-agent-harbor-makes-ah-desktop-work-from-anywhere):
+[DMI-REQ1](../Computer-Use/Computer-Use.md#dmi-req1-one-grant-to-agent-harbor-makes-ah-desktop-work-from-anywhere):
 the daemon, not the CLI, performs desktop input and capture, and the user grants
 **Agent Harbor** once. For `ah health` this means:
 
@@ -930,7 +930,7 @@ Hermetic; nothing here needs a Mac, a prompt or a network.
   connects to nothing (a closed loopback port is never dialled).
 - **Daemon-held grants** (`crates/ah-cli/tests/health_daemon_grants.rs`): the
   `desktop` check and both fix actions run against a real daemon started in a
-  temp state directory with the `FakeBackend` (DMI-AREQ1 test strategy; the fake
+  temp state directory with the `FakeBackend` (DMI-REQ1 test strategy; the fake
   replaces only the OS calls, justified there). Cases: each grant `granted`,
   `denied`, `not-determined`; `identity-unstable`; an
   unreachable daemon (grants `unknown`, never `denied`); a wrong-build daemon; a
@@ -938,7 +938,7 @@ Hermetic; nothing here needs a Mac, a prompt or a network.
   Harbor" and to contain none of `tmux`, `iTerm`, `Terminal` or a terminal-app
   name. The fix actions' OS request is asserted to be recorded by the daemon's
   fake (its pid), and the CLI process makes none (process-boundary test of
-  DMI-AREQ1).
+  DMI-REQ1).
 - **Alias regression** (`crates/ah-cli/tests/desktop_doctor_alias.rs`): until
   the removal milestone, `ah desktop doctor` and `ah desktop doctor --json`
   print the same stdout as before the change (the existing assertions of
@@ -953,7 +953,7 @@ Hermetic; nothing here needs a Mac, a prompt or a network.
   Screen Recording request, its one-time behavior and the restart requirement;
   the Settings panes open on the right entry; `holder` matches what the OS lists
   ("Agent Harbor"); the same fix run from a tmux-hosted terminal lists the same
-  entry (the operator's finding and DMI-AREQ1's question M7).
+  entry (the operator's finding and DMI-REQ1's question M7).
 
 ### Open design choices for `ah health` `(proposed)`
 
@@ -965,10 +965,10 @@ implement the default and record it.
 | D1  | Two commands or one                                  | Two (`fix-accessibility`, `fix-screen-recording`), as asked; both are thin wrappers over one `PermissionFix` parameterised by `Grant`.                                                                                                                                                                                                                                         |
 | D2  | `ah desktop doctor` after the change                 | Kept as a deprecated alias: it runs the same desktop check and prints the same report, with the same exit codes, and writes one notice to stderr (below). Removed with GA6 or two releases after the one that adds `desktop_automation`, whichever is later, and only when no in-repo caller remains. `--request-permissions` becomes an alias of running `fix-accessibility`. |
 | D3  | Default for the desktop check                        | On by default (`--skip-desktop` opts out).                                                                                                                                                                                                                                                                                                                                     |
-| D4  | A fix for `daemon.build-mismatch`                    | `ah health fix-daemon` in the same campaign, built on the existing hand-over (`Daemon-Hot-Upgrades.md`) and, on macOS, the launchd start of DMI-AREQ1 D6; it restarts the daemon from the signed bundle through launchd.                                                                                                                                                       |
+| D4  | A fix for `daemon.build-mismatch`                    | `ah health fix-daemon` in the same campaign, built on the existing hand-over (`Daemon-Hot-Upgrades.md`) and, on macOS, the launchd start of DMI-REQ1 D6; it restarts the daemon from the signed bundle through launchd.                                                                                                                                                        |
 | D5  | Does the fix command open System Settings            | Yes, once per run, only when the OS will not show the prompt (a denied Screen Recording request is not shown again) or after the prompt for a grant that is applied only on restart; `--no-open-settings` suppresses it.                                                                                                                                                       |
-| D6  | Which process holds the macOS grant                  | The daemon, started by launchd from the signed bundle (DMI-AREQ1 D6); no per-terminal, tmux or `ah`-binary grant is offered.                                                                                                                                                                                                                                                   |
-| D7  | `ah desktop` when the daemon is unreachable on macOS | Fail with a clear message; never perform input in the CLI process (DMI-AREQ1 "Failure modes").                                                                                                                                                                                                                                                                                 |
+| D6  | Which process holds the macOS grant                  | The daemon, started by launchd from the signed bundle (DMI-REQ1 D6); no per-terminal, tmux or `ah`-binary grant is offered.                                                                                                                                                                                                                                                    |
+| D7  | `ah desktop` when the daemon is unreachable on macOS | Fail with a clear message; never perform input in the CLI process (DMI-REQ1 "Failure modes").                                                                                                                                                                                                                                                                                  |
 
 #### `ah desktop doctor`: the deprecated alias `(proposed)`
 
@@ -982,7 +982,7 @@ milestone deletes the test with the alias.
 
 ### ah health fix-proxy-trust
 
-> 🚧 Implemented ([RLP-AREQ4](../Remote-LLM-Proxy.md#rlp-areq4-a-privileged-repair-command-named-by-ah-health)); the privileged macOS steps await their verification on a Mac.
+> 🚧 Implemented ([RLP-REQ4](../Remote-LLM-Proxy.md#rlp-req4-a-privileged-repair-command-named-by-ah-health)); the privileged macOS steps await their verification on a Mac.
 
 ```text
 ah health fix-proxy-trust [OPTIONS]
@@ -1020,7 +1020,7 @@ Output and exit codes:
 
 ### ah health fix-accessibility
 
-> ☐ Proposed ([HLTH-AREQ2](#hlth-areq2-the-macos-grants-can-be-requested-from-ah-health)); not implemented.
+> ☐ Proposed ([HLTH-REQ2](#hlth-req2-the-macos-grants-can-be-requested-from-ah-health)); not implemented.
 
 ```text
 ah health fix-accessibility [OPTIONS]
@@ -1050,7 +1050,7 @@ Behavior:
   Settings list "Agent Harbor". The command explains first and asks `[y/N]` on a
   terminal, unless `--yes`. If the daemon is not running it starts it through
   launchd, and a daemon running outside launchd is handed over to a
-  launchd-started one first (DMI-AREQ1 decision D6), so the request never
+  launchd-started one first (DMI-REQ1 decision D6), so the request never
   attaches to the wrong process.
 - **What the user must still do.** The OS grants nothing on its own: the user
   presses the dialog's button or switches the entry on in System Settings →
@@ -1100,7 +1100,7 @@ Output and exit codes:
 
 ### ah health fix-screen-recording
 
-> ☐ Proposed ([HLTH-AREQ2](#hlth-areq2-the-macos-grants-can-be-requested-from-ah-health)); not implemented.
+> ☐ Proposed ([HLTH-REQ2](#hlth-req2-the-macos-grants-can-be-requested-from-ah-health)); not implemented.
 
 ```text
 ah health fix-screen-recording [OPTIONS]

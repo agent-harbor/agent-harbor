@@ -19,7 +19,52 @@ fn seen(items: &[(&str, Option<(&str, u64)>)]) -> Seen {
             })
             .collect(),
         next_change_at: None,
+        tags: Default::default(),
     }
+}
+
+/// `seen` with `tags` on the items named.
+fn tagged(mut seen: Seen, tags: &[(&str, &[&str])]) -> Seen {
+    for (id, list) in tags {
+        seen.tags.insert(
+            id.to_string(),
+            list.iter().map(|tag| tag.to_string()).collect(),
+        );
+    }
+    seen
+}
+
+#[test]
+fn a_tag_change_on_a_listed_item_is_a_rank_frame() {
+    // AFB-REQ8 / WINBOX-REQ4: an agent re-tags a waiting question; the open
+    // inbox page must re-read it, though nothing entered, left or moved.
+    let before = tagged(seen(&[("a@1", None), ("b@2", None)]), &[("a@1", &["bios"])]);
+    let added = tagged(before.clone(), &[("a@1", &["bios", "release-gate"])]);
+    let frame = diff(&before, &added, "e", 3).expect("a tag change is a change");
+    assert_eq!(frame.reasons, vec![InboxChangeReason::Rank]);
+    assert!(frame.entered.is_empty() && frame.left.is_empty() && frame.claims.is_empty());
+
+    // Tags appearing on an untagged item, and all of them removed.
+    let first = tagged(before.clone(), &[("b@2", &["bios"])]);
+    assert!(diff(&before, &first, "e", 4).is_some());
+    let mut cleared = before.clone();
+    cleared.tags.clear();
+    assert_eq!(
+        diff(&before, &cleared, "e", 5).expect("removing tags is a change").reasons,
+        vec![InboxChangeReason::Rank]
+    );
+
+    // Negative control: the same tags, re-read, send nothing.
+    assert_eq!(diff(&before, &before.clone(), "e", 6), None);
+    // An item that enters with tags is an `entered` frame, not also `rank`.
+    let entering = tagged(
+        seen(&[("a@1", None), ("b@2", None), ("c@3", None)]),
+        &[("a@1", &["bios"]), ("c@3", &["x"])],
+    );
+    assert_eq!(
+        diff(&before, &entering, "e", 7).expect("an entry").reasons,
+        vec![InboxChangeReason::Entered]
+    );
 }
 
 #[test]

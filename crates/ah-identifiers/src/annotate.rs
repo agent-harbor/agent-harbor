@@ -32,7 +32,7 @@ pub struct Mark {
 ///
 /// The cost is linear in the length of the line and, per candidate token, a
 /// bounded number of registry probes that do not depend on the registry's
-/// size (CLK-AREQ5).
+/// size (CLK-REQ5).
 pub fn annotate_line(
     registry: &Registry,
     ctx: &LookupContext<'_>,
@@ -66,13 +66,13 @@ mod tests {
         reg.add_doc(
             Kind::Requirement,
             DocTarget {
-                id: "CLK-AREQ5".into(),
+                id: "CLK-REQ5".into(),
                 file: "specs/Clickable-Identifiers.md".into(),
                 line: 78,
             },
         )
         .unwrap();
-        let line = "⏺ Fixed CLK-AREQ5 in registry.rs:42 (not missing.rs, CLK-AREQ99); see https://example.com.";
+        let line = "⏺ Fixed CLK-REQ5 in registry.rs:42 (not missing.rs, CLK-REQ99); see https://example.com.";
         let mut marks = Vec::new();
         annotate_line(
             &reg,
@@ -89,7 +89,7 @@ mod tests {
         assert_eq!(
             marked,
             vec![
-                (Kind::Requirement, "CLK-AREQ5".to_string()),
+                (Kind::Requirement, "CLK-REQ5".to_string()),
                 (Kind::File, "registry.rs:42".to_string()),
                 (Kind::Url, "https://example.com".to_string()),
             ]

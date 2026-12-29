@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (awaiting decision)
+  :status: open
   :recorded: 2026-11-30
   :observed_in: agent-harbor @ 0ea27574f3
   :area: crates/llm-api-proxy/src/mitm.rs (response streaming: allowlist populator before AgentFacingTransform), specs/Active-Proxy.md § Tool execution and command routing, § Transformation ordering with secret shielding, specs/Proxy-Driven-Command-Routing.md § Happens-before handshake
@@ -47,12 +47,9 @@
 
 * Expected
 
-  Not specified. Proposed: the matcher compares in the shielded
-  representation, applying the session's placeholder map to the rendered
-  exec before matching, so no plaintext secret is copied into the
-  allowlist, the command-trace service or its logs. The alternative
-  (register the rehydrated command, plaintext held in memory only and never
-  logged) is set out under * Decision needed.
+  =specs/Proxy-Driven-Command-Routing.md= § Matching algorithm, "Shielded
+  values": the matcher compares in the shielded representation, after the
+  proxy has shielded the rendered exec with the session's placeholder map.
 
 * Evidence
 
@@ -98,23 +95,8 @@
   hold no plaintext of the value. Control: the same command without a
   shielded value routes today.
 
-* Decision needed
+* Decision
 
-  In which representation does command routing compare a tool command
-  that carries a shielded value?
-
-  1. *Shielded (proposed).* Entries keep the placeholder text; the matcher
-     shields the rendered exec with the session's placeholder map before
-     comparing. Keeps Active-Proxy's "Correction rules never need plaintext
-     secrets" and the ordering diagram as written; the matching side needs
-     the session's map (value → placeholder), which the proxy holds.
-  2. *Rehydrated.* The proxy registers the agent-delivered (rehydrated)
-     command; plaintext sits in the in-process allowlist only and is never
-     logged. Simplest code change; the diagram's "corrected allowlist
-     registration" moves after rehydration, and the allowlist becomes a
-     holder of secrets.
-
-  Nothing in the order of authority settles it: both specs are design
-  text, and neither states the representation. Either answer changes
-  =Active-Proxy.md= § Transformation ordering and
-  =Proxy-Driven-Command-Routing.md= § Matching algorithm, and =mitm.rs=.
+  Option "shielded", as =specs/Proxy-Driven-Command-Routing.md= § Matching
+  algorithm now says. The code and the regression test under * Confirmation are
+  still owed.

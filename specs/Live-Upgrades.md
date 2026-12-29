@@ -9,29 +9,29 @@ last_updated: 2026-11-03
 # Live Upgrades
 
 > **Status:** Approved by the operator on 2026-11-03, together with the
-> decisions of the same day: LU-AREQ1 to LU-AREQ10, and OD-1 to OD-20 in
+> decisions of the same day: LU-REQ1 to LU-REQ10, and OD-1 to OD-20 in
 > [§ Decisions](#decisions). The milestones are in
 > `milestones/Live-Upgrades.milestones.org`.
 >
-> LU-AREQ12 to LU-AREQ17 and § Canary Rollout (added 2026-11-18) record the
+> LU-REQ12 to LU-REQ17 and § Canary Rollout (added 2026-11-18) record the
 > operator's decision of that day, that new pins reach a canary first, and
 > the operator's answers of the same day: the parameters this spec
 > recommended (rings, order, soak, gate, pin files) are decided, the
-> operator adopting the recommendation; the fleet-stable rule (LU-AREQ16) is
-> the operator's own; the user-fleet rings (LU-AREQ17) are decided in
+> operator adopting the recommendation; the fleet-stable rule (LU-REQ16) is
+> the operator's own; the user-fleet rings (LU-REQ17) are decided in
 > principle, with their details ☐ Proposed (agent-upgrades /
 > pin-canary-spec, not the operator).
 >
-> | Component                                                                 | Status                                                                                                                                                                                       |
-> | ------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-> | Daemon hot hand-over (`ah server activate-installed-version`)             | ✓ signal-based hand-over ([Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md#current-implementation-signal-based-hand-over)); ⚠ the next launch replaced the successor until LU-M1 (§ Defects) |
-> | Sessions surviving a daemon restart                                       | ⚠ the agents survive and reconnect, but a non-hand-over restart marks them `stopped` (§ Defects)                                                                                            |
-> | Viewer restart without ending the session                                 | ⚠ only for `ah <agent> --detach` + `ah session attach`; the default `ah <agent>` launch hosts the agent PTY in the viewer process                                                           |
-> | Viewer upgrade in the same pane with an "upgrading" placeholder           | ☐ LU-M4                                                                                                                                                                                      |
-> | Windows (runner, viewer host, agent upgrades)                             | ☐ LU-W1 to LU-W3                                                                                                                                                                             |
-> | Agent upgrade policies and safe-checkpoint restart                        | ☐ LU-M5, LU-M6                                                                                                                                                                               |
-> | `ah upgrade` (status, apply, per agent) and the fleet procedure           | ☐ LU-M7                                                                                                                                                                                      |
-> | Canary rollout of pins, hub/client compatibility (LU-AREQ12 to LU-AREQ17) | ☐ decided 2026-11-18, not implemented; LU-M9 to LU-M16                                                                                                                                       |
+> | Component                                                               | Status                                                                                                                                                                                       |
+> | ----------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+> | Daemon hot hand-over (`ah server activate-installed-version`)           | ✓ signal-based hand-over ([Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md#current-implementation-signal-based-hand-over)); ⚠ the next launch replaced the successor until LU-M1 (§ Defects) |
+> | Sessions surviving a daemon restart                                     | ⚠ the agents survive and reconnect, but a non-hand-over restart marks them `stopped` (§ Defects)                                                                                            |
+> | Viewer restart without ending the session                               | ⚠ only for `ah <agent> --detach` + `ah session attach`; the default `ah <agent>` launch hosts the agent PTY in the viewer process                                                           |
+> | Viewer upgrade in the same pane with an "upgrading" placeholder         | ☐ LU-M4                                                                                                                                                                                      |
+> | Windows (runner, viewer host, agent upgrades)                           | ☐ LU-W1 to LU-W3                                                                                                                                                                             |
+> | Agent upgrade policies and safe-checkpoint restart                      | ☐ LU-M5, LU-M6                                                                                                                                                                               |
+> | `ah upgrade` (status, apply, per agent) and the fleet procedure         | ☐ LU-M7                                                                                                                                                                                      |
+> | Canary rollout of pins, hub/client compatibility (LU-REQ12 to LU-REQ17) | ☐ decided 2026-11-18, not implemented; LU-M9 to LU-M16                                                                                                                                       |
 
 ## Summary
 
@@ -70,12 +70,12 @@ where the agent's conversation can be resumed without loss.
 - [Agent-Anti-Halting.md](Agent-Anti-Halting.md): the takeover socket, which
   moves _tool commands_ (not the agent PTY) between processes.
 
-## Authoritative Requirements
+## Requirements
 
 Decided by the operator on 2026-11-03 (direction relayed by the fleet manager
 `agent-upgrades`).
 
-### LU-AREQ1: Minimal survivors
+### LU-REQ1: Minimal survivors
 
 The only per-session process that must stay alive across an upgrade is the
 session runner. It has as few duties as possible. The viewer TUI, the daemon,
@@ -87,7 +87,7 @@ frozen at the version a session started with.
 _Observed by:_ every component but the runner restarts, with the session
 listed `running` throughout and no lost or duplicated events (§ Tests).
 
-### LU-AREQ2: Viewer restarts never disrupt a session
+### LU-REQ2: Viewer restarts never disrupt a session
 
 A viewer exit, crash, multiplexer pane loss or upgrade never ends the
 session. Under a multiplexer (tmux, zellij, screen, … and Agent Harbor's
@@ -100,7 +100,7 @@ _Observed by:_ the pane id, its geometry and the window layout are unchanged
 across a viewer upgrade; the first frame after the placeholder equals the
 runner's screen; the agent's PID is unchanged.
 
-### LU-AREQ3: Agent upgrades are governed by configuration
+### LU-REQ3: Agent upgrades are governed by configuration
 
 Which sessions move to a newly installed third-party agent executable is set
 by configuration, with at least two policies:
@@ -116,7 +116,7 @@ _Observed by:_ with `new-sessions`, a running session's agent PID and
 executable survive the install; with `eager`, the agent is restarted only at
 a safe checkpoint and resumes the same conversation (§ Tests).
 
-### LU-AREQ4: A manual "upgrade now"
+### LU-REQ4: A manual "upgrade now"
 
 An operator (or a manager agent on the operator's behalf) can upgrade a
 session, or every session, now, whatever the policy says.
@@ -125,7 +125,7 @@ _Observed by:_ `ah upgrade <agent>…` (§ CLI) upgrades the sessions of the
 named agents whatever their policy: with `--asap` (the default) at each
 session's next safe checkpoint, with `--now` at once ([OD-13](#od-13-what-upgrade-now-waits-for)).
 
-### LU-AREQ5: Sessions of `ah <agent>` in a tmux pane upgrade smoothly
+### LU-REQ5: Sessions of `ah <agent>` in a tmux pane upgrade smoothly
 
 Sessions launched as `ah <agent>` in a tmux pane
 upgrade through every layer of the table above. The fleet runs no other
@@ -135,7 +135,7 @@ prevents [the pane's launcher] and the `ah <agent>` under it from upgrading
 smoothly".
 _Observed by:_ the fleet test plan (§ Fleet Test Plan) on a real pin rollout.
 
-### LU-AREQ6: One documented fleet procedure per pin rollout
+### LU-REQ6: One documented fleet procedure per pin rollout
 
 After `home-switch` installs a new pin, one documented command (or the
 switch itself) brings every running session on the host to the state the
@@ -143,7 +143,7 @@ policy asks for, and reports what it did to each.
 _Rationale:_ operator direction (d), 2026-11-03.
 _Observed by:_ § Fleet Procedure, run on every pin rollout.
 
-### LU-AREQ7: The daemon upgrade loses nothing
+### LU-REQ7: The daemon upgrade loses nothing
 
 A daemon upgrade with sessions running keeps every session running and
 controllable (input, resize, stop, attach) and loses or duplicates no event.
@@ -190,11 +190,11 @@ pin's runners keep recording:
   every pin.
 
 Decided (operator, 2026-11-18, adopting the recommendation):
-with canary rings (LU-AREQ12) the span above becomes the hub/client window of
-[REST-Service/API.md HCC-AREQ1](REST-Service/API.md#hcc-areq1-a-supported-version-window-in-both-directions),
+with canary rings (LU-REQ12) the span above becomes the hub/client window of
+[REST-Service/API.md HCC-REQ1](REST-Service/API.md#hcc-req1-a-supported-version-window-in-both-directions),
 because a canary ring runs pins the rest of the fleet has not reached yet
-(LU-AREQ13): every pin the fleet still runs, until the whole fleet has run a
-newer one stable for 3 days (LU-AREQ16).
+(LU-REQ13): every pin the fleet still runs, until the whole fleet has run a
+newer one stable for 3 days (LU-REQ16).
 
 _Observed 2026-11-06 in pin 12's review:_ candidate 9825f3f6 inserted
 `patch_id_sha256` into `SessionGitCommitAttributedEvent`, so commit events
@@ -202,7 +202,7 @@ were lost between that build and pin 11 in both directions. It also added
 the telemetry-badge migration, after which a rollback to pin 11's daemon
 would refuse its own `daemon.sqlite`.
 
-### LU-AREQ8: A safe checkpoint is the end of a turn
+### LU-REQ8: A safe checkpoint is the end of a turn
 
 A safe checkpoint is the end of a turn with no sub-agents running and no
 pending tool executions. Monitors and similar long-lived watchers do not by
@@ -213,7 +213,7 @@ upgrade forever.
 _Observed by:_ an upgrade waits while a tool call or sub-agent runs, and
 proceeds at the turn's end with a watcher running (§ Tests).
 
-### LU-AREQ9: Every restart captures what was running and tells the agent
+### LU-REQ9: Every restart captures what was running and tells the agent
 
 Before every restart (upgrade, supervisor restart, recovery), Agent Harbor
 captures what is running: background shells and their commands, monitors
@@ -226,7 +226,7 @@ _Rationale:_ operator decision, 2026-11-03.
 _Observed by:_ the capture event and the summary in the first prompt after a
 restart (§ Tests).
 
-### LU-AREQ10: Generic detection, small declared per-agent part
+### LU-REQ10: Generic detection, small declared per-agent part
 
 Checkpoint and capture are detected agent-agnostically wherever Agent Harbor
 already observes the agent (the LLM proxy's view of the API stream, the
@@ -239,7 +239,7 @@ _Rationale:_ operator direction, 2026-11-03.
 _Observed by:_ every agent spec has one Live-upgrade declaration; the
 discrepancy test (§ Tests).
 
-### LU-AREQ12: A new pin reaches a canary ring first, never every host at once
+### LU-REQ12: A new pin reaches a canary ring first, never every host at once
 
 ☐ Not met. Decided by the operator on 2026-11-18:
 
@@ -249,7 +249,7 @@ discrepancy test (§ Tests).
 
 A new Agent Harbor pin is deployed to a small canary ring of hosts first. It
 reaches the hub and the remaining hosts only after it has been promoted
-(LU-AREQ14), and the order in which the hub and the clients move follows the
+(LU-REQ14), and the order in which the hub and the clients move follows the
 hub/client compatibility rules
 ([REST-Service/API.md § Hub/client version compatibility](REST-Service/API.md#hubclient-version-compatibility)).
 The rings, the order and the promotion criteria are in § Canary Rollout,
@@ -263,7 +263,7 @@ Nothing limited how many hosts saw it before anyone did.
 _Observed by:_ the rollout record of every pin shows the canary stage, its
 soak and its gate report before any other host received the pin.
 
-### LU-AREQ13: The hub and its clients move in an order the compatibility window allows
+### LU-REQ13: The hub and its clients move in an order the compatibility window allows
 
 ☐ Not met. Decided: the operator's "tricky with hub updates that also require
 client updates and vice versa", answered by the compatibility decision of the
@@ -271,24 +271,24 @@ same message.
 
 No pin requires its hub and its clients to move together. Every pin's hub
 serves the previous stable pin's clients, and every pin's clients work
-against the previous stable pin's hub (HCC-AREQ1, checked by HCC-AREQ5 before
+against the previous stable pin's hub (HCC-REQ1, checked by HCC-REQ5 before
 the pin is cut). A change that cannot meet that is split into an additive pin
 that ships first and a later pin that relies on it, in the way a bridge pin
 precedes a migration the previous pin cannot open (§ Fleet Procedure, "Cutting
 a pin").
 
-The rollback rules follow from the same window: LU-AREQ7's compatibility "one
+The rollback rules follow from the same window: LU-REQ7's compatibility "one
 fleet pin in both directions" becomes, for the daemon, its runners and the
-hub's database, the window of HCC-AREQ1, because during a canary rollout the
-canary ring runs pins the stable ring has not reached. This widens LU-AREQ7
+hub's database, the window of HCC-REQ1, because during a canary rollout the
+canary ring runs pins the stable ring has not reached. This widens LU-REQ7
 (operator, 2026-11-18, adopting the recommendation).
 
-_Observed by:_ the matrix of HCC-AREQ5 for every pin; § Canary Rollout's
+_Observed by:_ the matrix of HCC-REQ5 for every pin; § Canary Rollout's
 stages never need two rings to move at once.
 
-### LU-AREQ14: A pin is promoted only on health signals and a soak time
+### LU-REQ14: A pin is promoted only on health signals and a soak time
 
-☐ Not met. Decided: canary deployments (LU-AREQ12), and "ah in general should
+☐ Not met. Decided: canary deployments (LU-REQ12), and "ah in general should
 note have high CPU usage" (the alerts are Fleet-Observability's, owned by
 observability-mgr).
 
@@ -300,14 +300,14 @@ its report is attached to the promotion.
 _Observed by:_ a promotion without a passing report is refused (§ Canary
 Rollout, "Pin files").
 
-### LU-AREQ15: Any stage of a rollout is undone by one step
+### LU-REQ15: Any stage of a rollout is undone by one step
 
 ☐ Not met. Decided: implied by canary deployments, whose point is that a bad
 pin stops at the canary.
 
 Rolling a ring back to the pin it ran before is one change (the ring's pin
 file, § Canary Rollout), deployed by the same path as a promotion, and loses
-no session (LU-AREQ7 in the window of LU-AREQ13). That includes the hub: a
+no session (LU-REQ7 in the window of LU-REQ13). That includes the hub: a
 hub of the previous pin opens the database the new hub migrated, as the
 daemon does (`ahead`, [Local-State-Classes.md § Classes](Local-State-Classes.md#classes)),
 instead of refusing a database newer than its newest migration as infra's hub
@@ -317,7 +317,7 @@ unit does today (dotfiles `docs/agent-harbor-deployment.md` § 7,
 _Observed by:_ the canary stage of the Fleet Test Plan rolls one canary host
 back and forward again; a hub rollback test on the fleet end-to-end harness.
 
-### LU-AREQ16: Support for an older pin ends only after the whole fleet has run a newer one stable for 3 days
+### LU-REQ16: Support for an older pin ends only after the whole fleet has run a newer one stable for 3 days
 
 ☐ Not met. Decided by the operator on 2026-11-18:
 
@@ -325,7 +325,7 @@ back and forward again; a hub rollback test on the fleet end-to-end harness.
 > upgraded and demonstrated to run stable for 3 days.
 
 A pin's clients and server stay inside the window of every later pin
-([REST-Service/API.md HCC-AREQ1](REST-Service/API.md#hcc-areq1-a-supported-version-window-in-both-directions))
+([REST-Service/API.md HCC-REQ1](REST-Service/API.md#hcc-req1-a-supported-version-window-in-both-directions))
 until every host of every ring (§ Canary Rollout), the hub among them, runs a
 newer pin, and the fleet has then run stable for 72 consecutive hours.
 "Stable" is the promotion gate of § Canary Rollout, with the same signals and
@@ -333,13 +333,13 @@ thresholds, holding on every fleet host and the hub for the whole 72 hours;
 the evidence is a passing `ah fleet rollout check --stage fleet --hours 72`
 report in the rollout record. Only after that may a later pin raise its fleet
 floor past the older pin, and an older pin's host that reappears is then
-refused clearly (HCC-AREQ4), never served wrongly.
+refused clearly (HCC-REQ4), never served wrongly.
 _Rationale:_ the operator's rule; internal pins have no users outside the
 fleet, so their support can end as soon as no fleet host needs it.
 _Observed by:_ the actions repository's CI refusing a pin whose fleet floor
 is above a pin the record does not show as dropped (§ Pin files).
 
-### LU-AREQ17: A user's fleet with automatic updates can roll out in rings
+### LU-REQ17: A user's fleet with automatic updates can roll out in rings
 
 ☐ Not met. Decided by the operator on 2026-11-18:
 
@@ -359,7 +359,7 @@ soak hints) comes from the release channels' metadata
 from the user's own reading of the release notes. The details are in
 § Canary Rollout, "User fleets", and are ☐ Proposed (agent-upgrades / pin-canary-spec, not the operator).
 _Rationale:_ users in the wild meet the same hub/client skew as our fleet
-(HCC-AREQ6), and a user fleet that updates every host at once repeats
+(HCC-REQ6), and a user fleet that updates every host at once repeats
 2026-11-18.
 _Observed by:_ a self-hosted fleet on the fleet end-to-end harness, with two
 rings and automatic updates, taking a release from a recorded channel
@@ -433,7 +433,7 @@ launch replaced the successor, and the replacement marked both sessions
 
 ## Target Process Model
 
-Serves: LU-AREQ1, LU-AREQ2, LU-AREQ5.
+Serves: LU-REQ1, LU-REQ2, LU-REQ5.
 
 ```text
 per-user service manager (systemd --user / launchd / the daemon's own setsid)
@@ -473,7 +473,7 @@ control socket, and keeps working when no daemon is reachable.
 
 ### Who starts the runner
 
-Serves: LU-AREQ1.
+Serves: LU-REQ1.
 
 A runner is never a descendant of the viewer, of a multiplexer pane, or of
 another session's supervised tree. One parenting model serves the runner,
@@ -637,7 +637,7 @@ implemented in LU-M2 (`crates/ah-server/src/daemon_spawn_route.rs`):
 
 ### What the foreground viewer still owes the person who launched it
 
-Serves: LU-AREQ2, LU-AREQ5.
+Serves: LU-REQ2, LU-REQ5.
 
 The launcher that runs `ah <agent>` in a pane, and its callers, read `ah <agent>`'s exit status, and a
 person expects the pane to behave as if the agent ran in it:
@@ -671,7 +671,7 @@ person expects the pane to behave as if the agent ran in it:
 
 ## Viewer Upgrades
 
-Serves: LU-AREQ2.
+Serves: LU-REQ2.
 
 ### Trigger
 
@@ -955,7 +955,7 @@ conversation.
 
 ## Session Activity, Checkpoints and Restart Capture
 
-Serves: LU-AREQ3, LU-AREQ4, LU-AREQ8, LU-AREQ9. Applies to every restart
+Serves: LU-REQ3, LU-REQ4, LU-REQ8, LU-REQ9. Applies to every restart
 that resumes an agent's conversation: an upgrade (§ Agent Upgrades), and
 every "restore and resume" row of Agent-Session-Supervision.md §5 (crash,
 OOM, vanished process, host reboot, maintenance).
@@ -984,7 +984,7 @@ declaration provides one, from the agent's own report.
 | `queued_input`    | prompts queued but not yet taken by the agent                                                        |
 | `draft`           | the half-typed input line; kept outside the capture (§ Safe checkpoint)                              |
 
-### Safe checkpoint (LU-AREQ8)
+### Safe checkpoint (LU-REQ8)
 
 The checkpoint and the inbox's "needs input" are two predicates over the
 same activity record and session state, defined in
@@ -1201,7 +1201,7 @@ holds_since }` whenever the blockers of its activity record change (at
 >   clock runs behind shortens the quiet period by the skew.
 >
 >   _Amendment (RA-M1a, agreed with the Single-Instance Work plan's verifier
->   ah-redundancy-audit on 2026-11-25, under AD-AREQ9 and
+>   ah-redundancy-audit on 2026-11-25, under AD-REQ9 and
 >   [Auto-Daemonization.md § Work that runs once per host](Auto-Daemonization.md#work-that-runs-once-per-host), R1):_
 >   the daemon holding the runner's link records a report only when its
 >   payload changes. It notes each unchanged repetition in memory
@@ -1265,7 +1265,7 @@ tool in either source is running). A verified example: Claude Code reported
 an auto-backgrounded task as ended (exit 130) while AH's relay keeper kept
 its process running for 8 minutes.
 
-### The restart capture (LU-AREQ9)
+### The restart capture (LU-REQ9)
 
 Before **every** restart (an upgrade, a supervisor restart, a recovery), the
 runner writes a `session.restart.capture` event with the activity record at
@@ -1521,7 +1521,7 @@ first ([OD-20](#od-20-upgrading-to-an-agent-version-no-declaration-covers)).
 
 ## Agent Upgrades
 
-Serves: LU-AREQ3, LU-AREQ4.
+Serves: LU-REQ3, LU-REQ4.
 
 ### Detecting a pending upgrade
 
@@ -1681,7 +1681,7 @@ pending upgrade.
 ```toml
 [upgrades]
 # What happens to running sessions when a new third-party agent executable
-# is installed. Serves LU-AREQ3.
+# is installed. Serves LU-REQ3.
 agent-policy = "new-sessions"   # "new-sessions" (default) | "eager"; the fleet sets "eager"
 # How long an upgrade at a checkpoint may wait for background work and
 # watchers to end before it proceeds and captures them (OD-15).
@@ -1701,14 +1701,14 @@ outside a managed fleet; the fleet's configuration sets `eager` ([OD-2](#od-2-th
 
 ### Safe checkpoints
 
-Serves: LU-AREQ3. Defined once for every restart in
+Serves: LU-REQ3. Defined once for every restart in
 [§ Session Activity, Checkpoints and Restart Capture](#session-activity-checkpoints-and-restart-capture):
 an upgrade waits for a `checkpoint` there, and the capture and resume summary
 of that section are part of every stop and resume below.
 
 ### Stop and resume
 
-Serves: LU-AREQ3, LU-AREQ4, LU-AREQ7.
+Serves: LU-REQ3, LU-REQ4, LU-REQ7.
 
 The **old runner** drives the replacement, because it is the only process
 that holds everything the new one must inherit: the full launch environment
@@ -2427,7 +2427,7 @@ reason }`, where `reason` is the code of the failure that led to the rollback.
 
 ## Which Binaries a Restart Uses
 
-Serves: LU-AREQ3, LU-AREQ4, LU-AREQ7. Amends
+Serves: LU-REQ3, LU-REQ4, LU-REQ7. Amends
 [Agent-Session-Supervision.md](Agent-Session-Supervision.md) §3, §5, §7.5 and
 §9.2, which record the agent's version and executable identity in the launch
 capsule but did not say which binary a restart runs.
@@ -2469,7 +2469,7 @@ and **policy**. The `new-sessions` recovery rows and the resume row follow
 | Rollback of a failed version transition                                                   | the transition's **source** agent and runner   | same                                                                        | rollback epoch from the same checkpoint                                                                              |
 
 ¹ Agent Harbor's own runner is upgraded at any restart that happens anyway:
-`new-sessions` governs the third-party agent's executable (LU-AREQ3), and
+`new-sessions` governs the third-party agent's executable (LU-REQ3), and
 the current runner runs every agent version the previous one did. When the
 current runner's recovery-capability revision
 (Agent-Session-Supervision.md §6) does not admit the recorded agent version
@@ -2621,7 +2621,7 @@ specifies in full before it is implemented:
 
 ## Display
 
-Serves: LU-AREQ3, LU-AREQ6.
+Serves: LU-REQ3, LU-REQ6.
 
 - `ah session list` gains an `UPGRADE` column: empty, `pending agent
 2.1.312→2.1.320`, `pending agent … (untested, probing)`, `pending agent …
@@ -2743,7 +2743,7 @@ Serves: LU-AREQ3, LU-AREQ6.
 
 ## CLI
 
-Serves: LU-AREQ4, LU-AREQ6.
+Serves: LU-REQ4, LU-REQ6.
 
 ```text
 ah upgrade status [--json]
@@ -2846,7 +2846,7 @@ ah upgrade (<AGENT>… | --all | --session <SESSION_ID>…) [--asap | --now]
     (`notify_wait_secs + fallback_wait_secs` plus 30 s, then plus 120 s; 180 s
     and 300 s by default, § Stop and resume).
 
-- `ah upgrade <AGENT>…` (for example `ah upgrade claude codex`): LU-AREQ4
+- `ah upgrade <AGENT>…` (for example `ah upgrade claude codex`): LU-REQ4
   ([OD-13](#od-13-what-upgrade-now-waits-for)). It upgrades every running session of the named agents (`--all`:
   of every agent), or the sessions given with `--session`, to the
   current executable, whatever the policy.
@@ -2869,13 +2869,13 @@ ah upgrade (<AGENT>… | --all | --session <SESSION_ID>…) [--asap | --now]
 
 ## Fleet Procedure
 
-Serves: LU-AREQ6. Until LU-M7 lands, the procedure is the interim one below.
+Serves: LU-REQ6. Until LU-M7 lands, the procedure is the interim one below.
 
 ☐ Planned: a pin is cut at a commit whose version no earlier pin had, since a
 fleet build bumps the build number ([Versioning-Strategy.md § Fleet Builds](Versioning-Strategy.md#fleet-builds)).
 
 **Cutting a pin.** The candidate passes `just test-pin-compatibility`
-(LU-AREQ7) before the pin is cut, and the golden bytes are extended from the
+(LU-REQ7) before the pin is cut, and the golden bytes are extended from the
 pin's own commit. A candidate whose migrations the current pin cannot open is
 preceded by a **bridge pin**: the current pin's commit plus only the change
 that lets it open them, rolled out first, so that a failed hand-over to the
@@ -2883,7 +2883,7 @@ candidate can always fall back. This applies whenever a pin carries a
 migration that the build it replaces would refuse; since `ahead`, that is
 only a migration the previous pin cannot read (a flatten, or a
 backward-incompatible change).
-_Manager decision (agent-upgrades, 2026-11-06), under LU-AREQ7 and the
+_Manager decision (agent-upgrades, 2026-11-06), under LU-REQ7 and the
 operator's rule that upgrades never disrupt work:_ bridge pins are used
 because a hand-over must always be able to fall back, and a bridge that hands
 over cleanly costs nothing visible. Pin 12 adds the telemetry-badge migration
@@ -2891,13 +2891,17 @@ over pin 11 (efe2c0ec9c0), which predates `ahead`. Its bridge, pin 11b, is
 6222559f486 on branch `pin11b-bridge`: efe2c0ec9c0 plus only the `ahead`
 runner change of f278fb110 (`crates/ah-db-migrations` and its tests).
 
+☐ Planned: `just test-pin-compatibility` also holds the golden bytes of every
+`TaskManagerMessage` frame that a follower can receive, as it does for
+`SessionEvent`, so that a new or changed frame can't be added unseen.
+
 **Rings (after LU-M13).** A pin reaches the hosts in the stages of
-§ Canary Rollout, never every host in one pass (LU-AREQ12); each stage runs
+§ Canary Rollout, never every host in one pass (LU-REQ12); each stage runs
 the procedure below on its own hosts. Decided (operator, 2026-11-18, adopting the recommendation).
 
 **Cutting a pin, compatibility.** Decided (operator, 2026-11-18, adopting the recommendation): `just test-pin-compatibility` also runs the hub/client skew
 matrix (`just test-hub-client-skew`,
-[REST-Service/API.md HCC-AREQ5](REST-Service/API.md#hcc-areq5-every-pin-and-every-release-is-tested-against-the-windows-edges)),
+[REST-Service/API.md HCC-REQ5](REST-Service/API.md#hcc-req5-every-pin-and-every-release-is-tested-against-the-windows-edges)),
 and a candidate whose server or clients fail it is not cut.
 
 **Target (after LU-M7).** `home-switch` runs `ah upgrade apply` as the user
@@ -2907,7 +2911,7 @@ use instead of installing the bare package; dotfiles issue
 `2026-11-03-home-switch-never-hands-the-per-user-daemon-over`). A fleet Mac
 is the exception once BPP-M4 lands (AQ7's code is on `agents`): its pin then
 arrives as the
-signed bundle through the PKG-AREQ8 deploy, and its daemon upgrades in place
+signed bundle through the PKG-REQ8 deploy, and its daemon upgrades in place
 (§ Daemon replacement, "Which binary a supervisor starts on macOS"). The manager then runs, on each
 host:
 
@@ -2963,10 +2967,10 @@ new Agent Harbor session id.
 
 ## Canary Rollout
 
-Serves: LU-AREQ12 to LU-AREQ17, LU-AREQ6. Recommended by agent-upgrades
+Serves: LU-REQ12 to LU-REQ17, LU-REQ6. Recommended by agent-upgrades
 (pin-canary-spec) and decided by the operator on 2026-11-18, who adopted the
-recommendation and added the fleet-stable rule (LU-AREQ16) and user fleets
-(LU-AREQ17):
+recommendation and added the fleet-stable rule (LU-REQ16) and user fleets
+(LU-REQ17):
 
 > I think we need to go for at least 3 months of supporting users in the
 > wild. We can drop the support for internal pins as soon as the entire fleet
@@ -3008,7 +3012,7 @@ Each stage moves one ring to the candidate pin C, from the stable pin S:
    the wild who upgrades their client first. Soak: 24 hours.
 2. **`hub`.** The hub runs C against the stable clients of S: the
    new-server, old-client direction, the configuration of 2026-11-18, now
-   reached only after HCC-AREQ5 has tested it and the canary has soaked.
+   reached only after HCC-REQ5 has tested it and the canary has soaked.
    Soak: 6 hours.
 3. **`stable`.** The remaining hosts move to C. The rollout ends when every
    host reports C and the Fleet Test Plan's stage 3 holds.
@@ -3018,7 +3022,7 @@ The order is the same for every pin. A pin whose delta touches only the hub
 may skip the canary soak, not the canary stage; a pin that touches only
 clients still passes through the hub stage, which then changes nothing on the
 hub's side but its host's own clients. No stage moves two rings at once, and
-at any time the rings span at most the window of HCC-AREQ1 (LU-AREQ13).
+at any time the rings span at most the window of HCC-REQ1 (LU-REQ13).
 
 A new candidate may enter `canary` while the previous one is still in a later
 stage, as long as the window holds; the earlier candidate's later stages then
@@ -3033,15 +3037,15 @@ recorded in the rollout record.
 
 A stage passes when, over its whole soak, on the ring's hosts and on the hub:
 
-| Signal           | Healthy when                                                                                                                                                                                                                                   | Source                                                           |
-| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
-| Alerts           | none of Fleet-Observability's alerts fired for the ring's hosts or the hub (the alerts observability-mgr is adding, the CPU alert among them)                                                                                                  | Fleet-Observability.md, as observability-mgr specifies it        |
-| CPU              | no Agent Harbor process (hub, daemon, recorder, follower, viewer, LLM proxy) used more than half of one core averaged over 5 minutes, unless the alerts define it                                                                              | the alerts, or `ah daemon status` and the process table          |
-| Hub errors       | the hub's `5xx` and timeout ratio, and the p95 latency of each route, no worse than in the 24 hours before the stage, beyond noise (2× ratio, 1.5× latency)                                                                                    | the hub's metrics (Fleet-Observability.md § 5)                   |
-| Compatibility    | no client listed `incompatible`; every ring host's daemon and proxy report C to the hub; every recorder reports C, or is a `runner behind` that OD-14 keeps on its build and reports a pin the compatibility window (LU-AREQ13) still supports | the hub's client table (HCC-AREQ2)                               |
-| Session survival | every session running on a ring host before its switch is running after it or ended by its own agent; none `stopped`, `failed` or `interrupted` by the rollout                                                                                 | `ah upgrade status` before and after, Fleet Test Plan stage 3    |
-| Executors        | every executor in the ring reconnected within 2 minutes of its switch and did not reconnect more than 3 times an hour afterwards; the hub's count is unchanged                                                                                 | the hub's executor presence (Fleet-Observability.md FOBS-AREQ11) |
-| Use              | each canary host ran at least one real session for 2 hours of the soak, with a daemon hand-over and a recorder reconnect                                                                                                                       | the session list                                                 |
+| Signal           | Healthy when                                                                                                                                                                                                                                  | Source                                                          |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| Alerts           | none of Fleet-Observability's alerts fired for the ring's hosts or the hub (the alerts observability-mgr is adding, the CPU alert among them)                                                                                                 | Fleet-Observability.md, as observability-mgr specifies it       |
+| CPU              | no Agent Harbor process (hub, daemon, recorder, follower, viewer, LLM proxy) used more than half of one core averaged over 5 minutes, unless the alerts define it                                                                             | the alerts, or `ah daemon status` and the process table         |
+| Hub errors       | the hub's `5xx` and timeout ratio, and the p95 latency of each route, no worse than in the 24 hours before the stage, beyond noise (2× ratio, 1.5× latency)                                                                                   | the hub's metrics (Fleet-Observability.md § 5)                  |
+| Compatibility    | no client listed `incompatible`; every ring host's daemon and proxy report C to the hub; every recorder reports C, or is a `runner behind` that OD-14 keeps on its build and reports a pin the compatibility window (LU-REQ13) still supports | the hub's client table (HCC-REQ2)                               |
+| Session survival | every session running on a ring host before its switch is running after it or ended by its own agent; none `stopped`, `failed` or `interrupted` by the rollout                                                                                | `ah upgrade status` before and after, Fleet Test Plan stage 3   |
+| Executors        | every executor in the ring reconnected within 2 minutes of its switch and did not reconnect more than 3 times an hour afterwards; the hub's count is unchanged                                                                                | the hub's executor presence (Fleet-Observability.md FOBS-REQ11) |
+| Use              | each canary host ran at least one real session for 2 hours of the soak, with a daemon hand-over and a recorder reconnect                                                                                                                      | the session list                                                |
 
 ### `ah fleet rollout check`
 
@@ -3058,11 +3062,11 @@ impression of the logs.
 ```sh
 ah fleet rollout check --stage canary --pin <rev>    # after the canary soak
 ah fleet rollout check --stage hub --pin <rev>       # after the hub soak
-ah fleet rollout check --stage fleet --hours 72      # LU-AREQ16: whole fleet stable for 3 days
+ah fleet rollout check --stage fleet --hours 72      # LU-REQ16: whole fleet stable for 3 days
 ```
 
 `--stage fleet` evaluates the same signals on every host of every ring for
-the given hours, and is the evidence LU-AREQ16 asks for before support for
+the given hours, and is the evidence LU-REQ16 asks for before support for
 older pins is dropped. A user fleet (below) runs the same command against its
 own hub.
 
@@ -3101,7 +3105,7 @@ pins/agent-harbor.json          tool "agent-harbor"          ring stable (the ag
   read from the tree). A third check refuses a pin whose fleet floor
   (`minPinRevision`) is above a pin the fleet still runs or has not run a
   newer pin over for a passing `--stage fleet --hours 72` report
-  (LU-AREQ16). Between rollouts all three files are equal.
+  (LU-REQ16). Between rollouts all three files are equal.
 - **Readers.** A reader that knows nothing of rings reads `agent-harbor.json`
   and gets the stable pin, as agreed. infra's `lib/agent-harbor-pin.nix`
   takes `{ system, ring }` and reads `agent-harbor-<ring>.json`, or
@@ -3134,13 +3138,13 @@ reads).
 ### Rollout record
 
 Each rollout keeps one record, in the pin's pull requests: the candidate, its
-HCC-AREQ5 report, each stage's start, soak end, gate report and promotion,
-any rollback with its cause, and the fleet-stable report of LU-AREQ16 once
+HCC-REQ5 report, each stage's start, soak end, gate report and promotion,
+any rollback with its cause, and the fleet-stable report of LU-REQ16 once
 the whole fleet has run the pin for 3 days.
 
 ### User fleets
 
-Serves LU-AREQ17. ☐ Proposed (agent-upgrades / pin-canary-spec, not the operator).
+Serves LU-REQ17. ☐ Proposed (agent-upgrades / pin-canary-spec, not the operator).
 
 A user's fleet is a self-hosted hub with its executors and clients
 ([Self-Hosted-Fleet.md](Self-Hosted-Fleet.md)); "automatic updates" is the
@@ -3158,7 +3162,7 @@ updates on:
   the canary ring when it is published and its metadata says the fleet's
   current release is inside its window; a release whose window would refuse
   a host the fleet still runs is not taken automatically, and the hub says
-  why (HCC-AREQ6).
+  why (HCC-REQ6).
 - **Soaks and urgency.** The soaks are the ones above unless the release
   metadata carries other hints (a security release's shorter soak); the
   administrator may lengthen them, not shorten them below the metadata's.
@@ -3191,7 +3195,7 @@ says which one is missing.
 
 ### Daemon identity (LU-M1)
 
-Serves: LU-AREQ7.
+Serves: LU-REQ7.
 
 A daemon's PID-file `version` is the payload identity
 (`payload_version_for_executable`) of its **identity executable**, chosen by the
@@ -3276,7 +3280,7 @@ is a daemon for which all of these hold:
   as the one in the client's spawn environment (compared by canonical
   parent and final name);
 - where the kernel refuses `/proc/<pid>/exe` or `/proc/<pid>/environ`
-  (`EACCES`: a non-dumpable daemon, APR-AREQ6), the `executable` and
+  (`EACCES`: a non-dumpable daemon, APR-REQ6), the `executable` and
   `runtime_root` the daemon published in its PID file
   ([Auto-Daemonization.md](Auto-Daemonization.md) § _PID file_) stand in for
   the refused entry, for a process whose real uid is the client's. A PID file
@@ -3310,7 +3314,7 @@ and the identity rule applied. Two alternatives were rejected:_
 
 ### Daemon replacement (LU-M2)
 
-Serves: LU-AREQ1, LU-AREQ7.
+Serves: LU-REQ1, LU-REQ7.
 
 The payload identity of LU-M1 says only whether two builds are the same; it
 cannot be ordered. "Current" is a separate fact, implemented in LU-M2
@@ -3451,7 +3455,7 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
     names, so a dev daemon of an older build that holds the per-user socket
     keeps it across a hot upgrade; only a restart moves it. An `AH_HOME`
     daemon's socket moved to `$AH_HOME/run/task-manager/` on 2026-11-25
-    (AD-AREQ10): a successor handed the transition path
+    (AD-REQ10): a successor handed the transition path
     `$AH_HOME/task-manager.sock` serves it and binds the
     `run/task-manager/` socket too, and keeps the transition path in its
     PID file's `task_manager_sock`, so a rollback successor of an older
@@ -3467,11 +3471,11 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
 - **Which binary a supervisor starts on macOS.** _Aligned on 2026-11-24, at
   agent-upgrades' request, with the operator's decisions on the macOS
   daemon:
-  [Computer-Use.md DMI-AREQ1, decision D6](Computer-Use/Computer-Use.md#dmi-areq1-one-grant-to-agent-harbor-makes-ah-desktop-work-from-anywhere)
+  [Computer-Use.md DMI-REQ1, decision D6](Computer-Use/Computer-Use.md#dmi-req1-one-grant-to-agent-harbor-makes-ah-desktop-work-from-anywhere)
   of 2026-11-12, the three decisions beside it ("Activation on macOS hands
   over in place", 2026-11-20; "Never displace the bundle", 2026-11-21; "The
   bundle wins on fleet Macs too", 2026-11-23), and
-  [Packaging.md PKG-AREQ8](Packaging.md#pkg-areq8-a-fleet-macs-deploy-installs-the-full-end-user-app-activates-every-part-of-it-and-checks-it-statusapproved)
+  [Packaging.md PKG-REQ8](Packaging.md#pkg-req8-a-fleet-macs-deploy-installs-the-full-end-user-app-activates-every-part-of-it-and-checks-it-statusapproved)
   of 2026-11-21. The three later decisions are recorded and built by the
   Agent-Driven Acquisition Gaps milestone AQ7. AQ7's code is on `agents`
   since 2026-11-25 (merge 143a9c86ff), and its live checks on a Mac are
@@ -3532,11 +3536,11 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
 
   - **Fleet Macs get the pin as that bundle** (decision of 2026-11-23). A
     fleet Mac's deploy installs the CI-signed full end-user app and
-    activates every part of it (PKG-AREQ8, planned as BPP-M4), so the
+    activates every part of it (PKG-REQ8, planned as BPP-M4), so the
     fleet's pinned build reaches the Mac as the bundle, and the bundle's
     daemon is the one that runs, not the Nix-pinned `ah`. The same CI step
     signs the standalone `ah`, which fleet Macs install next to the app
-    ([PKG-AREQ9](Packaging.md#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-the-fleet-store-statusapproved)).
+    ([PKG-REQ9](Packaging.md#pkg-req9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-the-fleet-store-statusapproved)).
   - **With no bundle installed** (a Nix-only Mac, a developer's), the
     daemon is still started through launchd (D6), its registration may name
     the Nix-store or activation-store build, and an upgrade still execs in
@@ -3666,7 +3670,7 @@ Test: `e2e_public_activation_reaps_runner_references_whose_process_is_gone`
 
 ## Tests
 
-Serves: every LU-AREQ. Each test writes its own evidence directory and prints
+Serves: every LU-REQ. Each test writes its own evidence directory and prints
 only its path on failure; the LLM is the scenario mock (`llm-api-proxy
 test-server`), and every agent, runner, viewer and daemon is the real binary.
 
@@ -3685,7 +3689,7 @@ test-server`), and every agent, runner, viewer and daemon is the real binary.
 | `viewer_upgrade_falls_back_to_previous_build`                                                      | a broken new build leaves the previous viewer running                                                                                                                                                                                                                                                                                                                                                                           | LU-M4     |
 | `checkpoint_waits_for_running_tool` / `_open_menu`                                                 | no checkpoint while a tool runs or awaits approval, or a menu is open                                                                                                                                                                                                                                                                                                                                                           | LU-M5     |
 | `checkpoint_waits_for_sub_agent`                                                                   | a running sub-agent (Claude Code `Task`) postpones the checkpoint until `SubagentStop` and the end of the turn                                                                                                                                                                                                                                                                                                                  | LU-M5     |
-| `checkpoint_not_blocked_by_watcher`                                                                | a Monitor watcher and a background shell do not postpone the checkpoint; both appear in the capture (LU-AREQ8)                                                                                                                                                                                                                                                                                                                  | LU-M5     |
+| `checkpoint_not_blocked_by_watcher`                                                                | a Monitor watcher and a background shell do not postpone the checkpoint; both appear in the capture (LU-REQ8)                                                                                                                                                                                                                                                                                                                   | LU-M5     |
 | `capture_lists_background_watchers_schedules_menus_queue_<agent>`                                  | per agent and tested version: each item class the declaration says is observable is in `session.restart.capture`; the others are `"unobservable"`                                                                                                                                                                                                                                                                               | LU-M5     |
 | `capture_is_redacted`                                                                              | a background command with a token-shaped argument and a queued prompt with a secret are `[redacted]` in the capture and the summary                                                                                                                                                                                                                                                                                             | LU-M5     |
 | `resume_summary_in_first_prompt`                                                                   | after an upgrade and after a crash recovery, the mock LLM receives the summary in the first request after the resume, under the 2 KiB / 20-item cap, with the overflow line when past it, delivered by the rules of § The resume summary (OD-17)                                                                                                                                                                                | LU-M6     |
@@ -3703,8 +3707,8 @@ test-server`), and every agent, runner, viewer and daemon is the real binary.
 | `new_sessions_policy_leaves_running_sessions`                                                      | an install, then a safe checkpoint with the upgrade pending: no restart (agent PID and executable unchanged) and `ah session list` shows `pending agent`                                                                                                                                                                                                                                                                        | LU-M6     |
 | `upgrade_rollback_to_previous_executable`                                                          | a failing new executable leaves the session on the old one, `running`, with its native session files restored (OD-11)                                                                                                                                                                                                                                                                                                           | LU-M6     |
 | `agent_upgrade_keeps_the_pane_and_exit_status`                                                     | an eager upgrade of an `ah <agent>`-in-a-tmux-pane session: the pane, its launcher and the viewer process survive; a later final exit reports the agent's status                                                                                                                                                                                                                                                                | LU-M6     |
-| `old_runner_events_decode_in_the_successor`                                                        | an event stream recorded from the fleet's previous pin (golden bytes of every `SessionEvent` variant it sends inside `SessionEventSeq`) decodes in the current daemon with nothing dropped (LU-AREQ7)                                                                                                                                                                                                                           | LU-M5     |
-| `events_continue_across_runner_generations`                                                        | sequence numbers continue across a runner replacement with no gap or duplicate (LU-AREQ7)                                                                                                                                                                                                                                                                                                                                       | LU-M6     |
+| `old_runner_events_decode_in_the_successor`                                                        | an event stream recorded from the fleet's previous pin (golden bytes of every `SessionEvent` variant it sends inside `SessionEventSeq`) decodes in the current daemon with nothing dropped (LU-REQ7)                                                                                                                                                                                                                            | LU-M5     |
+| `events_continue_across_runner_generations`                                                        | sequence numbers continue across a runner replacement with no gap or duplicate (LU-REQ7)                                                                                                                                                                                                                                                                                                                                        | LU-M6     |
 | `input_before_the_fence_aborts_the_transition`                                                     | a keystroke between the checkpoint and the fence reaches the agent and postpones the upgrade                                                                                                                                                                                                                                                                                                                                    | LU-M6     |
 | `upgrade_with_two_viewers`                                                                         | two attached viewers both show the placeholder and both repaint after the resume                                                                                                                                                                                                                                                                                                                                                | LU-M6     |
 | `viewer_and_agent_upgrade_at_once`                                                                 | a viewer upgrade requested during `RunnerReplacing` waits for `RunnerReplaced` and succeeds                                                                                                                                                                                                                                                                                                                                     | LU-M6     |
@@ -3741,7 +3745,7 @@ advanced twice and the profile change in its rollback form.
 
 ## Fleet Test Plan
 
-Serves: LU-AREQ5, LU-AREQ6.
+Serves: LU-REQ5, LU-REQ6.
 
 1. **Canary host, test sessions only.** On one host, in an isolated
    `AH_HOME` with its own daemon, start three `ah <agent>`-in-a-tmux-pane sessions
@@ -3778,7 +3782,7 @@ for the default flag, `--soon` and `--asap`; this spec uses `--asap`.
 ### OD-1: What closing the pane of a foreground launch means
 
 - (a) The session keeps running detached; `ah session attach --running`
-  reopens a window for it. _(recommended: it is what LU-AREQ2 asks of pane
+  reopens a window for it. _(recommended: it is what LU-REQ2 asks of pane
   loss, and a closed pane is indistinguishable from a lost one.)_
 - (b) Closing the pane stops the session, as it does today.
 - (c) (a), plus a notification after 10 minutes with no viewer.
@@ -3855,7 +3859,7 @@ no autostart registration, and the first `ah` runs inside an agent's tree.
 
 **Decided (2026-11-03):** (a). Once BPP-M4 lands (AQ7's code is on
 `agents`), the pin reaches a
-fleet Mac through the PKG-AREQ8 deploy of the signed bundle, not through
+fleet Mac through the PKG-REQ8 deploy of the signed bundle, not through
 `home-switch`'s activation of the Nix build, which the decision of
 2026-11-21 refuses while the bundle's daemon runs (§ Daemon replacement, "Which binary a supervisor
 starts on macOS"). Hosts whose user daemon a NixOS system activation hands
@@ -3928,7 +3932,7 @@ Operator decision (2) asks for an action with the effect "upgrade now".
 
 ### OD-15: Whether a policy may wait for watchers and background work
 
-LU-AREQ8 settles that watchers and background processes do not block a
+LU-REQ8 settles that watchers and background processes do not block a
 checkpoint. Open is only whether a policy may choose to wait for them:
 
 - (a) An optional bound, `upgrades.wait-for-background = "10m"` (default
@@ -4045,9 +4049,9 @@ the session ends.
 
 **Settled by the operator's macOS daemon decisions** (D6 of 2026-11-12 and
 the decisions of 2026-11-20, 2026-11-21 and 2026-11-23 beside it in
-[Computer-Use.md DMI-AREQ1](Computer-Use/Computer-Use.md#dmi-areq1-one-grant-to-agent-harbor-makes-ah-desktop-work-from-anywhere),
+[Computer-Use.md DMI-REQ1](Computer-Use/Computer-Use.md#dmi-req1-one-grant-to-agent-harbor-makes-ah-desktop-work-from-anywhere),
 with
-[Packaging.md PKG-AREQ8](Packaging.md#pkg-areq8-a-fleet-macs-deploy-installs-the-full-end-user-app-activates-every-part-of-it-and-checks-it-statusapproved);
+[Packaging.md PKG-REQ8](Packaging.md#pkg-req8-a-fleet-macs-deploy-installs-the-full-end-user-app-activates-every-part-of-it-and-checks-it-statusapproved);
 § Daemon replacement, "Which binary a supervisor starts on macOS"). This
 entry was aligned with them on 2026-11-24; it records no choice of its own.
 Those decisions take neither (a) nor (c) and give the substance of (b):
@@ -4057,13 +4061,13 @@ Those decisions take neither (a) nor (c) and give the substance of (b):
   same pid, so the daemon is launchd's job across every upgrade and, if
   macOS charges a launchd job to itself (to verify, below), is never
   charged to the session that ran the activation.
-- Where the bundle is installed, including every fleet Mac once PKG-AREQ8's
+- Where the bundle is installed, including every fleet Mac once PKG-REQ8's
   deploy (BPP-M4) lands, the daemon is the CI-signed bundle's daemon binary,
   whose code identity is the same on every CI-signed release, so a
   permission approved once for it holds across those upgrades. An
-  emergency-lane build is signed with development keys (PKG-AREQ8 item 3),
+  emergency-lane build is signed with development keys (PKG-REQ8 item 3),
   so its identity differs. The signing identity comes from CI's signing of
-  the bundle (PKG-AREQ7, PKG-AREQ9), not from the Nix build.
+  the bundle (PKG-REQ7, PKG-REQ9), not from the Nix build.
 
 Still to verify on a Mac, not decided here: that macOS charges a
 launchd-started daemon to itself for Local Network (the point D6 leaves
@@ -4091,7 +4095,7 @@ changes it. Every fleet session's in-flight LLM requests failed, and the
 agents retried them. A pin rollout is therefore a fleet-wide interruption of
 model traffic, whatever the daemon and runners do.
 
-**Proposed requirement (LU-AREQ11).** Upgrading the remote LLM proxy loses
+**Proposed requirement (LU-REQ11).** Upgrading the remote LLM proxy loses
 no in-flight request and refuses no new one. A stream in progress completes
 on the build that started it. New connections reach the new build. The
 relays in the sessions reconnect without the agent seeing an error.

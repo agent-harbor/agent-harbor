@@ -6,11 +6,11 @@ last_updated: 2026-12-06
 
 # Agent Capability Model
 
-## Authoritative Requirements
+## Requirements
 
 Namespace `ACM`.
 
-### ACM-AREQ1: Every new upstream release of a supported agent is tested and adapted automatically `[status:approved]`
+### ACM-REQ1: Every new upstream release of a supported agent is tested and adapted automatically `[status:approved]`
 
 With no person starting it, a maintenance process detects each new release of a
 supported agent as soon as it is published, runs it through Agent Harbor's
@@ -27,9 +27,9 @@ tracking record, a real-agent test run and either a proposed adaptation or a
 reported refusal, without a person starting them; a release in use outside the
 verified ranges is reported.
 
-<a id="acm-areq2"></a>
+<a id="acm-req2"></a>
 
-### ACM-AREQ2: The model records which status-row facts an agent shows on its own screen `[status:approved]`
+### ACM-REQ2: The model records which status-row facts an agent shows on its own screen `[status:approved]`
 
 Approved by the operator on 2026-12-02 (decision 2 of the status-row
 campaign). For each supported agent and version, the capability model records
@@ -37,9 +37,9 @@ which of the facts Agent Harbor's session status row shows the agent already
 prints on its own screen: its model, the session's cost, the spending rate,
 the context occupancy and the account's limits or runway. The terminal
 session viewer hides a built-in widget whose fact the session's agent shows
-([Session-Viewer-Status-Bar.md → SVSB-AREQ16](Session-Viewer-Status-Bar.md#svsb-areq16))
+([Session-Viewer-Status-Bar.md → SVSB-REQ16](Session-Viewer-Status-Bar.md#svsb-req16))
 by asking this record, never by a case of its own for an agent. The upkeep
-workflow of ACM-AREQ1 checks the record for each new release. agy shows its
+workflow of ACM-REQ1 checks the record for each new release. agy shows its
 model.
 
 Rationale: the row should not repeat what the agent's screen already says, and
@@ -231,20 +231,20 @@ are grounded in the existing captured fixtures via the M9/M11 registry.
 
 ## Status-Row Facts on the Agent's Screen
 
-Serves: ACM-AREQ2.
+Serves: ACM-REQ2.
 
 The **screen-facts facet** records, per `(agent, version-scope)`, which of
 Agent Harbor's status-row facts the agent's own TUI shows. It is a facet of the
 agent, not of a mode: the facts are in the agent's footer whatever mode it is
 in. The facts are named as the status-row widgets that show them:
 
-| Fact        | Widget it hides (SVSB-AREQ16) | Shown by the agent when its screen has                             |
-| ----------- | ----------------------------- | ------------------------------------------------------------------ |
-| `model`     | `{model}`                     | the model's name, as served to it                                  |
-| `cost`      | `{cost}`                      | the session's cost in money                                        |
-| `cost-rate` | `{cost-rate}`                 | the spending rate in money per unit of time                        |
-| `context`   | `{context}`                   | the context window's occupancy (or what is left of it), as a share |
-| `runway`    | `{runway}`                    | the account's limit use, its reset or the time left before a limit |
+| Fact        | Widget it hides (SVSB-REQ16) | Shown by the agent when its screen has                             |
+| ----------- | ---------------------------- | ------------------------------------------------------------------ |
+| `model`     | `{model}`                    | the model's name, as served to it                                  |
+| `cost`      | `{cost}`                     | the session's cost in money                                        |
+| `cost-rate` | `{cost-rate}`                | the spending rate in money per unit of time                        |
+| `context`   | `{context}`                  | the context window's occupancy (or what is left of it), as a share |
+| `runway`    | `{runway}`                   | the account's limit use, its reset or the time left before a limit |
 
 - **Lookup.** `screen_facts(agent, version)` answers the set of facts the
   record holds for that version, by the version-scope rules of the question
@@ -283,7 +283,7 @@ in. The facts are named as the status-row widgets that show them:
 
 ## Configuration Facet
 
-Serves: [SAC-AREQ5](Shared-Agent-Configuration/README.md#sac-areq5-which-configuration-values-work-in-which-agent-version-is-recorded-in-the-agent-capability-model).
+Serves: [SAC-REQ5](Shared-Agent-Configuration/README.md#sac-req5-which-configuration-values-work-in-which-agent-version-is-recorded-in-the-agent-capability-model).
 
 The **configuration facet** records, per `(agent, version-scope)`, which
 [Shared Agent Configuration](Shared-Agent-Configuration/README.md) values the
@@ -297,7 +297,7 @@ catalog where it ships one: Codex `models.json`, Antigravity CLI's catalog).
 Which model fills each model tier, and the upstream providers' current models
 and prices, change over time without an agent release; they are world data in
 `ah-lib`
-([ah-lib-overview.md → AHLIB-AREQ1](ah-lib/ah-lib-overview.md#ahlib-areq1)),
+([ah-lib-overview.md → AHLIB-REQ1](ah-lib/ah-lib-overview.md#ahlib-req1)),
 and the tier resolver limits the world data's tier models to the ones this
 facet says the version can select
 ([Session-Settings.md § Model and reasoning effort](Shared-Agent-Configuration/Session-Settings.md#model-and-reasoning-effort)).
@@ -322,7 +322,7 @@ provider (OpenCode) records that instead of a list. The records live in
   injected paths; `PROXY_READ`; the record types `NativeForm::ProxyRead` and
   `ProxyReadAllow` are planned, phase 2c;
   [Proxy-Delivery.md § The tool map](Shared-Agent-Configuration/Proxy-Delivery.md#the-tool-map);
-  settled in design review on 2026-12-27, with "measure first"; the principles are the operator's statements of 2026-12-16 (SAC-AREQ7 to 10)):
+  settled in design review on 2026-12-27, with "measure first"; the principles are the operator's statements of 2026-12-16 (SAC-REQ7 to 10)):
   - `support`: `supported`, `partial` with what is lost, `unsupported` with
     the reason, or `unverified`;
   - `native_form`: how the value is delivered (a settings path, a flag, a
@@ -357,7 +357,7 @@ provider (OpenCode) records that instead of a list. The records live in
     instructions' fallbacks `system-prompt` and `first-turn`, `agents-md`'s
     `native`, `nested` and `user-level` loading
     ([Instructions-and-Rules.md § `agents-md`](Shared-Agent-Configuration/Instructions-and-Rules.md#agents-md);
-    settled in design review on 2026-12-27, with "measure first"; the principles are the operator's statements of 2026-12-16 (SAC-AREQ7 to 10)), a hook's events,
+    settled in design review on 2026-12-27, with "measure first"; the principles are the operator's statements of 2026-12-16 (SAC-REQ7 to 10)), a hook's events,
     a permission rule list's rule kinds (`bare-tool`, `shell-pattern`,
     `path-pattern`, `web-fetch-domain`, `mcp`) and whether its rules hold
     under the launcher's unattended flag (`unattended`), an approval mode's
@@ -790,11 +790,11 @@ breakages / behavior changes:
 - mode-entry smoke checks — assert each recorded mode's **entry mechanism** still drives
   the agent into that mode (slash command still exists, flag still parsed, set_mode id
   still valid);
-- the **screen-facts check** (ACM-AREQ2,
+- the **screen-facts check** (ACM-REQ2,
   [Status-Row Facts on the Agent's Screen](#screen-facts)) — the release's screen after
   one turn against the replay provider, matched by the facet's recognizers against the
   record.
-- the **configuration-facet check** (SAC-AREQ5,
+- the **configuration-facet check** (SAC-REQ5,
   [Configuration Facet](#configuration-facet)) — each Shared Agent Configuration
   value the facet records as delivered, launched against the new release and
   observed in effect.

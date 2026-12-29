@@ -7,7 +7,7 @@ command) from the host. This document is the entry point for how a sandbox is
 **chosen and described**: the sandbox kinds, named sandbox profiles (reusable
 presets), the resolved sandbox spec the backends consume, and the named,
 versioned confinement profile required for third-party work. It holds the
-initiative's authoritative requirements and routes to the detail specs:
+initiative's requirements and routes to the detail specs:
 
 - [Sandbox Spec](Sandboxing/Sandbox-Spec.md): the resolved `SandboxSpec` domain
   type, the reduction of flags and configuration to it, backend admission.
@@ -52,12 +52,12 @@ Known gaps in the Linux realization, stated here rather than left to be discover
   boundary itself is Landlock plus the network namespace, both of which are default-deny by
   construction.
 
-## Authoritative Requirements
+## Requirements
 
-Stated and confirmed by the developer on 2026-10-09 (SBP-AREQ1 to SBP-AREQ6); SBP-AREQ7 is the operator's decision of 2026-12-09.
-SBP-AREQ8 rests on that decision.
+Stated and confirmed by the developer on 2026-10-09 (SBP-REQ1 to SBP-REQ6); SBP-REQ7 is the operator's decision of 2026-12-09.
+SBP-REQ8 rests on that decision.
 
-### SBP-AREQ1: Define a sandbox configuration once, reuse it by name
+### SBP-REQ1: Define a sandbox configuration once, reuse it by name
 
 A user defines a named sandbox configuration once and selects it by name from
 every launch surface: CLI commands, scheduled tasks, trigger bindings, execution
@@ -66,7 +66,7 @@ issues, news, or social posts about the product). Rationale: the same isolation
 policy is otherwise re-entered, and drifts, per consumer. Observed: one name
 selected from two surfaces yields the same effective sandbox.
 
-### SBP-AREQ2: Profiles can be stored in the database through the existing configuration layer
+### SBP-REQ2: Profiles can be stored in the database through the existing configuration layer
 
 Non-negotiable constraint: database-held profiles use the existing
 [database configuration source](Configuration.md#database-configuration-source),
@@ -74,14 +74,14 @@ not a dedicated store. Rationale: that layer already provides scopes,
 precedence, pins and provenance. Observed: a profile defined at the org layer
 resolves for a workspace with no file defining it.
 
-### SBP-AREQ3: Users edit profiles through UI projections with a known write target
+### SBP-REQ3: Users edit profiles through UI projections with a known write target
 
 A user edits profiles in the UI and, before saving, sees where each value is
 defined and which layer the edit will be written to. Rationale: in a layered
 configuration the hard part of editing is deciding where the write goes.
 Observed: the editor names the target layer before every save.
 
-### SBP-AREQ4: Commands behave consistently
+### SBP-REQ4: Commands behave consistently
 
 The same sandbox selection and settings produce the same effective sandbox on
 every command that launches work (`ah sandbox`, `ah agent start`, the direct
@@ -89,7 +89,7 @@ launchers, `ah task`). A setting that a backend cannot enforce is refused, never
 ignored. Rationale: today each command accepts its own values with its own
 defaults. Observed: a cross-command parity test.
 
-### SBP-AREQ5: Sandbox settings are domain types, separate from the configuration system
+### SBP-REQ5: Sandbox settings are domain types, separate from the configuration system
 
 Non-negotiable constraint: CLI flags and configuration are reduced at the edge
 to validated domain data structures, and the core sandbox and execution modules
@@ -97,7 +97,7 @@ operate only on those, without depending on the configuration system.
 Rationale: keeps the core testable and stops configuration details leaking into
 it. Observed: a dependency-boundary test over `cargo metadata`.
 
-### SBP-AREQ6: No external sandbox tools
+### SBP-REQ6: No external sandbox tools
 
 Non-goal / non-negotiable constraint: no sandbox kind or backend wraps an
 external sandbox tool (Firejail, bubblewrap). On Linux, `local` is the native
@@ -110,7 +110,7 @@ Rationale: the native sandbox is purpose-built for this threat model, and
 external, often setuid, tools add dependencies and attack surface. Observed: no
 such kind in the schema or code.
 
-### SBP-AREQ7: Whether a sandboxed process may use Agent Harbor's own surfaces is a permission of its profile
+### SBP-REQ7: Whether a sandboxed process may use Agent Harbor's own surfaces is a permission of its profile
 
 The operator's decision of 2026-12-09 (relayed by ah-status-row): "I'm not
 fully sure that agents should be restricted. Giving them the right to fully
@@ -152,9 +152,9 @@ for all. Observed: a session launched under a profile with
 `agent-harbor-ui = "allowed"` registers its viewer and receives a popup; the
 same session under a built-in profile is refused `not-authorized`, as before.
 
-### SBP-AREQ8: Whether a sandboxed agent may start or steer sessions is a permission of its profile
+### SBP-REQ8: Whether a sandboxed agent may start or steer sessions is a permission of its profile
 
-The operator's decision of 2026-12-09 (quoted at SBP-AREQ7): what an agent may
+The operator's decision of 2026-12-09 (quoted at SBP-REQ7): what an agent may
 do with Agent Harbor is set in the named sandbox profiles the user maintains,
 strict for one role and freer for another, with reasonable defaults shipped.
 ☐ Planned: milestone M9m of the status-row plan. The bullets marked _Design_
@@ -253,12 +253,12 @@ are design decisions, reversible, each with its reason.
     mandate being asked. No Manager
     answer takes this route.
   - What a Manager starts with its credential over the REST routes follows that
-    credential ([FM-AREQ52](Manager-Agent.md#fm-areq52-the-manager-uses-the-ordinary-cli-with-credentials-the-ordinary-cli-accepts)),
+    credential ([FM-REQ52](Manager-Agent.md#fm-req52-the-manager-uses-the-ordinary-cli-with-credentials-the-ordinary-cli-accepts)),
     not `start-sessions`.
   - A Manager session gets no act from these fields that its mandate does not
     cover: a prompt it sends over the control socket needs `continue` as well, and
     interrupting or ending a session stays the operator's
-    ([FM-AREQ52](Manager-Agent.md#fm-areq52-the-manager-uses-the-ordinary-cli-with-credentials-the-ordinary-cli-accepts)).
+    ([FM-REQ52](Manager-Agent.md#fm-req52-the-manager-uses-the-ordinary-cli-with-credentials-the-ordinary-cli-accepts)).
     _Design:_ otherwise the profile would be a second, wider mandate. An agent the
     user merely launches under a profile named `manager` is no Manager session and
     has the fields alone.
@@ -276,7 +276,7 @@ are design decisions, reversible, each with its reason.
   the user's own configuration asks for it by name.
 - **Only the control socket.** The fields govern requests to the daemon's control
   socket. The REST routes keep their own credentials and rules.
-- **How the daemon knows.** From the launcher, as for SBP-AREQ7: its claim carries
+- **How the daemon knows.** From the launcher, as for SBP-REQ7: its claim carries
   the resolved fields, and the session's own record holds the same fields as its
   launch resolved them, so a later edit of the profile changes later launches
   only. The caller's own statement never counts. More than the defaults needs
@@ -378,7 +378,7 @@ Baseline requirements:
 - `disabled`: runs on the host. Policy-gated, for already-isolated environments
   such as dedicated VMs.
 
-No kind wraps an external sandbox tool (SBP-AREQ6).
+No kind wraps an external sandbox tool (SBP-REQ6).
 
 ### Selection per command
 
@@ -393,7 +393,7 @@ sandbox by default), and reduces them through `resolve_sandbox_spec` to one `San
 ([CLI/sandbox.md § Sandbox Profile Selection and Shared Flags](CLI/sandbox.md#sandbox-profile-selection-and-shared-flags)).
 Before SBP-M3 each command had its own flag, value set and default (`ah agent
 start` and `ah task` ran unsandboxed by default), which is the inconsistency
-SBP-AREQ4 removes.
+SBP-REQ4 removes.
 
 ## Named, versioned confinement profiles
 

@@ -262,7 +262,7 @@ login in the OS keychain (service `copilot-cli`) unless the user agrees to the p
 `config.json`, whose token map's field name differs between releases (`copilot_tokens` in 1.0.21,
 `copilotTokens` reported for 1.0.40) and has not been verified on a pinned release. Its credential is
 a GitHub token sent as `Authorization: Bearer` with no client identity beside it, so the proxy's
-substitution (decision Q55) rewrites nothing of the agent's own and ACS-AREQ1 is not at stake. Adding
+substitution (decision Q55) rewrites nothing of the agent's own and ACS-REQ1 is not at stake. Adding
 a probe profile needs the verified plaintext format first.
 
 ### Agent Harbor Output Options Mapping

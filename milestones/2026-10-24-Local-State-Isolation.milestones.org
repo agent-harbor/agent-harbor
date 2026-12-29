@@ -198,6 +198,7 @@
     - [ ] Test-process detection and the refusal of defaults; the shared test-environment helper; the =just test-*= recipes export =AH_TEST_ISOLATION=.
     - [ ] The handshake carries channel, checkout id and genesis, refuses a mismatch, and a release CLI replaces a pre-spec daemon on the release endpoints instead of using it.
     - [ ] The dev state notice and its =ah health= =warn= for packaged dev builds.
+    - [ ] A Nix =dev= build resolves its checkout id at start from the worktree that the dev shell or wrapper passes, not from the flake revision (Local-State-Channels.md § Build channels); two worktrees at one revision use one store path and separate dev state, and one worktree keeps its dev state across a commit.
     - [ ] Lands on =agents= only after DBISO-M1's fleet switch is recorded.
 
 *** Verification
@@ -216,7 +217,7 @@
       status: pending
     - test_name: dev_state_notice_beside_release_state
       file: crates/ah-cli/tests/dev_state_notice.rs
-      description: In a scratch home holding release databases, a workspace dev build prints the dev state notice once, when it creates its store, and not on the next command; a build with a flake-revision checkout id prints it on every command and =ah health= reports =warn=; under =AH_HOME= neither prints it; the release files are byte-identical afterwards
+      description: In a scratch home holding release databases, a workspace dev build prints the dev state notice once, when it creates its store, and not on the next command; a Nix build started for no worktree prints it on every command and =ah health= reports =warn=; under =AH_HOME= neither prints it; the release files are byte-identical afterwards
       negative_control: Without release databases in the scratch home, no notice is printed
       status: pending
 

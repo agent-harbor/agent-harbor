@@ -338,6 +338,7 @@ impl Daemon {
             let sdk_tokens = Arc::clone(&state.sdk_tokens);
             let session_store = Arc::clone(&state.session_store);
             let db = Arc::clone(&state.db);
+            let index_state = state.clone();
             let server = Server::with_state(config, state).await.expect("server");
             let bound = server.bind().await.expect("bind");
             let base = format!("http://{}", bound.local_addr());
@@ -361,6 +362,17 @@ impl Daemon {
                 );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
+            // The server opens the session index in the background, and until
+            // it is open a history request is answered 503 by design
+            // (specs/Encrypted-Chat-History-Database.md, "The migration never
+            // blocks the server", step 1). This test is about the sync and the
+            // search, so it starts once the store is ready.
+            ah_rest_server::session_index::index_store_when_ready(
+                &index_state,
+                Duration::from_secs(60),
+            )
+            .await
+            .expect("the session index opens");
             (base, session_url, ui_auth, sdk_tokens, session_store, db)
         });
         Self {

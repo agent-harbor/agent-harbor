@@ -294,7 +294,7 @@ DESCRIPTION
   What each priced subscription plan of the server's accounts is worth a month
   in API-equivalent dollars, one row per account, model class and speed mode
   the plan-cost oracle prices, with the estimate's state and interval
-  (Account-Limits-Dashboard.md AL-AREQ12). Read from the local daemon.
+  (Account-Limits-Dashboard.md AL-REQ12). Read from the local daemon.
 
 OPTIONS
   --json                        The listing as the server serves it:

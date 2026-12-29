@@ -239,6 +239,16 @@ impl HandoffFeedbackRelay {
                 self.settle(tenant, mirror, remote).await?;
                 Ok(Change::Settled)
             }
+            // Still waiting on both sides: the agent may have changed the
+            // remote request's tags since, which the mirror carries
+            // (`specs/Agent-Feedback.md` § Tags: tags change at any time).
+            (Some(mirror), FeedbackStatus::Pending) if mirror.is_pending() => {
+                let tags = ah_rest_api_contract::sanitize_remote_tags(&remote.tags);
+                if tags != mirror.tags {
+                    store.update_tags(mirror.id, |_| Ok(tags)).await?;
+                }
+                Ok(Change::None)
+            }
             (Some(_), _) => Ok(Change::None),
         }
     }
@@ -302,7 +312,10 @@ impl HandoffFeedbackRelay {
         };
         let relayed_json = encode(serde_json::to_value(relayed), "source")?;
         let store = self.ctx.feedback_store(tenant);
-        let record = match store.create_relayed(&params, &relayed_json, key).await {
+        // The remote request's tags, cleaned as every remote tag is: the
+        // target server may not enforce this server's rules.
+        let tags = ah_rest_api_contract::sanitize_remote_tags(&remote.tags);
+        let record = match store.create_relayed(&params, &relayed_json, key, &tags).await {
             Ok(record) => record,
             Err(error) => {
                 // A concurrent pass (a restarted monitor) may have won the

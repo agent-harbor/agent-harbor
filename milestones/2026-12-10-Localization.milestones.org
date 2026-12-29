@@ -2,16 +2,16 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: 2026-12-11 (second round): D-L10N-4 decided as C (L10N-AREQ4: MessageFormat 2 in PO for TypeScript, Rust on Fluent until an MF2 crate exists); the landing review of the first round is folded in. L10N.T6 and L10N.T5 build the message API and providers, their executors reading spec § Message API, § Catalog providers and § Message format first. Queue l10n-T6 and l10n-T7 (they can start now), then l10n-T5 after T6; D-L10N-2, D-L10N-3, D-L10N-5 and D-L10N-6 are assumed, open (option A each); L10N.T8 and L10N.F5 stay blocked until D-L10N-2 is answered (B or C), and L10N.T9 until a later marketing-copy decision.
+  :next_steps: 2026-12-11 (second round): D-L10N-4 decided as C (L10N-REQ4: MessageFormat 2 in PO for TypeScript, Rust on Fluent until an MF2 crate exists); the landing review of the first round is folded in. L10N.T6 and L10N.T5 build the message API and providers, their executors reading spec § Message API, § Catalog providers and § Message format first. Queue l10n-T6 and l10n-T7 (they can start now), then l10n-T5 after T6; D-L10N-2, D-L10N-3, D-L10N-5 and D-L10N-6 are assumed, open (option A each); L10N.T8 and L10N.F5 stay blocked until D-L10N-2 is answered (B or C), and L10N.T9 until a later marketing-copy decision.
   :last_updated: 2026-12-25
   :current_milestone: L10N.T6
-  :executive_summary: Plan for L10N-AREQ1 to L10N-AREQ4: eight languages and RTL-ready layouts, source-text and typed-ID messages, build-time providers, MessageFormat 2 in PO (Rust on Fluent).
+  :executive_summary: Plan for L10N-REQ1 to L10N-REQ4: eight languages and RTL-ready layouts, source-text and typed-ID messages, build-time providers, MessageFormat 2 in PO (Rust on Fluent).
   :END:
 
 * Introduction
   :PROPERTIES:
   :initiative_goals: Make Agent Harbor's user interface available in English and the seven first-wave languages, with layouts that work right to left, as specs/Localization.md designs it: runtimes per surface, per-namespace catalogs, a catalog checker, source-code checks, string extraction by WebUI area, one catalog task per language, and pseudo-locale screenshot runs.
-  :related_specs: [[file:../specs/Localization.md][Localization]] (L10N-AREQ1 to L10N-AREQ4; D-L10N-2 to D-L10N-6), [[file:../specs/WebUI-PRD.md][WebUI PRD § Accessibility and i18n]], [[file:../specs/WebUI-Testing-Architecture.md][WebUI Testing Architecture]], [[file:../specs/Editor-Support/VS-Code-Extension-PRD.md][VS Code Extension PRD]], [[file:../specs/TUI-Color-Theme.md][TUI Color Theme]], [[file:../specs/Slint-Tier1-Launcher-PRD.md][Slint Tier 1 Launcher PRD]], [[file:../specs/Agent-Harbor-Electron.md][Agent Harbor Electron]], [[file:../specs/Configuration.md][Configuration]], [[file:../docs/archive/milestone-status/Docs-Site.md][Docs Site status]]
+  :related_specs: [[file:../specs/Localization.md][Localization]] (L10N-REQ1 to L10N-REQ4; D-L10N-2 to D-L10N-6), [[file:../specs/WebUI-PRD.md][WebUI PRD § Accessibility and i18n]], [[file:../specs/WebUI-Testing-Architecture.md][WebUI Testing Architecture]], [[file:../specs/Editor-Support/VS-Code-Extension-PRD.md][VS Code Extension PRD]], [[file:../specs/TUI-Color-Theme.md][TUI Color Theme]], [[file:../specs/Slint-Tier1-Launcher-PRD.md][Slint Tier 1 Launcher PRD]], [[file:../specs/Agent-Harbor-Electron.md][Agent Harbor Electron]], [[file:../specs/Configuration.md][Configuration]], [[file:../docs/archive/milestone-status/Docs-Site.md][Docs Site status]]
   :END:
 
   The product is defined in [[file:../specs/Localization.md][Localization.md]]; each
@@ -20,7 +20,7 @@
   *Open decisions.* D-L10N-2, D-L10N-3, D-L10N-5 and D-L10N-6 are assumed, open:
   proposals the operator has not decided. Deliverables that depend on one say so
   (=assumes D-L10N-3 A=); D-L10N-4 is decided
-  (option C, spec L10N-AREQ4), so nothing assumes it any more. Before starting a
+  (option C, spec L10N-REQ4), so nothing assumes it any more. Before starting a
   milestone, its executor reads the decision blocks in the spec: if the operator chose
   another option and the spec has not been updated for it, the executor stops and
   reports instead of building on the proposal. L10N.T8 and L10N.F5 are =blocked=
@@ -88,7 +88,7 @@
    :END:
 
 *** Deliverables
-    - [ ] =l10n/locales.toml= declaring =en=, the seven first-wave locales of L10N-AREQ1, =en-XA=, =ar-XB=, the right-to-left languages and the platform spellings (spec § Locales); =l10n/glossary.toml= (§ Glossary and term base, assumes D-L10N-5 A); =l10n/pseudo-vectors.toml= (§ Pseudo-locales).
+    - [ ] =l10n/locales.toml= declaring =en=, the seven first-wave locales of L10N-REQ1, =en-XA=, =ar-XB=, the right-to-left languages and the platform spellings (spec § Locales); =l10n/glossary.toml= (§ Glossary and term base, assumes D-L10N-5 A); =l10n/pseudo-vectors.toml= (§ Pseudo-locales).
     - [ ] =webui/l10n/namespaces.json=, the whole namespace map of spec § Namespaces, and =webui/l10n/en/= and =webui/l10n/templates/= with an empty PO catalog and template per namespace.
     - [ ] The runtime =webui/shared/src/l10n/= exported as =@agent-harbor/webui-shared/l10n=: on the =messageformat= package (MessageFormat 2): negotiation, per-namespace loading (the =assets= provider) of PO catalogs compiled to modules by the Vite plugin with fuzzy entries left out, =en= fallback, pseudo-locale transforms on MessageFormat 2 text parts, =<html lang dir>=, server rendering from the locale cookie or =Accept-Language= (spec § WebUI, § Message format and message IDs).
     - [ ] The locale as an account preference, synced like the theme, and the language picker in the settings page with the "beta" label and the feedback link (assumes D-L10N-3 A).
@@ -153,7 +153,7 @@
    :END:
 
 *** Deliverables
-    - [ ] =crates/ah-l10n= on =fluent-bundle=, =fluent-langneg=, =unic-langid= and =sys-locale=, with =crates/ah-l10n-macros= and the =build.rs= helper on =syn=, =quote=, =sha2= and =unicode-normalization=, all at versions =Cargo.lock= already holds and no other workspace crate (spec § ah-l10n; Rust stays on Fluent under L10N-AREQ4).
+    - [ ] =crates/ah-l10n= on =fluent-bundle=, =fluent-langneg=, =unic-langid= and =sys-locale=, with =crates/ah-l10n-macros= and the =build.rs= helper on =syn=, =quote=, =sha2= and =unicode-normalization=, all at versions =Cargo.lock= already holds and no other workspace crate (spec § ah-l10n; Rust stays on Fluent under L10N-REQ4).
     - [ ] Negotiation from an explicit value and an injected environment (=LC_ALL=, =LC_MESSAGES=, =LANG=, the system's preferred languages); =C= and =POSIX= mean English (spec § Locale negotiation and fallback).
     - [ ] A localizer over compile-time-embedded catalogs per namespace with =en= fallback; bidi isolation only for right-to-left locales; the pseudo-locale transforms; the locale's direction.
     - [ ] The =locale= configuration key and =AH_LOCALE=, with the scope declaration Configuration.md § Key scopes requires, recorded in Configuration.md.
@@ -594,7 +594,7 @@
    :END:
 
 *** Deliverables
-    - [ ] The TUI's text through =ah-l10n=: =t!= literals extracted to =crates/ah-tui/l10n/en/tui.literals.ftl=, typed IDs in =crates/ah-tui/l10n/en/tui.ftl= (Fluent, L10N-AREQ4); the =KeyboardLocalization= stub in =crates/ah-tui/src/settings.rs= replaced; the spinner's =Alt= text a =tui= message (spec § TUI, § Message API).
+    - [ ] The TUI's text through =ah-l10n=: =t!= literals extracted to =crates/ah-tui/l10n/en/tui.literals.ftl=, typed IDs in =crates/ah-tui/l10n/en/tui.ftl= (Fluent, L10N-REQ4); the =KeyboardLocalization= stub in =crates/ah-tui/src/settings.rs= replaced; the spinner's =Alt= text a =tui= message (spec § TUI, § Message API).
       Progress (2026-12-12): the runtime (=ah_tui::l10n=, initialised by =main.rs= for every command), the stub replaced and the 131 keyboard-operation descriptions landed (775840c356); the rest of the TUI's text is extracted by separate tasks; the spinner's =Alt= text is open (no spinner has an =Alt= yet).
     - [ ] Cell-width layout for double-width text; mirrored panel order and alignment under a right-to-left locale.
     - [ ] The =tui= namespace in the seven first-wave locales (assumes D-L10N-3 A).
@@ -604,7 +604,7 @@
       description: The TUI's existing golden snapshots pass unchanged with AH_LOCALE=en.
       status: pending
     - test_name: tui_l10n_provider_selections
-      description: L10N-AREQ3's TUI check. The TUI built with the static feature alone and with files and static renders identical text for every compiled message in de and en-XA; built without static it renders English.
+      description: L10N-REQ3's TUI check. The TUI built with the static feature alone and with files and static renders identical text for every compiled message in de and en-XA; built without static it renders English.
       vacuity_guard: The de text differs from the English, so a build that ignores the locale cannot pass the comparison.
       status: pending
     - test_name: tui_l10n_pseudo_snapshots
@@ -620,7 +620,7 @@
    :END:
 
 *** Deliverables
-    - [ ] =@tr()= in =crates/ah-background/ui/*.slint= with bundled =.po= catalogs; the Rust side's text in =crates/ah-background/l10n/= (namespace =launcher=); translation selected from =ah-l10n='s locale; a direction property where Slint does not mirror (spec § Slint launcher; Slint's =.po= is platform-mandated, the Rust side Fluent under L10N-AREQ4).
+    - [ ] =@tr()= in =crates/ah-background/ui/*.slint= with bundled =.po= catalogs; the Rust side's text in =crates/ah-background/l10n/= (namespace =launcher=); translation selected from =ah-l10n='s locale; a direction property where Slint does not mirror (spec § Slint launcher; Slint's =.po= is platform-mandated, the Rust side Fluent under L10N-REQ4).
       Progress (2026-12-12): the 32 =@tr()= strings with German and generated pseudo-locale catalogs, the tray menu's fixed items, selection when the window is created, and the =Locale.right-to-left= global are done. Open: no =.slint= layout reads the global yet (=ar-XB= is not mirrored); the tray's changing rows, tooltips and notifications are English; the launcher reads =AH_LOCALE= but no configuration file.
     - [ ] The checker extended to Slint's =.po= files; the seven first-wave locales (assumes D-L10N-3 A).
 

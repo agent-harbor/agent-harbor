@@ -5,7 +5,7 @@
 # `<manager-journal-dir>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org`,
 # evaluated by the oq engine (https://github.com/agent-harbor/oq,
 # docs/contract.md "Declarative schemas"). The normative description is
-# specs/Manager-Agent.md "Three-Part Manager Context" (Group 3) and FM-AREQ26
+# specs/Manager-Agent.md "Three-Part Manager Context" (Group 3) and FM-REQ26
 # "Manager Journal authoring rules". `ah lint` loads this file through
 # ah-lib-loader (`ah_domain_types::manager_journal::validate_journal_entry`),
 # so an `--ah-lib-overlay` copy of `specs/manager-journal.schema.toml` replaces
@@ -75,7 +75,7 @@ message = "Manager Journal :REFS: must be a non-empty, comma-separated list of a
 line = ".property_lines.refs // .line"
 
 [[rules]]
-# FM-AREQ26: "2-6 lines of body text per entry (enforced by ah lint)". Body
+# FM-REQ26: "2-6 lines of body text per entry (enforced by ah lint)". Body
 # lines are the heading's non-blank direct content lines; the drawer is not
 # body text.
 id = "manager-journal-entry.body"

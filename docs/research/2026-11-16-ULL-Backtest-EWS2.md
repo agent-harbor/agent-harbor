@@ -2,7 +2,7 @@
 
 <!-- cspell:ignore backtest rollover -->
 
-Replay of Unspent Limits Loss ([LOSS-AREQ1](../../specs/Loss-Metrics.md#loss-areq1))
+Replay of Unspent Limits Loss ([LOSS-REQ1](../../specs/Loss-Metrics.md#loss-req1))
 over the recorded proxy series 2026-11-02 08:50 to 2026-11-14 09:00 UTC
 (`crates/ah-credentials/tests/fixtures/ews/proxy-account-series-2026-11-02.jsonl.gz`),
 by the production detector (`ah_credentials::unspent_loss::detect_windows`) driven
@@ -35,7 +35,7 @@ the two 7-day buckets of window ends, counted from the first end in the recordin
   equals the figure with them (4 of 47), and no window was invented as unreachable.
 - Limited windows: **40**, as in the baseline, and no window is `unknown`. One of the 40
   (acct-011) was last read more than six hours before its end; a limit recorded in the
-  window holds to its end without a fresh reading ([LOSS-AREQ1](../../specs/Loss-Metrics.md#loss-areq1),
+  window holds to its end without a fresh reading ([LOSS-REQ1](../../specs/Loss-Metrics.md#loss-req1),
   decision LD-12 of 2026-12-24). Until then the detector applied the freshness rule first
   and reported 39 limited and 1 `unknown`.
 

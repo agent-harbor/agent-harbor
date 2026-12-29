@@ -12,8 +12,8 @@ related:
 
 # Credential Minting & Sync
 
-Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ4, CRED-AREQ5, CRED-AREQ6, CRED-AREQ9
-([Credential-Automation.md § Authoritative Requirements](Credential-Automation.md#authoritative-requirements)).
+Serves: CRED-REQ2, CRED-REQ3, CRED-REQ4, CRED-REQ5, CRED-REQ6, CRED-REQ9
+([Credential-Automation.md § Requirements](Credential-Automation.md#requirements)).
 
 ## Overview
 
@@ -64,7 +64,7 @@ are specified in [CLI/credentials.md](CLI/credentials.md).
 
 ## Soft-Credential Minting and Capture
 
-Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ9.
+Serves: CRED-REQ2, CRED-REQ3, CRED-REQ9.
 
 ### Open-Crate Browser-Automation Boundary
 
@@ -128,7 +128,7 @@ DOM sequences, and email-forwarding setup playbooks) reside in the **open, non-c
 
 ### CDP-Attached Consent Mint (CM3)
 
-Serves: CRED-AREQ2, CRED-AREQ3.
+Serves: CRED-REQ2, CRED-REQ3.
 
 This is the case where the account owner, present at their own machine, already has a signed-in
 browser profile and wants a `LongLivedIssuedToken` without copying a token by hand. Agent Harbor
@@ -221,8 +221,8 @@ provider adapter ships a default consent URL.
 
 ### Full-Login Consent Mint and Custody (CLD-M1)
 
-Serves: CLD-AREQ6 ([3rd-Party-Agents/Claude-Code-Web.md](3rd-Party-Agents/Claude-Code-Web.md)), CRED-AREQ2,
-CRED-AREQ4.
+Serves: CLD-REQ6 ([3rd-Party-Agents/Claude-Code-Web.md](3rd-Party-Agents/Claude-Code-Web.md)), CRED-REQ2,
+CRED-REQ4.
 
 A `setup-token` is inference-only: Claude Code's cloud sessions, teleport and the cloud-session HTTP
 API refuse it (`Unable to get organization UUID`). They need Claude Code's **full** claude.ai login,
@@ -294,7 +294,7 @@ configuration directory ever holds the refresh token:
    instead"), the driver keeps watching it, reopens the authorize page if the sign-in lands on
    claude.ai's home (`/`, `/new`), and hands over the consent once it appears; each step has the
    full wait. A re-login's mint does not: it stops there so the re-login signs in by email itself.
-   This click is the one interactive step of a login (CLD-AREQ6: "the interactive login happens once
+   This click is the one interactive step of a login (CLD-REQ6: "the interactive login happens once
    per account"); everything before it and after it stays automated. The person is told on stderr;
    routing the notice as a fleet-attention item is **open**. `--consent-by click` has the driver
    click with trusted input instead, for a provider page without an attestation: the simulated
@@ -394,7 +394,7 @@ the login is replaced, `ah_credentials::claude_full_relogin::relogin` (`ah crede
    sign-in mail read from Apple Mail on the browser host
    ([Email-Login-Link-Forwarding.md § Apple Mail read
    (CLD-M8)](Email-Login-Link-Forwarding.md#apple-mail-read-cld-m8)); a host without Mail.app uses
-   the login mailbox or the IMAP read. No TOTP seed and no password is used (CLD-AREQ6);
+   the login mailbox or the IMAP read. No TOTP seed and no password is used (CLD-REQ6);
 2. runs the full-login consent mint in that profile, with the account check of step 5 enforced
    against the account the stored login records (the operator's `--expect-account-fingerprint`
    only when it records none, and refused when it names another account, before any browser
@@ -422,7 +422,7 @@ its profile lock: the CDP consent transport of the mint, and the headed email-lo
 re-login runs only on the login's holder (`not-held` elsewhere). A launch without `--relogin`
 never opens a browser: it fails with the refresh failure's code and names `ah credentials
 relogin`. `materialize` refuses the default `~/.claude` (and `HOME` itself) as the target
-directory (CLD-AREQ6).
+directory (CLD-REQ6).
 
 A refusal of the host as an untrusted device (`untrusted_device`, `no_device_proof`) is not an
 expired login and starts no re-login: the exchange, the profile and the held refresh report
@@ -505,7 +505,7 @@ Amp calls OpenAI from its own servers.
 
 ### Syncing Existing Browser Profiles and Batch Multi-Account Onboarding
 
-Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ9.
+Serves: CRED-REQ2, CRED-REQ3, CRED-REQ9.
 
 Power users frequently maintain many LLM accounts (for example, five or ten Claude Code and ChatGPT
 / Codex subscriptions) by dedicating a separate personal browser profile (`Default`, `Profile 1`,
@@ -589,7 +589,7 @@ Harbor provides a first-class multi-profile browser-to-vault pipeline
 
 ### Browser Scan (`ah credentials scan --browsers`)
 
-Serves: CRED-AREQ9.
+Serves: CRED-REQ9.
 
 The scan is the read-only discovery step that precedes any import. It tells the developer which of
 their personal browser profiles hold which provider sessions, so they can choose what to import. It
@@ -697,7 +697,7 @@ The output format (human table and the `ah-browser-scan/v1` JSON document) is sp
 
 ## Registry ⇄ Vault Bridge and Cross-Executor Sync
 
-Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ6, CRED-AREQ7.
+Serves: CRED-REQ2, CRED-REQ3, CRED-REQ6, CRED-REQ7.
 
 ### The Registry ⇄ Vault Envelope (`ah-registry-credential/v1`)
 
@@ -1026,7 +1026,7 @@ credentials work for real agent and browser-chat sessions:
 
 ## Hard Credential: Claude Magic-Link Email Channel
 
-Serves: CRED-AREQ4, CRED-AREQ9.
+Serves: CRED-REQ4, CRED-REQ9.
 
 When a developer opts into unattended renewal (`LoginAutonomy::StoredFactors` / `PlusEmail`) for an
 Anthropic account, the hard credential is the **email magic-link channel**
@@ -1101,7 +1101,7 @@ automates the forwarding configuration using two complementary tiers (specified 
 
 ## LoginRequest Expiry
 
-Serves: CRED-AREQ5.
+Serves: CRED-REQ5.
 
 While the login surface reaper ([Login-Surface-Lifecycle.md](Login-Surface-Lifecycle.md)) tears
 down idle browser processes, `LoginRequest` records also enforce `expiresAt`:

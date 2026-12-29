@@ -76,8 +76,30 @@ export interface InboxContextValue {
   completeness: () => InboxIndexing;
   /** The waiting item of `sessionId`, if it waits. */
   itemFor: (sessionId: string) => InboxItem | null;
-  /** "2 of 5" for the item on screen. */
+  /** "2 of 5" for the item on screen ("2 of 3 matching" with a search active). */
   position: () => { index: number; total: number } | null;
+  /**
+   * The tab's inbox search (WINBOX-REQ4; specs/Inbox-Prioritization.md
+   * § Searching the inbox): one per tab, shared by the bell's list, Prev /
+   * Next and the inbox page, whose `?q=` sets it. `''` while none.
+   */
+  search: () => string;
+  /** Whether a search narrows the list and Prev / Next. */
+  searchActive: () => boolean;
+  /** Sets the tab's search (`''` clears it). */
+  setSearch: (query: string) => void;
+  /**
+   * Sets the tab's search and opens the inbox page on it with its first match
+   * focused (`/inbox?item=…&q=…`; a pill, INBP-17).
+   */
+  openSearch: (query: string) => void;
+  /**
+   * Clears the tab's search; on the inbox page it also drops `?q=`, so the
+   * page shows every card again (the bell's **Clear search**, WINBOX-REQ4).
+   */
+  clearSearch: () => void;
+  /** The items matching the search, in the server's order (every item without one). */
+  matching: () => readonly InboxItem[];
   /** Whether the operator arrived on this page through Prev / Next. */
   arrivedByNavigation: () => boolean;
   canNext: () => boolean;
@@ -145,9 +167,10 @@ export function inboxItemPath(item: InboxItem): string {
   return inboxItemHref(item, requestScopeQuery());
 }
 
-/** The inbox page (WINBOX-AREQ1), in the scope the current page was opened in. */
-export function inboxPagePath(): string {
-  return inboxPageHref(undefined, requestScopeQuery());
+/** The inbox page (WINBOX-REQ1), in the scope the current page was opened in. */
+export function inboxPagePath(search = '', item?: string): string {
+  const q = search.trim();
+  return inboxPageHref(item, { ...requestScopeQuery(), ...(q ? { q } : {}) });
 }
 
 /** Where a page load carries the operator's place (per tab, per page load). */
@@ -298,6 +321,14 @@ export function InboxProvider(props: { children: JSX.Element }) {
     on(
       () => [location.pathname, location.search] as const,
       ([pathname, search]) => {
+        // The inbox page's `?q=` is the tab's search (INBP-14).
+        if (pathname.replace(/\/+$/, '') === '/inbox') {
+          const query = new URLSearchParams(search).get('q') ?? '';
+          if (query !== navigator.search()) {
+            navigator.setSearch(query);
+            changed();
+          }
+        }
         const target = opening();
         const note = inboxNoteKeyOfPage(pathname, search);
         // The operator went somewhere other than the page Prev / Next opened.
@@ -387,6 +418,33 @@ export function InboxProvider(props: { children: JSX.Element }) {
     itemFor: sessionId =>
       read(() => navigator.items().find(item => item.session?.id === sessionId) ?? null),
     position: () => read(() => navigator.position()),
+    search: () => read(() => navigator.search()),
+    searchActive: () => read(() => navigator.searchActive()),
+    setSearch: query => {
+      navigator.setSearch(query);
+      changed();
+    },
+    matching: () => read(() => navigator.matching()),
+    openSearch: query => {
+      navigator.setSearch(query);
+      changed();
+      const first = navigator.matching()[0];
+      navigate(inboxPagePath(query, first ? inboxItemKey(first) : undefined));
+    },
+    clearSearch: () => {
+      navigator.setSearch('');
+      changed();
+      // On the inbox page `?q=` is the search: drop it too, keeping the rest of
+      // the URL (the focused item, the request scope).
+      if (location.pathname.replace(/\/+$/, '') === '/inbox') {
+        const params = new URLSearchParams(location.search);
+        if (params.has('q')) {
+          params.delete('q');
+          const rest = params.toString();
+          navigate(`${location.pathname}${rest ? `?${rest}` : ''}`, { replace: true });
+        }
+      }
+    },
     arrivedByNavigation: () =>
       read(() => navigated() !== null && navigated() === navigator.currentSessionId()),
     canNext: () => read(() => navigator.peekNext() !== null),

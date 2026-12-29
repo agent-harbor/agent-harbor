@@ -71,7 +71,8 @@ pub use object::{
     PAYMENT_METHOD_PREFIX, PAYMENT_METHOD_SUFFIX, SealedObject, ServiceCredentialKind, SyncState,
     credential_object_id, credential_status_object_id, handover_account_object_id,
     handover_object_id, handover_target, object_id, payment_method_object_id, projection_object_id,
-    secret_id, session_credential_object_id, svc_object_id, svc_secret_id, validate_object_id,
+    secret_id, service_payload_belongs_to, session_credential_object_id, svc_object_id,
+    svc_secret_id, validate_object_id,
 };
 pub use passphrase_change::{
     ChangeFailed, ChangeLock, ChangeStage, Committed, Recovery, StagedItem,
@@ -503,6 +504,68 @@ mod tests {
             vec!["FIGMA-TOKEN".to_string()],
             "the AWS secret is never returned"
         );
+    }
+
+    /// A service credential is handed out only when the name and service sealed in it are the ones asked
+    /// for, and the refusal names the id only.
+    #[test]
+    fn a_service_credential_that_is_another_one_is_refused() {
+        let payload = |name: &str, service: &str| {
+            serde_json::json!({
+                "name": name, "service": service, "kind": "api_key", "secret": "FAKE-SECRET-VALUE",
+            })
+            .to_string()
+            .into_bytes()
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut v = Vault::open(dir.path().join("credentials"));
+        v.create("service-identity-passphrase").expect("create vault");
+        let refused = |v: &mut Vault, name: &str, service: &str| {
+            let error = v.open_service_credential(name, service).expect_err("refused");
+            assert!(
+                matches!(&error, VaultError::ServiceCredentialMismatch(id)
+                    if *id == svc_object_id(name, service)),
+                "{error}"
+            );
+            let text = error.to_string();
+            assert!(text.contains("ah credentials add"), "{text}");
+            assert!(
+                !text.contains("FAKE-SECRET-VALUE") && !text.contains("other"),
+                "{text}"
+            );
+        };
+
+        // Another credential's payload, and payloads without a name, without a service, or not JSON.
+        for bytes in [
+            payload("other", "stripe"),
+            payload("key", "other"),
+            br#"{"service":"stripe","secret":"FAKE-SECRET-VALUE"}"#.to_vec(),
+            br#"{"name":"key","secret":"FAKE-SECRET-VALUE"}"#.to_vec(),
+            b"FAKE-SECRET-VALUE".to_vec(),
+        ] {
+            v.seal_service_credential("key", "stripe", &bytes).expect("seal");
+            refused(&mut v, "key", "stripe");
+        }
+
+        // Two pairs can have the same id: only the one that was sealed opens.
+        assert_eq!(svc_object_id("a_b", "c"), svc_object_id("a", "b_c"));
+        assert_eq!(svc_object_id("a/b", "c"), svc_object_id("a_b", "c"));
+        v.seal_service_credential("a_b", "c", &payload("a_b", "c")).expect("seal");
+        v.open_service_credential("a_b", "c").expect("the sealed pair opens");
+        refused(&mut v, "a", "b_c");
+        refused(&mut v, "a/b", "c");
+
+        // By name: an object that holds this name under another credential's id is refused; one that holds
+        // another name is passed over.
+        v.seal_service_credential("key", "stripe", &payload("key", "stripe"))
+            .expect("seal");
+        assert_eq!(v.service_secrets_named("key").expect("one").len(), 1);
+        v.seal_service_credential("else", "stripe", &payload("key", "stripe"))
+            .expect("seal");
+        assert!(matches!(
+            v.service_secrets_named("key"),
+            Err(VaultError::ServiceCredentialMismatch(id)) if id == svc_object_id("else", "stripe")
+        ));
     }
 
     /// Recursively snapshot a directory tree as a sorted (relative-path, bytes)

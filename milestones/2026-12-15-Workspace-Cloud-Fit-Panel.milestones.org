@@ -45,15 +45,15 @@
   had no filesystem capability and the specified =timeseries= capability was
   not built): "I think you should build the timeseries abstraction.
   Extensions can also be given a directory they can use to implement
-  arbitrary storage solutions". Recorded as PF-AREQ6 and PF-AREQ7 in
+  arbitrary storage solutions". Recorded as PF-REQ6 and PF-REQ7 in
   specs/Plugin-Framework.md and built in CFM-M1.
 
   *Precedent.* The promotion monitor
   (milestones/2026-11-04-Promotion-Monitor.milestones.org,
   =js-libs/plugin-host/plugins/promotion-monitor/=) is the model the operator
   chose: a Plugin Framework plugin with a full-row Analytics panel
-  (=span: "row"=, PF-AREQ1), a TUI band frame laid out for the reported box
-  (PF-AREQ3), options passed by the host (PF-AREQ2), =repositories.read=
+  (=span: "row"=, PF-REQ1), a TUI band frame laid out for the reported box
+  (PF-REQ3), options passed by the host (PF-REQ2), =repositories.read=
   for branch tips, and inbox items with stable ids. The cloud-fit monitor
   copies its module split (pure state, renderers and inbox conditions;
   =index.mjs= owns the I/O) and its testing layers.
@@ -74,7 +74,7 @@
   - CFM-M5 RunQuota integration: reprobuild-pm BLO-M1 (RunQuota rows
     attributed to the repository and commit), owned by
     nixos-ci-bare-001:build-link-opt-research@agy-cloud-mgr.
-  - CFM-M7: specs/Cloud-Environments.md CENV-AREQ5 and its fit section, on
+  - CFM-M7: specs/Cloud-Environments.md CENV-REQ5 and its fit section, on
     origin/cloud-env-orchestration-wip (proposed), owned by
     nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr.
 
@@ -88,12 +88,12 @@
    :END:
 
 *** Deliverables
-    - [X] Ledger row R75 in milestones/2026-11-05-Operator-Requests-Ledger.milestones.org quotes the operator's words of 2026-12-15 and of 2026-12-16 and names the spec, the areqs, this plan and the executor.
-    - [X] specs/Workspace-Cloud-Fit-Monitor.md: CFM-AREQ1 to CFM-AREQ3 from the operator's words; the record format (native, custom-metrics lines, the baseline format); the store; freshness; fit verdicts; regressions; panel, inbox items, options and CLI; security.
-    - [X] specs/Plugin-Framework.md: PF-AREQ6 (time series), PF-AREQ7 (plugin storage), the capability table rows, § Time series and § Plugin storage, and the data isolation line of the trust model.
+    - [X] Ledger row R75 in milestones/2026-11-05-Operator-Requests-Ledger.milestones.org quotes the operator's words of 2026-12-15 and of 2026-12-16 and names the spec, the requirements, this plan and the executor.
+    - [X] specs/Workspace-Cloud-Fit-Monitor.md: CFM-REQ1 to CFM-REQ3 from the operator's words; the record format (native, custom-metrics lines, the baseline format); the store; freshness; fit verdicts; regressions; panel, inbox items, options and CLI; security.
+    - [X] specs/Plugin-Framework.md: PF-REQ6 (time series), PF-REQ7 (plugin storage), the capability table rows, § Time series and § Plugin storage, and the data isolation line of the trust model.
 
 *** Manual steps required
-    - The operator reviews the design sections of both specs (the areqs restate approved decisions; the design under them is this plan's, and the amendments made while building are listed under each milestone's Implementation Details).
+    - The operator reviews the design sections of both specs (the requirements restate approved decisions; the design under them is this plan's, and the amendments made while building are listed under each milestone's Implementation Details).
 
 *** Verification
     - test_name: ah lint milestones/2026-12-15-Workspace-Cloud-Fit-Panel.milestones.org
@@ -105,23 +105,23 @@
 
 *** Spec Changes
     - spec: specs/Workspace-Cloud-Fit-Monitor.md
-      sections: Authoritative requirements; Design; Security
+      sections: Requirements; Design; Security
       summary: New spec for the cloud-fit monitor plugin: what it shows per repository, how measurements enter (spool, three formats), how freshness and fit verdicts are decided, and the extension CLI.
       commits: 49a63eae33
       approval: approved 2026-12-15 by operator (relayed by agy-cloud-mgr)
     - spec: specs/Plugin-Framework.md
-      sections: Authoritative requirements; Host Capabilities; Time series; Plugin storage; Trust and Security Model
-      summary: Adds PF-AREQ6 and PF-AREQ7: the timeseries capability is served by the JavaScript plugin host from a host-owned per (tenant, plugin) store with retention, and a new storage capability gives a plugin a private directory per tenant; the frozen Host->Core timeseries lines stay unused.
+      sections: Requirements; Host Capabilities; Time series; Plugin storage; Trust and Security Model
+      summary: Adds PF-REQ6 and PF-REQ7: the timeseries capability is served by the JavaScript plugin host from a host-owned per (tenant, plugin) store with retention, and a new storage capability gives a plugin a private directory per tenant; the frozen Host->Core timeseries lines stay unused.
       commits: 49a63eae33
       approval: approved 2026-12-16 by ZK (relayed by agy-cloud-mgr)
 
 *** Implementation Details
-    - Why a spool in the plugin's storage directory rather than a CLI writing the series: the plugin stays the only writer and the only validator of its series, and the series file format stays the host's private business (PF-AREQ6). The spool layout under the state root is the contract an Extension's tools share with its plugin (spec § Plugin storage).
+    - Why a spool in the plugin's storage directory rather than a CLI writing the series: the plugin stays the only writer and the only validator of its series, and the series file format stays the host's private business (PF-REQ6). The spool layout under the state root is the contract an Extension's tools share with its plugin (spec § Plugin storage).
     - Why the host serves timeseries itself instead of routing to the core: the frozen wire has =timeseries/append= and =timeseries/query= but no reply method, and no core handler exists; serving it in the host needs no protocol minor, no Rust change and no re-freeze, and keeps the store beside the plugin storage under one state root. Moving it into =ah-analytics= is recorded as a later step in the spec.
 
 *** Key Source Files
     - specs/Workspace-Cloud-Fit-Monitor.md - the governing spec.
-    - specs/Plugin-Framework.md - PF-AREQ6, PF-AREQ7 and their design sections.
+    - specs/Plugin-Framework.md - PF-REQ6, PF-REQ7 and their design sections.
 
 ** CFM-M1: The timeseries and storage capabilities in the plugin host
    :PROPERTIES:
@@ -409,7 +409,7 @@
    :END:
 
 *** Deliverables
-    - [ ] The =ah cloud fit= gate (CENV-AREQ5) reads the same records and applies =fit.mjs='s rule (or a Rust port tested against the same fixtures), agreed with the cloud-environment track before its fit milestone.
+    - [ ] The =ah cloud fit= gate (CENV-REQ5) reads the same records and applies =fit.mjs='s rule (or a Rust port tested against the same fixtures), agreed with the cloud-environment track before its fit milestone.
 
 *** Verification
     - test_name: ah cloud fit and the panel agree on the fixture set
@@ -424,7 +424,7 @@
    :END:
 
    Operator decision 2026-12-16, relayed by agy-cloud-mgr (question
-   q-20261216T115144-b8fba2, ledger row R80; CFM-AREQ4), verbatim: "I think
+   q-20261216T115144-b8fba2, ledger row R80; CFM-REQ4), verbatim: "I think
    the sources without the dev shells are not useful. I wonder if we can come
    up with some clever way to visualize the overlap between dependencies, so
    when I expand the details of a particular repo, I can get a reasonable
@@ -480,8 +480,8 @@
 
 *** Spec Changes
     - spec: specs/Workspace-Cloud-Fit-Monitor.md
-      sections: Status; CFM-AREQ4; Concepts; Record format (format 4, closures document); Panel (Web; Interactions); Develop set and dependency overlap; CLI (closure); Implementation; Key Integration Tests; Open questions 3
-      summary: CFM-AREQ4 restates the operator's decision; the closures document, the develop set arithmetic (union of closures, shared / pin drift / new, second pins, the three heaviest additions), the expanded row's section and TUI line, the develop-set verdict, and the closure command.
+      sections: Status; CFM-REQ4; Concepts; Record format (format 4, closures document); Panel (Web; Interactions); Develop set and dependency overlap; CLI (closure); Implementation; Key Integration Tests; Open questions 3
+      summary: CFM-REQ4 restates the operator's decision; the closures document, the develop set arithmetic (union of closures, shared / pin drift / new, second pins, the three heaviest additions), the expanded row's section and TUI line, the develop-set verdict, and the closure command.
       commits: 09a31e1e54
       approval: pending
 

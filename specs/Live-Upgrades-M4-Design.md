@@ -6,7 +6,7 @@ last_updated: 2026-11-06
 
 # LU-M4: viewer upgrade in place
 
-This design implements `specs/Live-Upgrades.md` § Viewer Upgrades (LU-AREQ2,
+This design implements `specs/Live-Upgrades.md` § Viewer Upgrades (LU-REQ2,
 OD-3). It does not change the decisions there. The spec file itself is not
 edited here: ah-live-upgrades owns it, so this is a proposal they review
 before it goes in.

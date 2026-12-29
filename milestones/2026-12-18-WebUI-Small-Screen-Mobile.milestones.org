@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Await operator approval of MOBILE-AREQ1..4 in specs/Design-System/WebUI-Design-Brief.md, then dispatch MOBILE-M1.
+  :next_steps: Await operator approval of MOBILE-REQ1..4 in specs/Design-System/WebUI-Design-Brief.md, then dispatch MOBILE-M1.
   :last_updated: 2026-12-18
   :current_milestone: MOBILE-M0
   :executive_summary: Improve the Agent Harbor Hub WebUI for phone and small-screen viewports (<= 768px, 390x844 and 375x812) so the operator can triage inbox questions, inspect sessions, and talk to the Manager from a phone while away, without regressing desktop layouts.
@@ -27,7 +27,7 @@
 
 * Milestones
 
-** MOBILE-M0: Spec approval for small-screen phone requirements (MOBILE-AREQ1..4)
+** MOBILE-M0: Spec approval for small-screen phone requirements (MOBILE-REQ1..4)
    :PROPERTIES:
    :status: in_progress
    :depends_on:
@@ -35,17 +35,17 @@
    :END:
 
 *** Deliverables
-    - [X] Add =MOBILE-AREQ1= through =MOBILE-AREQ4= (=[status:proposed]=) to =specs/Design-System/WebUI-Design-Brief.md=.
-    - [ ] Obtain operator approval on =MOBILE-AREQ1..4= and update markers from =[status:proposed]= to =[status:approved]=.
+    - [X] Add =MOBILE-REQ1= through =MOBILE-REQ4= (=[status:proposed]=) to =specs/Design-System/WebUI-Design-Brief.md=.
+    - [ ] Obtain operator approval on =MOBILE-REQ1..4= and update markers from =[status:proposed]= to =[status:approved]=.
 
 *** Verification
     #+begin_src yaml
     - test_name: wui_mob_spec_lint_and_approval
-      description: `ah milestone check milestones/2026-12-18-WebUI-Small-Screen-Mobile.milestones.org` passes and every MOBILE-AREQ1..4 in specs/Design-System/WebUI-Design-Brief.md carries `[status:approved]` with operator sign-off recorded.
+      description: `ah milestone check milestones/2026-12-18-WebUI-Small-Screen-Mobile.milestones.org` passes and every MOBILE-REQ1..4 in specs/Design-System/WebUI-Design-Brief.md carries `[status:approved]` with operator sign-off recorded.
       status: pending
-      vacuity_guard: asserts all four MOBILE-AREQ1..4 headings exist and contain `[status:approved]`.
-      negative_control: leaving any AREQ at `[status:proposed]` fails the check.
-      falsifying_mutation: deleting MOBILE-AREQ4 fails the count check.
+      vacuity_guard: asserts all four MOBILE-REQ1..4 headings exist and contain `[status:approved]`.
+      negative_control: leaving any requirement at `[status:proposed]` fails the check.
+      falsifying_mutation: deleting MOBILE-REQ4 fails the count check.
     #+end_src
 
 ** MOBILE-M1: Responsive shell, drawers, top bar, touch targets & core mobile views (<= 768px)

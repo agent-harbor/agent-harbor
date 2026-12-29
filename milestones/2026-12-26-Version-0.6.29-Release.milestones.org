@@ -203,7 +203,7 @@
     - [ ] Run the guide's step 5.5. =public-channels-gate= passes, and so do the post-release checks of every channel.
     - [ ] When the package repositories are published, the docs site is published from the release commit by the checklist's step for =live-docs=: its installation page names the key and the files that 0.6.29 serves. Before that, the page would name files that do not exist yet.
     - [ ] The GitHub release page names the breaking changes with what a user does instead, from [[file:../CHANGELOG.md][CHANGELOG.md]]. The text GitHub generates does not have them, so it is added by hand.
-    - [ ] Close [[file:../issues/2026-12-05-v0-6-18-is-published-on-the-linux-repositories-only-a-deliberate-pkg-areq3-exception.org][the exception for v0.6.19]]: every channel serves the same release.
+    - [ ] Close [[file:../issues/2026-12-05-v0-6-18-is-published-on-the-linux-repositories-only-a-deliberate-pkg-req3-exception.org][the exception for v0.6.19]]: every channel serves the same release.
     - [ ] Right after publishing, the install script test installs 0.6.29 on the seven distributions that REL-M5's Deviations name. A failure there is a failed release: follow the checklist's "Rollback Procedure", which for the package repositories can mean a new version, 0.6.30.
     - [ ] Close [[file:../issues/2026-12-10-the-release-signing-key-must-move-to-the-agenix-sealed-key-with-a-transition-because-installed-hosts-trust-only-the-previous-key.org][the signing key issue]].
     - [ ] Set =RELEASE_SKIP_LINUX_ARM64= back, so that the next release builds Linux arm64 again.

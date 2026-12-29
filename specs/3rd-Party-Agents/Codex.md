@@ -526,7 +526,7 @@ Harbor, is in
 
 ### Credential switching
 
-Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-AREQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
+Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-REQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
 
 **Native login rewritten:** `~/.codex/auth.json` (`auth_mode: chatgpt`, `tokens`). **Routing:** `HTTPS_PROXY` + `SSL_CERT_FILE`; Codex's Responses WebSocket fails through the listener (`502`) and Codex falls back to HTTPS after five reconnects (about 7 s), which is the probe's routing, not a credential effect. **Sessions:** `codex exec` (headless), the TUI, and `codex app-server` (JSON-RPC over stdio: `initialize`, `thread/start`, `turn/start`).
 
@@ -666,7 +666,7 @@ approval):_ read from the Codex source at the tags `rust-v0.165.0` and
 ## Composer paste limit
 
 The largest paste Codex's composer takes whole, as one draft that a single
-Enter submits. Agent-Notification-Channel.md ANC-AREQ7's idle backstop types
+Enter submits. Agent-Notification-Channel.md ANC-REQ7's idle backstop types
 a message with the events queued before it in one paste and relies on this
 limit; each record names the version range, the date and the method.
 

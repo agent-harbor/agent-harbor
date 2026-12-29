@@ -1,9 +1,9 @@
 # Review-Bench: Data Sources
 
 Part of [Adversarial Code-Review Measurement](../Adversarial-Review-Measurement.md).
-Serves: [RVB-AREQ6](Requirements.md#rvb-areq6-production-reviews-are-the-primary-evidence-and-answer-does-adversarial-review-help-over-time),
-[RVB-AREQ9](Requirements.md#rvb-areq9-measurement-never-changes-the-code-under-review-and-never-leaks),
-[RVB-AREQ18](Requirements.md#rvb-areq18-production-reviews-record-judgments-from-the-fleets-move-to-agent-harbor).
+Serves: [RVB-REQ6](Requirements.md#rvb-req6-production-reviews-are-the-primary-evidence-and-answer-does-adversarial-review-help-over-time),
+[RVB-REQ9](Requirements.md#rvb-req9-measurement-never-changes-the-code-under-review-and-never-leaks),
+[RVB-REQ18](Requirements.md#rvb-req18-production-reviews-record-judgments-from-the-fleets-move-to-agent-harbor).
 
 ## Production reviews are the primary source
 
@@ -13,7 +13,7 @@ when the run's collection phase ends. Its supervisor's accept and reject
 decisions, which the supervisor makes anyway when it merges, become their
 [decision records](Adjudication.md#valid-and-invalid). Measurement adds no
 judging pass, and never delays or changes the run's own merge and landing
-decision ([RVB-AREQ9](Requirements.md#rvb-areq9-measurement-never-changes-the-code-under-review-and-never-leaks)).
+decision ([RVB-REQ9](Requirements.md#rvb-req9-measurement-never-changes-the-code-under-review-and-never-leaks)).
 
 What production gives the measurement, without spending tokens on evaluation:
 

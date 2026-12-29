@@ -1,10 +1,10 @@
 # Review-Bench: Contestants and Mixed-Model Runs
 
 Part of [Adversarial Code-Review Measurement](../Adversarial-Review-Measurement.md).
-Serves: [RVB-AREQ1](Requirements.md#rvb-areq1-one-review-run-can-put-several-models-on-the-same-subject-reproducibly),
-[RVB-AREQ8](Requirements.md#rvb-areq8-the-cost-of-each-contestants-reviews-is-recorded),
-[RVB-AREQ9](Requirements.md#rvb-areq9-measurement-never-changes-the-code-under-review-and-never-leaks),
-[RVB-AREQ11](../Code-Review-Agents/Reviewer-Coordination.md#rvb-areq11-reviewers-keep-the-fix-first-loop-in-isolated-writable-workspaces).
+Serves: [RVB-REQ1](Requirements.md#rvb-req1-one-review-run-can-put-several-models-on-the-same-subject-reproducibly),
+[RVB-REQ8](Requirements.md#rvb-req8-the-cost-of-each-contestants-reviews-is-recorded),
+[RVB-REQ9](Requirements.md#rvb-req9-measurement-never-changes-the-code-under-review-and-never-leaks),
+[RVB-REQ11](../Code-Review-Agents/Reviewer-Coordination.md#rvb-req11-reviewers-keep-the-fix-first-loop-in-isolated-writable-workspaces).
 
 Measurement adds no review sessions. Every contestant result comes from a
 production review the operator ran for its own sake

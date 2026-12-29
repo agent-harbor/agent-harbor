@@ -431,7 +431,9 @@ JSON>` under the session `HOME`'s `.agent-harbor/held-login/`), so the
   Claude Code runs in API-key mode instead of on the subscription login.
   The remaining settings-level helpers (`awsAuthRefresh`,
   `awsCredentialExport`, `gcpAuthRefresh`) serve the third-party providers,
-  which the removed variables switch off. Open: a settings file's `env`
+  which the removed variables switch off. The rule for the next case is in
+  [Remote-LLM-Proxy-Launch.md](Remote-LLM-Proxy-Launch.md#settings-that-would-take-the-session-off-the-proxy)
+  (☐ planned): a settings file's `env`
   table (user, project or local settings) sets variables in Claude Code's
   own process after the launch removed them, so it can still bring one of
   them back. That takes the session off the proxy or off the placeholder

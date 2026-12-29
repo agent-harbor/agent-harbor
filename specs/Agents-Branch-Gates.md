@@ -12,13 +12,13 @@ The org-wide rules this applies are metacraft-dev-guidelines
 `policies/branching-policy.md` (§ "`agents` Has No CI: Local Gates Only") and
 `policies/agents-landing-queue.md`. codetracer-pm records the same decision
 for the CodeTracer repositories in `spec/Working-with-the-CodeTracer-Repos.md`
-(WCR-AREQ1, "The gates on `agents` are light").
+(WCR-REQ1, "The gates on `agents` are light").
 
-## Authoritative Requirements
+## Requirements
 
 IDs in this document use the namespace `AGG` (`agents` Gates).
 
-### AGG-AREQ1: The gates on `agents` are light
+### AGG-REQ1: The gates on `agents` are light
 
 > **Status:** Approved by the operator, 2026-12-09 (relayed by
 > agent-upgrades).
@@ -52,7 +52,7 @@ The operator decided this on 2026-12-09, in the main-manager session:
   a build or a whole-workspace lint on a push of a registered branch violates
   this requirement.
 
-### AGG-AREQ2: A push is judged by its own change
+### AGG-REQ2: A push is judged by its own change
 
 The paths a pre-push hook reads as "what this push changes" are those the
 pushed commit changes relative to its merge base with the `agents` branch of
@@ -78,15 +78,15 @@ runs no build and no lint of Rust code.
   unregistered push of the same shape runs neither; the same pushes changing
   a sandbox crate themselves run them when unregistered.
 
-### AGG-AREQ3: What the local gate runs, and what it leaves to the queue
+### AGG-REQ3: What the local gate runs, and what it leaves to the queue
 
 | Where                                                         | Checks                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | ------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Pre-commit (every commit)                                     | Formatting (rustfmt, prettier, nixfmt, shfmt, taplo), Markdown lint and spelling, license headers, hygiene checks (large files, CRLF, merge markers, path lengths), lock consistency (`cargo-lock-is-locked`, `cargo-sort`, WebUI dependency fingerprint, platform pin), milestone lint, clippy of the packages the commit touches and their dependents, the unit tests of a hook script when that script changes, and the agents-branch CI contract (no workflow runs on `agents`) with its mutation harness when anything under `.github/` or a file the contract reads changes. |
 | Pre-push, every branch                                        | The checks of a pushed range that take seconds: the remote tip is current, the landing-queue registration, large files and CRLF over the pushed range, the platform pin, the WebUI dependency pin (a Nix evaluation, no build), migration release tags, and the agents-branch CI contract when the change reaches `.github/` or a file the contract reads.                                                                                                                                                                                                                         |
-| Pre-push, unregistered branch or direct push to `agents`      | Also the whole-workspace clippy lint and the `sandbox-crates-musl` Nix check, each only when the push's own change (AGG-AREQ2) reaches what it checks. These pushes have no other gate before `agents`.                                                                                                                                                                                                                                                                                                                                                                            |
+| Pre-push, unregistered branch or direct push to `agents`      | Also the whole-workspace clippy lint and the `sandbox-crates-musl` Nix check, each only when the push's own change (AGG-REQ2) reaches what it checks. These pushes have no other gate before `agents`.                                                                                                                                                                                                                                                                                                                                                                             |
 | Landing queue gate (its push of the merged batch to `agents`) | Everything above, over the batch: the whole-workspace lint and the musl check run here once per batch.                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| Promotion of `agents` to `dev`                                | The complete test suites (`just test-rust`, `just test-all`), and the dependency advisory check (`just check-cargo-deny`, [Dependency-Advisories.md](Dependency-Advisories.md) DAD-AREQ5; offline, against the pinned advisory database).                                                                                                                                                                                                                                                                                                                                          |
+| Promotion of `agents` to `dev`                                | The complete test suites (`just test-rust`, `just test-all`), and the dependency advisory check (`just check-cargo-deny`, [Dependency-Advisories.md](Dependency-Advisories.md) DAD-REQ5; offline, against the pinned advisory database).                                                                                                                                                                                                                                                                                                                                           |
 
 A new pre-push hook that builds, lints the whole workspace or runs a test
 suite skips a push of a registered branch, as `clippy-workspace` and
@@ -107,9 +107,9 @@ the `agents` of the previous morning: the range carries 567 files merged from
 | Commit of one Markdown file                                                      | 13 pre-commit hooks                                                                                                                                                      | 6 s                                                                                                         | 1.0 GB       | 0                                                              |
 | Push of that commit over its own range                                           | 11 pre-push hooks; `clippy-workspace` decides to lint nothing                                                                                                            | 10 s (6.3 s of it the clippy decision)                                                                      | 0.2 GB       | 0                                                              |
 | Push over the incident range, without the two hooks below                        | 11 pre-push hooks                                                                                                                                                        | 1.5 s                                                                                                       | 0.3 GB       | 0                                                              |
-| The same push: `sandbox-crates-musl`, before AGG-AREQ2                           | Nix build of the check: 5 derivations, among them the hermetic WebUI build (Yarn install, Vite) and a non-incremental musl compile of the check's whole dependency graph | not admitted by RunQuota within 60 min on bare-001                                                          |              | about 4 GB a minute on nixos-ci-bare-003 (32 GB to 20 GB free) |
-| The same push: `clippy-workspace`, unregistered, before AGG-AREQ2                | whole-workspace lint                                                                                                                                                     | 582 s on a warm target directory, up to about 30 min on a loaded host (`scripts/hooks/clippy-push-gate.py`) |              |                                                                |
-| The same push, after AGG-AREQ2                                                   | both hooks decide to do nothing                                                                                                                                          | under 1 s each                                                                                              |              | 0                                                              |
+| The same push: `sandbox-crates-musl`, before AGG-REQ2                            | Nix build of the check: 5 derivations, among them the hermetic WebUI build (Yarn install, Vite) and a non-incremental musl compile of the check's whole dependency graph | not admitted by RunQuota within 60 min on bare-001                                                          |              | about 4 GB a minute on nixos-ci-bare-003 (32 GB to 20 GB free) |
+| The same push: `clippy-workspace`, unregistered, before AGG-REQ2                 | whole-workspace lint                                                                                                                                                     | 582 s on a warm target directory, up to about 30 min on a loaded host (`scripts/hooks/clippy-push-gate.py`) |              |                                                                |
+| The same push, after AGG-REQ2                                                    | both hooks decide to do nothing                                                                                                                                          | under 1 s each                                                                                              |              | 0                                                              |
 | Commit of `.pre-commit-config.yaml`                                              | every `verify-*` hook suite                                                                                                                                              | about 20 min                                                                                                |              |                                                                |
 | The landing queue's gate on nixos-ci-bare-004, 170 landings, 2026-12-06 to 12-09 | full pre-push gate over the merged batch                                                                                                                                 | median 8.8 min, 90th percentile 12.3 min, longest 16.6 min                                                  | 14 GiB lease |                                                                |
 
@@ -137,14 +137,14 @@ The builders' memory includes other sessions' builds on the host.
 > works with today's gate host and unit; isolating the gate from the
 > queue's credentials (SEC-491) needs operator infrastructure and is a separate target.
 
-Serves: [AGG-AREQ3](#agg-areq3-what-the-local-gate-runs-and-what-it-leaves-to-the-queue)
+Serves: [AGG-REQ3](#agg-req3-what-the-local-gate-runs-and-what-it-leaves-to-the-queue)
 (the queue's gate is the batch's gate, and nothing lands that it did not
 pass).
 
-> **Decision Needed:** no authoritative requirement states the security
+> **Decision Needed:** no requirement states the security
 > outcome this design serves ("nothing lands that a reviewer did not bind,
 > and the queue lands only what it merged"). It is proposed to the developer
-> as an areq, not added here.
+> as a requirement, not added here.
 
 ### A registration binds a reviewed sha
 

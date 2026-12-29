@@ -840,7 +840,7 @@ How these are built (_amendment, M4 P3b, 2026-11-26_):
   parent's. A peer whose sandbox state cannot be attested is refused.
   ☐ Planned (milestone M9m of the status-row plan): the caller's sandbox profile
   can refuse a sandboxed peer this, or allow it more
-  ([SBP-AREQ8](Sandbox-Profiles.md#sbp-areq8-whether-a-sandboxed-agent-may-start-or-steer-sessions-is-a-permission-of-its-profile)).
+  ([SBP-REQ8](Sandbox-Profiles.md#sbp-req8-whether-a-sandboxed-agent-may-start-or-steer-sessions-is-a-permission-of-its-profile)).
 - **An older daemon** cannot decode the request and closes the connection.
   The CLI reaches the daemon with the launcher's strict auto-daemonization
   recipe, which already replaces a daemon of another build it may replace;
@@ -1088,7 +1088,7 @@ builds rules 1 to 5.
 
 ### 3.3 Runner heartbeats and lifecycle reports
 
-_Operator decision 2026-11-25._ These are authoritative requirements. The
+_Operator decision 2026-11-25._ These are requirements. The
 implementation details after them were approved by the operator on
 2026-11-26, with the configuration-key condition: every user-facing knob is a
 configuration key declared as [Configuration.md](Configuration.md) requires
@@ -1109,7 +1109,7 @@ environment variable configures a runner.
 3. **Storage.** The daemon stores the latest heartbeat in one column of the
    obligation (`session_obligations.latest_heartbeat_json`, SQLite and
    PostgreSQL), and its arrival time in the existing `latest_heartbeat_at`.
-   _Amendment (operator decision 2026-12-14, AD-AREQ9)._ A heartbeat is not
+   _Amendment (operator decision 2026-12-14, AD-REQ9)._ A heartbeat is not
    written when it arrives; the daemon keeps the latest heartbeat of each
    session and its arrival time in memory, and writes the column and
    `latest_heartbeat_at` only when:
@@ -1387,7 +1387,7 @@ A surviving current-epoch runner may be adopted without launching a process or
 rerunning a prerequisite command. Its readiness is reconciled independently;
 any later replacement remains gated on a current ready proof.
 
-_Operator decision 2026-12-06._ These three are authoritative requirements
+_Operator decision 2026-12-06._ These three are requirements
 for a runner that survives the loss of its daemon:
 
 1. **Finding a surviving runner.** The obligation's `runner_manifest_id`
@@ -1766,11 +1766,11 @@ its sources, redaction, the summary's format and size cap, and the
 safe-checkpoint definition are specified once, for upgrades and recoveries
 alike, in
 [Live-Upgrades.md § Session Activity, Checkpoints and Restart Capture](Live-Upgrades.md#session-activity-checkpoints-and-restart-capture)
-(LU-AREQ8, LU-AREQ9).
+(LU-REQ8, LU-REQ9).
 
 **Known gap: no restart capture yet.** _Operator decision 2026-12-09
 (milestone M5a, Q8); this text approved by the operator on 2026-12-09._ No
-producer of the capture exists until Live-Upgrades' capture (LU-AREQ8) is
+producer of the capture exists until Live-Upgrades' capture (LU-REQ8) is
 implemented. Until then recovery passes no restart capture to the recovery
 decision (`decide_recovery`), so no capture forces an instruction or adds a
 summary to one. The requirement above is unchanged: it is unmet until the
@@ -1924,9 +1924,9 @@ in the recovery decision, which starts nothing.
   ([Task-Completion-Criteria.md](Task-Completion-Criteria.md)) has them
   evaluated at that exit before this wait is published. A met verdict is the
   authorized terminal action `complete`, decided in advance by the task's
-  creator: AH commits it and publishes `completed` (TCC-AREQ6). A verdict of
+  creator: AH commits it and publishes `completed` (TCC-REQ6). A verdict of
   not met, or a validator that cannot run, publishes this wait under its own
-  request and reason (TCC-AREQ7, TCC-AREQ8). _Amendment (2026-12-05,
+  request and reason (TCC-REQ7, TCC-REQ8). _Amendment (2026-12-05,
   implemented): the first production caller of `commit_terminal`._
 - **Supervised sessions only.** It applies to a session with a managed
   obligation (§1). An unsupervised session's exit 0 stays `completed`
@@ -2770,7 +2770,7 @@ publisher-fencing decisions.
 The authorized terminal actions are `cancel`, `abandon`, `delete` and
 `complete`. `complete` is the task creator's decision, exercised when the
 task's completion criteria are met
-([Task-Completion-Criteria.md](Task-Completion-Criteria.md) TCC-AREQ6,
+([Task-Completion-Criteria.md](Task-Completion-Criteria.md) TCC-REQ6,
 2026-12-05), and it is the only one that publishes `completed`. Restored supervisors validate these bindings when
 deserializing the record and reject stale, cross-session, mismatched,
 non-durable, superseded, or unfenced terminal evidence.
@@ -3214,7 +3214,7 @@ A planned replacement of the daemon, a runner or an agent never ends a turn
 in progress. The daemon is replaced around running sessions
 ([Daemon-Hot-Upgrades.md § Goals](Daemon-Hot-Upgrades.md#goals)); a runner
 or agent is replaced at a safe checkpoint
-([Live-Upgrades.md LU-AREQ8](Live-Upgrades.md#lu-areq8-a-safe-checkpoint-is-the-end-of-a-turn)),
+([Live-Upgrades.md LU-REQ8](Live-Upgrades.md#lu-req8-a-safe-checkpoint-is-the-end-of-a-turn)),
 and only a person's explicit "upgrade now" stops one mid-turn. A session
 that a replacement cannot carry as it runs is stopped at its next safe
 checkpoint and resumed by the successor, never ended with the process it
@@ -3226,7 +3226,7 @@ session's timeline gets one notice that says what happened: the cause, what
 was restored, and anything that was not (a turn stopped by "upgrade now", a
 command that ended with the old execution). The person sees it on every
 surface that shows the session; the agent gets the restart capture's summary
-([Live-Upgrades.md LU-AREQ9](Live-Upgrades.md#lu-areq9-every-restart-captures-what-was-running-and-tells-the-agent)).
+([Live-Upgrades.md LU-REQ9](Live-Upgrades.md#lu-req9-every-restart-captures-what-was-running-and-tells-the-agent)).
 _Rationale:_ a replacement the person cannot see leaves them to discover a
 changed session by its symptoms.
 _Observed by:_ a daemon upgrade and an agent upgrade, each with a session in

@@ -43,25 +43,93 @@ Structure specifications as a **modular, chunk-friendly wiki** (the Karpathy wik
 - **Dense Cross-Linking**: Connect related documents using explicit relative markdown links (e.g. `[Session Protocol](../protocols/session.md)`). Dense links create an explorable knowledge graph that agents can traverse systematically.
 - **Root Indexes as Routing Tables**: Root index files should be lightweight directories of pointers, not consolidated copy-pastes of detail pages.
 
-## Authoritative Requirements vs. Design
+## Specifications as Token-Efficient Semantic Compression
+
+Specifications are **not code**. Their purpose is to compress what the software must do into as few tokens as possible so the prose remains fast, clear, and easy to read for both humans and AI agents (see [Authoring-Prose-For-Agents.md](Authoring-Prose-For-Agents.md)):
+
+- **Compress via Established Concepts**: Refer to standard protocols, well-known computer-science primitives, and established industry patterns (for example, _POSIX child exit-status propagation_, _RFC 9700 / BCP 212 backend-for-frontend session cookies_, _transactional outbox_, _cgroup v2 `populated` emptiness_) instead of re-deriving standard mechanics in prose.
+- **Keep Implementation Mechanics in Code**: Do not turn specifications into prose pseudo-code (line-by-line control flow, internal helper signatures, or language-specific struct boilerplate). Specifications own requirements, external contracts, security boundaries, and architectural invariants; code and automated tests own implementation mechanics.
+
+## Design Principles and Mandatory Online State-of-the-Art Research
+
+Recurring engineering trade-offs are settled once through **Design Principles** rather than re-litigated across narrow tickets:
+
+- **Three-Layer Principles Architecture**: Shared cross-product principles live in [`metacraft-dev-guidelines/policies/design-principles.md`](https://github.com/metacraft-labs/metacraft-dev-guidelines/blob/latest/policies/design-principles.md); each product family selects the shared principles it follows and adds domain-specific principles in its own `Design-Principles.md` (for Agent Harbor, [`specs/Design-Principles.md`](../../specs/Design-Principles.md); clauses marked `PENDING` carry no autonomous force until confirmed first-hand by the developer).
+- **Mandatory Online State-of-the-Art Research**: Before making, reviewing, or auto-answering any non-trivial design choice, survey the current state of the art online across leading open-source and commercial systems, formal standards and RFCs, upstream vendor documentation, and recent engineering literature. Web research informs engineering trade-offs within requirements and approved principles and never acts as an authority of its own. A search query states the generic technical question only, never the workspace's code, internal names, paths, or private content.
+
+## Verifiable Truthfulness of Specifications and Product Claims
+
+Specifications, user documentation, capability tables, and CLI surfaces follow a three-part truthfulness contract during development:
+
+1. **Mechanism and Measurement Backing**: Every normative guarantee, capability matrix cell, CLI verb or option, contract clause, and quantitative performance or scale claim must be backed on every claimed tier by an active enforcement mechanism and an automated verification check or reproducible benchmark under stated conditions.
+2. **Same-Change Alignment of Descriptive Overstatements**: Whenever non-requirement design prose, command help, or user documentation asserts broader behavior than the system enforces or measures, close the gap in the same change—either by implementing and verifying the mechanism, or by scoping the statement concisely to its verified boundary and withholding unmeasured numbers (without bloating the specification into pseudo-code).
+3. **Inviolability of Owner Requirements**: Agents and implementers must never narrow, weaken, or delete an owner requirement to match incomplete code. When fulfilling an owner requirement proves infeasible or unmeasured at a milestone boundary, escalate the concrete gap and trade-offs to the developer.
+
+## Pragmatic Spec–Implementation Co-Evolution and Requirement-Scoped Approval
+
+Specifications and implementation co-evolve under explicit authority rules
+([`specs/Design-Principles.md`](../../specs/Design-Principles.md) Principle 14):
+
+- **Specifications Outrank Plans by Default, Without Freezing Flawed Designs**:
+  When a milestone plan disagrees with an accurate specification, correct the
+  plan in a spec-first commit. When implementation or testing uncovers a flaw,
+  omission, or superior mechanism in a specification's revisable `Design`
+  sections, correct the specification first (with the supporting evidence) and
+  report the reversible diff—never bend code to fit known-wrong prose.
+- **Advance Unbuilt Slices Through Spec-Defined States**: While upstream
+  dependencies remain unbuilt, land narrow vertical slices that emit states the
+  specification already defines (such as `unknown` verdicts, aged observations,
+  or stateless fallbacks) rather than weakening guarantees or inventing
+  undocumented shims.
+- **Provenance-Calibrated Requirement and Principle Approval**: Every
+  requirement's status records its provenance—**developer-confirmed**
+  (`[status:approved]`, approved or confirmed by the developer),
+  **policy-distilled** (`[status:approved by policy:…]` when distilled
+  sufficiently close to what the developer already stated without re-asking
+  under `[areq-ledger] approval`,
+  [`specs/Manager-Agent.md` → `FM-REQ50`](../../specs/Manager-Agent.md#fm-req50-the-approval-policy-decides-which-requirements-land-approved),
+  remaining flagged as policy-approved and reviewable), or **agent-proposed**
+  (`[status:proposed]` / `proposed by an agent`). `Design-Principles.md`,
+  dated developer rulings, any change that modifies, narrows, or deletes a
+  previously **developer-approved** (`[status:approved]`) or
+  **policy-distilled** (`[status:approved by policy:…]`) requirement
+  (`<NS>-REQ<n>`), and requirement proposals under
+  `[areq-ledger] approval = "manual"` require **first-hand developer**
+  **confirmation** in an untainted developer channel (never an agent, owning
+  manager, or manager relay). By contrast, **agent-proposed**
+  (`[status:proposed]`) requirements (and routine
+  **Design (`Serves: <NS>-REQ<n>`)** prose satisfying existing requirements
+  under approved Design Principles and privacy-safe online state-of-the-art
+  research) may be introduced and changed more freely by agents in light of
+  evidence obtained during implementation or field use of the software, while
+  keeping their provenance visible for review; where
+  `[milestones] spec-approval = "required"` gates milestone completion
+  ([`ah-lib/specs/Milestones-Files.md`](../specs/Milestones-Files.md)),
+  `Spec Changes` entries continue to require first-hand `by operator` / named
+  developer approval until the `[PROPOSED]` diff-aware `design-approved` gate
+  is implemented.
+
+<a id="authoritative-requirements-vs-design"></a>
+
+## Requirements vs. Design
 
 Every statement in a specification is one of two kinds, and they differ sharply in who may change them:
 
-| Kind                                                                        | What it is                                                                                                                                              | Who changes it                                                                                                                                 |
-| --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Authoritative requirements**, aka **areqs** (see [Glossary][glossary-ar]) | What the developer (whoever drives the product's development) has stated or explicitly confirmed: intent, mandated features, non-negotiable constraints | Only the developer, by an explicit decision with a recorded reason. Binding on every agent and reviewer                                        |
-| **Design**                                                                  | Everything else: components, protocols, data models, decision records, invariants in code                                                               | Anyone who shows that a replacement serves the same authoritative requirements at least as well. Proposing better design is what review is for |
+| Kind                                                          | What it is                                                                                                                                              | Who changes it                                                                                                                   |
+| ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| **Requirements**, aka **areqs** (see [Glossary][glossary-ar]) | What the developer (whoever drives the product's development) has stated or explicitly confirmed: intent, mandated features, non-negotiable constraints | Only the developer, by an explicit decision with a recorded reason. Binding on every agent and reviewer                          |
+| **Design**                                                    | Everything else: components, protocols, data models, decision records, invariants in code                                                               | Anyone who shows that a replacement serves the same requirements at least as well. Proposing better design is what review is for |
 
 [glossary-ar]: ../../specs/Glossary.md
 
 Rules:
 
-1. **Give each areq a greppable ID and its own place.** Areqs sit in a dedicated section before any design, one heading per areq, or one table row for a family of numeric targets. The heading or row carries an ID `<NS>-AREQ<n>`, where `<NS>` is the initiative's namespace, the same prefix its milestones use (e.g. `AUTH-AREQ3` beside `AUTH-M1`). IDs are unique within the repository and never reused or renumbered. References from another repository add the repository name. Non-goals are areqs that state an exclusion and share the same series. Each areq states its outcome, a one-line rationale and how satisfaction is observed. When the developer changes an areq, the reason goes in the commit message or in a decision record the areq links to.
-2. **State authoritative requirements as outcomes.** Apply the **substitution test**: a requirement that two materially different designs could both satisfy is stated as an outcome. One that names a technology, vendor, table, protocol or parameter value is stated as a means. A means written as if it were the outcome forbids every alternative, including ones the developer would accept. "All products MUST use provider X as the sole identity authority" hides the outcome "a customer signs in once across our products", and it rules out audiences that are not the developer's customers.
-3. **Label required means as non-negotiable constraints.** When the developer really does require a means ("Use SQLite, not Postgres"), record it as an authoritative requirement and label it a non-negotiable constraint. A reviewer can then tell a deliberate constraint from an incidental design choice.
-4. **Soft areqs are targets the implementation may relax, a little, on evidence.** The developer may mark an areq soft, typically a quantitative target such as a latency or size budget. Planning and spec review never change a soft areq. If measurements of the implementation show a target is unattainable or disproportionately costly, the implementer may relax it by up to its tolerance: 25% of the target unless the areq states otherwise. The relaxed value and the measurement are recorded in the areq, and the developer is notified. A larger relaxation, or one without measurements, is a change to the areq.
-5. **Design serves requirements.** Each significant design element names the areqs it serves (`Serves: AUTH-AREQ3`). Design that serves none is a finding: either a requirement is missing or the design is unnecessary.
-6. **Review never rewrites authoritative requirements.** Findings against design are applied normally. A finding that would change an authoritative requirement is raised to the developer as an open question, never applied by a reviewer or an agent. If the developer keeps the requirement, the reason is added to it, so the next reviewer sees the question already answered. In an Agent Harbor session, this question is a `requirements.change` decision, and `ah spec refine` enforces the rule ([Spec-Writing.md](../../specs/Spec-Writing.md#findings-against-authoritative-requirements)).
+1. **Give each requirement a greppable ID and its own place.** Requirements sit in a dedicated section before any design, one heading per requirement, or one table row for a family of numeric targets. The heading or row carries an ID `<NS>-REQ<n>`, where `<NS>` is the initiative's namespace, the same prefix its milestones use (e.g. `AUTH-REQ3` beside `AUTH-M1`). IDs are unique within the repository and never reused or renumbered. References from another repository add the repository name. Non-goals are requirements that state an exclusion and share the same series. Each requirement states its outcome, a one-line rationale and how satisfaction is observed. When the developer changes a requirement, the reason goes in the commit message or in a decision record the requirement links to.
+2. **State requirements as outcomes.** Apply the **substitution test**: a requirement that two materially different designs could both satisfy is stated as an outcome. One that names a technology, vendor, table, protocol or parameter value is stated as a means. A means written as if it were the outcome forbids every alternative, including ones the developer would accept. "All products MUST use provider X as the sole identity authority" hides the outcome "a customer signs in once across our products", and it rules out audiences that are not the developer's customers.
+3. **Label required means as non-negotiable constraints.** When the developer really does require a means ("Use SQLite, not Postgres"), record it as a requirement and label it a non-negotiable constraint. A reviewer can then tell a deliberate constraint from an incidental design choice.
+4. **Soft requirements are targets the implementation may relax, a little, on evidence.** The developer may mark a requirement soft, typically a quantitative target such as a latency or size budget. Planning and spec review never change a soft requirement. If measurements of the implementation show a target is unattainable or disproportionately costly, the implementer may relax it by up to its tolerance: 25% of the target unless the requirement states otherwise. The relaxed value and the measurement are recorded in the requirement, and the developer is notified. A larger relaxation, or one without measurements, is a change to the areq.
+5. **Design serves requirements.** Each significant design element names the requirements it serves (`Serves: AUTH-REQ3`). Design that serves none is a finding: either a requirement is missing or the design is unnecessary.
+6. **Review never rewrites requirements.** Findings against design are applied normally. A finding that would change a requirement is raised to the developer as an open question, never applied by a reviewer or an agent. If the developer keeps the requirement, the reason is added to it, so the next reviewer sees the question already answered. In an Agent Harbor session, this question is a `requirements.change` decision, and `ah spec refine` enforces the rule ([Spec-Writing.md](../../specs/Spec-Writing.md#findings-against-requirements)).
 
 ## Spec Evolution: Early Design vs. Mature Specs
 

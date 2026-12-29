@@ -103,13 +103,13 @@ Authorization: ApiKey <key>
 - Without a catalog entry, `ah login --server <URL> --api-key-file <PATH>` works
   and offers to add one.
 
-#### Authoritative Requirements
+#### Requirements
 
 Decision of the operator, 2026-11-18, answering why a capture taken through
 one host could name only that host's sessions: the hub withheld every other
 host's prompt, workspace and branch from the credential the capture used.
 It changes only by the operator's decision
-([Spec-Driven-Development.md § Authoritative Requirements vs. Design](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
+([Spec-Driven-Development.md § Requirements vs. Design](../ah-lib/guides/Spec-Driven-Development.md#requirements-vs-design)).
 The operator's words:
 
 > I don't understand how this issue arised. I definitely expect all my fleet
@@ -118,7 +118,7 @@ The operator's words:
 > the device. Device credentials are only for enrolling with the hub, not for
 > exercising any other API
 
-##### SHF-AREQ6: A logged-in host reaches the hub as its user; its device credential only enrolls it
+##### SHF-REQ6: A logged-in host reaches the hub as its user; its device credential only enrolls it
 
 ☐ Not verified. On 2026-12-18 the hub key in m3's catalog read other hosts'
 sessions with their titles, but that key is the hub's own API key, not a
@@ -402,17 +402,17 @@ enroll the host's device
 
 #### 3.2.2 Declared vault-device enrollment through the per-user daemon
 
-##### Authoritative Requirements
+##### Requirements
 
 Decision of the product owner, 2026-11-20, on how a newly added machine
 becomes a device of the operator's vault. It changes only by the product
 owner's decision
-([Spec-Driven-Development.md § Authoritative Requirements vs. Design](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
+([Spec-Driven-Development.md § Requirements vs. Design](../ah-lib/guides/Spec-Driven-Development.md#requirements-vs-design)).
 The single-service rule of §3.2.1 stands: there is no separate unit or
 service for this; the per-user daemon performs the vault-device enrollment
 itself.
 
-###### SHF-AREQ5: A machine configured once joins the vault on its own; only the approval is manual
+###### SHF-REQ5: A machine configured once joins the vault on its own; only the approval is manual
 
 ✓ Implemented. The daemon's pass is tested end to end against a real relay
 (`crates/ah-cli/tests/fleet_credentials_m7.rs`, the `test_declared_vault_join_*`
@@ -446,7 +446,7 @@ device enroll`) does not scale with it, while the fingerprint check is what
 
 ##### Design
 
-Serves: SHF-AREQ5.
+Serves: SHF-REQ5.
 
 **The declaration.** A key of the server entry whose relay carries the
 request, next to `enroll`:
@@ -784,11 +784,11 @@ and listener binding, and an API key read from a file.
 
 ### 3.3.1 HTTPS for the hub
 
-#### Authoritative Requirements
+#### Requirements
 
 Decisions of the operator, 2026-11-05, on how clients reach the hub. They
 change only by the operator's decision
-([Spec-Driven-Development.md § Authoritative Requirements vs. Design](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
+([Spec-Driven-Development.md § Requirements vs. Design](../ah-lib/guides/Spec-Driven-Development.md#requirements-vs-design)).
 The operator's words:
 
 > can we run the hub on port 80 (or 443 by using the metacraft-labs trusted
@@ -802,7 +802,7 @@ operator answered yes, keeping the address-range limits of the development
 certificates policy (`metacraft-dev-guidelines` repository,
 `policies/environment-domains-and-dev-certificates.md` §2.1 and §4).
 
-##### SHF-AREQ1: Clients reach the hub over HTTPS on port 443
+##### SHF-REQ1: Clients reach the hub over HTTPS on port 443
 
 ✗ Not met.
 
@@ -822,7 +822,7 @@ per-client exception and no `--insecure`.
   `ah executor list --server <hub>`. So does the NetBird address from a host
   away from home. A certificate for any other name or address is refused.
 
-##### SHF-AREQ2: Port 80 redirects to HTTPS and carries no credentials
+##### SHF-REQ2: Port 80 redirects to HTTPS and carries no credentials
 
 ✗ Not met.
 
@@ -838,7 +838,7 @@ already refuses mixing `http` and `https` addresses in one entry.
   `https://` `Location`; no `[servers.*]` entry on any host names `http://`
   for the hub.
 
-##### SHF-AREQ3: The move to HTTPS is one rollout, and the old port stays until the operator closes it
+##### SHF-REQ3: The move to HTTPS is one rollout, and the old port stays until the operator closes it
 
 ✗ Not met.
 
@@ -1426,7 +1426,7 @@ As implemented (M14): launching on the fleet.
   `AH_API_BASE_URL` as its target; `--server` on its command line is one.
   The agent's own launches carry no `--no-record` and keep the ambient target
   (the Manager's `ah claude --label ah.conversation=<id>`,
-  `specs/Manager-Agent.md` FM-AREQ52). _Approved 2026-12-05 by ZK (FM25 S5:
+  `specs/Manager-Agent.md` FM-REQ52). _Approved 2026-12-05 by ZK (FM25 S5:
   pin only the executor's recorded launch)._ The rule identifying that launch
   (`--no-record` with the two variables) is approved too (_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._).
 - **The executor summary** of any server with BYO executors enabled counts its
@@ -1547,12 +1547,12 @@ the hub's single owner and no more.
     password, a corrupt file and a password over 1024 bytes all get the same
     `401` body, `{"error": "invalid_password", "message": "the password was not
 recognized"}`. (Superseded on 2026-11-05 by
-    [SETPW-AREQ3](CLI/server.md): an unusable password answers
+    [SETPW-REQ3](CLI/server.md): an unusable password answers
     `password_not_set`.)
   - **Throttling** is per client address, keyed on the socket's peer address
     and never on an `X-Forwarded-For` the client chooses; behind a proxy listed
     in `webui.trusted-proxies` it is the address that proxy appended
-    (WebUI-PRD WSIGN-AREQ5). After each failure
+    (WebUI-PRD WSIGN-REQ5). After each failure
     the next attempt from that address waits 1 s, then 2 s, 4 s and so on, up to
     5 minutes. Only one attempt per address runs at a time, so parallel guesses
     from one address are not counted separately. A throttled request gets `429`
@@ -1651,18 +1651,18 @@ A passkey sign-in mints the same kind of session, after its own checks, and
 in `password+passkey` mode a session exists only after both factors:
 256 random bits, kept only as a SHA-256 digest. The digest is persisted in the
 server's database, so the session outlives a restart, and it can be revoked
-([WebUI-PRD WSIGN-AREQ3](WebUI-PRD.md)). Its lifetime is browser-length or,
-with "Keep me signed in", days, and slides on use (WSIGN-AREQ4). The cookie
+([WebUI-PRD WSIGN-REQ3](WebUI-PRD.md)). Its lifetime is browser-length or,
+with "Keep me signed in", days, and slides on use (WSIGN-REQ4). The cookie
 is `ah_ui_session=<secret>; HttpOnly; SameSite=Strict; Path=/`, with
 `Max-Age` only for a kept session and `Secure` when the request came over
-HTTPS through a trusted proxy (WSIGN-AREQ5). Every outcome is logged and
-counted (WSIGN-AREQ6). The cookie authorizes:
+HTTPS through a trusted proxy (WSIGN-REQ5). Every outcome is logged and
+counted (WSIGN-REQ6). The cookie authorizes:
 
 - the data endpoints; and
 - every other REST route of the single-user hub, as the owner, for a request
   that carries **no** `Authorization` header. A session redeemed from a
   one-time link (`ui-login`) is a web session too and has the same reach
-  (SETPW-AREQ4, superseding "does not gain the other routes").
+  (SETPW-REQ4, superseding "does not gain the other routes").
 
 A cookie request that is not `GET` or `HEAD` needs `Sec-Fetch-Site:
 same-origin`, which only the WebUI's own page sends, so a request with `none`
@@ -1671,8 +1671,8 @@ refused for every method. A request **without** the header can change state
 only through the plain-HTTP fallback below. Step 2a has no separate CSRF
 token: `SameSite=Strict`, the JSON-only login and this Fetch Metadata check
 (or the fallback's `Origin` check) together stand in for one. Setting the password over the admin API ends every
-WebUI session; writing it to the hub's file does not (SETPW-AREQ2,
-WSIGN-AREQ3). `POST /api/v1/auth/webui/sign-out` ends the cookie's own
+WebUI session; writing it to the hub's file does not (SETPW-REQ2,
+WSIGN-REQ3). `POST /api/v1/auth/webui/sign-out` ends the cookie's own
 session.
 
 **Plain-HTTP fallback: the `Origin` check.** Decision of the operator,
@@ -1689,7 +1689,7 @@ is admitted when its `Origin` header exactly equals the hub's own origin:
 scheme, host and port, compared as an origin
 ([RFC 6454 §4](https://www.rfc-editor.org/rfc/rfc6454#section-4)). The hub's
 origin is the request's `Host` with the scheme the hub was reached over:
-`https` only through a trusted TLS proxy (WSIGN-AREQ5), `http` otherwise. A
+`https` only through a trusted TLS proxy (WSIGN-REQ5), `http` otherwise. A
 missing `Origin`, `Origin: null`, or any other origin is still refused, and a
 request that does carry `Sec-Fetch-Site` is judged by that header alone. A
 browser sends `Origin` on every request that is not `GET` or `HEAD`
@@ -1698,7 +1698,7 @@ page on another origin cannot set it, so this check stands in for the Fetch
 Metadata one where the browser omits it. The data endpoints' state-changing
 routes (step-up, factor enrolment) keep requiring `Sec-Fetch-Site:
 same-origin`. The fallback is removed once the hub is reached over HTTPS
-([SHF-AREQ1](#shf-areq1-clients-reach-the-hub-over-https-on-port-443)), where
+([SHF-REQ1](#shf-req1-clients-reach-the-hub-over-https-on-port-443)), where
 the browser sends Fetch Metadata again.
 
 **Secure-context constraint (passkeys).** A browser runs WebAuthn only in a
@@ -1858,7 +1858,7 @@ proxy and the home hub, because it travels off the home network. Its entry lists
 
 ### 3.11 Executors and clients of other builds
 
-#### Authoritative Requirements
+#### Requirements
 
 Decision of the operator, 2026-11-18:
 
@@ -1868,17 +1868,17 @@ Decision of the operator, 2026-11-18:
 
 The protocol rules are in
 [REST-Service/API.md § Hub/client version compatibility](REST-Service/API.md#hubclient-version-compatibility)
-(HCC-AREQ1 to HCC-AREQ6); the order in which the operator's own fleet moves
+(HCC-REQ1 to HCC-REQ6); the order in which the operator's own fleet moves
 is [Live-Upgrades.md § Canary Rollout](Live-Upgrades.md#canary-rollout). This
 section states what they mean for a self-hosted fleet, where the hub and its
 executors are upgraded by one person, at different times.
 
-##### SHF-AREQ4: The hub shows each machine's build, and treats one outside the window as incompatible, not offline
+##### SHF-REQ4: The hub shows each machine's build, and treats one outside the window as incompatible, not offline
 
 ☐ Not met.
 
 The hub's executor list and its list of connected machines show each one's
-Agent Harbor version and API revision (HCC-AREQ2). An executor whose revision
+Agent Harbor version and API revision (HCC-REQ2). An executor whose revision
 is outside the hub's window is listed `incompatible` with both versions and
 what to upgrade, not `offline`; placement skips it with that reason, and a
 session the operator asks for on it explicitly is refused with the same
@@ -1887,14 +1887,14 @@ capability it lacks is placed elsewhere or refused, naming the capability.
 
 Decided (operator, 2026-11-18, adopting the recommendation): the operator's own fleet moves in rings (Live-Upgrades.md § Canary Rollout), so a
 hub routinely serves executors one pin older or newer than itself; the window
-of HCC-AREQ1 is what makes that safe, and this requirement is how the
+of HCC-REQ1 is what makes that safe, and this requirement is how the
 operator sees it.
 
 A user's own fleet that updates automatically moves in rings too (operator,
 2026-11-18: "I guess we can indeed allow our users to apply similar canary
 updates when they have configured their agent harbor fleets for automatic
 updates"). Its hub's update policy, rings and automatic promotion are in
-[Live-Upgrades.md LU-AREQ17](Live-Upgrades.md#lu-areq17-a-users-fleet-with-automatic-updates-can-roll-out-in-rings)
+[Live-Upgrades.md LU-REQ17](Live-Upgrades.md#lu-req17-a-users-fleet-with-automatic-updates-can-roll-out-in-rings)
 and § Canary Rollout, "User fleets"; this requirement is what its
 administrator sees of the hosts a rollout has not reached yet.
 

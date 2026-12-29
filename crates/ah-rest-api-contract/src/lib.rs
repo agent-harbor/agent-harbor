@@ -31,6 +31,7 @@ pub mod email_threads;
 pub mod endpoint;
 pub mod error;
 pub mod execution_profiles;
+pub mod feedback_tags;
 pub mod fleet;
 pub mod fleet_balance;
 pub mod fleet_balance_history;
@@ -39,6 +40,7 @@ pub mod fleet_servers;
 pub mod home_capacity;
 pub mod inbox_cursors;
 pub mod inbox_events;
+pub mod inbox_search;
 pub mod link_map;
 pub mod llm_proxy;
 pub mod llm_traffic_chunks;
@@ -108,11 +110,19 @@ pub use email_threads::*;
 pub use endpoint::*;
 pub use error::*;
 pub use execution_profiles::*;
+pub use feedback_tags::{
+    FEEDBACK_TAG_MAX_BYTES, FEEDBACK_TAGS_MAX, FeedbackTagsChange, FeedbackTagsResponse,
+    escape_tag_for_display, normalize_feedback_tags, sanitize_remote_tags,
+};
 pub use fleet::*;
 pub use fleet_servers::*;
 pub use home_capacity::*;
 pub use inbox_cursors::*;
 pub use inbox_events::*;
+pub use inbox_search::{
+    InboxSearch, InboxSearchSubject, InboxSearchTerm, is_inbox_whitespace, quote_search_value,
+    trim_inbox_whitespace,
+};
 pub use link_map::{
     LinkResolution, LinkSpan, LinkTarget, ResolvePathRequest, ResolvePathResponse, SPAN_ACTIVITY,
     SPAN_TERMINAL, SessionLinkSpansEvent,
@@ -170,6 +180,8 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             routes::get_session_events_history,
             routes::prompt_session,
             routes::respond_to_session_question,
+            routes::patch_session_feedback_tags,
+            routes::patch_feedback_tags,
             routes::stop_session,
             routes::stream_session_lifecycle,
             routes::get_inbox,
@@ -559,6 +571,8 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             FeedbackResponse,
             FeedbackListResponse,
             RespondToFeedbackRequest,
+            FeedbackTagsChange,
+            FeedbackTagsResponse,
             RespondToFeedbackResponse,
             WithdrawFeedbackResponse,
             FeedbackFilterQuery,

@@ -1,0 +1,790 @@
+{
+  "about": "The inbox search's shared cases (specs/Inbox-Prioritization.md § Searching the inbox). Read by crates/ah-rest-api-contract/src/inbox_search.rs and webui/shared/src/viewmodel/inbox-search.test.ts: both matchers must answer every case as written, and both quoting functions must write every `quote` value as given.",
+  "parse": [
+    {
+      "query": "",
+      "terms": []
+    },
+    {
+      "query": "   ",
+      "terms": []
+    },
+    {
+      "query": "bios",
+      "terms": [
+        [
+          "any",
+          "bios"
+        ]
+      ]
+    },
+    {
+      "query": "tag:BIOS",
+      "terms": [
+        [
+          "tag",
+          "bios"
+        ]
+      ]
+    },
+    {
+      "query": "TAG:bios Session:Fix",
+      "terms": [
+        [
+          "tag",
+          "bios"
+        ],
+        [
+          "session",
+          "fix"
+        ]
+      ]
+    },
+    {
+      "query": "tag:\"release gate\" parser",
+      "terms": [
+        [
+          "tag",
+          "release gate"
+        ],
+        [
+          "any",
+          "parser"
+        ]
+      ]
+    },
+    {
+      "query": "\"Fix the parser\"",
+      "terms": [
+        [
+          "any",
+          "fix the parser"
+        ]
+      ]
+    },
+    {
+      "query": "session:\"host-a:fix parser",
+      "terms": [
+        [
+          "session",
+          "host-a:fix parser"
+        ]
+      ]
+    },
+    {
+      "query": "tag: session: \"\" x",
+      "terms": [
+        [
+          "any",
+          "x"
+        ]
+      ]
+    },
+    {
+      "query": "sitting-at:workstation",
+      "terms": [
+        [
+          "any",
+          "sitting-at:workstation"
+        ]
+      ]
+    },
+    {
+      "query": "tag:sitting-at:workstation",
+      "terms": [
+        [
+          "tag",
+          "sitting-at:workstation"
+        ]
+      ]
+    },
+    {
+      "query": "tags:bios",
+      "terms": [
+        [
+          "any",
+          "tags:bios"
+        ]
+      ]
+    },
+    {
+      "query": "a\tb\nc",
+      "terms": [
+        [
+          "any",
+          "a"
+        ],
+        [
+          "any",
+          "b"
+        ],
+        [
+          "any",
+          "c"
+        ]
+      ]
+    },
+    {
+      "query": "ÄRGER",
+      "terms": [
+        [
+          "any",
+          "ärger"
+        ]
+      ]
+    },
+    {
+      "query": "tag:\"say \\\"hi\\\"\"",
+      "terms": [
+        [
+          "tag",
+          "say \"hi\""
+        ]
+      ]
+    },
+    {
+      "query": "tag:\"back\\\\slash\"",
+      "terms": [
+        [
+          "tag",
+          "back\\slash"
+        ]
+      ]
+    },
+    {
+      "query": "tag:a\\b",
+      "terms": [
+        [
+          "tag",
+          "a\\b"
+        ]
+      ]
+    },
+    {
+      "query": "\"a\\x\"",
+      "terms": [
+        [
+          "any",
+          "a\\x"
+        ]
+      ]
+    },
+    {
+      "query": "tag:\"x\\",
+      "terms": [
+        [
+          "tag",
+          "x\\"
+        ]
+      ]
+    },
+    {
+      "query": "\"tag:x\"",
+      "terms": [
+        [
+          "any",
+          "tag:x"
+        ]
+      ]
+    },
+    {
+      "query": "session:\"host-a\" x",
+      "terms": [
+        [
+          "session",
+          "host-a"
+        ],
+        [
+          "any",
+          "x"
+        ]
+      ]
+    },
+    {
+      "query": "a\u00a0b\u2003c\u3000d\u000be",
+      "terms": [
+        [
+          "any",
+          "a"
+        ],
+        [
+          "any",
+          "b"
+        ],
+        [
+          "any",
+          "c"
+        ],
+        [
+          "any",
+          "d"
+        ],
+        [
+          "any",
+          "e"
+        ]
+      ]
+    },
+    {
+      "query": "a\u0085b",
+      "terms": [
+        [
+          "any",
+          "a\u0085b"
+        ]
+      ]
+    },
+    {
+      "query": "a\ufeffb",
+      "terms": [
+        [
+          "any",
+          "a\ufeffb"
+        ]
+      ]
+    },
+    {
+      "query": "a\u2028b",
+      "terms": [
+        [
+          "any",
+          "a\u2028b"
+        ]
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "name": "tag term equals a tag, ignoring case",
+      "query": "tag:Bios",
+      "item": {
+        "tags": [
+          "BIOS",
+          "release-gate"
+        ],
+        "session": {
+          "id": "s-1"
+        }
+      },
+      "matches": true
+    },
+    {
+      "name": "tag term is not a substring match",
+      "query": "tag:bio",
+      "item": {
+        "tags": [
+          "bios"
+        ],
+        "session": {
+          "id": "s-1"
+        }
+      },
+      "matches": false
+    },
+    {
+      "name": "tag term with a colon in the tag",
+      "query": "tag:sitting-at:workstation",
+      "item": {
+        "tags": [
+          "sitting-at:workstation"
+        ],
+        "session": {
+          "id": "s-1"
+        }
+      },
+      "matches": true
+    },
+    {
+      "name": "tag term on an item with no tags",
+      "query": "tag:bios",
+      "item": {
+        "tags": [],
+        "session": {
+          "id": "s-1",
+          "title": "bios update"
+        }
+      },
+      "matches": false
+    },
+    {
+      "name": "quoted tag with a space",
+      "query": "tag:\"release gate\"",
+      "item": {
+        "tags": [
+          "Release Gate"
+        ],
+        "session": {
+          "id": "s-1"
+        }
+      },
+      "matches": true
+    },
+    {
+      "name": "bare term is part of a tag",
+      "query": "work",
+      "item": {
+        "tags": [
+          "sitting-at:workstation"
+        ],
+        "session": {
+          "id": "s-1"
+        }
+      },
+      "matches": true
+    },
+    {
+      "name": "bare term is part of the session title",
+      "query": "parser",
+      "item": {
+        "tags": [],
+        "session": {
+          "id": "s-1",
+          "title": "Fix the Parser"
+        }
+      },
+      "matches": true
+    },
+    {
+      "name": "bare term is part of the session handle",
+      "query": "fix-par",
+      "item": {
+        "tags": [],
+        "session": {
+          "id": "s-1",
+          "handle": {
+            "display": "host-a:fix-parser",
+            "name": "fix-parser"
+          }
+        }
+      },
+      "matches": true
+    },
+    {
+      "name": "bare term matches the session id",
+      "query": "420A67FA",
+      "item": {
+        "tags": [],
+        "session": {
+          "id": "420a67fa-1111-2222-3333-444455556666"
+        }
+      },
+      "matches": true
+    },
+    {
+      "name": "bare term matches the label",
+      "query": "gpu-box",
+      "item": {
+        "tags": [],
+        "session": {
+          "id": "s-1",
+          "label": "Claude Code on gpu-box · 420a67fa"
+        }
+      },
+      "matches": true
+    },
+    {
+      "name": "bare term matches nothing",
+      "query": "kernel",
+      "item": {
+        "tags": [
+          "bios"
+        ],
+        "session": {
+          "id": "s-1",
+          "title": "Fix the parser",
+          "label": "Fix the parser"
+        }
+      },
+      "matches": false
+    },
+    {
+      "name": "session term matches the title",
+      "query": "session:parser",
+      "item": {
+        "tags": [],
+        "session": {
+          "id": "s-1",
+          "title": "Fix the parser"
+        }
+      },
+      "matches": true
+    },
+    {
+      "name": "session term does not look at tags",
+      "query": "session:bios",
+      "item": {
+        "tags": [
+          "bios"
+        ],
+        "session": {
+          "id": "s-1",
+          "title": "Fix the parser"
+        }
+      },
+      "matches": false
+    },
+    {
+      "name": "session term with the exact id",
+      "query": "session:420a67fa-1111-2222-3333-444455556666",
+      "item": {
+        "tags": [],
+        "session": {
+          "id": "420a67fa-1111-2222-3333-444455556666"
+        }
+      },
+      "matches": true
+    },
+    {
+      "name": "session term with another session's id",
+      "query": "session:420a67fa-1111-2222-3333-444455556666",
+      "item": {
+        "tags": [],
+        "session": {
+          "id": "99999999-1111-2222-3333-444455556666"
+        }
+      },
+      "matches": false
+    },
+    {
+      "name": "session term with the handle's qualified form",
+      "query": "session:host-a:fix-parser",
+      "item": {
+        "tags": [],
+        "session": {
+          "id": "s-1",
+          "handle": {
+            "display": "host-a:fix-parser",
+            "name": "fix-parser"
+          }
+        }
+      },
+      "matches": true
+    },
+    {
+      "name": "sessionless item is named by its task id",
+      "query": "session:task-77",
+      "item": {
+        "tags": [],
+        "taskId": "task-77",
+        "taskTitle": "Nightly import"
+      },
+      "matches": true
+    },
+    {
+      "name": "sessionless item is named by its task title",
+      "query": "nightly",
+      "item": {
+        "tags": [],
+        "taskId": "task-77",
+        "taskTitle": "Nightly import"
+      },
+      "matches": true
+    },
+    {
+      "name": "item with no originating session matches no session term",
+      "query": "session:note",
+      "item": {
+        "tags": []
+      },
+      "matches": false
+    },
+    {
+      "name": "terms are and-ed: both match",
+      "query": "tag:bios session:parser",
+      "item": {
+        "tags": [
+          "bios"
+        ],
+        "session": {
+          "id": "s-1",
+          "title": "Fix the parser"
+        }
+      },
+      "matches": true
+    },
+    {
+      "name": "terms are and-ed: one fails",
+      "query": "tag:bios session:kernel",
+      "item": {
+        "tags": [
+          "bios"
+        ],
+        "session": {
+          "id": "s-1",
+          "title": "Fix the parser"
+        }
+      },
+      "matches": false
+    },
+    {
+      "name": "unquoted words are separate terms that may match different names",
+      "query": "fix parser",
+      "item": {
+        "tags": [],
+        "session": {
+          "id": "s-1",
+          "title": "Fix the parser"
+        }
+      },
+      "matches": true
+    },
+    {
+      "name": "a quoted phrase must appear whole",
+      "query": "\"fix parser\"",
+      "item": {
+        "tags": [],
+        "session": {
+          "id": "s-1",
+          "title": "Fix the parser"
+        }
+      },
+      "matches": false
+    },
+    {
+      "name": "an empty query matches everything",
+      "query": "  ",
+      "item": {
+        "tags": []
+      },
+      "matches": true
+    },
+    {
+      "name": "terms with empty values are ignored",
+      "query": "tag: \"\"",
+      "item": {
+        "tags": []
+      },
+      "matches": true
+    },
+    {
+      "name": "unicode case folding",
+      "query": "tag:ärger",
+      "item": {
+        "tags": [
+          "ÄRGER"
+        ],
+        "session": {
+          "id": "s-1"
+        }
+      },
+      "matches": true
+    },
+    {
+      "name": "a tag-looking bare term matches the whole tag text",
+      "query": "sitting-at:workstation",
+      "item": {
+        "tags": [
+          "sitting-at:workstation"
+        ],
+        "session": {
+          "id": "s-1"
+        }
+      },
+      "matches": true
+    },
+    {
+      "name": "an unknown prefix is part of a bare value",
+      "query": "tags:bios",
+      "item": {
+        "tags": [
+          "bios"
+        ],
+        "session": {
+          "id": "s-1"
+        }
+      },
+      "matches": false
+    },
+    {
+      "name": "sessionless item's task does not match a tag term",
+      "query": "tag:nightly",
+      "item": {
+        "tags": [],
+        "taskId": "task-77",
+        "taskTitle": "Nightly import"
+      },
+      "matches": false
+    },
+    {
+      "name": "a session item is not named by a task title",
+      "query": "session:import",
+      "item": {
+        "tags": [],
+        "session": {
+          "id": "s-1",
+          "title": "Fix the parser"
+        },
+        "taskId": "task-77",
+        "taskTitle": "Nightly import"
+      },
+      "matches": false
+    },
+    {
+      "name": "tag term is not trimmed into another tag",
+      "query": "tag:gate",
+      "item": {
+        "tags": [
+          "release-gate"
+        ],
+        "session": {
+          "id": "s-1"
+        }
+      },
+      "matches": false
+    },
+    {
+      "name": "a quoted tag holding an escaped quote",
+      "query": "tag:\"say \\\"hi\\\"\"",
+      "item": {
+        "tags": [
+          "say \"hi\""
+        ],
+        "session": {
+          "id": "s-1"
+        }
+      },
+      "matches": true
+    },
+    {
+      "name": "an escaped quote is part of the value",
+      "query": "tag:\"say \\\"hi\\\"\"",
+      "item": {
+        "tags": [
+          "say hi"
+        ],
+        "session": {
+          "id": "s-1"
+        }
+      },
+      "matches": false
+    },
+    {
+      "name": "a quoted tag holding an escaped backslash",
+      "query": "tag:\"a\\\\b\"",
+      "item": {
+        "tags": [
+          "a\\b"
+        ],
+        "session": {
+          "id": "s-1"
+        }
+      },
+      "matches": true
+    },
+    {
+      "name": "session term stops at a token boundary",
+      "query": "session:fix",
+      "item": {
+        "tags": [],
+        "session": {
+          "id": "s-1",
+          "handle": {
+            "display": "host-a:fix-parser",
+            "name": "fix-parser"
+          }
+        }
+      },
+      "matches": false
+    },
+    {
+      "name": "session term matches a whole token after a colon",
+      "query": "session:fix-parser",
+      "item": {
+        "tags": [],
+        "session": {
+          "id": "s-1",
+          "handle": {
+            "display": "host-a:fix-parser",
+            "name": "fix-parser"
+          }
+        }
+      },
+      "matches": true
+    },
+    {
+      "name": "a bare term is still any part of a name",
+      "query": "fix",
+      "item": {
+        "tags": [],
+        "session": {
+          "id": "s-1",
+          "handle": {
+            "display": "host-a:fix-parser",
+            "name": "fix-parser"
+          }
+        }
+      },
+      "matches": true
+    },
+    {
+      "name": "session id inside a longer token of another session's title",
+      "query": "session:420a67fa-1111-2222-3333-444455556666",
+      "item": {
+        "tags": [],
+        "session": {
+          "id": "s-2",
+          "title": "x420a67fa-1111-2222-3333-444455556666"
+        }
+      },
+      "matches": false
+    },
+    {
+      "name": "session id quoted whole in another session's title",
+      "query": "session:420a67fa-1111-2222-3333-444455556666",
+      "item": {
+        "tags": [],
+        "session": {
+          "id": "s-2",
+          "title": "follow-up of 420a67fa-1111-2222-3333-444455556666"
+        }
+      },
+      "matches": true
+    },
+    {
+      "name": "session term on an overlapping occurrence",
+      "query": "session:a.a",
+      "item": {
+        "tags": [],
+        "session": {
+          "id": "s-1",
+          "title": "xa.a.a"
+        }
+      },
+      "matches": true
+    }
+  ],
+  "quote": [
+    {
+      "value": "bios",
+      "written": "bios"
+    },
+    {
+      "value": "sitting-at:workstation",
+      "written": "sitting-at:workstation"
+    },
+    {
+      "value": "release gate",
+      "written": "\"release gate\""
+    },
+    {
+      "value": "say \"hi\"",
+      "written": "\"say \\\"hi\\\"\""
+    },
+    {
+      "value": "a\\b",
+      "written": "\"a\\\\b\""
+    },
+    {
+      "value": "a\u00a0b",
+      "written": "\"a\u00a0b\""
+    },
+    {
+      "value": "a\u0085b",
+      "written": "a\u0085b"
+    },
+    {
+      "value": "",
+      "written": "\"\""
+    }
+  ]
+}

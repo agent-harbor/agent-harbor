@@ -60,8 +60,8 @@ It has four parts:
   vocabulary this spec reuses.
 - [Sensitive-Data-Sources.md](Sensitive-Data-Sources.md): masking and
   "display is disclosure"
-  ([SDS-AREQ7](Sensitive-Data-Sources.md#sds-areq7-credentials-are-masked-in-responses-on-every-surface),
-  [SDS-AREQ12](Sensitive-Data-Sources.md#sds-areq12-whatever-the-ui-displays-is-assumed-to-be-extracted)).
+  ([SDS-REQ7](Sensitive-Data-Sources.md#sds-req7-credentials-are-masked-in-responses-on-every-surface),
+  [SDS-REQ12](Sensitive-Data-Sources.md#sds-req12-whatever-the-ui-displays-is-assumed-to-be-extracted)).
 - [Configuration.md](Configuration.md): layered configuration, admin-enforced
   values and the monotonic policy floor for security-critical keys.
 - [OpenTelemetry-Observability-Export.md](OpenTelemetry-Observability-Export.md):
@@ -97,10 +97,10 @@ It has four parts:
 ## Goals `[status:proposed]`
 
 These are the goals as stated by the developer on 2026-10-23, condensed by
-the planning agent. They become authoritative requirements once the developer
+the planning agent. They become requirements once the developer
 confirms them.
 
-### BI-AREQ1: Maintainers learn of provider-side breakage fleet-wide and fast
+### BI-REQ1: Maintainers learn of provider-side breakage fleet-wide and fast
 
 When a provider change breaks an AH integration on the installations that have
 opted in, the maintainers see it on one triage surface shortly after the first
@@ -112,7 +112,7 @@ within 5 minutes of the first event (the early report of
 [Aggregation](#aggregation)), and a report accepted by the service appears in
 the triage list, grouped, within one minute.
 
-### BI-AREQ2: No payload, secret or personal data ever leaves the installation (non-negotiable constraint)
+### BI-REQ2: No payload, secret or personal data ever leaves the installation (non-negotiable constraint)
 
 A report carries only non-sensitive shape and diagnostic data. It never
 carries a response or request body, a token, a cookie, a credential, an
@@ -124,7 +124,7 @@ class and see every one refused, with nothing of it persisted or logged.
 Labelled a non-negotiable constraint because it states the means (a closed
 allow-list enforced server-side) the developer requires, not only an outcome.
 
-### BI-AREQ3: Opt-in, previewable, auditable and revocable by the operator
+### BI-REQ3: Opt-in, previewable, auditable and revocable by the operator
 
 Reporting is off until the operator explicitly consents. The operator can see
 exactly what would be sent before sending anything, can read a local log of
@@ -136,7 +136,7 @@ not choose is not acceptable for a developer tool that handles credentials.
 Observed: with no consent nothing is sent; `preview` prints the exact bytes;
 `log` lists each sent report; an enforced `false` refuses `enable`.
 
-### BI-AREQ4: Deduplicated, aggregated and bounded
+### BI-REQ4: Deduplicated, aggregated and bounded
 
 A broken integration produces a bounded number of reports per installation
 per hour, however often it fails, and identical breakages from many
@@ -147,7 +147,7 @@ sends at most two reports for that hour (its first event at once, the hour's
 count at the hour's end) and is counted once for it; reports from 50
 installations of the same breakage form one group with 50 distinct reporters.
 
-### BI-AREQ5: A triage workflow with regression detection
+### BI-REQ5: A triage workflow with regression detection
 
 Maintainers can list, filter, sort and inspect groups, change their state
 (open, acknowledged, resolved, ignored), link an issue and keep notes. A
@@ -156,7 +156,7 @@ reopens on its own. Rationale: a fix that did not work must not stay hidden
 behind a "resolved" label. Observed: the state machine and the reopen rule are
 exercised by tests against the real database.
 
-### BI-AREQ6: Any subsystem can report
+### BI-REQ6: Any subsystem can report
 
 The contract, the service and the triage surface are not specific to account
 limits. A new subsystem registers its providers, surfaces and variants and
@@ -165,7 +165,7 @@ the first of several provider integrations (browser automation, agent
 adapters). Observed: the registry and the tests include a second, test-only
 subsystem that flows end to end.
 
-### BI-AREQ7: Reporters are pseudonymous and not linkable to a person
+### BI-REQ7: Reporters are pseudonymous and not linkable to a person
 
 The service never learns an account, an email or a stored IP address, and the
 maintainers cannot tell which installation sent which report beyond a bounded
@@ -174,7 +174,7 @@ tracked. Observed: the schema has no column that holds an IP, an account or an
 email; distinct-reporter hashes rotate and their keys are destroyed on
 schedule.
 
-### BI-AREQ8: Abuse cannot silence or fabricate a breakage cheaply
+### BI-REQ8: Abuse cannot silence or fabricate a breakage cheaply
 
 An attacker cannot cheaply flood the service, exhaust another installation's
 budget, or make a fabricated breakage look widespread. Rationale: maintainers
@@ -182,14 +182,14 @@ act on the counts. Observed: rate-limit and suppression tests; distinct
 reporter counts separate long-established installations from newly registered
 ones.
 
-### BI-AREQ9: Retention is bounded and stated
+### BI-REQ9: Retention is bounded and stated
 
 Every stored record has a stated retention period after which a job deletes
 it, and opting out deletes the installation's credential immediately.
 Rationale: data that is not kept cannot leak. Observed: retention tests
 advance an injected clock and see rows deleted.
 
-### BI-AREQ10: Non-goal: crash reporting, usage analytics and automatic fixes
+### BI-REQ10: Non-goal: crash reporting, usage analytics and automatic fixes
 
 This service does not collect crashes, stack traces, logs, feature usage or
 performance data, and it does not change any parser automatically. Rationale:
@@ -226,7 +226,7 @@ Observed: the closed schema has no field that could carry them.
 
 ## Placement
 
-Serves: BI-AREQ2, BI-AREQ6.
+Serves: BI-REQ2, BI-REQ6.
 
 **The contract, the validator, the builder and the client runtime live in a
 new `agent-harbor` crate, `crates/ah-breakage-report`.**
@@ -318,7 +318,7 @@ pointer in `platform/specs/Platform-Architecture-Map.md` and no copy.
 
 ## Report contract v1
 
-Serves: BI-AREQ2, BI-AREQ4, BI-AREQ6, BI-AREQ10.
+Serves: BI-REQ2, BI-REQ4, BI-REQ6, BI-REQ10.
 
 ### Example
 
@@ -495,7 +495,7 @@ knowledge, not by echoing the document:
 
 ### Registry
 
-Serves: BI-AREQ2, BI-AREQ6.
+Serves: BI-REQ2, BI-REQ6.
 
 `ah_breakage_report::registry` is a static, append-only table of subsystems,
 their providers and collection paths, the surfaces of each
@@ -536,7 +536,7 @@ the lines to append.
 
 The registry also includes a test-only subsystem, `breakage-selftest`, behind
 `cfg(any(test, feature = "test-registry"))`, which the end-to-end tests use to
-prove a second subsystem flows (BI-AREQ6). The production service is built
+prove a second subsystem flows (BI-REQ6). The production service is built
 without that feature and refuses it. (`cfg(test)` covers only the crate's own
 unit tests; its integration tests, and every other crate, see the subsystem
 only with the `test-registry` feature.)
@@ -564,7 +564,7 @@ schema_version_unsupported` it logs and drops; it never downgrades a report.
 
 ## Privacy enforcement
 
-Serves: BI-AREQ2, BI-AREQ7.
+Serves: BI-REQ2, BI-REQ7.
 
 ### Allow-list validation
 
@@ -796,7 +796,7 @@ JSON. No real response, token or address appears in any fixture.
 
 ## Client
 
-Serves: BI-AREQ2, BI-AREQ3, BI-AREQ4.
+Serves: BI-REQ2, BI-REQ3, BI-REQ4.
 
 ### Architecture
 
@@ -1073,7 +1073,7 @@ route.
 
 ## Service
 
-Serves: BI-AREQ1, BI-AREQ2, BI-AREQ7, BI-AREQ8.
+Serves: BI-REQ1, BI-REQ2, BI-REQ7, BI-REQ8.
 
 ### Endpoints
 
@@ -1096,7 +1096,7 @@ not even its own reports, which removes enumeration from the public surface.
 
 ### Authentication: installation credentials
 
-Serves: BI-AREQ7, BI-AREQ8.
+Serves: BI-REQ7, BI-REQ8.
 
 Decision: a **pseudonymous installation credential** issued at opt-in, not a
 scoped platform token.
@@ -1105,9 +1105,9 @@ scoped platform token.
   platform account. Most AH installations run without one (the open-source
   daemon needs none, and `ah login` requires an explicitly chosen server), so
   such a design would exclude most of the fleet. It would also tie every
-  report to an account and its email, against BI-AREQ7.
+  report to an account and its email, against BI-REQ7.
 - A credential-free endpoint would leave no unit to rate-limit, revoke or
-  count as a distinct reporter, against BI-AREQ4 and BI-AREQ8.
+  count as a distinct reporter, against BI-REQ4 and BI-REQ8.
 - `ah-device-id` (`crates/ah-device-id`) is not used: it is derived from the
   host's machine id and the OS user, stable across reinstalls, so it is a
   hardware-linked pseudonym, and sending it would let the service link an
@@ -1150,7 +1150,7 @@ Revocation:
 
 ### Rate limits and suppression
 
-Serves: BI-AREQ4, BI-AREQ8.
+Serves: BI-REQ4, BI-REQ8.
 
 | Limit                                     | Value (design)                | Where kept                                      | Answer                 |
 | ----------------------------------------- | ----------------------------- | ----------------------------------------------- | ---------------------- |
@@ -1247,7 +1247,7 @@ make another's report a `duplicate`.
 
 ## Storage
 
-Serves: BI-AREQ1, BI-AREQ4, BI-AREQ5, BI-AREQ7, BI-AREQ9.
+Serves: BI-REQ1, BI-REQ4, BI-REQ5, BI-REQ7, BI-REQ9.
 
 ### Database and roles
 
@@ -1513,7 +1513,7 @@ regressed one keeps `fixed_in_version`. Each writes one
 
 ## Triage surface
 
-Serves: BI-AREQ1, BI-AREQ5, BI-AREQ8.
+Serves: BI-REQ1, BI-REQ5, BI-REQ8.
 
 ### Operator REST
 
@@ -1893,7 +1893,7 @@ platform workspace as `package`.
 
 ## Retention and deletion
 
-Serves: BI-AREQ9, BI-AREQ7.
+Serves: BI-REQ9, BI-REQ7.
 
 | Data                                  | Kept                                                                               |
 | ------------------------------------- | ---------------------------------------------------------------------------------- |
@@ -1934,7 +1934,7 @@ not deleted, and the row is then removed by the 180-day idle rule.
 
 ## Observability
 
-Serves: BI-AREQ1, BI-AREQ8.
+Serves: BI-REQ1, BI-REQ8.
 
 The triage listener serves `GET /metrics` (Prometheus text exposition) with
 counters and gauges that carry no content. Labels are limited to closed
@@ -1976,7 +1976,7 @@ token, its secret and its id.
 
 ## Threat model
 
-Serves: BI-AREQ2, BI-AREQ7, BI-AREQ8.
+Serves: BI-REQ2, BI-REQ7, BI-REQ8.
 
 | Threat                                                                | Mitigation                                                                                                                                                                                                                                                    |
 | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1997,7 +1997,7 @@ Serves: BI-AREQ2, BI-AREQ7, BI-AREQ8.
 
 ## Account limits handoff
 
-Serves: BI-AREQ1, BI-AREQ6.
+Serves: BI-REQ1, BI-REQ6.
 
 The account limits campaign owns wiring its collectors to this contract
 (the "opt-in breakage telemetry" backlog entry in

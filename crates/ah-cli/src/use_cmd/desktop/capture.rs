@@ -2971,6 +2971,7 @@ mod tests {
             expires_at: None,
             origin: None,
             reframes: None,
+            tags: Vec::new(),
         };
         request.validate_contract().expect("captures attach without translation");
         let wire = serde_json::to_value(&request).unwrap();

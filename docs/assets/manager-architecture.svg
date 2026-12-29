@@ -160,7 +160,7 @@
       <text x="14" y="111" fill="#00F5D4" font-size="11.5" font-weight="700">B. Post-Message Fork-to-Distill (Zero-Repeat Operator Memory)</text>
       <line x1="14" y1="119" x2="452" y2="119" stroke="#064E3B" stroke-width="1"/>
       <text x="14" y="136" fill="#CBD5E1" font-size="10.5">• Evaluates every operator message against a strict 3-destination taxonomy:</text>
-      <text x="14" y="152" fill="#CBD5E1" font-size="10.5">  1. Project AREQs (specs/*.md)   2. Behavior Files   3. Host Memory</text>
+      <text x="14" y="152" fill="#CBD5E1" font-size="10.5">  1. Project requirements (specs/*.md)   2. Behavior Files   3. Host Memory</text>
       <text x="14" y="165" fill="#94A3B8" font-size="9.5">• Highlighted at a glance in the Review Sidebar with 1-click [Undo / Revert]</text>
 
       <!-- Fork Type 3 -->

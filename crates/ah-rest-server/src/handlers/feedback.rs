@@ -13,6 +13,9 @@
 //! - DELETE /api/v1/tasks/{id}/feedback/{fid} - Withdraw request
 //! - PUT /api/v1/tasks/{id}/feedback/{fid}/exploration - Record the speculative
 //!   exploration of the request's candidate answers
+//! - PATCH /api/v1/tasks/{id}/feedback/{fid}/tags and
+//!   PATCH /api/v1/sessions/{id}/feedback/{request}/tags - Change the request's tags
+//!   (`specs/Agent-Feedback.md` § Tags, AFB-REQ8)
 //! - GET /api/v1/tasks/{id}/feedback/{fid}/content - List feedback content
 //! - GET/PUT/DELETE /api/v1/tasks/{id}/feedback/{fid}/content/*path - Manage feedback content
 //! - GET /api/v1/feedback-client.js - Serve custom-form iframe helper
@@ -185,6 +188,7 @@ pub(crate) fn record_to_response(record: &FeedbackRequestRecord) -> FeedbackResp
         delivery: crate::feedback_channels::recorded_delivery(record),
         exploration: recorded_exploration(record),
         reframes: recorded_reframes(record),
+        tags: record.tags.clone(),
     }
 }
 
@@ -877,7 +881,7 @@ pub async fn create_feedback_for_task(
 ///
 /// A `reframes` the caller sends is stored as sent, once the inbox item it
 /// names is an item of the caller's organization (`400` otherwise;
-/// `specs/Manager-Agent.md` § A sub-agent's question, FM-AREQ55). Nothing
+/// `specs/Manager-Agent.md` § A sub-agent's question, FM-REQ55). Nothing
 /// else about it is checked.
 pub(crate) async fn create_task_feedback(
     state: &AppState,
@@ -974,15 +978,18 @@ async fn raise_task_feedback(
         origin: Some(origin_json),
     };
 
+    // The tags as the rules make them (`specs/Agent-Feedback.md` § Tags);
+    // the body's validation already refused a list they refuse.
+    let tags = ah_rest_api_contract::normalize_feedback_tags(&request.tags)
+        .map_err(ServerError::BadRequest)?;
     let store = FeedbackRequestStore::for_database(state.db.as_ref(), tenant_ctx);
-    let record = match request.reframes.as_ref() {
-        Some(reframes) => {
-            let reframes_json = serde_json::to_value(reframes)
-                .map_err(|e| ServerError::Internal(format!("Failed to serialize reframes: {e}")))?;
-            store.create_reframing(&params, &reframes_json).await?
-        }
-        None => store.create(&params).await?,
-    };
+    let reframes_json = request
+        .reframes
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|e| ServerError::Internal(format!("Failed to serialize reframes: {e}")))?;
+    let record = store.create_tagged(&params, reframes_json.as_ref(), &tags).await?;
     let record = crate::feedback_channels::deliver(
         &delivery_ctx,
         tenant_ctx,
@@ -1019,18 +1026,44 @@ pub async fn list_feedback_for_task(
         .as_ref()
         .and_then(|s| s.parse::<ah_local_db::FeedbackType>().ok());
 
+    // `q` searches the requests' tags and session id with the inbox's
+    // grammar (`specs/Inbox-Prioritization.md` § Searching the inbox). It is
+    // applied to the rows, so with `q` the page is cut after it.
+    let search = ah_rest_api_contract::InboxSearch::parse(filters.q.as_deref().unwrap_or_default());
     let filter = FeedbackRequestFilter {
         task_id: Some(task_id.clone()),
         status: status_filter,
         feedback_type: type_filter,
         session_id: filters.session_id.clone(),
         origin_channel: None,
-        limit: filters.limit,
-        offset: filters.offset,
+        tag: filters.tag.clone().filter(|tag| !tag.trim().is_empty()),
+        limit: if search.is_empty() {
+            filters.limit
+        } else {
+            None
+        },
+        offset: if search.is_empty() {
+            filters.offset
+        } else {
+            None
+        },
         ..FeedbackRequestFilter::default()
     };
 
-    let records = store.list(&filter).await?;
+    let mut records = store.list(&filter).await?;
+    if !search.is_empty() {
+        records.retain(|record| {
+            search.matches_subject(&ah_rest_api_contract::InboxSearchSubject {
+                tags: &record.tags,
+                names: record.session_id.as_deref().into_iter().collect(),
+            })
+        });
+        let offset = usize::try_from(filters.offset.unwrap_or(0).max(0)).unwrap_or(usize::MAX);
+        records = records.into_iter().skip(offset).collect();
+        if let Some(limit) = filters.limit {
+            records.truncate(usize::try_from(limit.max(0)).unwrap_or(usize::MAX));
+        }
+    }
     let total = records.len() as i64;
     let items: Vec<FeedbackResponse> = records.iter().map(record_to_response).collect();
 
@@ -1755,6 +1788,201 @@ pub async fn put_feedback_exploration(
     Ok(Json(record_to_response(&record)))
 }
 
+/// Change a feedback request's tags.
+///
+/// PATCH /api/v1/tasks/{id}/feedback/{fid}/tags (`specs/Agent-Feedback.md`
+/// § Tags, AFB-REQ8): at any time, whatever the request's status.
+pub async fn patch_feedback_tags(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path((task_id, feedback_id)): Path<(String, String)>,
+    body: Bytes,
+) -> ServerResult<Json<ah_rest_api_contract::FeedbackTagsResponse>> {
+    let change = parse_tags_change(&body)?;
+    let fid = parse_feedback_id(&feedback_id)?;
+    change_feedback_tags(&state, &tenant_ctx, fid, &feedback_id, &change, |record| {
+        record.task_id == task_id
+    })
+    .await
+}
+
+/// Change the tags of a feedback request a session raised.
+///
+/// PATCH /api/v1/sessions/{id}/feedback/{request}/tags: the request is found
+/// by its id among the requests `{id}` raised, so a client holding an inbox
+/// item's `session.id` and `requestId` needs no task id. A request id that
+/// names no feedback request of that session (another session's, or a
+/// question the recorder parked, which has no tags) is `404`.
+///
+/// On a daemon, a session it does not hold but its fleet index lists (an item
+/// of a connected server in its merged inbox) has its change forwarded to
+/// that server, as the answer route forwards an answer
+/// (`specs/Inbox-Prioritization.md` § "A fleet's inbox through the local
+/// daemon", "Acting on an item"); the server's answer, or refusal, is
+/// relayed, its tags cleaned as every remote tag is
+/// ([`ah_rest_api_contract::sanitize_remote_tags`]).
+pub async fn patch_session_feedback_tags(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path((session_id, request_id)): Path<(String, String)>,
+    body: Bytes,
+) -> ServerResult<Json<ah_rest_api_contract::FeedbackTagsResponse>> {
+    let change = parse_tags_change(&body)?;
+    let local = match request_id.trim().parse::<i64>() {
+        Ok(fid) => {
+            change_feedback_tags(
+                &state,
+                &tenant_ctx,
+                FeedbackRequestId(fid),
+                &request_id,
+                &change,
+                |record| record.session_id.as_deref() == Some(session_id.as_str()),
+            )
+            .await
+        }
+        Err(_) => Err(ServerError::FeedbackNotFound(request_id.clone())),
+    };
+    match local {
+        Err(ServerError::FeedbackNotFound(missing)) => {
+            match forward_fleet_tags(&state, &tenant_ctx, &session_id, &request_id, &change).await?
+            {
+                Some(answer) => Ok(Json(answer)),
+                None => Err(ServerError::FeedbackNotFound(missing)),
+            }
+        }
+        other => other,
+    }
+}
+
+/// The change forwarded to the server holding `session_id`, when this server
+/// is a daemon whose fleet index lists that session and holds no session of
+/// that id itself; `None` otherwise (the request is simply not found).
+async fn forward_fleet_tags(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    request_id: &str,
+    change: &ah_rest_api_contract::FeedbackTagsChange,
+) -> ServerResult<Option<ah_rest_api_contract::FeedbackTagsResponse>> {
+    let Some(upstream) = crate::handlers::fleet_sessions::upstream(state) else {
+        return Ok(None);
+    };
+    let Some(entry) =
+        crate::handlers::fleet_sessions::find_fleet_session(upstream.as_ref(), session_id)
+    else {
+        return Ok(None);
+    };
+    // A session of this server is answered here, never forwarded.
+    match crate::handlers::sessions::require_tenant_session_row(state, tenant_ctx, session_id).await
+    {
+        Ok(()) => return Ok(None),
+        Err(ServerError::SessionNotFound(_)) => {}
+        Err(error) => return Err(error),
+    }
+    let mut answer = upstream
+        .set_question_tags(&entry.server, &entry.session_id, request_id, change)
+        .await?;
+    answer.tags = ah_rest_api_contract::sanitize_remote_tags(&answer.tags);
+    Ok(Some(answer))
+}
+
+/// The tags change a body asks for: `400` naming the problem for a body that
+/// is not one (unknown fields, wrong types, `set` with `clear`, nothing to
+/// do), rather than the framework's `422`.
+fn parse_tags_change(body: &[u8]) -> ServerResult<ah_rest_api_contract::FeedbackTagsChange> {
+    let change: ah_rest_api_contract::FeedbackTagsChange = serde_json::from_slice(body)
+        .map_err(|error| ServerError::BadRequest(format!("not a tags change: {error}")))?;
+    change.validate().map_err(ServerError::BadRequest)?;
+    Ok(change)
+}
+
+/// Apply `change` to request `fid` when `owns` accepts it (else `404`, as for
+/// a request of another task or session): the store reads and writes the
+/// tags in one transaction, so concurrent changes are all kept. A change that
+/// altered the tags wakes the inbox's live readers (the stream sends `rank`)
+/// and is logged on the request's session as `feedback_tags_changed`. A
+/// change that leaves the tags as they are is a true no-op: it answers the
+/// stored record without opening a write, waking a reader or logging.
+async fn change_feedback_tags(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    fid: FeedbackRequestId,
+    shown_id: &str,
+    change: &ah_rest_api_contract::FeedbackTagsChange,
+    owns: impl Fn(&FeedbackRequestRecord) -> bool,
+) -> ServerResult<Json<ah_rest_api_contract::FeedbackTagsResponse>> {
+    let store = FeedbackRequestStore::for_database(state.db.as_ref(), tenant_ctx);
+    let existing = store
+        .get(fid)
+        .await?
+        .filter(|record| owns(record))
+        .ok_or_else(|| ServerError::FeedbackNotFound(shown_id.to_string()))?;
+    if crate::feedback_relay::RelayedFeedback::of_record(&existing).is_some() {
+        return Err(ServerError::Conflict(
+            "a relayed feedback request's tags follow the request on the server running the \
+             task; change them there"
+                .to_string(),
+        ));
+    }
+    // A change that leaves the stored tags as they are writes nothing (no
+    // `UPDATE`, not even the store's row lock), wakes no reader and logs
+    // nothing; a refusal is the same `400` the store's pass would give.
+    let unchanged = change.apply(&existing.tags).map_err(ServerError::BadRequest)?;
+    if unchanged == existing.tags {
+        return Ok(Json(ah_rest_api_contract::FeedbackTagsResponse {
+            id: existing.id.0.to_string(),
+            task_id: existing.task_id.clone(),
+            session_id: existing.session_id.clone(),
+            tags: existing.tags,
+        }));
+    }
+    let (record, changed) =
+        match store.update_tags(existing.id, |current| change.apply(current)).await? {
+            ah_local_db::FeedbackTagsUpdate::NotFound => {
+                return Err(ServerError::FeedbackNotFound(shown_id.to_string()));
+            }
+            ah_local_db::FeedbackTagsUpdate::Refused(reason) => {
+                return Err(ServerError::BadRequest(reason));
+            }
+            ah_local_db::FeedbackTagsUpdate::Updated { record, changed } => (*record, changed),
+        };
+    if changed {
+        // An item's content changed: the inbox stream's readers re-read it
+        // (`crate::handlers::inbox_events`, reason `rank`).
+        state.inbox.change_signal().notify_waiters();
+        if let Some(session_id) = record.session_id.as_deref() {
+            let payload = serde_json::json!({
+                "event": "feedback_tags_changed",
+                "taskId": record.task_id,
+                "feedbackId": record.id.0.to_string(),
+                "tags": record.tags,
+            });
+            let event = SessionEvent::log(
+                SessionLogLevel::Info,
+                payload.to_string(),
+                None,
+                Utc::now().timestamp_millis() as u64,
+            );
+            // The log line is a record of the change, not the change: a
+            // session store that cannot take it leaves the tags changed.
+            if let Err(error) = state.session_store.add_session_event(session_id, event).await {
+                tracing::warn!(
+                    %error,
+                    session_id,
+                    feedback_id = %record.id,
+                    "could not log a feedback request's tags change on its session"
+                );
+            }
+        }
+    }
+    Ok(Json(ah_rest_api_contract::FeedbackTagsResponse {
+        id: record.id.0.to_string(),
+        task_id: record.task_id.clone(),
+        session_id: record.session_id.clone(),
+        tags: record.tags,
+    }))
+}
+
 /// The ids of every session of `task_id` the tenant can see.
 async fn task_session_ids(
     state: &AppState,
@@ -2142,6 +2370,7 @@ mod manager_response_tests {
             exploration: None,
             questions,
             reframes: None,
+            tags: Vec::new(),
         }
     }
 
