@@ -3613,6 +3613,17 @@ mod key_scope_tests {
             r#"["claude:other"]"#,
         ),
         ("inbox.cache-boost", "true", "false"),
+        (
+            "active-proxy.rewrite-sync-questions.enabled",
+            "true",
+            "false",
+        ),
+        (
+            "inbound_policy",
+            r#"[{"name": "user"}]"#,
+            r#"[{"name": "other"}]"#,
+        ),
+        ("fleet-balance.burn-prior.five-hour", "0.2", "0.3"),
         ("supervision.heartbeat-interval", r#""5s""#, r#""9s""#),
     ];
 
