@@ -7,7 +7,7 @@
 //! Every write and every removal agent-config delivery makes starts at a
 //! *root* it trusts (the workspace for rule 3, the managed home for rule 2
 //! and for the settings files rule 2 merges into
-//! ([`super::keyed_files`]), the session directory's parent for rule 1, the
+//! (agent-config delivery's `keyed_files`), the session directory's parent for rule 1, the
 //! directory holding the repository's git directory for `info/exclude`) and
 //! goes down one path component at a time. The settings merge reads through
 //! the same walk too.
@@ -78,7 +78,111 @@ use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use super::delivery::DeliveryError;
+/// Errors writing a plan, or removing it again at teardown.
+#[derive(Debug, thiserror::Error)]
+pub enum DeliveryError {
+    /// A file or directory could not be created.
+    #[error("agent-config delivery could not write {path}: {source}")]
+    Io {
+        /// The path.
+        path: PathBuf,
+        /// The cause.
+        #[source]
+        source: std::io::Error,
+    },
+    /// A path component below a delivery root is a symbolic link, so nothing
+    /// is written, removed or rewritten through it (SEC-899); the link is
+    /// left where it is.
+    #[error("agent-config delivery refused {path}: location-unsafe: it is a symbolic link")]
+    SymbolicLink {
+        /// The component that is a symbolic link.
+        path: PathBuf,
+    },
+    /// A delivery root is no longer the directory delivery planned for, or
+    /// wrote into (SEC-899): nothing below it is written or removed.
+    #[error(
+        "agent-config delivery refused {path}: location-unsafe: it is not the planned delivery root"
+    )]
+    NotPlannedRoot {
+        /// The root.
+        path: PathBuf,
+    },
+    /// A file delivery would rewrite or remove has another name too, so it
+    /// is left as it is (SEC-899).
+    #[error(
+        "agent-config delivery refused {path}: location-unsafe: it has more than one hard link"
+    )]
+    HardLinked {
+        /// The file.
+        path: PathBuf,
+    },
+    /// The file teardown finds under the name of a file delivery created is
+    /// another file (its device and inode differ from those delivery
+    /// recorded when it created the file), so it is left where it is.
+    #[error(
+        "agent-config delivery refused {path}: location-unsafe: it is not the file delivery created"
+    )]
+    NotDeliveredFile {
+        /// The path.
+        path: PathBuf,
+    },
+    /// What is under the name of a file delivery reads, rewrites or removes
+    /// is not a regular file (a directory, a device, a FIFO, a socket), so
+    /// it is left where it is, unopened when it can be told by its name
+    /// (SEC-899).
+    #[error("agent-config delivery refused {path}: location-unsafe: it is not a regular file")]
+    NotRegularFile {
+        /// The path.
+        path: PathBuf,
+    },
+    /// A file delivery would rewrite belongs to another user (its owner, read
+    /// from the descriptor it was opened through, is not the current user),
+    /// so it is left as it is (SEC-899).
+    #[error(
+        "agent-config delivery refused {path}: location-unsafe: it is not owned by the current user"
+    )]
+    NotOwned {
+        /// The file.
+        path: PathBuf,
+    },
+    /// Another session held the lock on a directory whose file delivery
+    /// rewrites (the repository's `info` directory, for `info/exclude`, and
+    /// the directory of a managed home's settings file) for longer than
+    /// delivery waits (agent-config delivery's `EXCLUDE_LOCK_WAIT`); the file is
+    /// left as it is.
+    #[error(
+        "agent-config delivery could not change {path}: another session held its lock for {waited:?}"
+    )]
+    Busy {
+        /// The locked directory.
+        path: PathBuf,
+        /// How long delivery waited.
+        waited: std::time::Duration,
+    },
+    /// A managed home's settings file already has an entry of the name of
+    /// one delivery would write whole (an MCP server in Cursor's
+    /// `~/.cursor/mcp.json`): another session's or the user's. The file is
+    /// left as it is.
+    #[error(
+        "agent-config delivery refused {path}: location-occupied: it already has an entry named {entry:?}"
+    )]
+    EntryOccupied {
+        /// The file.
+        path: PathBuf,
+        /// The entry's name.
+        entry: String,
+    },
+    /// Entries delivery wrote whole into a managed home's settings file
+    /// were changed after delivery wrote them, so teardown left them; the
+    /// session's other entries were removed.
+    #[error("agent-config teardown left {entries:?} in {path}: changed after delivery wrote them")]
+    EntriesChanged {
+        /// The file.
+        path: PathBuf,
+        /// The names of the entries left.
+        entries: Vec<String>,
+    },
+}
 
 /// A delivery root: a directory path, and the identity of the directory it
 /// named when delivery planned for it.
