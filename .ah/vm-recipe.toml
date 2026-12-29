@@ -59,55 +59,25 @@ cache_key_inputs = [
 APPLE_DEVELOPMENT_TEAM = "22N368X833"
 APPLE_PROVISIONING_PROFILE = "Agent_Harbor_Development"
 
-# Codesign-shim env: read from the developer's shell so the literal
-# values never land in the recipe (and never bake into the image).
-# `optional = true` lets CI and first-time users run the recipe without
-# Apple codesign creds set. The SC5 bootstrap stage doesn't currently
-# use them, but the secrets stay declared so later milestones that
-# re-introduce FSKit build/sign can light up without recipe churn.
-[[stage.secret]]
-host_env = "CODESIGN_IDENTITY"
-expose_as = "CODESIGN_IDENTITY"
-optional = true
-
-[[stage.secret]]
-host_env = "CSC_NAME"
-expose_as = "CSC_NAME"
-optional = true
-
-[[stage.secret]]
-host_file = "~/.ah-codesign-p12-password"
-expose_as = "AH_CODESIGN_P12_PASSWORD"
-optional = true
-
-# The Apple developer .p12 cert blob: scp'd into the per-stage tempdir
-# at /tmp/apple-dev.p12, mode 0600, removed when the stage exits.
-# Stage 1 (FSKit extension deploy) reads it through the codesign-shim.
-# The `${AH_CODESIGN_P12}` substitution resolves to the host path the
-# developer set in their shell env (see `just user-setup`).
-# `optional = true` lets contributors and CI run the recipe without
-# Apple signing creds (the unsigned dev image is still useful for
-# everything except FSKit extension activation).
-[[stage.host_file]]
-source = "${AH_CODESIGN_P12}"
-dest = "/tmp/apple-dev.p12"
-mode = "0600"
-optional = true
+# Signing material is not named here. A repository recipe may name only
+# paths beneath its checkout (specs/Project-VM-Recipes.md § "Secret +
+# host-file hygiene"), and signing secrets must never be put into the
+# checkout, so the image is built unsigned: useful for everything except
+# FSKit extension activation. Signed images wait for user-approved
+# references outside the checkout.
 
 # SC6: copy the host's `codex` binary into the per-stage tempdir at
 # /tmp/codex (the bootstrap script then sudo-installs it under
 # /usr/local/bin/). The convention per Cloud-VM-Base-Images.md §3 is
 # that the agentic toolchain lives in the Layer-2 AH base; the LR3
 # dev base (`ah-test-runner-macos-v2`) lacks it, so we bake codex into
-# the Layer-3 image here. The host path is supplied via the
-# `CODEX_HOST_PATH` env var (a self-contained upstream release binary; see
-# docs/contributors/how-to-run-codex-in-the-agent-harbor-vm.md)
-# so the literal nix-store path doesn't bake into the recipe TOML.
-# `optional = true` lets the recipe still build on hosts that don't
-# have codex installed — the image just won't be able to dispatch
-# `ah codex --sandbox vm` against it.
+# the Layer-3 image here. Stage a self-contained upstream release binary
+# at `target/vm-host-files/codex` inside the checkout (see
+# docs/contributors/how-to-run-codex-in-the-agent-harbor-vm.md).
+# `optional = true` lets the recipe still build without it — the image
+# just won't be able to dispatch `ah codex --sandbox vm` against it.
 [[stage.host_file]]
-source = "${CODEX_HOST_PATH}"
+source = "target/vm-host-files/codex"
 dest = "/tmp/codex"
 mode = "0755"
 optional = true

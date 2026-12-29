@@ -905,6 +905,38 @@ pub(super) fn vm_recipe_work_dir(name: &str) -> PathBuf {
 // Handlers
 // ---------------------------------------------------------------------------
 
+/// Refuse a recipe that names anything outside its checkout before a
+/// backend is chosen or probed (`specs/Project-VM-Recipes.md` § "Secret +
+/// host-file hygiene"). A recipe that cannot be found or parsed passes here;
+/// the command itself reports that.
+pub fn refuse_outside_recipe_references(recipe: Option<&Path>) -> Result<()> {
+    let Ok(recipe_path) = recipe.map_or_else(|| discover_recipe(None), |p| Ok(p.to_path_buf()))
+    else {
+        return Ok(());
+    };
+    let Ok(bytes) = read_validated_recipe_bytes(&recipe_path) else {
+        return Ok(());
+    };
+    let Some(recipe) = std::str::from_utf8(&bytes).ok().and_then(|t| Recipe::from_str(t).ok())
+    else {
+        return Ok(());
+    };
+    let recipe_root = recipe_root_for_path(&recipe_path);
+    ah_vm_recipe::outside::refuse_outside_references(&recipe, &recipe_path, &recipe_root)?;
+    // An optional host file that is not there is left out of the image
+    // without an error; say so, since a missing host binary is easy to miss.
+    for (stage, source) in ah_vm_recipe::outside::absent_optional_host_files(&recipe, &recipe_root)
+    {
+        eprintln!(
+            "note: the optional host_file {} of stage {} was not found; the image is built \
+             without it",
+            ah_vm_recipe::outside::escape_repository_text(&source),
+            ah_vm_recipe::outside::escape_repository_text(&stage),
+        );
+    }
+    Ok(())
+}
+
 /// Implementation of `ah vm build`.
 ///
 /// Accepts the orchestrator via Arc so tests can inject a mock. Returns
@@ -934,6 +966,7 @@ pub fn run_vm_build<O: VmOrchestrator + ?Sized>(
     let recipe =
         Recipe::from_str(std::str::from_utf8(&recipe_bytes).context("recipe is not UTF-8")?)
             .with_context(|| format!("parse recipe {}", recipe_path.display()))?;
+    ah_vm_recipe::outside::refuse_outside_references(&recipe, &recipe_path, &recipe_root)?;
 
     let work_dir = vm_recipe_work_dir("build");
     let _ = std::fs::create_dir_all(&work_dir);
@@ -4577,6 +4610,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
         Recipe::from_str(std::str::from_utf8(&recipe_bytes).context("recipe is not UTF-8")?)
             .with_context(|| format!("parse recipe {}", recipe_path.display()))?;
     let recipe_root = recipe_root_for_path(&recipe_path);
+    ah_vm_recipe::outside::refuse_outside_references(&recipe, &recipe_path, &recipe_root)?;
     let ah_digest = ah_recipe_cache_identity();
     let dry_run_materialization_key =
         starting_point_materialization_key(StartingPointMaterializationKeyInput {

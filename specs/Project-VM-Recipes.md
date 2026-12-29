@@ -424,11 +424,14 @@ expose_as = "AH_CODESIGN_P12_PASSWORD"
 # interpolation. `${VAR}` requires a set variable. The `:-` form uses its
 # literal fallback when the variable is unset or empty; after interpolation,
 # relative paths (including relative fallbacks) are resolved from the recipe
-# root. For example, `${CARGO_TARGET_DIR:-target}/debug/ah` selects an external
-# Cargo target directory in a Nix dev shell and `<recipe-root>/target/debug/ah`
-# elsewhere. Fallbacks are literal path fragments: nested interpolation and
-# other shell parameter-expansion operators are rejected rather than executed
-# or treated as path text. Only `~` and `~/` home expansion are supported.
+# root. For example, `${AH_STAGED:-target}/debug/ah` names
+# `<recipe-root>/target/debug/ah` unless `AH_STAGED` is set. Fallbacks are
+# literal path fragments: nested interpolation and other shell
+# parameter-expansion operators are rejected rather than executed or treated
+# as path text. Only `~` and `~/` home expansion are supported. A source, or
+# any other path, that leads outside the checkout is refused (see "Secret +
+# host-file hygiene", item 5); the `~`, absolute and secret forms in the
+# examples here show the syntax only.
 #
 # The driver fails the build if a required `source` variable is unset, the
 # interpolation is malformed, or the resolved source is not a readable regular
@@ -607,6 +610,50 @@ being baked into the resulting Layer-3 image. The driver guarantees:
    `/var/tmp/`, or the stage user's home; the driver rejects paths
    under `/etc`, `/usr`, `/opt`, `/Applications`, or `/Library` to
    avoid accidental persistence into the image.
+5. A repository recipe that names anything outside its checkout is
+   refused until the user's consent can be given. This applies the
+   repository-scope rule of
+   [Configuration.md § "Trust-tiered secret-shielding sources"](Configuration.md#trust-tiered-secret-shielding-sources)
+   to recipes: a repository may name only paths beneath its checkout,
+   and anything wider needs the user's consent, which no version gives
+   yet. The checkout is the nearest folder at or above the recipe root
+   that holds `.git`, `.hg` or `.jj`, otherwise the recipe root. A
+   folder found at or above the user's home folder does not count, so a
+   home kept as a checkout does not make all of it inside; the recipe
+   root is the checkout then.
+   - **Outside** is any `host_file` source, secret `host_file`, stage or
+     finalize script, cache input, share or sibling `Dockerfile` that
+     resolves outside the checkout (by `~`, an absolute path, `..`, a
+     variable or a link), a secret `host_env` that is set, and a link
+     whose target leaves the checkout inside a share or cache input.
+     An unset variable without a fallback reads as nothing: `${UNSET}/ah`
+     names `/ah`, refused when it exists and passing when it does not. A
+     cache input glob is bounded by the folder before its first glob
+     character, and a `..` after that character is refused. A named
+     file reached through a link that stays inside is refused as well,
+     since the copy follows no link. A link is judged by its real target
+     when it resolves. In a recipe root that Git does not take for a
+     repository, a `.git` file or link leading outside is refused. A link
+     elsewhere in the repository does not count.
+   - The refusal comes after the recipe is parsed and before any runtime
+     is reached or any named file is opened. `ah vm build`,
+     `ah vm rebuild` and `ah vm starting-point` exit with status 3, and
+     their error message begins with `approval_required`. Branch
+     maintenance, which runs `ah vm starting-point`, records the exit
+     status and the first 2,048 characters of that message with the
+     failed refresh; it returns no `approval_required` code of its own. The message names every
+     reference as written and as resolved, with its stage. Recipe text in
+     it is escaped (control and bidirectional characters become `\u{..}`)
+     and never shortened.
+   - The copy checks again. Each recipe-named file is opened from the
+     checkout one component at a time, following no link, and a
+     non-regular file is refused. VM transfers send a private copy taken
+     through that descriptor, never the live path, so a program in an
+     earlier stage cannot redirect a later copy. On Windows the components
+     are checked for links first and the file is opened after, so a link
+     made between the two steps is not caught there.
+   - An optional host file that is not there is left out of the image,
+     and the `ah vm` commands say so on stderr.
 
 ### `[output]` — tagging, retention, publication
 
@@ -1474,7 +1521,8 @@ release of this spec:
   knob (`recipes.requireSignedFromUnknownOrigins = true`). For the
   first release the threat model is "the recipe author is the repo
   owner; vetting is by the developer who checked the recipe into
-  their tree".
+  their tree", bounded by item 5 of "Secret + host-file hygiene": the
+  recipe reads nothing outside its checkout.
 - **CI integration walkthroughs.** A `docs/guides/recipes-in-ci.md`
   with a worked GitHub Actions YAML for `ah vm build` (Tart on a
   self-hosted macOS runner; QEMU on `ubuntu-latest`) is a useful
