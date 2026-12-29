@@ -68,6 +68,7 @@ fn every_refused_untrusted_pin_is_recorded_once_with_its_reason() {
                 log,
                 prov.refused_pins.clone(),
                 vec![
+                    refused("sandbox.sudo", Scope::Repo, PinRefusal::OutOfScope),
                     refused("", Scope::Repo, PinRefusal::SetsNothing),
                     refused("enforced", Scope::Repo, PinRefusal::SetsNothing),
                     refused("sandbox.debug", Scope::Repo, PinRefusal::SecurityCritical),
@@ -120,11 +121,17 @@ fn configured_and_invoking_user_pins_are_applied_as_declared() {
                 let layer = InjectedLayer::new(scope, json!({"enforced": ["unset", "sandbox"]}));
                 let resolved = resolve(log, None, &[layer])?;
                 let prov = &resolved.provenance;
-                ensure!(
+                let expected = match scope {
+                    Scope::DbWorkspace | Scope::DbRepo => {
+                        vec![refused("sandbox.sudo", scope, PinRefusal::OutOfScope)]
+                    }
+                    _ => Vec::new(),
+                };
+                ensure_eq!(
                     log,
-                    prov.refused_pins.is_empty(),
-                    "{scope:?}: refused {:?}",
-                    prov.refused_pins
+                    prov.refused_pins.clone(),
+                    expected,
+                    "{scope:?} refused"
                 );
                 ensure_eq!(
                     log,

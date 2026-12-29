@@ -935,7 +935,7 @@ Each key has exactly one scope:
 | Scope        | Read by                                                                                                                                                                                                                                                                         | Layers admitted                                                                                                                                                                                                                                                    |
 | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `host`       | A long-lived process shared by every workspace on the host, for its own behaviour: the per-user daemon (`ah daemon serve`, `ah server start`, the auto-daemonization target) and its subsystems (repository fetcher, account limits scheduler, idle shutdown, fleet enrollment) | Built-in defaults, system, managed and user files. Never the workspace file (at any revision), a database layer, a repository file, or the repo-user file. The reading process's environment and command line only when the key's declaration admits them (below). |
-| `task`       | Whoever acts for one task or session: `ah agent start` and the launchers, and the daemon when it prepares, launches or observes the task (its telemetry table, its Extensions scope, its credential projection)                                                                 | Every layer, resolved at the task's workspace and repository ([Per-task resolution](#per-task-resolution)).                                                                                                                                                        |
+| `task`       | Whoever acts for one task or session: `ah agent start` and the launchers, and the daemon when it prepares, launches or observes the task (its telemetry table, its Extensions scope, its credential projection)                                                                 | Every layer (but no workspace or repository layer for a [`sudo` table](#sudo-section)), resolved at the task's workspace and repository ([Per-task resolution](#per-task-resolution)).                                                                             |
 | `invocation` | The foreground `ah` process, for its own presentation: `ui`, the TUI keys, `editor`, `terminal-multiplexer`, `[keymap]`                                                                                                                                                         | Every layer, resolved at the invocation's working directory (or `--repo`), as `load_config` does today. The daemon never reads an invocation key.                                                                                                                  |
 
 Why a third scope: these keys are neither daemon-wide (a workspace may choose
@@ -947,7 +947,9 @@ questions).
 
 A scope bounds the layers a key may come from; a key may admit fewer.
 `user-config-location` stays system-only within `host`, and a security-critical
-`task` key keeps its lattice. Scope and security-criticality are independent:
+`task` key keeps its lattice. `[sudo]`, `[sandbox.sudo]` and the same tables of an
+execution profile are `task` keys that admit no workspace or repository layer, from
+a file or from the database ([`[sudo]` Section](#sudo-section)). Scope and security-criticality are independent:
 `repository-fetcher.*` keys are `host` and security-critical, and the
 `[sandbox]` keys are `task` and security-critical.
 
@@ -1036,7 +1038,7 @@ loader admitted. The complete classification is published in
 The loader applies scope admission to each layer before it applies pins and
 before the monotonic floor:
 
-1. **Scope admission.** A `host` key set in a layer its scope does not admit
+1. **Scope admission.** A key set in a layer its declaration does not admit
    is removed from that layer's document. The provenance records it as a scope
    refusal: the key, the layer (with its loaded tier, so an enrolled workspace
    file is named as such), and the key's scope.
@@ -1044,9 +1046,10 @@ before the monotonic floor:
    refused and recorded with the existing refused pins, as an untrusted
    layer's pin on a security-critical key is (`PinRefusal`). A workspace or
    database layer therefore cannot pin a `host` key and so mask the user's own
-   value. A pin on a table that contains such a key binds the rest of the
-   table and leaves that key alone; the key is recorded as refused for the
-   pin. (approval: pending: the table-pin rule.)
+   value, and a workspace or repository layer cannot pin `[sudo]`. A pin on a
+   table that contains such a key binds the rest of the table and leaves that
+   key alone; the key is recorded as refused for the pin. (approval: pending: the
+   table-pin rule.)
 3. **Ordinary merge** over the admitted values.
 4. **Monotonic policy floor** over the admitted layers, then the third-party
    grant floor, as in
@@ -1077,9 +1080,10 @@ an administrator supplies checks it first
 (`ah_config_types::key_scopes::refused_fragment_key`) and refuses a fragment
 that sets or pins a `host` key, naming the key and `--scope user`. Nothing is
 written. Deleting such a value from a scope that may not set it stays
-allowed: it is the repair. A value already stored in a database layer is
-refused at load like any other. (approval: pending: `--scope cli-config`,
-table writes, where fragment writes are checked, and deletion.)
+allowed: it is the repair. `ah config set` of a [`sudo` table](#sudo-section) in the
+`repo` or `repo-user` scope fails in the same way. A value already stored in a
+database layer is refused at load like any other. (approval: pending:
+`--scope cli-config`, table writes, where fragment writes are checked, and deletion.)
 
 #### Per-task resolution
 
@@ -5927,7 +5931,7 @@ blacklist-paths = []     # Always denied: reads and writes both fail with access
 mmap-exec-policy = "allow"   # allow | deny-with-allowlist | deny — executable-mmap policy
 mmap-exec-allowlist = []     # Absolute paths permitted to be mmap'd executable when policy = deny-with-allowlist
 allow-escape = true          # Permit the supervisor-mediated escape hatch (M22)
-# sudo = { ... }             # Optional embedded per-session sudo broker; see the [sudo] Section
+# sudo = { ... }             # Optional embedded per-session sudo broker; not from a workspace or repository, see the [sudo] Section
 
   [sandbox.limits]         # Every key unset by default: host-relative, see below
   pids-max = 4096        # Maximum PIDs (threads count) for fork-bomb protection
@@ -6151,6 +6155,32 @@ Available at the top level (`[sudo]`) and embedded under `[sandbox.sudo]`. Setti
 | `sudo.run-as`           | string  | Default elevation identity                                           | `root`  |
 | `sudo.use-daemon`       | boolean | Use the privileged daemon backend                                    | true    |
 | `sudo.keepalive-secs`   | u64     | Keepalive for the `sudo -n -v` backend                               | 60      |
+
+An allowed command runs as another user, `root` by default, outside the sandbox and
+without a question. So the layer decides whether a value of these keys counts, in
+`[sudo]`, in `[sandbox.sudo]`, and in `[execution-profiles.<name>.sudo]` and
+`[execution-profiles.<name>.sandbox.sudo]`, whatever the profile's name:
+
+| Layer                                                                       | Counts |
+| --------------------------------------------------------------------------- | ------ |
+| Built-in defaults, system, managed and user files                           | yes    |
+| Organization and team database layers                                       | yes    |
+| The environment, `--config` and flags of the launch                         | yes    |
+| Workspace file (`.agents/workspace.toml`), at any revision, enrolled or not | no     |
+| Repository files (`.agents/config.toml`, `.agents/config.user.toml`)        | no     |
+| Workspace and repository database layers                                    | no     |
+
+A value that does not count is removed when the layer is loaded, before pins and
+merging, and a pin on these keys from such a layer is refused
+([Enforcement at load](#enforcement-at-load)). An empty table is a value too: in a
+profile it would replace another layer's. The rest of the layer loads. `ah` warns
+with the key and the layer, never the value, and `ah config --explain-security` shows
+the values and pins that were ignored. When a server loads the configuration for a
+launch, the warning goes to the server's standard error and the caller does not see
+it. The `sudo` settings of a REST request are the caller's own and count.
+
+Only `ah agent start` takes `[sudo]` from the configuration. The direct launchers
+(`ah claude`, for example) take the flags and the `AH_SUDO_*` variables.
 
 ### `[ui_broker]` Section
 
