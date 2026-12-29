@@ -284,7 +284,7 @@ The search function across all UI surfaces (the TUI filter bar search input, Web
 
 2. **Tier 2 (Upstream Servers → Enrolled Executors)**:
    - Upon receiving the search request, each upstream server queries its central database for Agent Harbor sessions.
-   - Concurrently, the server **fans out the query to all actively enrolled executors** via the control-plane RPC: `SearchNativeSessionsRequest(query)`.
+   - Concurrently, the server **fans out the query to the enrolled executors in the caller's scope** via the control-plane RPC: `SearchNativeSessionsRequest`. [Federated-Session-Search.md](Federated-Session-Search.md) §3.3 defines the scope.
    - Each executor scans its local filesystem for **non-Agent-Harbor agent-native sessions** (Claude Code `~/.claude/projects/`, OpenAI Codex `~/.codex/sessions/`, OpenCode, Gemini, Goose, Grok, etc.).
 
 3. **Hit Classification (`session_kind`)**:
