@@ -1259,6 +1259,7 @@ impl Server {
             ui_auth: Some(state.ui_auth.clone()),
         };
         let novnc_tenant_config = tenant_config.clone();
+        let novnc_auth_config = tenant_config.auth_config.clone();
 
         // The middleware, outermost first.
         // NOTE: Tenant middleware must run before rate limiting so authenticated
@@ -1426,7 +1427,8 @@ impl Server {
             // Outside the tenant layer, so it holds whatever authentication
             // the deployment configured. A route layer: the answer of the
             // merged application for an unknown path stays as it is.
-            .route_layer(axum::middleware::from_fn(
+            .route_layer(axum::middleware::from_fn_with_state(
+                novnc_auth_config,
                 crate::data_auth::refuse_agent_credential,
             ));
         app = app.merge(novnc);
