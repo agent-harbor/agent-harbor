@@ -30,7 +30,7 @@
 //!    then the successfully delivered message into canonical history.
 //!    When a [`ProductionResumeMachinery`] is
 //!    attached (Session-Lifecycle **M2**) it *first* runs the production
-//!    continuation recipe (`SessionForker` + `AgentExecutor::import_session` +
+//!    continuation recipe (`SessionForker` + the agent's adapter check +
 //!    per-agent `--resume`/`--session` flags + snapshot restore) to materialize
 //!    the fresh process, and adopts that handle under the same session id.
 //!
@@ -40,7 +40,7 @@
 //! leave `Dormant` (a minimal-but-real resume). **M2** fills the production
 //! continuation: [`RestSessionResumer`] now delegates handle materialization to
 //! [`ProductionResumeMachinery::resume`], which wires `SessionForker` +
-//! `AgentExecutor::import_session` + the per-agent resume flags and reconstructs
+//! the agent's adapter check + the per-agent resume flags and reconstructs
 //! the canonical history so the resumed turn is continuous with the pre-dormant
 //! one. If no machinery is attached (bare-deps deployments) the M1 minimal
 //! behavior remains available; production machinery failures are never hidden
@@ -454,7 +454,7 @@ impl RunningAgent for LiveAgentBridge {
 /// as a [`LiveAgentBridge`] over the explicit structured-prompt delivery path.
 ///
 /// This is the single mocked/bridged boundary of the M2 resume machinery (the
-/// process-spawn / LLM boundary): the forker + `import_session` + resume-flag
+/// process-spawn / LLM boundary): the forker + adapter check + resume-flag
 /// recipe runs for real; the production controller owns the resulting child so
 /// dropping this transient REST bridge cannot terminate or orphan it.
 pub struct BridgeLauncher {
@@ -1518,7 +1518,7 @@ impl SessionInbox for RestSessionInbox {
 ///
 /// When a [`ProductionResumeMachinery`] is attached (Session-Lifecycle **M2**)
 /// the handle is materialized by the production continuation recipe
-/// (`SessionForker` + `AgentExecutor::import_session` + per-agent resume flags +
+/// (`SessionForker` + the agent's adapter check + per-agent resume flags +
 /// snapshot restore) *before* the status/history bookkeeping, and adopted under
 /// the same session id. Without a machinery the M1 minimal handle
 /// ([`LiveAgentBridge`]) is used.
@@ -2955,7 +2955,7 @@ async fn deliver_to_session_as_inner(
 /// deliverable 2).
 ///
 /// This runs the production resume continuation recipe (`SessionForker` +
-/// `AgentExecutor::import_session` + per-agent resume flags + snapshot restore)
+/// the agent's adapter check + per-agent resume flags + snapshot restore)
 /// via the same [`RestSessionResumer`] the dormant-delivery path uses, but with
 /// an empty inbox: the resumed process picks up exactly where the session left
 /// off, driven purely by the reconstructed history. A no-op fast-path is taken
@@ -3023,7 +3023,7 @@ pub async fn resume_session_continuation(
     };
 
     // Drive the resume seam directly (no queued message): reconstruct history,
-    // fork, import_session, launch, and adopt under the same session id.
+    // fork, adapter check, launch, and adopt under the same session id.
     resumer
         .resume(session_id)
         .await

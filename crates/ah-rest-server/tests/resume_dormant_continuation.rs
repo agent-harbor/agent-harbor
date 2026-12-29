@@ -7,8 +7,8 @@
 //! [`ProductionResumeMachinery::resume`] wires the real continuation recipe —
 //! reconstruct the canonical history, `SessionForker` (snapshot restore +
 //! native session-file regeneration + queued-message injection + per-agent
-//! `--resume`/`--session` flags), `AgentExecutor::import_session`, then launch
-//! and adopt under the same session id. These tests run all of that for real;
+//! `--resume`/`--session` flags), the check that the agent has an adapter,
+//! then launch and adopt under the same session id. These tests run all of that for real;
 //! the *only* mocked boundary is the final process spawn (the LLM/network
 //! boundary), supplied here as a recording [`ResumeLauncher`].
 //! The typed-history regression additionally uses an acknowledgement controller
@@ -276,7 +276,7 @@ fn make_context(session_id: &str, workspace: PathBuf) -> ResumeContext {
         session_id: session_id.to_string(),
         resume_generation: "resume-generation-1".to_string(),
         agent_type: AgentType::MockAgent,
-        // No import_session for the mock agent (no matching AgentExecutor); the
+        // No adapter check for the mock agent (no matching AgentExecutor); the
         // forker still regenerates + injects for real.
         agent_name: None,
         workspace_path: workspace,
@@ -479,7 +479,7 @@ async fn rest_resume_persists_resuming_before_runtime_launch() {
         Ok(Arc::new(TempWorkspaceProvider::new(root.clone())) as _)
     });
     let machinery =
-        ProductionResumeMachinery::new(factory, launcher.clone()).without_import_session();
+        ProductionResumeMachinery::new(factory, launcher.clone()).without_adapter_check();
     let resumer = RestSessionResumer::continuation(
         store_for_launcher,
         Arc::new(NoopController),
@@ -868,7 +868,7 @@ async fn claude_resume_carries_the_recorded_tool_turns() {
         session_id: "sess-claude".to_string(),
         resume_generation: "resume-generation-1".to_string(),
         agent_type: AgentType::ClaudeCode,
-        // The archive round-trip is covered elsewhere; this test reads the
+        // The adapter check is covered elsewhere; this test reads the
         // transcript the forker regenerated.
         agent_name: None,
         workspace_path: workspace.clone(),
@@ -958,6 +958,174 @@ async fn claude_resume_carries_the_recorded_tool_turns() {
         );
     }
     assert_eq!(launch_prompt.as_deref(), Some("Call trace_info again."));
+    handle.stop().await.expect("stop");
+}
+
+/// Every regular file under `dir`, found without following a symbolic link.
+#[cfg(unix)]
+fn regular_files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(here) = pending.pop() {
+        for entry in std::fs::read_dir(&here).expect("list a workspace directory") {
+            let path = entry.expect("a directory entry").path();
+            let kind = std::fs::symlink_metadata(&path).expect("examine an entry").file_type();
+            if kind.is_dir() {
+                pending.push(path);
+            } else if kind.is_file() {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// Resume a dormant Claude Code session whose fork workspace `fork` holds
+/// what `prepare` puts into it, with the production executor factory
+/// (`ah_agents::agent_by_name` resolves `claude` to Claude Code's adapter, so
+/// the adapter step runs) and the built-in writers.
+#[cfg(unix)]
+async fn resume_claude_into(
+    tmp: &Path,
+    fork: &Path,
+    session_id: &str,
+) -> (
+    Arc<RecordingLauncher>,
+    RunningAgentResult<SharedRunningAgent>,
+) {
+    let launcher = Arc::new(RecordingLauncher::default());
+    let root = fork.to_path_buf();
+    let factory: ProviderFactory =
+        Arc::new(move |_ws: &Path| Ok(Arc::new(TempWorkspaceProvider::new(root.clone())) as _));
+    let machine = ProductionResumeMachinery::new(factory, launcher.clone());
+    let workspace = tmp.join("ws");
+    let metadata = SessionMetadata::new(session_id.to_string(), workspace.clone())
+        .with_agent_version("2.1.312");
+    let ctx = ResumeContext {
+        session_id: session_id.to_string(),
+        resume_generation: "resume-generation-1".to_string(),
+        agent_type: AgentType::ClaudeCode,
+        agent_name: Some("claude".to_string()),
+        workspace_path: workspace,
+        workspace_provider: None,
+        history: vec![SessionEvent::user_input(
+            "Read a.txt, then report.".into(),
+            "text",
+            None,
+            None,
+            1,
+        )],
+        observed_timeline: Some(ObservedEventTimeline::new(AgentType::ClaudeCode, metadata)),
+        queued_messages: vec!["Continue.".to_string()],
+    };
+    let resumed = machine.resume(ctx).await;
+    (launcher, resumed)
+}
+
+/// No session archive anywhere under `fork`.
+#[cfg(unix)]
+fn assert_no_session_archive(fork: &Path) {
+    let archives: Vec<_> = regular_files_under(fork)
+        .into_iter()
+        .filter(|file| file.to_string_lossy().ends_with("-resume-session.tar.gz"))
+        .collect();
+    assert!(archives.is_empty(), "no session archive: {archives:?}");
+}
+
+/// A resume reads nothing through a symbolic link in the fork's workspace.
+/// The resumed process starts from the native session file the forker wrote
+/// there, and nothing else in the workspace is read, copied or packed for it:
+/// a link in the agent's config directory (`.claude/planted`, to a file
+/// outside the workspace) stays the same link, no file in the workspace
+/// receives what it points to, and no session archive is written.
+// Mutation: in step 3, pack `executor.config_dir(home)` with
+// `tar::Builder::append_dir_all` (which follows links) into
+// `<workspace>/claude-resume-session.tar.gz` and unpack it back with
+// `tar::Archive::unpack`. `.claude/planted` then becomes a regular file
+// holding the outside text, and the first assertion fails.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_resume_reads_nothing_through_a_link_in_the_workspace() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let fork = tmp.path().join("fork");
+
+    // Made-up content in a directory apart from the workspace.
+    let elsewhere = tmp.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).expect("create the outside directory");
+    let outside_text = format!("not-in-the-workspace-{}", uuid::Uuid::new_v4());
+    let outside_file = elsewhere.join("made-up.txt");
+    std::fs::write(&outside_file, &outside_text).expect("write the outside file");
+
+    let claude = fork.join(".claude");
+    std::fs::create_dir_all(&claude).expect("create .claude");
+    std::os::unix::fs::symlink(&outside_file, claude.join("planted")).expect("make the link");
+
+    let (launcher, resumed) = resume_claude_into(tmp.path(), &fork, "sess-claude-link").await;
+
+    let planted = std::fs::symlink_metadata(claude.join("planted")).expect("planted is there");
+    assert!(
+        planted.file_type().is_symlink(),
+        ".claude/planted is still a symbolic link"
+    );
+    assert_eq!(
+        std::fs::read_link(claude.join("planted")).expect("read planted"),
+        outside_file
+    );
+    for file in regular_files_under(&fork) {
+        let bytes = std::fs::read(&file).expect("read a workspace file");
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains(&outside_text),
+            "{} holds the outside text",
+            file.display()
+        );
+    }
+    assert_no_session_archive(&fork);
+    assert_eq!(
+        std::fs::read_to_string(&outside_file).expect("read the outside file"),
+        outside_text
+    );
+    let handle = resumed.expect("the resume succeeds");
+    assert_eq!(launcher.launched.lock().unwrap().len(), 1);
+    handle.stop().await.expect("stop");
+}
+
+/// A person's own relative link in the workspace (`.claude/skills ->
+/// ../shared`, inside the repository) neither fails a resume nor changes:
+/// the fork already holds it, and the resume reads nothing through it.
+// Mutation: the same as for
+// `a_resume_reads_nothing_through_a_link_in_the_workspace`: the round trip
+// packs `skills/skill.md` through the link, and the resume fails or
+// `.claude/skills` is no longer the link.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_resume_keeps_a_persons_own_links_in_the_workspace() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let fork = tmp.path().join("fork");
+    let claude = fork.join(".claude");
+    std::fs::create_dir_all(&claude).expect("create .claude");
+    std::fs::create_dir_all(fork.join("shared")).expect("create shared");
+    std::fs::write(fork.join("shared").join("skill.md"), "made-up skill").expect("write skill");
+    std::os::unix::fs::symlink("../shared", claude.join("skills")).expect("link skills");
+
+    let (launcher, resumed) = resume_claude_into(tmp.path(), &fork, "sess-claude-own-link").await;
+
+    let handle = resumed.expect("the resume succeeds");
+    assert_eq!(launcher.launched.lock().unwrap().len(), 1);
+    assert!(
+        std::fs::symlink_metadata(claude.join("skills"))
+            .expect("skills is there")
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::read_link(claude.join("skills")).expect("read skills"),
+        PathBuf::from("../shared")
+    );
+    assert_eq!(
+        std::fs::read_to_string(fork.join("shared").join("skill.md")).expect("read skill"),
+        "made-up skill"
+    );
+    assert_no_session_archive(&fork);
     handle.stop().await.expect("stop");
 }
 
