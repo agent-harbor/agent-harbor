@@ -29,11 +29,9 @@
 //! is deliberate — every other hook's job is observation, this one's job is
 //! refusal.
 //!
-//! The timeout is `SO_RCVTIMEO`/`SO_SNDTIMEO`, so it bounds the round trip
-//! once connected. A listener that is up but never accepts, with a full
-//! backlog, blocks in `connect` instead; that is still not an allow — nothing
-//! execs — but it is a stall rather than a refusal, and belongs to the
-//! anti-halting monitor.
+//! The timeout bounds each step: the connection (a listener that is up but never
+//! accepts, with a full queue, makes `connect` wait on Linux), the request, and
+//! the two parts of the answer. Signals the program receives do not extend it.
 //!
 //! # What switches it on
 //!

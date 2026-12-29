@@ -2515,6 +2515,7 @@
     "poweroff",
     "poweron",
     "ppid",
+    "ppoll",
     "ppsecure",
     "practise",
     "prctl",

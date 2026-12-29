@@ -75,6 +75,9 @@ pub mod passthrough;
 /// Shared POSIX functionality
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod posix;
+/// Leaving a recorder alone that did not answer in time.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod recorder_pause;
 /// Lock-free, allocation-free state for the hooks that may run inside a
 /// signal handler (the wait family, `_exit`).
 #[cfg(any(target_os = "macos", target_os = "linux"))]

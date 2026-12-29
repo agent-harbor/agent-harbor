@@ -41,7 +41,7 @@
 #     header names the configuration it runs (`# facet-config:`) and that work
 #     tree (`# facet-worktree:`). Where several checkouts run H (a main
 #     checkout with linked worktrees, a linked worktree): Agent Harbor's
-#     pinned launcher (scripts/hooks/agent-harbor-prek-v1.sh, written by
+#     pinned launcher (scripts/hooks/agent-harbor-prek-v2.sh, written by
 #     scripts/hooks/pinned-launcher-lib.sh from the closure row for this
 #     host's system), the same bytes for every work tree. Written only when
 #     its bytes differ, through `H/<event>.d/.50-agent-harbor.tmp.<pid>`
@@ -62,9 +62,9 @@
 # for a hooks directory several checkouts run. Before writing it, outside H, in
 # Agent Harbor's state folder (${XDG_STATE_HOME:-~/.local/state}/agent-harbor):
 #
-#   * `hook-launchers/agent-harbor-prek-v1.closures`, the copy of the closure
+#   * `hook-launchers/agent-harbor-prek-v2.closures`, the copy of the closure
 #     rows it installs from: `# revision <commit>`, the commit at HEAD of this
-#     script's own checkout, then `hook-launchers/agent-harbor-prek-v1.closures`
+#     script's own checkout, then `hook-launchers/agent-harbor-prek-v2.closures`
 #     as committed there (never the working-tree file, never a checked tree's);
 #   * `gcroots/prek-<sha256 of the store path>`, an indirect GC root for the
 #     launcher's store path, made by `nix-store --realise <path> --add-root
@@ -923,7 +923,7 @@ ah_hooks_launcher_prepare() {
     ah_hooks_launcher_failed "the launcher cannot be written from the template $AH_LAUNCHER_TEMPLATE (above)"
     return 0
   fi
-  body_sha="$(ah_launcher_sha256 "$ah_launcher_body")" || die "cannot hash $ah_launcher_body"
+  body_sha="$(ah_launcher_row_sha256 "$ah_launcher_body" "$AH_LAUNCHER_TEMPLATE_NAME")" || die "cannot hash $ah_launcher_body"
   if [ "$body_sha" != "$sha" ]; then
     ah_hooks_launcher_failed "the closure row for $system names $path with sha256 $sha, which is not that of the launcher it names ($body_sha)"
     return 0
@@ -1015,11 +1015,10 @@ ah_hooks_launcher_apply() {
   fi
 }
 
-# Whether facet $1 is a pinned launcher written from Agent Harbor's template
-# (its third line, which no substitution changes).
+# Whether facet $1 is a pinned launcher written from one of Agent Harbor's
+# templates, the earlier one included.
 ah_hooks_is_own_launcher() {
-  [ -f "$1" ] && [ ! -L "$1" ] &&
-    [ "$(sed -n 3p "$1" 2>/dev/null)" = "# Agent Harbor's pinned launcher, template $AH_LAUNCHER_TEMPLATE_NAME" ]
+  [ -f "$1" ] && [ ! -L "$1" ] && ah_launcher_template_of "$1" >/dev/null
 }
 
 # --- The shared lock -------------------------------------------------------------
