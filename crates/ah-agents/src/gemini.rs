@@ -1459,7 +1459,7 @@ impl AgentExecutor for GeminiAgent {
         let config_dir = self.config_dir(home_dir);
         let archive_path = home_dir.join("gemini-session.tar.gz");
 
-        export_directory(&config_dir, &archive_path).await?;
+        export_directory(home_dir, &config_dir, &archive_path).await?;
 
         debug!("Gemini session exported to {:?}", archive_path);
         Ok(archive_path)
@@ -1472,7 +1472,7 @@ impl AgentExecutor for GeminiAgent {
         );
 
         let config_dir = self.config_dir(home_dir);
-        import_directory(session_archive, &config_dir).await?;
+        import_directory(session_archive, home_dir, &config_dir).await?;
 
         debug!("Gemini session imported successfully");
         Ok(())

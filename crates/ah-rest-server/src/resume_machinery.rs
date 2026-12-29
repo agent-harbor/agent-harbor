@@ -21,12 +21,13 @@
 //!    ([`AgentLaunchConfig::launch_prompt`]) — producing an
 //!    [`AgentLaunchConfig`] whose CLI args carry the per-agent resume
 //!    arguments (`claude --resume <id>`, `codex resume <uuid>`, …).
-//! 3. **[`AgentExecutor::import_session`]** — the durable agent state
-//!    (the regenerated native session file) is exported into a session archive
-//!    and imported back into the fork workspace, from where the launcher
-//!    carries it into the home the fresh process runs in
-//!    (`ah <agent> --resume-session-file`; `ah_agents::resumed_session`), so
-//!    it boots with the same native session the original had.
+//! 3. **The agent's adapter** — the session's agent must resolve to an
+//!    [`AgentExecutor`]; a named agent with none is refused. The resume copies
+//!    and packs nothing from the workspace: the resumed process starts from the native session file the
+//!    forker wrote into the fork workspace, which the launcher carries into the
+//!    home the fresh process runs in (`ah <agent> --resume-session-file`;
+//!    `ah_agents::resumed_session`), so it boots with the same native session
+//!    the original had.
 //! 4. **Launch + adopt** — a fresh [`RunningAgent`](ah_running_agent::RunningAgent)
 //!    is materialized from that launch config and adopted by the same
 //!    [`Session`](ah_running_agent::Session) id. Whether a turn is served by the
@@ -41,7 +42,7 @@
 //! spawns the agent binary via the executor and wraps it in a live-delivery
 //! bridge; tests supply a launcher that returns a
 //! [`crate::session_delivery::LiveAgentBridge`] over a recording controller.
-//! The forker / timeline-reconstruction / `import_session` / resume-flag
+//! The forker / timeline-reconstruction / adapter-check / resume-flag
 //! machinery is identical on both paths, so the tests genuinely exercise the
 //! production continuation recipe.
 
@@ -51,10 +52,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ah_agents::AgentExecutor;
-use ah_agents::session::export_directory;
 use ah_core::{
-    AgentLaunchConfig, AgentType, ForkedSession, ObservedEvent, ObservedEventKind,
-    ObservedEventTimeline, RestoreMethod, SessionForker, SessionMetadata, ToolResult,
+    AgentLaunchConfig, AgentType, ObservedEvent, ObservedEventKind, ObservedEventTimeline,
+    RestoreMethod, SessionForker, SessionMetadata, ToolResult,
 };
 use ah_fs_snapshots::resource_provider::zfs_identity::ZFS_BRANCH_MARKER;
 #[cfg(any(all(feature = "zfs", unix), test))]
@@ -84,10 +84,10 @@ pub struct ResumeContext {
     pub resume_generation: String,
     /// The session's agent type, resolved from its persisted agent software.
     pub agent_type: AgentType,
-    /// The agent name (`AgentExecutor::name`) used to resolve the executor for
-    /// `import_session`. `None` for an agent with no executor at all (e.g. a
-    /// pure test double), in which case the `import_session` step is skipped;
-    /// a name the executor factory does not resolve refuses the resume.
+    /// The agent name (`AgentExecutor::name`) the resume resolves to an
+    /// agent adapter. `None` for an agent with no executor at all (e.g. a
+    /// pure test double), in which case the adapter check is skipped; a name
+    /// the executor factory does not resolve refuses the resume.
     pub agent_name: Option<String>,
     /// Absolute path to the session's workspace (the filesystem the fork
     /// snapshot is branched from).
@@ -333,9 +333,9 @@ pub type KindProviderFactory = Arc<
         + Sync,
 >;
 
-/// Factory that resolves an [`AgentExecutor`] by name for the `import_session`
-/// step. Defaults to [`ah_agents::agent_by_name`] in production; tests inject a
-/// specific executor (or a no-op that skips the archive round-trip).
+/// Factory that resolves an [`AgentExecutor`] by name for the adapter check
+/// of a resume. Defaults to [`ah_agents::agent_by_name`] in production; tests
+/// inject a specific executor.
 pub type ExecutorFactory = Arc<dyn Fn(&str) -> Option<Box<dyn AgentExecutor>> + Send + Sync>;
 
 #[async_trait]
@@ -757,7 +757,7 @@ impl RunningAgent for ZfsOwnedRunningAgent {
 ///
 /// Owns a snapshot-provider factory, the per-agent session writers the forker
 /// needs (registered lazily per-resume), an [`AgentExecutor`] factory for the
-/// `import_session` step, and the pluggable [`ResumeLauncher`]. [`Self::resume`]
+/// adapter check, and the pluggable [`ResumeLauncher`]. [`Self::resume`]
 /// runs the full recipe and returns the adopted handle.
 pub struct ProductionResumeMachinery {
     provider_factory: ProviderFactory,
@@ -774,14 +774,13 @@ pub struct ProductionResumeMachinery {
         AgentType,
         Arc<dyn ah_core::session_writer::AgentSessionWriter>,
     )>,
-    /// Factory that resolves an [`AgentExecutor`] by name for `import_session`.
+    /// Factory that resolves an [`AgentExecutor`] by name for the adapter check.
     /// Defaults to [`ah_agents::agent_by_name`] in production; tests can inject
     /// a factory. A name it does not resolve refuses the resume.
     executor_for: ExecutorFactory,
-    /// Whether the `import_session` step runs. Always in production;
-    /// [`Self::without_import_session`] turns it off for tests that skip the
-    /// archive round-trip.
-    import_session: bool,
+    /// Whether the adapter check runs. Always in production;
+    /// [`Self::without_adapter_check`] turns it off for tests.
+    check_adapter: bool,
 }
 
 impl ProductionResumeMachinery {
@@ -799,14 +798,14 @@ impl ProductionResumeMachinery {
             zfs_store_override: None,
             extra_writers: Vec::new(),
             executor_for: Arc::new(ah_agents::agent_by_name),
-            import_session: true,
+            check_adapter: true,
         }
     }
 
     /// The default production machinery: auto-detect the snapshot provider for
     /// the session's workspace and materialize the resumed handle as a
     /// [`LiveAgentBridge`] over `controller` (the recorder-socket live-delivery
-    /// path). The forker / import_session / resume-flag recipe runs for real;
+    /// path). The forker / adapter-check / resume-flag recipe runs for real;
     /// only the process spawn is bridged.
     pub fn for_controller(
         controller: Arc<dyn crate::dependencies::TaskController>,
@@ -838,7 +837,7 @@ impl ProductionResumeMachinery {
         self
     }
 
-    /// Override the executor factory used for the `import_session` step. Tests
+    /// Override the executor factory used for the adapter check. Tests
     /// use this to inject a specific [`AgentExecutor`]; a name the factory
     /// does not resolve refuses the resume.
     pub fn with_executor_factory(mut self, factory: ExecutorFactory) -> Self {
@@ -846,11 +845,12 @@ impl ProductionResumeMachinery {
         self
     }
 
-    /// Skip the `import_session` step (the archive round-trip of the
-    /// regenerated native session). For tests whose agent adapter would reach
-    /// outside the test's directories; production always imports.
-    pub fn without_import_session(mut self) -> Self {
-        self.import_session = false;
+    /// Skip the adapter check: the session's agent name is not resolved to an
+    /// [`AgentExecutor`]. For tests whose agent has no adapter in the test
+    /// build; production always checks. The resumed process starts from the
+    /// native session file the forker wrote either way.
+    pub fn without_adapter_check(mut self) -> Self {
+        self.check_adapter = false;
         self
     }
 
@@ -1026,8 +1026,8 @@ impl ProductionResumeMachinery {
     ///
     /// Steps (see module docs): reconstruct the timeline → fork (snapshot
     /// restore + native session-file regeneration + queued-message injection +
-    /// per-agent resume flags) → `import_session` the regenerated native
-    /// session into the fork workspace → launch + adopt under the same session id.
+    /// per-agent resume flags) → check the session's agent has an adapter →
+    /// launch + adopt under the same session id.
     pub async fn resume(&self, ctx: ResumeContext) -> RunningAgentResult<SharedRunningAgent> {
         Ok(self.resume_with_restore(ctx).await?.handle)
     }
@@ -1052,7 +1052,7 @@ impl ProductionResumeMachinery {
     }
 
     /// Resume under a caller-held reservation. Keeping the guard in this frame
-    /// covers reconstruction, allocation, import, and process handoff.
+    /// covers reconstruction, allocation, the adapter check, and process handoff.
     pub async fn resume_reserved(
         &self,
         ctx: ResumeContext,
@@ -1176,29 +1176,23 @@ impl ProductionResumeMachinery {
         // the two (`ah_agents::resumed_session::recover_lost_claude_session`).
         forked.launch_config.recover_from_cwd = Some(ctx.workspace_path.clone());
 
-        // 3. AgentExecutor::import_session — export the regenerated native
-        //    session file into a session archive and import it into the fork
-        //    workspace, whence the launcher carries it into the agent's own
-        //    home, so the fresh process boots with the original's native
-        //    session. This genuinely exercises the per-agent
-        //    import_session path (archive round-trip; no agent binary required).
-        //    A named agent with no adapter is refused, never skipped: the
-        //    process would boot without the session it is meant to continue
-        //    (M2 P9b). Only an agent with a session writer gets this far (the
-        //    fork above refuses any other), and each production writer's
-        //    agent resolves in `ah_agents::agent_by_name` under that crate's
-        //    default features, so a miss is a build without the agent's
-        //    feature or a name that drifted from that map.
-        if let Some(name) = ctx.agent_name.as_deref().filter(|_| self.import_session) {
-            let Some(executor) = (self.executor_for)(name) else {
+        // 3. The session's agent must have an adapter. The resumed process
+        //    starts from the native session file the forker wrote into the
+        //    fork workspace (`forked.launch_config.session_file_path`), which
+        //    the launcher carries into the agent's own home; the resume
+        //    itself copies and packs nothing from the workspace. A named
+        //    agent with no adapter is refused, never skipped: the process
+        //    would boot without the session it is meant to continue. Only
+        //    an agent with a session writer gets this far (the fork above
+        //    refuses any other), and each production writer's agent resolves
+        //    in `ah_agents::agent_by_name` under that crate's default
+        //    features, so a miss is a build without the agent's feature or a
+        //    name that drifted from that map.
+        if let Some(name) = ctx.agent_name.as_deref().filter(|_| self.check_adapter) {
+            if (self.executor_for)(name).is_none() {
                 return Err(RunningAgentError::Transport(format!(
                     "no agent adapter is named {name:?}, so the regenerated native session \
-                     cannot be imported; durable workspace retained for exact retry"
-                )));
-            };
-            if let Err(error) = import_native_session(executor.as_ref(), &forked).await {
-                return Err(RunningAgentError::Transport(format!(
-                    "{error}; durable workspace retained for exact retry"
+                     cannot be resumed; durable workspace retained for exact retry"
                 )));
             }
         }
@@ -1265,33 +1259,6 @@ fn acp_loadable_session(history: &[RestSessionEvent]) -> Option<String> {
         }
         _ => None,
     })
-}
-
-/// Export the fork's regenerated native session file into a session archive and
-/// import it into the fork workspace via [`AgentExecutor::import_session`].
-async fn import_native_session(
-    executor: &dyn AgentExecutor,
-    forked: &ForkedSession,
-) -> RunningAgentResult<()> {
-    let home = &forked.workspace.exec_path;
-    // The forker already wrote the regenerated native session file under the
-    // workspace; export the whole config dir into an archive so we can drive it
-    // through the real import_session round-trip.
-    let config_dir = executor.config_dir(home);
-    if !config_dir.exists() {
-        // Nothing to round-trip (the writer stored under a different layout);
-        // the regenerated file is already in place, so import is a no-op.
-        return Ok(());
-    }
-    let archive = home.join(format!("{}-resume-session.tar.gz", executor.name()));
-    export_directory(&config_dir, &archive)
-        .await
-        .map_err(|e| RunningAgentError::Transport(format!("session export failed: {e}")))?;
-    executor
-        .import_session(&archive, home)
-        .await
-        .map_err(|e| RunningAgentError::Transport(format!("import_session failed: {e}")))?;
-    Ok(())
 }
 
 /// Reconstruct an [`ObservedEventTimeline`] from the session's durable state.
