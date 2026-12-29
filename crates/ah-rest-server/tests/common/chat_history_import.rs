@@ -165,8 +165,10 @@ pub const BODY_LIMIT: u64 = 80 * 1024 * 1024;
 pub const AHH_MEDIA_TYPE: &str = "application/vnd.agent-harbor.ahh";
 
 /// The SQLite hub's history master key: a fixed test key (module docs).
+/// Public for the suites that read a hub's history through its store
+/// (`crates/ah-cli/tests/common/chat_history_hub_sync.rs`).
 #[derive(Debug)]
-struct FixedKeys;
+pub struct FixedKeys;
 
 impl ChatHistoryKeySource for FixedKeys {
     fn load_master_key(&self) -> ChatHistoryResult<SymmetricKey> {

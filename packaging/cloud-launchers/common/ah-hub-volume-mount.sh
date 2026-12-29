@@ -100,8 +100,7 @@ has_signature() {
 # The copy is read through a
 # non-recursive bind mount of / (which shows the root file system without the
 # volume on top), never from $MOUNTPOINT before the mount and never through a
-# second mount of the device: either could race whoever else mounts the volume
-# (issues/2026-11-24-ah-hub-volume-mount-races-the-cloud-init-write-of-bootstrap-json.org).
+# second mount of the device: either could race whoever else mounts the volume.
 # The bind mount is a global so that the EXIT trap still names it when a
 # failure ends the script inside the function.
 view=""

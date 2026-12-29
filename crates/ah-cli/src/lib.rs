@@ -59,6 +59,7 @@ pub(crate) mod chat_attach;
 pub mod chat_history_bundle_cmd;
 pub mod chat_history_cmd;
 pub mod chat_history_hub_credentials;
+pub mod chat_history_hub_sync;
 pub mod chat_history_staleness;
 pub(crate) mod chat_history_status;
 pub(crate) mod chat_history_sync;

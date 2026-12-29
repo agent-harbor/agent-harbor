@@ -110,6 +110,35 @@ impl HistoryBackend {
             )),
         }
     }
+
+    /// The chats `ah chat-history sync` selects under `filter`, in id order,
+    /// each with its local write time (HSS6;
+    /// `crate::chat_history::hub_acks`): read from the records' own
+    /// `chat_sessions` table, `daemon.sqlite`'s for the SDS8 store and
+    /// `history.sqlite`'s for the SDS3 store, which keep the same columns.
+    ///
+    /// # Errors
+    ///
+    /// [`BundleError::Store`] when the table cannot be read, and for the
+    /// PostgreSQL content store: a hub sends no chats to another hub.
+    pub async fn hub_sync_candidates(
+        &self,
+        filter: &crate::chat_history::BundleExportFilter,
+    ) -> Result<Vec<crate::chat_history::HubSyncCandidate>, crate::chat_history::BundleError> {
+        let pool = match self {
+            Self::Sealed(store) => store.pool(),
+            Self::Paged(store) => store.pool(),
+            Self::Content(_) => {
+                return Err(ChatHistoryError::InvalidArgument(
+                    "`ah chat-history sync` sends a device's chats; a PostgreSQL history is a \
+                     hub's"
+                        .to_string(),
+                )
+                .into());
+            }
+        };
+        crate::chat_history::hub_acks::hub_sync_candidates_in(pool, filter).await
+    }
 }
 
 /// The SQLite file `pool` is on, or `None` for PostgreSQL or an in-memory

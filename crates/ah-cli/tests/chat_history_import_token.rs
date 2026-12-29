@@ -44,8 +44,8 @@
 //! bundle are the production code; the chats in the bundle are invented. The
 //! bundle is built with the real `BundleBuilder` and signed by the hub's own
 //! vault (the device and the hub are devices of one vault, HSS-AREQ10),
-//! because `ah chat-history sync`, which seals and sends them, is a later
-//! step of HSS6. The expired token is produced by rotating the hub's session
+//! because `ah chat-history sync`, which seals and sends them, has tests of
+//! its own (`chat_history_hub_sync`). The expired token is produced by rotating the hub's session
 //! secret (`AH_JWT_SECRET`) across a restart, which invalidates every token
 //! it issued exactly as expiry does, instead of waiting out the token's hour.
 //!

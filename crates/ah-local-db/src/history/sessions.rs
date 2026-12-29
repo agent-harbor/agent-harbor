@@ -436,6 +436,28 @@ impl<'a> ChatSyncState<'a> {
         Self(SyncStateOf::Signed(SignedSyncState::new(db, scope)))
     }
 
+    /// The hub acknowledgements of `ah chat-history sync` (HSS6;
+    /// `crate::chat_history::hub_acks`), kept beside the sync state in a
+    /// device's `daemon.sqlite`.
+    ///
+    /// # Errors
+    ///
+    /// [`ChatHistoryError::InvalidArgument`] for the sync state of a
+    /// PostgreSQL database: a hub sends no chats to another hub, so it keeps
+    /// no acknowledgements.
+    pub fn hub_acks(&self) -> ChatHistoryResult<chat_history::HubAcks<'a>> {
+        match self.0 {
+            SyncStateOf::Sealed(store) => {
+                Ok(chat_history::HubAcks::new(store.pool(), store.scope()))
+            }
+            SyncStateOf::Signed(_) => Err(ChatHistoryError::InvalidArgument(
+                "the hub acknowledgements of `ah chat-history sync` are kept in a device's \
+                 daemon.sqlite; a PostgreSQL history keeps none"
+                    .to_string(),
+            )),
+        }
+    }
+
     /// The tenant and member the sync state's statements name (FSA12).
     pub fn scope(&self) -> &HistoryScope {
         match self.0 {

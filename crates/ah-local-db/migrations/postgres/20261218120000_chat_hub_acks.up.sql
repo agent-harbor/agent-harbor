@@ -1,0 +1,23 @@
+-- Copyright 2026 Schelling Point Labs Inc
+-- SPDX-License-Identifier: AGPL-3.0-only
+--
+-- The PostgreSQL twin of the SQLite migration of the same version, which
+-- adds `chat_hub_acks`, what `ah chat-history sync` has sent to each hub
+-- (specs/Hub-Synced-Session-Search.md § "`ah chat-history sync`").
+--
+-- Why it is comment-only: chat_hub_acks is a device-side daemon.sqlite table,
+-- never created in a hub or PostgreSQL store, and a PostgreSQL table would
+-- enter the hosted grant and row-security lists for nothing.
+--
+-- It intentionally changes nothing: the table is a device's, and a PostgreSQL
+-- history is a hub's, which sends no chats to another hub
+-- (`ChatSyncState::hub_acks` refuses it). It exists only because both
+-- backends move together (docs/Database-Migrations.md rule 4; the hook's
+-- pairing check). Like the device-only tables of the genesis
+-- (`vm_provisioning_attempts`, `branch_catalog`, ...), it has no PostgreSQL
+-- relation, so no hosted grant or row-security policy covers it.
+--
+-- The file holds no statement, not even `SELECT 1`: the promotion gate's
+-- statement allow-list (Database-Promotion-Gates.md § The range check)
+-- refuses a bare `SELECT`, and PostgreSQL runs an empty query string as a
+-- no-op.

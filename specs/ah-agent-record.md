@@ -1784,7 +1784,10 @@ When `ah agent fs snapshot` creates a filesystem snapshot during a recorded sess
    recorder that cannot decode `SnapshotTaken` is sent the older `Snapshot`
 4. Returns the snapshot information
 
-The recorder, on the notification:
+When it was asked for a snapshot and could not take one, it sends `SnapshotFailed` with the reason
+instead of step 3, before it exits. Its exit status does not depend on whether the recorder answers.
+
+The recorder, on the notification of a snapshot that was taken:
 
 1. Records the current PTY byte offset
 2. Writes a `REC_SNAPSHOT` record with the snapshot's label to the `.ahr` file
@@ -1821,6 +1824,25 @@ exists with no `REC_SNAPSHOT` record, so no moment of the recording resolves to 
   The recorder appends a `SessionDeepResearchCompleted` session event under its
   own session id to the `.ahr` file and forwards it to the daemon, then answers
   success; a recording without a session id answers an error.
+
+- `SnapshotFailed` (appended after every earlier request, so their union
+  selectors are unchanged) - a snapshot the session asked for was not taken
+  - `reason`: string - why, as the snapshot command reports it
+
+  The recorder records it as a warning in the session's log, in the `.ahr` file
+  and at the daemon. The agent can reach this socket, so the recorder does not
+  trust the text: whoever sent it, it becomes one line without control or
+  invisible characters, of at most 1024 bytes. The operation id in a retained
+  snapshot's name (`retained-snapshot-<id>`) is not kept: it becomes `*`. The
+  hook runs after every tool call, so a reason already recorded is not recorded
+  again, and one recording holds at most eight of them. Either way the recorder
+  answers success. A failure after the snapshot was allocated is reported too,
+  so a snapshot may exist that the session cannot use.
+
+  A recorder that predates the request cannot decode it. It logs the error,
+  closes that connection without an answer and goes on recording; the sender
+  drops the report and does not fall back to `Snapshot`, which would record a
+  snapshot that does not exist.
 
 **Response**
 

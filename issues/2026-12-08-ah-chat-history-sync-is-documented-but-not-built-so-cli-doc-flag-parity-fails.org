@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-12-08
+  :resolved: 2026-12-27
   :observed_in: agent-harbor @ 43054234ce1 (origin/agents)
   :area: crates/ah-cli/tests/cli_doc_flag_parity.rs, specs/CLI/chat-history.md
   :found_by: SAC-M12 implementation round (Shared Agent Configuration), xps-nixos
@@ -45,3 +46,9 @@
 
   The SAC-M12 round touches neither the HSS specs nor =ah chat-history=; the
   owner of HSS6 adds the row (or the command).
+
+* Resolution
+
+  =ah chat-history sync= is built (HSS6), so the binary accepts the command
+  the spec documents, and =cli_doc_flag_parity= no longer names it and needs
+  no row for it.

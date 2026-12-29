@@ -242,11 +242,7 @@ fn main() -> Result<()> {
         let filesystem = AgentHarborFsFuse::new(config.clone())?;
         let notifier_reg = filesystem.notifier_registration();
 
-        let mut mount_options = vec![
-            fuser::MountOption::FSName("agentharborfs".to_string()),
-            fuser::MountOption::Subtype("agentharborfs".to_string()),
-            fuser::MountOption::Suid,
-        ];
+        let mut mount_options = agentharborfs_fuse_host::mount_options::base_mount_options();
 
         let use_default_permissions =
             config.security.root_bypass_permissions || !config.security.enforce_posix_permissions;
@@ -318,6 +314,21 @@ mod tests {
 
     /// Verifies that load_config returns a valid default FsConfig when no
     /// configuration file path is provided.
+    /// The mount starts from the shared list, and nothing here names an option
+    /// that lifts `nosuid` or `nodev`.
+    #[test]
+    fn the_mount_starts_from_the_shared_options() {
+        let source = include_str!("main.rs");
+        assert!(source.contains(concat!("base_mount_", "options();")));
+        for lifted in [
+            concat!("MountOption::", "Suid"),
+            concat!("MountOption::", "Dev,"),
+            concat!("MountOption::", "Dev)"),
+        ] {
+            assert!(!source.contains(lifted), "{lifted}");
+        }
+    }
+
     #[test]
     fn test_config_loading_default() {
         let config = load_config_from_path(None).unwrap();

@@ -268,11 +268,7 @@ fn main() -> Result<()> {
             .map_err(|e| anyhow!("failed to initialize AgentHarborFS filesystem: {e}"))?;
         let notifier_reg = filesystem.notifier_registration();
 
-        let mut mount_options = vec![
-            fuser::MountOption::FSName("agentharborfs".to_string()),
-            fuser::MountOption::Subtype("agentharborfs".to_string()),
-            fuser::MountOption::Suid,
-        ];
+        let mut mount_options = agentharborfs_fuse_host::mount_options::base_mount_options();
 
         let use_default_permissions =
             config.security.root_bypass_permissions || !config.security.enforce_posix_permissions;

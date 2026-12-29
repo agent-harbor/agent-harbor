@@ -48,6 +48,9 @@ use crate::cloud_coding::{self, ChatService};
     # Seal this device's chat history for another device of the same vault
     ah chat-history export --to-device workstation --output history.ahh
 
+    # Send this device's chats to its hub's index (only what the hub lacks)
+    ah chat-history sync --server my-hub
+
     # Verify a bundle on the receiving device, then import it
     ah chat-history import history.ahh --dry-run
     ah chat-history import history.ahh
@@ -78,6 +81,10 @@ pub enum ChatHistoryCommands {
     Export(crate::chat_history_bundle_cmd::ChatHistoryExportArgs),
     /// Verify an `AHH1` bundle of this vault and import its sessions.
     Import(crate::chat_history_bundle_cmd::ChatHistoryImportArgs),
+    /// Send this device's chats to its hub's index, as sealed `AHH1`
+    /// bundles; only chats the hub has not acknowledged since their last
+    /// local write.
+    Sync(crate::chat_history_hub_sync::ChatHistorySyncArgs),
     /// Set, remove or inspect the history passphrase the daemon accepts as a
     /// step-up.
     Passphrase(crate::data_access_cmd::PassphraseArgs),
@@ -820,6 +827,23 @@ impl ChatHistoryArgs {
                     args.json = true;
                 }
                 crate::chat_history_bundle_cmd::execute_import(args, config).await
+            }
+            ChatHistoryCommands::Sync(mut args) => {
+                if global_json {
+                    args.json = true;
+                }
+                // Like export, the sync reads the whole store, and an agent
+                // session must not write into the owner's history on the hub
+                // (`specs/Hub-Synced-Session-Search.md` § "The ingestion
+                // route", "The credential").
+                if crate::history_cmd::client::session_credentials_from_env()?.is_some() {
+                    anyhow::bail!(
+                        "`ah chat-history sync` reads the whole store and is not available \
+                         inside an agent session"
+                    );
+                }
+                direct_read("sync")?;
+                crate::chat_history_hub_sync::execute_sync(args, config).await
             }
             ChatHistoryCommands::Passphrase(args) => args.run(global_json).await,
         }
@@ -1848,13 +1872,21 @@ pub(crate) async fn open_session_store() -> Result<Box<dyn ChatSessionStore>> {
 /// report it in their own words.
 pub(crate) async fn open_session_store_raw()
 -> ah_local_db::chat_history::ChatHistoryResult<Box<dyn ChatSessionStore>> {
+    Ok(open_history_backend_raw().await?.into_sessions())
+}
+
+/// The store [`open_session_store_raw`] returns the seam of, whole:
+/// `ah chat-history sync` also reads the records' write times
+/// (`HistoryBackend::hub_sync_candidates`).
+pub(crate) async fn open_history_backend_raw()
+-> ah_local_db::chat_history::ChatHistoryResult<ah_local_db::history::HistoryBackend> {
     // Opening `history.sqlite` makes this process the history-key holder
     // (SDS2 isolation), so from here on a foreign database is parsed only in
     // a helper process, as in the daemon (SDS3, "Foreign opens leave the
     // daemon").
     crate::daemon::runtime::install_foreign_database_helpers();
     let store = EncryptedChatHistoryStore::open_default_daemon(history_key_source()).await?;
-    Ok(ah_local_db::history::open_history_backend(store).await?.into_sessions())
+    ah_local_db::history::open_history_backend(store).await
 }
 
 #[derive(Serialize)]
