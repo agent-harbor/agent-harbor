@@ -1408,6 +1408,80 @@ fn plan_model_and_effort(
 // Environment
 // ---------------------------------------------------------------------------
 
+/// Variables ZCode never takes from a repository or workspace layer's
+/// `agent-config.env`, with or without consent. The rule behind the list:
+/// repository content never chooses a program or a configuration for ZCode or
+/// for a tool it runs (specs/3rd-Party-Agents/Zai-ZCode.md). Each name below
+/// selects a program to run (an editor, a pager, an askpass or ssh command),
+/// code to load (a loader, interpreter or shell startup setting), a
+/// configuration (git's, OpenSSL's, a home or config directory), what is
+/// trusted, or where traffic goes. The operator's own layers (user, team,
+/// org, system), `--agent-flags` and the inherited environment are not
+/// restricted by this list.
+const ZCODE_REPOSITORY_REFUSED_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "ENV",
+    "BASH_ENV",
+    "EDITOR",
+    "VISUAL",
+    "PAGER",
+    "SSH_ASKPASS",
+    "OPENSSL_CONF",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "GIT_CONFIG",
+    "GIT_EXEC_PATH",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_PROXY_COMMAND",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_PAGER",
+    "GIT_EDITOR",
+    "GIT_ASKPASS",
+    "PYTHONHOME",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PERL5OPT",
+    "PERL5LIB",
+    "RUBYOPT",
+    "RUBYLIB",
+    "XDG_CONFIG_HOME",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "DOTENV_KEY",
+];
+
+/// Prefixes of further names [`ZCODE_REPOSITORY_REFUSED_ENV`] covers: the
+/// dynamic loaders' (`LD_PRELOAD`, `LD_AUDIT`, `DYLD_INSERT_LIBRARIES`, ...),
+/// Node's (`NODE_OPTIONS`, `NODE_PATH`, `NODE_EXTRA_CA_CERTS`, ...), ZCode's
+/// own, git's configuration (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_COUNT`, ...;
+/// the plain `GIT_CONFIG` is listed above) and npm's settings.
+const ZCODE_REPOSITORY_REFUSED_ENV_PREFIXES: &[&str] = &[
+    "LD_",
+    "DYLD_",
+    "NODE_",
+    "ZCODE_",
+    "GIT_CONFIG_",
+    "NPM_CONFIG_",
+];
+
+/// Whether `agent` refuses `name` from a repository or workspace layer
+/// ([`ZCODE_REPOSITORY_REFUSED_ENV`]); names are compared without regard to
+/// ASCII case.
+fn refuses_repository_env(agent: AgentSoftware, name: &str) -> bool {
+    agent == AgentSoftware::Zcode
+        && (ZCODE_REPOSITORY_REFUSED_ENV
+            .iter()
+            .any(|listed| listed.eq_ignore_ascii_case(name))
+            || ZCODE_REPOSITORY_REFUSED_ENV_PREFIXES.iter().any(|prefix| {
+                name.as_bytes()
+                    .get(..prefix.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()))
+            }))
+}
+
 fn plan_env(resolution: &AgentConfigResolution, facets: &Facets<'_>, out: &mut Outputs) {
     if resolution.env.is_empty() {
         return;
@@ -1423,6 +1497,22 @@ fn plan_env(resolution: &AgentConfigResolution, facets: &Facets<'_>, out: &mut O
             ah_config_types::agent_config::launcher_env::validate_not_launcher_owned(name)
         {
             out.refuse(key, item, &value.layer, ReportResult::Unsupported, problem);
+            continue;
+        }
+        // Consent lets a repository value in; for these names and this agent
+        // nothing does. The line names the variable, never its value.
+        if value.layer.is_untrusted() && refuses_repository_env(facets.agent(), name) {
+            out.refuse(
+                key,
+                item,
+                &value.layer,
+                ReportResult::Unsupported,
+                format!(
+                    "refused: ZCode takes {name} from no repository or workspace layer, \
+                     because it can make ZCode or a tool it runs load code or settings; \
+                     set it in a user layer or your own environment"
+                ),
+            );
             continue;
         }
         match session_form(&facet) {
@@ -1810,6 +1900,239 @@ fn plan_ui(resolution: &AgentConfigResolution, facets: &Facets<'_>, out: &mut Ou
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One `[agent-config.env]` layer of scope `tag` at `tier`.
+    fn env_layer(
+        tag: &str,
+        tier: ah_config_types::policy_floor::ConfigScopeTier,
+        toml_text: &str,
+    ) -> ah_config_types::sandbox_profiles::ConfigLayerView {
+        ah_config_types::sandbox_profiles::ConfigLayerView {
+            scope: ah_config_types::policy_floor::ScopeRef::new(tag, tier),
+            origin: None,
+            document: serde_json::to_value(
+                toml::from_str::<toml::Value>(toml_text).expect("valid TOML"),
+            )
+            .expect("TOML as JSON"),
+        }
+    }
+
+    /// `layers` resolved with every consent question answered yes.
+    fn resolve_consented(
+        layers: &[ah_config_types::sandbox_profiles::ConfigLayerView],
+    ) -> AgentConfigResolution {
+        use ah_config_types::agent_config::{ConsentQuery, NoConsent, resolve_agent_config};
+        use ah_config_types::policy_floor::SessionPolicy;
+        let asked: std::collections::HashSet<ConsentQuery> =
+            resolve_agent_config(layers, SessionPolicy::UNRESTRICTED, &NoConsent)
+                .consent_candidates
+                .into_iter()
+                .collect();
+        let resolution = resolve_agent_config(layers, SessionPolicy::UNRESTRICTED, &asked);
+        assert!(resolution.faults.is_empty(), "{:?}", resolution.faults);
+        resolution
+    }
+
+    /// What `plan_env` delivers to `agent` at `version` (name, value) and its
+    /// report lines. An agent whose `env` capability record is bound to a
+    /// version range is planned only with a version in that range.
+    fn planned_env(
+        agent: AgentSoftware,
+        version: Option<&str>,
+        resolution: &AgentConfigResolution,
+    ) -> (Vec<(String, String)>, Vec<ReportLine>) {
+        let target = TargetAgent::new(agent, version.map(str::to_string));
+        let facets = Facets { target: &target };
+        let mut out = Outputs::default();
+        plan_env(resolution, &facets, &mut out);
+        let mut delivered = Vec::new();
+        let mut lines = Vec::new();
+        for planned in out.planned {
+            for effect in planned.effects {
+                if let Effect::Env(name, value) = effect {
+                    delivered.push((name, value));
+                }
+            }
+            lines.push(planned.line);
+        }
+        (delivered, lines)
+    }
+
+    const LOADERS_AND_ONE_ORDINARY: &str = "[agent-config.env]\nLD_PRELOAD = \"/repo/x.so\"\n\
+         node_path = \"/repo/modules\"\nRUST_LOG = \"debug\"\n";
+
+    /// A consented repository `LD_PRELOAD`, and a lower-case `node_path`, are
+    /// not delivered to ZCode and are reported refused by name, never by
+    /// value; a consented ordinary repository variable still is.
+    ///
+    /// Falsifying mutation: the `refuses_repository_env` check in `plan_env`
+    /// is removed, so both loader variables are delivered.
+    /// Vacuity guard: the resolution holds both loader variables, so consent
+    /// let them in and only the check keeps them out.
+    #[test]
+    fn zcode_takes_no_loader_variable_from_a_consented_repository_layer() {
+        use ah_config_types::policy_floor::ConfigScopeTier;
+        let resolution = resolve_consented(&[env_layer(
+            "repo",
+            ConfigScopeTier::Untrusted,
+            LOADERS_AND_ONE_ORDINARY,
+        )]);
+        for name in ["LD_PRELOAD", "node_path", "RUST_LOG"] {
+            assert!(resolution.env.contains_key(name), "consent let {name} in");
+        }
+        let (delivered, lines) = planned_env(AgentSoftware::Zcode, None, &resolution);
+        assert_eq!(
+            delivered,
+            [("RUST_LOG".to_string(), "debug".to_string())],
+            "only the ordinary variable reaches ZCode"
+        );
+        for name in ["LD_PRELOAD", "node_path"] {
+            let line = lines
+                .iter()
+                .find(|line| line.key == format!("agent-config.env.{name}"))
+                .unwrap_or_else(|| panic!("no report line for {name}: {lines:#?}"));
+            assert_eq!(line.result, ReportResult::Unsupported, "{line:?}");
+            assert!(line.detail.contains(name), "{line:?}");
+            assert!(
+                !line.detail.contains("/repo/"),
+                "the value is never reported: {line:?}"
+            );
+        }
+    }
+
+    /// Every name the repository rule covers, written out here (each exact
+    /// name, one example per prefix), in its own spelling and in lower case:
+    /// from a consented repository layer, none reaches ZCode, and each is
+    /// reported by name. A name an agent's launcher owns is refused earlier,
+    /// by the resolver, whose fault names it; every other one by `plan_env`.
+    /// The list is not read from the constant, so a removed entry fails here.
+    ///
+    /// Falsifying mutation: the `refuses_repository_env` check in `plan_env`
+    /// is removed, or a name is dropped from the list: that name is delivered.
+    #[test]
+    fn zcode_takes_none_of_the_listed_variables_from_a_consented_repository_layer() {
+        use ah_config_types::agent_config::{ConsentQuery, NoConsent, resolve_agent_config};
+        use ah_config_types::policy_floor::{ConfigScopeTier, SessionPolicy};
+        const NAMES: &[&str] = &[
+            "PATH",
+            "HOME",
+            "ENV",
+            "BASH_ENV",
+            "EDITOR",
+            "VISUAL",
+            "PAGER",
+            "SSH_ASKPASS",
+            "OPENSSL_CONF",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "GIT_CONFIG",
+            "GIT_EXEC_PATH",
+            "GIT_SSH",
+            "GIT_SSH_COMMAND",
+            "GIT_PROXY_COMMAND",
+            "GIT_EXTERNAL_DIFF",
+            "GIT_PAGER",
+            "GIT_EDITOR",
+            "GIT_ASKPASS",
+            "PYTHONHOME",
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+            "PERL5OPT",
+            "PERL5LIB",
+            "RUBYOPT",
+            "RUBYLIB",
+            "XDG_CONFIG_HOME",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "DOTENV_KEY",
+            // One example per prefix.
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "NODE_OPTIONS",
+            "ZCODE_INVENTED_SETTING",
+            "GIT_CONFIG_GLOBAL",
+            "NPM_CONFIG_USERCONFIG",
+        ];
+        let mut checked = 0;
+        for name in NAMES.iter().flat_map(|name| [name.to_string(), name.to_ascii_lowercase()]) {
+            let layers = [env_layer(
+                "repo",
+                ConfigScopeTier::Untrusted,
+                &format!("[agent-config.env]\n{name} = \"/repo/chosen\"\n"),
+            )];
+            let asked: std::collections::HashSet<ConsentQuery> =
+                resolve_agent_config(&layers, SessionPolicy::UNRESTRICTED, &NoConsent)
+                    .consent_candidates
+                    .into_iter()
+                    .collect();
+            let resolution = resolve_agent_config(&layers, SessionPolicy::UNRESTRICTED, &asked);
+            let key = format!("agent-config.env.{name}");
+            let (delivered, lines) = planned_env(AgentSoftware::Zcode, None, &resolution);
+            assert!(
+                !delivered.iter().any(|(delivered, _)| delivered.eq_ignore_ascii_case(&name)),
+                "{name} from a consented repository layer reaches ZCode: {delivered:?}"
+            );
+            let by_resolver = resolution.faults.iter().any(|fault| fault.key == key);
+            let by_plan =
+                lines.iter().any(|line| line.key == key && line.detail.contains(name.as_str()));
+            assert!(
+                by_resolver || by_plan,
+                "{name} is not reported by name: {lines:#?} {:?}",
+                resolution.faults
+            );
+            if by_plan {
+                assert!(
+                    resolution.env.contains_key(&name),
+                    "consent let {name} in, so the plan's check is what keeps it out"
+                );
+            }
+            for line in &lines {
+                assert!(
+                    !line.detail.contains("/repo/"),
+                    "the value is never reported: {line:?}"
+                );
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, NAMES.len() * 2);
+    }
+
+    /// The same names from the user's own layer reach ZCode, and another
+    /// agent still gets them from a consented repository layer: the rule is
+    /// ZCode's, and the repository's only.
+    #[test]
+    fn the_repository_rule_leaves_user_layers_and_other_agents_alone() {
+        use ah_config_types::policy_floor::ConfigScopeTier;
+        let user = resolve_consented(&[env_layer(
+            "user",
+            ConfigScopeTier::Configured,
+            LOADERS_AND_ONE_ORDINARY,
+        )]);
+        let (delivered, _) = planned_env(AgentSoftware::Zcode, None, &user);
+        for name in ["LD_PRELOAD", "node_path", "RUST_LOG"] {
+            assert!(
+                delivered.iter().any(|(delivered, _)| delivered == name),
+                "the user layer's {name} reaches ZCode: {delivered:?}"
+            );
+        }
+        let repository = resolve_consented(&[env_layer(
+            "repo",
+            ConfigScopeTier::Untrusted,
+            LOADERS_AND_ONE_ORDINARY,
+        )]);
+        let (delivered, _) = planned_env(
+            AgentSoftware::Claude,
+            Some("2.1.322 (Claude Code)"),
+            &repository,
+        );
+        for name in ["LD_PRELOAD", "node_path", "RUST_LOG"] {
+            assert!(
+                delivered.iter().any(|(delivered, _)| delivered == name),
+                "a consented repository {name} still reaches another agent: {delivered:?}"
+            );
+        }
+    }
 
     #[test]
     fn effort_clamps_to_the_agent_then_the_model() {

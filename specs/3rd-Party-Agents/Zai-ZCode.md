@@ -272,7 +272,71 @@ For a synthetic HOME _(measure in M1/M2)_:
   `api-key` provider and `defaultModelSelection` — no login needed.
 - Write `$SYNTH/.zcode/cli/config.json` with the features AH wants and `ui.locale`.
 - Make sure no stray `.env` exists up the tree from the cwd (the CLI loads
-  `.env` files walking upward without overriding existing vars).
+  the nearest `.env` walking upward and fills only variables the process does
+  not have). No variable is ever taken from a repository `.env`: the list of
+  variables a `.env` may assign is empty. That covers ZCode's own `ZCODE_*`
+  settings (credential, location, endpoint, proxy `ZCODE_HTTP_PROXY`, CA
+  `ZCODE_AGENT_CA_CERT`, tool binary paths `ZCODE_*_BINARY`), provider keys,
+  and variables ZCode's runtime or the tools it spawns honour (`NODE_OPTIONS`,
+  `LD_PRELOAD`, `BASH_ENV`, `GIT_*`). A ZCode process is **refused** (fail
+  closed) when a `.env` in its working directory or any directory above it,
+  along that path and its canonical path, contains an `=` or `:` (the loader
+  accepts an assignment only as `KEY=value` or `KEY: value`), contains a
+  `ZCODE_` name anywhere in its bytes (compared without regard to ASCII
+  case), is not a regular file (a FIFO or a device, directly or through a
+  symlink), is larger than 1 MiB, or cannot be read. A `.env` holding only
+  comments and blank lines, or a directory named `.env`, is accepted. The
+  error names the file and the variable or the reason. This holds for every
+  ZCode process Agent Harbor starts, the session launch and the schema
+  template run alike. The schema template run is made in a fresh mode-0700
+  directory inside `agent-harbor/zcode-schema-template` in the caller's own
+  cache directory; that parent is made mode 0700 and must be a directory
+  owned by the caller that no other user can enter before the run directory
+  is created in it. The launch working directory is made absolute and
+  lexically normalized once, as ZCode resolves `--cwd`, and that one path is
+  the directory checked, the child's working directory and `--cwd`. It must
+  resolve to an existing directory when the launch is prepared; a launch
+  whose working directory does not exist, or is not a directory, is refused.
+  The check covers home too: a `.env` in the operator's home directory lies
+  above every working directory under home, so a `~/.env` that assigns a
+  variable or names a `ZCODE_` variable refuses every ZCode launch under
+  home, and every schema template run when the cache directory is under home
+  (the default `~/.cache`).
+  Refusing is the secure default: the working tree may be untrusted, the
+  check sits at the point of effect (the launch), and Agent Harbor neither
+  ignores nor rewrites a file it does not own.
+- Agent Harbor does not rely on ZCode to sanitize the environment of the
+  tools it spawns. The schema template run starts from an empty environment
+  and sets only `HOME`, `USERPROFILE`, `ZCODE_DATA_BASE_DIR` and `PATH`. A
+  session launch starts from the caller's environment, so that the
+  terminal, locale, `PATH` and sandbox settings the session needs reach
+  ZCode, minus these variables; the launch's own variables are filtered the
+  same way, and untrusted sources (a repository `.env`, above) cannot add to
+  it:
+  - every `ZCODE_*` variable except the ones the launch is meant to carry:
+    `ZCODE_DATA_BASE_DIR`, which the adapter sets to the launch home, and
+    ZCode's transport pair `ZCODE_HTTP_PROXY` and `ZCODE_AGENT_CA_CERT`,
+    which the recorded launch forwards (§ Credential switching). The
+    credential, location, endpoint, log and tool binary (`ZCODE_*_BINARY`)
+    settings, and any `ZCODE_*` setting a later ZCode adds, are never
+    inherited.
+  - `NODE_OPTIONS`, which the Node runtime ZCode runs on reads at start-up.
+  - `DOTENV_KEY`, which would make the loader read a `.env.vault` instead of
+    the `.env`.
+- Repository content never chooses a program or a configuration for ZCode
+  or for a tool it runs. So a repository or workspace layer's
+  `agent-config.env` gives ZCode none of these variables, consent or not:
+  `PATH`, `HOME`, `ENV`, `BASH_ENV`, `EDITOR`, `VISUAL`, `PAGER`,
+  `SSH_ASKPASS`, `OPENSSL_CONF`, `SSL_CERT_FILE`, `SSL_CERT_DIR`,
+  `GIT_CONFIG`, `GIT_EXEC_PATH`, `GIT_SSH`, `GIT_SSH_COMMAND`,
+  `GIT_PROXY_COMMAND`, `GIT_EXTERNAL_DIFF`, `GIT_PAGER`, `GIT_EDITOR`,
+  `GIT_ASKPASS`, `PYTHONHOME`, `PYTHONPATH`, `PYTHONSTARTUP`, `PERL5OPT`,
+  `PERL5LIB`, `RUBYOPT`, `RUBYLIB`, `XDG_CONFIG_HOME`, the generic proxies,
+  `DOTENV_KEY`, and every `LD_*`, `DYLD_*`, `NODE_*` (`NODE_OPTIONS`
+  included), `ZCODE_*`, `GIT_CONFIG_*` and `NPM_CONFIG_*` name, compared
+  without regard to ASCII case. The launch report lists such a value
+  `unsupported`, by name only. The operator's own layers, `--agent-flags`
+  and the inherited environment are not restricted by this rule.
 - For OAuth projection, set `ZCODE_CREDENTIAL_SECRET` (see Credentials) so a
   headless host without Secret Service can decrypt `credentials.json`.
 - TUI first-run screens (locale, login, trust): enumerate in M2.
