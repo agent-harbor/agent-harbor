@@ -201,11 +201,18 @@ If you prefer to run your own infrastructure, we also provide ready-to-use cloud
 - **Direct CLI Server**:
 
 ```bash
-# Start a self-hosted Agent Harbor server
-ah server start --host 0.0.0.0 --port 8080
+# 1. On the server: create an API key in a file that only you can read
+(umask 077 && head -c 32 /dev/urandom | base64 > ~/ah-api-key)
 
-# Connect any workstation or executor to your self-hosted server
-ah login --server https://harbor.yourcompany.com
+# 2. Start the server with sign-in. It listens on 127.0.0.1:8080; an HTTPS
+#    proxy on the same machine serves harbor.example.com and forwards to it.
+#    It needs an ACP agent: goose on the PATH, or one you name with, for
+#    example, --acp-agent-cmd "opencode acp"
+AH_API_KEY_FILE=~/ah-api-key AH_DAEMON_ALLOWED_HOSTS=harbor.example.com \
+  ah server start --rest-port 8080
+
+# 3. On each workstation: copy the key file there, keep it private, and sign in
+ah login --server https://harbor.example.com --api-key-file ~/ah-api-key
 ```
 
 ---

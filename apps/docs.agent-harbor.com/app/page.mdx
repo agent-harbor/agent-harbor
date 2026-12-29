@@ -101,11 +101,18 @@ See [Direct Agent Launchers & Minimal-Impact Mode](/features/minimal-impact-mode
 The hosted service at [agent-harbor.com](https://agent-harbor.com) employs **Trusted Execution Environments (TEEs)** to provide hardware-level guarantees that customer data is not accessible to our team, and includes all standard enterprise features out of the box. We also provide ready-to-use cloud images for the **self-hosted Agent Harbor OSS edition**, which is well suited for a single organization — on AWS (AMI), GCP, Azure, Hetzner Cloud, DigitalOcean, OCI, Docker Compose, Kubernetes, or NixOS / ReproOS:
 
 ```bash
-# Start a self-hosted Agent Harbor server
-ah server start --host 0.0.0.0 --port 8080
+# 1. On the server: create an API key in a file that only you can read
+(umask 077 && head -c 32 /dev/urandom | base64 > ~/ah-api-key)
 
-# Connect any workstation or executor to your self-hosted server
-ah login --server https://harbor.yourcompany.com
+# 2. Start the server with sign-in. It listens on 127.0.0.1:8080; an HTTPS
+#    proxy on the same machine serves harbor.yourcompany.com and forwards to it.
+#    It needs an ACP agent: goose on the PATH, or one you name with, for
+#    example, --acp-agent-cmd "opencode acp"
+AH_API_KEY_FILE=~/ah-api-key AH_DAEMON_ALLOWED_HOSTS=harbor.yourcompany.com \
+  ah server start --rest-port 8080
+
+# 3. On each workstation: copy the key file there, keep it private, and sign in
+ah login --server https://harbor.yourcompany.com --api-key-file ~/ah-api-key
 ```
 
 See [Multi-Host Fleet, Cloud Executors & Self-Hosting](/features/fleet-and-cloud) for cloud image templates, NixOS modules, and PostgreSQL setup.
