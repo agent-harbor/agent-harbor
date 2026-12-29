@@ -757,6 +757,19 @@ At launch the resolved credential is materialized into the sandbox as the
 Extension declares (`inject_as = { env = … }`, a keychain entry, or a config
 file), never persisted in the repo.
 
+**Every credential that declares its hosts is brokered** (☐ planned outside the
+`saas-connector` category). A `[[credentials]]` entry of any Extension declares
+its `service` and `hosts`, the HTTPS hosts the credential is sent to (exact
+names, no wildcards). The
+`inject_as` target then receives the placeholder `ah_broker_ref:<svc>:<cred>`,
+and the session's egress broker, outside the sandbox, substitutes the secret
+only on requests to those hosts, and never after a redirect to another host, as for
+a connector (below). A credential that
+cannot be brokered (not HTTPS-only, or no declared hosts) is not given to the
+Extension, and the launch says so. The rule applies to each Extension once the
+broker serves it; `figma-wireframing` is the first, with the service `figma` and
+the hosts `api.figma.com` and `mcp.figma.com`. _Design choice, 2026-12-23._
+
 **Which vault entry** (operator decision H, approved 2026-11-19; this wording
 approved 2026-11-21 by operator, relayed by fm-mgr). The vault keys a service
 credential by
