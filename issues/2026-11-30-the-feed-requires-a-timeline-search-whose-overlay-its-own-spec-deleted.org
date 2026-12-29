@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (awaiting decision)
+  :status: open
   :recorded: 2026-11-30
   :observed_in: agent-harbor @ c20527c5ac
   :area: specs/Design-System/WebUI/activity-feed.md, specs/Design-System/WebUI/activity-feed-gui.md, specs/Design-System/WebUI/modals-and-popups.md, webui/app/src/components/task-details/ActivityFeed.tsx
@@ -41,13 +41,12 @@
 
 * Expected
 
-  The three specs agree on whether the task page's activity feed has an
-  in-session search, and if it does, one of them specifies it for the
-  feed that exists (the feed's rows are a virtual list, FST-B-55, so a
-  search must match events that are not in the DOM). Which answer is
-  right is the operator's (* Decision needed). Proposed: the feed keeps a
-  search (Ctrl+F / =/=) over all of the session's events, specified in
-  activity-feed-gui.md, with FEED-78 and POP-33 pointing to it.
+  =specs/Design-System/WebUI/activity-feed-gui.md= FST-B-58 "Search within
+  the session": Ctrl+F or =/= in the feed opens the search bar of POP-33,
+  which matches over all of the session's events (the members of collapsed
+  groups and the rows the GUI style or verbosity hides included), expands
+  and scrolls to each match in the virtual list, and counts matches, not
+  rows. FEED-78 and POP-33 point to it.
 
 * Evidence
 
@@ -80,28 +79,16 @@
 
   Confirmed by the search above, which a program can repeat: it fails while
   FST-B-56 deletes the overlay and FEED-78 or POP-33 requires it, and passes
-  under either resolution. No code test is owed until the decision below:
-  if the search is kept, its fix owes a vitest test that Ctrl+F in the
-  feed of a long session finds an event outside the rendered window; if it
-  is dropped, the fix is a document edit.
+  under either resolution. The fix owes the vitest test of
+  [[file:../milestones/2026-11-30-WebUI-Brief-Gaps.milestones.org][WBG-M16]]
+  (=searching_a_long_session_finds_an_event_outside_the_rendered_window=):
+  Ctrl+F in the feed of a long session finds an event outside the rendered
+  window. It is not written yet.
 
-* Decision needed
+* Decision
 
-  Does the task page's activity feed keep an in-session search?
-
-  - *Keep it* (proposed). Supported by FEED-78, POP-33 and POP-34, which
-    retired conversation search on the ground that timeline search replaces
-    it. Changes: a search contract over all events (collapsed groups and
-    hidden verbosity levels included) in activity-feed-gui.md, FEED-78 and
-    POP-33 pointing to it, new stories in place of the deleted ones, and the
-    code (a milestone).
-  - *Drop it.* Supported by FST-B-56, the later text, which deleted the
-    overlay with the old timeline and named no replacement. Changes: remove
-    the search from FEED-78 and the status-bar shortcut list, retire POP-33,
-    and say in POP-34 that the top bar's search completion is the only
-    search; the browser's own find then sees only the rendered window.
-
-  The project's order of authority does not settle it: FST-B-56 is later,
-  but it is a cleanup of prototypes, and activity-feed-gui.md, Appendix A
-  included, records no operator decision about search; FEED-78 and POP-34
-  are not marked superseded.
+  The operator, 2026-11-30: the feed keeps an in-session search,
+  because a virtual list hides unrendered rows from the browser's own
+  find. The specs carry it as FST-B-58 (activity-feed-gui.md), with FEED-78
+  and POP-33 pointing to it; the code gap is
+  [[file:../milestones/2026-11-30-WebUI-Brief-Gaps.milestones.org][WBG-M16]].

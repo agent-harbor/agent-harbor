@@ -6,15 +6,15 @@
 * Document
   :PROPERTIES:
   :next_steps: Nothing is started. Each milestone brings WebUI or CLI code in line with a design brief or spec section; take them in any order, each beginning with its failing test.
-  :last_updated: 2026-12-05
-  :executive_summary: Planned: gaps between the WebUI design briefs or the cloud-coding notes and the code (WBG-M1 to WBG-M15).
+  :last_updated: 2026-12-29
+  :executive_summary: Planned: gaps between the WebUI design briefs or the cloud-coding notes and the code (WBG-M1 to WBG-M16).
   :current_milestone: WBG-M1
   :END:
 
 * Introduction
   :PROPERTIES:
   :initiative_goals: Make the code meet what the WebUI design briefs and their behaviour specs state, where a spec review found the two apart.
-  :related_specs: [[file:../specs/ArenaMode.md][ArenaMode.md]], [[file:../specs/Design-System/WebUI/activity-feed-gui.md][activity-feed-gui.md]], [[file:../specs/Design-System/WebUI/portal-and-admin.md][portal-and-admin.md]], [[file:../specs/Design-System/WebUI/feedback.md][feedback.md]]
+  :related_specs: [[file:../specs/ArenaMode.md][ArenaMode.md]], [[file:../specs/Design-System/WebUI/activity-feed-gui.md][activity-feed-gui.md]], [[file:../specs/Design-System/WebUI/portal-and-admin.md][portal-and-admin.md]], [[file:../specs/Design-System/WebUI/feedback.md][feedback.md]], [[file:../specs/Design-System/WebUI/modals-and-popups.md][modals-and-popups.md]]
   :END:
   Each milestone names the spec section that defines the behaviour; the
   milestone says only what is built and how it is verified. WebUI tests use
@@ -389,3 +389,28 @@
 
 *** Outstanding Tasks
     - [ ] Write the test above first; it fails on today's page, which portals the handle chip, the upgrade badges and the selects.
+
+** WBG-M16: The activity feed searches the whole session
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Ctrl+F or =/= in the feed opens the search bar; it matches over all of the session's events, including the members of collapsed groups and the rows the GUI style or verbosity hides; moving to a match expands its group or reveals the hidden run, scrolls its row into the virtual list's window and highlights it; Escape returns focus to the row it came from; "N of M" counts matches ([[file:../specs/Design-System/WebUI/activity-feed-gui.md][activity-feed-gui.md]] FST-B-58).
+    - [ ] The bar's look and its controls (POP-33 in [[file:../specs/Design-System/WebUI/modals-and-popups.md][modals-and-popups.md]]), drawn with tokens, and the status bar's shortcut list naming Ctrl+F / =/= (activity-feed.md FEED-78, TDP-REQ21).
+    - [ ] The stories =components-taskdetails-activityfeed--session-search-{matches,no-matches,match-in-collapsed-group,bad-regex}= (activity-feed.md § 9).
+
+*** Verification
+    - test_name: searching_a_long_session_finds_an_event_outside_the_rendered_window
+      file: webui/app/src/components/activity-feed/__tests__/
+      description: A 5,000-event session in the feed; Ctrl+F, a query that matches only an event far above the rendered window, one inside a collapsed Compact group and one technical event that Compact hides; "1 of 3", moving to each match puts its row in the DOM with the highlight token, expands the group and reveals the hidden event, and the GUI style stays Compact. Control: a query matching a row already rendered finds it.
+      status: pending
+
+*** Key Source Files
+    - webui/shared/src/components/activity-feed/ActivityFeedView.tsx - the feed view (no search handler today).
+    - webui/shared/src/viewmodel/activity-timeline-vm.ts - =TimelineSearchState=, which no view reads.
+    - webui/app/src/components/task-details/ActivityFeed.tsx - the task page's feed.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first, with =test.fails=; it fails on today's feed, which has no search.
