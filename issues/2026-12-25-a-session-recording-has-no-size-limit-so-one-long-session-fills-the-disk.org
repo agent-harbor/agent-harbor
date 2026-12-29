@@ -1,0 +1,77 @@
+#+TITLE: A session recording has no size limit, so one long session fills the disk
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 715daf468d
+  :area: crates/ah-recorder (AhrWriter), the daemon's events.ahr writer (crates/ah-rest-server/src/ahr_events.rs), specs/Local-Mode.md, specs/Auto-Daemonization.md
+  :END:
+
+* Observed
+
+  Seen with the 0.6.28 command-line tool installed, on a macOS workstation
+  that runs many long agent sessions. The specs and code were read at the
+  commit above. The recording of one interactive session, running since
+  2026-12-03, held after 22 days:
+
+  | File            | Size    |
+  |-----------------+---------|
+  | =recording.ahr= | 17.4 GB |
+  | =events.ahr=    | 16.7 GB |
+
+  That is 33.3 GiB on disk. The two files grew by nearly the same amount
+  (2.9 MB and 2.8 MB in 40 s). Together they grew at about 0.5 GiB an hour in
+  a 40 s sample and 1.03 GiB an hour in a 100 s sample. The disk had about
+  3 GB free, and no other file seen being written grew nearly as fast.
+
+  All recordings on that machine took 75 GiB. The next eleven sessions by
+  size had an =events.ahr= of 1.5 to 4.9 GB each, with a =recording.ahr= of
+  at most 181 MB. So a large =events.ahr= is common, and the large
+  =recording.ahr= was seen in one session only.
+
+  Nothing warned that a recording was filling the disk. The space cannot be
+  recovered while the session runs, because both files are being written.
+
+* Expected
+
+  Not specified. Proposed: a recording has a configurable size limit, or is
+  split into segments of which the oldest can be moved or removed while the
+  session runs. Reaching the limit leaves a notice in the recording and tells
+  the user. Low free space is reported before the disk is full.
+
+  The specs name the gap without filling it. Fleet-Monitoring.md leaves
+  recording retention "to the recording store, because no spec for AHR
+  recording retention was found". Auto-Daemonization.md (AHR streaming
+  upstream) covers only what happens to a file after its session is finalized.
+
+  One part of a recording already has a limit of this kind:
+  =monitoring.llm-traffic-max-bytes= in Configuration.md, 2 GiB per session,
+  with a notice when it is reached.
+
+* Evidence
+
+  Measured from file names and sizes only (=ls -ln=, =du -sk=, =df -Pk=,
+  repeated after a pause). No recording was opened, so what fills the files is
+  not known. In particular, it is not known why =recording.ahr= grew like
+  =events.ahr= in this session and not in the others.
+
+  To check any machine, list the sizes of =recording.ahr= and =events.ahr=
+  under its recordings directory, twice, some minutes apart.
+
+* Suggested direction
+
+  1. Find out first which records make up the volume, on a recording made for
+     the purpose. If the two files hold the same events, storing them once
+     would halve the size in a case like this one.
+  2. Segments fit a live session better than a hard stop: a closed segment can
+     be moved or removed, and recording goes on. The cost is that replay, the
+     upload to a hub and the session index must all read a list of files.
+  3. A plain limit with a notice is smaller work, but it loses the end of the
+     session, which is usually the part someone wants.
+
+* Related
+
+  - [[file:2026-12-10-the-daemon-never-deletes-a-finalized-recording-and-daemon-recordings-keeplocalcopy-does-not-exist.org][The daemon never deletes a finalized recording]]: what happens after a session ends.
+  - [[file:2026-12-18-summary-fold-spawns-unbounded-concurrent-workers-over-multi-gb-events-ahr.org][summary_fold over multi-GB events.ahr]] and
+    [[file:2026-12-09-a-daemon-decodes-a-sessions-whole-recording-to-register-it-and-a-timed-out-decode-keeps-running.org][a daemon decodes a session's whole recording]]: costs that grow with these files.
