@@ -445,8 +445,9 @@ behaviour is shared by every connector:
   3. It never follows a redirect. A `3xx` reaches the handler as a response,
      because carrying the credential to the host a redirect names is the
      broker's decision (§ Destination lock rule 4).
-  4. A credential travels as a header value in bearer form, the only place
-     the broker substitutes a placeholder (§ Destination lock rule 3).
+  4. A credential travels as the `Authorization` header in bearer form, the
+     only place the broker substitutes a placeholder (§ Destination lock rule
+     3).
 
 ### Finance connector handlers
 
@@ -2110,9 +2111,14 @@ two CLI flows and the WebUI **Credentials → Service Connectors** panel:
 
 #### Destination lock
 
-A request is released a credential only when **all** of these hold, checked in
-this order (an earlier failure is the one reported), before the secret is read
-and before any token refresh:
+A request is released a credential only when **all** of these hold, checked
+before the secret is read and before any token refresh. Rule 3 is checked
+first, because its checks need nothing but the request and the binding a
+placeholder names; then rules 1 and 2 for every binding the request names (an
+earlier failure is the one reported). Rule 6 applies to the answer.
+_(Amendment, agent-proposed, `approval: pending`: the order sentence
+now states the order the broker has always checked in, and rule 3 gains the
+authenticating-header binding.)_
 
 1. **SNI and `Host` agree and name an allowlisted host.** Both must be present,
    there must be exactly one `Host` (or `:authority`), and after normalization
@@ -2128,14 +2134,31 @@ and before any token refresh:
    forbids it in SNI, and `host.` is a different DNS name some servers route to
    a default virtual host). Any other port, userinfo (`a@b`), IP literal,
    backslash, whitespace, control byte, `%`, wildcard or empty label is refused.
-3. **Placeholders are substituted in header values only.** A placeholder in the
-   request target, in a header name or in the body is refused
-   (`broker_ref_outside_header_values`): substituting into a URL puts the secret
-   in every access log, and into a body in whatever the API echoes back.
-   Detection is case-insensitive and conservative: `AH_BROKER_REF:` is refused
-   rather than ignored. A placeholder naming no binding, a malformed one, more
-   than 16 per request, and a secret containing CR/LF/NUL are all refused. When
-   a request names several placeholders, **every** one must be releasable.
+3. **A placeholder is substituted only in the header its credential
+   authenticates with.** Each credential is bound to one header: `Authorization`
+   in the `Bearer` scheme, unless its binding names another header, whose whole
+   value is then the placeholder. Every connector this repository ships sends
+   its credential as `Authorization: Bearer <placeholder>`
+   ([The connector server](#the-connector-server-ah-mcp-connector), outbound HTTP
+   rule 4), so
+   every binding the broker loads today is bound to it. The authenticating
+   header appears once, and its value is the scheme (compared without regard to
+   case), whitespace and exactly one placeholder, nothing more. A placeholder in
+   the request target, in a header name or in the body is refused
+   (`broker_ref_outside_header_values`); one in any other header value is
+   refused (`broker_ref_outside_auth_header`); and the authenticating header in
+   another form (no scheme, another scheme, text beside the placeholder, two
+   placeholders) or sent twice is refused (`broker_ref_auth_header_malformed`).
+   Substituting into a URL puts the secret in every access log, and into a body
+   or any other header in whatever the API echoes back: an API may quote a
+   header it does not recognise in an error, and the client reading that error
+   is the sandbox the secret is kept from. Detection is case-insensitive and
+   conservative: `AH_BROKER_REF:` is refused rather than ignored. A placeholder
+   naming no binding, a malformed one, more than 16 per request, and a secret
+   containing CR/LF/NUL are all refused. When a request names several
+   placeholders, **every** one must be releasable, each in its own binding's
+   header. The checks run in this order: the position checks (target, header
+   names, body), the placeholder's binding, its header, then rules 1 and 2.
 4. **Redirects do not carry the credential off the host.** A `Location` is
    followed only when it is relative or names exactly the host the credential
    was released to (same normalization, same port rule, `https` only), for at
@@ -2148,6 +2171,39 @@ and before any token refresh:
    token-host list names), never to an API host; a debug build additionally
    accepts a loopback `http` issuer so tests can run a local mock, a release
    build never does.
+6. **An answer that carries the secret back is refused.** When a secret was
+   substituted into a request, the broker checks the upstream's answer before
+   the client sees any of it: every response header's name and value, and the
+   whole body. The broker reads the body to its end (up to its 16 MiB bound)
+   before it writes anything, and the check runs over the body it assembled,
+   so a secret split across chunks or reads is found as one. Each is searched
+   for the secret itself; for its base64 (RFC 4648 §4) and base64url (§5)
+   encodings at each of the three alignments it can take inside a longer
+   encoded text, so the base64 of `Bearer <secret>` is found too; for its hex
+   in either case; and in a copy of the text with percent-escapes (RFC 3986
+   §2.1) and the JSON escapes `\uXXXX` and `\/` (RFC 8259 §7) decoded, which
+   finds a URL- or JSON-escaped secret, a mix of escaped and plain bytes, and a
+   percent-escaped base64 form. An encoded form shorter than 8 characters (which
+   only a secret shorter than 8 bytes has) is not searched, because it would
+   match ordinary text; the secret itself always is. A match is answered `502` with
+   `connector_broker_response_echoes_credential` and nothing of the upstream's
+   answer: no status, header or body of it. The broker asks the upstream for a
+   plain answer (`Accept-Encoding: identity`), decodes a `gzip` answer that
+   arrives anyway, and refuses any other content coding
+   (`502 connector_broker_response_not_scannable`), because a compressed echo
+   cannot be searched. The refusal is logged with the host and the refusal id;
+   neither the secret nor the body is ever logged. This also covers the
+   `Authorization` header itself, which rule 3 cannot keep from the API. The
+   upstream has received and acted on the request by then, so a refused answer
+   to a write does not mean the write did not happen, as for a withheld
+   redirect (rule 4). The broker refuses rather than redacts: an echo is an
+   error page in practice, and a redacted copy would be a different document
+   whose lengths, JSON and encodings the broker would have to rebuild, while a
+   refusal gives the client a definite answer and never edits what the API
+   said. The check is defence in depth behind rule 3, not a guarantee: a secret
+   the upstream transformed another way (hashed, encrypted, line-wrapped,
+   another alphabet, a partial copy) is not found.
+   _(Amendment, agent-proposed, `approval: pending`.)_
 
 Refresh: when the access token is within 60 seconds of `expires_at` (or absent),
 the relay calls the token service once, replaces the access token, adopts a
@@ -7452,6 +7508,8 @@ and M6, and the department presets; the triggers are later):
 - [`connector_builtin_approved_call.rs`](../crates/ah-cli/tests/connector_builtin_approved_call.rs) (M4/M5): approving a call held for the built-in `stripe-finance`, `quickbooks-accounting`, `xero-accounting`, `hubspot-crm` or `cms-social-publisher` runs it through the real executor and the production `ah-mcp-connector` beside `ah`: the loopback mock SaaS receives the write once with the executor credential, Stripe's refund and Xero's draft bill with the proposal id as their `Idempotency-Key` and QuickBooks' journal entry with it as `requestid`; `approving_a_held_quickbooks_read_runs_it_once_and_returns_the_records` (M4, operator option 4): an approved QuickBooks read reaches Intuit once, as one `GET` with the executor's `qbo-write-oauth`, and its normalised records are in the REST `Proposal`'s receipt and the artifact's `## Execution receipt` in the session's workspace, with no token in either; [`finance_gateway_policy.rs`](../crates/ah-mcp-connector/tests/finance_gateway_policy.rs) `the_packaged_quickbooks_policy_holds_every_read_and_sends_nothing`: through the production gateway with the packaged policy, a session's QuickBooks reads are held as pending `spend.approve` proposals with nothing sent to Intuit; `the_builtin_quickbooks_connector_launches_with_no_credential` in [`extensions_launch.rs`](../crates/ah-cli/src/agent/extensions_launch.rs): a launch with the built-in `quickbooks-accounting` binds, materializes and injects no QuickBooks credential and starts no broker; `a_session_side_quickbooks_read_is_not_executed` and `the_executors_keyed_quickbooks_read_runs_once` in [`approved_execution.rs`](../crates/ah-mcp-connector/tests/approved_execution.rs); `approving_a_held_wordpress_queue_read_runs_it_once_and_returns_the_posts` (M5, operator option 2; pending with its Spec Changes entry): an approved `wordpress.posts.list` of the scheduled queue reaches WordPress.com once, as one `GET` with the executor's `wordpress-com-write-oauth` and no other executor token, and its normalised posts are in the REST `Proposal`'s receipt and the artifact's `## Execution receipt` under `departments/marketing/inbox/wordpress/reads/`, with no token in either; `the_builtin_cms_social_connector_launches_with_no_wordpress_credential` in [`extensions_launch.rs`](../crates/ah-cli/src/agent/extensions_launch.rs): a launch with the built-in `cms-social-publisher` binds only the Webflow, X and LinkedIn session credentials and materializes no WordPress.com variable, placeholder or credential name; `a_session_side_wordpress_read_is_not_executed` and `the_executors_keyed_wordpress_read_runs_once` in [`approved_execution.rs`](../crates/ah-mcp-connector/tests/approved_execution.rs); [`connector_gateway_cli.rs`](../crates/ah-cli/tests/connector_gateway_cli.rs) `the_gateway_never_passes_the_approved_call_variable_to_the_server`: a gateway whose own environment carries `AH_CONNECTOR_APPROVED_CALL` starts the connector's server without it; [`approved_execution.rs`](../crates/ah-mcp-connector/tests/approved_execution.rs): the binary runs a write only in a process started with `AH_CONNECTOR_APPROVED_CALL`, for the one call carrying that key in `params._meta`, so a session-side call carrying the key is refused and sends nothing; `each_finance_handler_runs_a_write_only_as_an_approved_execution` and `each_marketing_handler_runs_a_write_only_as_an_approved_execution` in [`finance_write_functions.rs`](../crates/ah-mcp-connector/tests/finance_write_functions.rs) and [`marketing_write_functions.rs`](../crates/ah-mcp-connector/tests/marketing_write_functions.rs)
 - [`connector_gateway_cli.rs`](../crates/ah-cli/tests/connector_gateway_cli.rs) `e2e_proposals_approve_executes_against_a_stdio_connector` (M7e): the gateway holds a refund and `ah proposals approve` runs it once against the stdio connector the server starts in a fresh sandbox, with the receipt appended to the artifact
 - [`connector_egress_broker.rs`](../crates/llm-api-proxy/tests/connector_egress_broker.rs) `the_broker_admits_only_a_client_holding_the_session_proxy_secret` (M7d): without the session's proxy secret every `CONNECT`, to an allowed host or not, is answered `407` and nothing is dialled
+- [`connector_egress_broker.rs`](../crates/llm-api-proxy/tests/connector_egress_broker.rs) `a_placeholder_outside_the_authenticating_header_is_refused_by_the_running_broker`, `an_upstream_that_reflects_the_credential_does_not_hand_it_to_the_client`, `a_reflected_secret_split_across_body_chunks_is_still_caught` (§ Destination lock rules 3 and 6): a placeholder in any header but `Authorization: Bearer` is refused and the upstream receives nothing; an upstream that reflects the substituted `Authorization` header into an error body or a response header, raw, base64, base64url, hex, percent- or JSON-escaped, or split across two chunks of a chunked body, is answered `502 connector_broker_response_echoes_credential` and the client receives the secret in none of those forms; an answer under an unreadable content coding is refused, and the upstream is asked for `identity`
+- [`relay.rs`](../crates/ah-credential-broker/src/relay.rs) `a_placeholder_outside_the_credentials_auth_header_is_refused_before_the_secret_is_read`, `a_named_auth_header_binding_is_honoured_and_each_binding_keeps_its_own_header`, and [`echo.rs`](../crates/ah-credential-broker/src/echo.rs): the header binding's refusals with the lend counter at zero, and the response check's encodings, alignments, escapes and limits
 - [`escape.rs`](../crates/ah-credential-broker/src/escape.rs) `test_department_shield_patterns_tokenize_iban_ein_and_crm_pii`: department data is tokenized before the outbound LLM request and cannot be rehydrated in a `third_party_no_store` session
 - [`department_shield_live.rs`](../crates/llm-api-proxy/tests/department_shield_live.rs) `e2e_connector_tool_results_are_tokenized_before_the_provider_sees_them`: the real `raw-tls-mitm-launch` process, given the shipped finance connectors' patterns as `--shield-department-pattern`, between a stand-in agent and a recording provider. A tool result carrying an IBAN, a routing number, an EIN and a contact email reaches the provider as four distinct tokens and in no encoding of any value, and in a trusted-local session the provider's answer naming them reaches the agent with the values; `department_and_secret_tokens_share_one_rehydrator`: a declared secret and an IBAN in one request are restored by the one rehydrator in a trusted-local session, and a `third_party_no_store` session has none
 - [`extensions_launch.rs`](../crates/ah-cli/src/agent/extensions_launch.rs) `the_launch_passes_the_union_of_connector_shield_patterns_to_the_proxy`, `a_connector_with_shield_patterns_is_refused_without_a_shielding_proxy`: two connectors' overlapping patterns become one deduplicated `--shield-department-pattern` list on the proxy's command line, an unknown name refuses the launch before anything is materialized, and a launch whose traffic bypasses the proxy is refused only when a connector declares patterns

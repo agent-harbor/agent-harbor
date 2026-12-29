@@ -2210,6 +2210,100 @@ mod connector_tests {
         assert_eq!(relay.lend_count(), 2);
     }
 
+    /// A placeholder is substituted only into the one header its
+    /// credential authenticates with (`Authorization: Bearer <placeholder>`
+    /// for a binding that declares nothing else). In any other header, where
+    /// an upstream may reflect it, it is refused before the secret is read:
+    /// the lend counter stays zero, so the secret never reaches the upstream.
+    /// The authenticating header in another form, or sent twice, is refused
+    /// too. The control changes one variable: the placeholder in the
+    /// authenticating header alone is substituted.
+    #[test]
+    fn a_placeholder_outside_the_credentials_auth_header_is_refused_before_the_secret_is_read() {
+        let (mut relay, placeholder) =
+            qbo_relay(tokens(ACCESS_OLD, Some(REFRESH_OLD), Some(NOW + 9999)));
+        let issuer = RecordingIssuer::default();
+        let bearer = format!("Bearer {placeholder}");
+        /// What a case shows, its headers and the refusal's id.
+        type Case<'a> = (&'a str, Vec<(String, String)>, &'a str);
+        let cases: Vec<Case<'_>> = vec![
+            (
+                "a reflected header beside the authenticating one",
+                vec![
+                    ("Authorization".to_string(), bearer.clone()),
+                    ("X-Pair".to_string(), format!("a={placeholder};b=1")),
+                ],
+                "broker_ref_outside_auth_header",
+            ),
+            (
+                "a vendor-style key header alone",
+                vec![("X-Api-Key".to_string(), placeholder.clone())],
+                "broker_ref_outside_auth_header",
+            ),
+            (
+                "the authenticating header without its scheme",
+                vec![("Authorization".to_string(), placeholder.clone())],
+                "broker_ref_auth_header_malformed",
+            ),
+            (
+                "another scheme",
+                vec![("Authorization".to_string(), format!("Token {placeholder}"))],
+                "broker_ref_auth_header_malformed",
+            ),
+            (
+                "text after the placeholder",
+                vec![("Authorization".to_string(), format!("{bearer} x"))],
+                "broker_ref_auth_header_malformed",
+            ),
+            (
+                "the placeholder twice in one value",
+                vec![(
+                    "Authorization".to_string(),
+                    format!("Bearer {placeholder} {placeholder}"),
+                )],
+                "broker_ref_auth_header_malformed",
+            ),
+            (
+                "the authenticating header sent twice",
+                vec![
+                    ("Authorization".to_string(), bearer.clone()),
+                    ("authorization".to_string(), bearer.clone()),
+                ],
+                "broker_ref_auth_header_malformed",
+            ),
+        ];
+        for (what, headers, id) in &cases {
+            let refused = call(&mut relay, &issuer, QBO, headers, NOW)
+                .err()
+                .unwrap_or_else(|| panic!("{what}: must be refused"));
+            assert_eq!(refused.id(), *id, "{what}");
+            assert!(!refused.to_string().contains(ACCESS_OLD), "{what}");
+            assert_eq!(relay.lend_count(), 0, "{what}: the secret was read");
+        }
+        assert!(issuer.calls.borrow().is_empty());
+
+        // The control: the authenticating header alone, the scheme in any case
+        // and the other header without a placeholder, is substituted there only.
+        let headers = vec![
+            (
+                "authorization".to_string(),
+                format!("bearer  {placeholder}"),
+            ),
+            ("X-Pair".to_string(), "a=1".to_string()),
+        ];
+        let served = call(&mut relay, &issuer, QBO, &headers, NOW).expect("served");
+        let wire: Vec<(&str, &str)> = served.headers().collect();
+        assert_eq!(
+            wire,
+            vec![
+                ("authorization", format!("bearer  {ACCESS_OLD}").as_str()),
+                ("x-pair", "a=1"),
+            ]
+        );
+        assert_eq!(served.injected_header_names(), vec!["authorization"]);
+        assert_eq!(relay.lend_count(), 1);
+    }
+
     #[test]
     fn unknown_cross_connector_and_unsafe_secrets_fail_closed() {
         let mut relay = ConnectorRelay::new();
