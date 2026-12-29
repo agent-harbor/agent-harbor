@@ -712,6 +712,14 @@ context.foreign_personal_skills=false` in every launch mode; no launch
   the caller's `PATH` (fixing the launch environment is an open M14
   deliverable in
   [Muse-Build-Integration.milestones.org](../../milestones/Muse-Build-Integration.milestones.org)).
+- Muse 1.4.28 (`Muse Code 1.4.28 (1.4.28-R10562.1)`) writes no hook-run
+  record: no `hook_run_*` entry in `session.jsonl`, and none anywhere under
+  its home [verified 2026-12-22, Linux x86_64]; Muse 1.5.5 (`Muse Code
+1.5.5 (1.5.5-R11585.1)`) writes no `hook_run_*` entry in `session.jsonl`
+  either [verified 2026-12-27, Linux x86_64]. A hook's run is then
+  observable only through its own effects; the snapshot-hook test counts
+  the snapshot command's runs, and checks Muse 1.4.8's `hook_run_terminal`
+  record when one is written.
 - A headless `exec` with an approval mode that asks (`untrusted`,
   `on-request`) and no client waits indefinitely for an approval [verified,
   M5]; Agent Harbor's `exec` launches pass `--approval-mode never`, and
