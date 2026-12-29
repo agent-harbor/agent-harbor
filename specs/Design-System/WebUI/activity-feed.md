@@ -1,4 +1,4 @@
-<!-- cspell:words requirement requirements cardless coalesce coalesced coalescing Codex deuteranopia protanopia tritanopia monogram ux-home obscrures apprecaited achromatopsia activityfeed activitytimeline agentactivity branchinsertionpoint deletedcard editedcard feedbackrequestcard harnessactivitycards herocard llmrequestcard outputinspectionmodal plancard rancard readcard signifiers taskcompletedcard taskdetails thoughtcard timelinesearchoverlay usercard insturction -->
+<!-- cspell:words requirement requirements cardless coalesce coalesced coalescing Codex deuteranopia protanopia tritanopia monogram ux-home obscrures apprecaited achromatopsia activityfeed activitytimeline agentactivity branchinsertionpoint deletedcard editedcard feedbackrequestcard harnessactivitycards herocard llmrequestcard outputinspectionmodal plancard rancard readcard signifiers taskcompletedcard taskdetails thoughtcard usercard insturction -->
 
 # The activity feed (the central column's GUI view) — design brief
 
@@ -608,9 +608,9 @@ the gap to the next row.
 - **FEED-77** Whole-row click (select / focus) must not fire when the user
   selects text or clicks a link or button inside the row.
 - **FEED-78** Keyboard: Tab enters the feed; ↑/↓ move between rows, Enter
-  expands, `.` or Shift+F10 opens the row menu, Ctrl+F / `/` opens timeline
-  search (`task-details-timelinesearchoverlay--*`), matches are highlighted
-  with a token, Escape closes. The status bar lists these (TDP-REQ21).
+  expands, `.` or Shift+F10 opens the row menu, Ctrl+F / `/` opens the
+  session search ([activity-feed-gui.md](activity-feed-gui.md) FST-B-58).
+  The status bar lists these (TDP-REQ21).
 - **FEED-79** Motion: expand/collapse ≤ 150 ms, no animation of row
   heights under reduced motion; no infinite animation except the running
   indicator, which stops under reduced motion and while the TUI view is
@@ -703,7 +703,8 @@ Row-kind stories (1280, dark and light, each at its default story width):
 - `task-details-herocard--{running,docked-running,docked-completed,long-elapsed-time,without-stop-button}`
 - `task-details-activitytimeline--complete-activity-feed`
 - `components-agentactivity--{mixed-activity-types,empty-activity,long-content,activity-with-overflow}`
-- `task-details-timelinesearchoverlay--{active-with-matches,no-matches,many-matches}`
+- `components-taskdetails-activityfeed--session-search-{matches,no-matches,match-in-collapsed-group,bad-regex}`
+  (FST-B-58)
 - `task-details-outputinspectionmodal--{long-output,mixed-stdout-stderr}`
   (also in `popups`)
 - Live behaviour: `pages-taskdetails--streaming-feed` (its play scrolls

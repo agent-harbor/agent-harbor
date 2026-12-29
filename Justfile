@@ -1028,11 +1028,17 @@ app-icon-contact-sheet candidates out *args:
 dev-env-tools:
     for tool in rustc cargo node python3 just; do printf '%-8s %s\n' "$tool" "$(command -v "$tool" || echo MISSING)"; done
 
-# The Linux snapshot-daemon units: the standalone installer restates the
-# packaged ones verbatim, none gives the daemon a private mount namespace, and
-# the socket is the machine-wide path clients resolve. See the script header.
+# The Linux snapshot-daemon units: every systemd package format installs the
+# canonical ones and the program they start, none gives the daemon a private
+# mount namespace, and the socket is the machine-wide path clients resolve.
+# See the script header.
 check-snapshot-daemon-units:
     "{{root-dir}}/scripts/check-snapshot-daemon-units.sh"
+
+# The unit check's own test: it passes on this tree, and fails, naming the
+# break, on each broken copy of its inputs.
+test-check-snapshot-daemon-units:
+    @"{{root-dir}}/tests/check-snapshot-daemon-units-test"
 
 # The macOS per-user daemon handoff is a LaunchAgent, not a root activation
 # call: evaluates the nix-darwin modules with the locked nix-darwin

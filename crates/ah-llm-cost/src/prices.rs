@@ -568,7 +568,8 @@ mod tests {
         assert!(close(rates.cache_write_5m, 5.0));
         assert!(close(rates.cache_write_1h, 8.0));
         assert!(close(rates.cache_read, 0.20));
-        // Published (Standard): gpt-5.6-sol cached $0.40, cache writes $5.00;
+        // Published (Standard) through 2026-12-28, the first gpt-5.6-sol row
+        // (an undated request reads it): cached $0.40, cache writes $5.00;
         // over 272K input tokens $8 input, $0.80 cached, $10 writes.
         let rates = table.rates("gpt-5.6-sol", 1000, None).expect("priced");
         assert!(close(rates.cache_read, 0.40));
@@ -595,6 +596,184 @@ mod tests {
         assert!(close(rates.cache_write_5m, 0.625));
     }
 
+    /// The rows added 2026-12-28 give the figures the pricing page publishes
+    /// (https://platform.claude.com/docs/en/about-claude/pricing, "Model
+    /// pricing" and "Fast mode pricing", retrieved 2026-12-28), column by
+    /// column, so a row typed with a neighbour's rate fails here.
+    #[test]
+    fn the_newest_claude_models_reproduce_the_published_prices() {
+        let table = PriceTable::builtin().expect("table");
+        /// One model's row of the page: $ per million tokens.
+        struct Published {
+            id: &'static str,
+            input: f64,
+            write_5m: f64,
+            write_1h: f64,
+            hit: f64,
+            output: f64,
+            /// Fast-mode input and output, where the page lists them.
+            fast: Option<(f64, f64)>,
+        }
+        let fable = |id| Published {
+            id,
+            input: 8.0,
+            write_5m: 10.0,
+            write_1h: 16.0,
+            hit: 0.20,
+            output: 40.0,
+            fast: Some((16.0, 80.0)),
+        };
+        let published = [
+            fable("claude-fable-5-2"),
+            fable("claude-mythos-5-2"),
+            Published {
+                id: "claude-opus-5-6",
+                input: 4.0,
+                write_5m: 5.0,
+                write_1h: 8.0,
+                hit: 0.20,
+                output: 20.0,
+                fast: Some((8.0, 40.0)),
+            },
+            Published {
+                id: "claude-sonnet-5-6",
+                input: 2.0,
+                write_5m: 2.50,
+                write_1h: 4.0,
+                hit: 0.10,
+                output: 10.0,
+                fast: None,
+            },
+        ];
+        for Published {
+            id,
+            input,
+            write_5m,
+            write_1h,
+            hit,
+            output,
+            fast,
+        } in published
+        {
+            let rates = table.rates(id, 1000, None).unwrap_or_else(|| panic!("{id} priced"));
+            assert_eq!(rates.provider, "anthropic", "{id}");
+            assert!(close(rates.input, input), "{id} input {}", rates.input);
+            assert!(
+                close(rates.cache_write_5m, write_5m),
+                "{id} 5m {}",
+                rates.cache_write_5m
+            );
+            assert!(
+                close(rates.cache_write_1h, write_1h),
+                "{id} 1h {}",
+                rates.cache_write_1h
+            );
+            assert!(
+                close(rates.cache_read, hit),
+                "{id} hit {}",
+                rates.cache_read
+            );
+            assert!(close(rates.output, output), "{id} output {}", rates.output);
+            assert!(!rates.long_context, "{id}: one rate across the 1M window");
+            let fast_modifiers = PricingModifiers {
+                fast: true,
+                ..PricingModifiers::default()
+            };
+            let fast_rates = table
+                .rates_with(id, 1000, &fast_modifiers, None)
+                .unwrap_or_else(|| panic!("{id} priced fast"));
+            let (fast_input, fast_output) = fast.unwrap_or((input, output));
+            assert!(
+                close(fast_rates.input, fast_input),
+                "{id} fast input {}",
+                fast_rates.input
+            );
+            assert!(
+                close(fast_rates.output, fast_output),
+                "{id} fast output {}",
+                fast_rates.output
+            );
+            // Past the old 200K default, so a missing window fails.
+            let (_, row) = table.find(id, None).unwrap_or_else(|| panic!("{id} row"));
+            assert_eq!(row.context_window, Some(1_000_000), "{id} context window");
+        }
+    }
+
+    /// The OpenAI and Gemini rows added or changed 2026-12-29 give the figures
+    /// of the providers' pricing pages, retrieved that day
+    /// (https://developers.openai.com/api/docs/pricing, Standard, Short and
+    /// Long; https://ai.google.dev/gemini-api/docs/pricing, Paid Tier,
+    /// Standard), each on the days it applies: a price that changes on a date
+    /// is checked on the day before and on the day itself.
+    #[test]
+    fn the_newest_openai_and_gemini_models_reproduce_the_published_prices() {
+        let table = PriceTable::builtin().expect("table");
+        let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).expect("date");
+        let read = day(2026, 12, 29);
+        let (dec28, dec31, jan1) = (day(2026, 12, 28), day(2026, 12, 31), day(2027, 1, 1));
+        let (jan11, jan12) = (day(2027, 1, 11), day(2027, 1, 12));
+        let (short, long) = (272_000, 272_001);
+        // Past Gemini's old 200K long-context threshold: one rate to 1M.
+        let big = 900_000;
+        // (model, day, prompt tokens, [input, cached input, cache write, output])
+        let published = [
+            ("gpt-6.3-astra", read, short, [8.0, 0.40, 10.0, 40.0]),
+            ("gpt-6.3-astra", read, long, [16.0, 0.80, 20.0, 60.0]),
+            ("gpt-6.2-astra", read, short, [8.0, 0.40, 10.0, 40.0]),
+            ("gpt-6.2-astra", read, long, [16.0, 0.80, 20.0, 60.0]),
+            ("gpt-6.2-sol", read, short, [2.0, 0.10, 2.50, 10.0]),
+            ("gpt-6.2-sol", read, long, [4.0, 0.20, 5.0, 15.0]),
+            ("gpt-6.1-terra", read, short, [1.0, 0.05, 1.25, 5.0]),
+            ("gpt-6.1-terra", read, long, [2.0, 0.10, 2.50, 7.50]),
+            ("gpt-6-sol", read, short, [2.0, 0.20, 2.50, 10.0]),
+            ("gpt-6-sol", read, long, [4.0, 0.40, 5.0, 15.0]),
+            // The promotional price through 2026-12-28, the page's from 12-29.
+            ("gpt-5.6-sol", dec28, short, [4.0, 0.40, 5.0, 20.0]),
+            ("gpt-5.6-sol", dec28, long, [8.0, 0.80, 10.0, 30.0]),
+            ("gpt-5.6-sol", read, short, [5.0, 0.50, 6.25, 30.0]),
+            ("gpt-5.6-sol", read, long, [10.0, 1.0, 12.50, 45.0]),
+            ("gpt-5.6-terra", read, short, [2.0, 0.20, 2.50, 12.0]),
+            ("gpt-5.6-terra", read, long, [4.0, 0.40, 5.0, 18.0]),
+            ("gpt-5.6-luna", read, short, [0.20, 0.02, 0.25, 1.20]),
+            ("gpt-5.6-luna", read, long, [0.40, 0.04, 0.50, 1.80]),
+            // No cache-write charge: a write costs the input rate.
+            ("gpt-5.5", read, short, [5.0, 0.50, 5.0, 30.0]),
+            ("gpt-5.5", read, long, [10.0, 1.0, 10.0, 45.0]),
+            ("gpt-5.4", read, short, [2.50, 0.25, 2.50, 15.0]),
+            ("gpt-5.4", read, long, [5.0, 0.50, 5.0, 22.50]),
+            // Gemini 4: one rate across the 1M window; cache writes are free
+            // through 2027-01-11 and cost 1.25x input from 2027-01-12.
+            ("gemini-4-neon", jan11, big, [3.0, 0.15, 3.0, 15.0]),
+            ("gemini-4-neon", jan12, big, [3.0, 0.15, 3.75, 15.0]),
+            ("gemini-4-carbon", jan11, big, [4.0, 0.20, 4.0, 20.0]),
+            ("gemini-4-carbon", jan12, big, [4.0, 0.20, 5.0, 20.0]),
+            ("gemini-4-hydrogen", jan11, big, [1.5, 0.075, 1.5, 7.5]),
+            ("gemini-4-hydrogen", jan12, big, [1.5, 0.075, 1.875, 7.5]),
+            ("gemini-helium", jan11, big, [1.5, 0.075, 1.5, 7.5]),
+            ("gemini-helium", jan12, big, [1.5, 0.075, 1.875, 7.5]),
+            // Gemini 3.8 and 3.6 Flash: the new prices from 2027-01-01.
+            ("gemini-3.8-flash", dec31, short, [0.75, 0.075, 0.75, 3.75]),
+            ("gemini-3.8-flash", jan1, short, [1.50, 0.15, 1.50, 7.50]),
+            ("gemini-3.6-flash", dec31, short, [0.75, 0.075, 0.75, 3.75]),
+            ("gemini-3.6-flash", jan1, short, [1.50, 0.15, 1.50, 7.50]),
+        ];
+        for (id, on, prompt, expected) in published {
+            let rates = table
+                .rates(id, prompt, Some(on))
+                .unwrap_or_else(|| panic!("{id} priced on {on} at {prompt} tokens"));
+            let got = [
+                rates.input,
+                rates.cache_read,
+                rates.cache_write_default,
+                rates.output,
+            ];
+            assert!(
+                got.iter().zip(expected).all(|(got, want)| close(*got, want)),
+                "{id} on {on} at {prompt} tokens: {got:?}, published {expected:?}"
+            );
+        }
+    }
+
     #[test]
     fn snapshot_and_platform_spellings_match_and_aliases_do_not() {
         let table = PriceTable::builtin().expect("table");
@@ -616,20 +795,40 @@ mod tests {
 
     #[test]
     fn a_prompt_longer_than_the_row_prices_is_unpriced() {
-        // gpt-5.5 is published only "<272K context length"; its long-context
-        // rate is not in the table, so a longer prompt must not be billed at
-        // the short-prompt rate.
-        let table = PriceTable::builtin().expect("table");
-        assert!(table.rates("gpt-5.5", 272_000, None).is_some());
-        assert!(table.rates("gpt-5.5", 272_001, None).is_none());
+        // A row published only "<272K context length", whose long-context
+        // rate is not in the table: a longer prompt must not be billed at the
+        // short-prompt rate. (No built-in row needs this since 2026-12-29,
+        // when the page gave every such row its long-context rate.)
+        let table = PriceTable::from_toml_str(
+            r#"schema_version = 1
+version = "t"
+currency = "USD"
+unit = "per_million_tokens"
+[[provider]]
+id = "x"
+source = "s"
+retrieved = "2026-10-12"
+verified = "table"
+cache_read_multiplier = 0.1
+cache_write_multipliers = { "default" = 1.0 }
+[[provider.model]]
+id = "m"
+input = 5.0
+output = 30.0
+max_prompt_tokens = 272000
+"#,
+        )
+        .expect("table");
+        assert!(table.rates("m", 272_000, None).is_some());
+        assert!(table.rates("m", 272_001, None).is_none());
         let tokens = UsageBreakdown {
             uncached_input: 200_000,
             cache_read: 100_000,
             ..Default::default()
         };
-        assert!(table.cost("gpt-5.5", &tokens, None).is_none());
+        assert!(table.cost("m", &tokens, None).is_none());
         // The model itself is still priced (admission does not refuse it).
-        assert!(table.prices("gpt-5.5", None));
+        assert!(table.prices("m", None));
     }
 
     #[test]

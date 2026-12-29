@@ -31,7 +31,9 @@
 //! 1. CLI flags (e.g. `--allow-dynamic-sudo`)
 //! 2. Environment variables (e.g. `AH_SUDO_ALLOW_DYNAMIC`)
 //! 3. CLI config file (via `--config`)
-//! 4. Repo-user config / repo config / user config / system config
+//! 4. Configuration of the user, a team, an organization or the system. A
+//!    workspace or repository layer may not set these keys
+//!    (`crate::key_scopes`).
 
 use serde::{Deserialize, Serialize};
 

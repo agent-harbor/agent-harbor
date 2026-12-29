@@ -4,6 +4,28 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
 
+/// A temporary directory outside the operator's home. A ZCode launch or
+/// schema template run is refused when a `.env` above its directory assigns
+/// a variable, and a `.env` in home lies above everything under home
+/// (specs/3rd-Party-Agents/Zai-ZCode.md), so a test that launches in a
+/// directory under home would depend on the host's home. The system temp
+/// directory is used unless it lies in home (the test runner's own temp
+/// directory may); `/tmp` then.
+pub fn tempdir_outside_home() -> tempfile::TempDir {
+    #[cfg(unix)]
+    {
+        let resolve = |path: &std::path::Path| {
+            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        };
+        let temp = resolve(&env::temp_dir());
+        let in_home = dirs::home_dir().is_some_and(|home| temp.starts_with(resolve(&home)));
+        if in_home {
+            return tempfile::tempdir_in("/tmp").expect("a temp directory outside home");
+        }
+    }
+    tempfile::tempdir().expect("a temp directory")
+}
+
 /// Seatbelt confinement of the real `muse` in tests (macOS): Muse keeps a
 /// store under the password-database home that a synthetic `HOME` does not move.
 pub mod muse_seatbelt;

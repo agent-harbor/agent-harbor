@@ -25,10 +25,10 @@ hooks are the main other one), so each writes only its own **facet**:
   it was installed for.
 - In a repository with linked worktrees, which all share `.git/hooks`, the
   facet is instead Agent Harbor's **pinned launcher**
-  (`scripts/hooks/agent-harbor-prek-v1.sh`, filled in by the installer): the
+  (`scripts/hooks/agent-harbor-prek-v2.sh`, filled in by the installer): the
   same file for every worktree. It runs the committing worktree's own
   `.pre-commit-config.yaml` with a prek pinned by store path, from the row for
-  your system in `hook-launchers/agent-harbor-prek-v1.closures`, and it never
+  your system in `hook-launchers/agent-harbor-prek-v2.closures`, and it never
   enters the dev shell. Before writing it, the installer keeps a copy of those
   rows and a garbage-collection root for that prek under
   `${XDG_STATE_HOME:-~/.local/state}/agent-harbor/` (`hook-launchers/` and
@@ -66,9 +66,10 @@ What the installer and the report print, and what to do:
   repository has linked worktrees, and each commit or push in any of them now
   runs that worktree's own checks. They take their tools from where you run
   git: inside the dev shell they have them; outside it a check fails with
-  `the check <id> could not start: its tool <tool> is not on PATH` and
-  `enter the repository's dev shell and run the commit again`. Do that; do not
-  bypass the hook with `--no-verify`.
+  `the check <id> could not start: its tool <tool> is not on PATH`, and the
+  launcher prints the command that runs your commit or push again with the dev
+  shell's tools. Copy it and put the arguments you gave git in place of the
+  dots; do not bypass the hook with `--no-verify`.
 - **`no pinned launcher for this shared hooks directory (...): <reason>`**,
   followed
   by **`left as it is: the hooks directory is shared by several checkouts`**:
@@ -80,7 +81,7 @@ What the installer and the report print, and what to do:
     (native Windows). There is no launcher for such a host yet.
   - `the closure rows list no row for <system>`, or
     `the closure rows are not committed`: this checkout's
-    `hook-launchers/agent-harbor-prek-v1.closures` names no prek for your
+    `hook-launchers/agent-harbor-prek-v2.closures` names no prek for your
     system at `HEAD`. Update the checkout.
   - `FAIL: ... were rejected (above)`, after the reader's own line naming the
     bad line and saying `rejecting the file`; or

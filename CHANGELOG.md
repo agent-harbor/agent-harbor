@@ -41,6 +41,19 @@ view of the same history going forward.
   file under `[servers.<name>]` in your configuration.
 - **Telemetry export settings in a repository's `.agents/config.toml` are
   ignored.** Set them in your own configuration.
+- **`[sudo]` and `[sandbox.sudo]` in a workspace's or repository's
+  configuration are ignored**, also in an execution profile
+  (`[execution-profiles.<name>]`), with a warning that names the key and the
+  layer. This holds for `.agents/config.toml`, `.agents/config.user.toml`,
+  `.agents/workspace.toml` (enrolled or not) and the workspace's and
+  repository's settings in the database. `ah agent start`, the only command
+  that takes `[sudo]` from a file, takes it from your own, the system's or
+  the managed file or `--config`, and from your organization's or team's
+  settings. The flags and the `AH_SUDO_*` variables work as before. See
+  [Configuration](specs/Configuration.md#sudo-section).
+- **`sandbox.sudo` of an execution profile merges apart from the rest of
+  `sandbox`.** A later layer or override that sets another key of `sandbox` no
+  longer removes it; an empty `sandbox.sudo` does.
 - **The install script has one route per host.** `--nix` is refused; on NixOS
   the script prints the module configuration to use. `--variant` accepts only
   `agent-harbor`.

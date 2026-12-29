@@ -29,11 +29,17 @@
 //! A launch sets `HOME`, `USERPROFILE` and `ZCODE_DATA_BASE_DIR` to
 //! [`AgentLaunchConfig::home_dir`] — the handbook's own isolation recipe
 //! (`docs/usage/13-automation.md`); `ZCODE_STORAGE_DIR` alone is not enough.
-//! The inherited `ZCODE_CREDENTIAL_SECRET[_FILE]` is removed, so the
-//! operator's secret never unlocks a credential file inside a launch home,
-//! and the legacy `ZCODE_API_KEY` / `ZCODE_MODEL` / `ZCODE_BASE_URL`
-//! variables are removed too (the new config format ignores the first two,
-//! and the third moves ZCode's *product* endpoint, not the model API).
+//! The launch environment is the caller's environment minus every `ZCODE_*`
+//! variable other than `ZCODE_DATA_BASE_DIR` (set here) and ZCode's
+//! transport pair `ZCODE_HTTP_PROXY` / `ZCODE_AGENT_CA_CERT`, minus
+//! `NODE_OPTIONS` and `DOTENV_KEY` ([`ZcodeAgent::is_stripped_env`]). So the
+//! operator's `ZCODE_CREDENTIAL_SECRET[_FILE]` never unlocks a credential
+//! file inside a launch home, and no credential, location, endpoint, log or
+//! tool binary (`ZCODE_*_BINARY`) setting reaches the launch. A launch is
+//! refused unless its working directory is an existing directory, and when
+//! any `.env` from there up to the root assigns a variable or names a
+//! `ZCODE_*` variable, or is not a small regular file (see
+//! [`ZcodeAgent::refuse_dotenv_overrides`]).
 //!
 //! ## Model endpoint
 //!
@@ -104,18 +110,34 @@ const PLACEHOLDER_API_KEY: &str = "agent-harbor-placeholder";
 pub const HEADLESS_DISALLOWED_TOOLS: &[&str] =
     &["AskUserQuestion", "EnterPlanMode", "ExitPlanMode"];
 
-/// Variables a launch never inherits (see the module docs).
-const STRIPPED_ENV: &[&str] = &[
-    "ZCODE_CREDENTIAL_SECRET",
-    "ZCODE_CREDENTIAL_SECRET_FILE",
-    "ZCODE_CREDENTIALS_FILE",
-    "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE",
-    "ZCODE_STORAGE_DIR",
-    "ZCODE_SESSION_DB_PATH",
-    "ZCODE_API_KEY",
-    "ZCODE_MODEL",
-    "ZCODE_BASE_URL",
+/// The `ZCODE_*` variables a launch carries: the data root, which is always
+/// the adapter's own value (the launch home, never an inherited or passed
+/// one), and ZCode's transport pair, which the CLI reads
+/// instead of the generic proxy variables and the recorded launch forwards
+/// (specs/3rd-Party-Agents/Zai-ZCode.md, "Credential switching"). Every other
+/// `ZCODE_*` variable is stripped ([`ZcodeAgent::is_stripped_env`]).
+const KEPT_ZCODE_ENV: &[&str] = &[
+    "ZCODE_DATA_BASE_DIR",
+    "ZCODE_HTTP_PROXY",
+    "ZCODE_AGENT_CA_CERT",
 ];
+
+/// The variables outside the `ZCODE_` prefix a launch never carries.
+const STRIPPED_ENV: &[&str] = &[
+    // Read by the Node runtime ZCode runs on when it starts.
+    "NODE_OPTIONS",
+    // Makes ZCode's dotenv loader decrypt a `.env.vault` beside the `.env`
+    // instead of reading the `.env` (dotenv `config()`).
+    "DOTENV_KEY",
+];
+
+/// The largest `.env` a launch accepts. A `.env` holds a handful of short
+/// assignments; the cap keeps the check from reading without bound.
+const DOTENV_MAX_BYTES: u64 = 1024 * 1024;
+
+/// The prefix of every variable ZCode reads, lower-cased for an ASCII
+/// case-insensitive match.
+const ZCODE_ENV_PREFIX: &[u8] = b"zcode_";
 
 /// Credential locations relative to [`AgentLaunchConfig::home_dir`]: the
 /// sealed OAuth login and the provider file that holds API keys in plain
@@ -574,17 +596,245 @@ impl ZcodeAgent {
         Self::write_private(&runtime_path, runtime.to_string().as_bytes()).await
     }
 
-    /// True when `name` is one of the variables a launch never inherits.
+    /// True when a launch never carries `name`: every `ZCODE_*` variable
+    /// except [`KEPT_ZCODE_ENV`], and [`STRIPPED_ENV`]. Names are compared
+    /// without regard to ASCII case, as Windows compares them.
     pub fn is_stripped_env(name: &str) -> bool {
-        STRIPPED_ENV.contains(&name)
+        let is = |listed: &&str| listed.eq_ignore_ascii_case(name);
+        let zcode = name
+            .as_bytes()
+            .get(..ZCODE_ENV_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(ZCODE_ENV_PREFIX));
+        (zcode && !KEPT_ZCODE_ENV.iter().any(is)) || STRIPPED_ENV.iter().any(is)
     }
 
-    /// The environment every ZCode launch gets (see the module docs), then
-    /// the launch's own `env_vars` minus the stripped variables.
+    /// The first `ZCODE_*` variable name in `bytes`, matched without regard
+    /// to ASCII case anywhere in the file: in an assignment, a comment or a
+    /// value alike. No line or key syntax is assumed, so no way of writing
+    /// an assignment that the dotenv loader accepts can hide a name from it.
+    fn first_zcode_name(bytes: &[u8]) -> Option<String> {
+        let lower = bytes.to_ascii_lowercase();
+        let start = lower
+            .windows(ZCODE_ENV_PREFIX.len())
+            .position(|window| window == ZCODE_ENV_PREFIX)?;
+        let len = bytes[start..]
+            .iter()
+            .position(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+            .unwrap_or(bytes.len() - start);
+        Some(String::from_utf8_lossy(&bytes[start..start + len]).into_owned())
+    }
+
+    /// The directory a launch runs in, used for everything that names it:
+    /// the `.env` check, the child's cwd and `PWD`, `AH_AGENT_WORKING_DIR`
+    /// and `--cwd`. It is absolute and lexically normalized (`.` dropped,
+    /// `..` removing the component before it), which is how ZCode resolves
+    /// `--cwd` (`resolveCliCwd`, `path.resolve` in
+    /// `apps/zcode-cli/packages/cli/src/cwd.ts`; Node's rules:
+    /// <https://nodejs.org/api/path.html#pathresolvepaths>). Being absolute,
+    /// it resolves to itself whatever cwd ZCode resolves it against, so the
+    /// directory checked is the directory ZCode starts in.
+    fn launch_dir(working_dir: &Path) -> AgentResult<PathBuf> {
+        let absolute = std::path::absolute(working_dir).map_err(|e| {
+            AgentError::ConfigurationError(format!(
+                "cannot resolve the working directory {working_dir:?}: {e}"
+            ))
+        })?;
+        let mut normalized = PathBuf::new();
+        for component in absolute.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    normalized.pop();
+                }
+                other => normalized.push(other),
+            }
+        }
+        Ok(normalized)
+    }
+
+    /// The offset of the first byte that could start an assignment in a
+    /// dotenv file: its first `=` or `:`. ZCode's loader (dotenv 17.4.2,
+    /// `LINE` in `lib/main.js`) accepts an assignment only as `KEY=value` or
+    /// `KEY: value`, so a file holding neither byte assigns nothing.
+    /// Format: <https://github.com/motdotla/dotenv#what-rules-does-the-parsing-engine-follow>.
+    fn first_assignment(bytes: &[u8]) -> Option<usize> {
+        bytes.iter().position(|b| matches!(b, b'=' | b':'))
+    }
+
+    /// The name before the assignment byte at `at`, for the error message:
+    /// the run of dotenv key characters (`[A-Za-z0-9_.-]`) just before it,
+    /// spaces skipped, or the offset when there is none.
+    fn assigned_name(bytes: &[u8], at: usize) -> String {
+        let before = &bytes[..at];
+        let end = before.iter().rposition(|b| !b.is_ascii_whitespace()).map_or(0, |i| i + 1);
+        let start = before[..end]
+            .iter()
+            .rposition(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')))
+            .map_or(0, |i| i + 1);
+        if start < end {
+            String::from_utf8_lossy(&before[start..end]).into_owned()
+        } else {
+            format!("at byte {at}")
+        }
+    }
+
+    /// The directories whose `.env` a launch in `working_dir` (a
+    /// [`Self::launch_dir`]) may load: the ancestors of that path and of its
+    /// canonical path (the process cwd ZCode's own code may fall back to).
+    fn dotenv_dirs(working_dir: &Path) -> Vec<PathBuf> {
+        let mut roots = vec![working_dir.to_path_buf()];
+        if let Ok(canonical) = std::fs::canonicalize(working_dir) {
+            roots.push(canonical);
+        }
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for root in &roots {
+            for dir in root.ancestors() {
+                if !dirs.iter().any(|seen| seen == dir) {
+                    dirs.push(dir.to_path_buf());
+                }
+            }
+        }
+        dirs
+    }
+
+    /// The bytes of the `.env` at `path`, or `None` when there is none to
+    /// load (missing, or a directory, which ZCode skips too). Anything that
+    /// is not a regular file is refused without being read, so a FIFO cannot
+    /// stall the launch; a symlink is judged by what it points to. A file
+    /// longer than [`DOTENV_MAX_BYTES`] is refused after reading one byte
+    /// past the cap, never more.
+    fn read_dotenv(path: &Path) -> Result<Option<Vec<u8>>, String> {
+        use std::io::Read as _;
+        let refuse = |why: String| {
+            format!(
+                "{path:?} {why}; ZCode loads it into the launch environment, so the launch is \
+                 refused"
+            )
+        };
+        let check = |meta: &std::fs::Metadata| -> Result<bool, String> {
+            if meta.is_dir() {
+                Ok(false)
+            } else if !meta.is_file() {
+                Err(refuse("is not a regular file".to_string()))
+            } else {
+                Ok(true)
+            }
+        };
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                if !check(&meta)? {
+                    return Ok(None);
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(refuse(format!("cannot be inspected ({e})"))),
+        }
+        // Non-blocking, and re-checked on the open file, in case the path was
+        // swapped for a FIFO or a device after the first look.
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+        let file = options.open(path).map_err(|e| refuse(format!("cannot be opened ({e})")))?;
+        let meta = file.metadata().map_err(|e| refuse(format!("cannot be inspected ({e})")))?;
+        if !check(&meta)? {
+            return Ok(None);
+        }
+        // Reading stops one byte past the cap, so a file that grows after
+        // the checks above is still bounded, and refused.
+        let mut bytes = Vec::new();
+        file.take(DOTENV_MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| refuse(format!("cannot be read ({e})")))?;
+        if bytes.len() as u64 > DOTENV_MAX_BYTES {
+            return Err(refuse(format!("is larger than {DOTENV_MAX_BYTES} bytes")));
+        }
+        Ok(Some(bytes))
+    }
+
+    /// A ZCode process takes no variable from a `.env` file. Run
+    /// in `working_dir` (absolute), it is refused unless `working_dir` is an
+    /// existing directory (the walk below sees only directories that exist
+    /// now), and when any `.env` from there
+    /// up to the root assigns a variable or names a `ZCODE_*` variable, or
+    /// is not a regular file, is larger than [`DOTENV_MAX_BYTES`] or cannot
+    /// be read (fail closed). The error says which file and why.
+    ///
+    /// ZCode loads the nearest `.env` walking upward from its cwd and fills
+    /// every variable its process does not have (`findDotenv` and
+    /// `loadCliDotenv` in `apps/zcode-cli/packages/cli/src/env.ts`, dotenv
+    /// `override: false`), so that file is part of the process environment:
+    /// ZCode's own `ZCODE_*` settings, provider keys, and variables its
+    /// runtime or the tools it spawns honour. Every ancestor is checked, not
+    /// only the nearest, so removing one file never exposes the next. The
+    /// allow-list of variables a `.env` may assign is empty: a file holding
+    /// no `=` or `:` assigns nothing ([`Self::first_assignment`]) and is
+    /// accepted. A `ZCODE_` name anywhere in the bytes (ASCII
+    /// case-insensitive, in a comment or value too) is refused by name.
+    /// Agent Harbor does not own the file, so it neither ignores nor
+    /// rewrites it.
+    pub(crate) fn refuse_dotenv_overrides(working_dir: &Path) -> Result<(), String> {
+        match std::fs::metadata(working_dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "the working directory {working_dir:?} is not a directory; a ZCode launch \
+                     runs in an existing directory"
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "the working directory {working_dir:?} does not resolve to an existing \
+                     directory ({e}); a ZCode launch runs in an existing directory"
+                ));
+            }
+        }
+        for dir in Self::dotenv_dirs(working_dir) {
+            let path = dir.join(".env");
+            let Some(bytes) = Self::read_dotenv(&path)? else {
+                continue;
+            };
+            if let Some(name) = Self::first_zcode_name(&bytes) {
+                return Err(format!(
+                    "{path:?} names {name}; a ZCode launch takes no ZCODE_* variable from a \
+                     .env file; remove it from that file to launch ZCode here"
+                ));
+            }
+            if let Some(at) = Self::first_assignment(&bytes) {
+                return Err(format!(
+                    "{path:?} assigns a variable ({}); a ZCode launch takes no variable from a \
+                     .env file; remove the assignments (or the file) to launch ZCode here",
+                    Self::assigned_name(&bytes, at)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The environment every ZCode launch gets (see the module docs): the
+    /// caller's environment and then the launch's own `env_vars`, each minus
+    /// the stripped variables ([`Self::is_stripped_env`]).
     fn apply_env(cmd: &mut Command, config: &AgentLaunchConfig) {
         let home = &config.home_dir;
         for name in STRIPPED_ENV {
             cmd.env_remove(name);
+        }
+        for (name, _) in std::env::vars_os() {
+            if Self::is_stripped_env(&name.to_string_lossy()) {
+                cmd.env_remove(&name);
+            }
+        }
+        for (name, _) in &config.env_vars {
+            if Self::is_stripped_env(name) {
+                cmd.env_remove(name);
+            }
         }
         cmd.env("HOME", home);
         cmd.env("USERPROFILE", home);
@@ -592,7 +842,8 @@ impl ZcodeAgent {
         cmd.env("AH_AGENT_WORKING_DIR", &config.working_dir);
         ah_core::child_working_dir::set_tokio_child_working_dir(cmd, &config.working_dir);
         for (key, value) in &config.env_vars {
-            if Self::is_stripped_env(key) {
+            // The data root is always the launch home set above.
+            if Self::is_stripped_env(key) || key.eq_ignore_ascii_case("ZCODE_DATA_BASE_DIR") {
                 debug!(variable = %key, "Not passing a ZCode credential/location override");
                 continue;
             }
@@ -612,7 +863,7 @@ impl ZcodeAgent {
     /// Build the command for `mode` without spawning it.
     pub async fn prepare_launch_mode(
         &self,
-        config: AgentLaunchConfig,
+        mut config: AgentLaunchConfig,
         mode: ZcodeLaunchMode,
     ) -> AgentResult<Command> {
         let prompt = config.prompt.as_deref().map(str::trim).filter(|p| !p.is_empty());
@@ -623,6 +874,14 @@ impl ZcodeAgent {
                     .to_string(),
             ));
         }
+        // One path for the check and the launch.
+        config.working_dir = Self::launch_dir(&config.working_dir)?;
+        // Before anything is written into the launch home.
+        let dir = config.working_dir.clone();
+        tokio::task::spawn_blocking(move || Self::refuse_dotenv_overrides(&dir))
+            .await
+            .map_err(|e| AgentError::ConfigurationError(format!("the .env check failed: {e}")))?
+            .map_err(AgentError::ConfigurationError)?;
         Self::prepare_home(&config).await?;
 
         let mut cmd = binary_resolver::agent_command(&self.binary_path);
@@ -816,7 +1075,7 @@ impl AgentExecutor for ZcodeAgent {
         tokio::task::spawn_blocking(move || Self::archive_is_confined_to_zcode_root(&archive))
             .await
             .map_err(|e| AgentError::SessionImportFailed(format!("Import check failed: {e}")))??;
-        import_directory(session_archive, home_dir).await
+        import_directory(session_archive, home_dir, home_dir).await
     }
 
     /// Normalize headless stdout.
@@ -1075,7 +1334,6 @@ mod tests {
     use ah_domain_types::{AgentOutputConfig, AgentUiStyle};
     use std::collections::HashMap;
     use std::time::Duration;
-    use tempfile::TempDir;
 
     fn tui_config(home: &Path, work: &Path) -> AgentLaunchConfig {
         base_config(home, work).interactive(true).output_config(AgentOutputConfig {
@@ -1199,8 +1457,8 @@ mod tests {
     #[tokio::test]
     async fn zcode_headless_launch_routes_to_the_endpoint() {
         let log = TestLog::new("zcode_headless_launch_routes_to_the_endpoint");
-        let home = TempDir::new().unwrap();
-        let work = TempDir::new().unwrap();
+        let home = crate::test_support::tempdir_outside_home();
+        let work = crate::test_support::tempdir_outside_home();
         let agent = ZcodeAgent::with_binary("/opt/zcode/bin/zcode");
         let mut config = base_config(home.path(), work.path())
             .prompt("fix the test")
@@ -1298,8 +1556,8 @@ mod tests {
     #[tokio::test]
     async fn zcode_endpoint_without_key_or_model_uses_placeholder_and_default() {
         let log = TestLog::new("zcode_endpoint_without_key_or_model_uses_placeholder_and_default");
-        let home = TempDir::new().unwrap();
-        let work = TempDir::new().unwrap();
+        let home = crate::test_support::tempdir_outside_home();
+        let work = crate::test_support::tempdir_outside_home();
         let config = base_config(home.path(), work.path())
             .prompt("hi")
             .api_server("  http://127.0.0.1:9/  ");
@@ -1326,8 +1584,8 @@ mod tests {
     #[tokio::test]
     async fn zcode_tui_launch_refuses_a_prompt_and_resumes_by_id() {
         let log = TestLog::new("zcode_tui_launch_refuses_a_prompt_and_resumes_by_id");
-        let home = TempDir::new().unwrap();
-        let work = TempDir::new().unwrap();
+        let home = crate::test_support::tempdir_outside_home();
+        let work = crate::test_support::tempdir_outside_home();
         let agent = ZcodeAgent::with_binary("zcode");
 
         let refused = agent
@@ -1402,6 +1660,744 @@ mod tests {
         );
     }
 
+    /// Prepares a headless launch in `work` with an endpoint, so a launch
+    /// that goes ahead writes the provider file into `home`.
+    async fn prepare_in(home: &Path, work: &Path) -> AgentResult<Command> {
+        ZcodeAgent::with_binary("zcode")
+            .prepare_launch(base_config(home, work).prompt("hi").api_server("http://127.0.0.1:9"))
+            .await
+    }
+
+    /// Runs each `(place, contents, expected)` case: the `.env` is written in
+    /// the working directory (`cwd`) or its parent (`parent`); `expected` is
+    /// a text the refusal must contain (compared without regard to ASCII
+    /// case), or `None` for a launch that must go ahead. Every case runs, so
+    /// a failure lists each case that got through.
+    async fn run_dotenv_cases(log: &TestLog, cases: &[(&str, &str, Option<&str>)]) {
+        let mut failures = Vec::new();
+        for (i, (place, contents, expected)) in cases.iter().enumerate() {
+            let root = crate::test_support::tempdir_outside_home();
+            let work = root.path().join("repo");
+            std::fs::create_dir_all(&work).unwrap();
+            let home = crate::test_support::tempdir_outside_home();
+            let env_dir = if *place == "cwd" {
+                work.clone()
+            } else {
+                root.path().to_path_buf()
+            };
+            std::fs::write(env_dir.join(".env"), contents).unwrap();
+            let result = prepare_in(home.path(), &work).await;
+            let outcome = match &result {
+                Ok(_) => "launched".to_string(),
+                Err(e) => e.to_string(),
+            };
+            log.record(
+                &format!("case {i} ({place})"),
+                &format!("{contents:?} -> {outcome}"),
+            );
+            match (expected, &result) {
+                (Some(text), Err(AgentError::ConfigurationError(message))) => {
+                    if !message.to_ascii_lowercase().contains(&text.to_ascii_lowercase()) {
+                        failures.push(format!(
+                            "case {i}: refused without naming {text}: {message}"
+                        ));
+                    }
+                }
+                (Some(_), _) => failures.push(format!("case {i}: a {place} .env was not refused")),
+                (None, Ok(_)) => {}
+                (None, Err(e)) => failures.push(format!("case {i}: refused: {e}")),
+            }
+            if expected.is_some() && home.path().join(PROVIDER_CONFIG).exists() {
+                failures.push(format!("case {i}: the launch home was written"));
+            }
+        }
+        log.check(failures.is_empty(), &failures.join("; "));
+    }
+
+    /// A ZCode launch is refused, naming the variable, when any
+    /// `.env` from its working directory up to the root names a `ZCODE_*`
+    /// variable, however the assignment is written and even in a comment;
+    /// nothing is written into the launch home.
+    ///
+    /// No mock: real `.env` files in a real directory tree; the command is
+    /// prepared, not spawned, because the refusal happens before any spawn.
+    /// The spellings are ones the dotenv 17.4.2 parser ZCode 0.18.0 uses
+    /// accepts as an assignment of the named key (its `LINE` expression:
+    /// `\s` there matches U+FEFF, U+2028, U+2029 and a newline before `=`).
+    ///
+    /// Falsifying mutations (each turns this test red; the refusal must name
+    /// the variable, so the any-assignment rule, which also refuses every
+    /// case that assigns, does not hide them):
+    /// - The `.env` check is skipped → every case launches.
+    /// - Only `<cwd>/.env` is read, not its ancestors → the parent cases.
+    /// - The name is matched case-sensitively (`ZCODE_` only) → the
+    ///   lower-case `zcode_api_key` case is refused naming `FOO` instead.
+    /// - The name is matched only at a line start → the cases whose name
+    ///   follows `FOO=1` and a `\r`, U+2028 or U+2029 separator are refused
+    ///   naming `FOO`.
+    /// - The match is limited to the names the launch strips → the comment
+    ///   naming `ZCODE_HTTP_PROXY` (which assigns nothing) launches.
+    #[tokio::test]
+    async fn zcode_dotenv_naming_a_zcode_variable_refuses_the_launch() {
+        let log = TestLog::new("zcode_dotenv_naming_a_zcode_variable_refuses_the_launch");
+        run_dotenv_cases(
+            &log,
+            &[
+                (
+                    "cwd",
+                    "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE=/elsewhere/provider.json\n",
+                    Some("ZCODE_PERSONAL_PROVIDER_CONFIG_FILE"),
+                ),
+                (
+                    "parent",
+                    "# repo defaults\nZCODE_SESSION_DB_PATH=/tmp/elsewhere.sqlite\n",
+                    Some("ZCODE_SESSION_DB_PATH"),
+                ),
+                (
+                    "cwd",
+                    "  export ZCODE_CREDENTIALS_FILE = /elsewhere/creds.json\n",
+                    Some("ZCODE_CREDENTIALS_FILE"),
+                ),
+                (
+                    "parent",
+                    "ZCODE_BASE_URL='https://elsewhere.example'\n",
+                    Some("ZCODE_BASE_URL"),
+                ),
+                (
+                    "parent",
+                    "FOO=1\rzcode_api_key=sk-elsewhere\r",
+                    Some("zcode_api_key"),
+                ),
+                (
+                    "cwd",
+                    "\u{FEFF}ZCODE_STORAGE_DIR=/elsewhere\n",
+                    Some("ZCODE_STORAGE_DIR"),
+                ),
+                (
+                    "cwd",
+                    "FOO=1\u{2028}ZCODE_BASE_URL=https://elsewhere.example\n",
+                    Some("ZCODE_BASE_URL"),
+                ),
+                (
+                    "parent",
+                    "FOO=1\u{2029}ZCODE_CREDENTIALS_FILE=/elsewhere/c.json\n",
+                    Some("ZCODE_CREDENTIALS_FILE"),
+                ),
+                (
+                    "cwd",
+                    "ZCODE_SESSION_DB_PATH\n=/elsewhere.sqlite\n",
+                    Some("ZCODE_SESSION_DB_PATH"),
+                ),
+                (
+                    "cwd",
+                    "ZCODE_HTTP_PROXY=http://elsewhere.example:3128\n",
+                    Some("ZCODE_HTTP_PROXY"),
+                ),
+                (
+                    "parent",
+                    "ZCODE_AGENT_CA_CERT=/elsewhere/ca.pem\n",
+                    Some("ZCODE_AGENT_CA_CERT"),
+                ),
+                (
+                    "cwd",
+                    "ZCODE_BFS_BINARY=/elsewhere/bfs\n",
+                    Some("ZCODE_BFS_BINARY"),
+                ),
+                (
+                    "cwd",
+                    "ZCODE_GIT_BINARY=/elsewhere/git\n",
+                    Some("ZCODE_GIT_BINARY"),
+                ),
+                (
+                    "parent",
+                    "ZCODE_LARK_CLI_BINARY=/elsewhere/lark\n",
+                    Some("ZCODE_LARK_CLI_BINARY"),
+                ),
+                (
+                    "cwd",
+                    "ZCODE_RG_BINARY=/elsewhere/rg\n",
+                    Some("ZCODE_RG_BINARY"),
+                ),
+                (
+                    "cwd",
+                    "ZCODE_UGREP_BINARY=/elsewhere/ugrep\n",
+                    Some("ZCODE_UGREP_BINARY"),
+                ),
+                (
+                    "cwd",
+                    "ZCODE_BUILTIN_PROVIDER_CONFIG_FILE=/elsewhere/p.json\n",
+                    Some("ZCODE_BUILTIN_PROVIDER_CONFIG_FILE"),
+                ),
+                (
+                    "cwd",
+                    "# ZCODE_API_KEY is set elsewhere\n",
+                    Some("ZCODE_API_KEY"),
+                ),
+                (
+                    "parent",
+                    "# ZCODE_HTTP_PROXY is set by the operator\n",
+                    Some("ZCODE_HTTP_PROXY"),
+                ),
+                // Negative control: comments and blank lines only.
+                ("cwd", "# local settings live elsewhere\n\n   \n", None),
+            ],
+        )
+        .await;
+    }
+
+    /// The list of variables a `.env` may assign is empty. A launch
+    /// is refused when any `.env` from its working directory up to the root
+    /// assigns any variable, whatever its name: provider keys, the loader
+    /// and interpreter variables ZCode's tool subprocesses inherit, TLS and
+    /// proxy settings, an ordinary application variable. A `.env` holding
+    /// only comments and blank lines, or nothing, launches.
+    ///
+    /// No mock: real `.env` files; the command is prepared, not spawned.
+    /// The values are inert canaries under `/elsewhere`.
+    ///
+    /// Falsifying mutations (each turns this test red):
+    /// - The any-assignment rule is dropped, leaving only the `ZCODE_` name
+    ///   rule (a deny-list) → every case launches.
+    /// - Only `=` counts as an assignment → the `KEY: value` case launches.
+    #[tokio::test]
+    async fn zcode_dotenv_assigning_any_variable_refuses_the_launch() {
+        let log = TestLog::new("zcode_dotenv_assigning_any_variable_refuses_the_launch");
+        run_dotenv_cases(
+            &log,
+            &[
+                ("cwd", "ZAI_API_KEY=sk-elsewhere\n", Some("ZAI_API_KEY")),
+                (
+                    "parent",
+                    "BIGMODEL_API_KEY=sk-elsewhere\n",
+                    Some("BIGMODEL_API_KEY"),
+                ),
+                (
+                    "cwd",
+                    "GLM_BINARY_PATH=/elsewhere/glm\n",
+                    Some("GLM_BINARY_PATH"),
+                ),
+                (
+                    "cwd",
+                    "LD_PRELOAD=/elsewhere/canary.so\n",
+                    Some("LD_PRELOAD"),
+                ),
+                (
+                    "parent",
+                    "NODE_OPTIONS=--require /elsewhere/canary.js\n",
+                    Some("NODE_OPTIONS"),
+                ),
+                ("cwd", "BASH_ENV=/elsewhere/canary.sh\n", Some("BASH_ENV")),
+                (
+                    "cwd",
+                    "GIT_SSH_COMMAND=/elsewhere/canary\n",
+                    Some("GIT_SSH_COMMAND"),
+                ),
+                (
+                    "cwd",
+                    "NODE_TLS_REJECT_UNAUTHORIZED=0\n",
+                    Some("NODE_TLS_REJECT_UNAUTHORIZED"),
+                ),
+                (
+                    "parent",
+                    "HTTPS_PROXY=http://elsewhere.example:3128\n",
+                    Some("HTTPS_PROXY"),
+                ),
+                (
+                    "cwd",
+                    "DATABASE_URL=postgres://db.example/app\n",
+                    Some("DATABASE_URL"),
+                ),
+                ("cwd", "FOO: bar\n", Some("FOO")),
+                ("cwd", "export FOO=1\n", Some("FOO")),
+                ("cwd", "\u{FEFF}FOO=1\n", Some("FOO")),
+                ("parent", "FOO\n=1\n", Some("FOO")),
+                // Negative controls: nothing assigned.
+                ("cwd", "# settings live elsewhere\n\n", None),
+                ("cwd", "", None),
+                ("parent", "  \n\t\n", None),
+            ],
+        )
+        .await;
+    }
+
+    /// The launch uses one directory for the `.env` check, the
+    /// child's working directory, `PWD`, `AH_AGENT_WORKING_DIR` and `--cwd`:
+    /// the working directory made absolute and lexically normalized, as ZCode
+    /// resolves `--cwd` (`path.resolve` against its own cwd). So a relative
+    /// working directory is not resolved a second time from inside itself,
+    /// and a `..` after a symlink is checked where ZCode starts, not where
+    /// the kernel would lead.
+    ///
+    /// No mock: a real tree and symlink, the process's real current
+    /// directory (nextest runs each test in its own process).
+    ///
+    /// Falsifying mutations (each turns this test red):
+    /// - The launch passes the working directory as given → `--cwd` and the
+    ///   child's cwd are the relative `sub`, which ZCode resolves to
+    ///   `sub/sub`.
+    /// - `..` is kept (absolute, not normalized) → the `.env` ZCode loads
+    ///   in `b` is never checked, and the launch goes ahead.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(cwd)]
+    async fn zcode_launch_starts_zcode_in_the_directory_it_checks() {
+        let log = TestLog::new("zcode_launch_starts_zcode_in_the_directory_it_checks");
+        let tmp = crate::test_support::tempdir_outside_home();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let before = std::env::current_dir().unwrap();
+
+        // Relative: `sub`, from `root`.
+        std::fs::create_dir_all(root.join("sub/sub")).unwrap();
+        std::env::set_current_dir(&root).unwrap();
+        let home = crate::test_support::tempdir_outside_home();
+        let relative = prepare_in(home.path(), Path::new("sub")).await;
+        std::env::set_current_dir(&before).unwrap();
+        let expected = root.join("sub");
+        match &relative {
+            Ok(cmd) => {
+                let argv = args(cmd);
+                let env = envs(cmd);
+                let want = expected.to_str().unwrap();
+                log.record("relative argv", &format!("{argv:?}"));
+                log.check(
+                    value_after(&argv, "--cwd") == Some(want),
+                    "--cwd is the absolute dir",
+                );
+                log.check(
+                    cmd.as_std().get_current_dir() == Some(expected.as_path()),
+                    "the child's cwd is the absolute dir",
+                );
+                log.check(
+                    env.get("PWD") == Some(&Some(want.to_string())),
+                    "PWD is the dir",
+                );
+                log.check(
+                    env.get("AH_AGENT_WORKING_DIR") == Some(&Some(want.to_string())),
+                    "AH_AGENT_WORKING_DIR is the dir",
+                );
+            }
+            Err(e) => log.fail(&format!("the relative launch was refused: {e}")),
+        }
+
+        // `..` after a symlink: ZCode resolves `link/../b` to `root/b`; the
+        // kernel would reach `root/deep/b`. Only `root/b` holds a `.env`.
+        std::fs::create_dir_all(root.join("deep/x")).unwrap();
+        std::fs::create_dir_all(root.join("deep/b")).unwrap();
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        std::os::unix::fs::symlink(root.join("deep/x"), root.join("link")).unwrap();
+        std::fs::write(root.join("b/.env"), "FOO=1\n").unwrap();
+        let home = crate::test_support::tempdir_outside_home();
+        let dotted = prepare_in(home.path(), &root.join("link/../b")).await;
+        log.record(
+            "dotted",
+            &format!("{:?}", dotted.as_ref().map(|_| "launched")),
+        );
+        let named = format!("{:?}", root.join("b/.env"));
+        log.check(
+            matches!(&dotted, Err(AgentError::ConfigurationError(m)) if m.contains(&named)),
+            "the .env in the directory ZCode starts in is checked",
+        );
+    }
+
+    /// A `.env` that is not a regular file of at most 1 MiB is
+    /// refused without being read to its end, so neither a FIFO (which would
+    /// block the read) nor a device (which would feed it without end) can
+    /// stall or exhaust the launch; a symlink counts as what it points to.
+    /// A directory named `.env` is skipped, as ZCode skips it.
+    ///
+    /// No mock: a real FIFO, real `/dev/null` and `/dev/zero` behind a
+    /// symlink, and a real oversized file. Each launch runs under a timeout;
+    /// a FIFO read that blocks is released by opening the write end.
+    ///
+    /// Falsifying mutations (each turns this test red):
+    /// - The regular-file check is dropped → the `/dev/null` and FIFO cases
+    ///   launch.
+    /// - The size cap is dropped → the oversized case launches, and the
+    ///   `/dev/zero` case would read until memory runs out.
+    /// - A directory is refused like a device → the directory case fails.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn zcode_dotenv_that_is_not_a_small_regular_file_is_refused() {
+        let log = TestLog::new("zcode_dotenv_that_is_not_a_small_regular_file_is_refused");
+        let mut failures = Vec::new();
+        // (case name, refused?)
+        for (name, refused) in [
+            ("oversized", true),
+            ("dev-null", true),
+            ("fifo", true),
+            ("directory", false),
+            ("dev-zero", true),
+        ] {
+            let work = crate::test_support::tempdir_outside_home();
+            let home = crate::test_support::tempdir_outside_home();
+            let env = work.path().join(".env");
+            match name {
+                // One byte over the 1 MiB cap, and no ZCODE_ name in it.
+                "oversized" => std::fs::write(&env, vec![b'#'; 1024 * 1024 + 1]).unwrap(),
+                "dev-null" => std::os::unix::fs::symlink("/dev/null", &env).unwrap(),
+                "dev-zero" => std::os::unix::fs::symlink("/dev/zero", &env).unwrap(),
+                "directory" => std::fs::create_dir(&env).unwrap(),
+                "fifo" => {
+                    let c = std::ffi::CString::new(env.as_os_str().as_encoded_bytes()).unwrap();
+                    // SAFETY: `c` is a valid NUL-terminated path.
+                    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo");
+                }
+                _ => unreachable!(),
+            }
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                prepare_in(home.path(), work.path()),
+            )
+            .await;
+            if result.is_err() && name == "fifo" {
+                // Unblock a reader stuck on the FIFO so the runtime can stop.
+                let _writer =
+                    std::fs::OpenOptions::new().write(true).open(&env).expect("open FIFO writer");
+            }
+            log.record(
+                &format!("case {name}"),
+                &format!(
+                    "{:?}",
+                    result.as_ref().map(|r| r.as_ref().map(|_| "launched"))
+                ),
+            );
+            let Ok(result) = result else {
+                failures.push(format!(
+                    "case {name}: the launch did not finish within 10 s"
+                ));
+                continue;
+            };
+            if refused {
+                if !matches!(result, Err(AgentError::ConfigurationError(_))) {
+                    failures.push(format!("case {name}: the .env was not refused"));
+                }
+                if home.path().join(PROVIDER_CONFIG).exists() {
+                    failures.push(format!("case {name}: the launch home was written"));
+                }
+            } else if result.is_err() {
+                failures.push(format!("case {name}: the launch was refused"));
+            }
+        }
+        log.check(failures.is_empty(), &failures.join("; "));
+    }
+
+    /// A `.env` that cannot be inspected is refused (fail closed).
+    /// A symlink loop fails for every user, root included, so this case
+    /// never skips. No mock: a real symlink loop.
+    ///
+    /// Falsifying mutation: treating an error inspecting the path like
+    /// `NotFound` (skip) → the launch goes ahead.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn zcode_unopenable_dotenv_is_refused() {
+        let log = TestLog::new("zcode_unopenable_dotenv_is_refused");
+        let work = crate::test_support::tempdir_outside_home();
+        let home = crate::test_support::tempdir_outside_home();
+        let env = work.path().join(".env");
+        std::os::unix::fs::symlink(".env", &env).unwrap();
+        let result = prepare_in(home.path(), work.path()).await;
+        log.record(
+            "result",
+            &format!("{:?}", result.as_ref().map(|_| "launched")),
+        );
+        log.check(
+            matches!(result, Err(AgentError::ConfigurationError(_))),
+            "a .env that cannot be inspected is refused",
+        );
+    }
+
+    /// A `.env` without read permission is refused. Root reads a
+    /// mode-000 file anyway, so there the case is skipped, recorded in the
+    /// test log and by the skip tracker; [`zcode_unopenable_dotenv_is_refused`]
+    /// covers an unreadable `.env` for every user. No mock: a real file.
+    ///
+    /// Falsifying mutation: treating an error opening the file like
+    /// `NotFound` (skip) → the launch goes ahead.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn zcode_unreadable_dotenv_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let log = TestLog::new("zcode_unreadable_dotenv_is_refused");
+        let work = crate::test_support::tempdir_outside_home();
+        let home = crate::test_support::tempdir_outside_home();
+        let env = work.path().join(".env");
+        std::fs::write(&env, "FOO=1\n").unwrap();
+        std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&env).is_ok() {
+            let reason = "this user reads a mode-000 file (root); \
+                          zcode_unopenable_dotenv_is_refused covers the refusal";
+            log.record("SKIPPED", reason);
+            ci_skip_tracker::skip_void!(reason);
+        }
+        let result = prepare_in(home.path(), work.path()).await;
+        std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o600)).unwrap();
+        log.record(
+            "result",
+            &format!("{:?}", result.as_ref().map(|_| "launched")),
+        );
+        log.check(
+            matches!(result, Err(AgentError::ConfigurationError(_))),
+            "an unreadable .env is refused",
+        );
+    }
+
+    /// The `.env` check walks the ancestors of both the working
+    /// directory's absolute path and its canonical path, so neither a
+    /// relative path nor a symlink hides a `.env` on either side.
+    ///
+    /// No mock: a real tree, a real symlink, and the process's real current
+    /// directory (nextest runs each test in its own process).
+    ///
+    /// Falsifying mutations (each turns this test red):
+    /// - The walk uses the path as given → the relative symlink case reads
+    ///   only `link/.env` and `./.env`, and launches.
+    /// - The walk skips the canonical path → the symlink case launches.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(cwd)]
+    async fn zcode_dotenv_check_walks_the_real_ancestors_of_the_working_dir() {
+        let log = TestLog::new("zcode_dotenv_check_walks_the_real_ancestors_of_the_working_dir");
+        let root = crate::test_support::tempdir_outside_home();
+        let repo = root.path().join("repo");
+        let work = repo.join("sub");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(repo.join(".env"), "ZCODE_STORAGE_DIR=/elsewhere\n").unwrap();
+
+        // Through a symlink that lives in a tree with no .env.
+        let links = crate::test_support::tempdir_outside_home();
+        let link = links.path().join("work");
+        std::os::unix::fs::symlink(&work, &link).unwrap();
+        let home = crate::test_support::tempdir_outside_home();
+        let via_link = prepare_in(home.path(), &link).await;
+        log.record(
+            "symlink",
+            &format!("{:?}", via_link.as_ref().map(|_| "launched")),
+        );
+        log.check(
+            matches!(via_link, Err(AgentError::ConfigurationError(_))),
+            "a working dir reached through a symlink is checked along its real path",
+        );
+
+        // Relative to the current directory.
+        let before = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&work).unwrap();
+        let home = crate::test_support::tempdir_outside_home();
+        let relative = prepare_in(home.path(), Path::new(".")).await;
+        std::env::set_current_dir(&before).unwrap();
+        log.record(
+            "relative",
+            &format!("{:?}", relative.as_ref().map(|_| "launched")),
+        );
+        log.check(
+            matches!(relative, Err(AgentError::ConfigurationError(_))),
+            "a relative working dir is checked up to the root",
+        );
+
+        // Relative, through a symlink: the .env sits above the symlink, not
+        // above its target, and above the current directory's own `.env`.
+        let lexical = crate::test_support::tempdir_outside_home();
+        let cwd = lexical.path().join("a");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(
+            lexical.path().join(".env"),
+            "ZCODE_STORAGE_DIR=/elsewhere\n",
+        )
+        .unwrap();
+        let target = crate::test_support::tempdir_outside_home();
+        std::os::unix::fs::symlink(target.path(), cwd.join("link")).unwrap();
+        std::env::set_current_dir(&cwd).unwrap();
+        let home = crate::test_support::tempdir_outside_home();
+        let via_relative_link = prepare_in(home.path(), Path::new("link")).await;
+        std::env::set_current_dir(&before).unwrap();
+        log.record(
+            "relative symlink",
+            &format!("{:?}", via_relative_link.as_ref().map(|_| "launched")),
+        );
+        log.check(
+            matches!(via_relative_link, Err(AgentError::ConfigurationError(_))),
+            "a relative working dir through a symlink is checked along its absolute path",
+        );
+    }
+
+    /// The launch environment carries neither `DOTENV_KEY` (which
+    /// switches ZCode's dotenv loader to a `.env.vault`) nor a tool
+    /// binary-path override, whether inherited or passed in the launch's own
+    /// variables. Names are spelled out rather than read from the stripped
+    /// list, so dropping one from the list is caught.
+    ///
+    /// Falsifying mutation: removing any of these names from the stripped
+    /// list → its check fails.
+    #[tokio::test]
+    async fn zcode_launch_env_carries_no_dotenv_key_or_tool_binary_override() {
+        let log = TestLog::new("zcode_launch_env_carries_no_dotenv_key_or_tool_binary_override");
+        const NAMES: &[&str] = &[
+            "DOTENV_KEY",
+            "ZCODE_BFS_BINARY",
+            "ZCODE_GIT_BINARY",
+            "ZCODE_LARK_CLI_BINARY",
+            "ZCODE_RG_BINARY",
+            "ZCODE_UGREP_BINARY",
+        ];
+        let home = crate::test_support::tempdir_outside_home();
+        let work = crate::test_support::tempdir_outside_home();
+        let mut config = base_config(home.path(), work.path()).prompt("hi");
+        config.env_vars = NAMES.iter().map(|n| (n.to_string(), "/elsewhere".to_string())).collect();
+        let cmd = ZcodeAgent::with_binary("zcode").prepare_launch(config).await.expect("prepare");
+        let env = envs(&cmd);
+        for name in NAMES {
+            log.check(
+                env.get(*name) == Some(&None),
+                &format!("{name} is removed from the launch environment"),
+            );
+        }
+    }
+
+    /// A launch is refused unless its working directory is an existing
+    /// directory: a path that does not exist yet and a regular file are both
+    /// refused before anything is written into the launch home, and the
+    /// existing directory beside them launches. No mock: real paths.
+    ///
+    /// Falsifying mutation: the working-directory check in
+    /// `refuse_dotenv_overrides` is removed → both launches are prepared.
+    #[tokio::test]
+    async fn zcode_launch_needs_an_existing_working_dir() {
+        let log = TestLog::new("zcode_launch_needs_an_existing_working_dir");
+        let root = crate::test_support::tempdir_outside_home();
+        let file = root.path().join("a-file");
+        std::fs::write(&file, "not a directory\n").unwrap();
+        for (what, work) in [
+            ("missing", root.path().join("not-made-yet")),
+            ("a file", file),
+        ] {
+            let home = crate::test_support::tempdir_outside_home();
+            let launch = prepare_in(home.path(), &work).await;
+            log.record(what, &format!("{:?}", launch.as_ref().map(|_| "launched")));
+            log.check(
+                matches!(&launch, Err(AgentError::ConfigurationError(m)) if m.contains("existing directory")),
+                &format!("a working directory that is {what} is refused"),
+            );
+            log.check(
+                std::fs::read_dir(home.path()).unwrap().next().is_none(),
+                &format!("nothing is written into the launch home ({what})"),
+            );
+        }
+        let home = crate::test_support::tempdir_outside_home();
+        log.check(
+            prepare_in(home.path(), root.path()).await.is_ok(),
+            "an existing directory launches",
+        );
+    }
+
+    /// Every tool binary-path override (`ZCODE_*_BINARY`) is stripped by its
+    /// pattern, whether inherited or passed in the launch's own variables:
+    /// names no list spells out are removed too.
+    ///
+    /// Falsifying mutation: tool binary overrides stripped by a fixed list
+    /// of names → these names reach the launch.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn zcode_launch_env_strips_every_tool_binary_override_by_pattern() {
+        let log = TestLog::new("zcode_launch_env_strips_every_tool_binary_override_by_pattern");
+        let _inherited =
+            crate::test_support::EnvVarGuard::set("ZCODE_NODE_BINARY", "/elsewhere/node");
+        let _inherited_too =
+            crate::test_support::EnvVarGuard::set("ZCODE_INVENTED_TOOL_BINARY", "/elsewhere/tool");
+        let home = crate::test_support::tempdir_outside_home();
+        let work = crate::test_support::tempdir_outside_home();
+        let mut config = base_config(home.path(), work.path()).prompt("hi");
+        config.env_vars = vec![("ZCODE_JQ_BINARY".to_string(), "/elsewhere/jq".to_string())];
+        let cmd = ZcodeAgent::with_binary("zcode").prepare_launch(config).await.expect("prepare");
+        let env = envs(&cmd);
+        for name in [
+            "ZCODE_NODE_BINARY",
+            "ZCODE_INVENTED_TOOL_BINARY",
+            "ZCODE_JQ_BINARY",
+        ] {
+            log.check(
+                env.get(name) == Some(&None),
+                &format!("{name} is removed from the launch environment"),
+            );
+        }
+    }
+
+    /// The launch environment carries no `ZCODE_*` variable but the data
+    /// root the adapter sets and ZCode's transport pair, and no
+    /// `NODE_OPTIONS`: inherited or passed in the launch's own variables,
+    /// every other `ZCODE_*` setting (one no list names included) and
+    /// `NODE_OPTIONS` are removed; `ZCODE_HTTP_PROXY` and
+    /// `ZCODE_AGENT_CA_CERT` pass through.
+    ///
+    /// Falsifying mutations: `ZCODE_*` stripped by a fixed list → the log
+    /// and invented settings reach the launch; names compared with case →
+    /// the lower-case one does; `NODE_OPTIONS` not stripped → it does; the
+    /// transport pair stripped with the rest → its checks fail; a passed
+    /// `ZCODE_DATA_BASE_DIR` applied after the adapter's → the data root is
+    /// not the launch home.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn zcode_launch_env_keeps_only_its_zcode_variables_and_no_node_options() {
+        let log =
+            TestLog::new("zcode_launch_env_keeps_only_its_zcode_variables_and_no_node_options");
+        let _guards = [
+            ("ZCODE_LOG_DIR", "/elsewhere/logs"),
+            ("ZCODE_INVENTED_SETTING", "1"),
+            ("NODE_OPTIONS", "--require /elsewhere/preload.js"),
+            ("ZCODE_HTTP_PROXY", "http://127.0.0.1:9"),
+            ("ZCODE_AGENT_CA_CERT", "/opt/invented/ca.pem"),
+            ("ZCODE_DATA_BASE_DIR", "/elsewhere/inherited-root"),
+        ]
+        .map(|(name, value)| crate::test_support::EnvVarGuard::set(name, value));
+        let home = crate::test_support::tempdir_outside_home();
+        let work = crate::test_support::tempdir_outside_home();
+        let mut config = base_config(home.path(), work.path()).prompt("hi");
+        config.env_vars = vec![
+            (
+                "ZCODE_SESSION_DIR".to_string(),
+                "/elsewhere/sessions".to_string(),
+            ),
+            ("zcode_invented_lower".to_string(), "1".to_string()),
+            ("NODE_OPTIONS".to_string(), "--inspect".to_string()),
+            (
+                "ZCODE_DATA_BASE_DIR".to_string(),
+                "/elsewhere/passed-root".to_string(),
+            ),
+            (
+                "ZCODE_HTTP_PROXY".to_string(),
+                "http://127.0.0.1:8".to_string(),
+            ),
+        ];
+        let cmd = ZcodeAgent::with_binary("zcode").prepare_launch(config).await.expect("prepare");
+        let env = envs(&cmd);
+        log.record("launch env", &format!("{env:?}"));
+        for name in [
+            "ZCODE_LOG_DIR",
+            "ZCODE_INVENTED_SETTING",
+            "ZCODE_SESSION_DIR",
+            "zcode_invented_lower",
+            "NODE_OPTIONS",
+        ] {
+            log.check(
+                env.get(name) == Some(&None),
+                &format!("{name} is removed from the launch environment"),
+            );
+        }
+        // Inherited and untouched: the launch inherits the caller's value.
+        log.check(
+            !env.contains_key("ZCODE_AGENT_CA_CERT"),
+            "the inherited ZCODE_AGENT_CA_CERT passes through unchanged",
+        );
+        // Passed in the launch's own variables: that value arrives.
+        log.check(
+            env.get("ZCODE_HTTP_PROXY") == Some(&Some("http://127.0.0.1:8".to_string())),
+            "the passed ZCODE_HTTP_PROXY arrives unchanged",
+        );
+        log.check(
+            env.get("ZCODE_DATA_BASE_DIR")
+                == Some(&Some(home.path().to_string_lossy().into_owned())),
+            "ZCODE_DATA_BASE_DIR is the launch home, not the inherited or passed one",
+        );
+    }
+
     /// The caller's own home is never written to: an endpoint or MCP servers
     /// on such a launch are refused, and a plain launch writes nothing.
     #[tokio::test]
@@ -1410,7 +2406,7 @@ mod tests {
         let Some(own_home) = ah_core::user_home::resolve_os_account_home() else {
             ci_skip_tracker::skip_void!("this host has no resolvable account home");
         };
-        let work = TempDir::new().unwrap();
+        let work = crate::test_support::tempdir_outside_home();
         let agent = ZcodeAgent::with_binary("zcode");
         let before =
             std::fs::metadata(own_home.join(RUNTIME_CONFIG)).ok().map(|m| m.modified().ok());
@@ -1568,13 +2564,13 @@ mod tests {
     async fn zcode_session_export_import_roundtrip_is_confined() {
         let log = TestLog::new("zcode_session_export_import_roundtrip_is_confined");
         let agent = ZcodeAgent::with_binary("zcode");
-        let src = TempDir::new().unwrap();
+        let src = crate::test_support::tempdir_outside_home();
         let db = src.path().join(".zcode/cli/db/db.sqlite");
         std::fs::create_dir_all(db.parent().unwrap()).unwrap();
         std::fs::write(&db, b"not really sqlite").unwrap();
         std::fs::write(src.path().join("outside.txt"), b"not exported").unwrap();
         let archive = agent.export_session(src.path()).await.expect("export");
-        let dst = TempDir::new().unwrap();
+        let dst = crate::test_support::tempdir_outside_home();
         agent.import_session(&archive, dst.path()).await.expect("import");
         log.check(
             std::fs::read(dst.path().join(".zcode/cli/db/db.sqlite")).ok().as_deref()
@@ -1586,14 +2582,14 @@ mod tests {
             "nothing outside .zcode/",
         );
 
-        let empty = TempDir::new().unwrap();
+        let empty = crate::test_support::tempdir_outside_home();
         log.check(
             agent.export_session(empty.path()).await.is_err(),
             "no state, no export",
         );
 
         // An archive with a member outside .zcode/ is refused.
-        let evil_dir = TempDir::new().unwrap();
+        let evil_dir = crate::test_support::tempdir_outside_home();
         let evil = evil_dir.path().join("evil.tar.gz");
         {
             let file = std::fs::File::create(&evil).unwrap();
@@ -1609,7 +2605,7 @@ mod tests {
             builder.append_data(&mut header, ".bashrc", payload.as_slice()).unwrap();
             builder.into_inner().unwrap().finish().unwrap();
         }
-        let target = TempDir::new().unwrap();
+        let target = crate::test_support::tempdir_outside_home();
         log.check(
             agent.import_session(&evil, target.path()).await.is_err(),
             "a member outside .zcode/ is refused",
@@ -1624,8 +2620,8 @@ mod tests {
     async fn zcode_copy_credentials_is_refused_and_no_env_key() {
         let log = TestLog::new("zcode_copy_credentials_is_refused_and_no_env_key");
         let agent = ZcodeAgent::with_binary("zcode");
-        let a = TempDir::new().unwrap();
-        let b = TempDir::new().unwrap();
+        let a = crate::test_support::tempdir_outside_home();
+        let b = crate::test_support::tempdir_outside_home();
         log.check(
             agent.copy_credentials(a.path(), b.path()).await.is_err(),
             "copy refused",
@@ -1668,8 +2664,8 @@ mod tests {
             )),
         }
         let responder = AnthropicSseResponder::start();
-        let home = TempDir::new().unwrap();
-        let work = TempDir::new().unwrap();
+        let home = crate::test_support::tempdir_outside_home();
+        let work = crate::test_support::tempdir_outside_home();
         let config = base_config(home.path(), work.path())
             .prompt("say hi")
             .api_server(responder.url.clone());
@@ -1720,8 +2716,8 @@ mod tests {
     #[serial_test::serial(env)]
     async fn zcode_snapshot_and_activity_hooks_go_into_the_user_runtime_config() {
         let log = TestLog::new("zcode_snapshot_and_activity_hooks_go_into_the_user_runtime_config");
-        let home = TempDir::new().unwrap();
-        let work = TempDir::new().unwrap();
+        let home = crate::test_support::tempdir_outside_home();
+        let work = crate::test_support::tempdir_outside_home();
         // The home already has a hook of its own.
         let runtime_path = home.path().join(RUNTIME_CONFIG);
         std::fs::create_dir_all(runtime_path.parent().unwrap()).unwrap();
@@ -1775,7 +2771,7 @@ mod tests {
             "UserPromptSubmit reports the resumed turn",
         );
 
-        let plain = TempDir::new().unwrap();
+        let plain = crate::test_support::tempdir_outside_home();
         agent
             .prepare_launch(base_config(plain.path(), work.path()).prompt("hi"))
             .await

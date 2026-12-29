@@ -1046,7 +1046,7 @@ impl AgentExecutor for MuseAgent {
         tokio::task::spawn_blocking(move || Self::archive_is_confined_to_muse_roots(&archive))
             .await
             .map_err(|e| AgentError::SessionImportFailed(format!("Import check failed: {e}")))??;
-        import_directory(session_archive, home_dir).await
+        import_directory(session_archive, home_dir, home_dir).await
     }
 
     /// Normalize `muse exec` output.
@@ -1260,6 +1260,25 @@ mod tests {
 
         fn was_contacted(&self) -> bool {
             self.listener.accept().is_ok()
+        }
+
+        /// Connects to the tripwire once and reports whether
+        /// [`Self::was_contacted`] saw it, consuming that connection: a
+        /// tripwire that cannot see a connection proves nothing by staying
+        /// quiet.
+        fn detects_a_connection(&self) -> bool {
+            let addr = self.listener.local_addr().expect("tripwire address");
+            let Ok(_stream) = std::net::TcpStream::connect(addr) else {
+                return false;
+            };
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if self.was_contacted() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
         }
     }
 
@@ -2460,9 +2479,13 @@ done
     /// `muse plugins` commands, and the real `muse exec`, against the
     /// scenario LLM mock (`tests/scenarios/e2e/muse-simple-message.yaml`: one
     /// scripted `read_file` call), runs the snapshot command exactly once,
-    /// after that call. The session log records the plugin's one hook run;
-    /// the seeded `settings.json` keeps its key beside the hook's trust
-    /// record; nothing reaches the proxy tripwire. Only the LLM is mocked.
+    /// after that call. A Muse whose session log records hook runs (1.4.8
+    /// writes `hook_run_terminal`) records the plugin's one completed hook
+    /// run; Muse 1.4.28 writes no hook-run record, and the snapshot
+    /// command's own single run is then the evidence. The seeded
+    /// `settings.json` keeps its key beside the hook's trust record. The
+    /// proxy tripwire is shown to detect a connection before the run, and
+    /// nothing reaches it during the run. Only the LLM is mocked.
     ///
     /// @spec specs/3rd-Party-Agents/Muse.md#support-for-custom-hooks
     #[tokio::test]
@@ -2493,6 +2516,12 @@ done
             &log,
         );
         let tripwire = Tripwire::new();
+        // Positive guard: the tripwire sees a connection, so its silence
+        // after the run is a measurement, not a blind spot.
+        log.check(
+            tripwire.detects_a_connection(),
+            "the proxy tripwire detects a connection before the run",
+        );
         let mut config = base_config(&home, &work)
             .prompt("Read notes.txt and tell me the code word it contains")
             .api_server(mock.base_url())
@@ -2556,14 +2585,23 @@ done
         );
         let session = std::fs::read_to_string(&sessions[0]).expect("read the session log");
         let hook_key = format!("plugin:{SNAPSHOT_PLUGIN_ID}:{SNAPSHOT_HOOK_ID}");
-        let terminal: Vec<_> =
-            session.lines().filter(|line| line.contains("\"hook_run_terminal\"")).collect();
-        log.check(
-            terminal.len() == 1
-                && terminal[0].contains(&hook_key)
-                && terminal[0].contains("\"status\":\"completed\""),
-            &format!("one completed {hook_key} hook run: {terminal:?}"),
-        );
+        if session.contains("\"hook_run_") {
+            let terminal: Vec<_> =
+                session.lines().filter(|line| line.contains("\"hook_run_terminal\"")).collect();
+            log.check(
+                terminal.len() == 1
+                    && terminal[0].contains(&hook_key)
+                    && terminal[0].contains("\"status\":\"completed\""),
+                &format!("one completed {hook_key} hook run: {terminal:?}"),
+            );
+        } else {
+            // Muse 1.4.28 records no hook run in its session log; the single
+            // snapshot invocation checked above is the hook's run.
+            log.record(
+                "hook run record",
+                "none in the session log (this Muse writes no hook-run record)",
+            );
+        }
 
         let settings: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(home.join(".config/muse/settings.json"))
@@ -2577,10 +2615,12 @@ done
                     == true,
             &format!("seeded key and hook trust both in settings.json: {settings}"),
         );
-        log.check(
-            !tripwire.was_contacted(),
-            "no request may reach the proxy tripwire",
+        let contacted = tripwire.was_contacted();
+        log.record(
+            "proxy tripwire after the run",
+            &format!("contacted={contacted}"),
         );
+        log.check(!contacted, "no request may reach the proxy tripwire");
     }
 
     /// The Seatbelt profile and wrapper spell awkward paths exactly: the SBPL

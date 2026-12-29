@@ -226,13 +226,12 @@ impl Scope {
         match self {
             Scope::BuiltIn | Scope::System | Scope::Managed | Scope::User => LayerClass::Host,
             Scope::Env | Scope::CliConfig | Scope::Flags => LayerClass::ProcessInput,
-            Scope::DbOrg
-            | Scope::DbTeam
-            | Scope::WorkspaceFile
+            Scope::DbOrg | Scope::DbTeam => LayerClass::OrganizationDatabase,
+            Scope::WorkspaceFile
             | Scope::DbWorkspace
             | Scope::Repo
             | Scope::DbRepo
-            | Scope::RepoUser => LayerClass::WorkspaceOrDatabase,
+            | Scope::RepoUser => LayerClass::WorkspaceOrRepository,
         }
     }
 
@@ -393,6 +392,28 @@ mod scope_tier_tests {
         tags.dedup();
         assert_eq!(tags.len(), before, "policy_tag must be injective");
     }
+
+    /// The warning names the key, the layer and the file, shows a character that a
+    /// terminal acts on as an escape, and does not say the value.
+    #[test]
+    fn the_warning_of_an_ignored_value_escapes_its_key_and_file() {
+        let refusal = super::ScopeRefusal {
+            key: "sudo.a\u{1b}[2Jb".to_string(),
+            scope: super::Scope::Repo,
+            tier: ah_config_types::policy_floor::ConfigScopeTier::Untrusted,
+            key_scope: ah_config_types::key_scopes::KeyScope::Task,
+            value: serde_json::json!("made-up-value"),
+            origin: Some("/r\u{202e}/config.toml".into()),
+            not_from_workspace_or_repository: true,
+        };
+        let text = refusal.warning();
+        let start = "warning: ignoring sudo.a\\u001b[2Jb from the repo (untrusted) layer at \
+                     /r\\u202e/config.toml: ";
+        assert!(text.starts_with(start), "{text:?}");
+        assert!(text.contains(refusal.reason()), "{text:?}");
+        assert!(!text.contains("made-up"), "{text:?}");
+        assert!(!text.contains(['\u{1b}', '\u{202e}']), "{text:?}");
+    }
 }
 
 /// Provenance information for configuration values
@@ -434,7 +455,7 @@ pub struct Provenance {
     pub layer_tiers: BTreeMap<Scope, ah_config_types::policy_floor::ConfigScopeTier>,
     /// Pins a layer declared that the engine did not apply, in resolution
     /// order: an **untrusted** layer's (`repo`, `repo-user`) beyond what it
-    /// may pin, and any layer's pin on a daemon-wide key it may not set. See [`PinRefusal`] for the
+    /// may pin, and any layer's pin on a key it may not set. See [`PinRefusal`] for the
     /// two reasons and `specs/Configuration.md` §"Non-overridable pins
     /// (generalized)" for the rule.
     pub refused_pins: Vec<RefusedPin>,
@@ -465,6 +486,9 @@ pub struct ScopeRefusal {
     pub value: J,
     /// The file the layer was read from, when it was one.
     pub origin: Option<std::path::PathBuf>,
+    /// Whether the key is one that only a workspace or repository layer may not
+    /// set (`KeyScopeEntry::not_from_workspace_or_repository`).
+    pub not_from_workspace_or_repository: bool,
 }
 
 impl ScopeRefusal {
@@ -473,8 +497,30 @@ impl ScopeRefusal {
         self.scope.layer_label(self.tier)
     }
 
+    /// The loader's warning: the key, the layer and its file, without the value.
+    /// The layer chose the key's name, and perhaps the file's.
+    pub fn warning(&self) -> String {
+        use ah_config_types::branch::visible;
+        let key = visible(&self.key);
+        let at = self
+            .origin
+            .as_ref()
+            .map(|origin| format!(" at {}", visible(&origin.display().to_string())))
+            .unwrap_or_default();
+        format!(
+            "warning: ignoring {key} from the {} layer{at}: {key} is {} scope, and {}; set it in \
+             the user file (`ah config set --scope user`) or the system file",
+            self.layer_label(),
+            self.key_scope,
+            self.reason()
+        )
+    }
+
     /// Why the layer may not set the key, without the value.
     pub fn reason(&self) -> &'static str {
+        if self.not_from_workspace_or_repository {
+            return "it is not read from a workspace or repository layer, enrolled or not";
+        }
         match self.scope.layer_class() {
             ah_config_types::key_scopes::LayerClass::ProcessInput => {
                 "a daemon-wide key is not read from the environment, --config or command line \
@@ -532,7 +578,7 @@ pub enum PinRefusal {
     /// untrusted layer may only tighten those, and the sandbox profile resolver
     /// decides that from every layer's value.
     SandboxSetting,
-    /// The pinned path is, or contains, a daemon-wide key the pinning layer
+    /// The pinned path is, or contains, a key the pinning layer
     /// may not set (`ah_config_types::key_scopes`). A workspace, database or
     /// repository layer cannot set such a key, so it cannot pin it either:
     /// a pin would mask the user's own value out of the merge
@@ -568,7 +614,7 @@ impl PinRefusal {
                 "it is a sandbox setting, which an untrusted layer may tighten but not pin"
             }
             PinRefusal::OutOfScope => {
-                "it is a daemon-wide key, which this layer may not set, so it may not pin it"
+                "it is, or contains, a key this layer may not set, so it may not pin it"
             }
         }
     }
@@ -669,7 +715,7 @@ impl Provenance {
 }
 
 /// Whether a pin declared by the layer at `scope` binds `key`: always, unless
-/// `key` is a daemon-wide key that layer may not set (the loader exempts such
+/// `key` is one that layer may not set (the loader exempts such
 /// a key from the masking of a pin on a table containing it).
 pub fn pin_binds(scope: Scope, key: &str) -> bool {
     ah_config_types::key_scopes::admits(key, scope.layer_class())

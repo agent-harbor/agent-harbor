@@ -123,7 +123,9 @@ Configuration keys (under the `[sudo]` section):
   - **Env**: `AH_SUDO_KEEPALIVE_SECS`
   - **Sources**: Sudo-Broker.md ("Configuration")
 
-Precedence: CLI flags > env vars > config file (system/user/repo/...). Either
+Precedence: CLI flags > env vars > configuration. A workspace or repository layer,
+from a file or from the database, may not set these keys
+([Configuration.md § `[sudo]` Section](Configuration.md#sudo-section)). Either
 `allow-dynamic` or a non-empty `allowed-commands` arms the broker; supplying
 neither leaves `sudo` unavailable (the default, unchanged behavior).
 
@@ -1131,6 +1133,8 @@ and every security-critical key matches a row (tested by `config-core`'s
 | `default-agents`                                    | `task`            | —                                               | —           | —          |
 | `enforced`                                          | `task`            | —                                               | —           | —          |
 | `execution-profiles`                                | `task`            | —                                               | —           | —          |
+| `execution-profiles.*.sudo`                         | `task`            | — (no workspace or repository layer)            | —           | —          |
+| `execution-profiles.*.sandbox.sudo`                 | `task`            | — (no workspace or repository layer)            | —           | —          |
 | `experimental`                                      | `task`            | —                                               | —           | —          |
 | `experimental-features`                             | `task`            | —                                               | —           | —          |
 | `extensions`                                        | `task`            | —                                               | —           | —          |
@@ -1160,6 +1164,7 @@ and every security-critical key matches a row (tested by `config-core`'s
 | `repo`                                              | `task`            | —                                               | —           | —          |
 | `research`                                          | `task`            | —                                               | —           | —          |
 | `sandbox`                                           | `task`            | —                                               | —           | —          |
+| `sandbox.sudo`                                      | `task`            | — (no workspace or repository layer)            | —           | —          |
 | `sandbox-profile`                                   | `task`            | —                                               | —           | —          |
 | `sandbox-profiles`                                  | `task`            | —                                               | —           | —          |
 | `screen-activity`                                   | `task`            | —                                               | —           | —          |
@@ -1173,7 +1178,7 @@ and every security-critical key matches a row (tested by `config-core`'s
 | `spend`                                             | `task`            | —                                               | —           | —          |
 | `starting-points`                                   | `task`            | —                                               | —           | —          |
 | `step-up`                                           | `task`            | —                                               | —           | —          |
-| `sudo`                                              | `task`            | —                                               | —           | —          |
+| `sudo`                                              | `task`            | — (no workspace or repository layer)            | —           | —          |
 | `supervision.launch`                                | `task`            | —                                               | —           | —          |
 | `task`                                              | `task`            | —                                               | —           | —          |
 | `telemetry`                                         | `task`            | —                                               | —           | —          |

@@ -12058,7 +12058,7 @@ pub async fn pause_session(
 ///
 /// Continues a `Dormant` session from its canonical history: runs the
 /// production resume continuation recipe (`SessionForker` +
-/// `AgentExecutor::import_session` + per-agent `--resume`/`--session` flags +
+/// the agent's adapter check + per-agent `--resume`/`--session` flags +
 /// snapshot restore) via [`crate::session_delivery::resume_session_continuation`],
 /// materializing a fresh live process adopted under the same session id and
 /// flipping the persisted status to `Running`. Previously this handler only

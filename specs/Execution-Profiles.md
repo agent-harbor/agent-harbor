@@ -52,7 +52,7 @@ fails the layer's validation. There is **no `concurrency` key** (see
 | `repository-source`                                                      | REST `repo` object                                                                                                  | replace                         |
 | `workspace-path`, `working-copy-mode`, `starting-point`                  | strings (REST `workspace_path`, `working_copy_mode`, `fromSnapshot`)                                                | replace                         |
 | `sandbox-profile`                                                        | a [sandbox profile](Sandbox-Profiles.md) name; a revision pins its digest                                           | replace                         |
-| `sandbox`, `sudo`, `secret-shielding`                                    | the `[sandbox]`, `[sudo]`, `[secret-shielding]` tables; `sandbox.profile` is refused (use `sandbox-profile`)        | replace                         |
+| `sandbox`, `sudo`, `secret-shielding`                                    | the `[sandbox]`, `[sudo]`, `[secret-shielding]` tables; `sandbox.profile` is refused (use `sandbox-profile`)        | replace; `sandbox.sudo` apart   |
 | `agent` + `model`, or `agents`                                           | shorthand (`claude`, `claude@1.2`) or the REST `agents` list; exclusive                                             | replace                         |
 | `task-executor`, `extensions`                                            | REST `taskExecutor`, `extensions` objects                                                                           | replace                         |
 | `auto-answer`                                                            | REST `manager.autoAnswer`: only `safety-prompts` takes effect (approval: pending); the rest is the mandate          | replace                         |
@@ -83,7 +83,7 @@ a credential _reference_, a malformed duration.
 A layer's origin records its trust tier. The resolver itself refuses
 nothing by tier; admission does: an untrusted-tier layer (a repository's own
 configuration, a workspace file at an unenrolled revision) that set
-`sandbox-profile`, `sandbox`, `sudo`, `secret-shielding`, `network`,
+`sandbox-profile`, `sandbox`, `secret-shielding`, `network`,
 `allow-lower-tier-sandbox`, `allow-wildcard-egress`, `sub-sessions` or
 `standing-approvals` (a person must have approved each entry) — the
 fields that decide how the run and its children are confined, the last
@@ -92,6 +92,12 @@ field and the layer. This is the profile-level form of the sandbox catalog's
 rule that an untrusted layer cannot turn the sandbox off or open egress
 ([Sandbox Profile Catalog](Sandboxing/Sandbox-Profile-Catalog.md)). Only the origins of the value in effect count: an
 untrusted value a configured layer replaced is not the run's.
+
+`sudo` and `sandbox.sudo` have a rule of their own, applied earlier: no workspace or
+repository layer sets or pins them, from a file or from the database, enrolled or
+not. Such a value does not refuse the launch: the loader ignores it, with a warning,
+before the layers reach the profile, and the launch goes on without it ([Configuration](Configuration.md#sudo-section)). An organization's or a
+team's layer sets them.
 
 ### Standing approvals
 
@@ -168,7 +174,10 @@ A profile resolves from its layers (lowest precedence first, after pins),
 then a binding's `execution-overrides`, then a launch's explicit overrides,
 then the launch's inline fields:
 
-- **Replace** fields take the highest-precedence value.
+- **Replace** fields take the highest-precedence value. `sandbox.sudo` is a field
+  of its own: a layer that sets another key of `sandbox` does not replace it. An
+  empty `sandbox.sudo` from a layer that may set it, or from an override, turns it
+  off.
 - **Grants** are intersected across every contributor that sets them; a
   contributor that leaves one unset does not constrain it, and one that sets
   `[]` grants nothing. Every contributor is recorded as an origin.
@@ -180,7 +189,8 @@ then the launch's inline fields:
 - An **inline** field fills a field the profile leaves unset. The same field
   set inline and by the profile without an explicit override is an
   `ambiguous-field` error naming both origins; with an explicit override the
-  override applies.
+  override applies. `sandbox` is one field here, with its `sudo`: a request that
+  sets either is ambiguous with a profile that sets either.
 
 A child (sub-session, graph node) is narrowed from its parent's contract and
 what the parent used (`narrow_child`): grants and the network allowance must
@@ -393,7 +403,13 @@ persisted contract when the launch stopped before its task existed. Changed
 configuration defaults do not apply to a retry; a key reused for a different
 request is `409`. A key is the launching principal's in its team: a key
 already used by another team or principal is `409` too, and the answer names
-neither that launch nor its contract.
+neither that launch nor its contract. The server keeps a key for at least
+7 days after it admitted the launch. A client must not rely on a longer time:
+once a server has dropped a key, the same request under it is a new launch.
+A key the server made for a launch of its own (a schedule's run, a conversation
+dispatch, a supervised launch) is kept for as long as the server may still
+repeat that launch.
+_Design choice, 2026-12-27._
 
 **Dispatch.** When the executor launches a session it reads the session's
 contract (its own, or its task's — through the store's cache binding while

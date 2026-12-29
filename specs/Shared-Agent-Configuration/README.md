@@ -715,7 +715,12 @@ gives the value):
 A command whose `prompt-file` template uses `!{…}` is classified when the file
 is read at launch, with the same key and the file's text. A value withheld for
 consent is treated as absent, so a lower layer's definition of the same item
-stays in effect. A toggle `enabled = true` from a repository or workspace layer
+stays in effect. Consent does not reach every `env` variable: an agent may
+refuse, consented or not, a repository or workspace value of a variable that
+can make it or a tool it runs load code or settings, and ZCode does
+([Zai-ZCode.md](../3rd-Party-Agents/Zai-ZCode.md)); the launch report lists
+such a value `unsupported`, by name. A toggle `enabled = true` from a
+repository or workspace layer
 that restores a hook, an MCP server or a `!{…}` command a lower layer disabled
 turns on what that layer turned off, so it needs consent too, with the key and
 text of the definition it restores; until then the item stays removed. A toggle

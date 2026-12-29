@@ -290,14 +290,16 @@ font-bold uppercase` — use POP-22's label style); the title 16 px 600.
   `--surface-inset` with a stderr gutter marked by colour **and** a glyph,
   line numbers muted at AA, a hex view with offset | bytes | ASCII columns
   aligned; empty output says "No output"; long output virtualized.
-- **POP-33 Timeline search** (`TimelineSearchOverlay`, in the feed): a
-  floating bar anchored to the top-right of the centre column (not a
-  modal), the popup surface, an input ≥ 28 px, "3 of 12" in tabular
-  numerals, ↑/↓ buttons, toggles for case / whole word / regex as 24 px
-  icon toggles with a pressed state, an error line for a bad regex; Enter /
-  Shift+Enter navigate, Escape closes and returns focus. Today it uses
-  `bg-gray-850` and `border-cyan-500/50` (hard-coded).
-- **POP-34 Conversation search** — retired (2026-11-24): the timeline
+- **POP-33 Session search** (the activity feed's search bar; what it
+  matches and how it moves between matches is
+  [activity-feed-gui.md](activity-feed-gui.md) FST-B-58): a floating bar
+  anchored to the top-right of the centre column (not a modal), the popup
+  surface, an input ≥ 28 px, "3 of 12" in tabular numerals, ↑/↓ buttons,
+  toggles for case / whole word / regex as 24 px icon toggles with a
+  pressed state, an error line for a bad regex; Enter / Shift+Enter
+  navigate, Escape closes and returns focus. Colours and borders are
+  tokens.
+- **POP-34 Conversation search** — retired (2026-11-24): the session
   search (POP-33) and the top bar's search completion (#10) replace it;
   `ConversationSearch` was removed.
 - **POP-35 Sub-session menu** — retired (2026-11-24): the progress popup's
@@ -396,8 +398,8 @@ popup-open story (proposed id).
 | 48  | Export dialog (removed)                    | — (removed 2026-11-24; replaced by the Share popup's Download, #8)                                              | modal             | —                  | —                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | 49  | LLM request detail (removed)               | — (removed 2026-11-24; the LLM view shows each request, #31/#32)                                                | modal             | —                  | —                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | 50  | Output inspection                          | `OutputInspectionModal`                                                                                         | modal             | ✗                  | `task-details-outputinspectionmodal--simple-stdout`, `task-details-outputinspectionmodal--mixed-stdout-stderr`, `task-details-outputinspectionmodal--long-output`, `task-details-outputinspectionmodal--binary-content`, `task-details-outputinspectionmodal--empty-output`, `task-details-outputinspectionmodal--build-failure`, `task-details-outputinspectionmodal--signal-terminated`                                           |
-| 51  | Timeline search                            | `TimelineSearchOverlay`                                                                                         | floating bar      | ✗                  | `task-details-timelinesearchoverlay--active-with-matches`, `task-details-timelinesearchoverlay--no-matches`, `task-details-timelinesearchoverlay--with-error`, `task-details-timelinesearchoverlay--all-options-enabled`, `task-details-timelinesearchoverlay--long-query`, `task-details-timelinesearchoverlay--searching`                                                                                                         |
-| 52  | Conversation search (removed)              | — (removed 2026-11-24; replaced by the timeline search, POP-33, and the search completion, #10)                 | modal             | —                  | —                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| 51  | Session search                             | — (the activity feed's search bar, FST-B-58)                                                                    | floating bar      | ✗                  | needs `components-taskdetails-activityfeed--session-search-matches`, `components-taskdetails-activityfeed--session-search-no-matches`, `components-taskdetails-activityfeed--session-search-bad-regex`, `components-taskdetails-activityfeed--session-search-match-in-collapsed-group`                                                                                                                                              |
+| 52  | Conversation search (removed)              | — (removed 2026-11-24; replaced by the session search, POP-33, and the search completion, #10)                  | modal             | —                  | —                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | 53  | Sub-session menu (removed)                 | — (removed 2026-11-24; replaced by the progress popup's Sessions view, #3, and the session graph dropdown, #6)  | menu              | —                  | —                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | 54  | Channel onboarding wizard                  | — (`ChannelOnboardingWizard` removed 2026-11-26 (no route rendered it); to be built, POP-38)                    | modal             | —                  | none until a page opens it                                                                                                                                                                                                                                                                                                                                                                                                          |
 | 55  | Workspace template picker                  | `WorkspaceTemplatePicker`                                                                                       | modal             | ◐ xl               | `components-workspacetemplatepicker--default`, `components-workspacetemplatepicker--with-selection`, `components-workspacetemplatepicker--empty`, `components-workspacetemplatepicker--load-error`, `components-workspacetemplatepicker--applied-by-server`, `components-workspacetemplatepicker--not-hosted-falls-back-to-cli`                                                                                                     |
@@ -497,8 +499,8 @@ light): `task-feed-launchoptionsmodal--default`,
 `task-details-outputinspectionmodal--long-output`,
 `task-details-outputinspectionmodal--binary-content`,
 `task-details-outputinspectionmodal--empty-output`,
-`task-details-timelinesearchoverlay--active-with-matches`,
-`task-details-timelinesearchoverlay--with-error`,
+`components-taskdetails-activityfeed--session-search-matches`,
+`components-taskdetails-activityfeed--session-search-bad-regex`,
 `components-workspacetemplatepicker--with-selection`,
 `components-workspacetemplatepicker--load-error`,
 `pages-taskdetails--model-dialog`, `pages-taskdetails--model-switch-fails`.
