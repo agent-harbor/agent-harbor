@@ -1,10 +1,10 @@
 # Review-Bench: Score Contract
 
 Part of [Adversarial Code-Review Measurement](../Adversarial-Review-Measurement.md).
-Serves: [RVB-AREQ4](Requirements.md#rvb-areq4-each-model-receives-a-score-with-stated-uncertainty),
-[RVB-AREQ5](Requirements.md#rvb-areq5-scores-are-published-in-a-stable-documented-contract-for-account-selection),
-[RVB-AREQ8](Requirements.md#rvb-areq8-the-cost-of-each-contestants-reviews-is-recorded),
-[RVB-AREQ9](Requirements.md#rvb-areq9-measurement-never-changes-the-code-under-review-and-never-leaks).
+Serves: [RVB-REQ4](Requirements.md#rvb-req4-each-model-receives-a-score-with-stated-uncertainty),
+[RVB-REQ5](Requirements.md#rvb-req5-scores-are-published-in-a-stable-documented-contract-for-account-selection),
+[RVB-REQ8](Requirements.md#rvb-req8-the-cost-of-each-contestants-reviews-is-recorded),
+[RVB-REQ9](Requirements.md#rvb-req9-measurement-never-changes-the-code-under-review-and-never-leaks).
 
 The contract is a JSON document with schema ID `ah.review-bench.model-scores`,
 version `1.0`. It is served by `ah review bench scores --json` and by
@@ -202,7 +202,7 @@ snapshot, or a named one with `?snapshot=<id>`. An invented example:
   never carries a fabricated default score.
 - **Content.** No source text, file path, finding prose, project name, account
   name or credential appears anywhere in the document
-  ([RVB-AREQ9](Requirements.md#rvb-areq9-measurement-never-changes-the-code-under-review-and-never-leaks)).
+  ([RVB-REQ9](Requirements.md#rvb-req9-measurement-never-changes-the-code-under-review-and-never-leaks)).
 
 ## Demand: observed only
 

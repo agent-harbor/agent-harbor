@@ -5111,7 +5111,7 @@ fn sandbox_parent_env_is_allowed(key: &str) -> bool {
         // `${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-target/<id>`, inside the
         // cache root `XDG_CACHE_HOME` already admits. See
         // specs/FS-Snapshots/FS-Snapshots-Overview.md § "Build-Cache Warmth in
-        // Isolated Branches" (FSS-AREQ-WARM5).
+        // Isolated Branches" (FSS-REQ-WARM5).
         || key == "CARGO_TARGET_DIR"
         || key.starts_with("LC_")
         || key.starts_with("AH_CMDTRACE_")
@@ -6323,6 +6323,9 @@ impl AgentStartArgs {
         agent_software: AgentSoftware,
         config: AgentLaunchConfig,
     ) -> anyhow::Result<PreparedAgentCommand> {
+        // Before anything of the launch reaches the program: it must be the
+        // agent the launch names (`AgentExecutor::check_program_identity`).
+        agent.check_program_identity().await?;
         // Every local launch starts the agent's command once this returns:
         // the recorder holding the launch prompt starts its hold now.
         report_agent_start_to_recorder(self.launch_prompt_recorder.as_ref()).await;

@@ -40,7 +40,7 @@ recording holds no `LlmRequest` and no `LlmTraffic`. The hub held no copy of
 the proxy's log or the device's tunnel log. The page counted what it had and
 called the result "none".
 
-## Authoritative requirements
+## Requirements
 
 The operator's decision, 2026-11-06, verbatim: "If there is no traffic, the
 button should have been made gray and a click on it should have produced a
@@ -54,7 +54,7 @@ button is disabled only "when there's truly nothing", with a tooltip saying
 why; "The page never claims 'none' without having looked in every source";
 "Redaction applies to everything shown."
 
-### LTS-AREQ1: The page never claims "none" without having looked in every source
+### LTS-REQ1: The page never claims "none" without having looked in every source
 
 ☐ Planned.
 
@@ -71,11 +71,11 @@ and do not say "none".
   its requests on the hub. A session whose proxy log could not be read shows
   "could not read the proxy's log", not "none".
 
-### LTS-AREQ2: No traffic: the button is gray, and a click explains why
+### LTS-REQ2: No traffic: the button is gray, and a click explains why
 
 ☐ Planned.
 
-When the session truly has no traffic (LTS-AREQ1), the task page's "LLM
+When the session truly has no traffic (LTS-REQ1), the task page's "LLM
 traffic" button is shown disabled (gray). Hovering or focusing it, or
 clicking it, shows a tooltip with the reason, such as "Request capture was off
 for this session" or "This session made no LLM requests". In every other case
@@ -86,7 +86,7 @@ then explains what is missing.
 - _Observed:_ a recording with monitoring disabled renders a disabled button
   whose tooltip names the reason; a click does not navigate.
 
-### LTS-AREQ3: Proxy captures are indexed by session and reach the hub wherever it runs
+### LTS-REQ3: Proxy captures are indexed by session and reach the hub wherever it runs
 
 ☐ Planned.
 
@@ -99,18 +99,18 @@ the proxy host's files. The hub need not run on the proxy host.
 - _Observed:_ a hub with no access to the proxy's state directory lists the
   session's proxy-served requests.
 
-### LTS-AREQ4: The device's tunnel records are merged in
+### LTS-REQ4: The device's tunnel records are merged in
 
 ☐ Planned.
 
 The relay's tunnel log (every `CONNECT` it answered, opened or refused) is
 part of the session's traffic view. It is shown beside the exchanges, and
-it counts as a source for LTS-AREQ1.
+it counts as a source for LTS-REQ1.
 
 - _Rationale:_ the operator's task. A session whose only traffic was refused
   tunnels did have traffic, and the refusals explain why it had nothing else.
 
-### LTS-AREQ5: Redaction applies to everything shown
+### LTS-REQ5: Redaction applies to everything shown
 
 ☐ Planned.
 
@@ -135,15 +135,15 @@ two reasons:
   relationship. The device already holds the device token the proxy issued
   the capture session under, and the proxy already binds the session to it.
 - The proxy cannot tell which hub a session goes to. The device decides that
-  (SR-AREQ1), and may move the session (SR-AREQ4). Records in the session's
+  (SR-REQ1), and may move the session (SR-REQ4). Records in the session's
   events go wherever the session goes, with nothing to route.
 
 The cost: records reach the hub only while the device can read the proxy. The
 device reads them while the agent runs and once more after it exits. A read
-that fails is itself recorded, so the hub can say so (LTS-AREQ1).
+that fails is itself recorded, so the hub can say so (LTS-REQ1).
 
 The one exception is the usage record of
-[LLM-Request-Capture.md LRC-AREQ1](LLM-Request-Capture.md#lrc-areq1) (approved by
+[LLM-Request-Capture.md LRC-REQ1](LLM-Request-Capture.md#lrc-req1) (approved by
 the operator on 2026-11-05, which says it reaches the device "through the hub's
 session event stream"): the proxy that verifies tokens with a server posts it to
 that server with its service token (scope `llm-usage:write`), and the device reads
@@ -232,7 +232,7 @@ nothing: the enclosing capture records the traffic.
 **Decided: an Orchestration event, not a new `SessionEvent` variant.** The
 payload is JSON and versioned by `schema`, so it changes no SSZ layout and
 needs none of the cross-pin compatibility work of
-[Live-Upgrades.md](Live-Upgrades.md) LU-AREQ7. The monitoring capability
+[Live-Upgrades.md](Live-Upgrades.md) LU-REQ7. The monitoring capability
 record already travels this way.
 
 ### Proxy capture records
@@ -393,7 +393,7 @@ The overall `state`:
 - `metadata`: there are records, but no bodies.
 - `none`: no records, and every source is `empty`, `off` or `not-applicable`.
   This is the only state in which a surface may say there is no traffic, and
-  the only one in which the button is disabled (LTS-AREQ2).
+  the only one in which the button is disabled (LTS-REQ2).
 - `unknown`: no records, and some source is `unreachable` or `pending`, or the
   recording predates the declaration and its monitoring record does not settle
   it.
@@ -471,7 +471,7 @@ the operator's report.
 
 ## Redaction
 
-LTS-AREQ5. On every serve path:
+LTS-REQ5. On every serve path:
 
 - a proxy record's path goes through the request-target redaction
   (`redact_path`), and its host and account through the text detectors;

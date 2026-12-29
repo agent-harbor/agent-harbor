@@ -30,7 +30,7 @@ copy of the old one. This file specifies those procedures.
 
 ## Creating a store
 
-Serves: DBISO-AREQ5, DBISO-AREQ1.
+Serves: DBISO-REQ5, DBISO-REQ1.
 
 A store is created only by an owner build that classified it `absent`, or as
 step 4 of the [move-aside procedure](#the-move-aside-procedure), under the
@@ -51,7 +51,7 @@ the rename leaves only the temporary file, which the next creation removes.
 
 ## The move-aside procedure
 
-Serves: DBISO-AREQ5, DBISO-AREQ12, DBISO-AREQ17.
+Serves: DBISO-REQ5, DBISO-REQ12, DBISO-REQ17.
 
 The [lineage reset](#the-lineage-reset) and [repair](#repair) both turn the
 file at a store's path into a fresh store with the old rows, through these
@@ -99,12 +99,12 @@ store stays unavailable and the message says where the original is.
 
 Release quarantines are never deleted by AH. For the dev channel, a
 successful move-aside, as its last step, deletes that store's quarantines
-beyond the newest five and lists them in its report (DBISO-AREQ13); nothing
+beyond the newest five and lists them in its report (DBISO-REQ13); nothing
 else ever deletes one.
 
 ## The lineage reset
 
-Serves: DBISO-AREQ17, DBISO-AREQ5, DBISO-AREQ6, DBISO-AREQ21.
+Serves: DBISO-REQ17, DBISO-REQ5, DBISO-REQ6, DBISO-REQ21.
 
 A store classified `retired`
 ([Local-State-Classes.md § Classes](Local-State-Classes.md#classes)) is
@@ -112,7 +112,7 @@ reset by the first owner build that opens it: the daemon for
 `daemon.sqlite`, whichever of the daemon and a CLI process gets the migration
 lock first for `state.db`. The reset is the move-aside procedure with
 `reset` as its reason; it is not a substitute database in the sense of
-DBISO-AREQ5, because it is triggered only by the database's own genesis row
+DBISO-REQ5, because it is triggered only by the database's own genesis row
 or runner markers, it happens at the same path, and nothing of the original
 is lost or hidden:
 
@@ -140,7 +140,7 @@ is lost or hidden:
   which is the usual holder.
 - **Once per lineage.** The new store is of the current genesis, so the reset
   never repeats for it. A pre-flatten build that later runs on the same
-  machine refuses the new store and writes nothing (DBISO-AREQ20).
+  machine refuses the new store and writes nothing (DBISO-REQ20).
 
 On a fleet host after the first post-flatten pin, the release roots hold the
 databases that pre-spec `agents` pins wrote, often with dev-lineage
@@ -159,7 +159,7 @@ sessions, as the legacy path does) and creates a fresh one with the same
 owner, encoding and locale. Importing a retired PostgreSQL database is not in
 this initiative ([Database-Promotion-Gates.md § Open questions](Database-Promotion-Gates.md#open-questions)).
 
-A database of a production deployment is never reset (DBISO-AREQ21). Every
+A database of a production deployment is never reset (DBISO-REQ21). Every
 hosted deployment declares its environment, `development` or `production`, in
 the `ah-migrate` one-shot's environment as `AH_DEPLOYMENT_ENVIRONMENT`. The
 variable is required and has no default: a missing or unknown value stops the
@@ -176,14 +176,14 @@ forward migrations only
 ([Database-Promotion-Gates.md § The flatten](Database-Promotion-Gates.md#the-flatten)).
 
 The local stores of a released build are production databases too, once a
-production release of their lineage has shipped (DBISO-AREQ21). That release
+production release of their lineage has shipped (DBISO-REQ21). That release
 lists the SQLite genesis in `production_geneses.toml`, no flatten can retire a
 listed genesis, and so no later build classifies such a store `retired` or
 resets it: it reaches each new schema by forward migrations only.
 
 ## Repair
 
-Serves: DBISO-AREQ5, DBISO-AREQ12, DBISO-AREQ13.
+Serves: DBISO-REQ5, DBISO-REQ12, DBISO-REQ13.
 
 Repair turns an `unrecognized`, `unreadable` or `retired` store of the build's
 own channel back into a usable one at the same path. It runs only when the
@@ -197,7 +197,7 @@ pre-flatten file it reached through an override.
 
 ## Rollback across a flatten
 
-Serves: DBISO-AREQ20.
+Serves: DBISO-REQ20.
 
 Unsupported: a pre-flatten build refuses a post-flatten store and writes
 nothing. An operator who must run a pre-flatten build again restores its
@@ -211,7 +211,7 @@ quarantine brings back what the post-flatten build had written.
 
 ## Import
 
-Serves: DBISO-AREQ5, DBISO-AREQ12, DBISO-AREQ17, DBISO-AREQ7.
+Serves: DBISO-REQ5, DBISO-REQ12, DBISO-REQ17, DBISO-REQ7.
 
 Import copies the rows a build can interpret from a source database of any
 lineage into a target store of the build's own schema. It is used by the

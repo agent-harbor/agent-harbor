@@ -9,6 +9,7 @@
  * the bell makes it current, and a priority change is kept on its item.
  */
 
+import { inboxSearchMatcher } from '@agent-harbor/webui-shared/viewmodel/inbox-search';
 import { createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 import type {
   ApprovalRequest,
@@ -163,6 +164,7 @@ export function createFakeInbox(
   // The index of the item on screen, and the ones visited before it (Prev walks back).
   const [current, setCurrent] = createSignal<number | null>(null);
   const [visited, setVisited] = createSignal<number[]>([]);
+  const [search, setSearch] = createSignal('');
   const itemFor = (sessionId: string) =>
     items().find(item => item.session?.id === sessionId) ?? null;
   const go = (index: number) => {
@@ -234,6 +236,17 @@ export function createFakeInbox(
     readStatus: () => options.readStatus ?? { state: 'current' },
     loaded: () => options.loaded ?? true,
     localNow: () => Date.now(),
+    // The search narrows the list as the app's does (WINBOX-REQ4); the
+    // stand-in's Prev / Next walk every item.
+    search,
+    searchActive: () => inboxSearchMatcher(search()) !== null,
+    setSearch,
+    openSearch: setSearch,
+    clearSearch: () => setSearch(''),
+    matching: () => {
+      const matcher = inboxSearchMatcher(search());
+      return matcher ? items().filter(matcher) : items();
+    },
   };
 }
 
@@ -252,7 +265,7 @@ export function FakeInboxProvider(props: {
 }
 
 // -----------------------------------------------------------------------------
-// The inbox page (WINBOX-AREQ1)
+// The inbox page (WINBOX-REQ1)
 // -----------------------------------------------------------------------------
 
 const PAGE_TITLES = [
@@ -356,7 +369,7 @@ export function storyInboxResponse(items: InboxItem[], now: number = Date.now())
 }
 
 // -----------------------------------------------------------------------------
-// A Manager-active inbox (WINBOX-AREQ2): mostly reframed questions and
+// A Manager-active inbox (WINBOX-REQ2): mostly reframed questions and
 // approvals, a few ended turns, a security approval, an interactive command.
 // -----------------------------------------------------------------------------
 
@@ -427,7 +440,7 @@ export const MANAGER_INBOX_KINDS = [
 /**
  * A Manager-active inbox in the server's order: reframed questions and
  * approvals first, a few ended turns, a security approval and an
- * interactive command among them (WINBOX-AREQ2).
+ * interactive command among them (WINBOX-REQ2).
  */
 export function managerActiveInboxItems(now: number = Date.now()): InboxItem[] {
   const items: InboxItem[] = [
@@ -625,7 +638,7 @@ export interface StandInCardCalls {
 
 /**
  * The cards' reads and calls over stand-in data, no network
- * (WINBOX-AREQ2/3): the task page's own fixtures for each kind.
+ * (WINBOX-REQ2/3): the task page's own fixtures for each kind.
  * `failAnswers`: every answer fails with this message.
  */
 export function createStandInInboxCardServices(

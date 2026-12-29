@@ -9,11 +9,11 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 <!-- cspell:ignore ANC MACSB -->
 
-## Authoritative Requirements
+## Requirements
 
 Namespace `ANC`.
 
-### ANC-AREQ1: The macOS default sandbox binds the supervisor endpoint `[status:approved]`
+### ANC-REQ1: The macOS default sandbox binds the supervisor endpoint `[status:approved]`
 
 ✓ Implemented. Operator decision of 2026-11-12 ("Port M6 + fix fixtures"),
 recorded in
@@ -46,10 +46,10 @@ connecting to exactly the endpoint's socket (as given and canonical,
 `allow_unix_socket`) and denies every write in the socket's directory
 (`LauncherConfig::deny_write`, added 2026-11-14), so the agent cannot replace
 the socket with a listener of its own; `ah`, which waits for the agent as its stand-in
-(Local-Sandboxing-on-macOS.md, MACSB-AREQ1), holds the endpoint until the
+(Local-Sandboxing-on-macOS.md, MACSB-REQ1), holds the endpoint until the
 agent ends.
 
-### ANC-AREQ2: Sandboxed test fixtures write only where the sandbox already grants `[status:approved]`
+### ANC-REQ2: Sandboxed test fixtures write only where the sandbox already grants `[status:approved]`
 
 ✓ Implemented. Operator decision of 2026-11-12 ("Port M6 + fix fixtures").
 
@@ -72,12 +72,12 @@ cells), `monitor_bootstrap_harness`'s
 (or the workspace itself) and pass under the macOS default profile, with
 their assertions unchanged.
 
-### ANC-AREQ3: The holder of a responsibility receives one alert-digest pointer per wake `[status:proposed]`
+### ANC-REQ3: The holder of a responsibility receives one alert-digest pointer per wake `[status:proposed]`
 
 The kind `alerts.digest` (the agent channel's spelling of the routing kind
 `AlertsDigest`) is admitted, under class 4 (§ "4. Duties the operator
 assigned to a responsibility"), for the session holding the responsibility it
-is addressed to (Session-Handles.md SH-AREQ9) and for no other recipient.
+is addressed to (Session-Handles.md SH-REQ9) and for no other recipient.
 
 - While any digest for a responsibility is unacknowledged, the holder's queue
   has **one standing entry** for it, mirroring the condition "N
@@ -120,7 +120,7 @@ daemon was away is retracted when it reconnects
 `anc_areq3_an_expired_digest_leaves_the_count`,
 `anc_areq3_unbinding_retracts_the_entry_after_a_reconnect`).
 
-### ANC-AREQ4: The system prompt explains the session's own notification channel, and only it `[status:approved]`
+### ANC-REQ4: The system prompt explains the session's own notification channel, and only it `[status:approved]`
 
 Every session Agent Harbor launches, with or without `--role`, receives an
 `ah-lib` system prompt with a short section on how this session receives Agent
@@ -137,7 +137,7 @@ Observed when it holds: a launch without `--role` is delivered a prompt whose
 notification section matches its tier, for every tier, with no other tier's
 text; a `none` launch has no section; a test bounds the section's length.
 
-### ANC-AREQ5: A harness message is one tagged line per event `[status:approved]`
+### ANC-REQ5: A harness message is one tagged line per event `[status:approved]`
 
 Each event Agent Harbor adds to the conversation (the Active Proxy's note, TUI
 injection) is one element named after its severity, holding its kind and
@@ -148,13 +148,13 @@ summary, with no header, footer, note id or prose around it:
 ```
 
 A replacement or a withdrawal is one such element too. The idle backstop's
-element (ANC-AREQ7) alone carries one attribute, the event's id, so the agent
+element (ANC-REQ7) alone carries one attribute, the event's id, so the agent
 can pair it with the same event on its `ah agent notifications` stream. Text
 from a model, a tool, a file or an event still cannot become a message Agent
 Harbor treats as its own, and an event quoting an outside source stays marked
 untrusted.
 
-Rationale: ANC-AREQ4's prompt explains the messages once, so each carries only
+Rationale: ANC-REQ4's prompt explains the messages once, so each carries only
 its event.
 
 Observed when it holds: a `thinking.stall` warning reaches a `proxy-inject`
@@ -162,7 +162,7 @@ session as one `<harness-warning>` line and its withdrawal as one
 `<harness-info>` line; an external event's element marks it untrusted; a model
 turn echoing a harness element is not folded as Agent Harbor's.
 
-### ANC-AREQ6: The monitor bootstrap says it enables the notifications `[status:approved]`
+### ANC-REQ6: The monitor bootstrap says it enables the notifications `[status:approved]`
 
 The assistant text of the synthetic monitor-launch turn (§ "Proxy first-response
 monitor bootstrap") is `I'll enable all agent-harbor notifications.`
@@ -172,7 +172,7 @@ Rationale: the line reads as the agent's own short statement of intent.
 Observed when it holds: the synthetic turn carries exactly that text on every
 wire the bootstrap supports.
 
-### ANC-AREQ7: A message to an agent travels on its notification channel, `ah agent notifications` `[status:approved]`
+### ANC-REQ7: A message to an agent travels on its notification channel, `ah agent notifications` `[status:approved]`
 
 > "the primary inter-agent delivery mechanism should be the notifications
 > delivered by `ah agent monitor`, which btw I really want to rename to
@@ -208,7 +208,7 @@ _Approved 2026-12-09 by ZK (relayed by agent-upgrades)._
 - **The command is `ah agent notifications`.** `ah agent monitor` stays as an
   alias with the same behaviour. Everything that names the command to an agent
   names `ah agent notifications`: the system prompt's notification section
-  (ANC-AREQ4), the command the proxy's bootstrap launches (§ "Proxy
+  (ANC-REQ4), the command the proxy's bootstrap launches (§ "Proxy
   first-response monitor bootstrap"), the `ah-lib` guides, the CLI reference
   and the specs. Stored names are not renamed: the reader rows `monitor` and
   `monitor-delivered` keep their names, and so does the coding agent's own
@@ -233,7 +233,7 @@ _Approved 2026-12-09 by ZK (relayed by agent-upgrades)._
   `notifications.idle-backstop` (default 10 seconds), TUI injection types
   the event once. It types through the same gate as the fallback: only into
   an empty composer, never over the operator's typing. The typed text
-  carries the event's id (ANC-AREQ5's `id` attribute). The events queued
+  carries the event's id (ANC-REQ5's `id` attribute). The events queued
   before that message, which no reader that reaches the agent has passed,
   are typed with it in the same paste, in order, each with its id: typed
   alone they would start a turn and end the message's wait, and passed
@@ -382,7 +382,7 @@ the operator]`.
 - The sender's status moves from `accepted` to `delivered` to `processed` on
   each route.
 
-### ANC-AREQ8: An operator's tool appends a pointer to a session's channel without a turn `[status:approved]`
+### ANC-REQ8: An operator's tool appends a pointer to a session's channel without a turn `[status:approved]`
 
 > "Why is the fleet delivery still not preferring the `ah agent notifications`
 > pathway that I believe most sessions are activating now"
@@ -411,7 +411,7 @@ and holds the session's delivery lock, so one uncertain earlier delivery
   session prompt route. It does not need a sending session (`AH_SESSION_ID`).
   It refuses an agent's credential (a session capability token or an SDK
   token) with 403: a session messages another session through
-  `ah session prompt` (ANC-AREQ7), not through this route.
+  `ah session prompt` (ANC-REQ7), not through this route.
 - **It appends, and does nothing else.** The route resolves the session in the
   caller's organization (404 when there is none) and appends one event with
   `AgentEventQueue::append`. It never forks the session, never takes or reads
@@ -544,7 +544,7 @@ Delivery writes one JSON object per line to the session's monitor. Availability 
 whether a monitor is currently attached to that session; when none is, the sink
 reports unavailable and the router's normal failover applies, so an unattended
 session degrades to the operator's usual channels rather than dropping events.
-Exception (proposed, ANC-AREQ3): a kind of class 4 (§ "4. Duties the operator
+Exception (proposed, ANC-REQ3): a kind of class 4 (§ "4. Duties the operator
 assigned to a responsibility") never fails over. It is written to the
 holder's queue whether or not a monitor is attached, and waits there for any
 of the session's readers (§ "The primitive: a session-scoped queue") until it
@@ -579,7 +579,7 @@ in turn withdrawn once. The withdrawn entry stays withdrawn and gives its
 `correlation_id` to the new one, as a replaced entry does. Reviving it in place
 would put the returning condition behind every cursor that had passed it, so a live
 reader would not be told the condition holds again, and its next withdrawal would be
-a second one of the old id. This is the design ANC-AREQ5 needs: one line per event,
+a second one of the old id. This is the design ANC-REQ5 needs: one line per event,
 and no line without one.
 
 A replacement and a retraction both carry `supersedes`, and they tell a reader that
@@ -642,11 +642,11 @@ ran out, is halted with the same certainty.
 | `loop.detected`             | the **agent loop detector** concluding that the agent keeps repeating itself — the same command, the same file read, the same test failing (`ah-loop-detector`, through `AntiHaltingMonitor::check_loop_detection`)                                                                                                              | Every command exits cleanly and every signal stays green; the agent cannot see that it has run this one four times, because each turn only shows it the last                                                           |
 | `thinking.stall`            | the **thinking-stall detector** concluding that no meaningful change has happened for `[anti_halting.thinking_stall] stall_timeout` (`ah-stall-detector`, through `AntiHaltingMonitor::check_stall_detection`)                                                                                                                   | Deliberation looks exactly like work from outside and from inside: no process is stuck, no command failed, and the agent's own sense of elapsed time is the one thing it does not have                                 |
 | `safety.prompt.parked`      | the safety-prompt recognizer matching a destructive-removal confirmation whose acceptance gate was not met, so Agent Harbor parks it as an Input-Required question                                                                                                                                                               | The agent will not leave the prompt, nothing in the substrate will answer it, and the agent's own deadline (two minutes on Claude Code 2.1.300) then denies the call and clears the screen                             |
-| `session.memory_pressure`   | the session's own recorder crossing its memory guard's soft limit, once per crossing ([Process-Memory-Bounds.md](Process-Memory-Bounds.md) PMB-AREQ6; ☐ not implemented yet)                                                                                                                                                     | Only the recorder knows its footprint, and the agent's own very large terminal output is what drives it toward the cap; past the cap the recorder sheds, restarts and finally detaches, leaving the session unrecorded |
+| `session.memory_pressure`   | the session's own recorder crossing its memory guard's soft limit, once per crossing ([Process-Memory-Bounds.md](Process-Memory-Bounds.md) PMB-REQ6; ☐ not implemented yet)                                                                                                                                                      | Only the recorder knows its footprint, and the agent's own very large terminal output is what drives it toward the cap; past the cap the recorder sheds, restarts and finally detaches, leaving the session unrecorded |
 | `overload.resume.exhausted` | the recorder's overload-resume rule closing an episode as `attempts_exhausted`: a provider overload the proxy could not absorb stopped the session's turn, and every scheduled resume attempt failed ([Halt-Discovery.md](Halt-Discovery.md) § "The recorder resumes the session" → Stop; one line per episode, never retracted) | The session sits at its composer like an idle one, and the substrate has stopped trying it again: without the line nothing says the halt is now nobody's to resolve but the reader's                                   |
 
 `session.memory_pressure` joined this class by the operator's decision of
-2026-12-08 (Process-Memory-Bounds PMB-AREQ6, relayed by agent-upgrades). It is
+2026-12-08 (Process-Memory-Bounds PMB-REQ6, relayed by agent-upgrades). It is
 not a halt yet but warns of one the agent can still prevent: a recorder that
 stays over its cap sheds, restarts and finally detaches, so the session goes
 on unrecorded.
@@ -1315,27 +1315,27 @@ The three kinds, each with a detector and a retrieval command (M7), and a
 fourth proposed on 2026-11-25 (`operator.edited`, not built: the operator's
 edits through the WebUI of a file the agent owns, whose summary names only the
 targets and enumerated values Agent Harbor checked, never the operator's
-words), a fifth approved on 2026-12-08 (`session.messaged`, under ANC-AREQ7,
+words), a fifth approved on 2026-12-08 (`session.messaged`, under ANC-REQ7,
 the operator's decision q15), a sixth built on 2026-12-08 (`command.returned`,
-AAH-AREQ5), a seventh proposed on 2026-12-16 (`feedback.commented`,
-[Agent-Feedback.md](Agent-Feedback.md) AFB-AREQ4: a comment that does not answer),
+AAH-REQ5), a seventh proposed on 2026-12-16 (`feedback.commented`,
+[Agent-Feedback.md](Agent-Feedback.md) AFB-REQ4: a comment that does not answer),
 and an eighth on 2026-12-21 (`distillation.verdict`, a Manager's distillation
 result, below):
 
-| Kind                     | Published when                                                                                                                                                                                                                                                                                                                                                                                             | `follow_up`                                 |
-| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
-| `feedback.responded`     | the durable inbox finalizes an answer to a feedback request the session parked (a human's or the Manager's)                                                                                                                                                                                                                                                                                                | `ah feedback show <id> --task <task>`       |
-| ☐ `feedback.commented`   | a person comments on a pending feedback request the session asked without answering it (proposed 2026-12-16, [Agent-Feedback.md](Agent-Feedback.md) AFB-AREQ4); the request stays pending, and the summary quotes the comment only in a frame naming the commenter the hub vouches for                                                                                                                     | `ah feedback show <id> --comments`          |
-| `manager.corrected`      | the durable inbox finalizes a delivery the Manager Agent sent the session (a correction or redirection)                                                                                                                                                                                                                                                                                                    | `ah session delivery <session> <operation>` |
-| `notification.responded` | `/respond` records a human's response to a notification the session raised (`ah agent command message` to a person), and no `--await` consumed it                                                                                                                                                                                                                                                          | `ah agent command reply <notification>`     |
-| ✓ `session.messaged`     | the durable inbox finalizes a message addressed to a session that has an active channel (ANC-AREQ7), from a sender the hub vouches for. From another session it quotes the text in a frame naming that session (not built yet: the hub does not yet authenticate a session as a sender); see below. Otherwise its summary names the sender as an authenticated identity or a role                          | `ah session delivery <session> <operation>` |
-| ☐ `operator.edited`      | the session's holder applied the operator's UI actions to a file the session owns (a burst, 2 s after the last; [UI-Actions-On-Session-Files.md](UI-Actions-On-Session-Files.md) UIA-AREQ7)                                                                                                                                                                                                                | `ah agent edits show <id>`                  |
-| ✓ `completion.unmet`     | the session's task declared completion criteria and an evaluation at a turn end or an exit found them not met ([Task-Completion-Criteria.md](Task-Completion-Criteria.md) TCC-AREQ7, 2026-12-05). The one class 3 kind that quotes outside text: see below                                                                                                                                                 | none                                        |
-| ✓ `command.returned`     | a command the agent handed to a person (`ah agent ask-user`, or the fallback routing) is handed back, or ends while with the person ([Agent-Anti-Halting.md § "Handing a command to a person"](Agent-Anti-Halting.md#handing-a-command-to-a-person), ICH1 D5, 2026-12-08). Quotes the command's last output: see below                                                                                     | `ah agent pty-snapshot <id>` (handed back)  |
-| ☐ `distillation.verdict` | a distillation session started by an operator turn of a Manager conversation ended with a `DISTILLED` verdict ([Manager-Agent.md → Dual Mechanism](Manager-Agent.md#dual-mechanism-system-prompt-guidance--post-message-fork-to-distill-fm-areq28), FM-AREQ28, 2026-12-21). Published to the Manager session serving that conversation; its summary names only identifiers Agent Harbor checked: see below | none                                        |
+| Kind                     | Published when                                                                                                                                                                                                                                                                                                                                                                                           | `follow_up`                                 |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| `feedback.responded`     | the durable inbox finalizes an answer to a feedback request the session parked (a human's or the Manager's)                                                                                                                                                                                                                                                                                              | `ah feedback show <id> --task <task>`       |
+| ☐ `feedback.commented`   | a person comments on a pending feedback request the session asked without answering it (proposed 2026-12-16, [Agent-Feedback.md](Agent-Feedback.md) AFB-REQ4); the request stays pending, and the summary quotes the comment only in a frame naming the commenter the hub vouches for                                                                                                                    | `ah feedback show <id> --comments`          |
+| `manager.corrected`      | the durable inbox finalizes a delivery the Manager Agent sent the session (a correction or redirection)                                                                                                                                                                                                                                                                                                  | `ah session delivery <session> <operation>` |
+| `notification.responded` | `/respond` records a human's response to a notification the session raised (`ah agent command message` to a person), and no `--await` consumed it                                                                                                                                                                                                                                                        | `ah agent command reply <notification>`     |
+| ✓ `session.messaged`     | the durable inbox finalizes a message addressed to a session that has an active channel (ANC-REQ7), from a sender the hub vouches for. From another session it quotes the text in a frame naming that session (not built yet: the hub does not yet authenticate a session as a sender); see below. Otherwise its summary names the sender as an authenticated identity or a role                         | `ah session delivery <session> <operation>` |
+| ☐ `operator.edited`      | the session's holder applied the operator's UI actions to a file the session owns (a burst, 2 s after the last; [UI-Actions-On-Session-Files.md](UI-Actions-On-Session-Files.md) UIA-REQ7)                                                                                                                                                                                                               | `ah agent edits show <id>`                  |
+| ✓ `completion.unmet`     | the session's task declared completion criteria and an evaluation at a turn end or an exit found them not met ([Task-Completion-Criteria.md](Task-Completion-Criteria.md) TCC-REQ7, 2026-12-05). The one class 3 kind that quotes outside text: see below                                                                                                                                                | none                                        |
+| ✓ `command.returned`     | a command the agent handed to a person (`ah agent ask-user`, or the fallback routing) is handed back, or ends while with the person ([Agent-Anti-Halting.md § "Handing a command to a person"](Agent-Anti-Halting.md#handing-a-command-to-a-person), ICH1 D5, 2026-12-08). Quotes the command's last output: see below                                                                                   | `ah agent pty-snapshot <id>` (handed back)  |
+| ☐ `distillation.verdict` | a distillation session started by an operator turn of a Manager conversation ended with a `DISTILLED` verdict ([Manager-Agent.md → Dual Mechanism](Manager-Agent.md#dual-mechanism-system-prompt-guidance--post-message-fork-to-distill-fm-req28), FM-REQ28, 2026-12-21). Published to the Manager session serving that conversation; its summary names only identifiers Agent Harbor checked: see below | none                                        |
 
 Three more class 3 kinds, `fleet_ask.answered`, `fleet_ask.commented` and
-`fleet_ask.triage` (approved 2026-12-17, ANC-AREQ8), are admitted only on the
+`fleet_ask.triage` (approved 2026-12-17, ANC-REQ8), are admitted only on the
 route an operator's tool appends through. Each is `trust: external`: its
 summary is the tool's one bounded line, and its `follow_up` points at the
 question the tool holds.
@@ -1344,7 +1344,7 @@ question the tool holds.
 below. Its summary quotes the report of the validator that the task's creator
 declared, bounded to one line of 2000 characters with every control character
 replaced, after a prefix AH composes, and the event is `trust: external`
-(TCC-AREQ7). The creator, who is waiting on the work, asked for its validator's
+(TCC-REQ7). The creator, who is waiting on the work, asked for its validator's
 words to reach the agent, and the report is what the agent must act on; it is
 marked untrusted because a validator commonly quotes the workspace.
 
@@ -1352,13 +1352,13 @@ marked untrusted because a validator commonly quotes the workspace.
 message whose sender the server authenticated as a session (the daemon that
 launched the sender, by its session token) carries its text
 inline, quoted as data inside a frame that names the sending session by id,
-name and host, and the event is `trust: external` (ANC-AREQ7). The sender is
+name and host, and the event is `trust: external` (ANC-REQ7). The sender is
 established by Agent Harbor, not claimed by the text, and the frame tells the
 agent that the words are that session's, not Agent Harbor's. No other source's
 words ride the channel: a message from a human, a webhook, a chat source or an
 unauthenticated sender stays a pointer, under the rule below.
 
-`command.returned` (2026-12-08, AAH-AREQ5, ICH1 D5) is the third exception. The
+`command.returned` (2026-12-08, AAH-REQ5, ICH1 D5) is the third exception. The
 agent handed one of its commands to a person and is waiting for it back, so
 the person's being done with it is a message addressed to the agent: the
 command was **handed back** to it, or it **ended while with the person**. One
@@ -1384,14 +1384,14 @@ same transitions it records as the `command_returned` session event, so the line
 and the inbox item's closing come from one source.
 
 `distillation.verdict` (2026-12-21). _Manager decision 2026-12-21, open to the operator's veto._
-A Manager's distillation session (FM-AREQ28) reports the spec, AREQ,
+A Manager's distillation session (FM-REQ28) reports the spec, AREQ,
 behavior-file and host-memory edits it made or staged for one operator turn. The
 Manager is waiting on that result, and the operator wants it soon: "the sooner the
 verdict arrives the better because ideally it will change the course of the manager
 on time instead of forcing it to correct a mistake. The delivery channel is the
 standard one we use for agent notifications (`ah agent notifications` and friends)."
 _Approved 2026-12-21 by ZK (FM27 distillation verdict delivery; q-20261220T232342-cf7e44)._ So it is published as soon as the distillation finishes, and reaches a session in
-the middle of a turn like any event on an active channel (ANC-AREQ7).
+the middle of a turn like any event on an active channel (ANC-REQ7).
 
 _Manager decision 2026-12-21, open to the operator's veto._ The kind's name, and what it carries:
 
@@ -1402,7 +1402,7 @@ _Manager decision 2026-12-21, open to the operator's veto._ The kind's name, and
   it to the queue of the next session that serves that conversation as soon as
   that session exists, possibly during its first turn; it is delivered once, or,
   when it has a line that is staged or needs approval, until a reader has passed it
-  ([Manager-Agent.md → Dual Mechanism](Manager-Agent.md#dual-mechanism-system-prompt-guidance--post-message-fork-to-distill-fm-areq28)).
+  ([Manager-Agent.md → Dual Mechanism](Manager-Agent.md#dual-mechanism-system-prompt-guidance--post-message-fork-to-distill-fm-req28)).
   It is never appended to the queue of a session that has ended.
 - **Pointers only.** The verdict's lines are the distillation agent's output, so
   none of its words ride the channel. Agent Harbor parses each line and composes the
@@ -1413,7 +1413,7 @@ _Manager decision 2026-12-21, open to the operator's veto._ The kind's name, and
   - the commit, a full hexadecimal id (a `made` line), or the proposal id, a plain
     identifier (a `staged` line);
   - the path, a relative path of plain characters;
-  - the AREQ id, when the line names one that matches `<NS>-AREQ<n>`;
+  - the AREQ id, when the line names one that matches `<NS>-REQ<n>`;
   - `approval needed` on a `staged` line, and on a line whose AREQ the AREQ ledger
     holds as proposed. The agent's own flag is not trusted.
 
@@ -1435,7 +1435,7 @@ _Manager decision 2026-12-21, open to the operator's veto._ The kind's name, and
   readers (monitor, Active Proxy note, notification hook or TUI injection)
   delivered it (§ "The command"); the server checks when a session starts or is
   handed a turn for the conversation, and when a session it let go, or a one-off it ended, has ended
-  ([Manager-Agent.md → Dual Mechanism](Manager-Agent.md#dual-mechanism-system-prompt-guidance--post-message-fork-to-distill-fm-areq28)); a verdict of
+  ([Manager-Agent.md → Dual Mechanism](Manager-Agent.md#dual-mechanism-system-prompt-guidance--post-message-fork-to-distill-fm-req28)); a verdict of
   `made` lines alone is appended once, because its commits reach later sessions as
   commit deltas. Severity is `warning` when any line
   needs approval, and `info` otherwise. `source` is `agent_harbor:distillation`.
@@ -1494,10 +1494,10 @@ acknowledged — acknowledgement is cheap and would look like success either way
 
 ### 4. Duties the operator assigned to a responsibility
 
-☐ Proposed (2026-11-18, ANC-AREQ3), not yet approved.
+☐ Proposed (2026-11-18, ANC-REQ3), not yet approved.
 
 The operator binds a responsibility to a session's handle
-(Session-Handles.md SH-AREQ9: `main-manager` to `m4:main-manager`) and gives
+(Session-Handles.md SH-REQ9: `main-manager` to `m4:main-manager`) and gives
 a producer outside the substrate a source token for one kind and that
 responsibility (Notification-Routing.md § Publish from outside the
 substrate). The holder has a standing duty to act on what that producer
@@ -1516,7 +1516,7 @@ The rules for this class are stricter than class 3's:
   notification addressed to `responsibility:<label>` and resolved to a
   session holding it. A session id or a handle in the recipient is refused, so
   a token cannot be pointed at an arbitrary session. A label that resolves to
-  a person, or to more than one candidate, is refused (SH-AREQ9).
+  a person, or to more than one candidate, is refused (SH-REQ9).
 - **A pointer, never the payload.** The summary is composed by Agent Harbor
   from fields it checked: the token's name, the kind, the label and the count
   of unacknowledged digests, for example
@@ -1773,7 +1773,7 @@ and a one-shot launch must end after its answer
    response in the provider's wire format. The bootstrap answers only the
    Anthropic Messages endpoint, with an SSE stream when the request streams
    (over HTTP/1.1 or HTTP/2) and a JSON message otherwise:
-   - Assistant text: `I'll enable all agent-harbor notifications.` (ANC-AREQ6)
+   - Assistant text: `I'll enable all agent-harbor notifications.` (ANC-REQ6)
    - Tool use: the agent harness's background stream-watching tool invoking
      `ah agent notifications`.
 3. **The agent harness starts `ah agent notifications` and sends Request #2**: The
@@ -2137,7 +2137,7 @@ stream watcher.
 
 <a id="manager-context-file-group-deltas-and-scoped-manager-journal-routing"></a>
 
-#### ☐ Manager Context File-Group Deltas and Scoped Manager Journal Routing (`FM-AREQ23`)
+#### ☐ Manager Context File-Group Deltas and Scoped Manager Journal Routing (`FM-REQ23`)
 
 _Superseded for the Manager (operator decision, 2026-11-13): there is no long-lived
 Manager session to deliver these deltas to. Each event spawns a Manager session whose
@@ -2168,7 +2168,7 @@ file groups on disk without restarting or compacting:
    - Whenever any file in `manager-behavior-paths` or `autonomy-doc-path` (`AGENTS.md`,
      `.ah/manager/*.md`, `.ah/autonomy.md` in the workspace root repository) changes
      (whether edited directly by the operator or updated by a post-message
-     `Fork-to-Distill` turn, `FM-AREQ28`), the monitor delivers the unified diff hunk
+     `Fork-to-Distill` turn, `FM-REQ28`), the monitor delivers the unified diff hunk
      framed as `[MANAGER-BEHAVIOR-DELTA path="<relative-path>"]`, generalizing the
      `manager-guide-watch` pattern.
 4. **Scoped routing for focused managers (`--scope <FILTER>`)**:
@@ -2398,7 +2398,7 @@ that one key; there is no second copy in the launcher's queue and so no second k
 and when the launcher is on the producer's executor the event keeps the key of the
 launcher's queue on both the own-queue and the fleet path.
 
-☐ **A line whose origin is the hub (proposed, ANC-AREQ3).** A class 4 line is
+☐ **A line whose origin is the hub (proposed, ANC-REQ3).** A class 4 line is
 published on the hub (Notification-Routing.md § Publish from outside the
 substrate), so it has no executor of origin and no attention journal to be
 written to. The hub keys it once, in its own journal for the responsibility
@@ -2570,7 +2570,7 @@ stating that precisely rather than by configuration flag. An agent launched
 through the Linux local sandbox or the macOS default (Seatbelt) sandbox never
 receives the path: the Linux arm builds the agent's environment from its
 allowlist, and the macOS arm removes the ledger coordinates from the
-environment the agent inherits and binds the endpoint itself (ANC-AREQ1). An
+environment the agent inherits and binds the endpoint itself (ANC-REQ1). An
 agent launched any other way inherits it and is also unsandboxed, so it could
 open the supervisor's database by name regardless and the inheritance widens
 nothing. An agent launched through the Windows sandbox inherits it **while
@@ -2679,7 +2679,7 @@ response) is no worse than what the hook-mediated natives achieve.
 
 ### The session prompt's notification section
 
-ANC-AREQ4's section is one of four `ah-lib` fragments, chosen from the tier the
+ANC-REQ4's section is one of four `ah-lib` fragments, chosen from the tier the
 launch armed and none for `none`:
 
 | Tier                                  | Fragment                                         |
@@ -2986,7 +2986,7 @@ start --agent codex|gemini`, with the agent's home under `$AH_HOME/agents`
 - **`ah sandbox`'s macOS arm**, under its Seatbelt approach (approach 2, the
   default), hosts the same four endpoints for a declared session and hands
   them down under the same names. It waits for the workload as its stand-in
-  (Local-Sandboxing-on-macOS.md, MACSB-AREQ1), so the endpoints live as long
+  (Local-Sandboxing-on-macOS.md, MACSB-REQ1), so the endpoints live as long
   as the workload. The profile admits a connect to exactly each socket and
   carries each endpoint's directory in read-only: Seatbelt denies every write
   under it and pins its ancestors against renaming
@@ -3083,7 +3083,7 @@ where the agent could write the database. The endpoint is used there too: one
 route keeps delivery independent of the posture, and the hook never needs a
 write to the ledger from inside any sandbox. `ah agent start`'s macOS
 (Seatbelt) arm does the same: it runs the agent as its child under the profile
-(Local-Sandboxing-on-macOS.md, MACSB-AREQ1), so it binds the hook's, the
+(Local-Sandboxing-on-macOS.md, MACSB-REQ1), so it binds the hook's, the
 Active Proxy note's and the session's own monitor's endpoints outside the
 profile, admits a connect to exactly each socket, carries each socket's
 directory in read-only (§ "Who hosts it"), and closes them when the agent
@@ -3233,7 +3233,7 @@ or error, a stream cut short, more than one choice, a non-2xx status, or a
 `Content-Encoding` the proxy does not decode.
 
 **The note's text.** One element per event, one per line, in order, and
-nothing else (ANC-AREQ5): no header, footer, note id, count or prose before,
+nothing else (ANC-REQ5): no header, footer, note id, count or prose before,
 between or after them, and no trailing line feed. TUI injection types the same
 elements (§ "TUI injection"), rendered by the same function
 (`ah_domain_types::notification_notice::render_harness_elements`):
@@ -3256,7 +3256,7 @@ elements (§ "TUI injection"), rendered by the same function
   replacement is an ordinary element: its condition still holds, and its
   summary restates it (§ "The sink").
 - An element has no attributes, except the one TUI injection types as the
-  idle backstop (ANC-AREQ7): it carries `id="<event id>"`, the same id as the
+  idle backstop (ANC-REQ7): it carries `id="<event id>"`, the same id as the
   `"id"` of that event's line on the `ah agent notifications` stream, so the
   agent can tell the two are one message. The id is digits only, so it cannot
   end the tag. The note and next-turn injection carry no id.
@@ -3335,7 +3335,7 @@ parse is not delivered and its events stay queued.
 proxy takes the note out of the model's turn before the request goes upstream.
 That restores the turn the provider produced, byte for byte, which also keeps a
 signed thinking block valid for its turn. The note goes into the turn that
-follows exactly as it was delivered, with nothing around it (ANC-AREQ5). Where
+follows exactly as it was delivered, with nothing around it (ANC-REQ5). Where
 it goes depends on the wire:
 
 - Anthropic: in the next user turn, after its `tool_result` blocks;
@@ -3713,7 +3713,7 @@ so it starts the next composition instead of joining the notice. Both writes
 take the recorder's `InjectInput` path to the agent's PTY.
 
 **The text.** The batch's harness elements, one per event and nothing else
-(ANC-AREQ5), rendered by the function the note uses
+(ANC-REQ5), rendered by the function the note uses
 (`ah_domain_types::notification_notice::render_harness_elements`, § "Active
 Proxy delivery", "The note's text"), with external events marked `(untrusted)`
 inside their element. The whole text is passed through `paste_safe`, which

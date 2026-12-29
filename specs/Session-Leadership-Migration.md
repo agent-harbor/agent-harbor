@@ -146,7 +146,7 @@ the server performs the executor management.
    was a synced follower's host), this step is effectively a no-op. Files outside version
    control are not carried.
 6. **Continue the session (preserving `associated_account` and repository LLM policy)** ✓
-   (Serves: [`RAR-AREQ6`](Credentials-Management.md#authoritative-requirements);
+   (Serves: [`RAR-REQ6`](Credentials-Management.md#authoritative-requirements);
    Milestone: [`RAR4`](../milestones/2026-10-15-Repository-Account-Routing-and-Session-Affinity.milestones.org)).
    The server resumes the session on the target executor through the
    [`Session`](Session-Lifecycle.md) continuation path (restore + regenerate session file +

@@ -72,7 +72,7 @@ The research phase systematically explores the problem domain to build an exhaus
    - _Platform & Environment_: Operating system differences (Darwin/Linux/Windows), file systems, network reachability.
    - _Failure Modes & Recovery_: Network partitions, crash recovery, graceful degradation, data corruption defenses.
 2. **Provenance Tracking**: Distinguish human intent from agent derivation:
-   - `:origin: developer`: Authoritative requirements provided by the user. Non-negotiable.
+   - `:origin: developer`: Requirements provided by the user. Non-negotiable.
    - `:origin: agent`: Discovered requirements, industry-standard capabilities, or edge-case protections proposed by the AI during exploration.
 3. **Completeness as the Convergence Criterion**:
    - While specification converges on **soundness** (consistency and lack of contradiction) and planning converges on **dependency coherence**, research converges on **completeness**.

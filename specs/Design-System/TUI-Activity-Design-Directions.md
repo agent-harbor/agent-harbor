@@ -1,4 +1,4 @@
-<!-- cspell:words AREQ Codex catppuccin ratatui xterm asciicast asciicasts lazygit opencode grok minimax truecolor braille DECSTBM castkit wordmark Menlo Cascadia Iosevka Noto COLORTERM terminfo -->
+<!-- cspell:words requirement Codex catppuccin ratatui xterm asciicast asciicasts lazygit opencode grok minimax truecolor braille DECSTBM castkit wordmark Menlo Cascadia Iosevka Noto COLORTERM terminfo -->
 
 # Agent Activity TUI — design directions
 
@@ -34,8 +34,8 @@ the TUI stories:
 recorded Claude Code TUI. **Check:**
 `webui/app/src/stories/tui/__tests__/design-directions-contrast.test.ts`.
 
-Inherits [Agent-Activity-TUI-PRD.md](../Agent-Activity-TUI-PRD.md) (AAT-AREQ1..4),
-[TUI-Color-Theme.md](../TUI-Color-Theme.md) (TCT-AREQ2),
+Inherits [Agent-Activity-TUI-PRD.md](../Agent-Activity-TUI-PRD.md) (AAT-REQ1..4),
+[TUI-Color-Theme.md](../TUI-Color-Theme.md) (TCT-REQ2),
 [WebUI/activity-feed.md](WebUI/activity-feed.md) (FEED-1..9, FEED-60..74).
 
 ## 1. Findings
@@ -137,7 +137,7 @@ events · 8s`) and `▸`/`▾`. Protocol payloads are rendered (a finished
    frames `✻ ✶ ✳ ✢ ·`, 120 ms, `color:warning`, Alt `✻`), its interval scaled
    by the speed factor (×1.5 / ×1 / ×0.6); its elapsed time ticks once a
    second. With motion off the mark is the static Alt and the time still
-   updates. Opening a card moves nothing above it (AFP-AREQ8). (The mockups
+   updates. Opening a card moves nothing above it (AFP-REQ8). (The mockups
    show a finished session, so no spinner is drawn.)
 7. **One composer and one status row** at the bottom: the composer is a band
    in the user's colour (what you type becomes a user band), the status row
@@ -448,7 +448,7 @@ most colour per screen. D alone is the safest, closest to opencode.
 
 Operator, 2026-12-08: the TUI should take over the terminal's colours with
 true-colour themes, by default the GUI's theme, with a TUI-only override
-([TUI-Color-Theme.md TCT-AREQ3](../TUI-Color-Theme.md#tct-areq3-the-tui-follows-the-accounts-theme-in-true-colour-by-default)).
+([TUI-Color-Theme.md TCT-REQ3](../TUI-Color-Theme.md#tct-req3-the-tui-follows-the-accounts-theme-in-true-colour-by-default)).
 The chosen direction is therefore designed first in the GUI themes' colours,
 with the page background painted on every cell. Deriving the colours from the
 terminal's own palette (§13) applies only when `[tui]` `theme = "terminal"`
@@ -474,7 +474,7 @@ What changed from round 2:
   one moving thing per region, a live area apart from history, the turn's
   shape over time, calm prose, quiet chrome.
 - **Colour is the account's GUI theme in true colour** painting every cell
-  ([TCT-AREQ3](../TUI-Color-Theme.md)); the roles are the theme's tokens
+  ([TCT-REQ3](../TUI-Color-Theme.md)); the roles are the theme's tokens
   (`base` ← `--surface-page`, …), with inks solved to the floors on every
   surface they sit on. The terminal palette is the fallback (`ansi-dark`,
   `ansi-light`).
@@ -586,7 +586,7 @@ the session ([Agent-Activity-TUI-PRD.md](../Agent-Activity-TUI-PRD.md)),
   the waiting lamp and count, Alt+] next, n new, ? keys, F2 context, F4 the
   agent's own TUI; right: model, cost, rate.
 - **Context Sidebar** (F2): a clicked or Entered path opens in a side split
-  (CLK-AREQ8): the session keeps the left part, the opened view (tabs:
+  (CLK-REQ8): the session keeps the left part, the opened view (tabs:
   Context, then each opened file) takes 46 % on the right, the diff of the
   file this session changed at the line, with old and new gutters; Esc
   closes it.
@@ -732,9 +732,9 @@ Each point, decided:
 | Dock's send button               | `⏎ Send` sits inside the composer on its last line (`Stop` while the agent works and the composer is empty); no `Enter send` hint anywhere. `Shift+Enter newline` is the status bar's hint while typing.                                             |
 | Live area above the composer     | The dock (§25), directly on top of the composer with no gap, the two reading as one unit: one line per running thing, a single line of the session's state when nothing runs; calls, background commands and monitors, not the per-session monitors. |
 | Pinned user message              | The latest user message above the top of the feed is pinned under the questions (FST-B-30).                                                                                                                                                          |
-| Questions at the top             | Open questions are rows at the very top of the session column (TDP-AREQ22); opened, a row grows over the feed into its form.                                                                                                                         |
-| TUI and LLM buttons              | The status bar's new centre section (SVSB-AREQ21); TUI opens an expiring menu: Agent Harbor or the agent's own TUI.                                                                                                                                  |
-| Fallbacks                        | Every indicator has a form at five rungs: true colour, 256 colours, the terminal's 16, no colour, ASCII (§26, TCT-AREQ4).                                                                                                                            |
+| Questions at the top             | Open questions are rows at the very top of the session column (TDP-REQ22); opened, a row grows over the feed into its form.                                                                                                                          |
+| TUI and LLM buttons              | The status bar's new centre section (SVSB-REQ21); TUI opens an expiring menu: Agent Harbor or the agent's own TUI.                                                                                                                                   |
+| Fallbacks                        | Every indicator has a form at five rungs: true colour, 256 colours, the terminal's 16, no colour, ASCII (§26, TCT-REQ4).                                                                                                                             |
 
 **Casts:** Storybook `TUI/Design Directions 4` (stories `Nested`,
 `Multiplexer`, `Multiplexer120`, `NestedVersusDock`, `FallbackLadder`,
@@ -812,7 +812,7 @@ Its ASCII form follows the left dot's height.
 Both versions draw the same column (the nested screen's whole width, the
 multiplexer's centre), top to bottom:
 
-- **Questions** (TDP-AREQ22): each open question is one row on the waiting
+- **Questions** (TDP-REQ22): each open question is one row on the waiting
   tint at the very top: `Question` (the label in the waiting ink; reverse
   video without colour), who asks, the question in the heading weight, `▸`
   (`▾` open).
@@ -862,11 +862,11 @@ your turn`; the turn's totals are the feed's `Done` row, not repeated). At
   which wrap and grow upwards with the bottom edge fixed; `›` the prompt; the
   send button right on its last line. The cursor does not blink.
 
-**Status bar** ([SVSB-AREQ14](../Session-Viewer-Status-Bar.md#svsb-areq14),
-[SVSB-AREQ21](../Session-Viewer-Status-Bar.md#svsb-areq21)):
+**Status bar** ([SVSB-REQ14](../Session-Viewer-Status-Bar.md#svsb-req14),
+[SVSB-REQ21](../Session-Viewer-Status-Bar.md#svsb-req21)):
 
 - left: the leader caption, `n New conversation` (only under Agent Harbor's
-  own multiplexer, SVSB-AREQ18), `? All shortcuts`, the inbox `◉ N` while a
+  own multiplexer, SVSB-REQ18), `? All shortcuts`, the inbox `◉ N` while a
   question waits, `Alt+] Next in inbox`, then the hint for the focus (`Shift+Enter
 newline` while typing, `Esc interrupt` while the agent works, `1 2 pick
 Esc close` in a question's form, `y copy Esc close` on an open card, `End
@@ -875,7 +875,7 @@ latest` when scrolled up, `Enter opens <path> in the sidebar` on a link);
   surface) and `LLM`;
 - right: model, cost, rate, context, halts prevented, changes recorded.
 
-Widgets give up their space by priority (SVSB-AREQ15) before they come
+Widgets give up their space by priority (SVSB-REQ15) before they come
 within three columns of the centre; at 120 columns the leader caption and
 `? All shortcuts` go first, then the rate.
 
@@ -890,13 +890,13 @@ outside it or any other key closes it at once without acting.
 column (the terminal view of
 [LLM-Traffic-Visualizer.md](../LLM-Traffic-Visualizer.md#terminal-ui-and-command),
 as `ah session traffic` opens it), the last exchange at or before the TUI's
-moment selected (LTV-AREQ7); TUI or `T` returns. It has no menu: there is one
-LLM view, as in the WebUI's GUI / TUI / LLM switch (TDP-AREQ24).
+moment selected (LTV-REQ7); TUI or `T` returns. It has no menu: there is one
+LLM view, as in the WebUI's GUI / TUI / LLM switch (TDP-REQ24).
 
 ## 26. The fallback ladder
 
 What the terminal can draw is detected at start and overridable
-([TUI-Color-Theme.md TCT-AREQ4](../TUI-Color-Theme.md#tct-areq4-every-indicator-has-a-form-at-each-rung-of-the-fallback-ladder):
+([TUI-Color-Theme.md TCT-REQ4](../TUI-Color-Theme.md#tct-req4-every-indicator-has-a-form-at-each-rung-of-the-fallback-ladder):
 `NO_COLOR`, `COLORTERM`, terminfo `Tc`/`RGB`/`colors`, the locale's
 character set, `[tui]` `color_depth` and `glyphs`). Each indicator at each
 rung:
@@ -937,7 +937,7 @@ Round 3's map (§20) holds except:
 | Top bar: pie (state + progress)                      | title bar: the static state mark                     | static state mark + deliverables waterline |
 | Activity strip                                       | (none)                                               | (none; the row is space)                   |
 | Left sidebar: rows with pie rings                    | (the outer multiplexer's)                            | rows with static state marks; rail at 120  |
-| Question strip (TDP-AREQ22)                          | rows at the top of the column, opening into the form | the same                                   |
+| Question strip (TDP-REQ22)                           | rows at the top of the column, opening into the form | the same                                   |
 | Sticky user message (FST-B-30)                       | the pin, under the questions                         | the same                                   |
 | Feed: work strip with guide                          | consecutive call rows, no surface (Dock)             | the same                                   |
 | Feed: tool row                                       | `◆`, bold verb, secondary subject, meta, `▸`         | the same                                   |
@@ -981,16 +981,16 @@ are in the owning specs:
 - the windows, how each is started, their layouts, the WebUI parity rule,
   narrow widths and the sidebar buttons:
   [TUI-PRD.md → Window Kinds](../TUI-PRD.md#window-kinds-pinned-and-manager)
-  (TWK-AREQ1..TWK-AREQ9);
+  (TWK-REQ1..TWK-REQ9);
 - the session column (questions, pin, feed, wells, surfaces, dock, composer),
   the vocabulary (§24's table), the indicators and motion, the ladder's
   per-indicator forms (§26's table) and pipelines (§30):
   [Agent-Activity-TUI-PRD.md → The Session Column](../Agent-Activity-TUI-PRD.md#the-session-column)
-  (AAT-AREQ2, AAT-AREQ6..AAT-AREQ16);
+  (AAT-REQ2, AAT-REQ6..AAT-REQ16);
 - the status bar's centre and the TUI menu:
-  [Session-Viewer-Status-Bar.md → SVSB-AREQ21](../Session-Viewer-Status-Bar.md#svsb-areq21);
+  [Session-Viewer-Status-Bar.md → SVSB-REQ21](../Session-Viewer-Status-Bar.md#svsb-req21);
 - the theme and the ladder's rungs:
-  [TUI-Color-Theme.md](../TUI-Color-Theme.md) TCT-AREQ3, TCT-AREQ4;
+  [TUI-Color-Theme.md](../TUI-Color-Theme.md) TCT-REQ3, TCT-REQ4;
 - the keys: [TUI-Keyboard-Shortcuts.md](../TUI-Keyboard-Shortcuts.md).
 
 Where this document and those specs differ, the specs hold.
@@ -1081,7 +1081,7 @@ the meta ink on the bar; no colour: reverse video when on; ASCII: `[` and
 `]`. A hidden right sidebar leaves no rail or strip, and the centre takes
 its columns. A hidden sessions sidebar folds to a rail 4 columns wide of its
 sessions' static state marks, with the selected one on the hover surface
-(TWK-AREQ6). When the pointer rests on a rail row, the session's name and
+(TWK-REQ6). When the pointer rests on a rail row, the session's name and
 state show beside it on the TUI menu's current-item surface (reverse video
 without colour). In the cast the pointer rests on `feat/parser-errors` (the
 mark `rail label`, the multiplexer at 120 columns).

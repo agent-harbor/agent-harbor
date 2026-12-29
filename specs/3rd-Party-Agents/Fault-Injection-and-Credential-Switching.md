@@ -1241,7 +1241,7 @@ The classifier should emit at least these normalized classes:
 
 Use this path only when experiments prove the agent re-reads credentials before the retry AH wants to
 trigger. Which agents and versions do, measured with their vanilla configuration, and the shim that
-performs the switch, are specified in [Credential-Switching.md](Credential-Switching.md) (ACS-AREQ1);
+performs the switch, are specified in [Credential-Switching.md](Credential-Switching.md) (ACS-REQ1);
 it supersedes the per-agent guesses in the table below.
 
 1. Detect an expired credential, quota limit, or subscription limit.
@@ -1284,7 +1284,7 @@ The proxy-auth path holds the local agent response open while AH either waits ou
      (`anthropic-ratelimit-*-reset`, `x-ratelimit-reset-*`, `Retry-After`), structured error body
      fields (`resets_at`, `reset_at`, `resets_in_seconds`), or `HealthTelemetry::rate_limits.reset_at`.
    - If the limit carries a reset time (a 5-hour or a weekly limit,
-     [RAR-AREQ8](../Credentials-Management.md#authoritative-requirements-rar-areq1rar-areq8)) and
+     [RAR-REQ8](../Credentials-Management.md#requirements-rar-req1rar-req8)) and
      $\Delta t = t_{\text{reset}} - t_{\text{now}} \le N$ minutes, **hold the request and wait out
      the limit** on the current `associated_account`
      (emitting `SessionWaitingForRateLimitReset` so anti-halting and slow-session watchdogs pause

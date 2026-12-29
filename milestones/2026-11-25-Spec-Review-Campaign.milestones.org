@@ -43,7 +43,7 @@ this repository before the session moves on.** A session that restarts reads
 4. **Findings.** Every accepted finding is filed as a provisional issue in the
    =issues/= folder of the repository that owns the spec, with the quotes it
    rests on, and goes through the checker and confirmer roles. Findings that
-   contradict an authoritative requirement become =requirements.change=
+   contradict a requirement become =requirements.change=
    questions for the operator, not issues.
 5. **Codify.** The winning delivery format and the loop become the behaviour of
    =ah bundle=, =ah ask=, =ah spec refine= and the issue-hunting workflow.

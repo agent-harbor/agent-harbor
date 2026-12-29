@@ -65,6 +65,7 @@ import {
   type InboxIndexing,
 } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
 import { inboxPagePath, useInbox, type InboxReadStatus } from '../../contexts/InboxContext';
+import { InboxIndicators } from '../inbox/InboxIndicators';
 import { InboxItemSummary } from '../inbox/InboxItemSummary';
 import { InputRequiredIndicator } from '@agent-harbor/webui-shared/components/common/InputRequiredIndicator';
 import { BudgetPauseCard } from '../task-details/BudgetPauseCard';
@@ -433,7 +434,7 @@ export function StatusBarInbox(): JSX.Element {
                 <div class="popup-scroll popup-list">
                   {/* The heading, and the way to the inbox page: every item
                       as a long list of cards, the focused one's contents in
-                      the right sidebar (WINBOX-AREQ1). */}
+                      the right sidebar (WINBOX-REQ1). */}
                   <div class="flex items-center justify-between gap-2 pe-1.5">
                     <h3 class="popup-section-label">{format(t`Waiting for you`)}</h3>
                     <Show when={inboxMode}>
@@ -446,7 +447,7 @@ export function StatusBarInbox(): JSX.Element {
                       )}
                     </Show>
                     <a
-                      href={inboxPagePath()}
+                      href={inboxPagePath(inbox().search())}
                       class="inline-flex h-6 items-center rounded px-1.5 text-xs text-secondary transition-colors hover:text-brand focus-ring"
                       data-testid="inbox-list-show-all"
                       onClick={() => setOpen(false)}
@@ -475,8 +476,36 @@ export function StatusBarInbox(): JSX.Element {
                       </p>
                     )}
                   </For>
+                  {/* The tab's search narrows the list (WINBOX-REQ4). */}
+                  <Show when={inbox().searchActive()}>
+                    <p
+                      class="flex items-center gap-2 px-3 py-1.5 text-xs text-secondary"
+                      data-testid="inbox-list-search"
+                    >
+                      <span class="min-w-0 flex-1 truncate font-mono" title={inbox().search()}>
+                        {(() => {
+                          const query = inbox().search();
+                          const count = inbox().matching().length;
+                          return format(
+                            tn('{$count} matching {$query}', '{$count} matching {$query}', {
+                              count,
+                              query,
+                            }),
+                          );
+                        })()}
+                      </span>
+                      <button
+                        type="button"
+                        class="btn btn-ghost btn-sm flex-none focus-ring"
+                        data-testid="inbox-list-clear-search"
+                        onClick={() => inbox().clearSearch()}
+                      >
+                        {format(t`Clear search`)}
+                      </button>
+                    </p>
+                  </Show>
                   <Show
-                    when={inbox().items().length > 0}
+                    when={inbox().matching().length > 0}
                     fallback={
                       <Show
                         when={
@@ -489,7 +518,7 @@ export function StatusBarInbox(): JSX.Element {
                       </Show>
                     }
                   >
-                    <For each={inbox().items()}>
+                    <For each={inbox().matching()}>
                       {item => (
                         <div data-testid="inbox-list-entry" data-kind={item.kind}>
                           <button
@@ -506,6 +535,18 @@ export function StatusBarInbox(): JSX.Element {
                           >
                             <InboxItemSummary item={item} serverNowMs={inbox().serverNow()} />
                           </button>
+                          {/* The originating session and the tags, beside the
+                          item's button (a button holds no buttons; INBP-17).
+                          A pill sets the tab's search and opens the inbox page. */}
+                          <InboxIndicators
+                            class="px-3 pb-1.5 ps-10"
+                            item={item}
+                            search={inbox().search()}
+                            onSearch={query => {
+                              setOpen(false);
+                              inbox().openSearch(query);
+                            }}
+                          />
                           {/* A budget pause is approved from the list too: the
                           one-click top-ups beside its item (the actions are
                           not inside the item's button). */}

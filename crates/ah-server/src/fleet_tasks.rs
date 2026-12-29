@@ -372,6 +372,16 @@ impl FleetUpstream for UpstreamBroker {
         self.fleet_respond_to_question(server, session_id, request_id, request).await
     }
 
+    async fn set_question_tags(
+        &self,
+        server: &str,
+        session_id: &str,
+        request_id: &str,
+        change: &ah_rest_api_contract::FeedbackTagsChange,
+    ) -> Result<ah_rest_api_contract::FeedbackTagsResponse, FleetUpstreamError> {
+        self.fleet_set_question_tags(server, session_id, request_id, change).await
+    }
+
     fn session_pty(
         &self,
         server: &str,

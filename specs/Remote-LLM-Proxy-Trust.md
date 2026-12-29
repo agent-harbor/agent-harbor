@@ -145,9 +145,9 @@ names as the declared ones.
 
 ## ☐ CA trust and key custody
 
-_Serves: [RLP-AREQ2](Remote-LLM-Proxy.md#rlp-areq2-on-macos-installing-agent-harbor-makes-the-proxy-ca-trusted),
-[RLP-AREQ3](Remote-LLM-Proxy.md#rlp-areq3-no-other-application-can-obtain-a-proxy-ca-private-key),
-[RLP-AREQ4](Remote-LLM-Proxy.md#rlp-areq4-a-privileged-repair-command-named-by-ah-health)._
+_Serves: [RLP-REQ2](Remote-LLM-Proxy.md#rlp-req2-on-macos-installing-agent-harbor-makes-the-proxy-ca-trusted),
+[RLP-REQ3](Remote-LLM-Proxy.md#rlp-req3-no-other-application-can-obtain-a-proxy-ca-private-key),
+[RLP-REQ4](Remote-LLM-Proxy.md#rlp-req4-a-privileged-repair-command-named-by-ah-health)._
 
 🚧 In progress: implemented as described below (2026-10-23); the macOS
 tests (a throwaway keychain, never the login keychain) and the installer
@@ -212,7 +212,7 @@ as the account:
 - **A key still in a file** (`ca-key.pem` of an earlier installation, on any
   platform where the store is available): `serve-remote` keeps using it and
   logs a warning naming `ah health fix-proxy-trust`. Nothing moves or deletes
-  it except that command, after the operator confirms (RLP-AREQ4).
+  it except that command, after the operator confirms (RLP-REQ4).
 - **Rotation:** `serve-remote rotate-ca` stores the new key in the store
   before it writes `ca.pem` and `ca.json`, and removes the old item after
   the switch.
@@ -242,7 +242,7 @@ as the account:
   diagnostic naming `ah health fix-proxy-trust`, instead of the refusal of
   Q11.
 - **Linux** trust settings are never changed: per-process trust serves the
-  agents there (RLP-AREQ2 is a macOS requirement).
+  agents there (RLP-REQ2 is a macOS requirement).
 
 **What `ah health` checks.** A **proxy trust** section, one entry per CA:
 the local device CA; the remote CA of the configured `[llm-proxy]` server;
@@ -360,9 +360,9 @@ verification.
   entry with `key_storage: file` and the cause in its problem text (the
   store's own reason: "this build does not link a native OS keystore …" or
   the D-Bus connection error), so a build without the store is told apart
-  from a host without one. With the file, RLP-AREQ3 does not hold (any
+  from a host without one. With the file, RLP-REQ3 does not hold (any
   process of the user can read it); the problem text names the systemd
-  credential, the way a headless Linux proxy host meets RLP-AREQ3 (Q62,
+  credential, the way a headless Linux proxy host meets RLP-REQ3 (Q62,
   [§ A headless Linux proxy host](#a-headless-linux-proxy-host)). The file
   stays the documented fallback: a host may keep it, and `ah health` keeps
   reporting it.
@@ -575,7 +575,7 @@ security add-trusted-cert` there worked. A script run by AppleScript's
   user who is not an administrator could trust a CA for themselves. The
   user's own processes honour it: Go's verifier on macOS calls
   `SecTrustEvaluateWithError`, which reads the admin and user trust
-  settings. Other users and root daemons do not. RLP-AREQ2 asks for the
+  settings. Other users and root daemons do not. RLP-REQ2 asks for the
   agents `ah` launches, which run as the user, and the launch check of
   `agy` already accepts either domain. The device CA is per user (its key
   is in that user's login keychain), so user-domain trust would be the
@@ -896,7 +896,7 @@ store such a host needs must meet two requirements at once:
 
 | Store                                                        | R1 (others cannot read)                                                                                                                                            | R2 (unattended start)                                                                                                                                                                                                                   | Verdict                                                                               |
 | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| Secret Service (GNOME Keyring), auto-unlocked by PAM, linger | No: an unlocked collection gives every item to any client on the user's session bus, with no binding to an application (KC-AREQ1)                                  | No: PAM unlocks the login keyring with the login password at an interactive login; `loginctl enable-linger` starts the user manager without it, so the keyring stays locked, and a keyring with an empty password is stored unencrypted | Rejected                                                                              |
+| Secret Service (GNOME Keyring), auto-unlocked by PAM, linger | No: an unlocked collection gives every item to any client on the user's session bus, with no binding to an application (KC-REQ1)                                   | No: PAM unlocks the login keyring with the login password at an interactive login; `loginctl enable-linger` starts the user manager without it, so the keyring stays locked, and a keyring with an empty password is stored unencrypted | Rejected                                                                              |
 | Kernel keyrings (`keyctl`: user, session, persistent)        | Partly: possession or user permissions, but every process of the user can search the user keyring                                                                  | No: memory only, gone at a reboot, so the key needs another store to come back from                                                                                                                                                     | Rejected                                                                              |
 | TPM2 sealing done by Agent Harbor (`tpm2-tss`)               | As systemd credentials, but only if we also build the PCR policy and keep `/dev/tpmrm0` from other users (it is group `tss`)                                       | Yes                                                                                                                                                                                                                                     | Rejected: reimplements systemd's credential encryption, and only on hosts with a TPM2 |
 | A dedicated system user owning `ca-key.pem` (`0600`)         | Yes against other users; root reads it                                                                                                                             | Yes                                                                                                                                                                                                                                     | Fallback (below)                                                                      |
@@ -1156,7 +1156,7 @@ request). Whether a launch waits for such a request is not established
 either, so this decision does not shorten that bound.
 
 **Options weighed.** The requirement is that an upgrade does not need a
-per-build approval, under RLP-AREQ3: no other application can obtain the
+per-build approval, under RLP-REQ3: no other application can obtain the
 key, by the chat-history key's mechanism.
 
 1. _A stable signing identity: Developer ID._ The designated requirement
@@ -1196,7 +1196,7 @@ key, by the chat-history key's mechanism.
    unpredictably, and it would be a deputy that signs leaves for any
    same-user caller. Not adopted.
 5. _Any application of the user_, or _a key wrapped by a secret held
-   elsewhere_. The first fails RLP-AREQ3 and is option 2 of the
+   elsewhere_. The first fails RLP-REQ3 and is option 2 of the
    chat-history decision, rejected there. The second moves the problem to
    where that secret is kept. Rejected.
 6. _The data-protection keychain with an access group._ It needs the
@@ -1246,7 +1246,7 @@ a Mac that runs the signed copy.** What changes:
   before the proxy could never be approved at all.
 
   _The hand-off and what it exposes._ The command line carries only the
-  pipe's path, never the key. `ah` creat _The hand-off._ RLP-AREQ3 rules out any path by which another process of
+  pipe's path, never the key. `ah` creat _The hand-off._ RLP-REQ3 rules out any path by which another process of
   the user can obtain the key, so the key never travels on anything a name
   can open. `ah` creates an anonymous pipe, writes one JSON line
   (`{"sha256": …, "key_pem": …}`, at most 8000 bytes) into it, and starts
@@ -1556,11 +1556,11 @@ Rejected alternatives:
   dispatched workflow signs and notarizes the pinned revision's app and
   standalone `ah` with the team identity, and the pin records each zip's
   hash
-  ([Packaging.md PKG-AREQ9](Packaging.md#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-the-fleet-store-statusapproved)).
+  ([Packaging.md PKG-REQ9](Packaging.md#pkg-req9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-the-fleet-store-statusapproved)).
   The per-pin signing run is accepted as the cost. The zips are not fetched
   by a fixed-output derivation: the deploy's activation step downloads them
   from the fleet store, where they expire after seven days, and a re-sign
-  recovers an expired one (Packaging.md PKG-AREQ8 item 10, approved
+  recovers an expired one (Packaging.md PKG-REQ8 item 10, approved
   2026-11-23). Running
   `just sign-macos-cli` on each Mac remains only for hosts that do not
   install a fleet pin.
@@ -1644,7 +1644,7 @@ and `ah health` reports nothing
 `ah health fix-proxy-trust --yes`: every change is explained and made
 without a terminal, the trust changes still need an administrator to approve
 macOS's own dialog on the Mac's screen (decision Q107), and the one change `--yes` never makes is deleting a key file (that
-stays the operator's confirmation, RLP-AREQ4). A failure does not fail the
+stays the operator's confirmation, RLP-REQ4). A failure does not fail the
 installation; `ah health` keeps reporting it.
 
 | Installation path                    | Hook                                                                                                                                          |
@@ -1801,7 +1801,7 @@ Resolved open questions of this part. The index of every decision
   _Resolved (Q11):_ an affected agent (`agy`) fails the launch on macOS
   with a diagnostic; a launch never modifies the keychain.
 
-  _Amended (2026-10-23, operator decision, RLP-AREQ2):_ installation, not
+  _Amended (2026-10-23, operator decision, RLP-REQ2):_ installation, not
   the launch, makes the proxy CAs trusted on macOS, so a Go agent there can
   be served. A launch still never modifies the trust settings; an agent
   whose CA is not trusted fails with a diagnostic naming
@@ -1925,7 +1925,7 @@ Resolved open questions of this part. The index of every decision
   telling a build without the store from a host without one
   ([§ CA trust and key custody](#-ca-trust-and-key-custody), "Linux builds"
   and "The fallback, as it stands"). This decision records the current
-  state only: whether RLP-AREQ3 must also hold on a headless Linux proxy
+  state only: whether RLP-REQ3 must also hold on a headless Linux proxy
   host was left open for the operator, and is answered by Q62 below.
 
   _Rationale._ The dependency was already in the lock file and behind a
@@ -1939,7 +1939,7 @@ Resolved open questions of this part. The index of every decision
   which any process of the user can read, because no Secret Service is
   unlocked there after a reboot. The operator asked for a store that other
   applications on the host cannot read and that still lets the proxy start
-  after a reboot (RLP-AREQ3); meanwhile the host keeps the file.
+  after a reboot (RLP-REQ3); meanwhile the host keeps the file.
 
   _Resolved (Q62, 2026-10-26):_ on such a host the key is an encrypted
   systemd credential, `agent-harbor.llm-proxy-ca-key`, of a `serve-remote`

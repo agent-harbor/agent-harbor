@@ -14,9 +14,9 @@ The command-execution tracing subsystem provides end-to-end visibility into ever
 
 This document captures the design motivations and key implementation decisions that emerged while stabilizing milestone **R9 / M2**. It explains why the shim is structured the way it is, the trade-offs we accepted, and the operational constraints that shaped the final behaviour.
 
-## Authoritative Requirements
+## Requirements
 
-### CET-AREQ1: SIP-protected shells are handled by stackable-hooks' drop-in replacement binaries `[status:approved]`
+### CET-REQ1: SIP-protected shells are handled by stackable-hooks' drop-in replacement binaries `[status:approved]`
 
 Operator requirement (2026-11-11), verbatim: "This is already a known problem and one addressed
 at the stackable hooks level through a set of binaries that are shipped by stackable hooks which
@@ -38,13 +38,13 @@ for the protected system binaries".
 
 <a id="pipeline-byte-counts"></a>
 
-### Pipeline byte counts (CET-AREQ2 – CET-AREQ7): the gap
+### Pipeline byte counts (CET-REQ2 – CET-REQ7): the gap
 
 Operator requirement (2026-11-24), verbatim: "You should build the gaps that were identified."
 
 The gap these six requirements close: the WebUI draws a shell pipeline's stages with each
 stage's exit status and the bytes on each pipe
-([Activity-Feed-Presentation.md AFP-AREQ7](Activity-Feed-Presentation.md#afp-areq7-a-pipeline-reads-as-a-shell-line-its-stages-and-pipes-expand);
+([Activity-Feed-Presentation.md AFP-REQ7](Activity-Feed-Presentation.md#afp-req7-a-pipeline-reads-as-a-shell-line-its-stages-and-pipes-expand);
 `webui/shared/src/lib/activity-feed/feed-items.ts` `pipelineOf`), read from the
 `pipeline_stages` field of the command's `tool_result` event
 (`SessionToolResultEvent.pipeline_stages_json` in `crates/ah-rest-api-contract/src/types.rs`).
@@ -65,11 +65,11 @@ The six requirements are owned here because the counts can only be taken by the 
 shim inside each stage's process); the consumers are named in each. They apply on Linux and
 macOS. On Windows the shim (`crates/ah-command-trace-shim/src/platform/windows.rs`) hooks
 `CreateProcessW` and the write paths but not the pipe handles a shell hands its children, so a
-Windows command carries no `pipeline_stages` (CET-AREQ7) until a Windows requirement is added.
+Windows command carries no `pipeline_stages` (CET-REQ7) until a Windows requirement is added.
 
-<a id="cet-areq2"></a>
+<a id="cet-req2"></a>
 
-### CET-AREQ2: The tracer counts the bytes through each pipe of a shell pipeline, and each stage's exit `[status:proposed]`
+### CET-REQ2: The tracer counts the bytes through each pipe of a shell pipeline, and each stage's exit `[status:proposed]`
 
 Stated as an outcome: for a command an agent runs whose shell script is one pipeline of two or
 more stages (`a | b | c`), the recorder knows, for each stage in pipeline order: the bytes the
@@ -86,7 +86,7 @@ exit code, or the signal that killed it).
   process a stage starts (`xargs grep …`, `sh -c` inside a stage) is not a stage; what it writes
   into the stage's pipe counts for the stage (counts are per pipe, see below). A script that
   runs no chain of two or more stages, or more than one chain (`a | b && c | d`, `a | b; c | d`),
-  produces no stages in this requirement (CET-AREQ7).
+  produces no stages in this requirement (CET-REQ7).
 - **Pipe identity.** Each shim, when it self-reports (§ 1, after exec, outside the fork-to-exec
   window), `fstat`s descriptors 0 and 1 and, for each that is a FIFO (`S_ISFIFO`), reports the
   pipe's identity `(st_dev, st_ino)` in a new message `CommandStdio { command_id, stdin_pipe:
@@ -122,7 +122,7 @@ Option<PipeId>, stdout_pipe: Option<PipeId> }`, appended last to the `Request` u
   arriving; the `close`, `close_range`, `closefrom`, `exit` and `_exit` hooks flush them with
   `last: true`. A process that ends without a `last` frame for a pipe it used (killed by a
   signal) may have lost up to 50 ms of counts, so the recorder reports the counts that needed it
-  as unknown (CET-AREQ7); it never guesses.
+  as unknown (CET-REQ7); it never guesses.
 - **Exit.** A stage's exit is the `CommandEnd` of its process (the stage's pid; a stage that
   `exec`s keeps its pid). A stage killed by a signal has `exit_code` `128 + signal` (what the
   shell's `$PIPESTATUS` holds, so SIGPIPE under `| head` reads `141`) and `signal` set.
@@ -143,12 +143,12 @@ stage 2's `input_bytes`); `pipeline_counts_a_stages_children_and_2_to_1`
 `pipe_ends_share_an_identity` (the two ends of one `pipe(2)` report one `PipeId`, two pipes report
 two).
 
-<a id="cet-areq3"></a>
+<a id="cet-req3"></a>
 
-### CET-AREQ3: The command's result event carries the counts as `pipeline_stages` `[status:proposed]`
+### CET-REQ3: The command's result event carries the counts as `pipeline_stages` `[status:proposed]`
 
 Stated as an outcome: the `tool_result` session event of an agent's shell tool call whose
-command ran a pipeline (CET-AREQ2) carries `pipeline_stages`, one element per stage in pipeline
+command ran a pipeline (CET-REQ2) carries `pipeline_stages`, one element per stage in pipeline
 order, in the shape of the contract type `PipelineStage`
 (`crates/ah-rest-api-contract/src/types.rs`, mirrored in `js-libs/rest-client/src/types.ts`):
 
@@ -156,7 +156,7 @@ order, in the shape of the contract type `PipelineStage`
 | -------------- | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `command`      | string                | The basename of the program the stage's process last `exec`ed (`grep`); for a stage that ran in a forked shell without `exec`, the shell's (`bash`). |
 | `exit_code`    | integer, omitted      | The stage's exit code (`128 + signal` when killed). Omitted (Rust `None`, TS `null`/absent) while the stage has not ended, or when `skipped`.        |
-| `output_bytes` | integer (bytes)       | Bytes the stage wrote to its stdout: for every stage but the last, the bytes written into the pipe after it (CET-AREQ2).                             |
+| `output_bytes` | integer (bytes)       | Bytes the stage wrote to its stdout: for every stage but the last, the bytes written into the pipe after it (CET-REQ2).                              |
 | `skipped`      | boolean               | `false` for every stage of a pipeline (every stage of `a \| b` runs). Kept for the `&&`/`\|\|` chains a later requirement may cover.                 |
 | `input_bytes`  | integer (bytes), opt. | **New, optional.** Bytes the stage read from its stdin pipe. Omitted for the first stage and when unknown.                                           |
 | `signal`       | integer, opt.         | **New, optional.** The signal number that killed the stage. Omitted when it exited.                                                                  |
@@ -178,19 +178,19 @@ fields; a reader that does not know them ignores them (neither type denies unkno
   builds the `tool_result` with `tool_result_with_metrics` when the stages are known. The join is
   one more correlation of the event-fusion buffer ([AHR-Event-Fusion.md](AHR-Event-Fusion.md),
   `crates/ah-recorder/src/event_fusion.rs`, keyed by `tool_use_id`): a `tool_result` waits for its
-  pipeline's last `CommandEnd` at most 500 ms, then is written without the field (CET-AREQ7).
+  pipeline's last `CommandEnd` at most 500 ms, then is written without the field (CET-REQ7).
   It is written once; no later event amends it.
 
 Observed by: `pipeline_tool_result_carries_pipeline_stages` in
 `tests/e2e-tests/acp-client-runs-scenario` (a scenario whose agent runs the first command of
-CET-AREQ2's test: the `tool_result` in the recording's AHR has three `pipeline_stages` with the
+CET-REQ2's test: the `tool_result` in the recording's AHR has three `pipeline_stages` with the
 counts and exit codes above, `command`s `head`/`tr`/`wc`), and a contract round-trip test
 `pipeline_stage_optional_fields_round_trip` (an element without `input_bytes`/`signal`
 serializes without them and parses back equal; one with them keeps them).
 
-<a id="cet-areq4"></a>
+<a id="cet-req4"></a>
 
-### CET-AREQ4: The ACP bridge forwards `pipeline_stages` unchanged `[status:proposed]`
+### CET-REQ4: The ACP bridge forwards `pipeline_stages` unchanged `[status:proposed]`
 
 Stated as an outcome: a tool result that crosses ACP keeps its `pipeline_stages` byte for byte.
 
@@ -210,9 +210,9 @@ Observed by: `acp_bridge_forwards_pipeline_stages` (an update with a two-stage
 whose `pipeline_stages` JSON equals the input array; an update without it has no
 `pipeline_stages` key).
 
-<a id="cet-areq5"></a>
+<a id="cet-req5"></a>
 
-### CET-AREQ5: REST serves `pipeline_stages` on the live event and in the session's history `[status:proposed]`
+### CET-REQ5: REST serves `pipeline_stages` on the live event and in the session's history `[status:proposed]`
 
 Stated as an outcome: the `tool_result` event carries `pipeline_stages` on the session's SSE
 stream (`GET /api/v1/sessions/{id}/events`), in its filtered history
@@ -225,9 +225,9 @@ Observed by: `session_history_keeps_pipeline_stages` in `crates/ah-rest-server/t
 added with two stages is returned with them by the SSE stream and both history endpoints, before
 and after the server is restarted on the same store).
 
-<a id="cet-areq6"></a>
+<a id="cet-req6"></a>
 
-### CET-AREQ6: The fixture converter carries `pipeline_stages` from a recording into the WebUI fixtures `[status:proposed]`
+### CET-REQ6: The fixture converter carries `pipeline_stages` from a recording into the WebUI fixtures `[status:proposed]`
 
 Stated as an outcome: `scripts/ahr-to-webui-fixtures.py`'s `feed_events` copies the
 `tool_result`'s `pipeline_stages`, when it is a non-empty list, onto the `tool_execution` it
@@ -237,23 +237,23 @@ gives a `tool_execution` without it. The docstring's mapping table says so.
 
 Observed by: a recorded fixture run (`scripts/record-webui-fixtures.sh`) whose scenario runs a
 pipeline yields a `tool_execution` with `pipeline_stages` in the generated feed, and the feed
-story of that recording shows the byte counters (AFP-AREQ7's component test, on recorded data);
+story of that recording shows the byte counters (AFP-REQ7's component test, on recorded data);
 a unit test of `feed_events` over a hand-written wire (one result with stages, one without)
 checks both cases.
 
-<a id="cet-areq7"></a>
+<a id="cet-req7"></a>
 
-### CET-AREQ7: Counts that are not known are absent, never zeros `[status:proposed]`
+### CET-REQ7: Counts that are not known are absent, never zeros `[status:proposed]`
 
 Stated as an outcome: a reader can tell "not measured" from "nothing flowed".
 
 - A `tool_result` has no `pipeline_stages` key at all when: the command was not a pipeline of
-  two or more stages (CET-AREQ2 "Stages"); the session ran without the shim, or with a tracer
-  older than CET-AREQ2 (no `CommandStdio`); the platform is Windows; the join timed out
-  (CET-AREQ3); or any stage's `output_bytes` is unknown (an unobservable writer,
-  CET-AREQ2). `output_bytes` is a required field, so a stage whose count is unknown cannot be
+  two or more stages (CET-REQ2 "Stages"); the session ran without the shim, or with a tracer
+  older than CET-REQ2 (no `CommandStdio`); the platform is Windows; the join timed out
+  (CET-REQ3); or any stage's `output_bytes` is unknown (an unobservable writer,
+  CET-REQ2). `output_bytes` is a required field, so a stage whose count is unknown cannot be
   sent as `0`; the whole field is left out and the WebUI shows its parsed stages with `stage
-results not recorded` (AFP-AREQ7).
+results not recorded` (AFP-REQ7).
 - Within a sent element, an unknown `input_bytes` is omitted, not `0`; `exit_code` is omitted
   only for a stage that has not ended.
 - An empty array is never sent.
@@ -692,7 +692,7 @@ variable. The monitor decides whether to honour it, and it fails closed:
   seen: its start is reported by the parent's spawn hook (after `posix_spawn`) or by the exec hook
   in the forked child (after `fork`), and its end, with its exit code, by the parent's `wait`
   hooks — the shim registers every child it forks or spawns for that.
-- **Drop-in replacements for the protected system binaries** (CET-AREQ1). Neither SIP nor the
+- **Drop-in replacements for the protected system binaries** (CET-REQ1). Neither SIP nor the
   kernel's pointer-authentication decision can be changed by Agent Harbor, so `stackable-hooks`
   ships plain-`arm64` builds of the protected binaries and executes them in their place: the
   `sandbox-tools` package (`nix/packages.nix`: `bash` with its `sh`, coreutils, findutils, grep,

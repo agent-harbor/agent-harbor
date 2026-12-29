@@ -11,8 +11,8 @@ last_updated: 2026-12-04
 # Agent-specific settings and the native pass-through
 
 > ☐ Proposed. Part of [Shared Agent Configuration](README.md). Serves
-> [SAC-AREQ4](README.md#sac-areq4-agent-specific-configuration-concepts-have-agent-harbor-configuration-values-too),
-> SAC-AREQ3 and SAC-AREQ5.
+> [SAC-REQ4](README.md#sac-req4-agent-specific-configuration-concepts-have-agent-harbor-configuration-values-too),
+> SAC-REQ3 and SAC-REQ5.
 
 By the [shared-first rule](README.md#shared-first), a concept two or more
 supported agents have is a shared key on another page. This page holds the
@@ -231,7 +231,7 @@ permissions, the agent's sandbox) from bypassing that concept's consent.
 
 ## Delivery
 
-Serves: SAC-AREQ3, SAC-AREQ4.
+Serves: SAC-REQ3, SAC-REQ4.
 
 Every value here is delivered by [README § Delivery](README.md#delivery-where-translated-artifacts-go):
 a launch argument, a session-private file the launch names (`--settings`,
@@ -247,7 +247,7 @@ Values whose only native form is a project file (Cursor's
 
 ## Launch report and configuration facet
 
-Serves: SAC-AREQ3, SAC-AREQ4, SAC-AREQ5.
+Serves: SAC-REQ3, SAC-REQ4, SAC-REQ5.
 
 Support for each key here, and for `native` and each `native-files.<id>`, is
 read from the [configuration facet](README.md#capability-facets-and-the-launch-report)
@@ -517,7 +517,7 @@ It is the only agent-specific key of either table.
 
 ## Concepts Agent Harbor owns
 
-Serves: SAC-AREQ4. Studied concepts with no key in `agent-config`, and the
+Serves: SAC-REQ4. Studied concepts with no key in `agent-config`, and the
 Agent Harbor key that configures each. Their native keys are launcher-owned.
 
 | Concept                                      | Agents                                                            | Configured by                                                                                                                                                                                                                                                                                                   |

@@ -13,8 +13,8 @@ related:
 
 # Scoped Email One-Time Login-Link Forwarding
 
-Serves: CRED-AREQ4, CRED-AREQ8, CRED-AREQ9
-([Credential-Automation.md § Authoritative Requirements](Credential-Automation.md#authoritative-requirements)).
+Serves: CRED-REQ4, CRED-REQ8, CRED-REQ9
+([Credential-Automation.md § Requirements](Credential-Automation.md#requirements)).
 
 ## Overview
 
@@ -63,7 +63,7 @@ alternative** and its **automated multi-provider setup**:
 
 ## Runtime Login-Link Flow
 
-Serves: CRED-AREQ4.
+Serves: CRED-REQ4.
 
 1. **Provisioning:** For each account opting into email-based renewal, Agent Harbor mints a secret,
    high-entropy per-account inbound address (`{slug}.login-<opaque-token>@mail.agent-harbor.com`;
@@ -98,7 +98,7 @@ Serves: CRED-AREQ4.
 
 ## Automated Forwarding Setup Across Email Providers
 
-Serves: CRED-AREQ4, CRED-AREQ9.
+Serves: CRED-REQ4, CRED-REQ9.
 
 Setting up a sender-scoped forwarding rule manually for one account takes several minutes; repeating
 it across five or ten Claude Code and Codex accounts is a major onboarding bottleneck. Because power
@@ -251,7 +251,7 @@ positive and a negative delivery probe, and keeps the channel inactive until the
 > notes](#part-c-implementation-notes) lists where the implementation settles details. With part C
 > every Tier-1 provider has a shipped playbook; none has run against a real account.
 
-Serves: CRED-AREQ4, CRED-AREQ8, CRED-AREQ9.
+Serves: CRED-REQ4, CRED-REQ8, CRED-REQ9.
 
 This section is the contract every Tier-1 playbook implements. It lives in
 `ah_credentials::forwarding_setup` (library-first: the CLI is one caller).
@@ -1588,7 +1588,7 @@ the inbound bridge accepting unsigned mail.
 > [Part T2A implementation notes](#part-t2a-implementation-notes) and
 > [Part T2B implementation notes](#part-t2b-implementation-notes).
 
-Serves: CRED-AREQ4, CRED-AREQ8, CRED-AREQ9.
+Serves: CRED-REQ4, CRED-REQ8, CRED-REQ9.
 
 Tier 2 configures a sender-scoped forwarding rule in a web-mail whose settings pages no shipped
 playbook knows. A model chooses the clicks; everything that decides whether the result is safe is
@@ -2191,7 +2191,7 @@ ah credentials email-forwarding setup <ACCOUNT> --mode imap-read --accept-whole-
 
 #### Apple Mail read (CLD-M8)
 
-Serves: CLD-AREQ6 ([Claude-Code-Web.md](3rd-Party-Agents/Claude-Code-Web.md)).
+Serves: CLD-REQ6 ([Claude-Code-Web.md](3rd-Party-Agents/Claude-Code-Web.md)).
 
 On the Macs whose Mail.app already syncs the mailboxes the accounts' sign-in mail reaches, the
 email-login driver reads the sign-in mail from Mail's own store. Those Macs are the host that
@@ -2199,7 +2199,7 @@ holds the browser profiles, or another fleet Mac. On 2026-12-10 the mail of
 `zk@metacraft-labs.com` and `zahary@agent-harbor.com` reached m4's Mail.app (its Metacraft Labs,
 Gmail and Blocksense accounts) within 2–3 seconds, and m1-mini's Gmail lacked those addresses. Nothing is forwarded and no IMAP password is held. Like the IMAP read, this
 **reads a whole mailbox and is not least privilege**: a process with the access it needs can read
-every message Mail holds. The operator accepted this when choosing the source (CLD-AREQ6).
+every message Mail holds. The operator accepted this when choosing the source (CLD-REQ6).
 `AppleMailLoginLinkInbox` (`crates/ah-cli/src/credentials/email_forwarding_apple_mail.rs`)
 implements `LoginMailChannel`, beside `ImapLoginLinkInbox`.
 
@@ -2467,7 +2467,7 @@ null, operatorConfirmed, positiveProbe, negativeProbe, channelState, activation}
 
 ## Threat Model and Security Invariants
 
-Serves: CRED-AREQ4, CRED-AREQ8.
+Serves: CRED-REQ4, CRED-REQ8.
 
 A forwarded login link or OTP is a **bearer credential**: anyone who could inject a forged login
 email or read the raw link could hijack a sign-in. The implementation enforces six mandatory
@@ -2584,7 +2584,7 @@ earlier rule, which took the first URL of every mail (`www.w3.org` for Claude's,
 > web login driving the seam unattended, `ForwardingSetupSession` and the forwarding playbooks
 > remain CM5 (see "Out of scope").
 
-Serves: CRED-AREQ4, CRED-AREQ8.
+Serves: CRED-REQ4, CRED-REQ8.
 
 Before this entry point the inbound bridge could hold and hand out login mail, but no production
 caller registered a login address, opened a pending login or took a link, so every production
@@ -2932,7 +2932,7 @@ through the CLI is the only deletion path, and it revokes.
 > `M23-CLAUDE-EMAIL-LOGIN`). The labels of [Reading Claude's pages](#reading-claudes-pages) are
 > provisional until that run.
 
-Serves: CRED-AREQ4, CRED-AREQ8.
+Serves: CRED-REQ4, CRED-REQ8.
 
 When the Claude browser session of an account's Agent Browser Profile has expired, the driver signs
 that profile in again through Claude's passwordless email sign-in, with no human input unless

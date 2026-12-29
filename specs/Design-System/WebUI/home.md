@@ -15,9 +15,9 @@ specific to the home, new-conversation and Manager conversation pages: the
 centre column, the page-level states, and how the shared parts look here.
 
 Spec: [WebUI-PRD.md → Home: the Conversation Page](../../WebUI-PRD.md#home-the-conversation-page)
-(WHOME-AREQ1–9),
-[TDP-AREQ17](../../WebUI-Task-Details-Page.md#tdp-areq17-a-manager-conversation-is-a-chat-with-the-changes-sidebar),
-[Header model](../../WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9).
+(WHOME-REQ1–9),
+[TDP-REQ17](../../WebUI-Task-Details-Page.md#tdp-req17-a-manager-conversation-is-a-chat-with-the-changes-sidebar),
+[Header model](../../WebUI-Task-Details-Page.md#header-model-shared-by-tdp-req2-5-6-8-9).
 Code: `pages/home/HomePageView.tsx`, `home-page-vm.ts` (`feedTurns`: the
 turns as the feed draws them), `components/task-details/ConversationFeed.tsx`
 and `lib/conversation-events.ts` (a conversation drawn by the agent activity
@@ -27,22 +27,22 @@ have no component or story of their own: they are the feed's rows.
 
 ## 1. Purpose and top workflows
 
-The app opens here (WHOME-AREQ1). The operator's words: "mostly a chat
+The app opens here (WHOME-REQ1). The operator's words: "mostly a chat
 window with the sidebar being cleverly managed by the system".
 
 1. **Say what to work on**: type a first message into a focused input and
    send it (Enter, which opens the conversation), with no model or
    repository to pick; or fire several in a row with `Ctrl+Enter` / `⌘+Enter`,
-   staying on the page (WHOME-AREQ10, HOME-48).
+   staying on the page (WHOME-REQ10, HOME-48).
 2. **Talk to the Manager**: read the conversation (turns from several forks
    as one chat), reply, see that the Manager is working, follow a citation.
 3. **Approve what the Manager proposes** in the changes sidebar without
-   leaving the chat (WHOME-AREQ6).
+   leaving the chat (WHOME-REQ6).
 4. **Switch** to another conversation or a branch from the tree; maximize the
    tree into the card grid to survey many branches.
 5. **Force a mode** when needed: the settings icon opens Advanced Launch
    (Send to: Auto / Manager / Web chat / Coding task); the choice shows as a
-   chip until cleared (WHOME-AREQ4/5).
+   chip until cleared (WHOME-REQ4/5).
 6. **Answer the questions** a Manager conversation raised (rows at the top of
    the centre column, [feedback.md](feedback.md) FB-8).
 
@@ -51,14 +51,14 @@ window with the sidebar being cleverly managed by the system".
 ### 2.1 Top bar on these pages
 
 Header slots marked "every page" only
-([Header model](../../WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9)):
+([Header model](../../WebUI-Task-Details-Page.md#header-model-shared-by-tdp-req2-5-6-8-9)):
 left toggle, hamburger, workspace switcher, title, Share, search, right
 toggle. Current extras: an origin tag ("STARTED BY THE MANAGER (EVENT)",
 10 px uppercase), a `live: fork-b7` link (10 px mono), and a **Settle** /
 **Reopen** text button (28 px, 11 px).
 
 - **HOME-1** The title reads "New conversation" on `/` (the page the app
-  opens on, WHOME-AREQ1; `/home` redirects there), the
+  opens on, WHOME-REQ1; `/home` redirects there), the
   conversation's title on `/c/<id>`; while loading a title placeholder
   (skeleton ≥ 120 px wide), never a bare "…" (current
   `conversation-not-found` shows "…" — fails: it must read "Conversation not
@@ -76,7 +76,7 @@ toggle. Current extras: an origin tag ("STARTED BY THE MANAGER (EVENT)",
   ("Live fork: b7", tooltip "the session serving the current turn"), ≥ 11 px.
 - **HOME-6** Settle / Reopen is a recognizable secondary button (border ≥
   3:1, 28 px high, 12–13 px label) with a tooltip saying what it does
-  ([FM-AREQ46](../../Manager-Agent.md#fm-areq46-conversations-can-be-settled-and-settled-ones-sink-and-hide));
+  ([FM-REQ46](../../Manager-Agent.md#fm-req46-conversations-can-be-settled-and-settled-ones-sink-and-hide));
   a settled conversation shows "Settled" state near the title.
 
 ### 2.2 New conversation (`pages-home--new-conversation`)
@@ -88,8 +88,8 @@ and **Go**. (The 2026-11-24 composer work moved the send keys to the status
 bar and Go's tooltip, and added completion and rapid fire, HOME-48/49.)
 
 - **HOME-7** The input is focused on load (caret visible in the capture,
-  WHOME-AREQ1) and shows no model, agent, repository or branch selector
-  (WHOME-AREQ4).
+  WHOME-REQ1) and shows no model, agent, repository or branch selector
+  (WHOME-REQ4).
 - **HOME-8** The intro and the input read as one unit: the vertical distance
   between the intro's last line and the input's top edge is ≤ 160 px at
   1000 px height (current ≈ 370 px — fails). Either the composer is centred
@@ -98,7 +98,7 @@ bar and Go's tooltip, and added completion and rapid fire, HOME-48/49.)
   the docked input.
 - **HOME-9** The settings control is a recognizable settings icon (sliders
   or gear, not `≡`), 32×32 px, tooltip "Advanced launch options", beside
-  Go (WHOME-AREQ4).
+  Go (WHOME-REQ4).
 - **HOME-10** With a Send-to choice made, a chip above the input reads "Send
   to: Manager conversation · <model>" with a clear (✕) button ≥ 24×24 px.
 - **HOME-11** The intro text names what happens next in ≤ 2 lines at 1280
@@ -136,7 +136,7 @@ one that carries citations (`CitationChips`' app links, FEED-41).
   text block is capped at ~72 ch, left-aligned to the avatar column; code
   blocks and tables may use the full width.
 - **HOME-16** Turns from two forks read as one chat: no separator or header
-  per fork beyond the quiet fork id (TDP-AREQ17).
+  per fork beyond the quiet fork id (TDP-REQ17).
 - **HOME-17** Citations (the feed's `CitationChips`, under a message's text;
   the Manager API sends none yet, provider chats in the task page's chat
   history view do) are chips
@@ -144,9 +144,9 @@ one that carries citations (`CitationChips`' app links, FEED-41).
   readable and a hover state.
 - **HOME-18** Awaiting a reply: "The Manager is working on it…" as a feed
   row with the Manager's avatar and a 3-cycle (not infinite) activity mark
-  ([PLB-AREQ9](../../WebUI-Task-Page-Load-Budget.md#plb-areq9-no-infinite-animation-runs-on-an-idle-page));
+  ([PLB-REQ9](../../WebUI-Task-Page-Load-Budget.md#plb-req9-no-infinite-animation-runs-on-an-idle-page));
   12–13 px secondary text, not 12 px italic muted (2.6:1 in dark today).
-- **HOME-19** Routing outcome (WHOME-AREQ5): after a first message sent with
+- **HOME-19** Routing outcome (WHOME-REQ5): after a first message sent with
   Auto, a one-line system note under it says where it went ("Sent to the
   Manager") with a one-click "Send to web chat instead". Not implemented and
   no story — needs one (section 9).
@@ -171,7 +171,7 @@ one that carries citations (`CitationChips`' app links, FEED-41).
 ### 2.5 Page states
 
 - **HOME-23 Loading** (`pages-home--loading`): shell first
-  ([PLB-AREQ2](../../WebUI-Task-Page-Load-Budget.md#plb-areq2-shell-first-then-the-terminal-then-the-sidebars-nothing-waits-on-the-slowest-request));
+  ([PLB-REQ2](../../WebUI-Task-Page-Load-Budget.md#plb-req2-shell-first-then-the-terminal-then-the-sidebars-nothing-waits-on-the-slowest-request));
   the tree shows skeleton rows of the real row height (34 px) per group; the
   centre shows the intro (new) or turn skeletons (`/c/<id>`); the input is
   usable. Skeletons are ≥ 1.2:1 against the page (visible) and do not pulse
@@ -207,7 +207,7 @@ one that carries citations (`CitationChips`' app links, FEED-41).
 - **HOME-30 Maximized** (`…--left-sidebar-maximized`,
   `…--changes-sidebar-maximized`): the maximized sidebar fills the page
   beside the other toggle; the top bar and status bar are unchanged; the
-  centre column is hidden, not squeezed (WHOME-AREQ3). Card-grid quality is
+  centre column is hidden, not squeezed (WHOME-REQ3). Card-grid quality is
   [left-sidebar.md](left-sidebar.md)'s and
   [right-sidebar.md](right-sidebar.md)'s.
 
@@ -219,7 +219,7 @@ composer 120 px.
 
 - **HOME-31** The home, conversation and task pages put the column edges,
   the top bar, the status bar and the composer at identical pixel positions
-  for the same viewport (WHOME-AREQ7; checked against `pages-taskdetails--default`
+  for the same viewport (WHOME-REQ7; checked against `pages-taskdetails--default`
   in the `shell` group). The proportions are [task-details.md](task-details.md)'s.
 - **HOME-32** At 900 px the new-conversation intro wraps to ≤ 4 lines inside
   the centre column with ≥ 16 px side padding and no clipped word (current
@@ -259,7 +259,7 @@ composer 120 px.
 - **HOME-43** Go is disabled-looking (and `disabled`) while the input is
   empty, primary when it has text; Enter sends and opens the conversation;
   while sending the input is read-only and Go shows progress.
-- **HOME-48** Rapid fire (WHOME-AREQ10, the operator 2026-11-24): on the
+- **HOME-48** Rapid fire (WHOME-REQ10, the operator 2026-11-24): on the
   new-conversation page `Ctrl+Enter` / `⌘+Enter` sends and stays, the input
   cleared at once and never read-only, and each message gets a row in the
   **Sent from this page** list under the input (spinner "Starting…", then a
@@ -269,7 +269,7 @@ composer 120 px.
   the overlay surface with the subtle border of the page's cards; texts ≥
   12 px, AA in both themes. Story: `pages-home--rapid-fire`.
 - **HOME-49** The input completes as a new task (`@` files, `/` workflows,
-  `` ` `` shell commands; WAC-AREQ2); a reply in an open conversation
+  `` ` `` shell commands; WAC-REQ2); a reply in an open conversation
   completes as its running session. The menu is the instruction card's
   (CARD-56..CARD-59). Story: `pages-home--autocomplete-open`.
 - **HOME-50 New Conversation Capacity Dashboard (`HomeFleetSidebar`, open by default)**:
@@ -336,7 +336,7 @@ composer 120 px.
   composer) → changes sidebar → status bar; focus rings visible on every
   control of the page.
 - **HOME-45** New turns: the chat follows only while at the bottom
-  ([TDP-AREQ25](../../WebUI-Task-Details-Page.md#tdp-areq25-the-feed-follows-new-content-only-while-it-is-at-the-bottom));
+  ([TDP-REQ25](../../WebUI-Task-Details-Page.md#tdp-req25-the-feed-follows-new-content-only-while-it-is-at-the-bottom));
   a new turn fades in ≤ 150 ms, none under reduced motion.
 
 ## 7. Themes
@@ -349,7 +349,7 @@ composer 120 px.
 ## 8. Anti-patterns that fail the review
 
 - A home shell that differs from the task page's (other heights, gutters,
-  toggles, status bar) — WHOME-AREQ7.
+  toggles, status bar) — WHOME-REQ7.
 - The intro and the input separated by a screen-height void.
 - A model, repository or agent selector visible in the default input.
 - Raw API errors ("GET /api/v1/…: 500") as the only message; "No

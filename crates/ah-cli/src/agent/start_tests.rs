@@ -1479,7 +1479,7 @@ fn sandbox_process_environment_drops_supervisor_state_and_keeps_explicit_entries
         "ambient dynamic-loader injection leaked into the sandbox; log={}",
         log_path.display()
     );
-    // `CARGO_TARGET_DIR` is NOT forbidden: FSS-AREQ-WARM5 ("the session's build
+    // `CARGO_TARGET_DIR` is NOT forbidden: FSS-REQ-WARM5 ("the session's build
     // environment is PRESERVED from the launcher, not re-derived") requires the
     // launch to preserve it unchanged, and `sandbox_parent_env_is_allowed` was
     // changed to do so in 5ae5294681 on 2026-11-05. This list predates that
@@ -4294,7 +4294,7 @@ fn sandbox_environment_keeps_the_developers_tool_cache_locations() {
             "{key} must reach the sandboxed agent"
         );
     }
-    // Preserved, not re-derived: FSS-AREQ-WARM5 names `CARGO_TARGET_DIR`
+    // Preserved, not re-derived: FSS-REQ-WARM5 names `CARGO_TARGET_DIR`
     // explicitly among the build-cache locations the launch "MUST preserve
     // ... into the session unchanged", so that a path-preserving branch build
     // reuses the CoW-inherited warm target instead of a cold per-directory
@@ -4304,7 +4304,7 @@ fn sandbox_environment_keeps_the_developers_tool_cache_locations() {
     assert_eq!(
         environment.get("CARGO_TARGET_DIR").map(String::as_str),
         Some("/home/dev/.cache/ah/cargo-target/0123"),
-        "FSS-AREQ-WARM5: the launcher's build-output location is preserved unchanged"
+        "FSS-REQ-WARM5: the launcher's build-output location is preserved unchanged"
     );
 }
 

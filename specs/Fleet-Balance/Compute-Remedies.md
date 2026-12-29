@@ -6,7 +6,7 @@ last_updated: 2026-11-09
 # Compute Remedies
 
 > **Status:** ☐ Proposed, 2026-11-09. Serves
-> [FBAL-AREQ4](Fleet-Balance.md#fbal-areq4-a-compute-deficit-can-be-remedied-with-automated-help).
+> [FBAL-REQ4](Fleet-Balance.md#fbal-req4-a-compute-deficit-can-be-remedied-with-automated-help).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite. Record, lifecycle,
 > autonomy and spend rules: [Remedies.md](Remedies.md).
 
@@ -33,7 +33,7 @@ it idles.
 | R2  | `release.terminate`          | A rented executor has been stopped for `fleet.balance.release.stopped` (default 7 days)                                   | `recommend`                                           | Saves money       |
 | 6   | `compute.acquisition_review` | A pool was compute-bound often enough to trigger a review ([Fleet-Economics.md](Fleet-Economics.md#acquisition-reviews))  | `execute` (the review); its recommendations `prepare` | Only what follows |
 | R3  | `release.retire_owned`       | An acquisition review recommends retiring an owned machine ([Fleet-Economics.md](Fleet-Economics.md#acquisition-reviews)) | `recommend`                                           | Saves money       |
-| 7   | `compute.acquire`            | An acquisition review recommends buying, colocating or leasing a machine (FBAL-AREQ9)                                     | `prepare`: a prepared order in an approval request    | Yes               |
+| 7   | `compute.acquire`            | An acquisition review recommends buying, colocating or leasing a machine (FBAL-REQ9)                                      | `prepare`: a prepared order in an approval request    | Yes               |
 
 Lasting changes to the fleet, such as buying, colocating or leasing machines,
 or retiring one (6, 7, R3), are not generated from a single deficit. An
@@ -64,7 +64,7 @@ when offline executors make the pool `unknown`
 ([Balance-Model.md → Binding resource and state](Balance-Model.md#binding-resource-and-state)).
 Lists the executors that served the pool and went offline or `unknown`, with
 when they were last heard and the last key event before silence
-([Fleet-Observability.md → FOBS-AREQ11](../Fleet-Observability.md#fobs-areq11-executor-health-is-its-real-presence)).
+([Fleet-Observability.md → FOBS-REQ11](../Fleet-Observability.md#fobs-req11-executor-health-is-its-real-presence)).
 It recommends the check that event suggests. Machines are in the operator's
 hands, so this stays `recommend`.
 
@@ -166,10 +166,10 @@ is the adapter's idle policy, which `execute` requires.
 ### 7. Prepared orders
 
 An acquisition review's recommendation to add compute other than renting
-becomes a prepared order (FBAL-AREQ9): vendor, lines, prices with source and
+becomes a prepared order (FBAL-REQ9): vendor, lines, prices with source and
 date, delivery or hosting details from the workspace's compute acquisition
 document, and an expiry. It is an
-[approval request](../Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-areq1apr-areq5)
+[approval request](../Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-req1apr-req5)
 needing `spend.approve` (and `legal.approve` for a contract or lease), with a
 surface prepared up to the payment. It completes on the person's confirmation
 or an order confirmation Agent Harbor can verify, and is verified when the

@@ -34,7 +34,7 @@
   Operator decisions of 2026-11-26 (approved 2026-11-26 by operator, relayed by fm-mgr):
   - VCS Activity Metrics Q1 to Q12: all recommendations accepted. The spec
     records each answer under its question and folds it into the text; it
-    is Approved and VAM-AREQ1 to VAM-AREQ9 are =[status:approved]=. Q2's
+    is Approved and VAM-REQ1 to VAM-REQ9 are =[status:approved]=. Q2's
     two further points (growing the =generated= list, a class for
     =linguist-documentation=) had no recommendation and stay open.
   - A4: targeted test runs, revert probes and clippy on the touched crates
@@ -84,7 +84,7 @@
    recommendation of Q1 to Q12 accepted.
 
 *** Deliverables
-    - [X] =specs/VCS-Activity-Metrics.md= (Proposed): VAM-AREQ1 to VAM-AREQ9 (=[status:proposed]=), the decisions list, counting rules, deduplication by reference to the badges, line and file-type rules, author identity and registry, forge import, series and cardinality, Grafana recipes, computation and cost, export surfaces, privacy, configuration, open questions Q1 to Q12, planned implementation and tests.
+    - [X] =specs/VCS-Activity-Metrics.md= (Proposed): VAM-REQ1 to VAM-REQ9 (=[status:proposed]=), the decisions list, counting rules, deduplication by reference to the badges, line and file-type rules, author identity and registry, forge import, series and cardinality, Grafana recipes, computation and cost, export surfaces, privacy, configuration, open questions Q1 to Q12, planned implementation and tests.
     - [X] Cross-references (one line each, planned): Repository-State-Fetcher.md § Consumers "Later consumers" and § Cross-references; Fleet-Observability.md §5.
     - [X] This plan file.
     - [X] Operator review: open questions answered; counting rules, series, labels and keys approved or amended; approval recorded with the approver's name. Done: approved 2026-11-26 by operator, relayed by fm-mgr (all recommendations of Q1 to Q12 accepted).
@@ -454,7 +454,7 @@
 
    § Generated, vendored and lock files: =check-attr= ignores the user's global
    =core.attributesFile= and the system attributes file, so two machines that
-   mirror the same remotes classify alike (VAM-AREQ2). Today the reader runs
+   mirror the same remotes classify alike (VAM-REQ2). Today the reader runs
    =check-attr= with Git's defaults, and a global =linguist-generated= entry
    reclassifies a path (measured with git 2.54.0, 2026-12-01).
 

@@ -36,12 +36,12 @@ This spec adds four things:
 Together these turn halts we have never seen into issue files, so coverage
 grows from what actually happens on real machines.
 
-## Authoritative Requirements
+## Requirements
 
 These are the operator's requirements (2026-10-23). The design below serves
 them; refinement never edits them.
 
-### HD-AREQ1: Codex does not stop on a provider overload that a retry would get past
+### HD-REQ1: Codex does not stop on a provider overload that a retry would get past
 
 When the provider is briefly overloaded, a Codex session behind the proxy
 carries on with its turn instead of stopping with "the current model is at
@@ -49,31 +49,31 @@ capacity". The proxy retries with backoff before Codex sees the failure.
 Failures that retrying cannot fix (usage limits, quota, context length,
 policy rejections) still reach Codex unchanged.
 
-### HD-AREQ2: A session that stops making LLM requests is noticed, whatever the cause
+### HD-REQ2: A session that stops making LLM requests is noticed, whatever the cause
 
 When the proxy sees no LLM request from a session for a configured length of
 time, Agent Harbor records that the session has gone silent. This detector
 must not depend on knowing the halting mechanism in advance.
 
-### HD-AREQ3: A silent session can be investigated automatically
+### HD-REQ3: A silent session can be investigated automatically
 
 With a configuration option enabled, Agent Harbor responds to a silent
 session by launching a new agent session whose task is to find out why the
 silent session stopped.
 
-### HD-AREQ4: Novel halting mechanisms become bug reports
+### HD-REQ4: Novel halting mechanisms become bug reports
 
 When the investigating session confirms that the session stalled because of a
 halting mechanism Agent Harbor has no coverage for yet, it files a bug report.
 It does not file one for a mechanism that is already covered.
 
-### HD-AREQ5: The full LLM traffic of a session can be kept in its AHR file
+### HD-REQ5: The full LLM traffic of a session can be kept in its AHR file
 
 With a configuration option enabled, the session's AHR file holds the full LLM
 proxy traffic: every request and every response the agent exchanged through
 the proxy.
 
-### HD-AREQ6: A session stopped by a provider overload resumes on its own
+### HD-REQ6: A session stopped by a provider overload resumes on its own
 
 (operator, 2026-12-02) When the proxy's retries cannot get past a provider
 overload, the proxy gives up before the agent's own timeout would end the
@@ -84,7 +84,7 @@ order of 15 minutes). A maximum number of resume attempts bounds it: `0`
 disables the feature, and the default is very high, so it is on unless
 switched off.
 
-### HD-AREQ7: The overload hold of one turn is bounded, and Codex's timers are measured per version
+### HD-REQ7: The overload hold of one turn is bounded, and Codex's timers are measured per version
 
 (operator, 2026-12-07) Asked whether the hold of one turn should be bounded
 (Codex re-sends a handed-back request up to about 30 times, each with a
@@ -93,7 +93,7 @@ fresh proxy budget of about 4.5 minutes, so one turn can be held for about
 need to measure this for each codex version in the future. You should
 become part of the capability model'.
 
-### HD-AREQ8: The silence detector is on by default, and notifies
+### HD-REQ8: The silence detector is on by default, and notifies
 
 (operator, 2026-12-07) Asked "Make it on by default?", the operator
 answered: "On by default, notify". (On 2026-12-02 they had said the detector
@@ -103,7 +103,7 @@ Why: a halt nobody opted in to watching is the halt nobody learns about.
 Observed as: a session launched with no `[anti_halting.proxy_silence]`
 configuration is watched and its silences are notified, not investigated.
 
-### HD-AREQ9: The investigator is given a configurable prompt file
+### HD-REQ9: The investigator is given a configurable prompt file
 
 (operator, 2026-12-07) Asked to turn the investigator on and where it should
 file, the operator answered: "The investigator should be given a
@@ -133,7 +133,7 @@ investigation starts.
 
 ## Provider overload absorption
 
-Serves: HD-AREQ1.
+Serves: HD-REQ1.
 
 [Fault-Injection-and-Credential-Switching.md](3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md)
 already requires the proxy to retry Codex's `server_is_overloaded`, because
@@ -253,7 +253,7 @@ it. Both versions re-send a retryable server error (`code: server_error`), and
 
 ## Resuming after an overload the proxy could not absorb
 
-Serves: HD-AREQ6. Codex first; the mechanism is not specific to one agent.
+Serves: HD-REQ6. Codex first; the mechanism is not specific to one agent.
 
 ### The proxy gives up before the agent does
 
@@ -272,7 +272,7 @@ As measured below, only the Responses WebSocket gives Codex such a timer.
 installed), on `gpu-server-002` (Linux x86_64), 2026-12-02. The two versions
 behave the same except where the table says otherwise. Each measured version
 is a row of the agent capability record, `VERIFIED_OVERLOAD_TIMINGS` in
-`crates/ah-agents/src/overload_timing.rs` (HD-AREQ7): its stream-idle,
+`crates/ah-agents/src/overload_timing.rs` (HD-REQ7): its stream-idle,
 response-header and WebSocket-connect timers, its stream and request retry
 counts, the re-sends of one turn, and whether it waits out `Retry-After`,
 each citing the test below that measured it. A Codex release gets a row by
@@ -307,7 +307,7 @@ after 15 s and is not an attempt of the turn.
   after a hand-off, starts a new budget at the first backoff. One turn can
   therefore be held for many budgets: on HTTP up to 30, one per request in
   the row above (30 × 181 s, about 90 minutes, at the default policy); on the
-  WebSocket one per re-sent `response.create`. HD-AREQ7 caps that total
+  WebSocket one per re-sent `response.create`. HD-REQ7 caps that total
   (§ "One turn's hold is capped" below). 0.167.1 also waits the
   hand-off's `Retry-After` (30 s at the default policy) before each re-send;
   0.154.0 re-sent 0.3 s after it. A `response.create` Codex abandoned is
@@ -371,7 +371,7 @@ configured budget stands:
   The stream-idle timer the deadline counts down is the one the agent
   capability record measured for the session's agent version
   (`VERIFIED_OVERLOAD_TIMINGS` in `crates/ah-agents/src/overload_timing.rs`,
-  HD-AREQ7). The launcher, which probes the agent's `--version`, resolves the
+  HD-REQ7). The launcher, which probes the agent's `--version`, resolves the
   record into an `AgentOverloadTimingSpec`
   (`crates/ah-domain-types/src/overload_timing.rs`) and hands it to the
   capture proxy as `raw-tls-mitm-launch --agent-overload-timing <json>`, as
@@ -425,7 +425,7 @@ configured budget stands:
 
 ### One turn's hold is capped
 
-Serves: HD-AREQ7. Each re-send opens a fresh budget, so without a bound one
+Serves: HD-REQ7. Each re-send opens a fresh budget, so without a bound one
 turn is held for as long as the agent keeps re-sending: about 90 minutes
 against Codex's 30 re-sends at the default policy.
 
@@ -499,8 +499,8 @@ record` (interactive or `--headless`) declares it, and only while the
   REST-launched sessions get the cap waits on the operator's decision about
   them.
 - **Trusted scopes only.** `max_hold` is read from trusted scopes only, like
-  `prompt` and `max_attempts` (§ Configuration below): it trades HD-AREQ1's
-  absorption against HD-AREQ6's resume, and neither direction only
+  `prompt` and `max_attempts` (§ Configuration below): it trades HD-REQ1's
+  absorption against HD-REQ6's resume, and neither direction only
   tightens. A short cap hands every overload back at once, turning the
   absorption off for everyone who runs a repository; a long one keeps a
   stopped turn held instead of resumed. A key with no safe direction to
@@ -884,12 +884,12 @@ record` (interactive or `--headless`) declares it, and only while the
 max_attempts = 1000        # 0 disables; at the cap this is about 10 days
 first_interval = "2m"      # humantime; a bare number is refused
 max_interval = "15m"
-max_hold = "60m"           # HD-AREQ7: one turn's total overload hold; under 1ms is refused
+max_hold = "60m"           # HD-REQ7: one turn's total overload hold; under 1ms is refused
 prompt = "The session was interrupted due to Codex server overload. Please resume all work. (Sent automatically by Agent Harbor.)"
 ```
 
-The defaults are agent-proposed apart from those HD-AREQ6 states (a very
-high `max_attempts`, a cap of about 15 minutes) and HD-AREQ7 states
+The defaults are agent-proposed apart from those HD-REQ6 states (a very
+high `max_attempts`, a cap of about 15 minutes) and HD-REQ7 states
 (`max_hold`, 60 minutes). The table also refuses a
 zero `first_interval`, a `first_interval` longer than `max_interval`, a
 `max_hold` under 1 ms (zero included: the cap reaches the proxy in whole
@@ -911,7 +911,7 @@ ends the episode.
 
 ## Session silence detection
 
-Serves: HD-AREQ2.
+Serves: HD-REQ2.
 
 ### Classifying silence
 
@@ -942,16 +942,16 @@ unattended session.
 
 ```toml
 [anti_halting.proxy_silence]
-enabled = true             # HD-AREQ8: on by default
+enabled = true             # HD-REQ8: on by default
 threshold = "10m"          # humantime; a bare number is refused
-on_silence = "notify"      # HD-AREQ8: "notify" | "investigate"
+on_silence = "notify"      # HD-REQ8: "notify" | "investigate"
 unattended_only = true     # suppress turn_ended and awaiting_first_request in attended sessions
 ```
 
 The detector watches every session whose LLM traffic goes through the proxy
-unless `enabled = false` turns it off (HD-AREQ8). `on_silence` stays
+unless `enabled = false` turns it off (HD-REQ8). `on_silence` stays
 `notify` by default: an investigation launches an agent session and is
-asked for explicitly (HD-AREQ3).
+asked for explicitly (HD-REQ3).
 
 ### What happens on silence
 
@@ -967,7 +967,7 @@ is raised per silent period; new LLM traffic closes it.
 
 ## Investigation of silent sessions
 
-Serves: HD-AREQ3, HD-AREQ4.
+Serves: HD-REQ3, HD-REQ4.
 
 ### Launch
 
@@ -982,7 +982,7 @@ max_concurrent = 1            # per stalled session, like `cooldown`
 cooldown = "1h"               # per stalled session
 time_budget = "30m"
 issue_repository = ""         # where bug reports are filed; empty files none
-prompt_file = ""              # HD-AREQ9: the operator's instructions; empty adds none
+prompt_file = ""              # HD-REQ9: the operator's instructions; empty adds none
 ```
 
 The table is read by the **recorder**, which owns the launch, and is passed to
@@ -1032,7 +1032,7 @@ opened for writing, or it names none.
 
 #### The operator's prompt file
 
-`prompt_file` (HD-AREQ9) names a file whose text is added to the
+`prompt_file` (HD-REQ9) names a file whose text is added to the
 investigation's task, after everything Agent Harbor writes there, under a
 heading that names it the operator's instructions. It is where a fleet says
 how its halts are filed: which repository and branch, how to search, whether
@@ -1196,7 +1196,7 @@ That last sentence is **enforced, not asserted**, in three independent places:
   whether it can reach a session.
 
   ☐ Planned: a sandbox profile may allow its agent to start and steer sessions
-  ([SBP-AREQ8](Sandbox-Profiles.md#sbp-areq8-whether-a-sandboxed-agent-may-start-or-steer-sessions-is-a-permission-of-its-profile)).
+  ([SBP-REQ8](Sandbox-Profiles.md#sbp-req8-whether-a-sandboxed-agent-may-start-or-steer-sessions-is-a-permission-of-its-profile)).
   The investigation's launch sets both permissions to `refused`, whatever its
   profile says, so the sentence above holds unchanged;
 
@@ -1294,7 +1294,7 @@ refused with that reason rather than as an unknown id.
 
 ## LLM traffic capture in AHR
 
-Serves: HD-AREQ5.
+Serves: HD-REQ5.
 
 ```toml
 [monitoring]
@@ -1489,6 +1489,6 @@ record` supervises Codex directly — the `rewriting` and
     is not read.
 - **Defaults**: a launch with no `[anti_halting.proxy_silence]`
   configuration passes the proxy the detector's flags with `notify`
-  (HD-AREQ8), and `enabled = false` passes none.
+  (HD-REQ8), and `enabled = false` passes none.
 - **Capture**: bodies round-trip through the AHR file, secrets are absent, the
   size cap records its notice, and a third-party-grant session is refused.

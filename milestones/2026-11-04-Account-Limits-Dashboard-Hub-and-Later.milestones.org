@@ -2930,7 +2930,7 @@
       missing or not a number, =limits[].resets_at= neither a string nor
       =null=, a =percent= outside 0-100). A second account-wide =session= or
       =weekly= entry is drift too: two values for one window would be a
-      guessed reading (AL-AREQ9). =group=, =severity=, =is_active= and every
+      guessed reading (AL-REQ9). =group=, =severity=, =is_active= and every
       other member are not read.
     - *"No subscription windows".* Zero windows after skipping (an empty
       array, or only unknown kinds and nameless scoped entries) is a
@@ -3190,7 +3190,7 @@
     - (a) AL48-SEL is its own, separately labelled rule, independent of and
       ahead of the pending decisions OD-5 and OD-10. The wording of
       =MAS-INV1= / =MAS-INV2= and the OD table rows is not edited;
-    - (b) the entitlement stage (=MAS-AREQ6=, rule 0) and the banked-reset
+    - (b) the entitlement stage (=MAS-REQ6=, rule 0) and the banked-reset
       supply rules run first. An =absent= state never re-admits an account
       they exclude, and a named test shows it;
     - (c) the open choices are a separate AL48-SEL decision table (proposed,
@@ -3222,7 +3222,7 @@
       append-only with respect to the MAS text. Written before the code
       (2026-11-04).
     - =specs/Account-Limits-Dashboard.md=: § Accounts with no 5-hour limit,
-      "Capacity and selection" (AL52 implements it; AL-AREQ8's non-goal is
+      "Capacity and selection" (AL52 implements it; AL-REQ8's non-goal is
       lifted for this rule by the operator), Implementation Status (a ☐
       row), Planned Changes 13.
 
@@ -3235,7 +3235,7 @@
       operator, so not built; there is no multi-slot preference, and the
       per-account cap stays 2 for every account (today's behaviour);
     - the entitlement leg of =test_al52_an_absent_state_never_readmits_an_excluded_account=:
-      rule 0 (=MAS-AREQ6=, =not_entitled=) has no code in
+      rule 0 (=MAS-REQ6=, =not_entitled=) has no code in
       =crates/ah-credentials= (=grep= finds none), so there is no input to
       exclude on; the leg is added when rule 0 lands. The banked-reset leg
       is covered as far as code exists: a reset-backed depleted account
@@ -3323,7 +3323,7 @@
       falsifying_mutation: =limited_until= keeping the superseded row: red.
     - test_name: test_al52_an_absent_state_never_readmits_an_excluded_account
       file: crates/ah-credentials/src/selection.rs
-      description: Absent accounts that stage 1 excludes stay excluded: registry status =error=, in back-off, an expired credential, a held weekly window, the per-account cap reached, and a reset-backed depleted account before its claim completed; once rule 0 (=MAS-AREQ6=) has code, an account it excludes (=not_entitled=) is a leg of this test, and until then the milestone records that leg as pending.
+      description: Absent accounts that stage 1 excludes stay excluded: registry status =error=, in back-off, an expired credential, a held weekly window, the per-account cap reached, and a reset-backed depleted account before its claim completed; once rule 0 (=MAS-REQ6=) has code, an account it excludes (=not_entitled=) is a leg of this test, and until then the milestone records that leg as pending.
       status: passed (the entitlement leg pending: rule 0 has no code)
       falsifying_mutation: the AL48-SEL branch placed before the hard exclusions (an absent account scored whatever its status): red.
     - test_name: test_al52_unknown_reads_exactly_as_before_al48
@@ -3381,7 +3381,7 @@
     what makes freshly-onboarded accounts populate on load instead of
     showing a stale no-data row.)"
 
-    Recorded as AL-AREQ14. Accepted when:
+    Recorded as AL-REQ14. Accepted when:
     - (a) opening =/portal/account-limits= or the TUI limits page draws the
       table from the list first, then asks the device daemon, once, to
       refresh the rows with no reading, a rolled-over window or a stale
@@ -3407,7 +3407,7 @@
       nothing more is sent and the table is unchanged.
 
 *** Spec Changes
-    - =specs/Account-Limits-Dashboard.md=: AL-AREQ14; § "Refresh on view
+    - =specs/Account-Limits-Dashboard.md=: AL-REQ14; § "Refresh on view
       (AL53, planned)" after "The fallback chain of an active refresh", with
       the superseding note on "The page does not POST a refresh of a stale
       card"; Implementation Status (a ☐ row); Open Question 26 (open; Option A proposed); Planned Changes
@@ -3533,7 +3533,7 @@
 
     Open Questions 27 and 28 are open, and the build waits for both. The thresholds are Option A's, as proposed. This milestone is drafted for numbers only, with no bar and no toggle (Option C of Open Question 28), on the WebUI, the TUI, =ah account-limits= and =ah credentials status=.
 
-    Recorded as AL-AREQ15. It supersedes AL44's bars, the part of AL44 that
+    Recorded as AL-REQ15. It supersedes AL44's bars, the part of AL44 that
     removed the percentage beside them, and AL43's "no percentage is printed
     in a row". Accepted when:
     - (a) one severity rule, =ah_account_limits::usage_severity= and the
@@ -3571,7 +3571,7 @@
       backgrounds in the light and dark themes.
 
 *** Spec Changes
-    - =specs/Account-Limits-Dashboard.md=: AL-AREQ15; § "Numeric usage
+    - =specs/Account-Limits-Dashboard.md=: AL-REQ15; § "Numeric usage
       coloured by severity (AL54, planned)" in § WebUI dashboard, with "Where
       the pace goes when the bar goes" and the golden frames; Implementation
       Status (a ☐ row); Open Questions 27 (thresholds) and 28 (bars), both open; Planned Changes 15. Written
@@ -3695,7 +3695,7 @@
     409 for live-device-held + audit event) as AL55-hub, status: pending
     operator assignment of ownership." The hub side is AL55-hub, below.
 
-    Recorded as AL-AREQ16 (Open Questions 29 and 30, open). Accepted when:
+    Recorded as AL-REQ16 (Open Questions 29 and 30, open). Accepted when:
     - (a) one pure classification, =ah_account_limits::dead_reasons= and
       the view model's =deadReasonsOf=, asserted against shared vectors and
       evaluated by each surface at its clock: =retired= (the served
@@ -3723,7 +3723,7 @@
     - (f) Open Question 19 stands: no age bound on the roster union.
 
 *** Spec Changes
-    - =specs/Account-Limits-Dashboard.md=: AL-AREQ16; § "Dead accounts (AL55,
+    - =specs/Account-Limits-Dashboard.md=: AL-REQ16; § "Dead accounts (AL55,
       planned)" in § Hub as the source of truth, with "Which list a surface
       shows" and "What AL55 can and cannot classify on the hub's view", and
       § "AL55-hub: accounts without a usable credential" after it;
@@ -3828,18 +3828,18 @@
    :PROPERTIES:
    :status: planned
    :depends_on: AL39 AL40
-   :external_prereqs: approval of the AL55-hub spec (Account-Limits-Dashboard.md, Proposed); the operator's revision of AL-AREQ16 (conflict stated in the spec); Open Questions 33 to 37
+   :external_prereqs: approval of the AL55-hub spec (Account-Limits-Dashboard.md, Proposed); the operator's revision of AL-REQ16 (conflict stated in the spec); Open Questions 33 to 37
    :complexity: large
    :owner: hub-auth
    :END:
 
 *** Goal
-    The hub side of AL-AREQ16, reworked on 2026-11-21 to the operator's
+    The hub side of AL-REQ16, reworked on 2026-11-21 to the operator's
     steer: the vault decides which accounts exist, and an account without a
     usable credential is a level-triggered inbox alert, not a hidden "dead"
     account. Accepted when:
     - (a) the hub's account listing comes from the vault registry
-      (VAR-AREQ1), and leaves out roster entries the vault does not list
+      (VAR-REQ1), and leaves out roster entries the vault does not list
       (Open Question 33);
     - (b) the hub's list, one account and SSE =snapshot= serve
       =credential_health= (=usable=, =renewable=, =no_usable_credential=,
@@ -3883,7 +3883,7 @@
 
 *** Status
     Proposed spec, not approved; reworked 2026-11-21. Nothing is
-    implemented. AL-AREQ16 conflicts with the steer in its "no-holder" and
+    implemented. AL-REQ16 conflicts with the steer in its "no-holder" and
     "expired/signed-out" kinds and needs the operator's revision; AL55's
     device-side design (account-limits) conflicts the same way.
 

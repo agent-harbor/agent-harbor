@@ -51,6 +51,8 @@
 //! AH_SOCKET_DIR, the log) is in the test's directory.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ah_credentials::{Account, AgentSoftware, CredentialsConfig, types::AccountRegistry};
@@ -150,6 +152,37 @@ impl World {
             "[llm-proxy]\nurl = \"https://127.0.0.1:9\"\n",
         )
         .expect("write the remote proxy configuration");
+    }
+
+    /// Turn remote LLM proxy mode on, pointed at a listener that counts the
+    /// connections it gets, in order, and closes each. A connection whose
+    /// first byte is `S` is the test's own sentinel: once the listener has
+    /// seen it (the flag), every earlier connection has been counted.
+    fn configure_counting_llm_proxy(&self) -> (Arc<AtomicUsize>, Arc<AtomicBool>, u16) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the counter");
+        let port = listener.local_addr().expect("the counter's address").port();
+        let contacts = Arc::new(AtomicUsize::new(0));
+        let sentinel = Arc::new(AtomicBool::new(false));
+        let (counted, seen) = (Arc::clone(&contacts), Arc::clone(&sentinel));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut first = [0_u8; 1];
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                if matches!(std::io::Read::read(&mut stream, &mut first), Ok(1) if first[0] == b'S')
+                {
+                    seen.store(true, Ordering::SeqCst);
+                } else {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+        std::fs::write(
+            self.ah_home.join("config.toml"),
+            format!("[llm-proxy]\nurl = \"https://127.0.0.1:{port}\"\n"),
+        )
+        .expect("write the remote proxy configuration");
+        (contacts, sentinel, port)
     }
 
     /// Store the claude.ai accounts `names` in the test's registry.
@@ -252,7 +285,22 @@ impl World {
         adapter: &Path,
         account: Option<&str>,
     ) -> (Child, PathBuf) {
-        let (mut command, uds) = self.access_point_command(adapter, account);
+        let (command, uds) = self.access_point_command(adapter, account);
+        self.wait_for_access_point(command, uds).await
+    }
+
+    /// Start the access point serving `adapter` with `bin` first on its
+    /// `PATH`, and wait for its socket.
+    async fn start_access_point_on_path(&self, adapter: &Path, bin: &Path) -> (Child, PathBuf) {
+        let (mut command, uds) = self.access_point_command(adapter, None);
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut entries = vec![bin.to_path_buf()];
+        entries.extend(std::env::split_paths(&path));
+        command.env("PATH", std::env::join_paths(entries).expect("a PATH"));
+        self.wait_for_access_point(command, uds).await
+    }
+
+    async fn wait_for_access_point(&self, mut command: Command, uds: PathBuf) -> (Child, PathBuf) {
         let mut child = command.spawn().expect("start the access point");
         let started = Instant::now();
         while !uds.exists() {
@@ -753,6 +801,91 @@ async fn remote_mode_fails_closed_and_never_falls_back_to_a_local_account() {
 
         server.kill().await.expect("stop the access point");
     }
+}
+
+/// The access point asks a Cursor CLI adapter (`cursor-agent acp`, found on
+/// its `PATH`) first, before remote mode is decided or the proxy is
+/// contacted: one that does not answer as Cursor CLI fails the session with
+/// that refusal, naming the program, with no contact to the proxy and
+/// nothing but the version question reaching the program. Cursor CLI's own
+/// answer gets past the question, to remote mode's decision, which refuses
+/// the command that answered (`acp_bridge::SERVED_BRIDGED_AGENTS`), named by
+/// its path: the negative control.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_mode_asks_a_cursor_adapter_before_the_proxy_hears_of_it() {
+    for (answer, answers_as_cursor_cli) in [
+        (
+            "grok 2.0.25 (d45bc0d81417, public 1.0.116) [unified]",
+            false,
+        ),
+        ("2026.12.10-bbb5732", true),
+    ] {
+        let world = World::new();
+        let (contacts, sentinel, port) = world.configure_counting_llm_proxy();
+        let bin = world.base.join("cursor-bin");
+        std::fs::create_dir_all(&bin).expect("create the stand-in's directory");
+        let program = bin.join("cursor-agent");
+        let reached = world.base.join("cursor-agent-reached");
+        write_version_stand_in(&program, answer, &reached);
+        let (mut server, uds) =
+            world.start_access_point_on_path(Path::new("cursor-agent acp"), &bin).await;
+
+        let (_client, session) = Client::new_session(&uds).await;
+        let message = session_error(&session);
+        assert!(
+            message.contains(&program.display().to_string()),
+            "{answer}: the refusal names the program that was asked: {message}"
+        );
+        if answers_as_cursor_cli {
+            assert!(
+                message.contains("remote LLM proxy")
+                    && !message.contains("does not answer as Cursor CLI"),
+                "Cursor CLI gets past the question to remote mode's decision: {message}"
+            );
+        } else {
+            assert!(
+                message.contains("does not answer as Cursor CLI"),
+                "the session fails with the refusal: {message}"
+            );
+            // The test's own connection, accepted after every earlier one.
+            let mut own =
+                std::net::TcpStream::connect(("127.0.0.1", port)).expect("reach the counter");
+            std::io::Write::write_all(&mut own, b"S").expect("mark it");
+            let started = Instant::now();
+            while !sentinel.load(Ordering::SeqCst) {
+                assert!(
+                    started.elapsed() < STEP,
+                    "the counter does not see the sentinel"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(
+                contacts.load(Ordering::SeqCst),
+                0,
+                "the proxy is contacted neither at start-up nor for the session"
+            );
+            assert!(
+                !reached.exists(),
+                "only the version question reached the program: {}",
+                std::fs::read_to_string(&reached).unwrap_or_default()
+            );
+        }
+
+        server.kill().await.expect("stop the access point");
+    }
+}
+
+/// A program at `path` that answers `--version` with `answer` and, run in
+/// any other way, records its arguments in `reached` and exits.
+fn write_version_stand_in(path: &Path, answer: &str, reached: &Path) {
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then printf '%s\\n' {answer:?}; exit 0; fi\n\
+         printf '%s\\n' \"$*\" >> {reached:?}\nexit 1\n"
+    );
+    std::fs::write(path, script).expect("write the stand-in");
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .expect("make the stand-in executable");
 }
 
 /// The operator's account pin (`ACP.md` § "An operator's account pin"): with

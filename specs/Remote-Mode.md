@@ -8,11 +8,11 @@ last_updated: 2026-12-26
 
 <!-- cspell:ignore RMODE -->
 
-## Authoritative Requirements
+## Requirements
 
 Namespace `RMODE`.
 
-### RMODE-AREQ1: `ah servers add --api-key` always stores the key in its own file in `keys/`, never inline `[status:approved]`
+### RMODE-REQ1: `ah servers add --api-key` always stores the key in its own file in `keys/`, never inline `[status:approved]`
 
 ✓ Implemented 2026-11-18 in `run_add` and `migrate_inline_api_keys`
 ([`crates/ah-cli/src/server_catalog.rs`](../crates/ah-cli/src/server_catalog.rs)).

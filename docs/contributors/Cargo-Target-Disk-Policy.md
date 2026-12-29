@@ -234,7 +234,7 @@ which misses every `repro` sibling workspace (`issues/2026-10-21-…`).
 2. A directory is never evicted while it is **held**, while its checkout is
    in use (a live process's cwd is in it and the directory was written within
    72 h, or its git changed within 72 h;
-   CTL-AREQ10, "The floor, after m1" below), or when it is the current dev
+   CTL-REQ10, "The floor, after m1" below), or when it is the current dev
    shell's (`CARGO_TARGET_DIR`, the id of `AH_DEV_SHELL_ROOT`, or `--keep`).
 3. Directories are ranked by their last build, read from the paths Cargo
    writes on every build (`target_dir_is_idle`'s set, § 2), not by their own
@@ -252,7 +252,7 @@ which misses every `repro` sibling workspace (`issues/2026-10-21-…`).
    held (`/proc/self/mountinfo`): a leftover FUSE or bind mount from a test
    would otherwise have its contents deleted. An interrupted removal leaves a
    `.evicting-*` directory, which the next run removes once nothing holds it.
-6. **Age** (`--max-idle-days=N`, CTL-AREQ6, since #692): independently of
+6. **Age** (`--max-idle-days=N`, CTL-REQ6, since #692): independently of
    the cap and the floor, every directory whose last build is N or more days
    old goes too, unless rule 2 keeps it. The dev shell's launch and the
    scheduled entry point (§ 8) pass 3; the script's own default is off.
@@ -285,7 +285,7 @@ exec'ing shows an empty argv for an instant. Two such processes stopped a
 test run before the second look was added.
 
 **macOS** has no `/proc`, so there the same rules are read through lsof and ps
-(CTL-AREQ8, the lsof backend of `scripts/lib/cargo-target-holders.sh`): cwd,
+(CTL-REQ8, the lsof backend of `scripts/lib/cargo-target-holders.sh`): cwd,
 executable, open files and mappings from one `lsof -n -P -w -F pfn` over every
 process, `CARGO_TARGET_DIR` from the environment `ps -E` prints, argv from
 `ps -o args=`, mount points from `mount`. There is no empty-argv verdict
@@ -329,9 +329,9 @@ What "held" does not see, and what protects those cases instead:
 | `--cap-percent`                | 40 % of the volume                         | 1.17 TiB on the 2.9 TB `/home` here, which holds the 1.07 TiB the root had after the hand cleanup (18 directories, measured below) with ~100 GiB to spare, and keeps the 2.5 TB of the incident to under half. On the smaller hosts of 2026-10-17 it is 279 GB (gpu-server-001, 698 G), 381 GB (arch, 953 G) and 743 GB (m3, 1858 G), each above the largest single live directory measured there (109, 255 and 133 GB). |
 | `--min-idle-hours`             | 6                                          | The 2026-10-17 hand cleanup used 6 h for incremental sessions and the operator 12 h for whole directories. Running processes are already covered by "held"; this covers the gaps between an agent's builds. The longest full suite observed ran 75+ min.                                                                                                                                                                 |
 | `--min-idle-hours-below-floor` | 1                                          | Below the floor the gate shortens instead of switching off, so the sweep takes the oldest directories it needs but never one written within the hour (#692, m1).                                                                                                                                                                                                                                                         |
-| `--active-checkout-hours`      | 72                                         | A checkout whose git index, `HEAD` or reflog changed this recently holds its target dirs (CTL-AREQ10); the same 3 days as the age rule.                                                                                                                                                                                                                                                                                  |
+| `--active-checkout-hours`      | 72                                         | A checkout whose git index, `HEAD` or reflog changed this recently holds its target dirs (CTL-REQ10); the same 3 days as the age rule.                                                                                                                                                                                                                                                                                   |
 | `--min-interval-minutes`       | 60 from the dev shell, 5 below the floor   | At ~100 GB/day (§ 1) hourly is ample; at the ~70 GB per 20 min seen on 2026-11-05, a 100 GiB floor lasts about 30 min, so below it the interval drops to 5 min.                                                                                                                                                                                                                                                          |
-| `--max-run-seconds`            | 7200                                       | A run past it is stopped with everything it started, which frees the lock (CTL-AREQ11). A normal run takes minutes; one that evicts dozens of dirs on a busy macOS host, with two lsof scans per dir, can take an hour. Stopping one is safe, and the next run carries on.                                                                                                                                               |
+| `--max-run-seconds`            | 7200                                       | A run past it is stopped with everything it started, which frees the lock (CTL-REQ11). A normal run takes minutes; one that evicts dozens of dirs on a busy macOS host, with two lsof scans per dir, can take an hour. Stopping one is safe, and the next run carries on.                                                                                                                                                |
 
 **Cost.** Free and used space come from `df`. If the whole volume's used space
 is under the cap and free space is above the floor, the root cannot be over the
@@ -349,7 +349,7 @@ dev shell (hypothesis's) exports `CI=1` into every dev shell on every host.
 Note also that `ionice -c 3` has no effect on ZFS, so the `du` a run over the
 cap performs competes with builds at normal I/O priority.
 
-**The lock cannot be held for ever** (CTL-AREQ11). Every run is bounded by
+**The lock cannot be held for ever** (CTL-REQ11). Every run is bounded by
 `--max-run-seconds` (default 7200): the script runs itself under `timeout(1)`,
 which stops the run and everything it started (SIGTERM, then SIGKILL 30 s
 later, to its process group), and the run exits 124 saying so and whether the
@@ -392,10 +392,10 @@ last written 9 h earlier, ux-hunt9's target, whose session was alive but had
 nothing open in it at that instant. Any host with less than 100 GiB free would
 have done the same daily. Three changes answer it:
 
-- The floor follows the volume and the disk guard (CTL-AREQ1): on a 1 TB Mac
+- The floor follows the volume and the disk guard (CTL-REQ1): on a 1 TB Mac
   52 GiB, the guard's 42 plus 10; on a 2 TB one 94 GiB; on a 2.9 TB `/home`
   still 100 GiB.
-- A target whose checkout is in use is held (CTL-AREQ10): a live process with
+- A target whose checkout is in use is held (CTL-REQ10): a live process with
   its cwd in the checkout (the agent, its shell) while the target was written
   within 72 h, or a git index, `HEAD` or reflog change there within 72 h. The
   72 h limit on the process rule keeps leaked processes (15 `podman pause`
@@ -434,7 +434,7 @@ Cargo units inside it, least recently used first. Implemented by
 `scripts/prune-cargo-target-units.sh` (`just prune-cargo-target-units`), run
 by `scripts/run-test-suite.sh` before and after every suite and by the dev
 shell at most hourly; tested by `tests/prune-cargo-target-units-test` (part of
-`just test-sweep-cargo-target`). Requirements: CTL-AREQ2..5 in
+`just test-sweep-cargo-target`). Requirements: CTL-REQ2..5 in
 `specs/Cargo-Target-Lifetime.md`.
 
 **Why § 6 is not enough.** § 6 evicts whole directories, and a directory four
@@ -472,7 +472,7 @@ the day (`issues/2026-10-20-…`).
 4. Least recently used first, until the profile is within the cap. Never
    pruned: a unit used within the last hour; a unit of a suite that is still
    running; a unit with a held file; a unit containing a symlink.
-5. **Age** (`--max-unused-days=M`, CTL-AREQ7, since #692), cargo-sweep style:
+5. **Age** (`--max-unused-days=M`, CTL-REQ7, since #692), cargo-sweep style:
    every unit whose last use is M or more days old goes too, within the cap or
    not, with every protection of rule 4. The scheduled entry point (§ 8)
    passes 3; the script's own default is off. "Last use" is rule 3's, so a
@@ -523,7 +523,7 @@ build that already holds it defers the profile to the next run. The holder
 scan runs after that lock is taken, just before deleting. One run per target
 dir (`<target>/.unit-prune/lock`, skipped when busy). A pruner that hung
 would hold a `.cargo-lock`, and every build into the target would wait for
-it, so the run is bounded as § 6's sweep is (CTL-AREQ11): `--max-run-seconds`
+it, so the run is bounded as § 6's sweep is (CTL-REQ11): `--max-run-seconds`
 (default 3600, about five times the longest run measured: 11 minutes for the
 2026-11-13 dry run below, nearly all of it on one 945 GiB directory) stops it
 and everything it started, which frees both locks, and the run exits 124. The
@@ -535,7 +535,7 @@ it held past its bound reports `STALE LOCK` and exits 75, never stopping it.
 
 **Where holders cannot be seen.** Held is read from `/proc` on Linux and from
 lsof and ps on macOS (§ 6). On a host with neither, no unit can be proved not
-held and the spec puts it out of scope (CTL-AREQ3 wins over the cap). The
+held and the spec puts it out of scope (CTL-REQ3 wins over the cap). The
 script does not pretend otherwise: there it refuses before it writes anything
 (no stamp, record or state dir, no detached worker), prints the reason and the
 alternatives below, and exits 78. `run-test-suite.sh` calls it only on Linux

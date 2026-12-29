@@ -8,9 +8,9 @@ last_updated: 2026-12-05
 # Away Hours
 
 > **Status:** ✓ Approved by the operator 2026-11-26, "Yes, approve both" (with
-> [FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)).
+> [FBAL-REQ16](Fleet-Balance.md#fbal-req16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)).
 > Proposed 2026-11-25. Nothing here is implemented. Serves
-> [FBAL-AREQ15](Fleet-Balance.md#fbal-areq15-capacity-unused-while-the-operator-is-away-is-remedied-by-a-policy-the-manager-sets-up).
+> [FBAL-REQ15](Fleet-Balance.md#fbal-req15-capacity-unused-while-the-operator-is-away-is-remedied-by-a-policy-the-manager-sets-up).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite. Record, lifecycle,
 > autonomy and spend rules: [Remedies.md](Remedies.md). Presence and the
 > operator verdict: [Operator-Capacity.md](Operator-Capacity.md). The guide
@@ -189,7 +189,7 @@ I_away   = Σ over accounts of I_away_a
   reported as `perishable_session_hours`.
 
 _Amended 2026-11-25 (✓ approved by the operator 2026-11-26, "Yes, approve both",
-[FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):_
+[FBAL-REQ16](Fleet-Balance.md#fbal-req16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):_
 the operator: "You may be right that spending subscriptions during the
 offline hours of the operators may just move the spendind around, but when
 looked through the lens of the ultimate objective, the operators can just

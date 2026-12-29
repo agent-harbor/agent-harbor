@@ -46,7 +46,7 @@
    account is at its concurrency bound, or refused by the 5-hour or weekly
    gate, does not continue on the parent's account. It spills to the scored
    selection and starts without the parent's prompt cache. As step 4's live
-   window lengthens (MAS-AREQ10, EWS14), more accounts sit at their bound,
+   window lengthens (MAS-REQ10, EWS14), more accounts sit at their bound,
    and such spills grow more frequent.
 
    Mixed rollout degrades to today's behaviour, with no error: a device

@@ -2,7 +2,7 @@
 
 This bench measures what idle interactive sessions cost a host, and how that
 cost grows with the number of sessions N. It serves
-[AD-AREQ9](../../specs/Auto-Daemonization.md#ad-areq9-work-every-concurrent-ah-process-would-repeat-is-done-once-by-the-daemon)
+[AD-AREQ9](../../specs/Auto-Daemonization.md#ad-req9-work-every-concurrent-ah-process-would-repeat-is-done-once-by-the-daemon)
 and its plan,
 [`milestones/2026-11-25-Single-Instance-Work.milestones.org`](../../milestones/2026-11-25-Single-Instance-Work.milestones.org).
 Each milestone there runs the bench before and after its change.

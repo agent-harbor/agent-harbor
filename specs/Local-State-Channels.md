@@ -18,7 +18,7 @@ last_updated: 2026-11-04
 
 ## Build channels
 
-Serves: DBISO-AREQ1, DBISO-AREQ2, DBISO-AREQ11, DBISO-AREQ13.
+Serves: DBISO-REQ1, DBISO-REQ2, DBISO-REQ11, DBISO-REQ13.
 
 A **build channel** is a compile-time constant of every AH binary
 (`ah_domain_types::BUILD_CHANNEL`), set from the build-time variable
@@ -67,7 +67,7 @@ share one build. Four details are added here:
 - Only a Nix `dev` build reads the passed path or id; a Cargo build keeps its own. A
   value that is not an absolute path, or 12 hex digits, is refused. It only chooses
   among dev state directories: the channel stays a compile-time constant
-  (DBISO-AREQ2).
+  (DBISO-REQ2).
 - A dev shell sets the path on entry and replaces an inherited path or id. A Nix
   build started from another worktree's shell uses that shell's dev state.
 - A launch that strips AH's environment variables, as `ah agent start` does, passes
@@ -105,7 +105,7 @@ daemon indexes and summarizes only that directory, never the primary's
 `ah-acp-bridge` and the Windows task-manager pipe name in
 `ah_core::task_manager_wire`, only when `AH_DEV_MODE=1` and the working
 directory is inside a git worktree: a run-time, cwd-dependent heuristic, which
-DBISO-AREQ2 rules out. A process whose working directory is removed under it
+DBISO-REQ2 rules out. A process whose working directory is removed under it
 keeps the suffix of the last directory it resolved
 (`ah_domain_types::workspace::detect_workspace_root`): before 2026-11-23 it
 fell back to no suffix, so a dev-mode daemon whose fixture repository a test
@@ -130,7 +130,7 @@ the [Live-Upgrades](Live-Upgrades.md) policy.
 
 ### Release refs
 
-Serves: DBISO-AREQ1, DBISO-AREQ10.
+Serves: DBISO-REQ1, DBISO-REQ10.
 
 The **release refs** are the branches whose commits may be released. They are
 listed once, in the tracked file `release-refs.toml`, which the release
@@ -139,21 +139,21 @@ workflows, the migration hooks and the promotion gate read:
 | Phase                            | Release refs              | Frozen migrations ([the freeze set](Database-Promotion-Gates.md#the-freeze-set))                                                                                                                                                  | Where tags and fleet pins come from                            |
 | -------------------------------- | ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
 | **Interim** (now, see the plan)  | `agents`, `dev`, `stable` | those at the tip of `origin/dev`; none on `agents`, where a rewrite that affects a released build ships with a flatten ([§ Release refs outside the `dev` gates](Database-Promotion-Gates.md#release-refs-outside-the-dev-gates)) | `agents`; fleets pin the release outputs of an `agents` commit |
-| **Steady state** (after it ends) | `dev`, `stable`           | those at the tip of `origin/dev` (DBISO-AREQ9)                                                                                                                                                                                    | `dev` and `stable`                                             |
+| **Steady state** (after it ends) | `dev`, `stable`           | those at the tip of `origin/dev` (DBISO-REQ9)                                                                                                                                                                                     | `dev` and `stable`                                             |
 
 The interim is a constraint of the current campaign: the operator's
 decision, the facts it rests on and the conditions for ending it are in the
 [milestone plan](../milestones/2026-10-24-Local-State-Isolation.milestones.org).
 The commit that ends it removes `agents` from `release-refs.toml`. From then
 on no `agents` build is released, so a rewrite of a migration that is not on
-`dev` needs no flatten (DBISO-AREQ9), and a packaged build of an `agents`
+`dev` needs no flatten (DBISO-REQ9), and a packaged build of an `agents`
 commit, if anyone makes one, must use the default output, which is `dev`.
 
 ### Rollout order
 
 <!-- cspell:ignore realise -->
 
-Serves: DBISO-AREQ1, DBISO-AREQ5, DBISO-AREQ17.
+Serves: DBISO-REQ1, DBISO-REQ5, DBISO-REQ17.
 
 Fleet hosts build the default Nix outputs (`ah`, and `agent-harbor` or
 `agent-harbor-macos-app`) today, and from DBISO-M1 on those outputs are
@@ -237,7 +237,7 @@ one is complete:
    add a migration the old daemon lacks (the pin `54db4b6ed` adds
    `20261028000200_issued_svids_session_scope`, which the earlier
    `84e80e76d` lacks). Once a release `ah` migrates the shared database, an
-   old daemon that restarts refuses it, which is the DBISO-AREQ1 failure.
+   old daemon that restarts refuses it, which is the DBISO-REQ1 failure.
 
 3. **DBISO-M2 lands.** Dev builds move to their own roots. A host that missed
    step 2 now runs a packaged dev build: it prints the
@@ -255,7 +255,7 @@ one is complete:
 
 ### Test processes
 
-Serves: DBISO-AREQ4.
+Serves: DBISO-REQ4.
 
 Test processes are not a build channel; they are builds running under a
 harness. A process is a **test process** when `AH_TEST_ISOLATION=1` or
@@ -300,7 +300,7 @@ into a temporary tree.
 
 ## State roots
 
-Serves: DBISO-AREQ2, DBISO-AREQ4, DBISO-AREQ5.
+Serves: DBISO-REQ2, DBISO-REQ4, DBISO-REQ5.
 
 One resolver (`ah_domain_types::state_layout`) computes every AH-written
 location from three inputs: the channel, the checkout id and an environment
@@ -351,7 +351,7 @@ rule 3). That home is the agent's, shared by every build, so a `release` and a
 `dev` recorder of the same home and workspace must meet on one lease and see
 each other's companion leases; per-channel leases would let both follow a
 native session no session map names. The lease
-directory holds only empty lock files and no state that DBISO-AREQ2 protects.
+directory holds only empty lock files and no state that DBISO-REQ2 protects.
 
 `quarantine/` sits beside the store it holds; the reset, repair and import
 procedures write there ([Local-State-Recovery.md](Local-State-Recovery.md)):
@@ -383,7 +383,7 @@ policy is per credential kind and applies unchanged between channels
 shareable kinds sync by default, while a rotating OAuth login
 (`RotatingToken`) stays in the store that holds it unless the operator hands
 it over with `--include-rotating`, because two stores refreshing one login
-would trip the provider's refresh-token reuse detection (CRED-AREQ6). Without
+would trip the provider's refresh-token reuse detection (CRED-REQ6). Without
 a server, a dev store starts empty and gets logins the way any new store
 does (`ah credentials add` / `import`). `AH_SHARE_RELEASE_STATE` does not
 extend to the credential store: it has no migration history a build could
@@ -424,7 +424,7 @@ a release build ([Local-State-Classes.md § Behaviour by class](Local-State-Clas
 
 ### Sharing release state
 
-Serves: DBISO-AREQ3.
+Serves: DBISO-REQ3.
 
 `AH_SHARE_RELEASE_STATE=1` makes a dev build resolve the release column for
 everything except the credential store. It is the only opt-in, documented in

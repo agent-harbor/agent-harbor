@@ -155,9 +155,9 @@ refer to the canonical term and include the legacy name in parentheses.
   property of its `* Document` heading
   ([Milestones-Files.md](Milestones-Files.md)); a file without one lands on its
   repository's agentic mainline
-  ([Manager-Agent.md → FM-AREQ41](Manager-Agent.md#fm-areq41-areqs-live-in-spec-files-the-ledger-scans-the-agentic-mainlines-and-the-active-branches)).
+  ([Manager-Agent.md → FM-REQ41](Manager-Agent.md#fm-req41-areqs-live-in-spec-files-the-ledger-scans-the-agentic-mainlines-and-the-active-branches)).
   When a branch is active is
-  [Manager-Agent.md → FM-AREQ43](Manager-Agent.md#fm-areq43-who-works-on-each-areq-is-computed-and-the-manager-fills-the-gaps-in-its-journal)'s
+  [Manager-Agent.md → FM-REQ43](Manager-Agent.md#fm-req43-who-works-on-each-requirement-is-computed-and-the-manager-fills-the-gaps-in-its-journal)'s
   rule.
 - **Notes**: Defined by the operator on 2026-11-19, replacing **initiative**:
   "I'm moving towards dropping the vaguely defined term initiative in favor of
@@ -165,9 +165,9 @@ refer to the canonical term and include the legacy name in parentheses.
   landing target for multiple milestones files. In a workspace, it's typically a
   shared branch name in the VCS system. In my setup, these are typically created
   with repro branch, etc (repro is not mandatory to use in agent harbor)." The
-  AREQ ledger and the home tree group by active branch
-  ([Manager-Agent.md → FM-AREQ43](Manager-Agent.md#fm-areq43-who-works-on-each-areq-is-computed-and-the-manager-fills-the-gaps-in-its-journal),
-  [WebUI-PRD.md → WHOME-AREQ2](WebUI-PRD.md#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-active-branches)).
+  requirement ledger and the home tree group by active branch
+  ([Manager-Agent.md → FM-REQ43](Manager-Agent.md#fm-req43-who-works-on-each-requirement-is-computed-and-the-manager-fills-the-gaps-in-its-journal),
+  [WebUI-PRD.md → WHOME-REQ2](WebUI-PRD.md#whome-req2-the-left-sidebar-is-a-tree-conversations-then-active-branches)).
 
 **Initiative** (retired)
 
@@ -189,7 +189,7 @@ refer to the canonical term and include the legacy name in parentheses.
   for input. The WebUI labels each one "Question" ("Notice" for an
   `information` request) in rows at the top of the session's central column.
 - **Notes**: "Feedback request" stays the name in specs, the API and code
-  ([WebUI-Task-Details-Page.md → TDP-AREQ22](WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
+  ([WebUI-Task-Details-Page.md → TDP-REQ22](WebUI-Task-Details-Page.md#tdp-req22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
 
 **GUI, TUI and LLM views**
 
@@ -197,7 +197,7 @@ refer to the canonical term and include the legacy name in parentheses.
   activity feed (formerly "Activity"), TUI the agent's terminal (formerly
   "Terminal"), LLM the session's LLM traffic.
 - **Notes**: Chosen by the switch at the left of the Instructions Card's bottom
-  row ([WebUI-Task-Details-Page.md → TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons)).
+  row ([WebUI-Task-Details-Page.md → TDP-REQ24](WebUI-Task-Details-Page.md#tdp-req24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons)).
 
 ## Identifiers
 
@@ -376,7 +376,7 @@ refer to the canonical term and include the legacy name in parentheses.
 
 **Workspace Index**
 
-- **Definition**: The file (`workspace-index-path`, default `.ah/workspace-index.md` in the workspace root repository) in the Manager Agent's cached prefix that combines a concise overview of each repository in the workspace with the dense 1-line-per-spec discovery index, kept current in-context via `ah agent notifications` diff hunks (`FM-AREQ22`, `FM-AREQ23`).
+- **Definition**: The file (`workspace-index-path`, default `.ah/workspace-index.md` in the workspace root repository) in the Manager Agent's cached prefix that combines a concise overview of each repository in the workspace with the dense 1-line-per-spec discovery index, kept current in-context via `ah agent notifications` diff hunks (`FM-REQ22`, `FM-REQ23`).
 - **Code**: Planned; maintained by `ah spec index-summary` and delivered into `@fleet-manager` / `@campaign-manager:<name>` via `ah agent notifications`.
 - **Notes**: See [Manager-Agent.md](Manager-Agent.md#the-managers-three-part-context-live-monitor-deltas-and-zero-compaction-rollover) and [Spec-Index-Agent.md](Spec-Index-Agent.md). Forms Group 1 of the Manager's three-part context alongside **Manager Behavior Files** (Group 2) and the **Manager Journal** (Group 3).
 
@@ -388,7 +388,7 @@ refer to the canonical term and include the legacy name in parentheses.
 
 **Manager Journal**
 
-- **Definition**: The configurable directory (`manager-journal-dir`, default `.ah/manager-journal` in the workspace root repository, which follows the `-pm` / `spec` always-latest `mainline = "latest"` branch model) containing a scalable year/month hierarchy of short (2–6 line), timestamped, pointer-rich Org-mode entry files (`<manager-journal-dir>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` plus `<manager-journal-dir>/standing-state.org`) where spawned Manager sessions record significant decisions, progress transitions, and cross-campaign interventions with concrete artifact coordinates (`:REFS:` in the `:PROPERTIES:` drawer naming `repo`, branch, commit SHA, `specs/<Doc>.md#AREQ`, issue/PR ID). Validated by `ah lint`, appended to every spawned Manager session's seed in a fixed order, and moved out of the seed by age at a zero-compaction rolling restart, which shifts the seed's baseline (`FM-AREQ22`..`FM-AREQ26`; operator decision, 2026-11-13).
+- **Definition**: The configurable directory (`manager-journal-dir`, default `.ah/manager-journal` in the workspace root repository, which follows the `-pm` / `spec` always-latest `mainline = "latest"` branch model) containing a scalable year/month hierarchy of short (2–6 line), timestamped, pointer-rich Org-mode entry files (`<manager-journal-dir>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` plus `<manager-journal-dir>/standing-state.org`) where spawned Manager sessions record significant decisions, progress transitions, and cross-campaign interventions with concrete artifact coordinates (`:REFS:` in the `:PROPERTIES:` drawer naming `repo`, branch, commit SHA, `specs/<Doc>.md#AREQ`, issue/PR ID). Validated by `ah lint`, appended to every spawned Manager session's seed in a fixed order, and moved out of the seed by age at a zero-compaction rolling restart, which shifts the seed's baseline (`FM-REQ22`..`FM-REQ26`; operator decision, 2026-11-13).
 - **Code**: Planned; Git-tracked `.org` files under `<manager-journal-dir>/<YYYY>/<MM>/` linted by `ah lint`.
 - **Notes**: See [Manager-Agent.md](Manager-Agent.md#spawn-from-journal-execution-manager-journal-discipline-and-stale-resumption). Not to be confused with `ah session logs` (raw terminal/process output) or the **Workspace Feed** (`workspace_feed_events`, the substrate's raw event stream).
 
@@ -591,12 +591,12 @@ agentic` sits inside.
 **Contraction**
 
 - **Definition**: Deriving a smaller selection of a starting point's repositories for a session, to focus the agents or to admit an agent that is not admissible on the whole starting point. Removes repositories and, where necessary, cache entries. The result is recorded in the session's contraction record.
-- **Notes**: See [Named-Starting-Points.md](Named-Starting-Points.md#contraction-serves-nsp-areq6). Excluded content must not be reachable from the session; the enforcement strength follows [Workspace-Repositories.md](Workspace-Repositories.md) (access boundary on hosted executors, focus aid on developer machines).
+- **Notes**: See [Named-Starting-Points.md](Named-Starting-Points.md#contraction-serves-nsp-req6). Excluded content must not be reachable from the session; the enforcement strength follows [Workspace-Repositories.md](Workspace-Repositories.md) (access boundary on hosted executors, focus aid on developer machines).
 
 **Cache Algebra**
 
 - **Definition**: The abstract contract by which Agent Harbor treats build caches: `produce` per repository or selection, `combine` (only for composable caches), `compatible`, `contract`, and `export`/`import`. A workspace declares composable caches or whole-workspace caches only; Agent Harbor never decides whether two builds are interchangeable.
-- **Notes**: See [Named-Starting-Points.md](Named-Starting-Points.md#cache-algebra-serves-nsp-areq4).
+- **Notes**: See [Named-Starting-Points.md](Named-Starting-Points.md#cache-algebra-serves-nsp-req4).
 
 **Cache Backend**
 
@@ -895,19 +895,24 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
 
 - **Definition**: The Agent Harbor user who **drives the development process** — provides the project's intent, runs `ah`, reviews and approves specs, and steers the Manager Agent. This is the human Agent Harbor works _for_. Distinct from the **End User** (below).
 - **Short form**: "the developer" — use it instead of a bare "the user" wherever the development-driver vs software-user distinction matters.
-- **Notes**: The developer's authoritative, certain intentions are captured as the project's **authoritative requirements** — designated, provenance-marked spec files (see [Spec-Writing.md](Spec-Writing.md) and [Feature-Catalog.md](Feature-Catalog.md)). Not the infrastructure "operator" (admin/support audience) nor an auth "principal" (IAM sense).
+- **Notes**: The developer's authoritative, certain intentions are captured as the project's **requirements** — designated, provenance-marked spec files (see [Spec-Writing.md](Spec-Writing.md) and [Feature-Catalog.md](Feature-Catalog.md)). Not the infrastructure "operator" (admin/support audience) nor an auth "principal" (IAM sense).
 
 **End User**
 
 - **Definition**: A user of the **software the developer is building** with Agent Harbor — _not_ an Agent Harbor user.
 - **Notes**: `specs/Multi-OS-Testing.md` formerly redefined "End-User" to mean the Agent Harbor client user (the opposite); that local redefinition is deprecated — use **Developer** for the Agent Harbor user.
 
-**Authoritative Requirements** (aka **areqs**)
+**Requirements** (`<NS>-REQ<n>`)
 
-- **Definition**: The subset of a project's spec content that is **authoritatively the developer's** — things we are _certain_ the developer wants (stated intent, mandated features, non-negotiable constraints) — as opposed to content the agents decided or inferred. Captured in designated spec files / provenance markers (see [Spec-Writing.md](Spec-Writing.md), [Feature-Catalog.md](Feature-Catalog.md)).
-- **Notes**: The Manager Agent must stay aligned with the authoritative requirements; it reads them from the project's spec files rather than having them injected ad hoc. See [Manager-Agent.md](Manager-Agent.md).
-- **Writing and reviewing them**: State them as outcomes, and label any required means a _non-negotiable constraint_. Everything else in a spec is **design**, which names the requirements it serves and which review may replace. A finding that would change an authoritative requirement goes to the developer and is never applied. See [Spec-Driven-Development.md](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design).
-- **Soft areqs**: Targets, typically numeric budgets, that planning and review never change, but that the implementer may relax by up to a stated tolerance (25% by default) on recorded measurements, notifying the developer. See [Spec-Driven-Development.md](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design).
+- **Definition**: Explicit product outcomes and non-negotiable constraints captured as `<NS>-REQ<n>` cards or rows whose status records their provenance: **developer-confirmed** (`[status:approved]`, approved or confirmed by the developer), **policy-distilled** (`[status:approved by policy:…]` when an agent distills a requirement sufficiently close to what the developer already stated without re-asking under `[areq-ledger] approval`, [Manager-Agent.md → FM-REQ50](Manager-Agent.md#fm-req50-the-approval-policy-decides-which-requirements-land-approved), remaining flagged as policy-approved and reviewable), or **agent-proposed** (`[status:proposed]` / `proposed by an agent`; see [Spec-Writing.md](Spec-Writing.md), [Feature-Catalog.md](Feature-Catalog.md)).
+- **Notes**: The Manager Agent must stay aligned with the project's requirements; it reads them from the project's spec files rather than having them injected ad hoc. See [Manager-Agent.md](Manager-Agent.md).
+- **Writing and reviewing them**: State them as outcomes, with a one-line rationale and an observation criterion, and label any required means a _non-negotiable constraint_. Everything else in a spec is **design**, which names the requirements it serves (`Serves: AUTH-REQ3`) and which review may replace. Previously developer-approved (`[status:approved]`) and policy-distilled (`[status:approved by policy:…]`, reflecting stated developer intent) requirements require first-hand developer confirmation before changing, narrowing, or deleting, whereas agent-proposed (`[status:proposed]`) requirements may be changed more freely by agents in light of evidence obtained during implementation or field use while keeping their provenance visible. See [Spec-Driven-Development.md](../ah-lib/guides/Spec-Driven-Development.md#requirements-vs-design).
+- **Soft requirements**: Targets, typically numeric budgets, that planning and review never change, but that the implementer may relax by up to a stated tolerance (25% by default) on recorded measurements, notifying the developer. See [Spec-Driven-Development.md](../ah-lib/guides/Spec-Driven-Development.md#requirements-vs-design).
+
+**AREQ / Authoritative Requirement** (retired)
+
+- **Definition**: Retired on 2026-12-21 in favour of plain **Requirements** (`<NS>-REQ<n>`), above. Previously written `<NS>-AREQ<n>` ("authoritative requirement" / "areq").
+- **Migration rule**: New and edited specifications, milestones, and guides must use **requirement** and `<NS>-REQ<n>` in prose and requirement identifiers. Remaining prose or `<NS>-AREQ<n>` requirement-ID occurrences outside historical archives, wire/protocol/route/CLI/configuration/Storybook contracts, existing filenames, and wire-compatibility parsers should be fixed on sight to `<NS>-REQ<n>`.
 
 ## Desktop Processes
 
@@ -1087,7 +1092,7 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
   Built only from prices and charges the operator pays.
 - **Code**: Planned. No code yet.
 - **Notes**: See [Fleet-Economics.md → Measures](Fleet-Balance/Fleet-Economics.md#measures).
-  Not an API-rate equivalent, which WUI-AREQ1 allows only labelled as one.
+  Not an API-rate equivalent, which WUI-REQ1 allows only labelled as one.
 
 **Issue-Hunting Campaign**
 

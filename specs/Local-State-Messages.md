@@ -15,7 +15,7 @@ last_updated: 2026-10-26
 
 ## Messages
 
-Serves: DBISO-AREQ6, DBISO-AREQ7, DBISO-AREQ3, DBISO-AREQ5, DBISO-AREQ17.
+Serves: DBISO-REQ6, DBISO-REQ7, DBISO-REQ3, DBISO-REQ5, DBISO-REQ17.
 
 The wording below is normative up to the values. `<store>` is `daemon
 database` or `state database`. Every message is printed from one
@@ -135,7 +135,7 @@ ah:   or name the account: --account <name>
 
 ## `ah health`
 
-Serves: DBISO-AREQ6, DBISO-AREQ11, DBISO-AREQ17.
+Serves: DBISO-REQ6, DBISO-REQ11, DBISO-REQ17.
 
 `ah health` classifies each store from a read-only connection and never
 creates, migrates, resets, repairs, imports into or stamps one. A **Local

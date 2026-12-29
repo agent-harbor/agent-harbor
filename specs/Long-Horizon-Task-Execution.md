@@ -1087,17 +1087,17 @@ workflow orchestration exposes the same choices for the phase loop
 
 2. **`smart` — fixed loop + a Manager spawned to decide** — the same fixed loop,
    but at each decision point (heartbeat, stalled task, implementer question, review
-   merge conflict) the loop **spawns a Manager session from the journal** (`FM-AREQ25` in
+   merge conflict) the loop **spawns a Manager session from the journal** (`FM-REQ25` in
    [`Manager-Agent.md`](Manager-Agent.md#spawn-from-journal-execution-manager-journal-discipline-and-stale-resumption);
    operator decision, 2026-11-13, replacing a fork of a long-lived canonical Manager
    session) to inject judgment: continue / steer / continue-while-asking-async /
    answer-a-blocked-question / make-a-product-decision / rewind, governed by the
-   self-adjusting autonomy model (`FM-AREQ30`) and autonomy bias. Because every
+   self-adjusting autonomy model (`FM-REQ30`) and autonomy bias. Because every
    spawn's seed shares the previous spawn's prefix (Workspace Index, Manager Behavior
    Files, and Manager Journal, in a fixed order with new entries appended:
    [`Manager-Agent.md` → The seed](Manager-Agent.md#the-seed-fixed-order-append-only)), each
    `--loop smart` decision sees full workspace context at cached-read cost, reads the
-   referenced specs and logs before deciding (`FM-AREQ26`), and writes back at most
+   referenced specs and logs before deciding (`FM-REQ26`), and writes back at most
    1–2 short Manager Journal entries before exiting. The loop skeleton stays fixed; the
    spawned Manager adds judgment. This corresponds to
    [**Opaque API Mode**](#opaque-api-mode) — the Manager orchestrates by calling

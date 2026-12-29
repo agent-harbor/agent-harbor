@@ -161,11 +161,11 @@ fallback.
 
 ### Requirements
 
-- **FSS-AREQ-WARM1 (inherit, don't copy).** Preparing a branch MUST make the
+- **FSS-REQ-WARM1 (inherit, don't copy).** Preparing a branch MUST make the
   base workspace's build cache available to the branch at **zero copy cost**, by
   CoW inheritance of the backing filesystem — never by copying the target
   directory.
-- **FSS-AREQ-WARM2 (inherited artifacts are actually reused).** The inherited
+- **FSS-REQ-WARM2 (inherited artifacts are actually reused).** The inherited
   cache MUST be _valid_ for the branch, not merely present: the build tool's
   cache keys MUST resolve identically in the branch and on the host. Cargo keys
   its fingerprints on absolute paths (the workspace root, `CARGO_TARGET_DIR`, the
@@ -173,23 +173,23 @@ fallback.
   rebuilt despite the artifacts being present. Meeting this is the purpose of
   **path preservation**: the branch is mounted at the base's canonical path so
   those keys match.
-- **FSS-AREQ-WARM3 (writes are branch-private and reclaimed).** A branch's build
+- **FSS-REQ-WARM3 (writes are branch-private and reclaimed).** A branch's build
   writes — new object files, test binaries, and the incremental graph — MUST
   diverge into that branch's own CoW storage, MUST NOT mutate the base cache or
   any sibling branch's cache, and MUST be reclaimed when the branch is torn down.
   **There is no shared, writable cache directory across branches.** Branches use
-  the _same path_ (FSS-AREQ-WARM2), which can look like one shared directory, but
+  the _same path_ (FSS-REQ-WARM2), which can look like one shared directory, but
   each is a distinct CoW view: the only sharing is read-only inheritance of the
   base's blocks, so concurrent branches never contend and never accumulate in a
   common location.
-- **FSS-AREQ-WARM4 (incremental stays on and effective).** Isolation MUST NOT
+- **FSS-REQ-WARM4 (incremental stays on and effective).** Isolation MUST NOT
   force a cold or non-incremental build. The branch inherits the base's
-  incremental compilation state (via FSS-AREQ-WARM1) and continues from it.
+  incremental compilation state (via FSS-REQ-WARM1) and continues from it.
   (Batch/CI runs may still disable incremental for disk reasons — an independent
   policy set at the invocation layer, e.g. the Justfile test recipes'
   `CARGO_INCREMENTAL=0` default with a per-run opt-out — orthogonal to this
   requirement.)
-- **FSS-AREQ-WARM5 (the session's build environment is PRESERVED from the
+- **FSS-REQ-WARM5 (the session's build environment is PRESERVED from the
   launcher, not re-derived).** The environment inside the branch MUST resolve the
   same build-cache locations and toolchain as a host build — `CARGO_TARGET_DIR`,
   `CARGO_HOME`, `XDG_CACHE_HOME`, and the pinned compiler/toolchain on `PATH`.
@@ -228,18 +228,18 @@ the canonical repo path>` (mirroring `ah_core::workspace::workspace_id`), so a
    caches — is the clone's copy at its usual paths"). A cache in a dataset of
    its own is cloned with the workspace instead
    ([§ The datasets of a workspace](#the-datasets-of-a-workspace)).
-   (FSS-AREQ-WARM1)
+   (FSS-REQ-WARM1)
 2. **Path preservation validates the inheritance.** The branch is mounted at the
    base's canonical path (Linux: mount namespace + bind/mount-over of the clone;
    macOS/Windows: AgentHarborFS path-preserving mount), so `CARGO_TARGET_DIR`
    (keyed on the canonical path) resolves to the same id and every absolute path
    cargo fingerprints is identical to the host's; inherited artifacts validate
-   instead of rebuilding. (FSS-AREQ-WARM2)
+   instead of rebuilding. (FSS-REQ-WARM2)
 3. **Writes diverge into the branch.** CoW semantics send the branch's new blocks
    (fresh artifacts, incremental data) to the branch's own storage; the base and
    siblings are untouched. Teardown destroys the branch's dataset/subvolume/branch
    and reclaims exactly those divergent blocks (the `cleanup_token` path).
-   (FSS-AREQ-WARM3)
+   (FSS-REQ-WARM3)
 4. **Environment preservation, not re-derivation.** The dev shell computes the
    build-cache environment once, keyed on the canonical path, when the launcher
    enters it. The launch carries that environment through to the agent unchanged:
@@ -251,14 +251,14 @@ the canonical repo path>` (mirroring `ah_core::workspace::workspace_id`), so a
    cache, so both `just`-mediated and bare `cargo` builds are warm. `ah`
    deliberately does **not** recompute these paths itself — the dev shell is their
    single source of truth, and preserving them keeps the two in agreement without
-   duplicating the derivation. (FSS-AREQ-WARM4, FSS-AREQ-WARM5)
+   duplicating the derivation. (FSS-REQ-WARM4, FSS-REQ-WARM5)
 
 ### Why Git-worktree isolation cannot be warm
 
 A Git worktree is a separate directory at a **different** absolute path, not a
-CoW view at the canonical path. It therefore fails FSS-AREQ-WARM2 (cargo
+CoW view at the canonical path. It therefore fails FSS-REQ-WARM2 (cargo
 fingerprints differ → full rebuild) and has no CoW inheritance for
-FSS-AREQ-WARM1. Git isolation is the correctness fallback where no CoW provider
+FSS-REQ-WARM1. Git isolation is the correctness fallback where no CoW provider
 or path-preserving mount is available; it is cold by construction, and callers
 that need warmth MUST use a CoW provider with path preservation.
 
@@ -296,7 +296,7 @@ the branch lives:
   its snapshot to a child that needs it
   ([snapshot.md § ah branch](../CLI/snapshot.md#ah-branch), `delete`).
 - **A full copy** (`zfs send | zfs receive`) would end the sharing, but it
-  costs the whole dataset at every create, which FSS-AREQ-WARM1 forbids.
+  costs the whole dataset at every create, which FSS-REQ-WARM1 forbids.
 
 So the lever is what the snapshot covers, not how long it is listed.
 
@@ -324,11 +324,11 @@ written when the workspace gets its own dataset
 dataset and each recorded cache dataset, and the branch's view mounts each
 clone over the path of its source:
 
-- _FSS-AREQ-WARM1:_ every cache is inherited by copy-on-write. The cost is one
+- _FSS-REQ-WARM1:_ every cache is inherited by copy-on-write. The cost is one
   snapshot, one clone and one mount for each dataset, whatever its size.
-- _FSS-AREQ-WARM2:_ every path is the one the host uses, so the cache keys
+- _FSS-REQ-WARM2:_ every path is the one the host uses, so the cache keys
   match. File times are the source's too.
-- _FSS-AREQ-WARM3:_ the branch writes to its own clones only. The record gives
+- _FSS-REQ-WARM3:_ the branch writes to its own clones only. The record gives
   an answer for each tool-cache directory outside the workspace
   (`XDG_CACHE_HOME`, `CARGO_HOME`, `GOPATH` and the others of the
   [default tool-cache overlays](../Sandboxing/Local-Sandboxing-on-Linux.md)):
@@ -341,9 +341,9 @@ clone over the path of its source:
   answer, the live directory is never used.
   Agent Harbor's own directories stay live as
   [snapshot.md § ah branch exec](../CLI/snapshot.md#ah-branch-exec) says.
-- _FSS-AREQ-WARM4:_ incremental state is part of the build output and is cloned
+- _FSS-REQ-WARM4:_ incremental state is part of the build output and is cloned
   with it.
-- _FSS-AREQ-WARM5:_ the cache variables pass through unchanged. `ah` reads
+- _FSS-REQ-WARM5:_ the cache variables pass through unchanged. `ah` reads
   their values to find the caches and never sets others.
 
 Inside a branch, the sources are that branch's own clones, so a stacked branch
@@ -403,15 +403,15 @@ Without the daemon there are no ZFS branches at all, as today.
 ### Why this layout
 
 Each design is judged by what a branch keeps on disk, what it contains, and
-whether FSS-AREQ-WARM1 to FSS-AREQ-WARM5 hold.
+whether FSS-REQ-WARM1 to FSS-REQ-WARM5 hold.
 
-| Design                                           | What a branch pins                                                 | What a branch contains                                                   | Cost of a create                      | Shared caches                                             | Result                                                                                                                                                                                                               |
-| ------------------------------------------------ | ------------------------------------------------------------------ | ------------------------------------------------------------------------ | ------------------------------------- | --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Today: the enclosing dataset**                 | everything in it, often the whole home                             | everything in it                                                         | one clone                             | cloned with every branch                                  | Warm, but pins and contains far more than the branch needs.                                                                                                                                                          |
-| **A. Every cache inside the workspace dataset**  | the workspace and its caches                                       | the workspace and its caches                                             | one clone                             | each workspace needs its own copy of every download       | Rejected: tools write outside the tree by default, so `ah` would have to set their paths (FSS-AREQ-WARM5 forbids it). A retained snapshot of the workspace would pin the caches too.                                 |
-| **B. One dataset for the whole cache directory** | the workspace, and the build output of every workspace on the host | the workspace, and the caches of every program and workspace of the user | two clones                            | cloned with every branch                                  | Rejected: build output is what changes most, so a branch would go on pinning and containing files of other workspaces.                                                                                               |
-| **C. A dataset for each cache** (chosen)         | the workspace, its own output, and the shared caches it uses       | the same, and nothing else                                               | one clone for each dataset, a handful | cloned with every branch that uses them; mostly downloads | Meets FSS-AREQ-WARM1 to FSS-AREQ-WARM5 with the paths as they are.                                                                                                                                                   |
-| **D. Copy the cache into the branch**            | the workspace                                                      | the workspace and the copied caches                                      | grows with the number of files        | copied                                                    | Rejected by FSS-AREQ-WARM1. Even when the copy shares blocks, it creates every file: [one published case](https://helix.ml/blog/zfs-clones-for-agent-infrastructure) took almost six minutes for 1.29 million files. |
+| Design                                           | What a branch pins                                                 | What a branch contains                                                   | Cost of a create                      | Shared caches                                             | Result                                                                                                                                                                                                              |
+| ------------------------------------------------ | ------------------------------------------------------------------ | ------------------------------------------------------------------------ | ------------------------------------- | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Today: the enclosing dataset**                 | everything in it, often the whole home                             | everything in it                                                         | one clone                             | cloned with every branch                                  | Warm, but pins and contains far more than the branch needs.                                                                                                                                                         |
+| **A. Every cache inside the workspace dataset**  | the workspace and its caches                                       | the workspace and its caches                                             | one clone                             | each workspace needs its own copy of every download       | Rejected: tools write outside the tree by default, so `ah` would have to set their paths (FSS-REQ-WARM5 forbids it). A retained snapshot of the workspace would pin the caches too.                                 |
+| **B. One dataset for the whole cache directory** | the workspace, and the build output of every workspace on the host | the workspace, and the caches of every program and workspace of the user | two clones                            | cloned with every branch                                  | Rejected: build output is what changes most, so a branch would go on pinning and containing files of other workspaces.                                                                                              |
+| **C. A dataset for each cache** (chosen)         | the workspace, its own output, and the shared caches it uses       | the same, and nothing else                                               | one clone for each dataset, a handful | cloned with every branch that uses them; mostly downloads | Meets FSS-REQ-WARM1 to FSS-REQ-WARM5 with the paths as they are.                                                                                                                                                    |
+| **D. Copy the cache into the branch**            | the workspace                                                      | the workspace and the copied caches                                      | grows with the number of files        | copied                                                    | Rejected by FSS-REQ-WARM1. Even when the copy shares blocks, it creates every file: [one published case](https://helix.ml/blog/zfs-clones-for-agent-infrastructure) took almost six minutes for 1.29 million files. |
 
 In all of them, paths are preserved by the branch's view, and the branch's
 owner deletes what the branch made.
@@ -422,13 +422,13 @@ Other tools take the same course where they have the same problem:
   a build tool on ZFS, keeps each named cache in a dataset of its own and gives
   every build a clone of its latest snapshot. It then makes the clone the new
   cache when no other build was faster. That last step is left out here,
-  because FSS-AREQ-WARM3 forbids a branch to change the base's cache.
+  because FSS-REQ-WARM3 forbids a branch to change the base's cache.
 - [LXD](https://canonical.com/lxd/docs/latest/reference/storage_zfs_internals/)
   cannot destroy a deleted image that instances were cloned from. It renames
   the dataset and removes it with its last instance: the origin stays there too.
 - [BuildKit](https://github.com/moby/buildkit/blob/1e14e513236d79803c79478a8720635967a34be4/frontend/dockerfile/docs/syntax.md)
   offers one cache to all writers, a lock, or a private cache for each writer.
-  The first is what FSS-AREQ-WARM3 rules out, and a lock would make branches
+  The first is what FSS-REQ-WARM3 rules out, and a lock would make branches
   wait for each other.
 
 ### A workspace or cache still in a larger dataset
@@ -439,16 +439,16 @@ A repository that is a plain directory of the home dataset has none of the
 datasets above until the user runs the command below. `auto` can do one of three
 things:
 
-| `auto`                                         | What a branch contains and pins                                                                                | Builds in the branch                                                                                                                                                                                       |
-| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **goes on as today**, and names the dataset    | the whole enclosing dataset                                                                                    | Warm: the caches in that dataset are inherited with it.                                                                                                                                                    |
-| **takes another provider**: Git worktree       | the files of the last commit, without uncommitted changes; pins nothing                                        | Cold in every branch: the path differs, so everything is rebuilt ([why](#why-git-worktree-isolation-cannot-be-warm)). A cache outside the repository is the host's live one, which FSS-AREQ-WARM3 forbids. |
-| **takes another provider**: AgentHarborFS      | the workspace, read through to the live directory, so later changes on the host can show through; pins nothing | Warm only for output inside the workspace. A cache outside it is the host's live one, which FSS-AREQ-WARM3 forbids, or starts cold. On Linux `auto` takes it only where its mount exists already.          |
-| **stops with an error** that names the dataset | no branch is made                                                                                              | None are cold. The user first gives the directory its own dataset, or names `--fs-snapshots zfs` to go on as today.                                                                                        |
+| `auto`                                         | What a branch contains and pins                                                                                | Builds in the branch                                                                                                                                                                                      |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **goes on as today**, and names the dataset    | the whole enclosing dataset                                                                                    | Warm: the caches in that dataset are inherited with it.                                                                                                                                                   |
+| **takes another provider**: Git worktree       | the files of the last commit, without uncommitted changes; pins nothing                                        | Cold in every branch: the path differs, so everything is rebuilt ([why](#why-git-worktree-isolation-cannot-be-warm)). A cache outside the repository is the host's live one, which FSS-REQ-WARM3 forbids. |
+| **takes another provider**: AgentHarborFS      | the workspace, read through to the live directory, so later changes on the host can show through; pins nothing | Warm only for output inside the workspace. A cache outside it is the host's live one, which FSS-REQ-WARM3 forbids, or starts cold. On Linux `auto` takes it only where its mount exists already.          |
+| **stops with an error** that names the dataset | no branch is made                                                                                              | None are cold. The user first gives the directory its own dataset, or names `--fs-snapshots zfs` to go on as today.                                                                                       |
 
 The same question arises for a single cache when the workspace has its own
 dataset already. There, going on as today means that the branch uses the host's
-live cache: warm, but against FSS-AREQ-WARM3. The other choices are to clone the
+live cache: warm, but against FSS-REQ-WARM3. The other choices are to clone the
 dataset the cache lies in, which pins and contains all of it, to start that
 cache empty, or to stop with an error.
 

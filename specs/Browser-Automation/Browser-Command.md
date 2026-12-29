@@ -18,7 +18,7 @@ The command serves three audiences:
 - [`ah ask`](Codex.md) and the other per-service automations described in this folder (`Codex.md`, future `ChatGPT.md`, `Claude.md`, `Gemini.md`, `Grok.md`) are **production integrations**. They expose narrow, hard-coded behaviors ("submit a research brief", "submit a Codex task") and they own their own DOM selectors. `ah browser` is the **general-purpose** surface those integrations could be prototyped against; it does not replace them.
 - [`ah desktop`](../Computer-Use/Computer-Use.md#cli-interface) drives native GUIs. The two commands share script-execution conventions (file or stdin, JSON output, artifact manifest) but address disjoint targets. They can be combined in a single agent workflow.
 
-### Authoritative requirements (BRW-AREQ1–BRW-AREQ3)
+### Requirements (BRW-REQ1–BRW-REQ3)
 
 Stated by the operator on 2026-11-12. The motivating case: an agent that
 acquires compute for an organization watches dealer web shops, classifieds and
@@ -28,7 +28,7 @@ belongs to the organization. None of this has been tried against real sites:
 every test of `ah browser` so far runs against fixtures or stubbed challenge
 pages ([Codex-Testing.md](Codex-Testing.md)).
 
-#### BRW-AREQ1: `ah browser` is validated against real commercial sites `[status:approved]`
+#### BRW-REQ1: `ah browser` is validated against real commercial sites `[status:approved]`
 
 A real-site suite runs `ah browser` with a persistent profile and human pacing
 against named live sites of each class the use case needs (dealer web shops,
@@ -39,10 +39,10 @@ challenge or was blocked. A site that starts blocking is reported, not retried
 harder.
 
 The sites the suite covers and their read-only flows come from the installed
-site packs' health checks ([Extensions.md → Site packs](../Extensions.md#site-packs-site-areq1site-areq6)),
+site packs' health checks ([Extensions.md → Site packs](../Extensions.md#site-packs-site-req1site-req6)),
 plus any sites in the user's own suite configuration.
 
-#### BRW-AREQ2: A challenge hands the page to the person, and the handoff is measured `[status:approved]`
+#### BRW-REQ2: A challenge hands the page to the person, and the handoff is measured `[status:approved]`
 
 When a site shows a captcha, a login wall or a bot check, the agent stops and
 raises an inbox request that opens the live page for the person through remote
@@ -52,7 +52,7 @@ records, per site and per handoff, the time from the challenge to the person
 taking over, the person's minutes on it, and whether the flow then completed,
 so the cost of a browser path in the person's time is known.
 
-#### BRW-AREQ3: Look like one consistent person; captchas go to a granted solver or to the person; each site has a mode `[status:approved]`
+#### BRW-REQ3: Look like one consistent person; captchas go to a granted solver or to the person; each site has a mode `[status:approved]`
 
 Decided by the operator on 2026-11-12, amended on 2026-11-18 by Zahary
 Karadjov to state the browser policy he decided on 2026-11-16: our browsers
@@ -68,10 +68,10 @@ site that still tells our browser apart from a regular end-user browser is
 a defect to fix, not an accepted limitation. A captcha is
 solved by a **captcha-solver provider** only when the session holds the
 captcha capability
-([Interactive-Login-Requests.md APR-AREQ4](../Interactive-Login-Requests.md#apr-areq4-the-operator-grants-a-session-capabilities-within-limits-at-two-layers-statusapproved)):
+([Interactive-Login-Requests.md APR-REQ4](../Interactive-Login-Requests.md#apr-req4-the-operator-grants-a-session-capabilities-within-limits-at-two-layers-statusapproved)):
 providers are pluggable, each with a monthly spend cap, and every use is
 audited; none is configured by default. Otherwise the person solves it
-(BRW-AREQ2). Each site has a mode the operator sets in the profile's
+(BRW-REQ2). Each site has a mode the operator sets in the profile's
 configuration: `agent` (full use within the session's capabilities),
 `read-only`, or `operator-only` (agents only read alert mail about it). A site
 whose terms forbid agents should be set `operator-only`.
@@ -84,12 +84,12 @@ whose terms forbid agents should be set `operator-only`.
 - No OCR or screenshot diffing. Screenshots are produced verbatim.
 - No cross-executor dispatch. v1 runs on the local machine only; `--executor`/`--os` flags are reserved for future expansion to keep the surface aligned with `ah desktop`.
 - No headless browsing. A browser that a site can see is always a full,
-  headed browser engine (its window may be minimised or offscreen); BRW-AREQ3
+  headed browser engine (its window may be minimised or offscreen); BRW-REQ3
   requires it to be indistinguishable from a regular end-user browser.
 
 ### Why Electron, not standalone Playwright
 
-This is the same constraint that governs the rest of this spec folder — see [README › Why Electron](README.md#why-electron-not-standalone-playwrightchromium). Standalone Playwright/Chromium is reliably detected and blocked by Cloudflare Turnstile and the bot-detection used by Claude, ChatGPT, Gemini, and Grok. Electron embeds a stock Chromium engine, presents as a regular desktop application, and does not trip `navigator.webdriver` heuristics. Where a site can still detect the Electron host or the Playwright driver, BRW-AREQ3 makes that a defect: the host must hide it. `ah browser` therefore runs Playwright **inside** an Electron host process spawned by the CLI, not as a standalone Playwright client.
+This is the same constraint that governs the rest of this spec folder — see [README › Why Electron](README.md#why-electron-not-standalone-playwrightchromium). Standalone Playwright/Chromium is reliably detected and blocked by Cloudflare Turnstile and the bot-detection used by Claude, ChatGPT, Gemini, and Grok. Electron embeds a stock Chromium engine, presents as a regular desktop application, and does not trip `navigator.webdriver` heuristics. Where a site can still detect the Electron host or the Playwright driver, BRW-REQ3 makes that a defect: the host must hide it. `ah browser` therefore runs Playwright **inside** an Electron host process spawned by the CLI, not as a standalone Playwright client.
 
 Concretely, the CLI spawns the same Electron binary that powers `ah ask`. The Electron host registers a small set of JSON-RPC methods (extending the existing `automation-rpc.ts` surface) that:
 
@@ -503,7 +503,7 @@ enough for a person.
 
 ### Handing the page to a person
 
-How BRW-AREQ2 is met. When a script calls `ah.requestHumanAttention(opts)`:
+How BRW-REQ2 is met. When a script calls `ah.requestHumanAttention(opts)`:
 
 1. The Electron host starts the page's **remote view**: a control page on a
    loopback port, behind a random 256-bit token, that streams the page through
@@ -798,7 +798,7 @@ name="ah-view-ticket">`, sixty seconds, one socket, that notification
   audited (`ah_audit` event `person_answer_refused`), and the request stays
   open. On a multi-tenant deployment, opening the view and answering the
   handoff both need the person credential of
-  [APR-AREQ6](../Interactive-Login-Requests.md) (☐ planned): a WebAuthn
+  [APR-REQ6](../Interactive-Login-Requests.md) (☐ planned): a WebAuthn
   assertion with user verification, bound to the handoff's request id, the
   organization, the answering person, the view's generation, the
   handoff's expiry and, for an answer, the answer itself. Without it both are refused. Each assertion is used once. Until a
@@ -914,7 +914,7 @@ above; a deployment reached under another name lists it in
 
 ### Solving a captcha
 
-How the captcha half of BRW-AREQ3 is met. A script calls
+How the captcha half of BRW-REQ3 is met. A script calls
 `ah.solveCaptcha(opts)` where it would call `ah.requestHumanAttention` with
 kind `captcha`. The Electron host sends the `ah browser` that runs the
 browser a `solveCaptcha` host request (the stdio link the handoff uses; the
@@ -941,7 +941,7 @@ in this order, and the first check that fails sends the page to the person
 4. **The captcha capability** (`no_capability`, `cancel_window`). The
    session's own `solve_captcha` grant in force (a workspace default the
    session has not been given yet becomes one first, as for any granted step)
-   ([Interactive-Login-Requests.md APR-AREQ4](../Interactive-Login-Requests.md#apr-areq4-the-operator-grants-a-session-capabilities-within-limits-at-two-layers-statusapproved)),
+   ([Interactive-Login-Requests.md APR-REQ4](../Interactive-Login-Requests.md#apr-req4-the-operator-grants-a-session-capabilities-within-limits-at-two-layers-statusapproved)),
    whose `sites` limit, if any, names the page's host, read from the daemon's
    database (`ah_rest_server::handlers::session_capabilities::reserve_captcha_cover`).
    The attempt is recorded as a use of the grant, with an entry in its audit
@@ -1132,7 +1132,7 @@ an overcharge (above). The code is
 
 ### The real-site suite
 
-`ah browser real-sites` is the live suite of BRW-AREQ1: it runs a read-only
+`ah browser real-sites` is the live suite of BRW-REQ1: it runs a read-only
 flow against each site of a list the operator writes, and reports per site
 whether the flow passed, met a challenge or was blocked. The list is the
 operator's, never the repository's; the suite is opt-in and **never runs in
@@ -1447,12 +1447,12 @@ report is still written). The code is
 
 #### Site packs' health checks
 
-The second half of BRW-AREQ1's site list: every run checks the health check
+The second half of BRW-REQ1's site list: every run checks the health check
 of each site pack of the installed Extensions and of the bundled Extensions a
 person enabled ([Extensions.md § Bundled packs (SP4)](../Extensions.md#bundled-packs-sp4);
 a test points a bundled pack's check at its loopback fixtures with the
 test-only `AH_TEST_SITE_PACK_REDIRECT`, which a run outside the test harness
-refuses) (SITE-AREQ5; the rules, the
+refuses) (SITE-REQ5; the rules, the
 owners and what a broken version raises are in
 [Extensions.md § Health checks (SP3)](../Extensions.md#health-checks-sp3);
 the code is `crates/ah-cli/src/browser_site_pack_health.rs`). `--pack
@@ -1700,7 +1700,7 @@ The Electron host enforces a per-invocation maximum:
 
 The profile's `siteModes` block
 ([Agent-Browser-Profiles § Site modes](../Agent-Browsers/Agent-Browser-Profiles.md#site-modes)
-defines the format and the matching rules) gives each site a mode, BRW-AREQ3:
+defines the format and the matching rules) gives each site a mode, BRW-REQ3:
 `agent`, `read-only` or `operator-only`. The modes bind every agent-driven use
 of the profile, `ah browser` and every other command that drives the
 profile's pages; they do not restrict the person's own use of the profile
@@ -1847,8 +1847,8 @@ profile's pages; they do not restrict the person's own use of the profile
 ### Site packs
 
 How `ah browser` runs a site pack's scripts
-([Extensions.md § Site packs](../Extensions.md#site-packs-site-areq1site-areq6),
-SITE-AREQ3). The format, the trust gate (signed or approved by a person for
+([Extensions.md § Site packs](../Extensions.md#site-packs-site-req1site-req6),
+SITE-REQ3). The format, the trust gate (signed or approved by a person for
 that exact version) and the approval request are specified there; this
 section is the browser's half.
 

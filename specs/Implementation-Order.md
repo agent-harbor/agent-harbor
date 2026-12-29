@@ -69,7 +69,7 @@ track) and converge at the counting step. (Execution of this campaign is nonethe
 
 ### Phase 4 — Make the decisions trustworthy / autonomous
 
-11. `AR M0` — Capture Authoritative Requirements & Provenance (Manager reads developer files)
+11. `AR M0` — Capture Requirements & Provenance (Manager reads developer files)
 12. `MDM M2` — Autonomy Bias & Time-Curve
 13. `MDM M3` — Research-Backed Recommendations
 

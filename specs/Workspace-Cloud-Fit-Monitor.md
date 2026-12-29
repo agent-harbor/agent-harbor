@@ -12,13 +12,13 @@ last_updated: 2026-12-16
 > capabilities are implemented (CFM-M1 to CFM-M4, 2026-12-16); passive
 > producers (CFM-M5), the TUI PTY and WebUI end-to-end tests (CFM-M6) and the
 > `ah cloud fit` gate's use of the same records (CFM-M7) are planned. The
-> develop-set overlap view (CFM-AREQ4, CFM-M8) is implemented.
-> CFM-AREQ1 to CFM-AREQ3 restate the operator's
-> decisions of 2026-12-15 (relayed by agy-cloud-mgr); CFM-AREQ4 restates the
+> develop-set overlap view (CFM-REQ4, CFM-M8) is implemented.
+> CFM-REQ1 to CFM-REQ3 restate the operator's
+> decisions of 2026-12-15 (relayed by agy-cloud-mgr); CFM-REQ4 restates the
 > operator's decision of 2026-12-16 (relayed by agy-cloud-mgr). The two Plugin
 > Framework capabilities this plugin needs are approved by the operator on
-> 2026-12-16 ([Plugin-Framework.md](Plugin-Framework.md) PF-AREQ6 and
-> PF-AREQ7). **Milestones:**
+> 2026-12-16 ([Plugin-Framework.md](Plugin-Framework.md) PF-REQ6 and
+> PF-REQ7). **Milestones:**
 > [2026-12-15-Workspace-Cloud-Fit-Panel](../milestones/2026-12-15-Workspace-Cloud-Fit-Panel.milestones.org).
 
 ## Summary
@@ -38,15 +38,15 @@ CLI. After that, the tools developers already run keep them current. The
 panel asks for a new measurement only for a repository that has none, or
 whose measurement went stale.
 
-## Authoritative requirements
+## Requirements
 
 Operator decisions of 2026-12-15, 23:44 to 23:53 EET, relayed by
 agy-cloud-mgr (ledger row R75 in
 [2026-11-05-Operator-Requests-Ledger](../milestones/2026-11-05-Operator-Requests-Ledger.milestones.org)).
 
-<a id="cfm-areq1"></a>
+<a id="cfm-req1"></a>
 
-### CFM-AREQ1: Every repository's last measured cost, on one page
+### CFM-REQ1: Every repository's last measured cost, on one page
 
 The operator, verbatim: "design a page that lists all repos in the workspace
 and reports last measurement of bundle sizes and memory requirements for
@@ -60,9 +60,9 @@ configured but never measured, the Analytics screen shows four rows. Three
 carry their figures and a verdict per cloud tier. The fourth reads
 `unmeasured`.
 
-<a id="cfm-areq2"></a>
+<a id="cfm-req2"></a>
 
-### CFM-AREQ2: Built as an Analytics plugin, as the promotion monitor is
+### CFM-REQ2: Built as an Analytics plugin, as the promotion monitor is
 
 The operator, verbatim: "I think the promotion monitor is a close fit. Is it
 currently defined as an Analytics screen?" and "Yeah, that's the model. It's
@@ -74,13 +74,13 @@ WebUI and the TUI, and `inboxItems`, as
 does. _Why:_ a per-repository question answered the way the operator already
 reads the promotion monitor needs no new surface. _Observed:_ with the plugin
 installed and enabled, its table spans the Analytics grid row
-([PF-AREQ1](Plugin-Framework.md#pf-areq1)), and the TUI Analytics band shows
+([PF-REQ1](Plugin-Framework.md#pf-req1)), and the TUI Analytics band shows
 its frame in the box the TUI reports
-([PF-AREQ3](Plugin-Framework.md#pf-areq3)).
+([PF-REQ3](Plugin-Framework.md#pf-req3)).
 
-<a id="cfm-areq3"></a>
+<a id="cfm-req3"></a>
 
-### CFM-AREQ3: Measured once on purpose, then kept current by normal use
+### CFM-REQ3: Measured once on purpose, then kept current by normal use
 
 The operator, verbatim: "I think the principle here is that the initial
 measurement is manually triggered by the user or by CLI tooling related to the
@@ -106,9 +106,9 @@ the panel does not ask for it. A repository whose measured commit is more
 commits behind its branch tip than the configured limit turns `stale`, and the
 panel then shows the CLI command that measures it again.
 
-<a id="cfm-areq4"></a>
+<a id="cfm-req4"></a>
 
-### CFM-AREQ4: What adding siblings to the develop set costs, from the expanded row
+### CFM-REQ4: What adding siblings to the develop set costs, from the expanded row
 
 Operator decision of 2026-12-16, relayed by agy-cloud-mgr (question
 q-20261216T115144-b8fba2, ledger row R80). The operator, verbatim: "I think
@@ -163,7 +163,7 @@ second one is checked.
 
 ### Data flow
 
-Serves: CFM-AREQ1, CFM-AREQ3.
+Serves: CFM-REQ1, CFM-REQ3.
 
 ```
 manual:  ah-cloud-fit record|measure|import-baseline ─┐
@@ -179,17 +179,17 @@ passive: ah-cloud-fit harvest-runquota (RunQuota)  ───┘                 
 
 The plugin is the only writer of its time series. Every producer writes
 records into the plugin's **spool**, the `incoming/` directory of its private
-storage directory ([PF-AREQ7](Plugin-Framework.md#pf-areq7)). The worker
+storage directory ([PF-REQ7](Plugin-Framework.md#pf-req7)). The worker
 picks up each spool file within seconds, through a directory watch and at
 every refresh. It validates the records, appends them to its time series
-([PF-AREQ6](Plugin-Framework.md#pf-areq6)), and moves the file to
+([PF-REQ6](Plugin-Framework.md#pf-req6)), and moves the file to
 `processed/`. A file with rejected lines is kept in `rejected/`, together
 with its reasons. A plugin host restart loses nothing: the series and the
 spool persist on disk.
 
 ### Record format
 
-Serves: CFM-AREQ1, CFM-AREQ3, CFM-AREQ4.
+Serves: CFM-REQ1, CFM-REQ3, CFM-REQ4.
 
 A spool file holds JSON Lines, one object per line, in one of four formats.
 The format is recognised per line, or per file for the baseline and closures
@@ -298,7 +298,7 @@ documents:
 
 ### Store
 
-Serves: CFM-AREQ3.
+Serves: CFM-REQ3.
 
 The plugin keeps one series per figure, `cfm.<group>.<figure>`, plus
 `cfm.measurement`, which holds each record's metadata (status, bottlenecks,
@@ -315,7 +315,7 @@ provenance, and the expanded row shows them.
 
 ### Freshness
 
-Serves: CFM-AREQ3.
+Serves: CFM-REQ3.
 
 A repository is `unmeasured` when it has no figure. Otherwise its freshness
 is judged on its **oldest contributing record**, the record of its oldest
@@ -344,7 +344,7 @@ show the command that measures them ([CLI](#cli)), and are counted in one
 
 ### Fit verdicts
 
-Serves: CFM-AREQ1.
+Serves: CFM-REQ1.
 
 For each tier, the disk need and the memory need are compared with the tier's
 disk and RAM. Swap is not counted.
@@ -380,7 +380,7 @@ private (2, 8, 14), Antigravity Ultra (2, 8 + 8 swap, 85), Claude Code Web
 
 ### Regressions
 
-Serves: CFM-AREQ1, CFM-AREQ3.
+Serves: CFM-REQ1, CFM-REQ3.
 
 When a figure's newest point exceeds the newest point measured at an earlier
 commit by at least `regression-threshold` percent (default 10), the row marks
@@ -390,7 +390,7 @@ series, so the panel doubles as its scoreboard.
 
 ### Panel
 
-Serves: CFM-AREQ1, CFM-AREQ2.
+Serves: CFM-REQ1, CFM-REQ2.
 
 The manifest declares the panel `cloud-fit` ("Cloud fit"), with `span: "row"`
 and `minSize` 40 × 3, and the inbox contribution `cloud-fit-needs`. Its
@@ -503,7 +503,7 @@ renderers, state reducer and styles follow the promotion monitor's
 
 ### Develop set and dependency overlap
 
-Serves: CFM-AREQ4.
+Serves: CFM-REQ4.
 
 The expanded row of a repository with a recorded closure holds a
 **Develop set & dependency overlap** section. Without a closure, the section
@@ -566,7 +566,7 @@ says how to record one (`ah-cloud-fit closure`, [CLI](#cli)).
 
 ### Inbox items
 
-Serves: CFM-AREQ1, CFM-AREQ3.
+Serves: CFM-REQ1, CFM-REQ3.
 
 | Kind                          | Id                       | When                                                                                                         | Urgency |
 | ----------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------ | ------- |
@@ -580,7 +580,7 @@ the promotion monitor (`inboxChanges`). With no `target-tiers`, no
 
 ### Options
 
-Serves: CFM-AREQ1, CFM-AREQ3.
+Serves: CFM-REQ1, CFM-REQ3.
 
 | Key                    | Type                                                                            | Default         | Meaning                                                                                                        |
 | ---------------------- | ------------------------------------------------------------------------------- | --------------- | -------------------------------------------------------------------------------------------------------------- |
@@ -598,7 +598,7 @@ The plugin holds no secret and no network grant.
 
 ### CLI
 
-Serves: CFM-AREQ3.
+Serves: CFM-REQ3.
 
 `ah-cloud-fit` is the extension's CLI. Until the extension's packaging puts it
 on `PATH`, it runs as `node js-libs/plugin-host/plugins/cloud-fit-monitor/cli.mjs`.
@@ -663,7 +663,7 @@ ah-cloud-fit closure  --checkout <dir> [--dep <sibling>]… [--installable <ref>
 
 ### Passive updates
 
-Serves: CFM-AREQ3.
+Serves: CFM-REQ3.
 
 Any tool that already runs can drop custom-metrics lines into the spool, or
 leave a `.ah/metrics/cloud-fit*.jsonl` file that a CI step passes to
@@ -680,7 +680,7 @@ CFM-M5:
 ### Relationship to `ah cloud fit`
 
 The `ah cloud` fit gate ([Cloud-Environments](Cloud-Environments.md)
-CENV-AREQ5, proposed) and this panel answer the same question. This spec
+CENV-REQ5, proposed) and this panel answer the same question. This spec
 defines one record format and one verdict rule (`fit.mjs`), so that the gate
 can read the same records and reuse that rule. The gate's tier table and its
 10 % headroom match the `tiers` and `headroom` defaults here.

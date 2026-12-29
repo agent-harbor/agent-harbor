@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! FM23 step 3a: `ah inbox answer` and `ah inbox approve` (FM-AREQ54; operator
+//! FM23 step 3a: `ah inbox answer` and `ah inbox approve` (FM-REQ54; operator
 //! decisions of 2026-11-26, "decided 2026-11-26 by operator, relayed by
 //! fm-mgr": B32 approves `answer` and `approve`, B33 drops `route`).
 //!
@@ -175,6 +175,7 @@ fn item(id: &str, kind: InboxItemKind, session: &str, request_id: Option<&str>) 
         blocking_live: false,
         question_payload: None,
         rotation: None,
+        tags: Vec::new(),
     }
 }
 

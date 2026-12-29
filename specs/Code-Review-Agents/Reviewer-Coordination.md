@@ -18,7 +18,7 @@ stage. The flag is in
 
 `[status:proposed]` until the developer gives final approval.
 
-### RVB-AREQ11: Reviewers keep the fix-first loop, in isolated writable workspaces
+### RVB-REQ11: Reviewers keep the fix-first loop, in isolated writable workspaces
 
 **Non-negotiable constraint**, stated by the operator. Every reviewer keeps
 discovery, confirmation and fixing in one session. It has write access to a
@@ -30,7 +30,7 @@ cheap isolated branches are what make that affordable. Observed: under every
 coordination model, each reviewer session runs in its own provisioned
 workspace, and its confirmed findings carry fix commits as they do today.
 
-### RVB-AREQ12: Concurrent reviewers do not spend effort chasing an issue another reviewer already has
+### RVB-REQ12: Concurrent reviewers do not spend effort chasing an issue another reviewer already has
 
 When several reviewers run concurrently on one subject, a reviewer learns, early
 enough to change course, that a peer is already confirming or fixing the issue
@@ -43,9 +43,9 @@ and less duplicated effort than an uncoordinated run
 ([§ Measuring duplicated effort](#measuring-duplicated-effort)). Its count of
 distinct valid defect clusters is not lower, within the paired interval.
 
-### RVB-AREQ13: Two coordination models, selectable per run and measured against each other
+### RVB-REQ13: Two coordination models, selectable per run and measured against each other
 
-AH offers two ways to achieve RVB-AREQ12, selectable per review run, with
+AH offers two ways to achieve RVB-REQ12, selectable per review run, with
 uncoordinated review kept as the baseline. Offering exactly these two models is
 a **non-negotiable constraint** stated by the operator. Which one becomes the
 default is left to the measurement:
@@ -67,14 +67,14 @@ intervals.
 
 ## Coordination per run and per stage
 
-Serves: RVB-AREQ11, RVB-AREQ12, RVB-AREQ13.
+Serves: RVB-REQ11, RVB-REQ12, RVB-REQ13.
 
 A run's coordination is `none`, `transparent` or `hidden`. The default is
 `none`, which is today's behaviour. The run-level setting is the shorthand for
 every stage's `coordination` field ([Review plans](Review-Plans.md#stages)),
 and overrides the plan's stages when both are set. The resolved value per
 stage is recorded in the run manifest. Every model keeps the fix-first loop
-and per-reviewer copy-on-write workspaces unchanged (RVB-AREQ11). Coordination
+and per-reviewer copy-on-write workspaces unchanged (RVB-REQ11). Coordination
 changes only what a reviewer learns about its peers, and when.
 
 **Coordination across contestants is recorded.** Coordination across models
@@ -85,7 +85,7 @@ coordination recorded, so per-model figures can be split by it.
 
 ## Transparent coordination: a run-scoped claim ledger
 
-Serves: RVB-AREQ12, RVB-AREQ13.
+Serves: RVB-REQ12, RVB-REQ13.
 
 The reviewer prompt gains a fragment
 (`ah-lib/review-agents/fragments/Concurrent-Reviewers.md`, overridable like
@@ -125,7 +125,7 @@ every fragment). It states that peers run in parallel, and the protocol below.
 
 ## Hidden coordination: a review supervisor watching condensed sessions
 
-Serves: RVB-AREQ12, RVB-AREQ13.
+Serves: RVB-REQ12, RVB-REQ13.
 
 Reviewers' prompts say nothing about peers. They state only that a manager may
 redirect them, as any delegated session may be redirected.
@@ -156,7 +156,7 @@ redirect them, as any delegated session may be redirected.
 
 ## Known bias risks, and how each is detected
 
-Serves: RVB-AREQ12, RVB-AREQ13.
+Serves: RVB-REQ12, RVB-REQ13.
 
 The operator's working hypothesis, recorded here to be tested: **transparent
 coordination spends fewer tokens, but may bias the review in unintended ways.**
@@ -181,7 +181,7 @@ at the same place is explicitly allowed.
 
 ## Measuring duplicated effort
 
-Serves: RVB-AREQ12, RVB-AREQ13.
+Serves: RVB-REQ12, RVB-REQ13.
 
 Defect clusters ([Scoring § Clustering](../Review-Bench/Scoring.md#clustering-unique-and-shared-findings))
 give the counts:

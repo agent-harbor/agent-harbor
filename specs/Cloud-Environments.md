@@ -30,14 +30,14 @@ This spec defines one model for all five: an **environment** is declared once in
 workspace and rendered into each service's own configuration; its software comes from a
 **Reprobuild workspace bundle**; a **task** is launched, followed and landed through one surface
 whatever service runs it. Claude Code is the service that exists today
-([Claude-Code-Web.md](3rd-Party-Agents/Claude-Code-Web.md), CLD-AREQ1 to CLD-AREQ23); this spec
+([Claude-Code-Web.md](3rd-Party-Agents/Claude-Code-Web.md), CLD-REQ1 to CLD-REQ23); this spec
 generalizes what CLD built instead of building four more silos beside it. Private artifacts in
-setup are [Cloud-Private-Artifact-Fetch.md](Cloud-Private-Artifact-Fetch.md) (CPAF-AREQ1 to
-CPAF-AREQ3); this spec uses it and does not restate it.
+setup are [Cloud-Private-Artifact-Fetch.md](Cloud-Private-Artifact-Fetch.md) (CPAF-REQ1 to
+CPAF-REQ3); this spec uses it and does not restate it.
 
-## Authoritative Requirements
+## Requirements
 
-### CENV-AREQ1: Environments are configured on every service from one declaration `[status:approved]`
+### CENV-REQ1: Environments are configured on every service from one declaration `[status:approved]`
 
 _Source: operator, 2026-12-15 (R74):_ "Agent Harbor needs to gain the ability to configure
 environments, launch and monitor cloud tasks as specified in its specs."
@@ -54,7 +54,7 @@ which reports the declared setting from inside the VM; after one declared value 
 applied again, a new task reports the new value and every other value unchanged; `ah cloud env
 status` reports no drift for either.
 
-### CENV-AREQ2: The environment's software comes from a Reprobuild bundle `[status:approved]`
+### CENV-REQ2: The environment's software comes from a Reprobuild bundle `[status:approved]`
 
 _Source: operator, 2026-12-15 (R74):_ "Our intended model of setting up cloud environmens is
 through the developed bundle mechanism of reprobuild." A **non-negotiable constraint**: the
@@ -71,28 +71,28 @@ _Why:_ the bundle is the measured route that fits a setup step's few minutes (re
 _Observed by:_ on each service, a fresh task in the environment runs a command from the
 selection's primary dev shell and a `repro build` of a selected project that runs no producer.
 
-### CENV-AREQ3: One surface launches, follows and lands a task on any service `[status:approved]`
+### CENV-REQ3: One surface launches, follows and lands a task on any service `[status:approved]`
 
 _Source: operator, 2026-12-15 (R74)._
 
 One launcher starts a task on any service in a configured environment, records it in one
-registry (CLD-AREQ1's, extended with the service), and one lander brings its result to the
-repository's landing branch under the repository's rules (CLD-AREQ9's, extended to pull requests
-and patches). Each service's sessions are also ACP agents (CLD-AREQ20).
+registry (CLD-REQ1's, extended with the service), and one lander brings its result to the
+repository's landing branch under the repository's rules (CLD-REQ9's, extended to pull requests
+and patches). Each service's sessions are also ACP agents (CLD-REQ20).
 
-_Why:_ an operator managing hundreds of sessions (CLD-AREQ21) cannot use a different tool per
+_Why:_ an operator managing hundreds of sessions (CLD-REQ21) cannot use a different tool per
 service.
 
 _Observed by:_ the same `ah cloud launch` invocation, differing only in `--service`, starts a task
 in the canary repository on each service; `ah cloud list --json` lists all of them; `ah cloud
 land` lands each one's result.
 
-### CENV-AREQ4: One state model and one attention list across services `[status:approved]`
+### CENV-REQ4: One state model and one attention list across services `[status:approved]`
 
-_Source: operator, 2026-12-15 (R74), "monitor cloud tasks"; extends CLD-AREQ2, CLD-AREQ4 and
-CLD-AREQ21 to every service._
+_Source: operator, 2026-12-15 (R74), "monitor cloud tasks"; extends CLD-REQ2, CLD-REQ4 and
+CLD-REQ21 to every service._
 
-Every service's task is mapped onto CLD-AREQ2's fixed states, from what the service reports, and
+Every service's task is mapped onto CLD-REQ2's fixed states, from what the service reports, and
 unresolved work from every service appears in `ah cloud attention`. A state a service cannot
 report is shown as unknown, never guessed.
 
@@ -101,7 +101,7 @@ _Why:_ level-triggered attention works only if no service's sessions are invisib
 _Observed by:_ a fixture of each service's status answers maps to the expected states; a task
 waiting for input on any service is listed by `ah cloud attention --json` until answered.
 
-### CENV-AREQ5: A launch is refused where the selection does not fit `[status:approved]`
+### CENV-REQ5: A launch is refused where the selection does not fit `[status:approved]`
 
 _Source: operator, 2026-12-15 (R74):_ "We also need to know which of our repos/projects actually
 fit in the limited hardware specs of the cloud environments."
@@ -119,7 +119,7 @@ _Observed by:_ with the fit baseline of Track B (reprobuild-pm
 `Measurements/2026-12-15-Workspace-Cloud-Fit-Baseline.json`), applying a selection the baseline
 marks too large for a service refuses with the figures; one that fits is applied.
 
-### CENV-AREQ6: Non-goal: Jules and Devin `[status:approved]`
+### CENV-REQ6: Non-goal: Jules and Devin `[status:approved]`
 
 Google Jules (read-only since 2026-11-11, shut down on 2026-12-31) and Devin (no subscription in
 use) are not supported. Their adapters, setup scripts and agent types are removed.
@@ -132,7 +132,7 @@ _Observed by:_ no `jules` or `devin` service, agent type or setup script exists 
 
 ### Layers
 
-Serves: CENV-AREQ1, CENV-AREQ2, CENV-AREQ3.
+Serves: CENV-REQ1, CENV-REQ2, CENV-REQ3.
 
 ```
 .agents/cloud-environments.toml        declaration (workspace, committed, no secrets)
@@ -144,7 +144,7 @@ rendered environment                   setup text, committed files, secret names
 binding (registry)                     service, account, environment id, rendered digest
         │ launch / follow / land  (CloudService trait; ACP agent per service)
         ▼
-task records (registry)                CLD-AREQ1 record + service
+task records (registry)                CLD-REQ1 record + service
 ```
 
 - **The declaration** is provider-neutral: what to restore, what to attach, what the task may
@@ -161,7 +161,7 @@ env status` reports drift without opening a browser, and `apply` changes nothing
 
 ### The declaration
 
-Serves: CENV-AREQ1, CENV-AREQ2, CENV-AREQ5.
+Serves: CENV-REQ1, CENV-REQ2, CENV-REQ5.
 
 `.agents/cloud-environments.toml` in the workspace (or repository) that owns the environment:
 
@@ -210,7 +210,7 @@ Keys and defaults (crate `ah-cloud-sessions`, module `declaration`):
 
 ### Rendered artifacts per service
 
-Serves: CENV-AREQ1.
+Serves: CENV-REQ1.
 
 `ah cloud env render <env> --service <s> --out DIR` writes the artifacts below and `render.json`,
 the manifest: each artifact's destination and SHA-256, the secret names, the network, the
@@ -237,7 +237,7 @@ the selection only the setup, on-start only its column. The restore step reads t
 
 ### One setup fragment for every service
 
-Serves: CENV-AREQ2; CPAF-AREQ1.
+Serves: CENV-REQ2; CPAF-REQ1.
 
 Every service runs the same three steps; only where they are written differs:
 
@@ -260,7 +260,7 @@ bundle, and `ah cloud env apply` and `ah cloud codex launch` say so, naming both
 
 ### Bundles made for cloud environments
 
-Serves: CENV-AREQ2.
+Serves: CENV-REQ2.
 
 A bundle a cloud environment restores is created so its build records hold on another host:
 
@@ -286,7 +286,7 @@ in 32 to 41 s and all 132 tests of the selection built and passed.
 
 ### Per-service routes
 
-Serves: CENV-AREQ1, CENV-AREQ3, CENV-AREQ4.
+Serves: CENV-REQ1, CENV-REQ3, CENV-REQ4.
 
 What each service offers for each layer, as documented or measured on 2026-12-15. A cell marked
 **probe** is checked live by CENV-M0 before any code depends on it.
@@ -296,14 +296,14 @@ What each service offers for each layer, as documented or measured on 2026-12-15
 | Environment write | create: `POST /v1/environment_providers/cloud/create` (`anthropic-beta: ccr-byoc-2025-07-29`, `x-organization-uuid`; body `name`, `kind: anthropic_cloud`, `config` with `cwd`, `init_script`, `languages`, `network_config`), the Claude CLI's own `teleport_default_environment_create` (claude 2.1.322); the CLI sends only `init_script: null`, so a non-null setup script and host list through it: **probe**. No update call: an edit is a new environment and a new binding, or the browser route (CLD-M15). List: `GET /v1/environment_providers` | `POST /v1/environment-configs`, `PATCH …/{id}/draft`, `POST …/draft/approve` on `codex-cloud-backend.chatgpt.com` with the Codex login (verified 2026-12-16, CODEX-M1)                                                                                                                                                                                                                   | Environments API (public OpenAPI, read 2026-12-15): `POST`/`PATCH /v1/environments` with `environmentJson`, `POST …/builds` and build logs; or committed `.cursor/environment.json`       | committed `copilot-setup-steps.yml`                                                                                                                | committed `.agents/environment.json` + project setup script via `agy` `/projects` (pty) |
 | Setup phase       | setup script, cached ~2 days, ~5 min budget                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | none for an API-published config: its `install_script` ran in none of six threads on two configurations (CODEX-M1; Track G); the web app runs setup in an onboarding thread whose snapshot it promotes. The agent user has no root or `sudo`, so it cannot create `/nix`. Restore route (privileged onboarding phase, rootless Nix in a user namespace, or a relocated store): **probe** | `install`, snapshot (30 days)                                                                                                                                                             | the workflow job, every task                                                                                                                       | `environment.json` `install`, then `env-setup.sh`, every conversation                   |
 | Credential slot   | embedded in setup text (CPAF); GitHub proxy serves only attached repositories                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | `secrets` (`environment_variable` or `http_header` targets) with values through `/v1/environment-values`: **probe**                                                                                                                                                                                                                                                                      | `PUT /v1/environments/{id}/secrets/{name}` (`runtime_secret` or `environment_variable`, ≤ 4096 bytes); Build Secrets not settable by API; whether `install` sees the API types: **probe** | Agents secret, written by `PUT /repos/{o}/{r}/agents/secrets/{name}` or the org endpoint (both answered on 2026-12-15); env var in setup and agent | env var or network secret; which reaches setup: **probe**                               |
-| Launch            | `claude --cloud` in a pty (CLD-AREQ7)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | `codex exec --cloud --env` (the `codex cloud` subcommands were removed on 2026-12-02), or ThreadService `Prewarm` + `AddUserMessage`                                                                                                                                                                                                                                                     | Cloud Agents API `POST /v1/agents` or `grok cloud send`                                                                                                                                   | `gh agent-task create` (gh ≥ 2.80, preview) or issue assignment                                                                                    | `agy --remote-agent` in a pty                                                           |
-| Follow            | `/v1/code/sessions` events (CLD-M4)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | ThreadService `ReadThread` / `ListTurns` / `ListItems`; a thread blocked by Codex's safety filter cannot be read back and is shown as such                                                                                                                                                                                                                                               | Agents API status and conversation (poll)                                                                                                                                                 | `gh agent-task view --log --follow`, PR timeline                                                                                                   | pty transcript; the RPCs once RLP-AREQ9 lands                                           |
-| Result            | `claude/*` branch or patch bundle (CLD-AREQ8)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | the thread's completed file changes (`ListItems`) as a patch bundle; a branch on GitHub: **probe**                                                                                                                                                                                                                                                                                       | branch and pull request                                                                                                                                                                   | draft pull request                                                                                                                                 | branch pushed from the VM                                                               |
+| Launch            | `claude --cloud` in a pty (CLD-REQ7)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | `codex exec --cloud --env` (the `codex cloud` subcommands were removed on 2026-12-02), or ThreadService `Prewarm` + `AddUserMessage`                                                                                                                                                                                                                                                     | Cloud Agents API `POST /v1/agents` or `grok cloud send`                                                                                                                                   | `gh agent-task create` (gh ≥ 2.80, preview) or issue assignment                                                                                    | `agy --remote-agent` in a pty                                                           |
+| Follow            | `/v1/code/sessions` events (CLD-M4)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | ThreadService `ReadThread` / `ListTurns` / `ListItems`; a thread blocked by Codex's safety filter cannot be read back and is shown as such                                                                                                                                                                                                                                               | Agents API status and conversation (poll)                                                                                                                                                 | `gh agent-task view --log --follow`, PR timeline                                                                                                   | pty transcript; the RPCs once RLP-REQ9 lands                                            |
+| Result            | `claude/*` branch or patch bundle (CLD-REQ8)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | the thread's completed file changes (`ListItems`) as a patch bundle; a branch on GitHub: **probe**                                                                                                                                                                                                                                                                                       | branch and pull request                                                                                                                                                                   | draft pull request                                                                                                                                 | branch pushed from the VM                                                               |
 | Hardware          | ~4 vCPU, ~16 GB, ~30 GB                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | 2/8/8 GiB (Plus), 4/16/32 GiB (Pro+)                                                                                                                                                                                                                                                                                                                                                     | 4 vCPU, 15.6 GiB, 254 GB                                                                                                                                                                  | 2/8/14 GB private, 4/16/14 GB public, larger runners                                                                                               | 4 vCPU, 15 GiB + 7 swap, 98 GB                                                          |
 
 ### The `CloudService` trait and the registry
 
-Serves: CENV-AREQ3, CENV-AREQ4.
+Serves: CENV-REQ3, CENV-REQ4.
 
 The registry, states, watcher, attention list, depletion policy and lander in
 `crates/ah-claude-cloud` and `ah-cli/src/cloud/` are service-neutral in substance but Claude-typed
@@ -318,11 +318,11 @@ trait:
 pub trait CloudService {
     fn id(&self) -> ServiceId;
     fn capabilities(&self) -> ServiceCapabilities;            // routes of the table above
-    // environments (CENV-AREQ1)
+    // environments (CENV-REQ1)
     fn render(&self, env: &DeclaredEnvironment, access: &AccessFragment) -> Result<RenderedEnvironment>;
     async fn list_environments(&self, acct: &Account) -> Result<Vec<EnvironmentRef>>;
     async fn apply_environment(&self, acct: &Account, r: &RenderedEnvironment) -> Result<Binding>;
-    // tasks (CENV-AREQ3, CENV-AREQ4)
+    // tasks (CENV-REQ3, CENV-REQ4)
     async fn launch(&self, acct: &Account, env: &Binding, task: &TaskSpec) -> Result<SessionRef>;
     async fn poll(&self, s: &SessionRef, since: Cursor) -> Result<(Vec<ServiceEvent>, Cursor)>;
     async fn send(&self, s: &SessionRef, msg: &UserMessage) -> Result<()>;
@@ -379,7 +379,7 @@ scripted runner or a mock `gh` on `PATH`) and is described in § The Copilot clo
 
 ### The Copilot cloud agent route
 
-Serves: CENV-AREQ1, CENV-AREQ3, CENV-AREQ4; CPAF-AREQ3.
+Serves: CENV-REQ1, CENV-REQ3, CENV-REQ4; CPAF-REQ3.
 
 A Copilot environment is a repository (`services.copilot.repo`); its binding's environment id is
 `owner/name` and its account is `default`.
@@ -420,13 +420,13 @@ set`, or its deletion with `gh variable delete` when the rendering has no hosts 
 - **send** comments `@copilot <message>` on the task's pull request (`gh pr comment
 --body-file -`). **answer** is `unsupported`: Copilot asks for no approvals.
 - **result** is the task's pull request; **land** reads its head branch and head repository
-  (`gh pr view`, `gh repo view … --json url`) and runs CLD-AREQ9's lander on that branch, with the
+  (`gh pr view`, `gh repo view … --json url`) and runs CLD-REQ9's lander on that branch, with the
   same refusals: a session that is not finished, idle or archived is not landed.
 - **Commands.** `ah cloud --service copilot` runs `launch` (one `--repo`; `--revision` is the
   base branch), `status <id>` and `land <id>`; each writes the registry record with `service =
 copilot`. Every other command answers `unsupported` (exit 18).
 
-`ServiceEvent` maps onto CLD-AREQ2's states by one shared function per service, tested with
+`ServiceEvent` maps onto CLD-REQ2's states by one shared function per service, tested with
 fixtures. A capability a service lacks (`answer` on Codex) returns a named
 `unsupported` error, which the attention list shows as "needs the service's UI".
 `ah-provider-acp` (CLD-M13) wraps any `CloudService` as an ACP agent:
@@ -434,7 +434,7 @@ fixtures. A capability a service lacks (`answer` on Codex) returns a named
 
 ### Antigravity's `CloudService`
 
-Serves: CENV-AREQ1, CENV-AREQ3, CENV-AREQ4.
+Serves: CENV-REQ1, CENV-REQ3, CENV-REQ4.
 
 agy has no headless mode for remote agents and no public API, so every call drives
 `agy --remote-agent` in a pty (200 × 50). Every fact about agy's screens and keys is in one module,
@@ -485,7 +485,7 @@ Enter, then Escape; Escape is followed by a pause, so the next key is not read a
 
 ### Commands
 
-Serves: CENV-AREQ1, CENV-AREQ3, CENV-AREQ4.
+Serves: CENV-REQ1, CENV-REQ3, CENV-REQ4.
 
 Existing `ah cloud` commands gain `--service <claude|codex|cursor|copilot|antigravity>`
 (default `claude`, so every current invocation keeps its meaning). New:
@@ -495,7 +495,7 @@ ah cloud env render <env> --service <s> [--out DIR]   # golden-testable, writes 
 ah cloud env apply  <env> [--service <s>] [--account <a>] [--dry-run] [--allow-unfit]
                     [--baseline <file>] [--tier <id>]
 ah cloud env status [<env>] [--baseline <file>] [--tier <id>] [--json]   # binding, digest drift, fit verdict
-ah cloud fit <env|selector> [--service <s>] [--baseline <file>] [--tier <id>] [--json]  # CENV-AREQ5 verdict and figures
+ah cloud fit <env|selector> [--service <s>] [--baseline <file>] [--tier <id>] [--json]  # CENV-REQ5 verdict and figures
 ```
 
 `--service` is a global flag of `ah cloud`. A command a service cannot run yet is refused before
@@ -544,7 +544,7 @@ instead of the browser-automation stubs of `ah-cli/src/cloud_coding.rs`
 
 ### Cursor
 
-Serves: CENV-AREQ1, CENV-AREQ3, CENV-AREQ4.
+Serves: CENV-REQ1, CENV-REQ3, CENV-REQ4.
 
 `CursorService` uses Cursor's Cloud Agents API v1 (public OpenAPI,
 `https://cursor.com/docs-static/cloud-agents-openapi.yaml`, read 2026-12-17) with a dashboard API
@@ -584,7 +584,7 @@ configured default when unset.
 
 ### Fit
 
-Serves: CENV-AREQ5.
+Serves: CENV-REQ5.
 
 The verdict reads Track B's baseline (reprobuild-pm `Measurements/*-Workspace-Cloud-Fit-Baseline.json`)
 and the hardware column above, kept as data in `ah-cloud-sessions` (module `fit`), not prose. A
@@ -616,7 +616,7 @@ default tiers, each belonging to one service; a service is checked against its s
 
 ### Reprobuild changes this needs (upstream, reprobuild-pm)
 
-Serves: CENV-AREQ2; CPAF-AREQ1.
+Serves: CENV-REQ2; CPAF-REQ1.
 
 - **U1, authenticated restore.** `repro bundle restore` and `restore.sh` read a private source:
   a bearer token from an environment variable or file descriptor, sent only to the API host it was
@@ -646,7 +646,7 @@ Serves: CENV-AREQ2; CPAF-AREQ1.
 
 ### What this replaces
 
-Serves: CENV-AREQ6.
+Serves: CENV-REQ6.
 
 - `specs/Cloud-Setup-Mixins.md` (the Ruby `EXTRAS` installer for `nix`, `direnv`, `cachix`) and the
   per-service `*-setup` scripts at the repository root with the `common-*` helpers only they
@@ -683,17 +683,17 @@ Decided by the operator on 2026-12-16 (see the status line). Each states what th
   keep their code paths.
 - **CENV-D5, one workspace file.** CPAF's artifact families are declared in
   `.agents/cloud-environments.toml`, the only file a workspace writes for cloud environments.
-- **CENV-D6, Jules and Devin are gone** (CENV-AREQ6): the specs no longer describe them, CPAF's
+- **CENV-D6, Jules and Devin are gone** (CENV-REQ6): the specs no longer describe them, CPAF's
   tables carry Antigravity instead, and CENV-M10 removes their code.
-- **CENV-D7, an unfit selection is refused** (CENV-AREQ5); `--allow-unfit` applies it anyway for a
+- **CENV-D7, an unfit selection is refused** (CENV-REQ5); `--allow-unfit` applies it anyway for a
   deliberate experiment and records that it was given.
 
 ## Related documents
 
 - [Cloud-Private-Artifact-Fetch.md](Cloud-Private-Artifact-Fetch.md): the four artifact operations.
-- [Cloud-Session-Event-Capture.md](Cloud-Session-Event-Capture.md): live structured event capture, attach (`session/load`), and AHR/SSE parity across cloud providers (`CACP-AREQ1..6`).
+- [Cloud-Session-Event-Capture.md](Cloud-Session-Event-Capture.md): live structured event capture, attach (`session/load`), and AHR/SSE parity across cloud providers (`CACP-REQ1..6`).
 - [3rd-Party-Agents/Cloud-Coding-Agents-Summary.md](3rd-Party-Agents/Cloud-Coding-Agents-Summary.md): the services.
 - [3rd-Party-Agents/Claude-Code-Web.md](3rd-Party-Agents/Claude-Code-Web.md): CLD, the first service.
-- [Browser-Automation/Codex.md](Browser-Automation/Codex.md): CODEX-AREQ1, CODEX-AREQ2.
-- [Remote-LLM-Proxy.md](Remote-LLM-Proxy.md): RLP-AREQ9, Antigravity's remote RPCs.
+- [Browser-Automation/Codex.md](Browser-Automation/Codex.md): CODEX-REQ1, CODEX-REQ2.
+- [Remote-LLM-Proxy.md](Remote-LLM-Proxy.md): RLP-REQ9, Antigravity's remote RPCs.
 - reprobuild-pm `spec/Workspace-Bundles.md`, `spec/Store-Bundles.md`: the bundle.

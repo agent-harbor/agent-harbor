@@ -9,10 +9,10 @@ contract is [Cloud-VM-AWS-Account-Contract.md](../Cloud-VM-AWS-Account-Contract.
 The other `ah cloud` commands drive Claude Code for web cloud sessions
 ([Claude-Code-Web.md](../3rd-Party-Agents/Claude-Code-Web.md) § Commands).
 
-`ah cloud aws doctor` checks the account against the contract (AWC-AREQ6) and
+`ah cloud aws doctor` checks the account against the contract (AWC-REQ6) and
 stores the result the launch gate reads; the contract's "The doctor" section
-records its checks. The inspection and clean-up tools (AWC-AREQ5 "Audit" and
-AWC-AREQ7): `ah cloud aws audit` lists what `ah` has in the account and what
+records its checks. The inspection and clean-up tools (AWC-REQ5 "Audit" and
+AWC-REQ7): `ah cloud aws audit` lists what `ah` has in the account and what
 its local run ledgers still hold open; `ah cloud aws reap` deletes it. The
 rules they apply are the account reaper's (L3), so the CLI and the reaper
 agree on what is expired and in which order it goes; the contract's "Audit
@@ -33,11 +33,11 @@ ah cloud aws doctor [--canary] [--json]
 
 DESCRIPTION
   Check the AWS account the host launches on against the contract
-  (AWC-AREQ6): one read-only check per requirement, each pass, fail or
+  (AWC-REQ6): one read-only check per requirement, each pass, fail or
   not-applicable, naming the identity it ran as (the operator's own, from
   the default chain, or the host's provisioner session) and whether its
   answers came from AWS (live) or from endpoint overrides (recorded), with
-  the bound of AWC-AREQ5. The result is stored in
+  the bound of AWC-REQ5. The result is stored in
   <state>/cloud/aws/doctor/last-result.json, which the launch gate reads
   before every real AWS launch.
 
@@ -110,7 +110,7 @@ DESCRIPTION
     --all-expired  every managed resource whose expiry is "expired" (as
                    audit reports it), of every run
     --run <RUN>    every managed resource tagged <prefix>run=<RUN>, whatever
-                   its deadline: the run's teardown (AWC-AREQ5 L1) retried by
+                   its deadline: the run's teardown (AWC-REQ5 L1) retried by
                    hand, for a session that ended and left something behind
 
   Instances are terminated first and waited for (at most

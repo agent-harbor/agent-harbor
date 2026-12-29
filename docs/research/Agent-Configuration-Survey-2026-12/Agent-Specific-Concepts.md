@@ -4,7 +4,7 @@
 
 # Agent-specific configuration concepts (2026-12-04)
 
-Requested by the operator on 2026-12-04 (SAC-AREQ4): the survey lists, per
+Requested by the operator on 2026-12-04 (SAC-REQ4): the survey lists, per
 agent, the configuration concepts that the shared design does not cover, and
 Agent Harbor offers a way to set each one. The design is
 [Agent-Specific.md](../../../specs/Shared-Agent-Configuration/Agent-Specific.md).

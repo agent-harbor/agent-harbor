@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Human approval of WTA-AREQ1 and WTA-AREQ2, then M1 (failing tests first), M2, M3. Every verification entry is pending until its test exists and has failed first.
+  :next_steps: Human approval of WTA-REQ1 and WTA-REQ2, then M1 (failing tests first), M2, M3. Every verification entry is pending until its test exists and has failed first.
   :last_updated: 2026-11-05
   :current_milestone: M0
   :END:
@@ -10,10 +10,10 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: The operator can open the current Storybook from their Mac and see in it whether the task-details design is still there; a story that draws overlapping text fails its render test.
-  :related_specs: [[file:../specs/WebUI-Testing-Architecture.md][WebUI-Testing-Architecture.md]] (Operator-Reviewable Storybook), [[file:../specs/WebUI-Task-Details-Page.md][WebUI-Task-Details-Page.md]] (TDP-AREQ9)
+  :related_specs: [[file:../specs/WebUI-Testing-Architecture.md][WebUI-Testing-Architecture.md]] (Operator-Reviewable Storybook), [[file:../specs/WebUI-Task-Details-Page.md][WebUI-Task-Details-Page.md]] (TDP-REQ9)
   :END:
 
-  Delivers WTA-AREQ1 and WTA-AREQ2 and operator ledger rows R13 and R21.
+  Delivers WTA-REQ1 and WTA-REQ2 and operator ledger rows R13 and R21.
   The served instance of 2026-11-05 (m1-mini.local:6007, a hand-run static
   server) is the prototype that M2 replaces. Order of work per milestone:
   failing test, change, adversarial review, push to agents.
@@ -27,7 +27,7 @@
    :END:
 
 *** Deliverables
-    - [x] WTA-AREQ1 and WTA-AREQ2 drafted with design in WebUI-Testing-Architecture.md (status proposed)
+    - [x] WTA-REQ1 and WTA-REQ2 drafted with design in WebUI-Testing-Architecture.md (status proposed)
     - [ ] Approval by a named human
 
 *** Verification
@@ -39,7 +39,7 @@
 *** Key Source Files
 *** Outstanding Tasks
 
-** M1: Overlap check in the story render test (WTA-AREQ2)
+** M1: Overlap check in the story render test (WTA-REQ2)
    :PROPERTIES:
    :status: planned
    :depends_on: M0
@@ -56,7 +56,7 @@
       status: pending
       file: webui/app/.storybook/overlap-check.test.ts
     - test_name: wta_areq2_pages_task_details_chips_overlap_breadcrumb
-      description: test-storybook on =pages--task-details-page= fails with the status chips and the breadcrumb named. Must be seen failing before the TDP-AREQ9 fix and passing after it
+      description: test-storybook on =pages--task-details-page= fails with the status chips and the breadcrumb named. Must be seen failing before the TDP-REQ9 fix and passing after it
       status: pending
       file: webui/app/.storybook/test-runner.ts
     - test_name: wta_areq2_no_story_overlaps_outside_the_allowlist
@@ -68,7 +68,7 @@
     - webui/app/.storybook/test-runner.ts
 *** Outstanding Tasks
 
-** M2: Served Storybook (WTA-AREQ1)
+** M2: Served Storybook (WTA-REQ1)
    :PROPERTIES:
    :status: planned
    :depends_on: M0
@@ -107,7 +107,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Each piece of the operator's Storybook feedback becomes a dated line in the ledger row R21 with its story id, and, if it changes the design, a TDP-AREQ amendment owned by the task-page session
+    - [ ] Each piece of the operator's Storybook feedback becomes a dated line in the ledger row R21 with its story id, and, if it changes the design, a TDP-REQ amendment owned by the task-page session
     - [ ] The served build is refreshed from agents after each landed design change, and =served-from.json= checked
 
 *** Verification

@@ -1,9 +1,9 @@
 # Tenant Data Moves: Between OSS Deployments and the Commercial Platform
 
 > **Status:** Approved by the operator (Zahary Karadjov) on 2026-11-24,
-> relayed by the fleet manager. Nothing here is implemented. TDM-AREQ1 and
-> TDM-AREQ8 restate the operator's own requirements; TDM-AREQ2 to
-> TDM-AREQ7 are approved as drafted. Two questions stay open
+> relayed by the fleet manager. Nothing here is implemented. TDM-REQ1 and
+> TDM-REQ8 restate the operator's own requirements; TDM-REQ2 to
+> TDM-REQ7 are approved as drafted. Two questions stay open
 > ([Open Questions](#open-questions)): the approval does not answer them.
 > The source and target rechecks of Protocol step 7 and their part of
 > test 4: Approved — Zahary Karadjov, 2026-11-30.
@@ -53,7 +53,7 @@ either direction:
 - **OSS → commercial:** tenant zero of a workstation or a fleet hub becomes,
   or joins, an organization on the hosted platform or an on-premise
   installation. The target tenant must have its own PostgreSQL database
-  (TDM-AREQ8). By the operator's decision of 2026-11-17 no import is built
+  (TDM-REQ8). By the operator's decision of 2026-11-17 no import is built
   into today's shared tables, so these moves wait for the per-tenant
   database.
 - **Commercial → OSS:** one member's share of an organization becomes
@@ -91,7 +91,7 @@ organizations to every tenant.
 | Import, resume and verification                  | ☐      | into a commercial tenant: see below         |
 | Move state relations (`tenant_moves`, `…_items`) | ☐      | class R on PostgreSQL when they land        |
 | Identity mapping (users, teams, executors)       | ☐      |                                             |
-| One PostgreSQL database per tenant (TDM-AREQ8)   | ☐      | Hosted-Tenant-Isolation.md; not implemented |
+| One PostgreSQL database per tenant (TDM-REQ8)    | ☐      | Hosted-Tenant-Isolation.md; not implemented |
 
 An import into a commercial deployment waits for one PostgreSQL database
 per tenant: no import path is built into today's shared tables (operator
@@ -100,9 +100,9 @@ it. The database lift between commercial deployments is not tracked here;
 it belongs to the platform repo's `specs/Platform-On-Prem-Migration.md`
 (operator decision, 2026-11-17).
 
-## Authoritative Requirements
+## Requirements
 
-### TDM-AREQ1: A tenant's data moves between OSS and the commercial platform, in both directions
+### TDM-REQ1: A tenant's data moves between OSS and the commercial platform, in both directions
 
 Stated by the operator on 2026-11-06 (Zahary Karadjov), recorded in FSA12:
 "the OSS deployment is the single-tenant case of the same model (tenant
@@ -112,7 +112,7 @@ on-premise." _Rationale:_ a user is never locked into one deployment kind.
 _Observed by:_ a round trip OSS → hosted → OSS loses no session, recording
 or conversation (test 1 below).
 
-### TDM-AREQ2: Tenant zero's key never leaves its workstation, and no key travels in the clear `[status:approved]`
+### TDM-REQ2: Tenant zero's key never leaves its workstation, and no key travels in the clear `[status:approved]`
 
 A move never carries a history key: the target re-seals what it receives.
 _Rationale:_ tenant zero's key is the daemon's master key. It also roots the
@@ -120,21 +120,21 @@ workstation's `.ahr` archive keys and, under SDS3, its SQLCipher key. A
 commercial tenant's key belongs to that tenant's custody. _Observed by:_ no
 archive holds a history key (test 6).
 
-### TDM-AREQ3: A move is idempotent and resumable `[status:approved]`
+### TDM-REQ3: A move is idempotent and resumable `[status:approved]`
 
 Running the same move again, or resuming an interrupted one, never
 duplicates an item and never loses one already written. _Rationale:_
 moves are large (the fleet hub holds tens of GB of recordings) and run over
 networks that fail. _Observed by:_ tests 2 and 3.
 
-### TDM-AREQ4: A move is verified before the source is deleted `[status:approved]`
+### TDM-REQ4: A move is verified before the source is deleted `[status:approved]`
 
 The source keeps its data until a verification shows that the target holds
 every moved item intact, and a person confirms the deletion.
 _Rationale:_ a move that loses data silently is worse than no move.
 _Observed by:_ test 4.
 
-### TDM-AREQ5: A move never widens who can read the data `[status:approved]`
+### TDM-REQ5: A move never widens who can read the data `[status:approved]`
 
 On the target, each moved item is readable only by the principals that
 could read it on the source, as mapped by the move's identity mapping. A
@@ -147,7 +147,7 @@ personal-data guarantees of
 [Sensitive-Data-Sources.md](Sensitive-Data-Sources.md) must survive a move.
 _Observed by:_ test 5.
 
-### TDM-AREQ8: One PostgreSQL database per commercial tenant
+### TDM-REQ8: One PostgreSQL database per commercial tenant
 
 This is the operator's requirement of 2026-11-17
 ([Hosted-Tenant-Isolation.md § One PostgreSQL database per tenant](Hosted-Tenant-Isolation.md#-planned-one-postgresql-database-per-tenant)),
@@ -160,12 +160,12 @@ databases.
 
 ## Non-goals
 
-- **TDM-AREQ6 `[status:approved]`:** no continuous synchronization. A move
-  is a one-way, explicit copy. It can be run again (TDM-AREQ3), and a
+- **TDM-REQ6 `[status:approved]`:** no continuous synchronization. A move
+  is a one-way, explicit copy. It can be run again (TDM-REQ3), and a
   repeat run brings over what changed since. Two deployments that both keep
   writing one tenant's data are not reconciled beyond the per-item rules of
   [Import decisions](#import-decisions).
-- **TDM-AREQ7 `[status:approved]`:** a live session does not move. Its
+- **TDM-REQ7 `[status:approved]`:** a live session does not move. Its
   recording moves up to the point it has reached, and a later run brings
   the rest.
 
@@ -185,7 +185,7 @@ databases.
 
 ## What moves
 
-`Serves: TDM-AREQ1`
+`Serves: TDM-REQ1`
 
 | Category              | Items                                                                                                                                                                                                                                                                                                                                                     | Key of the item                                 |
 | --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
@@ -207,7 +207,7 @@ selection keeps the id. The link resolves when the target already holds that
 item, and otherwise stays unresolved, as an archive import leaves a parent the
 tenant does not hold (Fleet-Session-Archive.md §3); the verification lists
 the unresolved links. Nothing outside the selection is pulled in to close it,
-because that could move what the exporter may not read (TDM-AREQ5). A
+because that could move what the exporter may not read (TDM-REQ5). A
 `history_sync_cursors` row moves only when the selection holds every
 conversation of its source up to the row's position; otherwise it is left
 out, and the target's adapter reads that source again from the start
@@ -230,7 +230,7 @@ be left out of moves without a decision.
 
 ## What does not move
 
-`Serves: TDM-AREQ2, TDM-AREQ5`
+`Serves: TDM-REQ2, TDM-REQ5`
 
 - **Keys.** No history key, daemon key, vault key, SVID or API credential
   ([Keys](#keys-and-re-wrapping)).
@@ -264,7 +264,7 @@ be left out of moves without a decision.
 
 ## Keys and re-wrapping
 
-`Serves: TDM-AREQ2`
+`Serves: TDM-REQ2`
 
 Each tenant's history is protected under that tenant's own key
 (Encrypted-Chat-History-Database.md § Tenant-scoped history, "Keys"):
@@ -332,7 +332,7 @@ belongs with the lift, in the platform repo's
 
 ## Identity mapping
 
-`Serves: TDM-AREQ5`
+`Serves: TDM-REQ5`
 
 **Users.**
 
@@ -356,7 +356,7 @@ importing principal confirms before any write:
   the target they become the local user's (`''`).
   - Another member's chats never move to an OSS deployment. Collapsing them
     into the local user would show them to someone other than their owner
-    (TDM-AREQ5).
+    (TDM-REQ5).
   - Coding sessions move for the teams the exporting member may read.
     Exporting the coding sessions of other teams needs the owner role.
   - The source user ids are kept on the target as descriptive provenance
@@ -392,7 +392,7 @@ importing principal confirms before any write:
 
 ## Archive (`AHT1`)
 
-`Serves: TDM-AREQ3`
+`Serves: TDM-REQ3`
 
 An archive is a header followed by **segments**. Each segment holds at most
 64 MiB of sealed items and is sealed and hashed on its own. The header
@@ -433,7 +433,7 @@ The same archive travels by either transport:
 
 ## Protocol
 
-`Serves: TDM-AREQ3, TDM-AREQ4`
+`Serves: TDM-REQ3, TDM-REQ4`
 
 1. **Open (target).** An authorized principal of the target tenant opens a
    move. The target records it in `tenant_moves` and returns:
@@ -479,7 +479,7 @@ The same archive travels by either transport:
    recording generation, the same plaintext hash and, for a recording,
    the exported `acknowledged_seq`. An item that changed since the
    export is kept and reported, and a repeated move brings it over
-   (TDM-AREQ6). A session marked `live-at-source` is never deleted by
+   (TDM-REQ6). A session marked `live-at-source` is never deleted by
    the move.
 
 ### Import decisions
@@ -512,7 +512,7 @@ every item is `inserted`, `updated` or `skipped`.
 
 ## Verification
 
-`Serves: TDM-AREQ4`
+`Serves: TDM-REQ4`
 
 - **On import**, the target recomputes each item's canonical plaintext
   hash from what it wrote, reading back through its own store, and
@@ -543,7 +543,7 @@ whole. That lift is specified in the platform repo's
 
 ## Security
 
-`Serves: TDM-AREQ5`
+`Serves: TDM-REQ5`
 
 - **Who may move.**
   - **OSS source:** the local user, through a first-party UI credential or
@@ -553,7 +553,7 @@ whole. That lift is specified in the platform repo's
     sessions. A member's chats move only when that member is the exporter
     ([Identity mapping](#identity-mapping)).
 - **Budgets.** An export reads everything, which is what read budgets exist
-  to prevent (Sensitive-Data-Sources.md, SDS-AREQ6). An export is therefore
+  to prevent (Sensitive-Data-Sources.md, SDS-REQ6). An export is therefore
   not charged to a budget. It is gated by the step-up or owner rule above
   and audited as one read of the tenant's whole history.
 - **Masking.** An export is not masked, because a move must be lossless.
@@ -641,13 +641,13 @@ exercise the real stores and keys; no store is mocked.
 ## Open Questions
 
 > **Decision Needed:** Is an unmasked, unbudgeted export, gated by step-up
-> or the owner role, acceptable under SDS-AREQ6 and SDS-AREQ12?
+> or the owner role, acceptable under SDS-REQ6 and SDS-REQ12?
 >
 > **Decision Needed:** Does the screen-activity archive move?
 
 Decided on 2026-11-24 by the operator (Zahary Karadjov), relayed by the
-fleet manager: this draft is approved as the design of TDM-AREQ1, and
-TDM-AREQ2 to TDM-AREQ7 are confirmed as drafted.
+fleet manager: this draft is approved as the design of TDM-REQ1, and
+TDM-REQ2 to TDM-REQ7 are confirmed as drafted.
 
 Decided on 2026-11-17 by the operator (Zahary Karadjov), and applied above:
 

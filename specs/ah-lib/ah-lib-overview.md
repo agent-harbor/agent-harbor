@@ -2,13 +2,13 @@
 
 <!-- cspell:words agentharborfs remount remounting subagent subagents vacuity wireframing -->
 
-## Authoritative Requirements
+## Requirements
 
 Namespace `AHLIB`.
 
-<a id="ahlib-areq1"></a>
+<a id="ahlib-req1"></a>
 
-### AHLIB-AREQ1: ah-lib carries world data, updated independently of Agent Harbor releases behind a stable, versioned contract `[status:approved]`
+### AHLIB-REQ1: ah-lib carries world data, updated independently of Agent Harbor releases behind a stable, versioned contract `[status:approved]`
 
 Stated by the operator on 2026-12-08:
 
@@ -124,7 +124,7 @@ ah-lib/
 ├── extras/                                # First-class bundled extensions
 │   └── figma-wireframing/                 # Shipped Figma MCP + credential mapping + skill
 │
-├── world-data/                            # World data (AHLIB-AREQ1), one directory per data kind (§5)
+├── world-data/                            # World data (AHLIB-REQ1), one directory per data kind (§5)
 │   └── providers/                         # Provider model catalogs: <provider>.toml
 │
 └── loops/                                 # Generalized Workflow Engine loop drivers (TypeScript)
@@ -146,7 +146,7 @@ ah-lib/
 | **Control & Persona Assets**       | Define agent operating identities, invariant rules, and ephemeral task parameters. | `roles/`, `workflows/`, `review-agents/` | LLM APIs & Agent CLI launchers          |
 | **Reference & Educational Assets** | Authoritative guidelines, format schemas, and procedural instructions.             | `guides/`, `skills/`, `specs/`           | Agents via file-reading tools           |
 | **Executable Orchestration Code**  | Deterministic TypeScript loop engines and workflow routers.                        | `loops/`, `workflows/*.ts`               | Generalized Workflow Engine (`ah exec`) |
-| **World Data**                     | Versioned data describing the world outside Agent Harbor (AHLIB-AREQ1, §5).        | `world-data/`                            | Agent Harbor's world-data loader        |
+| **World Data**                     | Versioned data describing the world outside Agent Harbor (AHLIB-REQ1, §5).         | `world-data/`                            | Agent Harbor's world-data loader        |
 
 ---
 
@@ -209,13 +209,13 @@ Agent Harbor maintains a clear distinction between standard library assets and d
 
 ## 5. World Data (`world-data/`)
 
-Serves: AHLIB-AREQ1.
+Serves: AHLIB-REQ1.
 
 World data is the part of `ah-lib` that Agent Harbor reads as data: facts
 about the world outside Agent Harbor that change on the world's schedule, not
 on Agent Harbor's. Each **data kind** is one directory under `world-data/` with
 one schema. The kind defined today is `providers/`, the provider model
-catalogs. Browser-automation scripts are world data too (AHLIB-AREQ1); they
+catalogs. Browser-automation scripts are world data too (AHLIB-REQ1); they
 become a data kind of their own, with their own schema, when they move into
 `ah-lib`.
 

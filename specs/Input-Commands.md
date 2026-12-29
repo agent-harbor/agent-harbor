@@ -7,9 +7,9 @@ last_updated: 2026-11-04
 # Input Commands
 
 > **Status:** ☐ Proposed, 2026-11-04. Nothing here is implemented. The
-> authoritative requirements below were stated by the operator on 2026-11-04
+> requirements below were stated by the operator on 2026-11-04
 > and become authoritative when the developer confirms them
-> ([Spec-Driven-Development](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
+> ([Spec-Driven-Development](../ah-lib/guides/Spec-Driven-Development.md#requirements-vs-design)).
 > Open choices are listed in [Open Decisions](#open-decisions).
 
 ## Overview
@@ -22,9 +22,9 @@ the protocol that serves them. Its own input boxes use them, and any other
 front-end can offer the same commands by adapting the protocol to its own
 input mechanism.
 
-## Authoritative Requirements
+## Requirements
 
-### FES-AREQ1: Input boxes offer commands that return results as you type
+### FES-REQ1: Input boxes offer commands that return results as you type
 
 ☐ Proposed. Agent Harbor's input boxes, first among them the one the global
 Agent Harbor keyboard shortcut opens, have commands whose results (suggestions
@@ -33,7 +33,7 @@ find and open things from the box they are already typing in. Observed: typing
 `/s migration` in the launcher shows matching sessions, updated with each
 keystroke, and Enter opens the highlighted one.
 
-### FES-AREQ2: Agent Harbor defines the commands; other front-ends consume them
+### FES-REQ2: Agent Harbor defines the commands; other front-ends consume them
 
 ☐ Proposed. Agent Harbor publishes its input commands and the protocol that
 runs them, so another front-end offers them through its own general mechanism
@@ -43,14 +43,14 @@ front-end that knows only this protocol lists Agent Harbor's commands and shows
 their results, and a command Agent Harbor adds appears there with no change to
 that front-end.
 
-### FES-AREQ3: Search commands
+### FES-REQ3: Search commands
 
 ☐ Proposed. `/search` (alias `/s`) searches the operator's sessions, and
 `/search-chats` (alias `/sc`) searches their chat history. Observed: both
-return results as described in FES-AREQ1, from every node the operator is
+return results as described in FES-REQ1, from every node the operator is
 connected to.
 
-### FES-AREQ4: Extension commands reach every front-end
+### FES-REQ4: Extension commands reach every front-end
 
 ☐ Proposed. A command an Agent Harbor extension contributes is offered by
 every front-end that adapts this protocol, with no change to that front-end.
@@ -58,7 +58,7 @@ Why: the operator wants extensions written once for Agent Harbor to be usable
 wherever they type. Observed: enabling an extension that contributes a command
 makes it appear, and return results, in another front-end's input box.
 
-### FES-AREQ5: Results can be rich
+### FES-REQ5: Results can be rich
 
 ☐ Proposed. A command's result can be an arbitrary HTML box, not only a line
 of text, as in launchers such as Find and Run Robot. Why: the operator wants
@@ -79,7 +79,7 @@ render HTML.
 
 ## Discovery
 
-Serves: FES-AREQ2, FES-AREQ4.
+Serves: FES-REQ2, FES-REQ4.
 
 `GET /api/v1/input-commands?surface=<surface>` lists the commands a surface
 may offer:
@@ -116,7 +116,7 @@ mapping; the `id` stays the identity used in queries.
 
 ## Query
 
-Serves: FES-AREQ1, FES-AREQ2.
+Serves: FES-REQ1, FES-REQ2.
 
 `POST /api/v1/input-commands/{id}/query` with `{ "text": "...", "surface":
 "...", "limit": 20 }` answers with a stream (Server-Sent Events, or
@@ -139,7 +139,7 @@ does not rely on it.
 
 ## Results and activation
 
-Serves: FES-AREQ1, FES-AREQ2, FES-AREQ5.
+Serves: FES-REQ1, FES-REQ2, FES-REQ5.
 
 ```jsonc
 {
@@ -153,7 +153,7 @@ Serves: FES-AREQ1, FES-AREQ2, FES-AREQ5.
 }
 ```
 
-**Rich results** (FES-AREQ5). A result may carry `html`, an HTML fragment
+**Rich results** (FES-REQ5). A result may carry `html`, an HTML fragment
 shown in place of, or below, its title line; every result also has its title
 and subtitle as the text form. A surface whose front-end descriptor lacks
 `interactive_html` shows the text form. A surface that renders `html` does so
@@ -170,7 +170,7 @@ whose prompt is withheld is shown by its label, not by its prompt.
 
 ## Built-in commands
 
-Serves: FES-AREQ3.
+Serves: FES-REQ3.
 
 | Command         | Alias | Kind      | Answered by                                                                                                                          |
 | --------------- | ----- | --------- | ------------------------------------------------------------------------------------------------------------------------------------ |
@@ -179,7 +179,7 @@ Serves: FES-AREQ3.
 
 ## Contributed commands
 
-Serves: FES-AREQ2, FES-AREQ4.
+Serves: FES-REQ2, FES-REQ4.
 
 An extension declares input commands in its `extension.toml`
 ([Extensions.md](Extensions.md)): id, aliases, title, kind, surfaces, and the

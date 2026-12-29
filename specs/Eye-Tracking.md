@@ -29,17 +29,17 @@ webcam, or a platform's own gaze input. Where there is none, the same
 consumers fall back to the selection, the cursor and the viewport. Gaze
 never leaves the front-end as coordinates or camera frames.
 
-## Authoritative Requirements
+## Requirements
 
-- **FES-AREQ8** (stated by the developer on 2026-11-04; reworded and confirmed
+- **FES-REQ8** (stated by the developer on 2026-11-04; reworded and confirmed
   2026-11-21 by ZK): "while the user speaks to Agent Harbor (any
   voice input mode), voice input is correlated with eye-tracking data, so the
   user can comment on what they are currently looking at or scrolling
   through." The operator restated it for review narration on 2026-11-20
-  (formerly EYE-AREQ1: "Eye tracking data can help for the review case as it
+  (formerly EYE-REQ1: "Eye tracking data can help for the review case as it
   can pair what the operator is saying with what the operator is looking at
   the screen."), and asked that eye tracking be its own spec, which this is. _Folded in: approved 2026-11-30 by ZK (his Eye-Tracking TODO)._
-- **EYE-AREQ2** (stated by the operator, ZK, on 2026-11-20):
+- **EYE-REQ2** (stated by the operator, ZK, on 2026-11-20):
   "Agent harbor should be able to adapt to the available hardware".
 
 ## Goals [status:proposed]
@@ -271,7 +271,7 @@ tracker, a webcam and the baseline.
 ## Reading estimate `[status:approved]`
 
 Proposed 2026-11-24 and approved by the operator on 2026-11-25 ("Approve the amendment"), for
-[FBAL-AREQ12](Fleet-Balance/Fleet-Balance.md#fbal-areq12-operator-capacity-is-the-fourth-capacity):
+[FBAL-REQ12](Fleet-Balance/Fleet-Balance.md#fbal-req12-operator-capacity-is-the-fourth-capacity):
 operator capacity estimates how much the operator reads, "slighly more
 accurately when gaze tracking hardware is available - there is already a
 spec for this" (the operator, verbatim). A fifth consumer, separate from the

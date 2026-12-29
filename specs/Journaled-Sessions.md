@@ -94,19 +94,19 @@ context reset threshold is reached." The name is the operator's.
   by answering forks
   ([Manager-Agent.md → Manager Conversations](Manager-Agent.md#manager-conversations)).
 
-## Authoritative Requirements
+## Requirements
 
 Namespace `JS`. The decisions these requirements state are approved
 (2026-12-18 by ZK, journaled sessions), and the requirements are written from
 them. They stay `[status:proposed]` as a status of delivery until FM33 builds
-them. Handles rest on Session-Handles.md SH-AREQ1, itself `[status:proposed]`.
+them. Handles rest on Session-Handles.md SH-REQ1, itself `[status:proposed]`.
 Among the decisions: the `charter`, `delta-order`,
 `delta-tag` and `distill-prompt` keys; `ah session new --records`, `ah agent
 journaled show` and `ah agent journal add`; a voice app's `id` as its handle; a
 conversation other than the main one as a child session of the journaled
 session; and ACP offering every journaled session the caller can see.
 
-### JS-AREQ1: A journaled session is a session `[status:proposed]`
+### JS-REQ1: A journaled session is a session `[status:proposed]`
 
 A journaled session has a session id and a handle
 ([Session-Handles.md](Session-Handles.md)), is listed by `ah session list` and
@@ -115,14 +115,14 @@ not change when it forks, when its base context is reset, or when its agent
 process is replaced. Its answering forks are its child sessions
 ([Identity and handles](#identity-and-handles)).
 
-### JS-AREQ2: Its memory is its persisted records `[status:proposed]`
+### JS-REQ2: Its memory is its persisted records `[status:proposed]`
 
 What a journaled session knows between inputs is its watched resources and its
 journals, and nothing else. A fork's own history is never carried to another
 input except through what the fork wrote to the records. So a journaled session
 can lose any process at any time and lose nothing the next fork needs.
 
-### JS-AREQ3: The records configuration declares the records `[status:proposed]`
+### JS-REQ3: The records configuration declares the records `[status:proposed]`
 
 A journaled session's records are declared by its records configuration, a TOML
 file in the records' root ([The records configuration](#the-records-configuration)).
@@ -132,7 +132,7 @@ seed, and so the same cached prefix. In a directory store it is a function of th
 configuration and the change log its host keeps
 ([Where the records are stored](#where-the-records-are-stored)).
 
-### JS-AREQ4: A running session can make itself a journaled session `[status:proposed]`
+### JS-REQ4: A running session can make itself a journaled session `[status:proposed]`
 
 A session writes its records configuration and calls
 `ah agent journaled enter --records <FILE>`. When the call succeeds and the
@@ -142,13 +142,13 @@ for this with a general setup prompt (`ah session new --journaled`), which tells
 it to decide its records, write them and the configuration, and call the
 command ([Becoming a journaled session](#becoming-a-journaled-session)).
 
-### JS-AREQ5: Watched resources load in full, journals load a tail `[status:proposed]`
+### JS-REQ5: Watched resources load in full, journals load a tail `[status:proposed]`
 
 At every reset the base context loads each watched resource in full, in the
 configured order, and from each journal the newest entries that fit the
 journal's `tail-tokens` ([The base context](#the-base-context)).
 
-### JS-AREQ6: The base context learns of changes by delta notifications `[status:proposed]`
+### JS-REQ6: The base context learns of changes by delta notifications `[status:proposed]`
 
 Between two resets, each change to the records reaches the base context as a
 delta notification, appended in the store's order (commit order in a git store,
@@ -159,17 +159,17 @@ rewritten in place between resets, so each fork shares the previous fork's
 prefix and pays only for the notifications since
 ([Delta notifications](#delta-notifications)). _Follows from the operator's answer of 2026-12-27 (q-20261226T080106-fd96cd); approval: pending._ Each fork made for an
 input of system origin also reaches the base context, as an event-fork notice
-(JS-REQ1).
+(JS-REQ11).
 
-### JS-AREQ7: A reset rebuilds the base context at the threshold `[status:proposed]`
+### JS-REQ7: A reset rebuilds the base context at the threshold `[status:proposed]`
 
 When the journal part of the base context (the journals' tails and every delta
 notification since the last reset) would pass the configured
 `reset.threshold-tokens`, the next fork is made from a new base context, rebuilt
-from the records as JS-AREQ5 says. No lossy LLM compaction runs
+from the records as JS-REQ5 says. No lossy LLM compaction runs
 ([The context reset](#the-context-reset)).
 
-### JS-AREQ8: One input, one fork `[status:proposed]`
+### JS-REQ8: One input, one fork `[status:proposed]`
 
 Every input is answered by its own answering fork of the base context at its
 latest state: an event, an operator turn outside a live back-and-forth, a
@@ -178,18 +178,18 @@ if the input warrants one, and ends. Inputs are delivered to one fork together
 only on a strong signal that they are related, and no input metadata gives such
 a signal (operator, 2026-12-18; ☐ Open: which metadata would). This holds at the
 default `[answering] fork-ttl = "0s"`; a TTL above zero is the Manager's
-FM-AREQ25 experiment, which lets one fork take later events in turn. A live back-and-forth in a conversation stays in
+FM-REQ25 experiment, which lets one fork take later events in turn. A live back-and-forth in a conversation stays in
 that conversation's sticky fork ([Answering](#answering)).
 
-### JS-AREQ9: Every session has a human-readable handle `[status:proposed]`
+### JS-REQ9: Every session has a human-readable handle `[status:proposed]`
 
 Every session, journaled or not, has a human-readable name beside its id, its
-**handle** ([Session-Handles.md](Session-Handles.md), SH-AREQ1). "Alias",
+**handle** ([Session-Handles.md](Session-Handles.md), SH-REQ1). "Alias",
 "nickname" and "slug" all name it. A journaled session's handle names the
 journaled session, not any one of its forks
 ([Identity and handles](#identity-and-handles)).
 
-### JS-AREQ10: Users reach a journaled session as any session `[status:proposed]`
+### JS-REQ10: Users reach a journaled session as any session `[status:proposed]`
 
 A journaled session is reached through the routing every conversation uses:
 each surface (a chat or mail binding, the WebUI, ACP, `ah session prompt`,
@@ -200,9 +200,9 @@ server's turn router. Each surface sees conversations; none sees or chooses a
 fork, except as lineage in the stream
 ([How users reach a journaled session](#how-users-reach-a-journaled-session)).
 
-<a id="js-req1-a-fork-made-for-an-input-of-system-origin-is-announced-to-the-base-context"></a>
+<a id="js-req11-a-fork-made-for-an-input-of-system-origin-is-announced-to-the-base-context"></a>
 
-### JS-REQ1: A fork made for an input of system origin is announced to the base context `[status:proposed]`
+### JS-REQ11: A fork made for an input of system origin is announced to the base context `[status:proposed]`
 
 _Follows from the operator's answer of 2026-12-27 (q-20261226T080106-fd96cd); approval: pending._ _Proposed 2026-12-27; approval: pending:_ the parts marked (P).
 
@@ -302,11 +302,11 @@ busy-fork-policy = "new-fork"
   delta or two. `delta-order` lists resource paths in the order one commit's
   edits to them are delivered; resources it does not list follow in the
   configured order. Each `[[resources]]` entry may also set `delta-tag`, the
-  label its diffs carry (default `RESOURCE-DELTA <path>`) ([Manager-Agent.md → Zero-Compaction Rolling Session Restart](Manager-Agent.md#zero-compaction-rolling-session-restart-fm-areq24)).
+  label its diffs carry (default `RESOURCE-DELTA <path>`) ([Manager-Agent.md → Zero-Compaction Rolling Session Restart](Manager-Agent.md#zero-compaction-rolling-session-restart-fm-req24)).
 - **`[answering]`**: the knobs of [Answering](#answering), with the Manager's
   defaults. `distill-prompt` names a prompt file; when it is set, every
   operator turn also starts a distillation fork with it, as the Manager's
-  FM-AREQ28 step does.
+  FM-REQ28 step does.
 
 `ah agent journaled enter` and `ah lint` refuse a configuration naming a path
 outside the records' root, a `store = "git"` root that is not a git
@@ -379,7 +379,7 @@ is kept in every scope, so a filter never hides an entry it cannot read.
 Notifications are delivered to the base context only. A live fork never gets
 one. A fork whose journal has moved on (a journal entry in its scope added since
 the fork was made) takes no further input after its current one, as
-FM-AREQ25 and the turn router say for the Manager, so no fork acts on a journal
+FM-REQ25 and the turn router say for the Manager, so no fork acts on a journal
 older than the latest
 ([Answering](#answering)).
 
@@ -425,7 +425,7 @@ store they require and make commits; in a directory store they write files only.
 ## Event-fork notices
 
 _Follows from the operator's answer of 2026-12-27 (q-20261226T080106-fd96cd); approval: pending._ The operator's ruling of 2026-12-26 and answer of 2026-12-27 are
-quoted in [Manager-Agent.md → FM-REQ1](Manager-Agent.md#fm-req1-a-fork-made-for-a-system-event-is-announced-to-the-origin).
+quoted in [Manager-Agent.md → FM-REQ60](Manager-Agent.md#fm-req60-a-fork-made-for-a-system-event-is-announced-to-the-origin).
 The origin session the ruling names is the base context. _Proposed 2026-12-27; approval: pending:_ the parts marked (P).
 
 **The order.** (P) The server makes the fork for an input of system origin from
@@ -510,7 +510,7 @@ resets reuses the prefix.
   the prefix over, without moving any journal's tail.
 
 The Manager's rolling restart is this reset with the Manager's settings
-([Manager-Agent.md → Zero-Compaction Rolling Session Restart](Manager-Agent.md#zero-compaction-rolling-session-restart-fm-areq24)).
+([Manager-Agent.md → Zero-Compaction Rolling Session Restart](Manager-Agent.md#zero-compaction-rolling-session-restart-fm-req24)).
 
 ## Answering
 
@@ -522,7 +522,7 @@ base's latest state:
   keeps to that one event until it has written its journal entry, if any, and
   ends. `[answering] fork-ttl`, `max-tokens-in-fork` and `busy-fork-policy` are
   the Manager's event-fork knobs, with the same meaning and defaults
-  ([Manager-Agent.md → FM-AREQ25](Manager-Agent.md#fm-areq25)); at
+  ([Manager-Agent.md → FM-REQ25](Manager-Agent.md#fm-req25)); at
   `fork-ttl = "0s"` each event gets a fresh fork.
 - **Conversations.** A turn in a conversation goes through the
   [turn router](Manager-Agent.md#the-turn-router): within
@@ -532,7 +532,7 @@ base's latest state:
   to read its history. A conversation's fork never takes an event.
 - **The journal duty.** Every input's prompt tells the fork to record its
   outcome in at most one or a few short entries before it ends its turn
-  ([Manager-Agent.md → FM-AREQ26](Manager-Agent.md#fm-areq26-mandatory-speclog-reading-before-deciding-and-pointer-rich-manager-journal-entries)),
+  ([Manager-Agent.md → FM-REQ26](Manager-Agent.md#fm-req26-mandatory-speclog-reading-before-deciding-and-pointer-rich-manager-journal-entries)),
   and to read the files the records point to before deciding. The fork writes
   entries with [`ah agent journal add`](#ah-agent-journal-add).
 
@@ -540,7 +540,7 @@ Each journaled session has its own conversations, its own
 [main conversation](Manager-Agent.md#the-main-conversation) and its own channel
 bindings, with the fused stream and lineage of
 [A conversation is a session](Manager-Agent.md#a-conversation-is-a-session).
-The Manager runs its FM-AREQ28 distillation step on every operator turn; another
+The Manager runs its FM-REQ28 distillation step on every operator turn; another
 journaled session runs one only when its configuration sets `distill-prompt`.
 _Approved 2026-12-18 by ZK (journaled sessions)._
 
@@ -624,14 +624,14 @@ or a generated name. For a journaled session:
   alias. _Approved 2026-12-18 by ZK (journaled sessions)._
 - **Forks are children.** An answering fork is a child session, named by the
   journaled session's handle and its suffix (`release-watch.f17`), as
-  SH-AREQ1's child rule names a reviewer. It can be shown and inspected, and is
+  SH-REQ1's child rule names a reviewer. It can be shown and inspected, and is
   not a target for prompts.
 - **Conversations.** The main conversation is the journaled session's own
   stream, at its id and handle. Every other conversation is a child session,
   named by the journaled session's handle and the conversation's suffix, and
   keeps its `conv_…` id.
 - **Relaunch.** A journaled session launched again from the same records with
-  `--name <handle> --replace` takes the handle over (SH-AREQ5), and its base
+  `--name <handle> --replace` takes the handle over (SH-REQ5), and its base
   context is the same seed.
 
 ## How users reach a journaled session
@@ -653,10 +653,10 @@ into one pipeline:
    - a channel binding's target (below);
    - the conversation-kind router's `manager` destination for a new
      conversation
-     ([CKR-AREQ1](External-Conversation-Routing.md#ckr-areq1-one-routing-call-sends-a-new-conversation-to-the-manager-or-to-web-chat));
+     ([CKR-REQ1](External-Conversation-Routing.md#ckr-req1-one-routing-call-sends-a-new-conversation-to-the-manager-or-to-web-chat));
    - an explicit handle or conversation id.
 
-   A handle resolves as every handle does (SH-AREQ7). A destination is always a
+   A handle resolves as every handle does (SH-REQ7). A destination is always a
    journaled session and one of its conversations: the main conversation, an
    existing conversation, or a new one.
 
@@ -692,7 +692,7 @@ into one pipeline:
 | `ah session prompt <HANDLE>`                                        | the caller                         | the main conversation                                                                                                                                                                                                                     |
 | `ah manager ask [--agent <HANDLE>]`                                 | the user, or the asking session    | without `--thread`, a new conversation of the named journaled session: from the user, the user's own; from inside a session, the asking agent's (origin `agent`, `askedBy` naming the asking session); with `--thread`, that thread       |
 
-The `ah manager ask` row is FM28's rule for the Manager (FM-AREQ56, and `ah manager
+The `ah manager ask` row is FM28's rule for the Manager (FM-REQ56, and `ah manager
 ask` → "Who asks" in the `ah manager` CLI reference), applied to any journaled
 session `--agent` names: an ask opens a thread of its own and never posts to the
 main conversation; an agent's ask opens an agent-origin thread.
@@ -723,7 +723,7 @@ configuration is the [three-part context](Manager-Agent.md#the-managers-three-pa
 | index deltas before Behavior File deltas in one commit                                                | `delta-order` = the Workspace Index       |
 | `[WORKSPACE-INDEX-DELTA]`, `[MANAGER-BEHAVIOR-DELTA]`                                                 | each resource's `delta-tag`               |
 | the workspace repositories' commits (`[REPO-COMMIT]`), in the workspace feed's order                  | `[[feeds]]` `feed = "workspace"`          |
-| the FM-AREQ28 distillation prompt                                                                     | `distill-prompt`                          |
+| the FM-REQ28 distillation prompt                                                                      | `distill-prompt`                          |
 | `conversation-stickiness-secs`, `manager.event-forking-ttl`, `max-tokens-in-fork`, `busy-fork-policy` | `[answering]`                             |
 
 `standing-state.org` is a resource, after the Workspace Index, so its rewrites

@@ -262,7 +262,7 @@ for each session file:
       not a backward-compatible change within a lineage
       (docs/Database-Migrations.md rule 8), and the build before FSA10 still
       reads and writes them when a failed hand-over gives it the database
-      back (Live-Upgrades.md LU-AREQ7). Until then two triggers keep the
+      back (Live-Upgrades.md LU-REQ7). Until then two triggers keep the
       marker and the property in step: an older build's registration marks
       `imported`, which starts the generation from its `imported_sessions`
       row, and this build's start marks `imported`, which the older build's
@@ -1807,7 +1807,7 @@ n / (n + 1.2)) / 8`, in `[0, 1)`, so occurrences never lift a session past a
   transcripts cost seconds on 173 sessions and grows with the candidates;
   the latency target is in that section.
 
-  **Replaced by SDS-AREQ17 (approved 2026-12-03 and 2026-12-05):** one ranking
+  **Replaced by SDS-REQ17 (approved 2026-12-03 and 2026-12-05):** one ranking
   serves chat-history and session search
   ([Encrypted-Chat-History-Database.md § "One ranking for chat-history and
   coding-session search"](Encrypted-Chat-History-Database.md#one-ranking-for-chat-history-and-coding-session-search)).

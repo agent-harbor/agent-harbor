@@ -7,9 +7,9 @@ last_updated: 2026-11-03
 # Remote Test Execution
 
 > **Status:** ☐ Proposed, 2026-11-02. Nothing here is implemented. The
-> authoritative requirements below were stated by the operator on 2026-11-02 and
+> requirements below were stated by the operator on 2026-11-02 and
 > become authoritative when the developer confirms them
-> ([Spec-Driven-Development](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
+> ([Spec-Driven-Development](../ah-lib/guides/Spec-Driven-Development.md#requirements-vs-design)).
 > Design choices awaiting the operator are listed in
 > [Open decisions](#open-decisions).
 
@@ -31,9 +31,9 @@ replayed, is the business of a **test runner**, which an
 runner implements and the events every runner emits; it does not depend on any
 particular runner.
 
-## Authoritative Requirements
+## Requirements
 
-### RTX-AREQ1: Front-ends do no test work
+### RTX-REQ1: Front-ends do no test work
 
 ☐ Proposed. Running, discovering and recording tests, and replaying their
 recordings, use no CPU on the machine the user's front-end runs on beyond
@@ -41,7 +41,7 @@ rendering the results. Why: the operator wants UX surfaces free of load so they
 stay responsive. Observed: a full-branch run requested from a front-end on a
 laptop shows no test, compiler or recorder process on that laptop.
 
-### RTX-AREQ2: A test runs where it can, not where the code was written
+### RTX-REQ2: A test runs where it can, not where the code was written
 
 ☐ Proposed. A test can be run on any platform the fleet offers (operating system,
 architecture, other required features), including several at once, independently
@@ -49,7 +49,7 @@ of the executor where the agent wrote the code. Why: tests may exist for several
 operating systems. Observed: a test of a branch developed on a Linux executor is
 run on macOS and Windows from one request, and the results show per platform.
 
-### RTX-AREQ3: Execution backends are pluggable
+### RTX-REQ3: Execution backends are pluggable
 
 ☐ Proposed. What the front-end asks for is an intent; how it is carried out is
 the business of a backend chosen by Agent Harbor. A new backend is added without
@@ -59,7 +59,7 @@ Reprobuild being the more efficient one. Observed: the same request from the sam
 front-end is served by either backend, selected by configuration, with the same
 results shown.
 
-### RTX-AREQ4: Every test in a change can be run and traced from the change view
+### RTX-REQ4: Every test in a change can be run and traced from the change view
 
 ☐ Proposed. In the Tests section of a session's changes (the review record's
 Tests tab, [WebUI-PRD.md](WebUI-PRD.md), and the equivalent view of any other
@@ -83,7 +83,7 @@ shows the run's progress and then an action that opens the replay.
 
 ## REST Surface
 
-Serves: RTX-AREQ1, RTX-AREQ2, RTX-AREQ4.
+Serves: RTX-REQ1, RTX-REQ2, RTX-REQ4.
 
 | Method and path                                | Purpose                                                                                                               |
 | ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
@@ -118,7 +118,7 @@ silently run unrecorded.
 
 ## Events
 
-Serves: RTX-AREQ3, RTX-AREQ4.
+Serves: RTX-REQ3, RTX-REQ4.
 
 Agent Harbor owns one event schema for test runs, version 1, defined in the
 Agent Harbor REST contract. Every runner and every backend emits it; front-ends
@@ -159,7 +159,7 @@ Harbor. A runner that produced a trace as a local file publishes it before
 
 ## Catalog
 
-Serves: RTX-AREQ1.
+Serves: RTX-REQ1.
 
 The catalog of a source is produced by the runners' `discover` operation on an
 executor that has the source, through the same backend contract as a run. It is
@@ -171,7 +171,7 @@ knows its test.
 
 ## Test Runners
 
-Serves: RTX-AREQ3.
+Serves: RTX-REQ3.
 
 An extension declares a test runner in its `extension.toml`
 ([Extensions.md](Extensions.md)): its id (the test-id prefix), the commands an
@@ -182,7 +182,7 @@ optionally, a replay host for its traces. A runner for plain `cargo test` or
 
 ## Backend Contract
 
-Serves: RTX-AREQ3.
+Serves: RTX-REQ3.
 
 ```rust
 trait TestExecutionBackend {
@@ -259,7 +259,7 @@ per-test events and recording.
 
 ## Source
 
-Serves: RTX-AREQ2.
+Serves: RTX-REQ2.
 
 A backend receives `{repo, commit}`. For the Agent Harbor executors backend, the
 commit must be **fetchable from a remote the executor can reach** (decision D2);
@@ -272,7 +272,7 @@ are later optimisations.
 
 ## Traces
 
-Serves: RTX-AREQ1, RTX-AREQ4.
+Serves: RTX-REQ1, RTX-REQ4.
 
 - **Published, not copied.** A trace made on an executor is published to a trace
   store (decision D5) and named by a trace reference: an
@@ -292,7 +292,7 @@ Serves: RTX-AREQ1, RTX-AREQ4.
 
 ## Reuse
 
-Serves: RTX-AREQ1, RTX-AREQ3.
+Serves: RTX-REQ1, RTX-REQ3.
 
 With `reuse: "certified"` (the default), a test that a backend can prove passed
 on that platform at that tree (a Reprobuild test certificate, signed and bound

@@ -16,9 +16,9 @@ The mapping from Semantic roles to actual colors is defined in the [Color Palett
 
 ## Choosing a Theme
 
-<a id="tct-areq1-themes-are-chosen-by-name-or-by-file"></a>
+<a id="tct-req1-themes-are-chosen-by-name-or-by-file"></a>
 
-### TCT-AREQ1: Themes are chosen by name or by file `[status:proposed]`
+### TCT-REQ1: Themes are chosen by name or by file `[status:proposed]`
 
 The `theme` setting of the `[tui]` table names a bundled theme or a TOML file:
 
@@ -28,15 +28,15 @@ theme = "solarized-dark"            # a bundled theme
 # theme = "path/to/my-theme.toml"   # or a file: its roles override the default theme's
 ```
 
-| Name                              | What it is                                                                         |
-| :-------------------------------- | :--------------------------------------------------------------------------------- |
-| `account`                         | The default: the GUI's theme, in true colour (TCT-AREQ3).                          |
-| `catppuccin-mocha`                | The palette [below](#color-palette-catppuccin-mocha).                              |
-| `solarized-dark`                  | The WebUI's `solar-dark` theme, from its tokens (the table below), so both match.  |
-| `solarized-light`                 | The WebUI's `solar-light` theme, the same way.                                     |
-| `high-contrast`                   | The existing high-contrast palette (also `high_contrast = true`).                  |
-| `terminal`                        | Every role is one of the terminal's 16 colours or its default colours (TCT-AREQ2). |
-| `terminal-dark`, `terminal-light` | `terminal` with its dark or light mapping forced.                                  |
+| Name                              | What it is                                                                        |
+| :-------------------------------- | :-------------------------------------------------------------------------------- |
+| `account`                         | The default: the GUI's theme, in true colour (TCT-REQ3).                          |
+| `catppuccin-mocha`                | The palette [below](#color-palette-catppuccin-mocha).                             |
+| `solarized-dark`                  | The WebUI's `solar-dark` theme, from its tokens (the table below), so both match. |
+| `solarized-light`                 | The WebUI's `solar-light` theme, the same way.                                    |
+| `high-contrast`                   | The existing high-contrast palette (also `high_contrast = true`).                 |
+| `terminal`                        | Every role is one of the terminal's 16 colours or its default colours (TCT-REQ2). |
+| `terminal-dark`, `terminal-light` | `terminal` with its dark or light mapping forced.                                 |
 
 A TOML file's roles override the default theme's, as before. The Solarized
 themes map the WebUI tokens of `webui/app/src/app.css` to the roles:
@@ -54,11 +54,11 @@ their status colour over the page.
 
 - _Observed by:_ a unit test that each bundled name resolves and a file still
   overrides; the Solarized token comparison; the TUI stories' theme picker
-  ([WTA-AREQ15](WebUI-Testing-Architecture.md#wta-areq15-the-tuis-own-views-are-captured-into-storybook-from-recorded-sessions-by-key-scripts)).
+  ([WTA-REQ15](WebUI-Testing-Architecture.md#wta-req15-the-tuis-own-views-are-captured-into-storybook-from-recorded-sessions-by-key-scripts)).
 
-<a id="tct-areq2-the-terminal-theme-paints-with-the-terminals-own-palette"></a>
+<a id="tct-req2-the-terminal-theme-paints-with-the-terminals-own-palette"></a>
 
-### TCT-AREQ2: The terminal theme paints with the terminal's own palette `[status:proposed]`
+### TCT-REQ2: The terminal theme paints with the terminal's own palette `[status:proposed]`
 
 Operator, 2026-12-05: a theme selector for the terminal palette as well as
 our own themes. With `theme = "terminal"` the TUI emits no RGB colour: each
@@ -99,14 +99,14 @@ terminal's palette (Solarized, Catppuccin, Dracula…) repaints the whole UI.
   colours: the theme governs what Agent Harbor paints.
 - On a palette whose colour 0 (dark) or 7 (light) equals its background,
   bands fall back to blank rows and `›`, as the no-surface forms of
-  AAT-AREQ15 say.
+  AAT-REQ15 say.
 - _Observed by:_ a TestBackend test that no cell of any view carries an RGB
   colour under `terminal`; and the TUI stories, whose terminal palette
-  picker repaints the `terminal` captures (WTA-AREQ15).
+  picker repaints the `terminal` captures (WTA-REQ15).
 
-<a id="tct-areq3-the-tui-follows-the-accounts-theme-in-true-colour-by-default"></a>
+<a id="tct-req3-the-tui-follows-the-accounts-theme-in-true-colour-by-default"></a>
 
-### TCT-AREQ3: The TUI follows the account's theme in true colour by default `[status:proposed]`
+### TCT-REQ3: The TUI follows the account's theme in true colour by default `[status:proposed]`
 
 Operator, 2026-12-08: "I think we should not shy away from taking over the
 terminal coloring with true color themes. It should be a configuration option
@@ -118,7 +118,7 @@ that can be used to override just the TUI."
   account's GUI theme ([Themes.md THM-1](Design-System/Themes.md),
   [THM-8](Design-System/Themes.md)) in 24-bit colour: every role of the TUI
   theme is taken from that theme's tokens by the token-to-role mapping of
-  TCT-AREQ1, which the Solarized themes already use. Every GUI theme has
+  TCT-REQ1, which the Solarized themes already use. Every GUI theme has
   this mapping, and a test compares them, so a new GUI theme cannot ship
   without it.
 - The TUI takes over the terminal's colours. Every cell it draws carries the
@@ -132,21 +132,21 @@ that can be used to override just the TUI."
   starts. A failed read falls back to the last value it read (kept in the
   user's state directory), else `system`. The TUI never writes the
   account's value.
-- `[tui]` `theme` overrides it for the TUI only (TCT-AREQ1): a named theme,
+- `[tui]` `theme` overrides it for the TUI only (TCT-REQ1): a named theme,
   a TOML file, or `terminal` for those who want the terminal's own palette
-  (TCT-AREQ2).
+  (TCT-REQ2).
 - A terminal without true colour (no `COLORTERM=truecolor|24bit` and no
   terminfo `Tc`/`RGB`) gets the same theme reduced to the 256-colour cube,
   never the 16 colours. `[tui]` `color_depth = "truecolor" | "256"` forces
-  either; TCT-AREQ4 adds the lower rungs (`16`, `none`) and the ASCII glyphs.
+  either; TCT-REQ4 adds the lower rungs (`16`, `none`) and the ASCII glyphs.
 - _Observed by:_ a test that each GUI theme resolves to a TUI theme whose
   roles match its tokens; a TestBackend test that under `account` every
   drawn cell has an RGB background; the TUI stories' theme picker, which
   lists every GUI theme.
 
-<a id="tct-areq4-every-indicator-has-a-form-at-each-rung-of-the-fallback-ladder"></a>
+<a id="tct-req4-every-indicator-has-a-form-at-each-rung-of-the-fallback-ladder"></a>
 
-### TCT-AREQ4: Every indicator has a form at each rung of the fallback ladder `[status:approved]`
+### TCT-REQ4: Every indicator has a form at each rung of the fallback ladder `[status:approved]`
 
 _Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
 
@@ -154,29 +154,29 @@ Operator, 2026-12-08: "your indicator system need to have fallbacks for no
 colors, no unicode, etc". The TUI picks a colour depth and a glyph set at
 start, each detected and each overridable, and draws every indicator in the
 form its rung defines
-([Agent-Activity-TUI-PRD.md → AAT-AREQ15](Agent-Activity-TUI-PRD.md#aat-areq15); the
+([Agent-Activity-TUI-PRD.md → AAT-REQ15](Agent-Activity-TUI-PRD.md#aat-req15); the
 design rationale is
 [TUI-Activity-Design-Directions.md §26](Design-System/TUI-Activity-Design-Directions.md#26-the-fallback-ladder)):
 
-| Rung        | Colour                                                         | Glyphs  |
-| :---------- | :------------------------------------------------------------- | :------ |
-| `truecolor` | the account's theme in 24-bit colour (TCT-AREQ3)               | Unicode |
-| `256`       | the same theme reduced to the xterm 256-colour cube            | Unicode |
-| `16`        | the terminal's own palette, the `terminal` mapping (TCT-AREQ2) | Unicode |
-| `none`      | no colour at all: shape and SGR attributes carry every state   | Unicode |
-| `ascii`     | any of the above                                               | ASCII   |
+| Rung        | Colour                                                        | Glyphs  |
+| :---------- | :------------------------------------------------------------ | :------ |
+| `truecolor` | the account's theme in 24-bit colour (TCT-REQ3)               | Unicode |
+| `256`       | the same theme reduced to the xterm 256-colour cube           | Unicode |
+| `16`        | the terminal's own palette, the `terminal` mapping (TCT-REQ2) | Unicode |
+| `none`      | no colour at all: shape and SGR attributes carry every state  | Unicode |
+| `ascii`     | any of the above                                              | ASCII   |
 
 - **Colour depth**, first match wins: `NO_COLOR` set and not empty, or
   `TERM=dumb` → `none`; `[tui]` `color_depth = "truecolor" | "256" | "16" |
 "none"`; `COLORTERM=truecolor|24bit` or terminfo `Tc`/`RGB` →
   `truecolor`; terminfo `colors` ≥ 256 → `256`; `colors` ≥ 8 → `16`;
-  otherwise `none`. `theme = "terminal"` (TCT-AREQ2) is `16` at any depth.
+  otherwise `none`. `theme = "terminal"` (TCT-REQ2) is `16` at any depth.
 - **Glyphs**: `[tui]` `glyphs = "auto" | "unicode" | "ascii"`; `auto` is
   `unicode` when the locale's character set (`LC_ALL`, then `LC_CTYPE`, then
   `LANG`) is UTF-8 and `TERM` is not `linux` (the Linux console's fonts lack
   braille), `ascii` otherwise. In `ascii` each glyph is drawn as its ASCII
   form from the vocabulary table
-  ([Agent-Activity-TUI-PRD.md → AAT-AREQ13](Agent-Activity-TUI-PRD.md#aat-areq13)), block elements (rounded corners, half
+  ([Agent-Activity-TUI-PRD.md → AAT-REQ13](Agent-Activity-TUI-PRD.md#aat-req13)), block elements (rounded corners, half
   cells) become full cells (square corners) and nothing non-ASCII is
   written.
 - **At `none`** the TUI writes no colour SGR (30–49, 90–107, `38;…`,
@@ -185,7 +185,7 @@ design rationale is
   marked (the selected item of a menu, the pinned message, the shown view's
   button, a question's label).
 - **Motion** composes with every rung: `ui.motion = reduced` draws each
-  state's static glyph (AAT-AREQ14).
+  state's static glyph (AAT-REQ14).
 - _Observed by_ (planned): TestBackend tests that under `color_depth =
 "none"` no cell carries a colour and under `glyphs = "ascii"` no cell
   holds a non-ASCII character; the design stories' ladder picker (casts for
@@ -199,7 +199,7 @@ The default theme is based on **Catppuccin Mocha**, optimized for dark terminal 
 | :--------------------------- | :-------- | :---------------------------------------------- |
 | **base**                     | `#14141E` | Main application background                     |
 | **surface**                  | `#1E1E2D` | Card and panel backgrounds                      |
-| **surface_selected**         | `#2B2C40` | The selected card's band (AAT-AREQ1)            |
+| **surface_selected**         | `#2B2C40` | The selected card's band (AAT-REQ1)             |
 | **surface_raised**           | `#313244` | Chips, the Hero Card, the docked bars           |
 | **surface_attention**        | `#2E2630` | A card that blocks on the user (AGENT QUESTION) |
 | **text**                     | `#CDD6F4` | Primary content text                            |

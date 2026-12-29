@@ -221,7 +221,7 @@ the same way, wherever it runs
 ([Manager-Agent.md → Commit deltas](Manager-Agent.md#commit-deltas)).
 _Manager decision 2026-12-19, open to the operator's veto._ The Manager's tracked branches are each
 repository's mainline and agentic mainline
-([Manager-Agent.md → FM-AREQ41](Manager-Agent.md#fm-areq41-areqs-live-in-spec-files-the-ledger-scans-the-agentic-mainlines-and-the-active-branches)).
+([Manager-Agent.md → FM-REQ41](Manager-Agent.md#fm-req41-areqs-live-in-spec-files-the-ledger-scans-the-agentic-mainlines-and-the-active-branches)).
 
 ## Subscribers
 

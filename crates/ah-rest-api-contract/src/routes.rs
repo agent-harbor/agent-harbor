@@ -15,9 +15,10 @@
 #![allow(dead_code)]
 
 use crate::{
-    CreateTaskRequest, CreateTaskResponse, InboxResponse, PreventedHaltLeafTable, ProblemDetails,
-    RespondToFeedbackRequest, RespondToFeedbackResponse, Session, SessionEvent,
-    SessionLifecycleEvent, SessionListResponse, SessionPromptRequest, SessionPromptResponse,
+    CreateTaskRequest, CreateTaskResponse, FeedbackTagsChange, FeedbackTagsResponse, InboxResponse,
+    PreventedHaltLeafTable, ProblemDetails, RespondToFeedbackRequest, RespondToFeedbackResponse,
+    Session, SessionEvent, SessionLifecycleEvent, SessionListResponse, SessionPromptRequest,
+    SessionPromptResponse,
 };
 
 /// Create a task: one session per agent the request names.
@@ -139,6 +140,49 @@ pub fn prompt_session() {}
 )]
 pub fn respond_to_session_question() {}
 
+/// Change the tags of a feedback request a session raised
+/// (`specs/Agent-Feedback.md` § Tags): `clear` or `set`, then `remove`, then
+/// `add`, the result normalized. A change that leaves the tags as they are
+/// writes nothing. On a daemon, a connected server's session has its change
+/// forwarded to that server.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/sessions/{id}/feedback/{request}/tags",
+    tag = "sessions",
+    params(
+        ("id" = String, Path, description = "The session id"),
+        ("request" = String, Path, description = "The feedback request's id, as the inbox item's `requestId`")
+    ),
+    request_body = FeedbackTagsChange,
+    responses(
+        (status = 200, description = "The tags the request carries after the change", body = FeedbackTagsResponse),
+        (status = 400, description = "Not a tags change, or a tag the rules refuse", body = ProblemDetails),
+        (status = 403, description = "A restricted Manager token (not on its allowlist)", body = ProblemDetails),
+        (status = 404, description = "No such feedback request of that session for the caller", body = ProblemDetails)
+    )
+)]
+pub fn patch_session_feedback_tags() {}
+
+/// Change the tags of a feedback request of a task (`specs/Agent-Feedback.md`
+/// § Tags), as [`patch_session_feedback_tags`] does by its session.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/tasks/{id}/feedback/{fid}/tags",
+    tag = "feedback",
+    params(
+        ("id" = String, Path, description = "The task id"),
+        ("fid" = String, Path, description = "The feedback request's id")
+    ),
+    request_body = FeedbackTagsChange,
+    responses(
+        (status = 200, description = "The tags the request carries after the change", body = FeedbackTagsResponse),
+        (status = 400, description = "Not a tags change, or a tag the rules refuse", body = ProblemDetails),
+        (status = 403, description = "A restricted Manager token (not on its allowlist)", body = ProblemDetails),
+        (status = 404, description = "No such feedback request of that task for the caller", body = ProblemDetails)
+    )
+)]
+pub fn patch_feedback_tags() {}
+
 /// Ask the session's agent to wrap up and stop.
 #[utoipa::path(
     post,
@@ -172,7 +216,10 @@ pub fn stream_session_lifecycle() {}
     tag = "inbox",
     params(
         ("org_id" = Option<String>, Query, description = "Only this organization's sessions"),
-        ("project_id" = Option<String>, Query, description = "Only this project's sessions")
+        ("project_id" = Option<String>, Query, description = "Only this project's sessions"),
+        ("q" = Option<String>, Query, description = "A search (`specs/Inbox-Prioritization.md` § Searching the inbox): `tag:<value>`, `session:<value>` and bare terms; only the matching items, each keeping its `position` in the whole inbox"),
+        ("tag" = Option<String>, Query, description = "Adds the term `tag:<tag>` to the search"),
+        ("session" = Option<String>, Query, description = "Adds the term `session:<session>` to the search")
     ),
     responses(
         (status = 200, description = "The waiting items, in order", body = InboxResponse)

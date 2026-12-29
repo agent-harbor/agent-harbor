@@ -13,7 +13,7 @@
   :related_specs: [[file:../specs/Terminal-Multiplexers/tmux.md][Terminal-Multiplexers/tmux.md § The AH View Button]]
   :END:
 
-  Each milestone cites the requirements it delivers (TMUX-AREQn in
+  Each milestone cites the requirements it delivers (TMUX-REQn in
   specs/Terminal-Multiplexers/tmux.md). The button is in the dotfiles
   repository (bin/tmux-ah-split, stow/tmux/ah-buttons.conf); the viewer,
   daemon and recorder are here. Every end-to-end test drives a private tmux
@@ -29,7 +29,7 @@
    :END:
 
 *** Deliverables
-    - [x] TMUX-AREQ1 to TMUX-AREQ3 with design and observable checks in specs/Terminal-Multiplexers/tmux.md
+    - [x] TMUX-REQ1 to TMUX-REQ3 with design and observable checks in specs/Terminal-Multiplexers/tmux.md
     - [x] Measurements of the delay and the garbled view on nixos-ci-bare-002, in the spec
 
 *** Verification
@@ -37,7 +37,7 @@
       description: Markdown, spelling and prose lint of the specs passes
       status: pending
 
-** M1: The button opens the pane's own session, refuses when unsure, paints at once (TMUX-AREQ1, TMUX-AREQ2 placeholder, TMUX-AREQ3 no F4) — dotfiles
+** M1: The button opens the pane's own session, refuses when unsure, paints at once (TMUX-REQ1, TMUX-REQ2 placeholder, TMUX-REQ3 no F4) — dotfiles
    :PROPERTIES:
    :status: in_progress
    :depends_on: M0
@@ -71,7 +71,7 @@
       description: a real pty click opens the native view and sends no F4
       status: pending
 
-** M2: The viewer paints before the moments arrive; moments cost does not grow with the recording (TMUX-AREQ2)
+** M2: The viewer paints before the moments arrive; moments cost does not grow with the recording (TMUX-REQ2)
    :PROPERTIES:
    :status: planned
    :depends_on: M0
@@ -92,7 +92,7 @@
       description: e2e on a private tmux socket against a local daemon session with a 4 MB recording: from starting ah session view to the session's text on screen is under 1 s
       status: pending
 
-** M3: The view shows the session's current screen (TMUX-AREQ3)
+** M3: The view shows the session's current screen (TMUX-REQ3)
    :PROPERTIES:
    :status: planned
    :depends_on: M0

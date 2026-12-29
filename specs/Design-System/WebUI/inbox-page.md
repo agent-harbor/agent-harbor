@@ -1,4 +1,4 @@
-<!-- cspell:words AREQ AREQs taskdetails INBP WINBOX collaprsed -->
+<!-- cspell:words requirement requirements taskdetails INBP WINBOX collaprsed -->
 <!-- cspell:ignoreRegExp /[a-z0-9]+(-[a-z0-9]+)*--[a-z0-9-]+/g -->
 
 # Inbox page — design brief
@@ -17,7 +17,7 @@ brief owns the centre column's toolbar and cards, the item block at the top
 of the right sidebar, the refresh control and the page's states.
 
 **Implements:**
-[WebUI-PRD.md → WINBOX-AREQ1](../../WebUI-PRD.md#winbox-areq1-show-all-in-the-bells-list-opens-the-inbox-page-every-item-as-a-long-list-of-cards-statusproposed)
+[WebUI-PRD.md → WINBOX-REQ1](../../WebUI-PRD.md#winbox-req1-show-all-in-the-bells-list-opens-the-inbox-page-every-item-as-a-long-list-of-cards-statusproposed)
 (proposed). The order is the server's
 ([Inbox-Prioritization.md § Next-Item Selector](../../Inbox-Prioritization.md#next-item-selector));
 the read is `GET /api/v1/inbox`
@@ -26,7 +26,7 @@ the read is `GET /api/v1/inbox`
 **Operator request** (2026-12-03, verbatim): "the popup displayed when
 clicking the inbox bell icon should offer a way to take the user to a
 dedicated page where all inbox items are displayed as a long scrollable list
-(the same type of display we use to list all issues or AREQs). Focusing a
+(the same type of display we use to list all issues or requirements). Focusing a
 card or clicking links inside it would still use the right column to load
 relevant content. The list should be sorted by the regular inbox priority
 and auto updated from time to time (not constantly as this may be too
@@ -58,7 +58,7 @@ feed of its originating session somehow".
 The page is optimized for that case: under an active Manager nearly every item
 is a (reframed) question or an approval, and the person works the list top to
 bottom, answering or deciding **in the card**. The right column is context for
-the focused card (its session, its changes or AREQs), never where a decision is
+the focused card (its session, its changes or requirements), never where a decision is
 made. Every form and every decision in a card is the component the task page
 (or the changes sidebar) already uses for it, mounted as is: there is no second
 question form, approval card, composer, terminal or activity feed.
@@ -117,7 +117,7 @@ question form, approval card, composer, terminal or activity feed.
   like a new order, until the form is sent or emptied.
 - **INBP-6 The right sidebar** is the focused card's context: the item's
   header and **Open session** above the session's changes sidebar (its
-  changes, its AREQs), one rule between them. It holds no form: a decision is
+  changes, its requirements), one rule between them. It holds no form: a decision is
   made in the card.
 - **INBP-7 States**: skeletons (WSI-42's), empty ("Nothing waits for you"),
   failed first read (centred, Retry), failed later read (toolbar line),
@@ -153,11 +153,78 @@ question form, approval card, composer, terminal or activity feed.
   the agent**.
 - **INBP-13 Peek.** Every card has **Peek** (a `btn-ghost btn-sm` in its header
   row; `p` or Space): it opens the session's latest activity under the card —
-  the task page's activity feed in its embedded size (as TDP-AREQ26's embedded
+  the task page's activity feed in its embedded size (as TDP-REQ26's embedded
   session view), read-only, scrolled to the end, `max(320px, 40vh)` high, one
   Tab stop, Escape closes it. One peek is open at a time; it reads the session
   only when opened (a closed card reads nothing). **Open session** still opens
   the task page.
+
+## 3. Search, tags and the originating session
+
+**Implements:**
+[WebUI-PRD.md → WINBOX-REQ4](../../WebUI-PRD.md#winbox-req4-the-inbox-is-searched-by-tag-or-session-and-next-and-back-walk-the-matches)
+(approved 2026-12-26); the grammar and the scoped walk are
+[Inbox-Prioritization.md § Searching the inbox](../../Inbox-Prioritization.md#searching-the-inbox).
+
+- **INBP-14 The search field.** The toolbar's first control (INBP-4 keeps its one
+  48 px row): an `input type="search"`, 28 px high, 240 px wide (the toolbar's
+  free width on a phone), placeholder "Search tag or session", `aria-label`
+  "Search the inbox by tag or session", with a clear (×) button while it holds
+  text. It applies as typed (debounced 150 ms) and on Enter; Escape in it clears
+  it. The page's `?q=` is its value (`history.replaceState`, so typing does not
+  fill the browser's history), so a search survives a reload and can be linked;
+  `/` focuses it when not typing.
+- **INBP-15 The count and Back / Next.** With a search active, the count reads
+  "k of M matching" (`k` the focused card's place among the matches, "M
+  matching" with none focused), and two `btn-ghost btn-sm` buttons, **‹ Back** and
+  **Next ›**, step the focus through the matching cards (as `j` / `k` do, which
+  move through the matching cards only), each disabled at its end. Without a
+  search the count is "12 waiting" as before and Back / Next step through every
+  card. After an answer the focus moves to the next matching card (INBP-10).
+- **INBP-16 The empty match.** A search with no match replaces the cards with one
+  centred block: "No waiting item matches `<query>`" and a `btn-secondary`
+  **Clear search**, which clears the field and `?q=` and shows every card again.
+  Back and Next are disabled. Held reads (INBP-5) still count against the whole
+  inbox, so a new matching item is announced like any other.
+- **INBP-17 Tags and the originating session on every item.** Every card's header
+  row (INBP-3), every collapsed summary and every row of the bell's list
+  (`InboxItemSummary`, one component), and the right sidebar's item block show
+  the item's **originating session** and its **tags**:
+  - the originating session is a pill-shaped `<button type="button">` (11 px,
+    `rounded-full`, `border-bdr-subtle`, the session icon, the session's label,
+    else its task's title, truncated at 32 characters with the full label in its
+    `title`); an item no session or task raised shows none;
+  - each tag is a pill `<button type="button">` (11 px mono, `#` before the
+    tag, `bg-surface-sunken`, truncated at 24 characters with the full tag in its
+    `title`), in the order the request carries them, after the session pill;
+  - both are keyboard-reachable Tab stops with the `focus-ring`, activated by
+    Enter or Space, with `aria-label` "Show inbox items tagged <tag>" and "Show
+    inbox items from <session label>". Activating one sets the search to
+    `tag:<tag>` or `session:<session id>` and goes to `/inbox?q=…&item=…` with
+    the first match focused (on the page it updates the field and `?q=` in place,
+    and keeps the focused card when that card matches, else focuses the first
+    waiting card that does). The click never reaches the card (no focus change
+    from the card's own click handler, no form submit). A tag or session holding
+    a space, a quote or a backslash is quoted, `"` and `\` escaped as `\"` and
+    `\\`.
+  - The pill whose term is the active search is drawn selected
+    (`border-brand-primary`), so the person sees why the list is narrowed.
+- **INBP-18 Live tags.** A tag change made by an agent while the page is open
+  arrives with the next read (the inbox stream's `rank` frame) and updates the
+  card's pills in place under the refresh rule (INBP-5): a card whose form holds
+  unsent input keeps it, a new item that matches is counted as new, and a shown
+  card that stops matching keeps its slot and is counted ("1 no longer
+  matching") until the held read is applied. Changing the search is the
+  person's own act, so it shows the last read's matches at once.
+- **INBP-19 The bell's list.** The bell's list has no search field; it shows the
+  tab's search (one per tab, the one the page's `?q=` sets), as a line above its
+  rows: "M matching `<query>`" and a `btn-ghost btn-sm` **Clear search**. Its rows
+  are the matches, and Next beside the bell (Alt+]) and Back (Alt+[) step only
+  through them. **Clear search** clears the tab's search; on `/inbox` it also
+  drops `?q=` (`replace`, keeping `item`), so the page shows every card again.
+  The bell's **Show all** opens `/inbox?q=…` with the search kept. The Input
+  Required Modal is retired ([WebUI-PRD.md](../../WebUI-PRD.md)); the page and
+  the bell's list are its successors and both carry the search.
 
 ## 9. Review groups and captures
 

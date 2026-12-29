@@ -3953,7 +3953,7 @@
     A =session.messaged= event for a session idle at its prompt, with no turn
     started since the event was appended, is typed there once by TUI
     injection after =notifications.idle-backstop= (default 10 s), whatever
-    the session's channel (=specs/Agent-Notification-Channel.md= ANC-AREQ7,
+    the session's channel (=specs/Agent-Notification-Channel.md= ANC-REQ7,
     "Every channel has an idle backstop", approved 2026-12-10 by ZK, relayed
     by agent-upgrades; =specs/Configuration.md= "[notifications] Section";
     issue
@@ -3969,7 +3969,7 @@
       =ah agent notifications=, waking or not), a session idle at its prompt
       with no turn started since a =session.messaged= event was appended,
       for =notifications.idle-backstop=, has the event typed once by TUI
-      injection, in the channel's frame with the event's id (ANC-AREQ5's
+      injection, in the channel's frame with the event's id (ANC-REQ5's
       =id= attribute) and no tag. The recorder advances its =tui-inject=
       cursor after typing, so it never types an event twice.
     - [ ] It types through the fallback's gate: only into an empty composer,
@@ -3983,14 +3983,14 @@
       route, as on the others.
     - [X] Spec gap closed: an attached =ah agent notifications= is an active
       channel whether or not its harness wakes the agent, and the idle
-      backstop covers it (ANC-AREQ7, approved 2026-12-10 by ZK, relayed by
+      backstop covers it (ANC-REQ7, approved 2026-12-10 by ZK, relayed by
       agent-upgrades; the tighter rule counting only readers that reach the
       agent was offered and not taken).
 
 *** Verification
     - test_name: an_agent_message_to_an_idle_native_hook_session_is_typed_once
       file: tests/e2e-tests/acp-client-runs-scenario/notification_inject_matrix.rs
-      description: A peer session's message to a =native-hook= session idle at its prompt is typed there once, after the idle wait, as the event with its id, and starts a turn. A turn started before the wait ends cancels the typing. ANC-AREQ7's observed line for idle sessions.
+      description: A peer session's message to a =native-hook= session idle at its prompt is typed there once, after the idle wait, as the event with its id, and starts a turn. A turn started before the wait ends cancels the typing. ANC-REQ7's observed line for idle sessions.
       status: pending
     - test_name: an_agent_message_to_an_idle_proxy_inject_session_is_typed_once
       file: tests/e2e-tests/acp-client-runs-scenario/notification_inject_matrix.rs
@@ -4017,7 +4017,7 @@
 
     Governing text, landed in 1b7c33f3914 (approved 2026-12-09 by ZK,
     relayed by agent-upgrades):
-    - =specs/Agent-Notification-Channel.md= ANC-AREQ7: "A message from
+    - =specs/Agent-Notification-Channel.md= ANC-REQ7: "A message from
       another session carries its text inline" and "The fallback mimics the
       fleet tooling";
     - =specs/REST-Service/API.md= § Send Prompt to Existing Session, "A
@@ -4129,12 +4129,12 @@
 *** Goal
     A diagnostic lists the sessions with no active channel, and a command
     tells such a session to start =ah agent notifications=
-    (=specs/Agent-Notification-Channel.md= ANC-AREQ7, the "Later, once
+    (=specs/Agent-Notification-Channel.md= ANC-REQ7, the "Later, once
     delivery is proven reliable" bullet).
 
     Starts only once delivery is proven reliable, as the operator asked. The
     command names, output and the evidence that counts as "proven" are spec
-    gaps: propose them in ANC-AREQ7 and get them approved before building.
+    gaps: propose them in ANC-REQ7 and get them approved before building.
 
 *** Deliverables
     - [ ] Spec text for the diagnostic and the command, approved.
@@ -4167,7 +4167,7 @@
 
     Governing text (approved 2026-12-17 by ZK, relayed by agy-cloud-mgr;
     payload and kind defaults approved the same day by agy-cloud-mgr):
-    - =specs/Agent-Notification-Channel.md= ANC-AREQ8;
+    - =specs/Agent-Notification-Channel.md= ANC-REQ8;
     - =specs/REST-Service/API.md= § Append a Notification to a Session's
       Channel;
     - =specs/CLI/session.md= § ah session notify.

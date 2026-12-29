@@ -10,7 +10,7 @@ human-factors rules, evaluation criteria, how to report) and the format of
 The user calls an open feedback request a **question** (a **notice** for an
 `information` request); "feedback request" is the name in the specs, the API
 and the code only
-([TDP-AREQ22](../../WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
+([TDP-REQ22](../../WebUI-Task-Details-Page.md#tdp-req22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
 This brief covers every place a question is seen or answered: the strip of
 rows at the top of the central column, the form a row grows into when it
 opens (structured controls and agent-written HTML), the full-screen lightbox, the
@@ -38,7 +38,7 @@ agent is waiting on them. The surface must make these fast:
 
 ## 2. Elements and states
 
-Sources: [TDP-AREQ22](../../WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column),
+Sources: [TDP-REQ22](../../WebUI-Task-Details-Page.md#tdp-req22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column),
 [Agent-Feedback.md → WebUI presentation](../../Agent-Feedback.md#webui-presentation),
 [Feedback types](../../Agent-Feedback.md#feedback-types),
 [Rich media attachments](../../Agent-Feedback.md#rich-media-attachments-for-structured-types),
@@ -84,7 +84,7 @@ questions a header line (11 px) "Questions 7–9 of 12", ‹ › buttons of
 - **FB-7** The strip stays at the very top of the column above the GUI feed,
   the TUI terminal and the LLM view alike, and opening, paging or
   answering never moves the feed, the terminal or the Instructions Card
-  (TDP-AREQ22's observable check).
+  (TDP-REQ22's observable check).
 - **FB-8** Questions appear on the home / Manager conversation page the same
   way ([Feedback Request UI](../../WebUI-PRD.md#feedback-request-ui)).
   Built (branch `ux-gaps`, 2026-11-24): `HomePageView` draws the task page's
@@ -211,7 +211,7 @@ Send, Close), the stage, ‹ › arrows at the sides.
 
 - **FB-22** The status bar's bell and **Next in inbox** (`Alt+]`) are the
   only global indicators (no badge in the top bar, no sidebar entry,
-  [TDP-AREQ21](../../WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-global-shortcuts-and-the-inbox-on-the-left-contextual-shortcuts-on-the-right));
+  [TDP-REQ21](../../WebUI-Task-Details-Page.md#tdp-req21-the-status-bar-is-one-line-global-shortcuts-and-the-inbox-on-the-left-contextual-shortcuts-on-the-right));
   Next onto a question opens its row with the strip paged to it.
 - **FB-23** User-facing wording says **question**: the status bar's
   contextual text currently reads "Feedback requested"
@@ -229,7 +229,7 @@ Send, Close), the stage, ‹ › arrows at the sides.
   vocabulary and control styles as 2.1–2.3, or their story title says
   "Legacy" and they are excluded from the review. (`FeedbackRequestCard`,
   the task-details `FeedbackBadge` and `FeedbackInbox` were removed,
-  2026-11-24: questions are `AgentQuestionCard` rows, TDP-AREQ22, and the
+  2026-11-24: questions are `AgentQuestionCard` rows, TDP-REQ22, and the
   status bar's inbox.) No hard-coded `cyan-*`,
   `amber-*`, `gray-*`, `green-*` in any that stays.
 
@@ -264,7 +264,7 @@ at 1280, 652 px at 1600, 812 px at 1920. Strip of two rows: 69 px.
   that asks for reduced motion) the row opens and closes at once.
   The grown row covers the feed for the pointer too: no fork point of the
   feed shows or answers inside it (the feed is an isolated stacking context
-  under the strip's z-20 slot; TDP-AREQ7, FEED-39). The open row is one
+  under the strip's z-20 slot; TDP-REQ7, FEED-39). The open row is one
   unit, the question, its content or the agent's form, and its Send, with
   no fork point anywhere in it. The operator, 2026-11-25: "There is an
   issue within the dialogs. The "fork here" UI appears when the mouse is on
@@ -364,7 +364,7 @@ at 1280, 652 px at 1600, 812 px at 1920. Strip of two rows: 69 px.
   motion tokens (180 ms ease-out); the lightbox fades ≤ 150 ms; with motion
   off (`ui.motion` Off, or System on an OS that asks for reduced motion) both appear without
   animation. No pulse on rows (no infinite or attention animation,
-  [PLB-AREQ9](../../WebUI-Task-Page-Load-Budget.md#plb-areq9-no-infinite-animation-runs-on-an-idle-page)).
+  [PLB-REQ9](../../WebUI-Task-Page-Load-Budget.md#plb-req9-no-infinite-animation-runs-on-an-idle-page)).
 - **FB-53** Disabled states (‹ at page 1, Submit without a choice) are
   recognisably disabled (≥ 3:1 less salient yet still legible) and carry
   `disabled`, not only a colour.
@@ -443,7 +443,7 @@ agent adds them; names proposed):
   `…--question-disclaimer-refused` — FB-12.
 - `pages-taskdetails-questions--question-annotated` — three marks with
   comments — FB-14.
-- The Manager's questions (TDP-AREQ26,
+- The Manager's questions (TDP-REQ26,
   [Agent-Feedback.md → Related options](../../Agent-Feedback.md#related-options); names
   proposed): `pages-taskdetails-questions--reframed-blocking-question`,
   `…--reframed-async-request`, `…--passed-on-with-proposal`, `…--manager-composing`,

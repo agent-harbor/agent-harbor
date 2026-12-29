@@ -5,7 +5,7 @@
 //! terminals and managers. Every command reads the order the server's
 //! next-item selector computes (`GET /api/v1/inbox`); none computes its own.
 //!
-//! Implemented: `ah inbox list`, `answer` and `approve` (FM-AREQ54; the latter
+//! Implemented: `ah inbox list`, `answer` and `approve` (FM-REQ54; the latter
 //! two are thin clients of the session question-answer and permission routes,
 //! see [`plan_answer`] and [`plan_approve`]). `watch`, `next` and `prev` need the inbox
 //! stream and the server cursors (Fleet-and-Campaign-Manager FM9,
@@ -38,6 +38,10 @@ pub enum InboxCommands {
     /// (`POST /api/v1/sessions/{id}/feedback/{request}/respond`, `confirm`). An approval
     /// request (AREQ) is the operator's and is refused
     Approve(InboxApproveArgs),
+    /// Change the tags of the feedback request behind an inbox item
+    /// (`PATCH /api/v1/sessions/{id}/feedback/{request}/tags`), and print the
+    /// tags it carries after the change
+    Tag(InboxTagArgs),
     /// The email threads agents conduct (EML-AREQ3): whose turn, new replies,
     /// follow-ups; record a reply, set a follow-up or close a thread
     Threads {
@@ -58,6 +62,17 @@ pub struct InboxAnswerArgs {
     /// The answer
     #[arg(value_name = "TEXT")]
     pub text: String,
+}
+
+#[derive(Args, Clone)]
+pub struct InboxTagArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    /// The inbox item's id (the `id` of `ah inbox list --json`)
+    #[arg(value_name = "ITEM_ID")]
+    pub item_id: String,
+    #[command(flatten)]
+    pub tags: crate::feedback_cmd::TagChangeArgs,
 }
 
 #[derive(Args, Clone)]
@@ -140,6 +155,51 @@ pub fn plan_answer(items: &[InboxItem], item_id: &str, text: &str) -> Result<Inb
         path: act_path(session, request, "feedback") + "/respond",
         body: serde_json::json!({ "response": { "text": text } }),
         session_id: session.to_string(),
+    })
+}
+
+/// `ah inbox tag`: the route that changes the tags of the feedback request
+/// behind `item_id` (`specs/Agent-Feedback.md` § Tags): on its session, or on
+/// its task for an item no session raised. Only an `async_feedback` item, or a
+/// `blocked_question` parked under a request id, has one; the body is the
+/// caller's change.
+pub fn plan_tag(
+    items: &[InboxItem],
+    item_id: &str,
+    change: &ah_rest_api_contract::FeedbackTagsChange,
+) -> Result<InboxAct> {
+    let item = find_item(items, item_id)?;
+    if !matches!(
+        item.kind,
+        InboxItemKind::BlockedQuestion | InboxItemKind::AsyncFeedback
+    ) {
+        anyhow::bail!(
+            "inbox item {item_id} is a {}, not a question: `ah inbox tag` tags the feedback request behind a blocked_question or async_feedback item",
+            kind_name(item.kind)
+        );
+    }
+    let request = item_request(item, "tag")?;
+    let (path, owner) = match (&item.session, &item.task_id) {
+        (Some(session), _) => (
+            act_path(&session.id, request, "feedback") + "/tags",
+            session.id.clone(),
+        ),
+        (None, Some(task)) => (
+            format!(
+                "/api/v1/tasks/{}/feedback/{}/tags",
+                urlencoding::encode(task),
+                urlencoding::encode(request)
+            ),
+            task.clone(),
+        ),
+        (None, None) => anyhow::bail!(
+            "inbox item {item_id} belongs to no session and no task, so there is nothing for `ah inbox tag` to resolve"
+        ),
+    };
+    Ok(InboxAct {
+        path,
+        body: serde_json::to_value(change)?,
+        session_id: owner,
     })
 }
 
@@ -236,6 +296,17 @@ pub struct InboxListArgs {
     /// question parked by an agent that has exited is left out.
     #[arg(long)]
     pub live_blocking: bool,
+    /// Only the items matching this search: tag names, session names and
+    /// ids, `tag:<name>`, `session:<name>` (every term must match)
+    #[arg(long, value_name = "QUERY")]
+    pub search: Option<String>,
+    /// Only the items carrying this tag (adds the term `tag:<TAG>`)
+    #[arg(long, value_name = "TAG")]
+    pub tag: Option<String>,
+    /// Only the items of sessions matching this name or id (adds the term
+    /// `session:<QUERY>`)
+    #[arg(long, value_name = "QUERY")]
+    pub session: Option<String>,
 }
 
 /// The kind name of a browser handoff in `ah inbox list` (`--kind`, and the
@@ -267,12 +338,25 @@ fn parse_kind(value: &str) -> Result<ListKind, String> {
 }
 
 impl InboxListArgs {
+    /// The search `--search`, `--tag` and `--session` make together (empty
+    /// when none is given).
+    pub fn search(&self) -> ah_rest_api_contract::InboxSearch {
+        ah_rest_api_contract::InboxSearch::from_params(
+            self.search.as_deref(),
+            self.tag.as_deref(),
+            self.session.as_deref(),
+        )
+    }
+
     /// Whether the selection keeps browser handoffs: no `--kind`, or one
     /// naming them, and no `--status` (a handoff is not a session item, so a
     /// session status selects none).
     fn wants_handoffs(&self) -> bool {
+        // A search names tags and sessions; a handoff has neither, so a
+        // search lists none.
         !self.live_blocking
             && self.status.is_none()
+            && self.search().is_empty()
             && (self.kind.is_empty() || self.kind.contains(&ListKind::BrowserHandoff))
     }
 }
@@ -305,6 +389,19 @@ pub async fn handle_inbox_command(
             let act = plan_approve(&inbox.items, &args.item_id)?;
             perform(&target, act, &format!("Approved {}", args.item_id), json).await
         }
+        InboxCommands::Tag(args) => {
+            // Refused before any connection: a call that changes nothing.
+            let change = args.tags.change()?;
+            let target = args.rest.client_or_observe_local_daemon(config).await?;
+            let inbox = target.rest_client().get_inbox().await?;
+            let act = plan_tag(&inbox.items, &args.item_id, &change)?;
+            let answer: serde_json::Value = target.patch_json(&act.path, &act.body).await?;
+            if json {
+                print_json(&answer)
+            } else {
+                write_stdout_line(crate::feedback_cmd::render_tags_line(&answer))
+            }
+        }
         InboxCommands::List(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
             // A cold hub reads every session's history before it answers
@@ -312,7 +409,11 @@ pub async fn handle_inbox_command(
             // say so on stderr, so a slow read does not look like a hang or
             // an empty inbox, and stdout keeps only the list (or the JSON).
             let inbox = with_progress(
-                target.rest_client().get_inbox(),
+                target.rest_client().get_inbox_matching(
+                    args.search.as_deref(),
+                    args.tag.as_deref(),
+                    args.session.as_deref(),
+                ),
                 SLOW_READ_AFTER,
                 SLOW_READ_EVERY,
                 |elapsed| {
@@ -406,6 +507,9 @@ fn filter(mut inbox: InboxResponse, args: &InboxListArgs) -> Result<InboxRespons
     if args.live_blocking {
         inbox.items.retain(|item| item.blocking_live);
     }
+    // Applied again to what the server sent: a server that predates the
+    // search ignores `q` and sends everything.
+    args.search().retain(&mut inbox.items);
     Ok(inbox)
 }
 
@@ -591,8 +695,16 @@ pub fn list_lines(items: &[InboxItem]) -> Vec<String> {
             Some(server) => format!("{label} [{server}]"),
             None => label,
         };
+        // Its tags end the row (`#bios #release-gate`), when it has any, a
+        // character a tag may not hold escaped rather than sent to the
+        // terminal.
+        let tags: String = item
+            .tags
+            .iter()
+            .map(|tag| format!("  #{}", ah_rest_api_contract::escape_tag_for_display(tag)))
+            .collect();
         lines.push(format!(
-            "{:>2}. {:<16} {}  {}  {}",
+            "{:>2}. {:<16} {}  {}  {}{tags}",
             item.position,
             kind_label(item.kind),
             label,
@@ -863,6 +975,7 @@ mod tests {
             blocking_live: false,
             question_payload: None,
             rotation: None,
+            tags: Vec::new(),
         };
         let consenting = item(
             "a",

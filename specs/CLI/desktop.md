@@ -106,7 +106,7 @@ The native Linux reader lists accessibility-tree applications (`role`,
 
 ### Daemon-mediated execution on macOS (proposed)
 
-☐ Proposed ([DMI-AREQ1](../Computer-Use/Computer-Use.md#dmi-areq1-one-grant-to-agent-harbor-makes-ah-desktop-work-from-anywhere)).
+☐ Proposed ([DMI-REQ1](../Computer-Use/Computer-Use.md#dmi-req1-one-grant-to-agent-harbor-makes-ah-desktop-work-from-anywhere)).
 On macOS the input, accessibility and capture subcommands (`click`, `type`,
 `key`, `scroll`, `drag`, `action`, `focus`, `tree`, `find`, `element`, `windows`,
 `screenshot`, `record`, `ocr`) are thin clients: the `ah` process sends the
@@ -116,7 +116,7 @@ shapes do not change. A missing grant is the structured error `grant-missing`
 (exit non-zero) whose message is "Grant Agent Harbor in System Settings → Privacy
 & Security → Accessibility (or run `ah health fix-accessibility`)"; an unreachable
 daemon is reported as such, a daemon started outside launchd is handed over to a
-launchd-started one before it serves the request (DMI-AREQ1 decision D6; the
+launchd-started one before it serves the request (DMI-REQ1 decision D6; the
 daemon answers the wire code `handing-over`, and the CLI waits for the successor
 and sends the request once more), a hand-over launchd refuses is the structured
 error `hand-over-failed` naming launchd's answer, a daemon that does not run
@@ -124,12 +124,12 @@ the Agent Harbor app bundle's daemon binary (a Mac without the app bundle, whose
 daemon runs a Nix-store or activation-store build) is the structured error
 `app-bundle-required` whose message names the action (install the Agent Harbor
 app bundle; operator decision 2026-11-21, [Computer-Use.md](../Computer-Use/Computer-Use.md)),
-and the CLI never falls back to doing the input itself. Linux and Windows are unchanged. `ah desktop stop-all` (proposed, the kill switch of DMI-AREQ1) revokes every desktop
+and the CLI never falls back to doing the input itself. Linux and Windows are unchanged. `ah desktop stop-all` (proposed, the kill switch of DMI-REQ1) revokes every desktop
 capability and refuses new requests until the user re-enables them.
 
 ### ah desktop doctor (deprecated)
 
-> ❌ Proposed for retirement ([HLTH-AREQ1](repo.md#hlth-areq1-ah-health-is-the-one-place-that-reports-desktop-automation-readiness)).
+> ❌ Proposed for retirement ([HLTH-REQ1](repo.md#hlth-req1-ah-health-is-the-one-place-that-reports-desktop-automation-readiness)).
 > Today (investigated 2026-11-02) `ah desktop doctor [--json] [--request-permissions]`
 > prints the capability report (`crates/ah-cli/src/use_cmd/desktop/doctor.rs:464-535`).
 > The report moves into [`ah health`](repo.md#ah-health) as its `desktop_automation`

@@ -408,7 +408,7 @@ state, so editing or deleting the token changes the chip.
 Besides these sigils, the launcher offers Agent Harbor's
 [input commands](Input-Commands.md), such as `/search` (`/s`) and
 `/search-chats` (`/sc`), whose results replace the autocomplete list as the
-user types (FES-AREQ1). How they share `/` with workflows is open decision D1
+user types (FES-REQ1). How they share `/` with workflows is open decision D1
 of that spec.
 
 These sigils are specific to the launcher. The TUI uses `/` for filesystem

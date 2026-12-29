@@ -25,18 +25,18 @@ be written for it today, but which statement governs is the operator's choice. S
 
 ## Specs reviewed
 
-| Spec                               | Size | Result                                                    |
-| ---------------------------------- | ---- | --------------------------------------------------------- |
-| specs/Local-State-Classes.md       | 10K  | findings 1, 2, 3, 5; deferred D2, D7                      |
-| specs/Local-State-Isolation.md     | 33K  | findings 2, 3 (DBISO-AREQ5, -AREQ17); deferred D2, D6, D7 |
-| specs/Local-State-Messages.md      | 8K   | findings 1, 3, 5; deferred D3, D8                         |
-| specs/Local-State-Recovery.md      | 13K  | findings 1, 2, 3, 5; deferred D3, D5, D8                  |
-| specs/Browser-Session-Migration.md | 22K  | deferred D6, D9                                           |
-| specs/Workspace-Feed.md            | 13K  | deferred D10, D11                                         |
-| specs/Agent-Memory.md              | 14K  | deferred D4, D12                                          |
-| specs/Spec-Index-Agent.md          | 19K  | finding 4; deferred D11, D13                              |
-| specs/Agent-Prompt-Parity.md       | 23K  | deferred D14                                              |
-| specs/Inbound-Agent-Policies.md    | 14K  | finding 6; deferred D1, D15                               |
+| Spec                               | Size | Result                                                   |
+| ---------------------------------- | ---- | -------------------------------------------------------- |
+| specs/Local-State-Classes.md       | 10K  | findings 1, 2, 3, 5; deferred D2, D7                     |
+| specs/Local-State-Isolation.md     | 33K  | findings 2, 3 (DBISO-REQ5, -AREQ17); deferred D2, D6, D7 |
+| specs/Local-State-Messages.md      | 8K   | findings 1, 3, 5; deferred D3, D8                        |
+| specs/Local-State-Recovery.md      | 13K  | findings 1, 2, 3, 5; deferred D3, D5, D8                 |
+| specs/Browser-Session-Migration.md | 22K  | deferred D6, D9                                          |
+| specs/Workspace-Feed.md            | 13K  | deferred D10, D11                                        |
+| specs/Agent-Memory.md              | 14K  | deferred D4, D12                                         |
+| specs/Spec-Index-Agent.md          | 19K  | finding 4; deferred D11, D13                             |
+| specs/Agent-Prompt-Parity.md       | 23K  | deferred D14                                             |
+| specs/Inbound-Agent-Policies.md    | 14K  | finding 6; deferred D1, D15                              |
 
 The finders also read the following, for contradictions and feasibility: Local-State-Channels.md,
 CLI/db.md, Database-Promotion-Gates.md, Daemon-Hot-Upgrades.md, Encrypted-Chat-History-Database.md,
@@ -49,14 +49,14 @@ ah-manager-agent, ah-rest-server, ah-semantic-index, ah-notification-routing).
 
 ## Findings filed (6)
 
-| #   | Severity | Kind          | Specs                                                                                                       | Issue                                                                                                                                                                                                                                                                             |
-| --- | -------- | ------------- | ----------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1   | high     | gap           | Local-State-Classes, -Recovery, -Messages; CLI/db.md vs Encrypted-Chat-History-Database (SDS3)              | internal issue record                                                                                                                                                                                                                                                             |
-| 2   | medium   | contradiction | Local-State-Recovery § The move-aside procedure vs Local-State-Classes `absent`, DBISO-AREQ5                | [a store path emptied by a failed move-aside classifies absent, so the next open creates an empty store](../../issues/2026-12-10-a-store-path-emptied-by-a-failed-move-aside-classifies-absent-so-the-next-open-creates-an-empty-store.org)                                       |
-| 3   | medium   | gap           | Local-State-Recovery § The lineage reset, Local-State-Classes, -Messages, Daemon-Hot-Upgrades               | [nothing retries a deferred lineage reset of daemon.sqlite while the daemon runs](../../issues/2026-12-10-nothing-retries-a-deferred-lineage-reset-of-daemon-sqlite-while-the-daemon-runs.org)                                                                                    |
-| 4   | high     | contradiction | Workspaces.md vs Spec-Index-Agent § Workspace Index, Manager-Agent FM-AREQ22 / § The seed, `seed_source.rs` | [Workspaces.md calls git-ignoring .ah/ safe, but the Manager seed reads its journal, index and Behavior Files only from git](../../issues/2026-12-10-workspaces-md-calls-git-ignoring-ah-safe-but-the-manager-seed-reads-its-journal-index-and-behavior-files-only-from-git.org)  |
-| 5   | medium   | contradiction | Local-State-Recovery § Repair, -Messages § Reset deferred vs Local-State-Channels ownership, CLI/db.md      | [the Local-State specs both advise and refuse a dev build's ah db repair of an unstamped store reached through an override](../../issues/2026-12-10-the-local-state-specs-both-advise-and-refuse-a-dev-builds-ah-db-repair-of-an-unstamped-store-reached-through-an-override.org) |
-| 6   | medium   | contradiction | Inbound-Agent-Policies vs External-Conversation-Routing (WA5), Execution-Profiles, Voice-Apps               | internal issue record                                                                                                                                                                                                                                                             |
+| #   | Severity | Kind          | Specs                                                                                                      | Issue                                                                                                                                                                                                                                                                             |
+| --- | -------- | ------------- | ---------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | high     | gap           | Local-State-Classes, -Recovery, -Messages; CLI/db.md vs Encrypted-Chat-History-Database (SDS3)             | internal issue record                                                                                                                                                                                                                                                             |
+| 2   | medium   | contradiction | Local-State-Recovery § The move-aside procedure vs Local-State-Classes `absent`, DBISO-REQ5                | [a store path emptied by a failed move-aside classifies absent, so the next open creates an empty store](../../issues/2026-12-10-a-store-path-emptied-by-a-failed-move-aside-classifies-absent-so-the-next-open-creates-an-empty-store.org)                                       |
+| 3   | medium   | gap           | Local-State-Recovery § The lineage reset, Local-State-Classes, -Messages, Daemon-Hot-Upgrades              | [nothing retries a deferred lineage reset of daemon.sqlite while the daemon runs](../../issues/2026-12-10-nothing-retries-a-deferred-lineage-reset-of-daemon-sqlite-while-the-daemon-runs.org)                                                                                    |
+| 4   | high     | contradiction | Workspaces.md vs Spec-Index-Agent § Workspace Index, Manager-Agent FM-REQ22 / § The seed, `seed_source.rs` | [Workspaces.md calls git-ignoring .ah/ safe, but the Manager seed reads its journal, index and Behavior Files only from git](../../issues/2026-12-10-workspaces-md-calls-git-ignoring-ah-safe-but-the-manager-seed-reads-its-journal-index-and-behavior-files-only-from-git.org)  |
+| 5   | medium   | contradiction | Local-State-Recovery § Repair, -Messages § Reset deferred vs Local-State-Channels ownership, CLI/db.md     | [the Local-State specs both advise and refuse a dev build's ah db repair of an unstamped store reached through an override](../../issues/2026-12-10-the-local-state-specs-both-advise-and-refuse-a-dev-builds-ah-db-repair-of-an-unstamped-store-reached-through-an-override.org) |
+| 6   | medium   | contradiction | Inbound-Agent-Policies vs External-Conversation-Routing (WA5), Execution-Profiles, Voice-Apps              | internal issue record                                                                                                                                                                                                                                                             |
 
 Check precision: 10 candidates checked. All 10 were upheld, each with corrections, and none was rejected.
 The corrections were these:
@@ -110,9 +110,9 @@ re-check it at the tip.
   - Releases cut from `agents` during the interim are proven by no gate: Database-Promotion-Gates.md:106-108
     (rule 6) and 394-395.
   - The interim flatten rule covers only history rewrites (:128-130), not an incompatible addition.
-  - DBISO-AREQ8 promises that a rollback or a lagging image works (Local-State-Isolation.md:244-246).
+  - DBISO-REQ8 promises that a rollback or a lagging image works (Local-State-Isolation.md:244-246).
   - The M9 rollback test (DBISO milestones:508) uses only a compatible migration.
-  - The choice is the operator's: extend the interim rule, record gate provenance, or narrow DBISO-AREQ8.
+  - The choice is the operator's: extend the interim rule, record gate provenance, or narrow DBISO-REQ8.
 - **D3 (A3), medium, contradiction.** The handshake refuses any same-channel daemon whose genesis is
   missing or different, and only a daemon with no channel fields is stopped and replaced
   (Local-State-Channels.md:380-388).
@@ -125,7 +125,7 @@ re-check it at the tip.
     `ah daemon stop` advice at Recovery:133 and Messages:78 is acknowledged.
 - **D4 (B4), medium, contradiction.** Agent-Memory's `expertise.md` is one line per domain for "the user"
   (Agent-Memory.md:45, 97, 100).
-  - FM-AREQ50 ranks two people with it: "shows them more expert" (Manager-Agent.md:946-950).
+  - FM-REQ50 ranks two people with it: "shows them more expert" (Manager-Agent.md:946-950).
   - The distiller knows the message's author but reads one path (Manager-Agent-Invocations.md:382, 390).
   - Shipped prompts already apply the rule (`ah-lib/agents/Manager-Agent.md:200-205`;
     `Distill-Operator-Message.md:35-37`).
@@ -144,23 +144,23 @@ re-check it at the tip.
 - **D6 (A8), medium.** Managed browser profiles (`agent-browser-profiles/`, Agent-Browser-Profiles.md:19),
   which Browser-Session-Migration writes (:193, 237-240), lie outside every channel root
   (Local-State-Channels.md:287-297, 329).
-  - A dev build therefore overwrites the release build's sessions, despite DBISO-AREQ2
+  - A dev build therefore overwrites the release build's sessions, despite DBISO-REQ2
     (Local-State-Isolation.md:162-164).
   - The M9 byte-identity oracle (milestones:483) cannot see it.
 - **D7 (A10), medium.** A sharing dev build can never classify a release store `current`, `behind` or
   `ahead`.
   - The release stamp has an empty checkout (Local-State-Classes.md:29), and the sharing exception covers
     only the channel (:55, 58).
-  - So `AH_SHARE_RELEASE_STATE` opens nothing, and the pending-version refusal that DBISO-AREQ3 and the
+  - So `AH_SHARE_RELEASE_STATE` opens nothing, and the pending-version refusal that DBISO-REQ3 and the
     M3/M9 tests expect cannot be produced (Local-State-Isolation.md:178-180; milestones:263, 483-484).
 - **D8 (A11), medium.** "The daemon handshake" is asked to carry each store's class and a print-once
   reset notice with an acknowledgment (Local-State-Classes.md:108-109; Recovery:125-128;
   Messages:55-56).
   - It is defined only as three identity fields (Local-State-Channels.md:381-383), and it is built as a
     PID-file comparison (`crates/ah-server/src/client.rs:703`).
-  - The notice can be consumed by a non-interactive process, against DBISO-AREQ17's "on the terminal".
+  - The notice can be consumed by a non-interactive process, against DBISO-REQ17's "on the terminal".
 - **D9 (A9), medium.** Browser-Session-Migration replaces the developer-confirmed vault `SessionBundle`
-  (CRED-AREQ2/9, Credential-Automation.md:53, 69-70, 160) with a cookies-only profile object "M21
+  (CRED-REQ2/9, Credential-Automation.md:53, 69-70, 160) with a cookies-only profile object "M21
   settled" (Browser-Session-Migration.md:198, 207), with no approver named.
   - It describes that object as both carrying and not carrying `localStorage`/IndexedDB (:126-127, 241
     vs :206).
@@ -170,7 +170,7 @@ re-check it at the tip.
     That issue attributes the decision to M20. Re-check which milestone recorded it before filing.
 - **D10 (B5), medium.** Workspace-Feed's delivery contract ties delivery to the persistent-agent lifecycle
   (Workspace-Feed.md:69-71, 198).
-  - That lifecycle means a long-lived Manager session, which FM-AREQ25 retired (Manager-Agent.md:312-313,
+  - That lifecycle means a long-lived Manager session, which FM-REQ25 retired (Manager-Agent.md:312-313,
     3336-3338).
   - "At most once per cache lifetime" batching (Workspace-Feed.md:205-208) leaves a sliding cache cold
     (Prompt-Caching.md:120-121).
@@ -201,7 +201,7 @@ re-check it at the tip.
   The code fills the slot with nothing (`crates/ah-manager-agent/src/decision/prompt.rs:414`).
 
 - **D14 (B9), medium.** Agent-Prompt-Parity's "carried to the server" ✓ (Agent-Prompt-Parity.md:41) is
-  narrower than the approved AQA-AREQ4 (Agent-Question-Automation.md:780, 796-798).
+  narrower than the approved AQA-REQ4 (Agent-Question-Automation.md:780, 796-798).
   - Its evidence rows count gaps that its own test does not require (:116-118, 181-187).
   - Its WebUI column is measured "before this change" (:76-78).
   - It settles the footer-key representation by default from an out-of-repo question file (:223-224).

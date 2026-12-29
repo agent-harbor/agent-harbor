@@ -8,7 +8,7 @@
 > ☐ **To be replaced.** How the agent's traffic reaches the proxy (the device
 > relay and `HTTPS_PROXY`, steps 3-5 below) is replaced by the local capture
 > listener with the remote proxy as its upstream
-> ([Unified-Capture-Path.md](Unified-Capture-Path.md), UCP-AREQ1). The rest of
+> ([Unified-Capture-Path.md](Unified-Capture-Path.md), UCP-REQ1). The rest of
 > this section (the token, the CA, the capture session, the placeholders)
 > describes what runs today.
 
@@ -351,7 +351,7 @@ run it without the proxy (`acp` in `direct-agents`):
   and `cloud-*` (never ACP bridges);
 - the ACP client in a devcontainer or VM guest, whose executor daemon builds
   the launch itself and is not given the bridged agent's placeholders
-  (RLP-AREQ5).
+  (RLP-REQ5).
 
 **Known limits.** Behind the deprecated `@zed-industries/codex-acp` the
 user's hook trust is not carried (decision Q127): 0.13.0 checks no hook
@@ -458,7 +458,7 @@ to the verified CA in the launch's directory. The research of Q41 found each
 of those loaders platform-independent (Node and Bun's extra CA, Codex's
 `CODEX_CA_CERTIFICATE`, grok's and Goose's own loaders); none has been run on
 Windows. Nothing makes the proxy CA trusted in the Windows certificate store:
-RLP-AREQ2 and [Remote-LLM-Proxy-Trust.md](Remote-LLM-Proxy-Trust.md) cover
+RLP-REQ2 and [Remote-LLM-Proxy-Trust.md](Remote-LLM-Proxy-Trust.md) cover
 macOS only, and that is a gap. An agent that verifies only against the
 system's trust store is therefore refused on Windows (below).
 
@@ -470,7 +470,7 @@ to Claude Code, Codex, OpenCode or grok. Refused before anything is opened:
 - `agy` (and the ACP client is never bridged to it), whose Go frontend
   verifies only against the Windows certificate store, as on macOS (Q11):
   `` `agy` verifies TLS only against the Windows certificate store, and
-nothing on Windows makes the LLM proxy's CA trusted there yet (RLP-AREQ2
+nothing on Windows makes the LLM proxy's CA trusted there yet (RLP-REQ2
 covers macOS only); the launch is refused rather than sent to the provider
 directly. List `agy` in llm-proxy.direct-agents to launch it with this
 device's own login``;
@@ -730,12 +730,12 @@ When the proxy closes the launch's capture session while the agent runs
 session it no longer knows), the relay opens a new one with the launch's
 own capture-session request and repeats the refused tunnel once, recording
 it in the tunnel log
-([LLM-Request-Capture.md § LRC-AREQ5](LLM-Request-Capture.md#lrc-areq5)).
+([LLM-Request-Capture.md § LRC-REQ5](LLM-Request-Capture.md#lrc-req5)).
 
 Remote mode applies with or without `--no-monitoring`. It refuses, with a
 diagnostic, the launches it cannot route: a devcontainer or VM guest without a
 channel to the host's loopback, or running an agent a guest is not yet
-served for (RLP-AREQ5,
+served for (RLP-REQ5,
 [§ Devcontainer and VM guests](#-devcontainer-and-vm-guests)), an ACP
 client whose bridged command names no agent it serves (Q96,
 [§ The ACP client](#the-acp-client-decision-q96)), on a native Windows device
@@ -747,7 +747,7 @@ the running Cursor application (Q47,
 and the Antigravity GUI, whose launch attaches to the running Antigravity
 application (Q56,
 [Remote-LLM-Proxy-Goose-Qwen-Copilot.md § The Antigravity GUI](Remote-LLM-Proxy-Goose-Qwen-Copilot.md#the-antigravity-gui-decision-q56)). A Go-based agent on macOS (agy, Q11 as
-amended by RLP-AREQ2) is launched only when the system trust settings trust
+amended by RLP-REQ2) is launched only when the system trust settings trust
 the verified proxy CA, which installation sets up; otherwise the launch fails
 naming `ah health fix-proxy-trust`, and never changes the trust itself (🚧
 implemented, macOS verification pending,
@@ -756,7 +756,7 @@ A session under a repository LLM policy is served: the capture session
 carries the policy and the proxy host holds its account choice to it; the
 launch fails before the agent starts only when no proxy-host account
 satisfies it (`disjoint-repository-llm-policy`, never a direct launch;
-RLP-AREQ6,
+RLP-REQ6,
 [Credentials-Management.md § Repository LLM policy in remote mode](Credentials-Management.md#-repository-llm-policy-in-remote-mode)).
 
 ### Transient connection failures (decision Q103)
@@ -915,7 +915,7 @@ nothing the user sees. The tunnel log and the end-of-session line (Q104)
 name the final refusals.
 
 The same dial serves the credential shim's link (`ShimLink`, which has its own
-reconnect back-off on top) and a guest relay (RLP-AREQ5).
+reconnect back-off on top) and a guest relay (RLP-REQ5).
 
 **Recovery.** The relay never needs a restart to recover:
 
@@ -1148,7 +1148,7 @@ No flag, configuration key or environment variable is added.
 
 ## 🚧 Devcontainer and VM guests
 
-_Serves: [RLP-AREQ5](Remote-LLM-Proxy.md#rlp-areq5-devcontainer-and-vm-guests-are-served-by-the-relay-on-the-host)._
+_Serves: [RLP-REQ5](Remote-LLM-Proxy.md#rlp-req5-devcontainer-and-vm-guests-are-served-by-the-relay-on-the-host)._
 🚧 Implemented for a host-network devcontainer and a local QEMU VM
 (decisions Q63-Q66, gap G11 of
 [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md#gaps)); both
@@ -1429,7 +1429,7 @@ ah-guest:<key>`, required on every request (`407`
   reads the FIFO's payload, the shim key included, before the agent starts.
   The agents trust the CA per process as on Linux; `agy`, which trusts only
   the Windows certificate store, is refused, because nothing trusts the CA
-  there yet (RLP-AREQ2 is macOS-only). A default-sandboxed launch without
+  there yet (RLP-REQ2 is macOS-only). A default-sandboxed launch without
   `--allow-network` is refused naming `--allow-network` and `--no-sandbox`
   (the job object's `loopback_only` policy cannot reach the proxy), and no
   credential shim runs on Windows (shim Q2), so switches are substituted

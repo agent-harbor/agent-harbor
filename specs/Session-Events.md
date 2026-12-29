@@ -175,7 +175,7 @@ command execution.
 ### Wire compatibility of the SSZ union
 
 `SessionEvent` crosses process boundaries as an SSZ union, and live upgrades
-mix builds (Live-Upgrades.md, LU-AREQ7). These rules keep an older peer
+mix builds (Live-Upgrades.md, LU-REQ7). These rules keep an older peer
 decoding the stream while a newer one is in use:
 
 1. **Selectors are frozen.** A variant's union index never changes. New
@@ -824,4 +824,4 @@ The following functionality currently exists in multiple places and should use t
 
 ## Related Specifications
 
-- [Cloud-Session-Event-Capture.md](Cloud-Session-Event-Capture.md) (`CACP-AREQ1..6`): captures live structured activity from cloud coding sessions and `ah ask` web automations into canonical `SessionEvent` records persisted to `events.ahr` and streamed over WebUI SSE.
+- [Cloud-Session-Event-Capture.md](Cloud-Session-Event-Capture.md) (`CACP-REQ1..6`): captures live structured activity from cloud coding sessions and `ah ask` web automations into canonical `SessionEvent` records persisted to `events.ahr` and streamed over WebUI SSE.

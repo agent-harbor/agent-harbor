@@ -3,11 +3,11 @@
 > **Status:** ☐ Planned. Operator decisions of 2026-11-04. Implementation plan:
 > [2026-11-04-Session-Routing.milestones.org](../milestones/2026-11-04-Session-Routing.milestones.org).
 > It replaces "each upstream server this machine is connected to" in
-> [Auto-Daemonization.md](Auto-Daemonization.md) AD-AREQ1 and AD-AREQ5.
+> [Auto-Daemonization.md](Auto-Daemonization.md) AD-REQ1 and AD-REQ5.
 >
 > **Terms.** A **hub** is a central Agent Harbor server that machines connect
 > to; this machine's own process is its **daemon**
-> ([Fleet-Observability.md](Fleet-Observability.md) FOBS-AREQ16). The
+> ([Fleet-Observability.md](Fleet-Observability.md) FOBS-REQ16). The
 > operator's words below say "server" for a hub.
 
 ## Scope
@@ -19,7 +19,7 @@ and what the machine shows of the others. How a session reaches the hub it is
 routed to (registration, upload, the reverse stream) stays
 [Auto-Daemonization.md](Auto-Daemonization.md)'s.
 
-## Authoritative requirements
+## Requirements
 
 Decided by the operator on 2026-11-04, verbatim: "Servers typically contribute
 workspaces. The automated machinery tries to figure out which team/workspace
@@ -31,7 +31,7 @@ prompt is sent verbatim to the server." And: "The local daemon uploads
 sessions to specific servers. It doesn't broadcast them to all servers. It
 pulls sessions from all servers to present aggregate stats locally."
 
-### SR-AREQ1: A session goes to the hub of the workspace it belongs to
+### SR-REQ1: A session goes to the hub of the workspace it belongs to
 
 ☐ Planned.
 
@@ -45,7 +45,7 @@ the other connected hubs.
 - _Observed:_ with two connected hubs, a session started in a workspace
   enrolled with one of them is registered with that one only.
 
-### SR-AREQ2: With several hubs, a small routing agent can select the hub
+### SR-REQ2: With several hubs, a small routing agent can select the hub
 
 ☐ Planned.
 
@@ -67,7 +67,7 @@ front-end built on Agent Harbor, and launches with a manager role.
   same composer, are routed to the two teams' hubs, and each session's first
   prompt equals what was typed.
 
-### SR-AREQ3: The machine shows the sessions of every hub
+### SR-REQ3: The machine shows the sessions of every hub
 
 ⚠ Partial: the daemon already pulls each connected hub's sessions
 (`GetRemoteSessions`); listing them together with its own is planned (FOBS-M5
@@ -79,11 +79,11 @@ same list) shows every session the user can see, whichever hub holds it.
 
 - _Rationale:_ routing sends each session to one place; seeing them all
   stays one command ([Fleet-Observability.md](Fleet-Observability.md)
-  FOBS-AREQ6).
+  FOBS-REQ6).
 - _Observed:_ a session routed to hub A is listed on a machine whose daemon
   is connected to A and B, with A named as where it is.
 
-### SR-AREQ4: The route is shown, and a session can move
+### SR-REQ4: The route is shown, and a session can move
 
 ☐ Planned. Operator decision, 2026-11-04: show the choice, and allow moving
 at any time.
@@ -101,7 +101,7 @@ session moved.
 
 ### Choosing the hub
 
-Serves SR-AREQ1 and SR-AREQ2. The order of the rules is this spec's design;
+Serves SR-REQ1 and SR-REQ2. The order of the rules is this spec's design;
 the requirements above are the operator's. The daemon decides once, when the
 session starts (for a composer, when its opening prompt is known); the first
 rule that applies decides:
@@ -114,7 +114,7 @@ rule that applies decides:
    ([Workspaces.md](Workspaces.md)) enrolled with a hub in this machine's
    catalog (`.ah-workspace` identity, accepted by that hub): that hub. The
    working directory is read on this machine and never sent anywhere
-   (AD-AREQ6).
+   (AD-REQ6).
 4. **The routing agent**, for a composer or a manager-role launch only: it
    gets the opening prompt and the candidate hubs, each with the teams and
    workspaces it contributes as the hub reported them (below). It answers one
@@ -133,7 +133,7 @@ reaches the hub and the session's agent is the one the user typed.
 
 ### What a hub contributes
 
-Serves SR-AREQ2. Operator decision, 2026-11-04: each hub reports it. When a
+Serves SR-REQ2. Operator decision, 2026-11-04: each hub reports it. When a
 daemon connects, the hub answers with the teams and workspaces the
 connecting user can reach on it: each one's name and one-line description.
 The daemon keeps the latest answer per hub and gives it to the routing agent.
@@ -141,7 +141,7 @@ Nothing is configured per machine.
 
 ### Showing and moving a route
 
-Serves SR-AREQ4.
+Serves SR-REQ4.
 
 - The route is part of the session's local record: `ah sessions show` prints
   `Routed: <hub> (<rule>)`, and a composer shows its choice when it sends the
@@ -149,22 +149,22 @@ Serves SR-AREQ4.
 - `ah sessions move <ID> --hub <NAME>` moves a session (the command name is
   this spec's proposal). The daemon registers the session with the new hub
   and uploads every record from the first, as for a session created while its
-  hub was unreachable (AD-AREQ2); it then tells the old hub the session moved,
+  hub was unreachable (AD-REQ2); it then tells the old hub the session moved,
   which keeps its copy marked moved and accepts no more uploads for it.
 
 ### Before and after routing
 
-Serves SR-AREQ1.
+Serves SR-REQ1.
 
 - A session is recorded locally from its first event. Until it is routed it
   is owed to no hub; once routed, its registration and every event recorded
-  so far go to the chosen hub (AD-AREQ2).
+  so far go to the chosen hub (AD-REQ2).
 - A hub added to the catalog later is not sent sessions already routed
   elsewhere.
 
 ### Events
 
-Serves SR-AREQ1, SR-AREQ2 and SR-AREQ4. Key events in the conventions of
+Serves SR-REQ1, SR-REQ2 and SR-REQ4. Key events in the conventions of
 [Fleet-Observability.md](Fleet-Observability.md) § 3.1:
 
 | Event                  | Level | Fields                                                                               | When                                        |

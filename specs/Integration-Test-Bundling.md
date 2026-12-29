@@ -115,7 +115,7 @@ checks that a directive is present.
 
 IDs in this document use the namespace `ITB` (Integration Test Bundling).
 
-### ITB-AREQ1: Bundling granularity is chosen from measurements
+### ITB-REQ1: Bundling granularity is chosen from measurements
 
 How many test binaries a crate's integration tests link into is decided per
 crate from measured build numbers, balancing (1) the speed of an agent's
@@ -201,7 +201,7 @@ the bundle root once bundled.
 One bundle each would put every test file into one compilation unit, whose
 front end is serial, so a one-line test edit would recompile hundreds of
 thousands of lines. They are split into K bundles each, K chosen from the
-bundle-size measurements above (ITB-AREQ1).
+bundle-size measurements above (ITB-REQ1).
 
 ### Focused runs build one bundle
 

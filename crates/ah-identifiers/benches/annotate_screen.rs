@@ -1,18 +1,18 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! CLK-AREQ5: scanning a full screen is cheap enough to do on every change.
+//! CLK-REQ5: scanning a full screen is cheap enough to do on every change.
 //!
 //! `bench_annotate_full_screen_within_budget` annotates a full 200x60 screen
 //! of realistic agent output (`fixtures::realistic_screen`) line by line with
 //! the one annotation routine, against a registry of the realistic full size
 //! (100 000 paths, 10 000 milestone, issue and requirement ids, 1 000 000
 //! commits, 10 000 sessions), and fails when the best of [`RUNS`] scans
-//! exceeds [`FULL_SCREEN_BUDGET`], the soft budget recorded in CLK-AREQ5 of
+//! exceeds [`FULL_SCREEN_BUDGET`], the soft budget recorded in CLK-REQ5 of
 //! `specs/Clickable-Identifiers.md`.
 //!
 //! Vacuity guards: the screen must yield marks of every kind, and none of its
-//! near-misses (`deadbeef`, `M99`, `CLK-AREQ99`, a missing path, a scheme
+//! near-misses (`deadbeef`, `M99`, `CLK-REQ99`, a missing path, a scheme
 //! inside a word, an unknown handle) may be marked, so the budget is met by
 //! doing the real work.
 //!
@@ -38,7 +38,7 @@ use ah_identifiers::{Kind, LookupContext, Mark, Scratch, annotate_line};
 use common::{BenchLog, best_of, fmt_ns};
 
 /// The soft budget for annotating a full 200x60 screen against the
-/// full-size registry (CLK-AREQ5, set by measurement: see the spec).
+/// full-size registry (CLK-REQ5, set by measurement: see the spec).
 const FULL_SCREEN_BUDGET: Duration = Duration::from_millis(1);
 
 const COLS: usize = 200;
@@ -52,7 +52,7 @@ const NEAR_MISSES: &[&str] = &[
     "cafe1234",
     "0123456789abcdef",
     "M99",
-    "CLK-AREQ99",
+    "CLK-REQ99",
     "src/missing/file.rs",
     "missing.rs:12",
     "2026-01-01-no-such-issue",
@@ -141,7 +141,7 @@ fn bench_annotate_full_screen_within_budget() {
     ));
     assert!(
         best <= FULL_SCREEN_BUDGET,
-        "annotating a {COLS}x{ROWS} screen took {} (best of {RUNS}), over the CLK-AREQ5 budget of {}; {}",
+        "annotating a {COLS}x{ROWS} screen took {} (best of {RUNS}), over the CLK-REQ5 budget of {}; {}",
         fmt_ns(best.as_nanos() as f64),
         fmt_ns(FULL_SCREEN_BUDGET.as_nanos() as f64),
         log.describe()

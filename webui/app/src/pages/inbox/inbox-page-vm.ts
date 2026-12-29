@@ -2,7 +2,7 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The inbox page's ViewModel (specs/WebUI-PRD.md, WINBOX-AREQ1): every
+ * The inbox page's ViewModel (specs/WebUI-PRD.md, WINBOX-REQ1): every
  * waiting item as a card in the browse page's card list, in the server's
  * order, the focused item (kept in the URL as `?item=<session id>`) in the
  * right sidebar, and the refresh rule.
@@ -23,11 +23,17 @@
  *   by a quiet control at the top of the list ("2 new · order changed")
  *   that applies them. The focused card stays focused through it. An empty
  *   list takes a read as it comes (there is nothing to move).
+ * - **Searched by tag or session** (WINBOX-REQ4; inbox-page.md INBP-14..18).
+ *   The page's `?q=` is the search; the cards are the matching items, in the
+ *   server's order, and `j` / `k`, Back / Next and the next card after an
+ *   answer walk the matches only. A card that stops matching keeps its slot
+ *   until the held read is applied ("1 no longer matching"); changing the
+ *   search applies the last read's matches at once.
  *
  * It reaches the world only through {@link InboxPageServices}.
  */
 
-import { createMemo, createSignal, onCleanup, type Accessor } from 'solid-js';
+import { createEffect, createMemo, createSignal, on, onCleanup, type Accessor } from 'solid-js';
 import { isServer } from 'solid-js/web';
 import type { InboxItem } from '@agent-harbor/rest-client';
 import { format, t, tn } from '@agent-harbor/webui-shared/l10n';
@@ -37,6 +43,7 @@ import {
   type InboxDegradedServer,
   type InboxIndexing,
 } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
+import { inboxSearchMatcher } from '@agent-harbor/webui-shared/viewmodel/inbox-search';
 
 import { createBrowseShellVM } from '../../components/browse-page/browse-shell-vm';
 import {
@@ -52,7 +59,7 @@ import {
 import { inboxItemHref, inboxPageHref } from '../../lib/inbox-page-path';
 import type { InboxPageServices } from './services';
 
-/** How often the page reads the inbox while the tab is visible (WINBOX-AREQ1, "Refresh"). */
+/** How often the page reads the inbox while the tab is visible (WINBOX-REQ1, "Refresh"). */
 export const INBOX_PAGE_REFRESH_MS = 60_000;
 
 /** Where the viewer's Expand all / Collapse all choice is kept (INBP-9). */
@@ -66,6 +73,11 @@ export interface InboxCard {
   item: InboxItem;
   /** `false` once a read no longer lists it (answered, ended): shown until the order is applied. */
   waiting: boolean;
+  /**
+   * `false` once its item, still waiting, no longer matches the search (an
+   * agent changed its tags): shown until the order is applied (INBP-18).
+   */
+  matches: boolean;
 }
 
 /** What a read changed that the page holds back until it is applied. */
@@ -76,6 +88,8 @@ export interface InboxPending {
   reordered: boolean;
   /** Cards whose items are no longer listed. */
   left: number;
+  /** Cards whose items still wait but no longer match the search (INBP-18). */
+  unmatched: number;
 }
 
 /**
@@ -89,6 +103,8 @@ export function reconcileInbox(
   latest: readonly InboxItem[],
   /** Cards whose form has unsent input or the focus: they keep the item they show. */
   held: ReadonlySet<string> = new Set(),
+  /** The search's matcher (WINBOX-REQ4); every item matches without one. */
+  matches: (item: InboxItem) => boolean = () => true,
 ): { cards: InboxCard[]; pending: InboxPending } {
   const fresh = new Map(
     latest
@@ -104,7 +120,9 @@ export function reconcileInbox(
   const shownIds = new Set(shown.map(item => inboxItemKey(item)));
   const cards = shown.map(item => {
     const now = fresh.get(inboxItemKey(item));
-    return now ? { item: now, waiting: true } : { item, waiting: false };
+    return now
+      ? { item: now, waiting: true, matches: matches(now) }
+      : { item, waiting: false, matches: true };
   });
   const stillShown = shown.filter(item => fresh.has(inboxItemKey(item))).map(i => inboxItemKey(i));
   const latestShown = latest
@@ -113,9 +131,11 @@ export function reconcileInbox(
   return {
     cards,
     pending: {
-      added: latest.filter(item => !shownIds.has(inboxItemKey(item))).length,
+      // Only a new item that matches is news while a search is active.
+      added: latest.filter(item => !shownIds.has(inboxItemKey(item)) && matches(item)).length,
       reordered: stillShown.some((id, index) => latestShown[index] !== id),
       left: cards.filter(card => !card.waiting).length,
+      unmatched: cards.filter(card => card.waiting && !card.matches).length,
     },
   };
 }
@@ -130,6 +150,11 @@ function leftLabel(count: number): string {
   return format(tn('{$count} no longer waiting', '{$count} no longer waiting', { count }));
 }
 
+/** The part for the cards that stopped matching the search ("1 no longer matching"). */
+function unmatchedLabel(count: number): string {
+  return format(tn('{$count} no longer matching', '{$count} no longer matching', { count }));
+}
+
 /** The control's text, or `null` when nothing is held ("2 new · order changed · 1 answered"). */
 export function pendingLabel(pending: InboxPending): string | null {
   // Each part stands alone (the control lists them like badges).
@@ -137,6 +162,7 @@ export function pendingLabel(pending: InboxPending): string | null {
     ...(pending.added > 0 ? [addedLabel(pending.added)] : []),
     ...(pending.reordered ? [format(t`order changed`)] : []),
     ...(pending.left > 0 ? [leftLabel(pending.left)] : []),
+    ...(pending.unmatched > 0 ? [unmatchedLabel(pending.unmatched)] : []),
   ];
   return parts.length > 0 ? parts.join(' · ') : null;
 }
@@ -154,6 +180,8 @@ const documentHidden = () =>
 export interface InboxPageOptions {
   /** The focused item's key ({@link inboxItemKey}), from `?item=`. */
   item: Accessor<string | undefined>;
+  /** The search, from `?q=` (WINBOX-REQ4); absent or blank: no search. */
+  query?: Accessor<string | undefined>;
   /** The sidebars shown at first (a story's starting point); default both, none on a phone. */
   sidebars?: { left?: boolean; right?: boolean };
   /** The refresh period (tests); default {@link INBOX_PAGE_REFRESH_MS}. */
@@ -207,6 +235,10 @@ export function createInboxPageVM(services: InboxPageServices, opts: InboxPageOp
   const refreshMs = opts.refreshMs ?? INBOX_PAGE_REFRESH_MS;
   const backoffMaxMs = Math.max(refreshMs, opts.backoffMaxMs ?? INBOX_PAGE_BACKOFF_MAX_MS);
   const navigator = new InboxNavigator(now);
+  /** The search as the URL holds it, and its matcher (`null`: no search). */
+  const query = () => opts.query?.()?.trim() ?? '';
+  const matcher = createMemo(() => inboxSearchMatcher(query()));
+  const matches = (item: InboxItem) => matcher()?.(item) ?? true;
   const shell = createBrowseShellVM(services, opts.sidebars ? { sidebars: opts.sidebars } : {});
 
   /** The order the cards show (applied), and the last read's. */
@@ -224,7 +256,7 @@ export function createInboxPageVM(services: InboxPageServices, opts: InboxPageOp
   // The countdowns ("cache warm, 3:12 left") follow the server's now.
   const [tick, setTick] = createSignal(now());
 
-  // The cards' own state (WINBOX-AREQ2/3): expanded or collapsed (the
+  // The cards' own state (WINBOX-REQ2/3): expanded or collapsed (the
   // toolbar's choice, remembered, and each card's own), answered, holding a
   // form the person is working in, peeking.
   const [expandAll, setExpandAll] = createSignal(
@@ -265,7 +297,7 @@ export function createInboxPageVM(services: InboxPageServices, opts: InboxPageOp
         setDegraded(navigator.degraded());
         setCompleteness(navigator.completeness());
         // An empty list (the first read, or nothing shown) takes the order at once.
-        if (shown().length === 0) setShown(navigator.items());
+        if (shown().length === 0) setShown(navigator.items().filter(matches));
         setLoaded(true);
         setError(null);
       } catch (cause) {
@@ -313,7 +345,7 @@ export function createInboxPageVM(services: InboxPageServices, opts: InboxPageOp
     });
   }
 
-  const reconciled = createMemo(() => reconcileInbox(shown(), latest(), held()));
+  const reconciled = createMemo(() => reconcileInbox(shown(), latest(), held(), matches));
   const cards = () => reconciled().cards;
   // The same array while a read only updates the cards in place, so the list
   // does not re-run its reveal (which would scroll back to the focused card).
@@ -323,11 +355,34 @@ export function createInboxPageVM(services: InboxPageServices, opts: InboxPageOp
   const cardFor = (key: string): InboxCard | undefined =>
     cards().find(card => inboxItemKey(card.item) === key);
 
+  /** The page's query beside `item`: the request scope and the search. */
+  const pageQuery = (q: string = query()) => ({
+    ...(services.scopeQuery?.() ?? {}),
+    ...(q ? { q } : {}),
+  });
   const select = (key: string | undefined) =>
-    services.navigate(inboxPageHref(key, services.scopeQuery?.() ?? {}), { replace: true });
+    services.navigate(inboxPageHref(key, pageQuery()), { replace: true });
+  /**
+   * The cards `j` / `k`, Back / Next and the next card after an answer walk:
+   * every card, or with a search only those that match (a card that stopped
+   * matching keeps its slot but is stepped over).
+   */
+  const walkKeys = createMemo(
+    () =>
+      cards()
+        .filter(card => card.matches)
+        .map(card => inboxItemKey(card.item)),
+    [],
+    { equals: sameKeys },
+  );
   const move = (delta: number) => {
-    const next = moveSelection(keys(), opts.item(), delta);
+    const next = moveSelection(walkKeys(), opts.item(), delta);
     if (next !== undefined && next !== opts.item()) select(next);
+  };
+  /** The focused card's place among the cards walked, 0-based; -1 for none. */
+  const placeOf = () => {
+    const item = opts.item();
+    return item === undefined ? -1 : walkKeys().indexOf(item);
   };
   /** Focus a card and show its contents in the right sidebar. */
   const open = (key: string) => {
@@ -340,6 +395,8 @@ export function createInboxPageVM(services: InboxPageServices, opts: InboxPageOp
   const onKey = (key: string, typing: boolean, columns = 1): KeyOutcome =>
     cardListKey(key, typing, columns, {
       move,
+      // `/` focuses the search field (INBP-14).
+      filter: true,
       // Enter moves the keyboard into the focused card's form (INBP-11),
       // expanding a collapsed card first.
       open: () => {
@@ -368,7 +425,7 @@ export function createInboxPageVM(services: InboxPageServices, opts: InboxPageOp
   /** Applies the last read, keeping the cards whose form is in use (INBP-5). */
   const applyHeld = () => {
     const keep = held();
-    setShown(applyOrder(shown(), latest(), keep));
+    setShown(applyOrder(shown(), latest().filter(matches), keep));
     // An answered card leaves with the read that no longer lists it.
     const listed = new Set(latest().map(item => inboxItemKey(item)));
     setAnswered(set => new Set([...set].filter(key => listed.has(key) || keep.has(key))));
@@ -377,9 +434,9 @@ export function createInboxPageVM(services: InboxPageServices, opts: InboxPageOp
   const isExpanded = (key: string) => expandedOwn().get(key) ?? expandAll();
   const setExpanded = (key: string, on: boolean) =>
     setExpandedOwn(own => new Map(own).set(key, on));
-  /** The next card after `key` that still waits for an answer. */
+  /** The next card after `key` that still waits for an answer (and matches the search). */
   const nextOpen = (key: string) => {
-    const list = keys();
+    const list = walkKeys();
     const done = answered();
     for (let index = list.indexOf(key) + 1; index < list.length; index += 1) {
       if (!done.has(list[index]!)) return list[index];
@@ -391,6 +448,28 @@ export function createInboxPageVM(services: InboxPageServices, opts: InboxPageOp
     const key = opts.item();
     return key ? (cardFor(key) ?? null) : null;
   };
+
+  // Changing the search is the person's own act: the last read's matches
+  // show at once (INBP-18), the cards whose form is in use kept.
+  createEffect(on(matcher, () => applyHeld(), { defer: true }));
+
+  /**
+   * Sets the search (`?q=`), keeping the focused item when it still matches.
+   * With `focusFirst` (a pill, INBP-17) a focused item that does not match
+   * gives way to the first waiting card that does.
+   */
+  const searchFor = (next: string, focusFirst: boolean) => {
+    const q = next.trim();
+    const keep = opts.item();
+    const matcherFor = inboxSearchMatcher(q);
+    const fits = (item: InboxItem) => matcherFor === null || matcherFor(item);
+    const card = keep === undefined ? undefined : cardFor(keep);
+    const stays = card !== undefined && fits(card.item);
+    const first = focusFirst ? cards().find(c => c.waiting && fits(c.item)) : undefined;
+    const focus = stays ? keep : first && inboxItemKey(first.item);
+    services.navigate(inboxPageHref(focus, pageQuery(q)), { replace: true });
+  };
+  const setSearch = (next: string) => searchFor(next, false);
 
   return {
     ...shell,
@@ -432,6 +511,40 @@ export function createInboxPageVM(services: InboxPageServices, opts: InboxPageOp
     selected: opts.item,
     select,
     move,
+
+    /** The search as the URL holds it (`''`: none; WINBOX-REQ4). */
+    search: query,
+    /** Whether a search narrows the cards. */
+    searchActive: () => matcher() !== null,
+    setSearch,
+    /** A pill's search (INBP-17): as `setSearch`, focusing the first match. */
+    openSearch: (next: string) => searchFor(next, true),
+    /** Clears the search: every card again (INBP-16). */
+    clearSearch: () => setSearch(''),
+    /** Whether an item matches the search (every item does without one). */
+    matches,
+    /** The cards walked by `j` / `k` and Back / Next. */
+    walkKeys,
+    /**
+     * The focused card's place among the cards walked and their number
+     * ("2 of 5 matching"); `index` 0 when no card is focused.
+     */
+    walkPosition: () => ({ index: placeOf() + 1, total: walkKeys().length }),
+    /** Back / Next (INBP-15): the previous or next card walked; disabled at its end. */
+    back: () => move(-1),
+    next: () => move(1),
+    canBack: () => placeOf() > 0,
+    // With nothing focused (or the focused card stepped over), Next opens the
+    // first card walked.
+    canNext: () => {
+      const place = placeOf();
+      return place < 0 ? walkKeys().length > 0 : place < walkKeys().length - 1;
+    },
+    /**
+     * A search no waiting item matches (INBP-16): the page shows the empty
+     * match instead of cards. Not before the first read answers.
+     */
+    noMatches: () => loaded() && matcher() !== null && cards().length === 0,
     open,
     focused,
     /** Opens the item's page: its session's task page, or a note's Notes page. */
@@ -481,7 +594,7 @@ export function createInboxPageVM(services: InboxPageServices, opts: InboxPageOp
     focusFormOf,
     /** The View moved the keyboard into the card's form. */
     formFocused: () => setFocusFormOf(null),
-    /** The card whose peek is open (one at a time, WINBOX-AREQ3). */
+    /** The card whose peek is open (one at a time, WINBOX-REQ3). */
     peek,
     togglePeek: (key: string) => setPeek(open => (open === key ? null : key)),
     closePeek: () => setPeek(null),

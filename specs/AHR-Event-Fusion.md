@@ -652,7 +652,7 @@ temporarily slower than its producer.
 
 #### Discovery wakeups
 
-**Authoritative requirement (operator, 2026-11-18): an idle recorder MUST NOT
+**Requirement (operator, 2026-11-18): an idle recorder MUST NOT
 rescan native session directories on a timer.** The reason: a recorder whose
 agent waits for input spent about half of its CPU rescanning Claude Code's
 `projects` tree and re-reading the live-session registry several times a
@@ -661,7 +661,7 @@ times session files until fleet hosts burned whole cores on it. Discovery
 semantics are unchanged by this: no native session event is lost or
 forwarded twice, and events keep their order.
 
-**Authoritative requirement (operator, 2026-11-25): a recorder MUST NOT watch
+**Requirement (operator, 2026-11-25): a recorder MUST NOT watch
 other sessions' transcripts.** The reason: with the first design below,
 every recorder watched Claude Code's whole `projects` tree, so every append
 of every session of the home reached every recorder. With 116 recorders on a
@@ -672,7 +672,7 @@ only what can hold its own launch's sessions, plus the entries of the
 directories above them, and the platform's notification service never
 carries other sessions' writes to it.
 
-**Authoritative requirement and direction (operator decision, 2026-11-25,
+**Requirement and direction (operator decision, 2026-11-25,
 relayed by agent-upgrades): native-session discovery watching moves into the
 one per-user daemon.** The operator's words: "The correct solution here seems
 to be to move the monitoring to the single instance of the daemon." The
@@ -896,7 +896,7 @@ Design (serves the requirements above):
 #### Discovery wakeups through the daemon
 
 Design (serves the operator decision of 2026-11-25 above, and
-[Auto-Daemonization.md AD-AREQ9](Auto-Daemonization.md)):
+[Auto-Daemonization.md AD-REQ9](Auto-Daemonization.md)):
 
 - **One watcher per host.** The per-user daemon holds a native-watch hub: one
   file-system watcher (the backends of [§ Discovery
@@ -1650,7 +1650,7 @@ which is why the fusion layer must handle both orderings.
 
 > ☐ **Remote mode.** A remote-mode launch (a remote LLM proxy) records no
 > request capture on the device today: its device relay forwards the agent's
-> TLS unopened. [Unified-Capture-Path.md](Unified-Capture-Path.md) (UCP-AREQ2)
+> TLS unopened. [Unified-Capture-Path.md](Unified-Capture-Path.md) (UCP-REQ2)
 > requires the same request-capture notifications, and so `event_fusion:
 "full"`, in remote mode as in local mode.
 
@@ -1918,4 +1918,4 @@ they should not become ordinary CI-gating tests.
 
 ## Related Specifications
 
-- [Cloud-Session-Event-Capture.md](Cloud-Session-Event-Capture.md) (`CACP-AREQ1..6`): writes normalized remote cloud-session and web-chat events into `events.ahr` through `AhrEventWriterRegistry` so cloud sessions share the same replay and WebUI SSE delivery path as locally fused sessions.
+- [Cloud-Session-Event-Capture.md](Cloud-Session-Event-Capture.md) (`CACP-REQ1..6`): writes normalized remote cloud-session and web-chat events into `events.ahr` through `AhrEventWriterRegistry` so cloud sessions share the same replay and WebUI SSE delivery path as locally fused sessions.

@@ -5,14 +5,14 @@
   :last_updated: 2026-12-16
   :current_milestone: CENV-M0
   :manager: @agy-cloud-mgr
-  :next_steps: CENV-AREQ1..6 and CENV-D1..D7 were approved on 2026-12-16. Fan out the separable milestones: CENV-M0 (remaining probes), CENV-M1 (reprobuild U1, U4, U5), CENV-M3 (declaration and renderers), CENV-M4 (core extraction, with @cloud-mgr), CENV-M9 (fit gating) and CENV-M10 (legacy removal); CENV-M5..M8 follow M3 and M4.
+  :next_steps: CENV-REQ1..6 and CENV-D1..D7 were approved on 2026-12-16. Fan out the separable milestones: CENV-M0 (remaining probes), CENV-M1 (reprobuild U1, U4, U5), CENV-M3 (declaration and renderers), CENV-M4 (core extraction, with @cloud-mgr), CENV-M9 (fit gating) and CENV-M10 (legacy removal); CENV-M5..M8 follow M3 and M4.
   :executive_summary: One declaration per cloud environment, rendered into five services' own settings; the software comes from a Reprobuild bundle fetched as CPAF specifies; one registry, state model, attention list and lander for tasks on every service; launches refused where the selection does not fit the service's hardware.
   :END:
 
 * Introduction
   :PROPERTIES:
   :initiative_goals: Configure environments, launch and monitor cloud tasks on Claude Code, Codex, Cursor/Grok Build, Copilot and Antigravity through Reprobuild bundles (operator request R74).
-  :related_specs: [[file:../specs/Cloud-Environments.md][Cloud-Environments.md]] (CENV-AREQ1..6, approved 2026-12-16), [[file:../specs/Cloud-Private-Artifact-Fetch.md][Cloud-Private-Artifact-Fetch.md]] (CPAF-AREQ1..3, approved), [[file:../specs/Browser-Automation/Codex.md][Codex.md]] (CODEX-AREQ1..2, approved), [[file:../specs/3rd-Party-Agents/Claude-Code-Web.md][Claude-Code-Web.md]] (CLD)
+  :related_specs: [[file:../specs/Cloud-Environments.md][Cloud-Environments.md]] (CENV-REQ1..6, approved 2026-12-16), [[file:../specs/Cloud-Private-Artifact-Fetch.md][Cloud-Private-Artifact-Fetch.md]] (CPAF-REQ1..3, approved), [[file:../specs/Browser-Automation/Codex.md][Codex.md]] (CODEX-REQ1..2, approved), [[file:../specs/3rd-Party-Agents/Claude-Code-Web.md][Claude-Code-Web.md]] (CLD)
   :END:
 
   Requirements live in the specs; this file only plans and verifies them.
@@ -20,7 +20,7 @@
   [[file:2026-11-19-Cloud-Sessions.milestones.org][the Cloud Sessions plan]] under
   @cloud-mgr. Bundle fit measurements are Track B's
   (nixos-ci-bare-002:cloud-fit-measure@agy-cloud-mgr); Antigravity's remote RPCs
-  through the proxy are Track D's (RLP-AREQ9).
+  through the proxy are Track D's (RLP-REQ9).
 
 ** Executor table
    | Milestone | Executor (host:window@manager) | Workspace | Depends on |
@@ -34,7 +34,7 @@
    | CENV-M6 Copilot | nixos-ci-bare-002:cenv-m6-copilot@agy-cloud-mgr | ~/campaigns/cenv-m6-copilot | M3, M4 |
    | CODEX-M1 (adopted) | nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr | | M0 |
    | CENV-M7 Codex | nixos-ci-bare-002:cenv-m7-codex@agy-cloud-mgr | ~/campaigns/cenv-m7-codex | M3, M4, CODEX-M1 |
-   | CENV-M8 Antigravity | nixos-ci-bare-002:cenv-m8-antigravity@agy-cloud-mgr | ~/campaigns/cenv-m8-antigravity | M3, M4, RLP-AREQ9 (Track D) |
+   | CENV-M8 Antigravity | nixos-ci-bare-002:cenv-m8-antigravity@agy-cloud-mgr | ~/campaigns/cenv-m8-antigravity | M3, M4, RLP-REQ9 (Track D) |
    | CENV-M9 fit gating | home-pc:cenv-m9-fit-gating@agy-cloud-mgr | ~/campaigns/cenv-m9-fit-gating | M3, Track B baseline |
    | CENV-M10 retire the legacy cloud paths | home-pc:cenv-m10-retire-legacy@agy-cloud-mgr | ~/campaigns/cenv-m10-retire-legacy | M4 |
 
@@ -74,7 +74,7 @@
    :END:
 
    Upstream in reprobuild, specified in reprobuild-pm `spec/Workspace-Bundles.md`
-   (amendments approved there before code). Serves CPAF-AREQ1 and CENV-AREQ2. U1, U4 and U5
+   (amendments approved there before code). Serves CPAF-REQ1 and CENV-REQ2. U1, U4 and U5
    are independent of each other and can be driven in parallel (U6 as well).
 
 *** Deliverables
@@ -122,7 +122,7 @@
    :depends_on: CENV-M1
    :END:
 
-   CPAF-AREQ1..3 for the services whose credential slot CENV-M0 confirmed.
+   CPAF-REQ1..3 for the services whose credential slot CENV-M0 confirmed.
 
 *** Deliverables
     - [ ] The setup fragment verifies the signed `latest.json` and `restore.sh` (U5) before running anything, and fails the setup when the bundle was not restored (`restore.sh` exits 0 after refusing a half).
@@ -133,7 +133,7 @@
 
 *** Verification
     - test_name: cpaf_restore_on_each_service
-      description: CPAF-AREQ1's observation on each provisioned service; a credential search of committed files, setup logs and transcripts finds nothing.
+      description: CPAF-REQ1's observation on each provisioned service; a credential search of committed files, setup logs and transcripts finds nothing.
       status: pending
     - test_name: bundle_cache_hits_across_hosts
       description: a selection whose records are local-only is bundled with `--no-native` and the creation report says so; a selection under `--tool-provisioning=nix` with `REPRO_PORTABLE_CACHE=1` ships a native half that serves cache hits on a fresh VM of another host.
@@ -236,7 +236,7 @@
 
 *** Deliverables
     - [X] =copilot-setup-steps.yml= rendered and committed; the Agents secret written; launch through =gh agent-task=, follow and land.
-      2026-12-17: =ah_cloud_sessions::copilot::CopilotService= over one =GhRunner= (=GhCli= runs =gh=). =apply_environment= reads every secret value first (=AH_CLOUD_SECRET_<NAME>=; =secret_missing= writes nothing), then writes each Agents secret (=gh secret set --app agents=, the value on stdin only, any echo replaced by =[secret]=), the firewall variable (set, or deleted when no hosts), and commits the workflow through the contents API with the blob's =sha= (no commit when unchanged); =binding::apply= keeps it digest-idempotent. =launch= runs =gh agent-task create -F - --repo= (prompt on stdin, =--base= from =--revision=); a 403 is =copilot_agent_disabled= (exit 13) naming where the coding-agent policy is enabled. =poll= maps the session states (Cloud-Environments.md § The Copilot cloud agent route); =send= comments =@copilot= on the pull request; =result= is the pull request. =ah cloud --service copilot launch|status|land= record =service = copilot=; =land= reads the pull request's head branch and repository and runs CLD-AREQ9's lander (shared =land_and_report=). =ah cloud env apply --service copilot= uses the real service. Live run on the A9 canary repository not yet made (mock-backed by default, below).
+      2026-12-17: =ah_cloud_sessions::copilot::CopilotService= over one =GhRunner= (=GhCli= runs =gh=). =apply_environment= reads every secret value first (=AH_CLOUD_SECRET_<NAME>=; =secret_missing= writes nothing), then writes each Agents secret (=gh secret set --app agents=, the value on stdin only, any echo replaced by =[secret]=), the firewall variable (set, or deleted when no hosts), and commits the workflow through the contents API with the blob's =sha= (no commit when unchanged); =binding::apply= keeps it digest-idempotent. =launch= runs =gh agent-task create -F - --repo= (prompt on stdin, =--base= from =--revision=); a 403 is =copilot_agent_disabled= (exit 13) naming where the coding-agent policy is enabled. =poll= maps the session states (Cloud-Environments.md § The Copilot cloud agent route); =send= comments =@copilot= on the pull request; =result= is the pull request. =ah cloud --service copilot launch|status|land= record =service = copilot=; =land= reads the pull request's head branch and repository and runs CLD-REQ9's lander (shared =land_and_report=). =ah cloud env apply --service copilot= uses the real service. Live run on the A9 canary repository not yet made (mock-backed by default, below).
 
 *** Verification
     - test_name: copilot_launch_follow_land_canary
@@ -306,7 +306,7 @@
    :END:
 
 *** Deliverables
-    - [X] =ah cloud fit= and the refusal in =ah cloud env apply= (CENV-AREQ5), reading Track B's baseline (2026-12-17: =ah_cloud_sessions::fit= ports the cloud-fit monitor's rule and tiers; =ah cloud env apply= refuses with code =unfit= (exit 19), =--allow-unfit= overrides; =ah cloud fit= and =env status= report the verdict).
+    - [X] =ah cloud fit= and the refusal in =ah cloud env apply= (CENV-REQ5), reading Track B's baseline (2026-12-17: =ah_cloud_sessions::fit= ports the cloud-fit monitor's rule and tiers; =ah cloud env apply= refuses with code =unfit= (exit 19), =--allow-unfit= overrides; =ah cloud fit= and =env status= report the verdict).
 
 *** Verification
     - test_name: fit_refuses_an_oversized_selection
@@ -332,7 +332,7 @@
 *** Deliverables
     - [X] Remove `crates/cloud-providers`, `crates/cloud-automation-core`, the `EXTRAS` installer and the `*-setup` scripts; replace specs/Cloud-Setup-Mixins.md and specs/CLI/task.md § Cloud Agent Support.
       2026-12-17: also removed `bins/cloud-worker`, the two crates' only consumer, which nothing ran; the `common-*` helpers only the setup scripts sourced; `setup-tests/` and the hosted-setup-env test that exercised them. The site adapter designs moved from `crates/cloud-providers/docs` beside the Electron adapters. `common-materialize-extensions` stays (remote extension delivery).
-    - [X] Remove Jules and Devin code (CENV-AREQ6): the `cloud-jules` agent type, `jules-setup`, `GoogleJulesAdapter`, the Jules adapter docs. The specs dropped them on 2026-12-16 (CENV-D6).
+    - [X] Remove Jules and Devin code (CENV-REQ6): the `cloud-jules` agent type, `jules-setup`, `GoogleJulesAdapter`, the Jules adapter docs. The specs dropped them on 2026-12-16 (CENV-D6).
       2026-12-17: `AgentSoftware::CloudJules` and its alias, the TypeScript Jules adapter and its tests, the Electron `jules` provider, the mock service's Jules page, the `cache-surfaces.toml` Jules match and the published OpenAPI enum value; `--cloud` on Gemini is now refused. The fleet's generated `llm-proxy.direct-agents` lists `cloud-jules`, so a retired name there is dropped instead of refusing the configuration (`RETIRED_AGENT_NAMES` in ah-config-types, the scan's one allowance).
 
 *** Verification
@@ -342,4 +342,4 @@
       status: passing 2026-12-17; 3 of 3 in tests/no_jules_or_devin_left.rs, ah-cloud-sessions 33 of 33
       vacuity_guard: the scan asserts it read more than 1000 code files and 100 prose files from `git ls-files`, including crates/ah-domain-types/src/agent.rs; no_jules_or_devin_left_rules_catch_planted_references shows each rule reporting a planted agent type, adapter, provider, setup script and spec identifier.
       negative_control: no_jules_or_devin_left_negative_control shows prose naming the products for another fact (Antigravity's `julesfs` mount, the WebUI Devin benchmarks, OpenDevin), milestone, issue and archive history, and the scanner's own file are not reported.
-      falsifying_mutation: 2026-12-17, re-adding the removed `jules.googleapis.com`/`cloud-jules` match to crates/ah-llm-cost/data/cache-surfaces.toml and a "`cloud-jules`: Google Jules" line to specs/CLI/task.md turned the test red naming exactly those three lines; reverted, green. (Its first full run also caught a real identifier in the CENV-AREQ6 text, which led to narrowing the prose rule.)
+      falsifying_mutation: 2026-12-17, re-adding the removed `jules.googleapis.com`/`cloud-jules` match to crates/ah-llm-cost/data/cache-surfaces.toml and a "`cloud-jules`: Google Jules" line to specs/CLI/task.md turned the test red naming exactly those three lines; reverted, green. (Its first full run also caught a real identifier in the CENV-REQ6 text, which led to narrowing the prose rule.)

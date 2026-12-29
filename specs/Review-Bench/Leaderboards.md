@@ -3,10 +3,10 @@
 # Review-Bench: Leaderboards
 
 Part of [Adversarial Code-Review Measurement](../Adversarial-Review-Measurement.md).
-Serves: [RVB-AREQ14](Requirements.md#rvb-areq14-two-leaderboards-rank-models-by-the-quality-of-their-reviews-the-operators-own-and-a-global-one),
-[RVB-AREQ15](Requirements.md#rvb-areq15-the-global-leaderboard-counts-only-contributions-from-attested-untampered-software),
-[RVB-AREQ17](Requirements.md#rvb-areq17-every-published-board-links-to-a-dedicated-write-up-of-its-methodology),
-[RVB-AREQ9](Requirements.md#rvb-areq9-measurement-never-changes-the-code-under-review-and-never-leaks).
+Serves: [RVB-REQ14](Requirements.md#rvb-req14-two-leaderboards-rank-models-by-the-quality-of-their-reviews-the-operators-own-and-a-global-one),
+[RVB-REQ15](Requirements.md#rvb-req15-the-global-leaderboard-counts-only-contributions-from-attested-untampered-software),
+[RVB-REQ17](Requirements.md#rvb-req17-every-published-board-links-to-a-dedicated-write-up-of-its-methodology),
+[RVB-REQ9](Requirements.md#rvb-req9-measurement-never-changes-the-code-under-review-and-never-leaks).
 
 ## Two boards on the existing surface
 

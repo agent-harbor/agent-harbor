@@ -33,7 +33,7 @@ to match the style of the rest of agent harbor"). Workflows:
 
 1. **Sign in** with a password (and optionally a passkey second factor), with
    "Keep me signed in", and land on the page originally requested
-   ([WSIGN-AREQ1](../../WebUI-PRD.md#wsign-areq1-any-page-signed-out-leads-to-sign-in-and-back-statusproposed)).
+   ([WSIGN-REQ1](../../WebUI-PRD.md#wsign-req1-any-page-signed-out-leads-to-sign-in-and-back-statusproposed)).
 2. **Recover from a refusal** without guessing: wrong password, throttled
    (countdown), no password set (the exact command), hub unreachable, plain
    HTTP warning.
@@ -49,10 +49,10 @@ to match the style of the rest of agent harbor"). Workflows:
 
 ### 2.1 One auth shell
 
-Spec: [WSIGN-AREQ2](../../WebUI-PRD.md#wsign-areq2-the-sign-in-pages-look-like-agent-harbor-and-offer-keep-me-signed-in-statusproposed)
+Spec: [WSIGN-REQ2](../../WebUI-PRD.md#wsign-req2-the-sign-in-pages-look-like-agent-harbor-and-offer-keep-me-signed-in-statusproposed)
 ("one shared View, `SignInShell` … used by every sign-in page of the WebUI
 (`/auth/password`, `/auth/passkey`, and the device page)"),
-[PLCS-AREQ1](../../Platform-Login-and-Credential-Sync.md#plcs-areq1-an-unauthenticated-webui-session-sees-no-internal-page),
+[PLCS-REQ1](../../Platform-Login-and-Credential-Sync.md#plcs-req1-an-unauthenticated-webui-session-sees-no-internal-page),
 [Sign-in gate](../../WebUI-PRD.md#sign-in-gate-and-unauthenticated-behavior).
 
 - **AUTH-1** Every auth page (password, passkey, device, invite, verify email)
@@ -70,7 +70,7 @@ Spec: [WSIGN-AREQ2](../../WebUI-PRD.md#wsign-areq2-the-sign-in-pages-look-like-a
   in the card, not above it as a subtitle (today "Approve a Device" is a
   subtitle under the logo).
 - **AUTH-4** No navigation, page title, breadcrumb or placeholder of the page
-  that was asked for (WSIGN-AREQ1, PLCS-AREQ1). The browser tab title names
+  that was asked for (WSIGN-REQ1, PLCS-REQ1). The browser tab title names
   the auth step only.
 - **AUTH-5** Card vertical position: centred from `sm` up; top-aligned with
   40 px top padding on a phone (`phone-width` story).
@@ -122,7 +122,7 @@ Spec: [WSIGN-AREQ2](../../WebUI-PRD.md#wsign-areq2-the-sign-in-pages-look-like-a
 
 ### 2.4 Device verification (`Pages/Auth/DeviceVerification`)
 
-Spec: WSIGN-AREQ2 (device page uses `SignInShell`),
+Spec: WSIGN-REQ2 (device page uses `SignInShell`),
 [`ah login` device flow](../../Platform-Login-and-Credential-Sync.md#ah-login),
 [device enrolment and trust](../../Platform-Login-and-Credential-Sync.md#device-enrollment-and-trust).
 
@@ -239,7 +239,7 @@ the platform owner is to remove them in favour of the `Pages/*` stories
 (2026-11-26 audit). Until then findings on them go to the platform owner.
 
 - **AUTH-70** The hosted login, signup and reset pages match AUTH-1 to AUTH-3
-  (WSIGN-AREQ2 says `LoginPage` "can adopt `SignInShell`"); a reviewer notes
+  (WSIGN-REQ2 says `LoginPage` "can adopt `SignInShell`"); a reviewer notes
   every visible difference (card width, logo, button height, input style).
 - **AUTH-71** Signup's password-strength meter is a `role="meter"` with a word
   ("weak / fair / strong") and tones meeting SET-32.
@@ -286,7 +286,7 @@ the platform owner is to remove them in favour of the `Pages/*` stories
 ## 6. Interaction states
 
 - **AUTH-110** Tab order: field, show/hide toggle, checkbox, primary button,
-  alternative link (WSIGN-AREQ2). Enter submits. Focus starts in the first
+  alternative link (WSIGN-REQ2). Enter submits. Focus starts in the first
   field (device page: on Approve when the code is pre-filled from the link,
   else on the code field).
 - **AUTH-111** Busy states block double submission and keep focus on the

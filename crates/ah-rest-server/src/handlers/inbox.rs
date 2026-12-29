@@ -25,7 +25,8 @@ use crate::manager_consent::ManagerCaller;
 use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
 
-/// The session list's scoping filters `GET /api/v1/inbox` accepts.
+/// The session list's scoping filters `GET /api/v1/inbox` accepts, and the
+/// search (`specs/Inbox-Prioritization.md` § Searching the inbox).
 #[derive(Debug, Default, serde::Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct InboxQuery {
@@ -33,6 +34,24 @@ pub struct InboxQuery {
     pub org_id: Option<String>,
     /// Only sessions of this project.
     pub project_id: Option<String>,
+    /// Only the items matching this search: tag names, session names,
+    /// `tag:<name>`, `session:<name>` (WINBOX-REQ4).
+    pub q: Option<String>,
+    /// Adds the term `tag:<tag>` to the search.
+    pub tag: Option<String>,
+    /// Adds the term `session:<session>` to the search.
+    pub session: Option<String>,
+}
+
+impl InboxQuery {
+    /// The search the query asks for; empty when it asks for none.
+    fn search(&self) -> ah_rest_api_contract::InboxSearch {
+        ah_rest_api_contract::InboxSearch::from_params(
+            self.q.as_deref(),
+            self.tag.as_deref(),
+            self.session.as_deref(),
+        )
+    }
 }
 
 /// `GET /api/v1/inbox`'s query: the scoping filters, and the cursor whose
@@ -44,6 +63,12 @@ pub struct InboxReadQuery {
     pub org_id: Option<String>,
     /// Only sessions of this project.
     pub project_id: Option<String>,
+    /// Only the items matching this search (as [`InboxQuery::q`]).
+    pub q: Option<String>,
+    /// Adds the term `tag:<tag>` to the search.
+    pub tag: Option<String>,
+    /// Adds the term `session:<session>` to the search.
+    pub session: Option<String>,
     /// A cursor of the caller (`default`, or `[a-z0-9-]{1,64}`): the answer
     /// carries where it is and where its next presses go, without moving it
     /// (`specs/REST-Service/API.md` § Inbox cursors).
@@ -77,6 +102,9 @@ pub async fn get_inbox(
     let scope = InboxQuery {
         org_id: query.org_id,
         project_id: query.project_id,
+        q: query.q,
+        tag: query.tag,
+        session: query.session,
     };
     // The name is checked before the read, so a bad one costs nothing.
     let key = query
@@ -122,6 +150,11 @@ pub(crate) async fn read_caller_inbox(
     // The filters name this server's organizations and projects, which a
     // connected server does not share: a filtered read is this server's own.
     let scoped = scope.org_id.is_some() || scope.project_id.is_some();
+    // The search applies to the merged inbox, so a connected server's items
+    // are searched by the tags and sessions they carry, and it removes items
+    // without moving any (`position` stays the item's place in the whole
+    // inbox).
+    let search = scope.search();
     let filters = FilterQuery {
         org_id: scope.org_id,
         project_id: scope.project_id,
@@ -143,10 +176,13 @@ pub(crate) async fn read_caller_inbox(
     // A daemon with a fleet serves its servers' items too
     // (`specs/Inbox-Prioritization.md` § "A fleet's inbox through the local
     // daemon"); a server without one serves its own unchanged.
-    if scoped {
-        return Ok(inbox);
-    }
-    Ok(crate::inbox::with_fleet(state, inbox).await)
+    let mut inbox = if scoped {
+        inbox
+    } else {
+        crate::inbox::with_fleet(state, inbox).await
+    };
+    search.retain(&mut inbox.items);
+    Ok(inbox)
 }
 
 /// The selector's order: the inbox's item ids, first to last.
@@ -516,7 +552,7 @@ async fn waiting_item(
 
 /// Whether `item_id` is an item of the inbox of the caller's organization,
 /// whatever its team: what a feedback request's `reframes` must name
-/// (`specs/REST-Service/API.md` § Feedback, `reframes`; FM-AREQ55). The same
+/// (`specs/REST-Service/API.md` § Feedback, `reframes`; FM-REQ55). The same
 /// one-item read a claim makes ([`waiting_item`]), at the
 /// organization's scope.
 pub(crate) async fn item_in_organization(

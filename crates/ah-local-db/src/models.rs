@@ -5525,9 +5525,31 @@ pub struct FeedbackRequestRecord {
     pub questions: Option<serde_json::Value>,
     /// The JSON `FeedbackReframes`: the waiting item a Manager's reframed
     /// question stands in for, as the request's creator sent it
-    /// (`specs/Manager-Agent.md` § A sub-agent's question, FM-AREQ55). `None`
+    /// (`specs/Manager-Agent.md` § A sub-agent's question, FM-REQ55). `None`
     /// on every request that reframes nothing. Written once, at creation.
     pub reframes: Option<serde_json::Value>,
+    /// The request's free-form tags (`specs/Agent-Feedback.md` § Tags,
+    /// AFB-REQ8), as the server normalized them; empty on a request that has
+    /// none, which is every request created before tags existed. Agents change
+    /// them at any time ([`FeedbackRequestStore::update_tags`]).
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+/// What [`FeedbackRequestStore::update_tags`] did.
+#[derive(Debug, Clone)]
+pub enum FeedbackTagsUpdate {
+    /// The tenant has no such request.
+    NotFound,
+    /// The change was refused (the reason, as the caller's `apply` gave it);
+    /// nothing was written.
+    Refused(String),
+    /// The request after the change; `changed` is `false` when its tags were
+    /// already those, and nothing was written.
+    Updated {
+        record: Box<FeedbackRequestRecord>,
+        changed: bool,
+    },
 }
 
 impl FeedbackRequestRecord {
@@ -5612,8 +5634,13 @@ pub struct FeedbackRequestFilter {
     pub session_id: Option<String>,
     /// Only the requests whose `reframes` names this inbox item: the
     /// Manager's reframed questions of it (`specs/Manager-Agent.md`
-    /// FM-AREQ55).
+    /// FM-REQ55).
     pub reframes_item_id: Option<String>,
+    /// Only the requests carrying this tag, compared ignoring case (Unicode
+    /// lower case, as the tags' own duplicates are; `specs/Agent-Feedback.md`
+    /// § Tags). Applied after the query, before `limit` and `offset`, so a
+    /// limited read still counts in the tagged requests.
+    pub tag: Option<String>,
     /// Maximum number of results to return
     pub limit: Option<i64>,
     /// Number of results to skip (for pagination)
@@ -5814,13 +5841,14 @@ impl<'a> FeedbackRequestStore<'a> {
              CAST(exploration AS TEXT) AS exploration, \
              CAST(answered_at AS TEXT) AS answered_at, \
              CAST(questions AS TEXT) AS questions, \
-             CAST(reframes AS TEXT) AS reframes"
+             CAST(reframes AS TEXT) AS reframes, \
+             CAST(tags AS TEXT) AS tags"
         } else {
             "id, task_id, feedback_type, question, options, attachments, context, \
              session_id, content_dir, timeout, status, response, response_comment, \
              created_at, updated_at, expires_at, responder_user_id, delivery_operation_id, \
              origin, channel_delivery, relayed_from, exploration, answered_at, questions, \
-             reframes"
+             reframes, tags"
         }
     }
 
@@ -5889,12 +5917,26 @@ impl<'a> FeedbackRequestStore<'a> {
         &self,
         params: &CreateFeedbackRequestParams,
     ) -> crate::Result<FeedbackRequestRecord> {
-        self.create_with_relay(params, None, None).await
+        self.create_with_relay(params, None, None, &[]).await
+    }
+
+    /// Create a request carrying `tags` (`specs/Agent-Feedback.md` § Tags),
+    /// and, when `reframes` is given, a Manager's reframed question as
+    /// [`Self::create_reframing`] creates it. The tags are written in the
+    /// statement that creates the request, as given: the caller normalized
+    /// them (`ah_rest_api_contract::normalize_feedback_tags`).
+    pub async fn create_tagged(
+        &self,
+        params: &CreateFeedbackRequestParams,
+        reframes: Option<&serde_json::Value>,
+        tags: &[String],
+    ) -> crate::Result<FeedbackRequestRecord> {
+        self.create_with_relay(params, None, reframes, tags).await
     }
 
     /// Create a Manager's reframed question: a request that stands in for the
     /// waiting item `reframes` names (the JSON `FeedbackReframes` its creator
-    /// sent; `specs/Manager-Agent.md` § A sub-agent's question, FM-AREQ55).
+    /// sent; `specs/Manager-Agent.md` § A sub-agent's question, FM-REQ55).
     /// Written in the same statement as the request, so no reader ever sees
     /// the request without it.
     pub async fn create_reframing(
@@ -5902,7 +5944,7 @@ impl<'a> FeedbackRequestStore<'a> {
         params: &CreateFeedbackRequestParams,
         reframes: &serde_json::Value,
     ) -> crate::Result<FeedbackRequestRecord> {
-        self.create_with_relay(params, None, Some(reframes)).await
+        self.create_with_relay(params, None, Some(reframes), &[]).await
     }
 
     /// Create a request that mirrors one raised on another Agent Harbor server
@@ -5911,14 +5953,18 @@ impl<'a> FeedbackRequestStore<'a> {
     /// `relay_key` is the mirrored request's identity as one string; the
     /// `(org_id, relay_key)` unique index makes a second mirror of the same
     /// remote request fail rather than duplicate it, so a caller that loses a
-    /// race reads the winner with [`Self::find_by_relay_key`].
+    /// race reads the winner with [`Self::find_by_relay_key`]. `tags` are the
+    /// remote request's, written as given: the caller cleaned them
+    /// (`ah_rest_api_contract::sanitize_remote_tags`).
     pub async fn create_relayed(
         &self,
         params: &CreateFeedbackRequestParams,
         relayed_from: &serde_json::Value,
         relay_key: &str,
+        tags: &[String],
     ) -> crate::Result<FeedbackRequestRecord> {
-        self.create_with_relay(params, Some((relayed_from, relay_key)), None).await
+        self.create_with_relay(params, Some((relayed_from, relay_key)), None, tags)
+            .await
     }
 
     /// The mirror of a relayed request, by its relay key.
@@ -5956,7 +6002,9 @@ impl<'a> FeedbackRequestStore<'a> {
         params: &CreateFeedbackRequestParams,
         relay: Option<(&serde_json::Value, &str)>,
         reframes: Option<&serde_json::Value>,
+        tags: &[String],
     ) -> crate::Result<FeedbackRequestRecord> {
+        let tags_json = serde_json::to_string(tags)?;
         let relayed_from_json = relay.map(|(value, _)| serde_json::to_string(value)).transpose()?;
         let reframes_json = reframes.map(serde_json::to_string).transpose()?;
         let relay_key = relay.map(|(_, key)| key.to_string());
@@ -5993,13 +6041,13 @@ impl<'a> FeedbackRequestStore<'a> {
                 attachments, context, session_id, content_dir, timeout,
                 status, created_at, updated_at, expires_at,
                 origin, origin_channel, relayed_from, relay_key, delivery_state, questions,
-                reframes
+                reframes, tags
             )
             VALUES ({org_expression}, ?, ?, ?, {json_expression}, {json_expression},
                     {json_expression}, ?, ?, ?, 'pending', {timestamp_expression},
                     {timestamp_expression}, {timestamp_expression},
                     {json_expression}, ?, {json_expression}, ?, 'pending', {json_expression},
-                    {json_expression})
+                    {json_expression}, {json_expression})
             RETURNING {projection},
                       NULL AS delivery_operation_state
             "#,
@@ -6025,6 +6073,7 @@ impl<'a> FeedbackRequestStore<'a> {
             .bind(&relay_key)
             .bind(&questions_json)
             .bind(&reframes_json)
+            .bind(&tags_json)
             .fetch_one(&mut *transaction)
             .await?;
 
@@ -6264,14 +6313,22 @@ impl<'a> FeedbackRequestStore<'a> {
             if !(0..=10000).contains(&limit) {
                 return Err(crate::Error::generic("Invalid limit value"));
             }
-            sql.push_str(&format!(" LIMIT {limit}"));
         }
-
         if let Some(offset) = filter.offset {
             if offset < 0 {
                 return Err(crate::Error::generic("Invalid offset value"));
             }
-            sql.push_str(&format!(" OFFSET {}", offset));
+        }
+        // A tag filter compares in Unicode lower case, which neither backend's
+        // `lower()` does alike (SQLite folds ASCII only), so it is applied to
+        // the rows below and the page is cut after it.
+        if filter.tag.is_none() {
+            if let Some(limit) = filter.limit {
+                sql.push_str(&format!(" LIMIT {limit}"));
+            }
+            if let Some(offset) = filter.offset {
+                sql.push_str(&format!(" OFFSET {}", offset));
+            }
         }
 
         let sql = portable_conn(tx.as_mut(), &sql);
@@ -6311,7 +6368,99 @@ impl<'a> FeedbackRequestStore<'a> {
             result.push(Self::map_row(&row)?);
         }
         tx.commit().await?;
+        if let Some(tag) = &filter.tag {
+            let wanted = tag.to_lowercase();
+            result.retain(|record| record.tags.iter().any(|t| t.to_lowercase() == wanted));
+            let offset = usize::try_from(filter.offset.unwrap_or(0)).unwrap_or(usize::MAX);
+            result = result.into_iter().skip(offset).collect();
+            if let Some(limit) = filter.limit {
+                result.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+            }
+        }
         Ok(result)
+    }
+
+    /// Change a request's tags at any time, whatever its status
+    /// (`specs/Agent-Feedback.md` § Tags, AFB-REQ8): `apply` is given the
+    /// tags the request carries now, read under the row's write lock, and
+    /// returns the tags it should carry, or why the change is refused. The
+    /// read and the write are one transaction, so two concurrent changes are
+    /// ordered and neither is lost.
+    pub async fn update_tags<F>(
+        &self,
+        id: FeedbackRequestId,
+        apply: F,
+    ) -> crate::Result<FeedbackTagsUpdate>
+    where
+        F: FnOnce(&[String]) -> Result<Vec<String>, String>,
+    {
+        let mut tx = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        // The write lock before the read, as in `set_exploration`: on SQLite
+        // (WAL) a transaction that has read cannot wait for the write lock
+        // (SQLITE_BUSY_SNAPSHOT), and on PostgreSQL this takes the row lock.
+        let lock = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE feedback_requests SET updated_at = updated_at \
+                 WHERE id = ? AND org_id = {org_expression}"
+            ),
+        );
+        sqlx::query(&lock)
+            .bind(id.0)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?;
+        let Some(current) = self.get_on(tx.as_mut(), id).await? else {
+            let _ = tx.rollback().await;
+            return Ok(FeedbackTagsUpdate::NotFound);
+        };
+        let tags = match apply(&current.tags) {
+            Ok(tags) => tags,
+            Err(refusal) => {
+                let _ = tx.rollback().await;
+                return Ok(FeedbackTagsUpdate::Refused(refusal));
+            }
+        };
+        if tags == current.tags {
+            tx.commit().await?;
+            return Ok(FeedbackTagsUpdate::Updated {
+                record: Box::new(current),
+                changed: false,
+            });
+        }
+        let json_expression = if is_postgres { "CAST(? AS JSONB)" } else { "?" };
+        let timestamp_expression = if is_postgres {
+            "CAST(? AS TIMESTAMPTZ)"
+        } else {
+            "?"
+        };
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE feedback_requests SET tags = {json_expression}, \
+                 updated_at = {timestamp_expression} \
+                 WHERE id = ? AND org_id = {org_expression}"
+            ),
+        );
+        sqlx::query(&sql)
+            .bind(serde_json::to_string(&tags)?)
+            .bind(&now)
+            .bind(id.0)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?;
+        let record = self
+            .get_on(tx.as_mut(), id)
+            .await?
+            .ok_or_else(|| crate::Error::generic("Tagged feedback request disappeared"))?;
+        tx.commit().await?;
+        Ok(FeedbackTagsUpdate::Updated {
+            record: Box::new(record),
+            changed: true,
+        })
     }
 
     /// Get pending feedback requests for a task.
@@ -7161,6 +7310,7 @@ impl<'a> FeedbackRequestStore<'a> {
         let exploration_str: Option<String> = row.try_get(21)?;
         let questions_str: Option<String> = row.try_get("questions")?;
         let reframes_str: Option<String> = row.try_get("reframes")?;
+        let tags_str: Option<String> = row.try_get("tags")?;
 
         Ok(FeedbackRequestRecord {
             id: FeedbackRequestId(row.try_get(0)?),
@@ -7189,6 +7339,9 @@ impl<'a> FeedbackRequestStore<'a> {
             answered_at: row.try_get(22)?,
             questions: questions_str.and_then(|s| serde_json::from_str(&s).ok()),
             reframes: reframes_str.and_then(|s| serde_json::from_str(&s).ok()),
+            // A column the migration defaults to `[]`; a value that is not a
+            // list of strings reads as no tags rather than failing the read.
+            tags: tags_str.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
             delivery_operation_state: row.try_get("delivery_operation_state")?,
         })
     }
@@ -12645,6 +12798,7 @@ mod tests {
     #[test]
     fn test_feedback_record_is_terminal() {
         let record = FeedbackRequestRecord {
+            tags: Vec::new(),
             questions: None,
             id: FeedbackRequestId(1),
             task_id: "test-task".to_string(),

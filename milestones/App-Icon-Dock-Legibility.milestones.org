@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Done. The next pinned build's app bundle carries the brand-cyan-on-navy icon. Open: the operator may raise BSG-AREQ2's proposed 4.5:1 threshold.
+  :next_steps: Done. The next pinned build's app bundle carries the brand-cyan-on-navy icon. Open: the operator may raise BSG-REQ2's proposed 4.5:1 threshold.
   :last_updated: 2026-11-05
   :current_milestone: M6
-  :executive_summary: Operator request R29 (2026-11-05): the app icon's colours are barely legible in the macOS Dock, and the tray icon looks better. The shipped icon is pastel dots (#40C6FF to #D9D9FE) on a transparent canvas: 1.36:1 against a light Dock at 32 px, and 1.41:1 inside the grey tile macOS 26 gives an icon that does not fill Apple's grid. Three rounds of candidate colourings, all keeping the 12-dot shape, were served for review, and the operator picked brand cyan on navy. The pick is BSG-AREQ1 in Brand-Style-Guide.md; BSG-AREQ2 sets the minimum contrast at Dock size (4.5:1 at 32 px, proposed). Every icon asset is generated from one master (scripts/app_icon/), and a test fails any colouring below the threshold: the new icon measures 14.0:1 on both Docks.
+  :executive_summary: Operator request R29 (2026-11-05): the app icon's colours are barely legible in the macOS Dock, and the tray icon looks better. The shipped icon is pastel dots (#40C6FF to #D9D9FE) on a transparent canvas: 1.36:1 against a light Dock at 32 px, and 1.41:1 inside the grey tile macOS 26 gives an icon that does not fill Apple's grid. Three rounds of candidate colourings, all keeping the 12-dot shape, were served for review, and the operator picked brand cyan on navy. The pick is BSG-REQ1 in Brand-Style-Guide.md; BSG-REQ2 sets the minimum contrast at Dock size (4.5:1 at 32 px, proposed). Every icon asset is generated from one master (scripts/app_icon/), and a test fails any colouring below the threshold: the new icon measures 14.0:1 on both Docks.
   :related_specs: [[file:../specs/Brand-Style-Guide.md][Brand-Style-Guide.md]], [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md § Animated Tray Icon]]
   :END:
 
@@ -120,21 +120,21 @@
 
    Record the chosen palette and the legibility rule in
    =specs/Brand-Style-Guide.md=. The spec's rules make specific colours a
-   means, so the palette is a non-negotiable constraint, =BSG-AREQ1: The app
+   means, so the palette is a non-negotiable constraint, =BSG-REQ1: The app
    icon is brand cyan on navy=, recorded as the operator's decision with the
-   date. Legibility is an outcome, =BSG-AREQ2: The app icon is legible at
+   date. Legibility is an outcome, =BSG-REQ2: The app icon is legible at
    Dock size=, with the threshold marked as proposed. The design subsection
    names the master that every asset is generated from.
 
 *** Deliverables
-    - [X] =BSG-AREQ1= and =BSG-AREQ2= under a new Authoritative Requirements
+    - [X] =BSG-REQ1= and =BSG-REQ2= under a new Requirements
       section of =specs/Brand-Style-Guide.md=
     - [X] An "App Icon" subsection under Logo Variants, linking the master
       and generator
 
 *** Verification
     - test_name: test_master_matches_brand_style_guide
-      description: Parses the palette table of BSG-AREQ1 and checks the master uses exactly those colors and mark size, so spec and master cannot drift.
+      description: Parses the palette table of BSG-REQ1 and checks the master uses exactly those colors and mark size, so spec and master cannot drift.
       status: passing
 
 ** M4: Regenerate every asset from the master
@@ -183,7 +183,7 @@
 
    A test renders the master at 32 px, the smallest Dock size at 1x, on the
    light and dark Dock backdrops. It fails when the contrast between the
-   dots and the field is below the =BSG-AREQ2= threshold, which it reads
+   dots and the field is below the =BSG-REQ2= threshold, which it reads
    from the spec. It also checks the committed 32x32 PNG, the 32 px =.ico=
    frame and the 32 px 1x block of the =.icns=: the pixels the Dock shows.
 
@@ -192,7 +192,7 @@
 
 *** Verification
     - test_name: test_app_icon_contrast_at_dock_size
-      description: The master and the shipped 32 px rasters meet BSG-AREQ2's threshold on light and dark Docks (14.0:1 measured).
+      description: The master and the shipped 32 px rasters meet BSG-REQ2's threshold on light and dark Docks (14.0:1 measured).
       status: passing
 
     - test_name: test_contrast_check_rejects_the_previous_icon

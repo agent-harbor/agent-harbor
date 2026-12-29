@@ -287,6 +287,48 @@ fn agent_launch_command(
         )
 }
 
+/// An ACP command that runs what Agent Harbor takes for Cursor CLI
+/// (`cursor-agent`, directly or through an npm package runner) starts only
+/// when that program answers as Cursor CLI
+/// ([`crate::cursor_identity::ensure_program_is_cursor_cli`]), found on the
+/// `PATH` and in the working directory it is started with (the last `PATH`
+/// set, as the spawn's environment has it), before it is handed the
+/// session's environment. The ACP spawns
+/// below call it, and so does anything else that starts an ACP command
+/// outside them (the model probes of `ah agent models` and of the access
+/// point, and the access point's account selection for an adapter,
+/// `launch_credentials::select_for_adapter`, first of all).
+///
+/// Returns the command to start: for Cursor CLI, the program that answered
+/// in the place of the one named, so that the spawn does not look the name
+/// up again; any other command as given.
+pub async fn refuse_another_program_named_cursor_agent(
+    command: &AcpLaunchCommand,
+    config: &AgentInitConfig,
+) -> Result<AcpLaunchCommand> {
+    let child_path = config
+        .env_vars
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "PATH")
+        .map(|(_, value)| std::ffi::OsStr::new(value.as_str()));
+    let context = crate::cursor_identity::ProbeContext {
+        path: child_path,
+        working_dir: config.working_dir.as_deref(),
+        env_remove: &config.env_remove,
+        wrapper: &[],
+    };
+    let answered =
+        crate::cursor_identity::ensure_acp_command_is_cursor_cli(command, &context).await?;
+    Ok(match answered {
+        Some(program) => AcpLaunchCommand {
+            binary: std::path::PathBuf::from(program),
+            args: command.args.clone(),
+        },
+        None => command.clone(),
+    })
+}
+
 /// Run the agent with this process's stdin and stdout as its own, and wait
 /// for it to exit: the ACP stream passes straight between this process's
 /// parent and the agent, with no client in between (`ah tui acp-client
@@ -301,6 +343,7 @@ pub async fn run_agent_with_inherited_stdio(
     command: &AcpLaunchCommand,
     config: &AgentInitConfig,
 ) -> Result<std::process::ExitStatus> {
+    let command = &refuse_another_program_named_cursor_agent(command, config).await?;
     let mut cmd = build_agent_command(command, config);
     cmd.stdin(std::process::Stdio::inherit()).stdout(std::process::Stdio::inherit());
     #[cfg(unix)]
@@ -564,6 +607,7 @@ pub async fn spawn_and_initialize(
     command: &AcpLaunchCommand,
     config: &AgentInitConfig,
 ) -> Result<AgentInitResult> {
+    let command = &refuse_another_program_named_cursor_agent(command, config).await?;
     let mut cmd = build_agent_command(command, config);
 
     // ACP binaries are frequently distribution wrappers (Bubblewrap, npm

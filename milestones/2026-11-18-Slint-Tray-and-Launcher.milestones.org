@@ -582,7 +582,7 @@
    :external_prereqs: Input-Commands.md
    :END:
 
-   Row PRD-24 (FES-AREQ1). How the commands share =/= with workflows is open
+   Row PRD-24 (FES-REQ1). How the commands share =/= with workflows is open
    decision D1 of Input-Commands.md, which is the operator's; this milestone
    starts only when D1 is settled.
 
@@ -663,7 +663,7 @@
     - [ ] Find out whether the =tray-icon= GTK backend delivers =Activate= and =ContextMenu=, and whether it reports the icon position; if not, record the finding and choose between a patch upstream and direct StatusNotifierItem.
     - [ ] Tests first.
     - [ ] "Fleet overview..." is the first menu item and opens the popup.
-    - [ ] Per platform: primary click opens the popup and the menu is the secondary click (macOS right or Control click; Windows right click; Linux =ContextMenu=), 
+    - [ ] Per platform: primary click opens the popup and the menu is the secondary click (macOS right or Control click; Windows right click; Linux =ContextMenu=),
     - [ ] The popup closes on Esc, a second click on the icon and focus loss, and after an action has started.
     - [ ] Anchoring: below the icon on a top bar, above on a bottom taskbar, inside the icon's monitor work area, at the pointer when the position is unreported.
     - [ ] The optional =AH_BACKGROUND_POPUP_HOTKEY= toggles it.

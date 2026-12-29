@@ -7,8 +7,8 @@
 ## Planned Changes
 
 ☐ Planned. Operator decisions of 2026-11-04
-([Fleet-Observability.md](../Fleet-Observability.md) FOBS-AREQ7, FOBS-AREQ8,
-FOBS-AREQ16; plan
+([Fleet-Observability.md](../Fleet-Observability.md) FOBS-REQ7, FOBS-REQ8,
+FOBS-REQ16; plan
 [2026-11-04-Fleet-Observability.milestones.org](../../milestones/2026-11-04-Fleet-Observability.milestones.org)).
 The rest of this page describes the commands as they are today.
 
@@ -43,7 +43,7 @@ one. The `ah server` group is removed, and no subcommand exists under both
 | `[servers.<name>]` in the configuration                                                                                                                             | `[hubs.<name>]`, old entries migrated when loaded                    |
 
 **The on-demand spawn, already in effect** (operator decision, 2026-11-17,
-[Auto-Daemonization.md AD-AREQ7](../Auto-Daemonization.md#ad-areq7-the-on-demand-spawn-runs-the-hidden-ah-daemon-serve-which-prints-no-deprecation-banner)).
+[Auto-Daemonization.md AD-REQ7](../Auto-Daemonization.md#ad-req7-the-on-demand-spawn-runs-the-hidden-ah-daemon-serve-which-prints-no-deprecation-banner)).
 Every internal spawner of the per-user daemon runs the hidden
 `ah daemon serve --daemon-child`, which `ah daemon start` keeps. `ah daemon
 serve` no longer appears in `ah daemon --help`. Run by a person, it prints that
@@ -71,7 +71,7 @@ enrollment and carrier units move to `ah daemon enrollment-agent` and
 `ah hubs` gains `ah hubs origins <NAME>` and `ah hubs metrics <NAME>` and
 shows no per-session state ([Fleet-Observability.md](../Fleet-Observability.md)
 § 4). The LLM proxy's state is read by a new `ah proxy status [--hub <NAME>]`
-(FOBS-AREQ13).
+(FOBS-REQ13).
 
 The decisions name the split, the `hub` term and where the machine's own
 commands go; the mapping of each remaining subcommand in the table,
@@ -585,7 +585,7 @@ ENVIRONMENT (hub replicas; Durable-Execution-State-and-HA.md § 10)
                               `db-claimed`. `db-claimed` makes this
                               server one of several active-active
                               replicas of one hub on one PostgreSQL
-                              database (FHA-AREQ1) and needs
+                              database (FHA-REQ1) and needs
                               AH_HUB_POSTGRES_URL. Each replica holds a
                               node lease (its `server_nodes` row,
                               renewed in database time every third of
@@ -627,7 +627,7 @@ ENVIRONMENT (hub replicas; Durable-Execution-State-and-HA.md § 10)
                               adopts each session. A direct session is
                               never adopted. Any other value is refused.
                               A replica upgrades by rolling restart
-                              (FHA-AREQ4), never by in-place hand-over:
+                              (FHA-REQ4), never by in-place hand-over:
                               a new build started by an in-place exec
                               in `db-claimed` mode stops before its
                               first database write, migration, lease or
@@ -777,7 +777,7 @@ BEHAVIOR:
   the hidden `ah daemon serve --daemon-child`, the daemon shape that
   `ah server start --no-access-point-loop` also runs — REST + control
   socket + recording aggregator + ACP-bridge socket, no fleet QUIC
-  ([Auto-Daemonization.md AD-AREQ7](../Auto-Daemonization.md#ad-areq7-the-on-demand-spawn-runs-the-hidden-ah-daemon-serve-which-prints-no-deprecation-banner)).
+  ([Auto-Daemonization.md AD-REQ7](../Auto-Daemonization.md#ad-req7-the-on-demand-spawn-runs-the-hidden-ah-daemon-serve-which-prints-no-deprecation-banner)).
 - The PID file's canonical name is `server.pid` (SC2 (B)). A
   backward-compatible `daemon.pid` shim is written next to it with
   identical contents and removed atomically on graceful shutdown so
@@ -794,7 +794,7 @@ listening on port <PORT>` line on standard output.
 - **Timing lines on standard error.** The operational timing lines go to
   standard error as well as to the log file, so a service manager's journal
   (and the fleet's log shipping) carries them: one INFO line per request
-  slower than its route's target (HPA-AREQ2; 250 ms when the route has
+  slower than its route's target (HPA-REQ2; 250 ms when the route has
   none) with the route template, method, status, duration, pool-wait share
   and request id (at most 20 a second; the next line counts those left
   out); one INFO line per background job slower than 1 s; one WARN line
@@ -869,7 +869,7 @@ ENVIRONMENT (set on the client side):
   names to attach as Subject Alt Names on the fleet QUIC leaf cert.
 
 **Performance.** The hub's hot paths (ingest, load, follow, list, the inbox
-and daemon streams) are governed by HPA-AREQ1 to HPA-AREQ3 in
+and daemon streams) are governed by HPA-REQ1 to HPA-REQ3 in
 [REST-Service/API.md § Hot-path performance architecture](../REST-Service/API.md#hot-path-performance-architecture):
 in-memory state for active sessions, the targets they are measured against,
 and the load harness. The server writes its tracing log to
@@ -964,7 +964,7 @@ The hash is written to `webui-password.json` beside the daemon database
 is never written, logged or echoed. A running hub reads the file at each
 sign-in, so no restart is needed. Written this way, the password ends no
 session already signed in (the running hub keeps them in memory, and they
-outlive a restart, WebUI-PRD WSIGN-AREQ3); the command says so. Set over
+outlive a restart, WebUI-PRD WSIGN-REQ3); the command says so. Set over
 `--server`, the hub revokes every WebUI session.
 
 OPTIONS
@@ -974,7 +974,7 @@ OPTIONS
   (`PUT /api/v1/auth/webui-password`), with the catalog entry's credential.
 - `--db-path <PATH>`: Store the hash beside this daemon database.
 
-#### SETPW-AREQ1: The command names the hub it sets the password for `[status:proposed]`
+#### SETPW-REQ1: The command names the hub it sets the password for `[status:proposed]`
 
 Operator request R4, 2026-11-05: the operator ran `set-password` on their Mac
 and the hash went to the Mac's own state, which no hub reads; the hub then
@@ -1000,7 +1000,7 @@ and nothing names a database — it refuses and says how to target the hub
 `set_password_follows_the_database_the_running_server_reports` and
 `set_password_without_a_hub_refuses` (`crates/ah-cli/tests`).
 
-#### SETPW-AREQ2: `--server` sets the password over the hub's admin API `[status:proposed]`
+#### SETPW-REQ2: `--server` sets the password over the hub's admin API `[status:proposed]`
 
 `PUT /api/v1/auth/webui-password` with `{"password": "…"}` sets the hash on
 the hub. It needs an `Authorization` credential of the hub's owner (an API
@@ -1011,7 +1011,7 @@ password, and is audited. Over plain HTTP to a non-loopback hub the command
 warns that the password crosses the network in the clear. Check:
 `webui_password_set_over_the_admin_api` (`crates/ah-rest-server/tests`).
 
-#### SETPW-AREQ3: Sign-in says why it failed `[status:proposed]`
+#### SETPW-REQ3: Sign-in says why it failed `[status:proposed]`
 
 Operator request, 2026-11-05: "no password is set on this hub" is told apart
 from "wrong password". `POST /api/v1/auth/password/session` answers `401
@@ -1027,15 +1027,15 @@ one; only the latter counts against the throttle. This supersedes
 Self-Hosted-Fleet.md §3.9's "the same 401 … whether or not a password is
 set". The form shows the reason. Check: `password_sign_in_tells_unset_from_wrong`.
 
-#### SETPW-AREQ4: The one-time link signs the whole WebUI in, at an address that opens `[status:proposed]`
+#### SETPW-REQ4: The one-time link signs the whole WebUI in, at an address that opens `[status:proposed]`
 
 `ah webui --login-url` on a hub prints a link another machine can open: the
 hub's address as the user configuration names it (`webui.assigned-name`, else
 the machine's host name), never `0.0.0.0`. A session redeemed from the link
 admits the WebUI's routes as a password session does, since the link is
 minted only through the owner's control socket on that machine. It is a web
-session of method `login-link` (WebUI-PRD WSIGN-AREQ3): persisted, and
-browser-length (WSIGN-AREQ4). Check:
+session of method `login-link` (WebUI-PRD WSIGN-REQ3): persisted, and
+browser-length (WSIGN-REQ4). Check:
 `login_url_names_a_reachable_host` and `ui_login_session_reaches_the_dashboard`.
 
 ### ah server bootstrap-token
@@ -1701,7 +1701,7 @@ DESCRIPTION
                   `llm-usage:write`: it posts the usage record of every
                   request it serves, which the server forwards on the
                   session's event stream
-                  ([LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1)).
+                  ([LLM-Request-Capture.md LRC-REQ1](../LLM-Request-Capture.md#lrc-req1)).
                   Without a scope the server refuses those requests (403) and
                   the proxy logs a warning. Any other value is refused.
 
@@ -2240,7 +2240,7 @@ OUTPUT
 ### ah agent notifications
 
 `ah agent notifications` (alias `ah agent monitor`, kept with the same behaviour;
-`specs/Agent-Notification-Channel.md` ANC-AREQ7) is the **read** side of the agent notification channel: the stream
+`specs/Agent-Notification-Channel.md` ANC-REQ7) is the **read** side of the agent notification channel: the stream
 reader of one session's notification queue, and the counterpart to the `ah agent issue`
 verbs above. Like them it is agent-invoked during the agent's own session, and it resolves
 the session it belongs to from the environment its launch gave it.
@@ -2482,7 +2482,7 @@ the inbox card types, kills and hands back through, with the command's PTY strea
 [REST-Service/API.md § Commands Handed to a Person](../REST-Service/API.md#commands-handed-to-a-person)),
 which reach the recorder through the same control endpoint as this command. The WebUI's
 `interactive_command` card over those routes is not on this branch, so the requirement stays
-☐ ([Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved)).
+☐ ([Agent-Anti-Halting.md → AAH-REQ5](../Agent-Anti-Halting.md#aah-req5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved)).
 
 ```text
 ah agent ask-user <COMMAND_ID> [OPTIONS]
@@ -2980,7 +2980,7 @@ ah agent start --agent codex --sandbox --sandbox-type vm \
 6. **Agent Launch**: Executes the specified agent type with the provided prompt:
    - **ACP client**: When `--agent acp` is selected, Agent Harbor wraps an external ACP-compliant binary. Launch command resolution: `--acp-agent-cmd` → `AH_ACP_AGENT_CMD` → PATH search for `acp-agent`/`mock-agent` (fallback `acp-agent`). Provide subcommand-style invocations directly, e.g., `--acp-agent-cmd "opencode acp"` or `--acp-agent-cmd "mock-agent --scenario foo.yaml"`. Environment forwarded: `ACP_LLM_API`, `ACP_LLM_API_KEY`, `ACP_INITIAL_PROMPT`, `ACP_OUTPUT=json` (when `--output json*`), `ACP_SNAPSHOT_CMD`.
    - **ACP stdio** (`--acp-stdio`): With `--agent acp`, the launch hands the agent's stdio to its caller instead of driving it. `ah tui acp-client --stdio-bridge` runs the agent with the launch's own stdin and stdout, so the caller is the agent's ACP client and writes the agent's whole ACP stream; `ah` writes nothing to stdout. The launch otherwise is an ordinary one: it selects the account, isolates the home and wraps the agent in request capture, and it ends when the agent exits (the caller ends the agent by closing its stdin or by stopping the launch). It takes no `--prompt` and no `--model`, runs no viewer and forwards no session events: the caller records the session from the ACP stream, and chooses each session's model itself (`session/set_model`), since `ah` opens no session to apply one to. It is refused without `--agent acp` and `--acp-agent-cmd`, with `--prompt` or `--model`, for a launch handed to a server, and in a devcontainer or VM sandbox, none of which have the caller's pipes. Account limit rollover does not apply, since the stream cannot be replayed on another account. Its user is the Manager's long-lived ACP host (`specs/Manager-Agent.md` § "The long-lived ACP agent host").
-   - **Interactive Mode**: When `--non-interactive` is not specified, launches agent in interactive mode. The `--prompt` parameter is optional and allows pre-seeding the agent's initial context. With a terminal, the session is shown in a pinned window ([TUI-PRD.md → Window Kinds](../TUI-PRD.md#window-kinds-pinned-and-manager), TWK-AREQ2), its first view chosen by `--agent-ui-style`.
+   - **Interactive Mode**: When `--non-interactive` is not specified, launches agent in interactive mode. The `--prompt` parameter is optional and allows pre-seeding the agent's initial context. With a terminal, the session is shown in a pinned window ([TUI-PRD.md → Window Kinds](../TUI-PRD.md#window-kinds-pinned-and-manager), TWK-REQ2), its first view chosen by `--agent-ui-style`.
    - **Non-Interactive Mode**: When `--non-interactive` is specified, launches agent in non-interactive mode (e.g., `codex exec`). The `--prompt` parameter is required in this mode.
    - **Output Formatting**: Output is controlled by two separate knobs:
      - `--output-format`: Controls both TUI style and serialization format
@@ -3369,7 +3369,7 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
     `ah agent record` the command supervisor reports a signal death as
     `128 + N`, and the recorder reports a non-zero code as
     `Process exited with non-zero status: N` and exits 1 itself, unless the
-    recorder was asked to stop the run (REC-AREQ1, below).
+    recorder was asked to stop the run (REC-REQ1, below).
   - **The recorder's supervisor gives the tree 5 s.** A stop the recorder
     makes (a `SIGTERM` or `SIGHUP` it received, or `ah session stop`) is sent
     to every process of the recorded tree, and whatever still runs 5 s later
@@ -3488,9 +3488,9 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
   `running` with no process behind it, still holding its `--name`, by a stop
   signal that reaches the launch before its recorder handles one (a
   `timeout` that signals the launch's process group while it waits on a slow
-  daemon). The recorder's own handling then follows REC-AREQ1.
+  daemon). The recorder's own handling then follows REC-REQ1.
 
-##### REC-AREQ1: A recorder asked to stop its run exits as interrupted, with the stop signal's conventional code `[status:approved]`
+##### REC-REQ1: A recorder asked to stop its run exits as interrupted, with the stop signal's conventional code `[status:approved]`
 
 Decision of the operator, 2026-11-17. When `ah session stop` reaches a
 session's recorder over its task-manager connection (a
@@ -3938,7 +3938,7 @@ BEHAVIOR:
   - Other Unix systems: `/tmp/ah/task-manager.sock`
 - **Recorder IPC Socket**: For communication with `ah agent fs snapshot` commands, a temporary IPC socket is created in a temporary directory with the name `recorder.sock` and exposed via the `AH_RECORDER_IPC_SOCKET` environment variable.
 - **Non-interactive sessions**: a recording the launcher marks unattended — `ah agent start --non-interactive`, carried here as the hidden `--non-interactive`, or a CI environment variable — launches its command with the proactive non-interactive defaults, so every command the agent then runs inherits them: `GIT_TERMINAL_PROMPT=0`, `DEBIAN_FRONTEND=noninteractive`, `PIP_NO_INPUT=1`, `NPM_CONFIG_YES=true` and the rest of the table in [Agent-Anti-Halting.md § Proactive Non-Interactive Defaults](../Agent-Anti-Halting.md#proactive-non-interactive-defaults), plus the recorded command's own prompt-suppressing flags. A value or flag the caller wrote is never overridden, and `--headless` does not imply it: that is about the live viewer, not about whether a person is there.
-- **Exit status**: 0 when the recorded command exits 0; 1, with `Process exited with non-zero status: N` on stderr, when it exits non-zero; and `128 + N` when the recorder was asked to stop the run with signal `N` over its task-manager connection (`ah session stop`: 143), whatever the command then exited with ([REC-AREQ1](#rec-areq1-a-recorder-asked-to-stop-its-run-exits-as-interrupted-with-the-stop-signals-conventional-code-statusapproved), operator decision of 2026-11-17).
+- **Exit status**: 0 when the recorded command exits 0; 1, with `Process exited with non-zero status: N` on stderr, when it exits non-zero; and `128 + N` when the recorder was asked to stop the run with signal `N` over its task-manager connection (`ah session stop`: 143), whatever the command then exited with ([REC-REQ1](#rec-req1-a-recorder-asked-to-stop-its-run-exits-as-interrupted-with-the-stop-signals-conventional-code-statusapproved), operator decision of 2026-11-17).
 
 ### ah show-sandbox-execution
 

@@ -985,7 +985,7 @@ login-mailbox operation after that on any replica. In memory the text is wiped
 when dropped. Copies the MIME parser makes while extracting the text are freed,
 not wiped.
 
-#### Correspondence with outside parties (EML-AREQ1–EML-AREQ3)
+#### Correspondence with outside parties (EML-REQ1–EML-REQ3)
 
 Stated by the operator on 2026-11-12. The motivating case: an agent that
 acquires compute for an organization finds sellers, dealers and hosting
@@ -997,7 +997,7 @@ silently), and the Email Channel has no agent dispatch yet
 ([External-Conversation-Routing.md § Conversation dispatch](External-Conversation-Routing.md)),
 so today a seller can neither receive an agent's message nor answer it.
 
-##### EML-AREQ1: A reply to a thread an agent started reaches that agent `[status:approved]`
+##### EML-REQ1: A reply to a thread an agent started reaches that agent `[status:approved]`
 
 When an agent sends a message from an agent mailbox, Agent Harbor records the
 message and its thread. A message from a sender with no binding that replies
@@ -1013,7 +1013,7 @@ thread an agent started is still dropped. A counterparty who replies from
 another address of the same organization, or forwards the thread to a
 colleague, is matched by the thread, not by the address.
 
-##### EML-AREQ2: An agent can start a thread with a new address `[status:approved]`
+##### EML-REQ2: An agent can start a thread with a new address `[status:approved]`
 
 An agent can send a first message from its mailbox to an address that has no
 binding, such as a dealer's sales address. The message goes out from the
@@ -1021,11 +1021,11 @@ organization's own domain: an organization can use a mailbox it already runs
 (the IMAP/SMTP install of Email Channel M2) for this, so counterparties see a
 sender they can verify. The first message to a counterparty the person has
 not approved, and any message the session holds no capability for, waits on an
-approval request ([Interactive-Login-Requests.md § Approval requests and session capabilities](Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-areq1apr-areq5)).
+approval request ([Interactive-Login-Requests.md § Approval requests and session capabilities](Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-req1apr-req5)).
 Bounces and complaints suppress further sends to that address as they do for
 bound users.
 
-##### EML-AREQ3: Every thread an agent conducts is tracked, with its next step `[status:approved]`
+##### EML-REQ3: Every thread an agent conducts is tracked, with its next step `[status:approved]`
 
 Each thread an agent starts or answers on an organization's behalf has a
 record the person can read in the inbox: the counterparty, what was asked,
@@ -1303,7 +1303,7 @@ loops and the agent-mailbox handoff.
 
 The other fields the Email Channel acts on are not yet held to their
 signature's `h=`: thread routing by `In-Reply-To:` / `References:`
-(EML-AREQ1) and the `To:` / `Cc:` the dispatcher reads trust the fields as
+(EML-REQ1) and the `To:` / `Cc:` the dispatcher reads trust the fields as
 parsed, signed or not; and no path checks that a message is addressed to the
 bot at all, so a message a bound sender's domain signed for any other
 recipient can be forwarded unchanged to the bot and is dispatched as that
