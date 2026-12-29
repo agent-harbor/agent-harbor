@@ -13,7 +13,8 @@
 //! set of executors that qualify.
 //!
 //! The `executor` and `tools` tables are merged per key (`executor.requires`,
-//! `tools.per-adapter`, …), every other field as a whole. [`FIELD_RULES`] is
+//! `tools.per-adapter`, …), `sandbox.sudo` apart from the rest of `sandbox`, and
+//! every other field as a whole. [`FIELD_RULES`] is
 //! the complete table; `rules_cover_every_schema_key` (below) fails when a
 //! field is added to the schema without a rule.
 
@@ -50,7 +51,8 @@ pub enum NarrowKind {
 }
 
 /// Every field path and its rule. Paths are top-level keys, except that the
-/// `executor` and `tools` tables are split into their keys.
+/// `executor` and `tools` tables are split into their keys and `sandbox.sudo`
+/// has its own.
 pub const FIELD_RULES: &[(&str, MergeRule)] = &[
     ("description", MergeRule::Replace),
     ("workspace", MergeRule::Replace),
@@ -61,6 +63,7 @@ pub const FIELD_RULES: &[(&str, MergeRule)] = &[
     ("workspace-path", MergeRule::Replace),
     ("sandbox-profile", MergeRule::Replace),
     ("sandbox", MergeRule::Replace),
+    (SANDBOX_SUDO, MergeRule::Replace),
     ("sudo", MergeRule::Replace),
     ("secret-shielding", MergeRule::Replace),
     ("starting-point", MergeRule::Replace),
@@ -99,6 +102,11 @@ pub const FIELD_RULES: &[(&str, MergeRule)] = &[
 /// The tables merged per key.
 pub const SPLIT_TABLES: &[&str] = &["executor", "tools"];
 
+/// The `sudo` table of `sandbox`, merged apart from the rest of `sandbox`: a
+/// layer that may not set it (`specs/Configuration.md` § "`[sudo]` Section")
+/// does not replace it by setting another key of `sandbox`.
+const SANDBOX_SUDO: &str = "sandbox.sudo";
+
 /// The grant fields: never widened by a later layer, an override or a child.
 pub const GRANT_FIELDS: &[&str] = &[
     "repositories",
@@ -116,6 +124,20 @@ pub fn rule_of(path: &str) -> Option<MergeRule> {
     FIELD_RULES.iter().find(|(field, _)| *field == path).map(|(_, rule)| *rule)
 }
 
+/// Whether an inline launch and a profile that set `a` and `b` set one field: a
+/// request's `sandbox` holds its `sudo`, so a caller who sends one does not get
+/// a profile's other part unseen.
+pub fn is_one_inline_field(a: &str, b: &str) -> bool {
+    let whole = |path| {
+        if path == SANDBOX_SUDO {
+            "sandbox"
+        } else {
+            path
+        }
+    };
+    whole(a) == whole(b)
+}
+
 /// A profile table as `path → value`, splitting [`SPLIT_TABLES`]. Keys that are
 /// not fields are kept under their own name, so validation can report them.
 pub fn flatten(table: &Map<String, Value>) -> Vec<(String, Value)> {
@@ -126,6 +148,16 @@ pub fn flatten(table: &Map<String, Value>) -> Vec<(String, Value)> {
                 for (inner_key, inner_value) in inner {
                     out.push((format!("{key}.{inner_key}"), inner_value.clone()));
                 }
+            }
+            // A null sets nothing, so it replaces no other layer's `sandbox.sudo`.
+            (_, Value::Null) if key == "sandbox" => {}
+            (_, Value::Object(sandbox)) if key == "sandbox" && sandbox.contains_key("sudo") => {
+                let mut rest = sandbox.clone();
+                let sudo = rest.remove("sudo").unwrap_or_default();
+                if !rest.is_empty() {
+                    out.push((key.clone(), Value::Object(rest)));
+                }
+                out.push((SANDBOX_SUDO.to_string(), sudo));
             }
             _ => out.push((key.clone(), value.clone())),
         }
@@ -138,7 +170,7 @@ pub fn unflatten<'a>(fields: impl IntoIterator<Item = (&'a str, &'a Value)>) -> 
     let mut out = Map::new();
     for (path, value) in fields {
         match path.split_once('.') {
-            Some((table, key)) if SPLIT_TABLES.contains(&table) => {
+            Some((table, key)) if SPLIT_TABLES.contains(&table) || path == SANDBOX_SUDO => {
                 let entry =
                     out.entry(table.to_string()).or_insert_with(|| Value::Object(Map::new()));
                 if let Value::Object(inner) = entry {
@@ -146,7 +178,14 @@ pub fn unflatten<'a>(fields: impl IntoIterator<Item = (&'a str, &'a Value)>) -> 
                 }
             }
             _ => {
-                out.insert(path.to_string(), value.clone());
+                let mut value = value.clone();
+                // `sandbox.sudo` may have come first.
+                if let (Value::Object(table), Some(Value::Object(earlier))) =
+                    (&mut value, out.get_mut(path))
+                {
+                    table.append(earlier);
+                }
+                out.insert(path.to_string(), value);
             }
         }
     }
@@ -173,7 +212,7 @@ mod tests {
 
     #[test]
     fn rules_cover_every_schema_key() {
-        let mut expected = BTreeSet::new();
+        let mut expected = BTreeSet::from([SANDBOX_SUDO.to_string()]);
         for key in schema_keys::<ExecutionProfileBody>() {
             match key.as_str() {
                 "executor" => {
@@ -213,10 +252,20 @@ mod tests {
             "workspace": "ws",
             "executor": { "required-hosts": ["a"], "requires": [] },
             "tools": { "per-adapter": { "i": ["t"] } },
+            "sandbox": { "mode": "static", "sudo": { "run-as": "r" } },
         });
         let flat = flatten(table.as_object().unwrap());
         assert!(flat.iter().any(|(p, _)| p == "executor.required-hosts"));
         let back = unflatten(flat.iter().map(|(p, v)| (p.as_str(), v)));
         assert_eq!(Value::Object(back), table);
+        let back = unflatten(flat.iter().rev().map(|(p, v)| (p.as_str(), v)));
+        assert_eq!(Value::Object(back), table);
+        for sandbox in [serde_json::json!({}), serde_json::json!({ "sudo": {} })] {
+            let table = serde_json::json!({ "sandbox": sandbox });
+            let flat = flatten(table.as_object().unwrap());
+            assert_eq!(flat.len(), 1, "{flat:?}");
+            let back = unflatten(flat.iter().map(|(p, v)| (p.as_str(), v)));
+            assert_eq!(Value::Object(back), table);
+        }
     }
 }

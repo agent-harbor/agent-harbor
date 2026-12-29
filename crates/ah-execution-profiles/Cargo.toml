@@ -38,6 +38,8 @@ thiserror = { workspace = true }
 # validated by when a configuration layer loads.
 config-core = { workspace = true }
 proptest = "1.6"
+# One test of a profile's `sudo` settings changes the environment.
+serial_test = { workspace = true }
 # Raw statements that prove the database itself refuses to change a
 # published revision.
 sqlx = { version = "0.8", default-features = false, features = ["any"] }
@@ -45,3 +47,5 @@ sqlx = { version = "0.8", default-features = false, features = ["any"] }
 # preparer state directory.
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# A database layer's document, written in the tests as a file's is.
+toml = { workspace = true }

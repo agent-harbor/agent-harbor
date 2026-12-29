@@ -276,7 +276,8 @@ mod tests {
             assert!(entry.scope.is_daemon_wide(), "{key}");
             assert!(entry.admits(LayerClass::Host), "{key}");
             assert!(!entry.admits(LayerClass::ProcessInput), "{key}");
-            assert!(!entry.admits(LayerClass::WorkspaceOrDatabase), "{key}");
+            assert!(!entry.admits(LayerClass::OrganizationDatabase), "{key}");
+            assert!(!entry.admits(LayerClass::WorkspaceOrRepository), "{key}");
         }
     }
 }
