@@ -96,8 +96,9 @@ shown and clickable, "like Lazygit"). Top workflows:
 - **STAT-8** Contextual hints per focus state, as the PRD lists them (task
   feed: `↑↓ Navigate • Enter Select Task`; draft text area: `Enter Launch
 Agent(s) • Shift+Enter New Line • Tab Next Field`; task page:
-  `Ctrl+M Message manager`; an instructions composer: `Enter Send •
-Shift+Enter Insert newline`, on the new-conversation page `Enter Send and
+  `Ctrl+M Message manager`, and with the activity feed focused also
+  `↑↓ Navigate • Enter Expand • Ctrl+F Search` (FEED-78); an
+  instructions composer: `Enter Send • Shift+Enter Insert newline`, on the new-conversation page `Enter Send and
 open • ⌘Enter Send and stay • Shift+Enter Insert newline` (WHOME-REQ10);
   modal open: `Esc Cancel • Tab Next • Shift+Tab Previous`; the LLM and
   terminal keys of LTV-REQ6). "Agent(s)"
