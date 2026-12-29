@@ -390,7 +390,7 @@ fn t_third_party_sentinel_sweep() {
             // "The sweep would have read it if it had existed" is a conditional,
             // not an observation, and the campaign standard is explicit that an
             // empty result over a tree that does not contain the artefact is not a
-            // clean bill. So this fixture covers ONE stage and discloses TWELVE,
+            // clean bill. So this fixture covers ONE stage and discloses THIRTEEN,
             // and the reported figure says so.
             EscapeStage::CrashDump => not_covered_here.push((
                 stage.id(),
@@ -449,6 +449,14 @@ fn t_third_party_sentinel_sweep() {
                 "needs a served Mode B tool surface; the egress allowlist that closes \
                  these is swept by ah-credential-broker's destination tests",
             )),
+            // The connector broker's answers: no connector broker
+            // or upstream runs here.
+            EscapeStage::UpstreamResponseEcho => not_covered_here.push((
+                stage.id(),
+                "needs a connector egress broker and an upstream that reflects the credential; \
+                 covered by connector_egress_broker::\
+                 an_upstream_that_reflects_the_credential_does_not_hand_it_to_the_client",
+            )),
         }
     }
     // The split is exhaustive over the type, and it is asserted as a partition so a
@@ -458,11 +466,11 @@ fn t_third_party_sentinel_sweep() {
         EscapeStage::ALL.len(),
         "every stage must be either covered here or disclosed as covered elsewhere"
     );
-    assert_eq!(EscapeStage::ALL.len(), 13);
+    assert_eq!(EscapeStage::ALL.len(), 14);
     // THE SPLIT ITSELF IS PINNED, not just the partition. Without this, three
     // stages could drift back into `covered` — which is exactly what had happened
     // — and the partition assertion above would still pass, because it only checks
-    // that the two lists sum to 13. A reader of this fixture's reported figure is
+    // that the two lists sum to 14. A reader of this fixture's reported figure is
     // entitled to a number that cannot move without a test failing.
     assert_eq!(
         covered,
@@ -471,7 +479,7 @@ fn t_third_party_sentinel_sweep() {
          Anything else listed here must be backed by an artefact that exists in one \
          of the two swept trees."
     );
-    assert_eq!(not_covered_here.len(), 12);
+    assert_eq!(not_covered_here.len(), 13);
 
     // ---- THE FILESYSTEM SWEEP, WITH A REPORTED BUDGET ----
     let started = Instant::now();

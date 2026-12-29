@@ -58,6 +58,18 @@
 //!    leaves the host is replaced by a `502` carrying the refusal id and no
 //!    `Location`, so the client is never handed a redirect it could follow with
 //!    the credential.
+//! 6. **The answer's own check** (§ Destination lock rule 6). When a
+//!    secret was substituted, the upstream is asked for an uncoded answer
+//!    (`Accept-Encoding: identity`), and the answer is read whole before
+//!    anything is written to the client. Its headers and its assembled body
+//!    are searched with the request's [`EchoGuard`], so a secret the upstream
+//!    reflects back (an error page quoting `Authorization`), in any form the
+//!    guard knows and however the body was chunked, is answered `502`
+//!    ([`refusal::RESPONSE_ECHOES_CREDENTIAL`]) with nothing of the upstream's
+//!    answer. An answer under a content coding the client stack did not
+//!    decode cannot be searched and is refused the same way
+//!    ([`refusal::RESPONSE_NOT_SCANNABLE`]). Refused, not redacted: the
+//!    spec rule says why.
 //!
 //! # One owner for the relay
 //!
@@ -80,6 +92,7 @@ use ah_credential_broker::destination::{
     ConnectorDestination, ConnectorEgressPolicy, ConnectorRefusal, ObservedEgress,
     check_connector_redirect, url_authority, validate_connector_destination,
 };
+use ah_credential_broker::echo::EchoGuard;
 use ah_credential_broker::relay::{
     ConnectorRelay, EgressRequest, OAuthTokenService, SubstitutedRequest, SubstitutionRefusal,
 };
@@ -149,6 +162,14 @@ pub mod refusal {
     pub const REDIRECT_AMBIGUOUS: &str = "connector_broker_redirect_location_ambiguous";
     /// The relay thread is gone (it panicked); nothing can be substituted.
     pub const RELAY_UNAVAILABLE: &str = "connector_broker_relay_unavailable";
+    /// The upstream's answer to a request a secret was substituted into
+    /// carries that secret, in a header or the body, in some form the
+    /// response check searches (§ Destination lock rule 6).
+    pub const RESPONSE_ECHOES_CREDENTIAL: &str = "connector_broker_response_echoes_credential";
+    /// The upstream's answer to a request a secret was substituted into is
+    /// under a content coding the broker did not decode, so it cannot be
+    /// searched for the secret.
+    pub const RESPONSE_NOT_SCANNABLE: &str = "connector_broker_response_not_scannable";
 }
 
 /// Where the broker's upstream connections go and which certificates they
@@ -900,12 +921,15 @@ async fn forward(
     let body = Bytes::from(body);
 
     // Step 4: substitute, or refuse, before any upstream connection exists.
-    let substituted = shared
+    let mut substituted = shared
         .relay
         .substitute(observed, target, headers, body.clone())
         .await
         .map_err(|_| Refusal::new(502, refusal::RELAY_UNAVAILABLE))?
         .map_err(|refused| Refusal::substitution(&refused))?;
+    // Step 6's check outlives the request's headers: it is all that is kept
+    // of the secret once the headers are on the wire.
+    let echo_guard = substituted.take_echo_guard();
     if let Some(released) = substituted.destination() {
         // Both judged the same observation; a disagreement would be a defect in
         // one of them, and the credential must not go out on it.
@@ -928,6 +952,11 @@ async fn forward(
         if !should_forward_request_header(name) {
             continue;
         }
+        // A request that carries a secret asks for an uncoded answer (below):
+        // the client's own coding preference is not forwarded.
+        if !echo_guard.is_empty() && name.eq_ignore_ascii_case("accept-encoding") {
+            continue;
+        }
         let name = HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| Refusal::new(400, refusal::MALFORMED_REQUEST))?;
         let mut value = HeaderValue::from_str(value)
@@ -938,6 +967,15 @@ async fn forward(
             value.set_sensitive(true);
         }
         upstream_headers.append(name, value);
+    }
+    if !echo_guard.is_empty() {
+        // An answer the broker can search (step 6). reqwest still decodes a
+        // `gzip` answer an upstream sends regardless; any other coding is
+        // refused below.
+        upstream_headers.insert(
+            reqwest::header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
     }
     drop(substituted);
 
@@ -990,11 +1028,62 @@ async fn forward(
             Err(_) => return Err(Refusal::new(502, refusal::UPSTREAM_FAILED)),
         }
     }
+    check_answer_for_echo(&echo_guard, destination, &headers, &collected)?;
     Ok(Answer {
         status,
         headers,
         body: Bytes::from(collected),
     })
+}
+
+/// Step 6: refuse an answer that carries a secret the request was given, or
+/// that the broker cannot search for one.
+///
+/// Runs over the whole assembled body, never per chunk: a secret split across
+/// chunks is in no single one of them. Logs the host, the refusal id and the
+/// form that matched, never the secret or the body.
+fn check_answer_for_echo(
+    guard: &EchoGuard,
+    destination: &ConnectorDestination,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> std::result::Result<(), Refusal> {
+    if guard.is_empty() {
+        return Ok(());
+    }
+    // reqwest removes `Content-Encoding` from an answer it decoded (`gzip`),
+    // so any coding still named here reached the broker undecoded.
+    // A value that is not text is a coding the broker cannot name either.
+    let coded = headers
+        .get_all(reqwest::header::CONTENT_ENCODING)
+        .iter()
+        .any(|value| match value.to_str() {
+            Err(_) => true,
+            Ok(codings) => codings
+                .split(',')
+                .map(str::trim)
+                .any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity")),
+        });
+    if coded {
+        tracing::warn!(host = %destination.host(), code = refusal::RESPONSE_NOT_SCANNABLE, "connector broker withheld an answer it cannot search");
+        return Err(Refusal::new(502, refusal::RESPONSE_NOT_SCANNABLE));
+    }
+    guard
+        .check_headers(
+            headers.iter().map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes())),
+        )
+        .and_then(|()| guard.check_body(body))
+        .map_err(|found| {
+            tracing::warn!(
+                host = %destination.host(),
+                code = refusal::RESPONSE_ECHOES_CREDENTIAL,
+                location = found.location.id(),
+                encoding = found.encoding.id(),
+                escaped = found.escaped,
+                "connector broker withheld an answer that echoes the credential"
+            );
+            Refusal::new(502, refusal::RESPONSE_ECHOES_CREDENTIAL)
+        })
 }
 
 /// Write an upstream answer to the client, with the hop-by-hop headers the

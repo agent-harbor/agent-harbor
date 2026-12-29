@@ -18,7 +18,8 @@
 //! | credentials only inside the broker; auth injected at egress | [`egress`], [`vault`] | the credential has one reader, and it counts |
 //! | separate UID/label; no `ptrace`, no `/proc`, no admin socket | [`isolation`] | a witness with no other constructor |
 //! | the broker API is not a general proxy | [`destination`], [`redirect`] | a closed endpoint set + a validated-destination token |
-//! | SaaS connector secrets are released only to their own hosts | [`destination`], [`relay`] | a per-connector exact-host policy, SNI and `Host` both checked, placeholders substituted in the broker (Department SaaS Connectors M2) |
+//! | SaaS connector secrets are released only to their own hosts | [`destination`], [`relay`] | a per-connector exact-host policy, SNI and `Host` both checked, placeholders substituted in the broker (Department SaaS Connectors M2), only in the credential's own authenticating header |
+//! | an upstream answer never hands a substituted secret back | [`echo`] | the secrets a request was given, in every form the response check searches |
 //! | no debug endpoints; no crash dumps | [`admin`], [`isolation`] | a `cfg(test)`-only module in a featureless crate, and two `prctl`s |
 //!
 //! [`escape`] is the fifth: the enumerated **stages** at which a credential could
@@ -39,6 +40,7 @@
 
 pub mod admin;
 pub mod destination;
+pub mod echo;
 pub mod egress;
 pub mod escape;
 pub mod isolation;
@@ -49,10 +51,12 @@ pub mod vault;
 
 pub use admin::{BrokerOperation, DEBUG_OPERATION_NAMES};
 pub use destination::{
-    AuthScheme, BrokeredMethod, BrokeredRequest, ConnectorDestination, ConnectorEgressPolicy,
-    ConnectorPolicyError, ConnectorRefusal, DestinationRefusal, ObservedEgress, ProviderEndpoint,
-    ValidatedDestination, validate_connector_destination, validate_destination,
+    AuthScheme, BrokeredMethod, BrokeredRequest, ConnectorAuthHeader, ConnectorDestination,
+    ConnectorEgressPolicy, ConnectorPolicyError, ConnectorRefusal, DestinationRefusal,
+    ObservedEgress, ProviderEndpoint, ValidatedDestination, validate_connector_destination,
+    validate_destination,
 };
+pub use echo::{EchoEncoding, EchoFound, EchoGuard, EchoLocation};
 pub use egress::{AuthorizedRequest, authorize, dispatch};
 pub use escape::{DEFAULT_SENTINEL, EscapeMechanism, EscapeStage, contains_sentinel};
 pub use isolation::{

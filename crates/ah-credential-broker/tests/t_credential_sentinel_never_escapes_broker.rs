@@ -46,13 +46,32 @@ use ah_config_types::policy_floor::{
     ConfigScopeTier, KeyRequest, ScopeRef, SecurityCriticalKey, SecurityValue, SessionPolicy,
     apply_policy_floor,
 };
-use ah_credential_broker::destination::{BrokeredRequest, ProviderEndpoint};
+use ah_credential_broker::destination::{
+    BrokeredRequest, ConnectorEgressPolicy, ObservedEgress, ProviderEndpoint,
+};
 use ah_credential_broker::egress::dispatch;
 use ah_credential_broker::escape::{EscapeMechanism, EscapeStage, contains_sentinel};
 use ah_credential_broker::redirect::RedirectHop;
+use ah_credential_broker::relay::{
+    ConnectorRelay, EgressRequest, OAuthTokenService, PersistError, PersistRequest, RefreshRequest,
+    RefreshedTokens, TokenRefreshError,
+};
 use ah_credential_broker::vault::{BrokerCredential, CredentialVault, REDACTED};
 use ah_credential_broker::{BrokerOperation, DEBUG_OPERATION_NAMES, DEFAULT_SENTINEL};
 use support::{ProbeReport, TestLog, require_uid_isolation, run_probe};
+
+/// The token service of a static connector binding: it is never called, and
+/// a call would be a defect, so it panics.
+struct NoRefresh;
+
+impl OAuthTokenService for NoRefresh {
+    fn refresh(&self, _: &RefreshRequest<'_>) -> Result<RefreshedTokens, TokenRefreshError> {
+        panic!("a static connector credential must never be refreshed");
+    }
+    fn persist(&self, _: &PersistRequest<'_>) -> Result<(), PersistError> {
+        panic!("a static connector credential must never be persisted");
+    }
+}
 
 /// The verdict for one stage, so the sweep produces a table rather than an
 /// `assert!(defects.is_empty())` — which passes equally well when the detector does
@@ -345,6 +364,53 @@ fn t_credential_sentinel_never_escapes_broker() {
                 assert_eq!(report.get("agent.sentinel_in_agent_visible_files"), "");
                 "the credential exists only in the outbound header; the URL, the Debug \
                  rendering and the agent-visible filesystem carry none of it"
+            }
+            // ---- the connector API's answer ------------------
+            EscapeStage::UpstreamResponseEcho => {
+                // The sentinel as a connector secret, substituted by the real
+                // relay; the response check it hands back must catch an answer
+                // that reflects the authenticating header, raw in a body and as
+                // hex in a header, and pass the same answer without it.
+                let policy =
+                    ConnectorEgressPolicy::new("echo", &["api.echo.test".to_string()], &[])
+                        .expect("policy");
+                let mut relay = ConnectorRelay::new();
+                let reference = relay
+                    .register_static("echo-key", policy, sentinel.to_string())
+                    .expect("bind the sentinel");
+                let headers = vec![(
+                    "Authorization".to_string(),
+                    format!("Bearer {}", reference.placeholder()),
+                )];
+                let observed = ObservedEgress::to("api.echo.test");
+                let mut served = relay
+                    .substitute(
+                        &EgressRequest {
+                            observed: &observed,
+                            target: "/",
+                            headers: &headers,
+                            body: b"",
+                        },
+                        &NoRefresh,
+                        0,
+                    )
+                    .expect("the sentinel is substituted");
+                let guard = served.take_echo_guard();
+                let reflected = format!("Bearer {sentinel}");
+                let hex: String = reflected.bytes().map(|b| format!("{b:02x}")).collect();
+                assert!(
+                    guard
+                        .check_body(format!("{{\"received\":\"{reflected}\"}}").as_bytes())
+                        .is_err(),
+                    "a body reflecting the sentinel must be caught"
+                );
+                assert!(
+                    guard.check_headers([(b"x-received".as_slice(), hex.as_bytes())]).is_err(),
+                    "a header reflecting it in hex must be caught"
+                );
+                guard.check_body(b"{\"received\":\"Bearer\"}").expect("the control passes");
+                "an answer reflecting the substituted sentinel (raw body, hex header) is refused \
+                 by the response check; the same answer without it passes"
             }
         };
         verdicts.push(StageVerdict {

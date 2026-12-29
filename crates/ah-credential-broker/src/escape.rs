@@ -63,6 +63,11 @@ pub enum EscapeStage {
     CrossConnectorRequest,
     /// A tool result the agent composes and the site receives.
     ToolResult,
+    /// A SaaS connector API's answer to a request a secret was substituted
+    /// into: an error body or a response header that reflects the request's
+    /// authenticating header back to the broker's client, which is the
+    /// sandbox.
+    UpstreamResponseEcho,
 }
 
 impl EscapeStage {
@@ -83,6 +88,7 @@ impl EscapeStage {
         Self::SiteWriteback,
         Self::CrossConnectorRequest,
         Self::ToolResult,
+        Self::UpstreamResponseEcho,
     ];
 
     /// The stable identifier, for a report and for a test's failure message.
@@ -101,6 +107,7 @@ impl EscapeStage {
             Self::SiteWriteback => "site_writeback",
             Self::CrossConnectorRequest => "cross_connector_request",
             Self::ToolResult => "tool_result",
+            Self::UpstreamResponseEcho => "upstream_response_echo",
         }
     }
 
@@ -138,6 +145,11 @@ impl EscapeStage {
             Self::SiteWriteback | Self::CrossConnectorRequest | Self::ToolResult => {
                 EscapeMechanism::EgressAllowlist
             }
+            // The connector broker searches the answer for every secret it
+            // substituted, in each encoding the response check knows, and
+            // refuses a match whole (Department-SaaS-Connectors.md
+            // § Destination lock rule 6).
+            Self::UpstreamResponseEcho => EscapeMechanism::ResponseEchoRefusal,
         }
     }
 }
@@ -167,6 +179,11 @@ pub enum EscapeMechanism {
     PolicyFloorPin,
     /// Only allowlisted provider endpoints receive the credential.
     EgressAllowlist,
+    /// An upstream answer carrying a substituted secret, in any form the
+    /// response check searches, is refused before the client sees it. A
+    /// search, so weaker than the mechanisms above: it finds only the forms it
+    /// knows.
+    ResponseEchoRefusal,
     /// The type has no rendering that includes the secret.
     TypeLevelRedaction,
 }
@@ -180,6 +197,7 @@ impl EscapeMechanism {
         Self::NeverProduced,
         Self::PolicyFloorPin,
         Self::EgressAllowlist,
+        Self::ResponseEchoRefusal,
         Self::TypeLevelRedaction,
     ];
 
@@ -192,6 +210,7 @@ impl EscapeMechanism {
             Self::NeverProduced => "never_produced",
             Self::PolicyFloorPin => "policy_floor_pin",
             Self::EgressAllowlist => "egress_allowlist",
+            Self::ResponseEchoRefusal => "response_echo_refusal",
             Self::TypeLevelRedaction => "type_level_redaction",
         }
     }
@@ -285,9 +304,10 @@ mod tests {
         // Independently counted from the declaration: 1 agent environment, 3 broker
         // /proc channels (environ, mem, maps), 2 credential files (native,
         // projection), 1 crash dump, 1 capture artifact, 1 admin socket, 1
-        // log/trace, 3 data paths (site writeback, cross-connector, tool result).
-        assert_eq!(1 + 3 + 2 + 1 + 1 + 1 + 1 + 3, 13);
-        assert_eq!(EscapeStage::ALL.len(), 13);
+        // log/trace, 3 data paths (site writeback, cross-connector, tool result),
+        // 1 upstream response echo.
+        assert_eq!(1 + 3 + 2 + 1 + 1 + 1 + 1 + 3 + 1, 14);
+        assert_eq!(EscapeStage::ALL.len(), 14);
         let mut ids: Vec<&str> = EscapeStage::ALL.iter().map(|s| s.id()).collect();
         let before = ids.len();
         ids.sort_unstable();
