@@ -119,7 +119,8 @@ OPTIONS
   that executor, globs on names, repeatable) and `--launched-by <ALIAS|ID>`
   (only items of sessions that session launched, directly or transitively). The
   inbox item names its session's host but not its executor or its launcher, so
-  neither can be filtered on yet; FM9 adds them with `ah inbox watch`.
+  neither can be filtered on yet; Inbox-Prioritization M17 adds them with
+  `ah inbox watch`.
 ```
 
 **Live blocking questions** (approved 2026-12-18 by the operator, Ledger R94;

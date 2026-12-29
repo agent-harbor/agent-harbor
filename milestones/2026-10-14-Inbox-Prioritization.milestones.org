@@ -1255,6 +1255,7 @@
     - [ ] For a Manager-driven milestones campaign session whose turn ended and whose cache is warm, the Manager runs one maintenance turn at deadline minus fire margin: update the milestone file's state, next_steps and executive_summary.
     - [ ] The turn runs only when the milestone file is out of date relative to the session's work since its last update, and at most once per idle period.
     - [ ] Opt-in through the campaign configuration; off for interactive sessions.
+    - [ ] The summary refresh at inbox entry (FM-AREQ9; specs/Inbox-Prioritization.md § The Operator's Memory of a Session), left out of Fleet-and-Campaign-Manager FM9, whose record of each operator's last interaction it reads (this deliverable alone waits for FM9): when an item enters the inbox for an operator to whom its session is unfamiliar, and the session's executive summary is older than its last milestone transition, commit or question, one maintenance turn brings the summary up to date. A familiar item or a current summary runs none. Open: the spec does not say whether the campaign opt-in above also governs this turn, which spends tokens.
 
 *** Verification
     - test_name: test_maintenance_turn_decision
@@ -1265,6 +1266,10 @@
       status: pending
       allowed_mocks: LLM API Proxy scenario mock for the LLM; paused clock
       negative_control: A session whose milestone file is already current receives no maintenance prompt
+    - test_name: e2e_rest_stale_summary_is_refreshed_once_at_inbox_entry
+      description: REST with the harness's manual clock (specs/Inbox-Prioritization.md § Testing Strategy, "Familiarity"). An item that enters the inbox unfamiliar with a stale summary schedules exactly one refresh.
+      status: pending
+      negative_control: An item with a current summary, and an item familiar to the operator, schedule none.
 
 *** Modules to Study & Entry Points
     - specs/Long-Horizon-Task-Execution.md - how campaigns drive sessions and when the milestone file is updated
@@ -1696,7 +1701,11 @@
 
    Moved here by the operator on 2026-11-17 from Fleet-and-Campaign-Manager
    FM9: its unbuilt client parts. fm-mgr removes them from FM9 on its side;
-   FM9's familiarity, draft-answer and unified-navigation parts stay there.
+   FM9's familiarity part stays there; unified navigation was built in M5.
+   The Manager's draft on the item is FM6's, and ah session attach <ID>
+   --running is dropped: plain attach does it, and --running without an ID
+   places every running session. Approved 2026-12-28 by operator (feedback
+   q-20261228T082724-87c99e).
    The server half of the same move, GET /api/v1/inbox/events and the named
    cursors, stays with Front-End-Surfaces FES-M13, which planned it first
    (agent-upgrades, 2026-11-18). Behaviour: specs/Inbox-Prioritization.md
@@ -1716,18 +1725,18 @@
 *** Deliverables
     - [ ] The CLI, in crates/ah-cli/src/inbox_cmd.rs (ah inbox list exists), over FES-M13's stream and cursors (FM-AREQ16):
       - ah inbox watch [--until-event] [--launched-by <id>] (no --since: the stream keeps no history, specs/CLI/inbox.md);
+      - ah inbox list gains --executor and --launched-by, for which the inbox item names its session's executor and launcher (from FM9; specs/CLI/inbox.md);
       - ah inbox next [--cursor <name>] [--focus] and ah inbox prev [--cursor <name>] [--focus].
-    - [ ] The multiplexer focus cascade and ah session attach <ID> --running (FM-AREQ18), in crates/ah-cli/src/inbox_cmd.rs, crates/ah-cli/src/session_cmd.rs and crates/ah-mux/src/lib.rs:
+    - [ ] The multiplexer focus cascade (FM-AREQ18), in crates/ah-cli/src/inbox_cmd.rs and crates/ah-mux/src/lib.rs:
       - Add inbox.navigation = "follow" | "open" (default "follow") to the [inbox] config.
       - When ah inbox next --focus or the TUI's Next (Alt+]) runs inside a multiplexer:
         1. if a window or pane carries @ah_attach_session=<target> (or the pane marker), focus it;
         2. else, with inbox.navigation = "follow" and the caller inside an attached session TUI, switch the current TUI stream to <target>;
         3. else (inbox.navigation = "open"), open a new multiplexer window or pane attached to <target>.
-      - ah session attach <ID> --running attaches to a running session's live TUI stream.
     - [ ] The status-line inbox, in crates/ah-tui/src/ui.rs (FM-AREQ17):
       - the ‹ N › indicator at the left of the session TUI's status line, N being the inbox's item count, kept current by the stream;
       - Alt+] and Alt+[ step to the next and previous item in place, through the default cursor;
-      - the M<done>/<total> milestone progress indicator on the right; Enter or a click opens the popup with Milestones, Sessions and the FM5 Review Record.
+      - the M<done>/<total> milestone progress indicator on the right; Enter or a click opens the popup with Milestones, Sessions and the FM5 Review Record. The Review Record view needs GET /api/v1/tasks/{id}/review-record (Task-Details-Review-Sidebar RS2); nothing else in M17 waits for it.
     - [ ] m4's tmux needs-input line (dotfiles bin/tmux-needs-input) reads ah inbox watch instead of polling ah session list.
 
 *** Verification
@@ -1749,7 +1758,7 @@
 
 *** Modules to Study & Entry Points
     - FES-M13 as landed: the stream and the cursors.
-    - crates/ah-cli/src/inbox_cmd.rs and crates/ah-cli/src/session_cmd.rs: the inbox CLI and ah session attach.
+    - crates/ah-cli/src/inbox_cmd.rs: the inbox CLI.
     - crates/ah-mux/src/lib.rs and crates/ah-mux/src/tmux.rs: pane markers and window focus.
     - crates/ah-tui/src/ui.rs: the session TUI's status line and overlays.
 

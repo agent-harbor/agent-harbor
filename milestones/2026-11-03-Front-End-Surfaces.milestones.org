@@ -23,8 +23,8 @@
 
   Work planned elsewhere, and how this plan relates to it:
   - *Moved into this plan.* The zero-model-call parts of two FCM milestones
-    sit behind FCM's manager chain (FM5 depends on FM1-FM4, FM9 on FM3 and
-    FM6), which would stall every front-end. They are done here instead, and
+    sit behind FCM's manager chain (FM5 depends on FM1-FM4, FM9 then on
+    FM3 and FM6), which would stall every front-end. They are done here instead, and
     FES-M0 records the move in the FCM file:
     - FES-M12 builds FM5's =milestone_parser= extension and
       =GET /api/v1/tasks/{id}/review-record=. FM5 keeps Fork-to-Distill,
@@ -32,8 +32,8 @@
       FES-M12.
     - FES-M13 builds FM9's =GET /api/v1/inbox/events= and the server
       cursors (=POST /api/v1/inbox/cursors/{name}/next|prev=, with the
-      visited stack). FM9 keeps =ah inbox …=, the multiplexer cascade and
-      the status line, built on FES-M13.
+      visited stack). =ah inbox …=, the multiplexer cascade and the status
+      line are Inbox-Prioritization M17's, built on FES-M13.
   - *Used as is.* =GET /api/v1/inbox= is Inbox-Prioritization M4 (depends
     only on completed M0 and M2). Inbox M5's client-side "Prev walks visited
     items" is superseded by FES-M13's server-side stack.

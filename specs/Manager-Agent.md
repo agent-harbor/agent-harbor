@@ -1514,8 +1514,8 @@ The label `ah.conversation=<id>` stays as FM-AREQ52 specifies it.
 ### FM-AREQ54: The Manager answers and approves inbox items with `ah inbox`
 
 Approved for `answer` and `approve` (decided 2026-11-26 by operator, relayed by fm-mgr: B32).
-`ah inbox` gains `answer` and `approve` ([CLI/inbox.md](CLI/inbox.md) has `list` today; FM9 adds
-`watch|next|prev`). Each is a thin client of a route that exists, and adds no server route and
+`ah inbox` gains `answer` and `approve` ([CLI/inbox.md](CLI/inbox.md) has `list` today;
+Inbox-Prioritization M17 adds `watch|next|prev`). Each is a thin client of a route that exists, and adds no server route and
 no server behaviour of its own:
 
 - `ah inbox answer <ITEM> <TEXT>` answers the question behind a `blocked_question` (or
