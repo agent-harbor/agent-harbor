@@ -54,6 +54,8 @@ use crate::Result;
 use crate::error::Error;
 use crate::namespaces::NamespaceConfig;
 
+/// Covers the Btrfs snapshots the sandbox could see.
+mod btrfs_snapshot_cover;
 /// DNS-informed dynamic egress allowlist (EX8b): the in-netns filtering
 /// resolver and the deny-by-default dynamic-set nftables ruleset.
 pub mod dns_filter;
@@ -3051,6 +3053,11 @@ impl ProcessManager {
             return Ok(());
         }
 
+        // What is mounted below can hide which directories are snapshots.
+        let home = child_env.get("HOME").map(std::path::PathBuf::from);
+        let snapshots_seen_before =
+            self.list_btrfs_snapshots(host.uid, host.gid, home.as_deref())?;
+
         // Set up filesystem bind mounts BEFORE mounting tmpfs on /tmp.
         // This is critical because many filesystem providers (ZFS, Btrfs, Git) create
         // mounts under /tmp. If we mount tmpfs first, it will shadow those mounts
@@ -3408,9 +3415,10 @@ impl ProcessManager {
             nested_cgroup::mount_delegated_cgroupfs()?;
         }
 
-        // The last mount step, so that no bind above can show a dataset
+        // The last mount steps, so that no bind above can show a snapshot
         // without its cover. The covers are read-only on their own.
         self.hide_zfs_snapshot_dirs(host.uid, host.gid, &plan)?;
+        self.hide_btrfs_snapshots(host.uid, host.gid, &snapshots_seen_before, home.as_deref())?;
 
         Ok(())
     }

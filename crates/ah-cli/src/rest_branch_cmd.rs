@@ -2682,6 +2682,8 @@ enum UnenterableBranch {
     Unrecorded { resources: Vec<ResourceIntent> },
     /// The recorded working copy is not there.
     Missing { path: PathBuf, hint: String },
+    /// The sandbox this process runs in hides the working copy.
+    Hidden { path: PathBuf },
     /// The working copy is isolated by interposing on the *processes* the
     /// provider knows about, so a path is not enough to enter it.
     Interposed { path: PathBuf },
@@ -2736,6 +2738,11 @@ impl UnenterableBranch {
                 message.push_str(&format!("\nremove it with `ah branch delete {arg}`"));
                 message
             }
+            UnenterableBranch::Hidden { path } => format!(
+                "this sandbox hides the working copy of branch '{named}' at {}; run the command \
+                 outside the sandbox",
+                path.display()
+            ),
             UnenterableBranch::Missing { path, hint } => format!(
                 "branch '{named}' working copy {} does not exist ({hint})",
                 path.display()
@@ -2924,6 +2931,13 @@ fn unenterable_reason(
     }
 
     let exec_path = PathBuf::from(&workspace.exec_path);
+    if hidden_by_sandbox(
+        &workspace.provider,
+        &exec_path,
+        ah_local_db::daemon_db_key::process_runs_in_agent_sandbox(),
+    ) {
+        return Some(UnenterableBranch::Hidden { path: exec_path });
+    }
     if !exec_path.is_dir() {
         return Some(UnenterableBranch::Missing {
             hint: missing_working_copy_hint(&workspace.provider),
@@ -2931,6 +2945,15 @@ fn unenterable_reason(
         });
     }
     None
+}
+
+/// Whether a sandbox hides the working copy at `path`: it covers other
+/// branches' Btrfs copies with an empty directory, which must not be entered as
+/// if it were the branch.
+fn hidden_by_sandbox(provider: &str, path: &Path, in_sandbox: bool) -> bool {
+    in_sandbox
+        && provider == "btrfs"
+        && std::fs::read_dir(path).map_or(true, |mut entries| entries.next().is_none())
 }
 
 /// What most likely happened to a recorded working copy that is not there.
@@ -5612,6 +5635,13 @@ mod tests {
 
         // Each provider gets the hint that fits it.
         assert!(missing_working_copy_hint("git").contains("worktree"));
+        let copy = tempfile::tempdir().expect("copy");
+        assert!(hidden_by_sandbox("btrfs", copy.path(), true));
+        assert!(hidden_by_sandbox("btrfs", &copy.path().join("gone"), true));
+        assert!(!hidden_by_sandbox("btrfs", copy.path(), false));
+        assert!(!hidden_by_sandbox("zfs", copy.path(), true));
+        std::fs::write(copy.path().join("file"), b"").expect("file");
+        assert!(!hidden_by_sandbox("btrfs", copy.path(), true));
         assert!(missing_working_copy_hint("agentharborfs").contains("mount"));
     }
 
