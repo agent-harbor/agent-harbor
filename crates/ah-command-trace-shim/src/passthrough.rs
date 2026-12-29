@@ -541,13 +541,13 @@ const ALLOWLIST_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_mil
 /// preserves the historical "missing allowlist ⇒ route nothing" semantics and
 /// guarantees the exec is never hung by a bounded timeout.
 ///
-/// Lean by design: a plain blocking `UnixStream` with read/write timeouts and
+/// Lean by design: a plain unix socket with read/write timeouts and
 /// the existing SSZ proto — no async runtime, no extra dependency, one tiny
 /// local round-trip.
 #[cfg(unix)]
 fn match_and_consume_rpc(socket: &CStr, cmd_string: &str) -> bool {
-    use std::io::Read as _;
-    use std::os::unix::net::UnixStream;
+    use ah_command_trace_client::io_trait::SocketIO as _;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 
     let Ok(path) = socket.to_str() else {
         return false;
@@ -564,23 +564,28 @@ fn match_and_consume_rpc(socket: &CStr, cmd_string: &str) -> bool {
     };
 
     let attempt = || -> std::io::Result<bool> {
-        let mut stream = UnixStream::connect(path)?;
-        stream.set_read_timeout(Some(ALLOWLIST_RPC_TIMEOUT))?;
-        stream.set_write_timeout(Some(ALLOWLIST_RPC_TIMEOUT))?;
+        // The recorder client's reads and writes, whose timeouts hold also
+        // while signals arrive; std's start anew after each one.
+        let io = crate::posix::make_shim_io();
+        let connected =
+            io.connect_within(std::path::Path::new(path), Some(ALLOWLIST_RPC_TIMEOUT))?;
+        // SAFETY: a descriptor just opened, owned by nobody else.
+        let stream = unsafe { OwnedFd::from_raw_fd(connected) };
+        let fd = stream.as_raw_fd();
+        io.set_read_timeout(fd, ALLOWLIST_RPC_TIMEOUT)?;
+        io.set_write_timeout(fd, ALLOWLIST_RPC_TIMEOUT)?;
 
-        stream.write_all(&len.to_le_bytes())?;
-        stream.write_all(&payload)?;
-        stream.flush()?;
+        io.write_all(fd, &[&len.to_le_bytes(), payload.as_slice()].concat())?;
 
         let mut resp_len_buf = [0u8; 4];
-        stream.read_exact(&mut resp_len_buf)?;
+        io.read_exact(fd, &mut resp_len_buf)?;
         let resp_len = u32::from_le_bytes(resp_len_buf) as usize;
         // Guard against an absurd length claim wedging the read.
         if resp_len > 64 * 1024 {
             return Ok(false);
         }
         let mut resp_buf = vec![0u8; resp_len];
-        stream.read_exact(&mut resp_buf)?;
+        io.read_exact(fd, &mut resp_buf)?;
 
         match ah_command_trace_proto::decode_ssz::<ah_command_trace_proto::Response>(&resp_buf) {
             Ok(ah_command_trace_proto::Response::AllowlistMatchConsume(r)) => Ok(r.route),

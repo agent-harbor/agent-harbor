@@ -7,10 +7,9 @@
 //! ensuring that we never trigger installed hooks when communicating with the trace server.
 //! This prevents infinite recursion when the shim itself hooks the same syscalls.
 
-#[cfg(target_vendor = "apple")]
-use ah_command_trace_client::io_trait::write_without_sigpipe;
-use ah_command_trace_client::io_trait::{SocketHandle, SocketIO, request_send_buffer};
-use std::ffi::CString;
+use ah_command_trace_client::io_trait::{
+    BoundedTransfer, SocketHandle, SocketIO, connect_unix, request_send_buffer, set_socket_timeout,
+};
 use std::io::{self, Error, ErrorKind};
 use std::path::Path;
 
@@ -21,98 +20,54 @@ pub struct HookSafeIO;
 
 impl SocketIO for HookSafeIO {
     fn connect(&self, path: &Path) -> io::Result<SocketHandle> {
-        unsafe {
-            // Create socket
-            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
-            if fd < 0 {
-                return Err(Error::last_os_error());
-            }
-            #[cfg(target_vendor = "apple")]
-            if let Err(err) = write_without_sigpipe(fd) {
-                libc::close(fd);
-                return Err(err);
-            }
+        self.connect_within(path, None)
+    }
 
-            // Prepare sockaddr_un
-            let path_cstr = CString::new(path.as_os_str().to_string_lossy().as_ref())
-                .map_err(|_| Error::new(ErrorKind::InvalidInput, "path contains null byte"))?;
-
-            let mut addr: libc::sockaddr_un = std::mem::zeroed();
-            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-            // macOS requires the length field to be populated or connect(2) may
-            // return EINVAL. We set it to the size of the family plus the path
-            // (including trailing NUL) as recommended by the man page.
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
-            {
-                let len =
-                    std::mem::size_of::<libc::sa_family_t>() + path_cstr.as_bytes_with_nul().len();
-                addr.sun_len = len as u8;
-            }
-
-            let path_bytes = path_cstr.as_bytes_with_nul();
-            if path_bytes.len() > addr.sun_path.len() {
-                libc::close(fd);
-                return Err(Error::new(ErrorKind::InvalidInput, "path too long"));
-            }
-
-            std::ptr::copy_nonoverlapping(
-                path_bytes.as_ptr() as *const i8,
-                addr.sun_path.as_mut_ptr(),
-                path_bytes.len(),
-            );
-
-            // Connect
-            let result = libc::connect(
-                fd,
-                &addr as *const libc::sockaddr_un as *const libc::sockaddr,
-                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
-            );
-
-            if result < 0 {
-                let err = Error::last_os_error();
-                libc::close(fd);
-                return Err(err);
-            }
-
-            Ok(fd)
-        }
+    fn connect_within(
+        &self,
+        path: &Path,
+        limit: Option<std::time::Duration>,
+    ) -> io::Result<SocketHandle> {
+        connect_unix(path, limit)
     }
 
     fn write_all(&self, fd: SocketHandle, buf: &[u8]) -> io::Result<()> {
         let mut written = 0;
+        let mut transfer = BoundedTransfer::write(fd);
         while written < buf.len() {
-            let result = unsafe {
-                libc::write(
-                    fd,
-                    buf[written..].as_ptr() as *const libc::c_void,
-                    buf.len() - written,
-                )
-            };
-            if result < 0 {
-                return Err(Error::last_os_error());
-            }
-            written += result as usize;
+            let result = transfer.step(|| {
+                // SAFETY: sends from a live buffer the kernel only reads.
+                unsafe {
+                    libc::write(
+                        fd,
+                        buf[written..].as_ptr() as *const libc::c_void,
+                        buf.len() - written,
+                    )
+                }
+            })?;
+            written += result;
         }
         Ok(())
     }
 
     fn read_exact(&self, fd: SocketHandle, buf: &mut [u8]) -> io::Result<()> {
         let mut read_bytes = 0;
+        let mut transfer = BoundedTransfer::read(fd);
         while read_bytes < buf.len() {
-            let result = unsafe {
-                libc::read(
-                    fd,
-                    buf[read_bytes..].as_mut_ptr() as *mut libc::c_void,
-                    buf.len() - read_bytes,
-                )
-            };
-            if result < 0 {
-                return Err(Error::last_os_error());
-            }
+            let result = transfer.step(|| {
+                // SAFETY: reads into a live buffer of the size given.
+                unsafe {
+                    libc::read(
+                        fd,
+                        buf[read_bytes..].as_mut_ptr() as *mut libc::c_void,
+                        buf.len() - read_bytes,
+                    )
+                }
+            })?;
             if result == 0 {
                 return Err(Error::new(ErrorKind::UnexpectedEof, "unexpected EOF"));
             }
-            read_bytes += result as usize;
+            read_bytes += result;
         }
         Ok(())
     }
@@ -127,45 +82,11 @@ impl SocketIO for HookSafeIO {
     }
 
     fn set_read_timeout(&self, fd: SocketHandle, timeout: std::time::Duration) -> io::Result<()> {
-        let timeval = libc::timeval {
-            tv_sec: timeout.as_secs() as libc::time_t,
-            tv_usec: timeout.subsec_micros() as libc::suseconds_t,
-        };
-        let result = unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_RCVTIMEO,
-                &timeval as *const _ as *const libc::c_void,
-                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
-            )
-        };
-        if result < 0 {
-            Err(Error::last_os_error())
-        } else {
-            Ok(())
-        }
+        set_socket_timeout(fd, libc::SO_RCVTIMEO, timeout)
     }
 
     fn set_write_timeout(&self, fd: SocketHandle, timeout: std::time::Duration) -> io::Result<()> {
-        let timeval = libc::timeval {
-            tv_sec: timeout.as_secs() as libc::time_t,
-            tv_usec: timeout.subsec_micros() as libc::suseconds_t,
-        };
-        let result = unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_SNDTIMEO,
-                &timeval as *const _ as *const libc::c_void,
-                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
-            )
-        };
-        if result < 0 {
-            Err(Error::last_os_error())
-        } else {
-            Ok(())
-        }
+        set_socket_timeout(fd, libc::SO_SNDTIMEO, timeout)
     }
 
     /// `setsockopt` is not interposed, so the shared implementation is
