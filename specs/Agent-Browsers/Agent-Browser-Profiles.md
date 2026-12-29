@@ -270,7 +270,7 @@ v2 field definitions:
   ```
 
 - `siteModes` (object, optional): the operator's per-site modes
-  ([Browser-Command.md BRW-AREQ3](../Browser-Automation/Browser-Command.md#brw-areq3-look-like-one-consistent-person-captchas-go-to-a-granted-solver-or-to-the-person-each-site-has-a-mode-statusapproved)).
+  ([Browser-Command.md BRW-REQ3](../Browser-Automation/Browser-Command.md#brw-req3-look-like-one-consistent-person-captchas-go-to-a-granted-solver-or-to-the-person-each-site-has-a-mode-statusapproved)).
   See [Site modes](#site-modes) below.
 
 Readers must continue to honor v1 files unchanged. A v1→v2 in-place
@@ -288,7 +288,7 @@ with the source `email-forwarding-setup`): enabling an Extension that declares s
 packs adds a rule for each of a pack's declared domains that no entry covers,
 carrying the pack as its `source`, and disabling the Extension removes exactly
 the entries carrying that source ([Extensions.md § Bundled packs (SP4)](../Extensions.md#bundled-packs-sp4),
-SITE-AREQ4). It never changes or removes an entry without that source.
+SITE-REQ4). It never changes or removes an entry without that source.
 
 ```json
 "siteModes": {
@@ -322,7 +322,7 @@ Fields:
   wrote the entry and why, when it was not the operator by hand.
   `site-pack:<extension>/<pack>` is an entry enabling that site pack wrote,
   its mode the pack's declared default mode for one of its domains (the
-  "stated reason" of SITE-AREQ4). It never changes what the entry matches or
+  "stated reason" of SITE-REQ4). It never changes what the entry matches or
   allows; the normalized form keeps it, and the Electron host re-validates it
   (`tests/fixtures/browser-site-modes/vectors.json`).
 

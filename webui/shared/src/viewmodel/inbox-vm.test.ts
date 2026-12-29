@@ -415,3 +415,81 @@ describe('an item without a session', () => {
     expect(sortByInbox(sessions, [note(1, 'n'), item('a', 2)]).map(s => s.id)).toEqual(['a', 'x']);
   });
 });
+
+describe('InboxNavigator with a search (WINBOX-REQ4)', () => {
+  const tagged = (session: string, position: number, tags: string[]) =>
+    item(session, position, { kind: 'async_feedback', tags });
+
+  it('Next, Prev and the position walk only the matches, in the server order', () => {
+    const navigator = new InboxNavigator(now);
+    navigator.update(
+      response([
+        tagged('a', 1, ['bios']),
+        tagged('b', 2, ['release-gate']),
+        tagged('c', 3, ['bios', 'sitting-at:workstation']),
+        tagged('d', 4, []),
+      ]),
+    );
+    // Negative control: without a search, Next walks every item.
+    expect(navigator.searchActive()).toBe(false);
+    expect(navigator.peekNext()?.session?.id).toBe('a');
+    expect(navigator.matching()).toHaveLength(4);
+
+    navigator.setSearch('tag:bios');
+    expect(navigator.searchActive()).toBe(true);
+    expect(navigator.matching().map(i => i.session?.id)).toEqual(['a', 'c']);
+    expect(navigator.next()?.session?.id).toBe('a');
+    expect(navigator.position()).toEqual({ index: 1, total: 2 });
+    // b is next in the order but does not match: Next skips to c.
+    expect(navigator.next()?.session?.id).toBe('c');
+    expect(navigator.position()).toEqual({ index: 2, total: 2 });
+    expect(navigator.next()?.session?.id).toBe('a');
+
+    // The order changes: c rises above a. The search keeps the server order.
+    navigator.update(
+      response([
+        tagged('c', 1, ['bios', 'sitting-at:workstation']),
+        tagged('b', 2, ['release-gate']),
+        tagged('a', 3, ['bios']),
+      ]),
+    );
+    expect(navigator.position()).toEqual({ index: 2, total: 2 });
+    expect(navigator.peekNext()?.session?.id).toBe('c');
+  });
+
+  it('Back skips visited items that do not match, and keeps them for later', () => {
+    const navigator = new InboxNavigator(now);
+    navigator.update(
+      response([tagged('a', 1, ['bios']), tagged('b', 2, ['x']), tagged('c', 3, ['bios'])]),
+    );
+    navigator.next(); // a
+    navigator.next(); // b
+    navigator.next(); // c
+    navigator.setSearch('tag:bios');
+    // Visited: a, b. Back skips b (no match) and goes to a.
+    expect(navigator.peekPrev()?.session?.id).toBe('a');
+    expect(navigator.prev()?.session?.id).toBe('a');
+    expect(navigator.canPrev()).toBe(false);
+    // Cleared: b is still in the history.
+    navigator.setSearch('');
+    expect(navigator.prev()?.session?.id).toBe('b');
+  });
+
+  it('a search with no matches leaves nowhere to go, and a session search matches by id', () => {
+    const navigator = new InboxNavigator(now);
+    navigator.update(response([tagged('a', 1, ['bios']), tagged('b', 2, [])]));
+    navigator.setSearch('tag:nothing-has-this');
+    expect(navigator.matching()).toEqual([]);
+    expect(navigator.peekNext()).toBeNull();
+    expect(navigator.next()).toBeNull();
+    expect(navigator.position()).toBeNull();
+
+    navigator.setSearch('session:b');
+    expect(navigator.next()?.session?.id).toBe('b');
+    expect(navigator.position()).toEqual({ index: 1, total: 1 });
+    // Whitespace or an empty prefix is no search.
+    navigator.setSearch('tag:  ');
+    expect(navigator.searchActive()).toBe(false);
+    expect(navigator.search()).toBe('');
+  });
+});

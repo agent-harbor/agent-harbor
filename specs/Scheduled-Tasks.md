@@ -218,7 +218,7 @@ pub enum ScheduleTrigger {
 #### One-shot trigger: `at`
 
 ☑ Implemented (2026-11-14, AQ5), for
-[Communication-Channels.md EML-AREQ3](Communication-Channels.md#eml-areq3-every-thread-an-agent-conducts-is-tracked-with-its-next-step-statusapproved).
+[Communication-Channels.md EML-REQ3](Communication-Channels.md#eml-req3-every-thread-an-agent-conducts-is-tracked-with-its-next-step-statusapproved).
 A fourth trigger, `"kind": "at"` (`At { at: DateTime<Utc> }`), fires once at the
 given instant and then leaves the task `Completed`:
 
@@ -1304,7 +1304,7 @@ Berlin")` returns the cron `0 9 * * 1-5` with
 - [Browser-Command § On a schedule](Browser-Automation/Browser-Command.md#on-a-schedule)
   and [Extensions § Health checks (SP3)](Extensions.md#health-checks-sp3) —
   not a scheduled task: the real-site suite and the installed site packs'
-  health checks (SITE-AREQ5) run a local `ah browser` command, which refuses
+  health checks (SITE-REQ5) run a local `ah browser` command, which refuses
   to run inside an agent session, so their schedule is the operator's
   per-user supervisor job, not this scheduler. What a broken workspace pack
   raises is a task **draft** for its workspace, launched by a person, not a
@@ -1419,20 +1419,20 @@ The flagship scheduled workflow pattern is the **CEO / Executive Trajectory Revi
 2. **Evaluate external signals against internal trajectory (`session` node forking `@fleet-manager`)**:
    Fork the canonical `@fleet-manager` session (which already holds the **Workspace
    Index**, **Manager Behavior Files**, and **Manager Journal** in its warm cache,
-   `FM-AREQ22`..`FM-AREQ25`) with `ah-lib/agents/manager/Executive-Trajectory-Review.md`.
-   The fork reads the relevant specs, issues, and active milestone plans (`FM-AREQ26`)
+   `FM-REQ22`..`FM-REQ25`) with `ah-lib/agents/manager/Executive-Trajectory-Review.md`.
+   The fork reads the relevant specs, issues, and active milestone plans (`FM-REQ26`)
    to judge whether current development lines match external reality and strategic
    priorities.
 3. **Gate high-blast-radius changes (`wait` / policy gate node)**: Guided by
-   `.ah/autonomy.md` (`FM-AREQ30`) and the workflow's configured gates, routine issue
+   `.ah/autonomy.md` (`FM-REQ30`) and the workflow's configured gates, routine issue
    triage and Manager Journal entries proceed immediately, while major strategic pivots
-   can either land with post-hoc **Undo / Request Changes** visibility (`FM-AREQ29`) or
+   can either land with post-hoc **Undo / Request Changes** visibility (`FM-REQ29`) or
    pause at a human approval gate node.
 4. **Persist all state in Git (`VCS-first persistence`)**: Every artifact produced by
    the scheduled workflow — strategic memos (`strategy/`), triaged issues (`issues/`),
-   proposed `AREQ`/spec changes (`specs/`), milestone priority updates
+   proposed `<NS>-REQ<n>` requirement/spec changes (`specs/`), milestone priority updates
    (`milestones/*.milestones.org`), premise-invalidated branch rewinds
-   (`ah session rewind`, `FM-AREQ31`), and the executive summary entry in
+   (`ah session rewind`, `FM-REQ31`), and the executive summary entry in
    `.ah/manager-journal/` — is committed to Git so the entire company trajectory has an
    auditable version-control trail.
 

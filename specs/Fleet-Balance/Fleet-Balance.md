@@ -9,7 +9,7 @@ last_updated: 2026-11-26
 
 > **Status:** ☐ Proposed, 2026-11-09. Nothing here is implemented. The capacity
 > signals this suite builds on are themselves proposed
-> ([Fleet-Capacity.md](../Fleet-Capacity.md)). The authoritative requirements
+> ([Fleet-Capacity.md](../Fleet-Capacity.md)). The requirements
 > below are the operator's; everything after them is design, open to review.
 
 ## Objective and the end state
@@ -17,7 +17,7 @@ last_updated: 2026-11-26
 <!-- cspell:disable -- the operator's verbatim words keep their typos -->
 
 The operator, 2026-11-25 (verbatim, typos included;
-[FBAL-AREQ16](#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):
+[FBAL-REQ16](#fbal-req16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):
 "The ultimate objective of agent harbor is to develop projects as fast as
 possible. The ultimate bottleneck is decision making. When the operator is
 present, their time is used to steer sessions that need steering. More
@@ -72,7 +72,7 @@ the guide and a spec differ, the spec governs and the guide is corrected.
 
 An operator's agentic development throughput is bounded by four resources
 (the fourth added on 2026-11-24,
-[FBAL-AREQ12](#fbal-areq12-operator-capacity-is-the-fourth-capacity), ☐ proposed):
+[FBAL-REQ12](#fbal-req12-operator-capacity-is-the-fourth-capacity), ☐ proposed):
 
 1. **Inference**: the LLM quota on their subscription and API accounts.
 2. **Compute**: the executors that run sessions. These are machines the operator
@@ -115,16 +115,16 @@ resource. This suite adds four things:
   acquisition document
   ([Acquiring-Compute.md](../../ah-lib/guides/Acquiring-Compute.md)).
 
-## Authoritative Requirements
+## Requirements
 
 <!-- provenance: developer -->
 
 Stated by the operator on 2026-11-09. They govern this suite; milestones refer
-to them by ID. [FM-AREQ6](../Manager-Agent.md#fm-areq6-capacity-signals) (the
-capacity signals) and [FM-AREQ15](../Manager-Agent.md#fm-areq15-specs-describe-the-product-not-one-operators-fleet)
+to them by ID. [FM-REQ6](../Manager-Agent.md#fm-req6-capacity-signals) (the
+capacity signals) and [FM-REQ15](../Manager-Agent.md#fm-req15-specs-describe-the-product-not-one-operators-fleet)
 (specs describe the product, not one operator's fleet) continue to apply.
 
-### FBAL-AREQ1: The balance of inference, compute and backlog is measured and shown
+### FBAL-REQ1: The balance of inference, compute and backlog is measured and shown
 
 Agent Harbor tells the operator how their available inference, compute and
 backlog compare, which of them limits throughput, and how much of the others
@@ -133,7 +133,7 @@ in balance. Observed: with ample quota and idle executors but no ready work,
 Agent Harbor names the backlog as the limit. Each resource, made the scarcest in
 turn, is named the same way.
 
-### FBAL-AREQ2: The tray icon opens a fleet popup
+### FBAL-REQ2: The tray icon opens a fleet popup
 
 Clicking the Agent Harbor tray icon opens a popup window with more statistics
 about the fleet at a glance than the icon and its menu carry, including a
@@ -141,7 +141,7 @@ visualization of the balance. Rationale: the tray is where the operator already
 looks to see whether their agents are working. Observed: one click on the icon
 shows the popup with the balance, on every desktop platform that has a tray.
 
-### FBAL-AREQ3: An inference deficit can be remedied with automated help
+### FBAL-REQ3: An inference deficit can be remedied with automated help
 
 When inference is the scarce resource, Agent Harbor offers ways to add LLM
 capacity and automates parts of the process of purchasing more accounts.
@@ -151,7 +151,7 @@ reaches the provider's purchase step with the choice prepared, and the new
 account joins rotation without further setup.
 
 _Amended 2026-11-25 (✓ approved by the operator 2026-11-26, "Yes, approve both",
-[FBAL-AREQ16](#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):_
+[FBAL-REQ16](#fbal-req16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):_
 the operator: "the operators can just obtain more subscriptions (unless they
 have set a hard budget/limit on that in their workspace policy I guess)". So
 buying more inference is a normal remedy whenever the workspace's policy
@@ -159,7 +159,7 @@ leaves acquisition open, and is not offered while the policy caps it; the
 deficit is then named as one the workspace chose
 ([Inference-Remedies.md → Acquisition open or capped](Inference-Remedies.md#acquisition-open-or-capped)).
 
-### FBAL-AREQ4: A compute deficit can be remedied with automated help
+### FBAL-REQ4: A compute deficit can be remedied with automated help
 
 When compute is the scarce resource, Agent Harbor offers ways to add compute
 and automates them, including renting the managed TEE-based executors that the
@@ -167,7 +167,7 @@ Agent Harbor team offers. Rationale: renting compute should be no harder than
 noticing the need for it. Observed: from a compute-deficit notice, the operator
 can rent a managed executor that enrolls and takes work without manual setup.
 
-### FBAL-AREQ5: A backlog deficit can be remedied with automated help
+### FBAL-REQ5: A backlog deficit can be remedied with automated help
 
 When the backlog is the scarce resource, Agent Harbor helps grow it: planning
 more work, letting the operator tell it about more issues, and running
@@ -193,7 +193,7 @@ trigger the operator agreed to fires; after a period of plenty, a drop in
 ready work starts one conversation in which the manager proposes hunting
 triggers.
 
-### FBAL-AREQ6: Agent Harbor helps decide how to grow or shrink the fleet
+### FBAL-REQ6: Agent Harbor helps decide how to grow or shrink the fleet
 
 Agent Harbor measures the economic utility of the operator's existing fleet and
 helps with the decisions that follow: whether to buy, rent or retire compute
@@ -203,9 +203,9 @@ decisions earlier specs had left out of scope, and these decisions use the same
 measurements as the balance. Observed: for each owned host, rented executor and
 subscription, Agent Harbor shows its cost per session-hour delivered. When a
 pool was compute-bound for long enough, an acquisition review recommends what to
-do, following FBAL-AREQ8.
+do, following FBAL-REQ8.
 
-### FBAL-AREQ7: Automatic rentals are a policy the user or a workspace admin enables
+### FBAL-REQ7: Automatic rentals are a policy the user or a workspace admin enables
 
 Agent Harbor rents compute without asking only where the user (for their own
 fleet) or a workspace admin (for the workspace) has enabled it in the
@@ -215,9 +215,9 @@ deficit produces an offer and no rental. With it on, rentals stay within the
 configured caps
 ([Compute-Remedies.md → Rental policy](Compute-Remedies.md#rental-policy)).
 Whether an executor rented through an untrusted hub may receive work is decided
-by [Hub-Trust.md](../Hub-Trust.md) (HTRUST-AREQ1, HTRUST-AREQ2).
+by [Hub-Trust.md](../Hub-Trust.md) (HTRUST-REQ1, HTRUST-REQ2).
 
-### FBAL-AREQ8: Each workspace defines how it acquires compute; agents apply judgement
+### FBAL-REQ8: Each workspace defines how it acquires compute; agents apply judgement
 
 Circumstances for buying compute differ widely between users, so Agent Harbor
 does not decide by formula. It defines the measurements it provides and the
@@ -231,14 +231,14 @@ differ (one rents only, one buys for steady demand), the same measurements lead
 to different recommendations, each citing its document. Without a document,
 Agent Harbor reports the measurements and asks for one.
 
-### FBAL-AREQ9: An acquisition recommendation becomes an order a person only has to complete
+### FBAL-REQ9: An acquisition recommendation becomes an order a person only has to complete
 
 When an acquisition review recommends buying, colocating or leasing a machine,
 Agent Harbor turns the recommendation into a prepared order: the vendor, the
 lines, each price with its source and date, the delivery or hosting details
 from the workspace's compute acquisition document, and an expiry. The order is
 raised as an approval request
-([Interactive-Login-Requests.md → Approval requests and session capabilities](../Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-areq1apr-areq5))
+([Interactive-Login-Requests.md → Approval requests and session capabilities](../Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-req1apr-req5))
 that needs `spend.approve`, and `legal.approve` for a contract or lease. The
 person completes it on a surface prepared up to the payment, unless the
 operator granted the session the payment capability and, for a contract or
@@ -252,7 +252,7 @@ yields one approval request with the order lines; a session without the
 payment capability cannot complete it; it is marked verified when a machine
 matching the order enrolls.
 
-### FBAL-AREQ10: A hunted finding is provisional until a test demonstrates it
+### FBAL-REQ10: A hunted finding is provisional until a test demonstrates it
 
 A suspected issue that a hunting campaign finds is filed through the
 workspace's issue filing process with a provisional status. It becomes ready
@@ -264,7 +264,7 @@ until someone watches it fail, and a fix session spent on a suspicion is
 wasted. Observed: every issue a campaign made ready names a test that failed
 for the stated reason, and the fix of each ships that test passing.
 
-### FBAL-AREQ11: The fleet summary is specified once and governs the tray popup and the WebUI
+### FBAL-REQ11: The fleet summary is specified once and governs the tray popup and the WebUI
 
 <!-- provenance: developer -->
 
@@ -288,9 +288,9 @@ as time series beside a + New button; it opens a dialog with the balance and
 remedies; each factor opens its plots over time; the tray popup and the
 dialog read the same sources ([Fleet-Summary.md](Fleet-Summary.md)).
 
-<!-- cspell:disable -- FBAL-AREQ12 to FBAL-AREQ16 quote the operator verbatim, typos included -->
+<!-- cspell:disable -- FBAL-REQ12 to FBAL-REQ16 quote the operator verbatim, typos included -->
 
-### FBAL-AREQ12: Operator capacity is the fourth capacity
+### FBAL-REQ12: Operator capacity is the fourth capacity
 
 <!-- provenance: developer -->
 
@@ -341,11 +341,11 @@ bottleneck in a sentence; the square is superseded
 ([Fleet-Summary.md → The dialog](Fleet-Summary.md#the-dialog)). The
 observation reads the same with the operator's bar the short one.
 
-### FBAL-AREQ13: An operator deficit is remedied by dreaming and an interview that codifies policy
+### FBAL-REQ13: An operator deficit is remedied by dreaming and an interview that codifies policy
 
 <!-- provenance: developer -->
 
-Stated by the operator on 2026-11-24 (in FBAL-AREQ12: "The proposed ready
+Stated by the operator on 2026-11-24 (in FBAL-REQ12: "The proposed ready
 for management capacity deficits could be dreaming/traiting sessions,
 followed by interview of the operator aiming to codify certain policies of
 the project in the behavior files of the manager, repo specs or the
@@ -369,11 +369,11 @@ answer faster. Observed: after an interview codifies a policy covering the
 fleet's most frequent kind of question, sessions of the following week raise
 fewer operator items of that kind, and the operator supply grows.
 
-### FBAL-AREQ14: The capacity metrics are ready for Prometheus and Grafana
+### FBAL-REQ14: The capacity metrics are ready for Prometheus and Grafana
 
 <!-- provenance: developer -->
 
-Stated by the operator on 2026-11-24 (in FBAL-AREQ12): "We can have metrics
+Stated by the operator on 2026-11-24 (in FBAL-REQ12): "We can have metrics
 for all of these that are ready to export to Prometheus/Grafana - you can
 document them in the approprite specs."
 
@@ -389,7 +389,7 @@ capacities and the operator's response latency with the documented queries;
 attention metrics appear only on the operator's own daemon unless they share
 them.
 
-### FBAL-AREQ15: Capacity unused while the operator is away is remedied by a policy the manager sets up
+### FBAL-REQ15: Capacity unused while the operator is away is remedied by a policy the manager sets up
 
 <!-- provenance: developer -->
 
@@ -423,7 +423,7 @@ within a week and the remedy is not offered again; a policy that runs but
 leaves the capacity idle does not clear it.
 
 _Amended 2026-11-25 (✓ approved by the operator 2026-11-26, "Yes, approve both",
-[FBAL-AREQ16](#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):_
+[FBAL-REQ16](#fbal-req16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):_
 the operator: "You may be right that spending subscriptions during the
 offline hours of the operators may just move the spendind around, but when
 looked through the lens of the ultimate objective, the operators can just
@@ -433,7 +433,7 @@ is open, quota left unused in the away hours counts in full, and the remedy
 also weighs recommending more subscriptions over rationing the ones held
 ([Away-Hours.md → Inference the operator's hours do not need](Away-Hours.md#inference-the-operators-hours-do-not-need)).
 
-### FBAL-AREQ16: Throughput grows until the operator binds and the reasonable remedies are exhausted
+### FBAL-REQ16: Throughput grows until the operator binds and the reasonable remedies are exhausted
 
 <!-- provenance: developer -->
 
@@ -474,11 +474,11 @@ interview taken and nothing else applicable, it is reassured.
 - **Paying and placing orders without a grant.** Agent Harbor enters payment
   details, confirms a charge, places an order or cancels a subscription only in
   a session the operator granted the payment capability, within its limits
-  ([Interactive-Login-Requests.md APR-AREQ4, APR-AREQ5](../Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-areq1apr-areq5)).
+  ([Interactive-Login-Requests.md APR-REQ4, APR-REQ5](../Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-req1apr-req5)).
   Otherwise it prepares each of these up to that step, and a person takes it.
   See [Remedies.md → Spend authority](Remedies.md#spend-authority).
 - **API-price dollar figures as spend.** The balance is shown in sessions and
-  time. Token costs follow [WUI-AREQ1](../WebUI-PRD.md#wui-areq1):
+  time. Token costs follow [WUI-REQ1](../WebUI-PRD.md#wui-req1):
   subscription-equivalent dollars, savings against API rates, and API-rate
   equivalents only labelled as such. Other money appears only as what the
   operator actually pays: offer list prices where the operator decides
@@ -522,7 +522,7 @@ and **Workspace Knowledge Base**.
   (host room, token surplus, backlog pressure) and placement. The balance model
   reads those verdicts and does not redefine them. The operator signals and
   their verdict are [Operator-Capacity.md](Operator-Capacity.md)'s.
-- [Manager-Agent.md → FM-AREQ30](../Manager-Agent.md#fm-areq30-self-adjusting-manager-autonomy-driven-by-operator-response-time-and-concurrent-session-count)
+- [Manager-Agent.md → FM-REQ30](../Manager-Agent.md#fm-req30-self-adjusting-manager-autonomy-driven-by-operator-response-time-and-concurrent-session-count)
   raises the manager's autonomy as the operator's response time grows. It
   reads the response latency Operator-Capacity.md defines.
 - [Eye-Tracking.md](../Eye-Tracking.md) supplies the gaze records the reading
@@ -531,7 +531,7 @@ and **Workspace Knowledge Base**.
   acts on the balance. Its duty to keep the fleet used now covers growing the
   backlog when the backlog is the short side.
 - [Account-Limits-Dashboard.md](../Account-Limits-Dashboard.md) owns the
-  account windows and each plan's worth (AL-AREQ12). Inference supply and
+  account windows and each plan's worth (AL-REQ12). Inference supply and
   inference offers are computed from them.
 - [Credentials-Management.md → Multi-Account Selection Policy](../Credentials-Management.md#multi-account-selection-policy)
   spends the quota that exists. This suite decides when to get more.

@@ -1,4 +1,4 @@
-<!-- cspell:words AREQ AREQs ux-home judgeable sessioncard sessiongraph taskdetails taskprogressviewer workspacesidebar autohide -->
+<!-- cspell:words requirement requirements ux-home judgeable sessioncard sessiongraph taskdetails taskprogressviewer workspacesidebar autohide -->
 
 # Left sidebar (the tree sidebar) — design brief
 
@@ -12,21 +12,21 @@ card styling is owned by [dashboard.md](dashboard.md) (DASH); this brief
 owns the list, the header block, the reflow and the `sidebars` group.
 
 **Implements:**
-[WHOME-AREQ2](../../WebUI-PRD.md#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-active-branches)
+[WHOME-REQ2](../../WebUI-PRD.md#whome-req2-the-left-sidebar-is-a-tree-conversations-then-active-branches)
 (the tree, its order, one sidebar),
-[WHOME-AREQ3](../../WebUI-PRD.md#whome-areq3-widening-a-sidebar-reflows-it-a-double-click-on-its-toggle-maximizes-it)
+[WHOME-REQ3](../../WebUI-PRD.md#whome-req3-widening-a-sidebar-reflows-it-a-double-click-on-its-toggle-maximizes-it)
 (reflow, toggles, maximize),
-[WHOME-AREQ8](../../WebUI-PRD.md#whome-areq8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count)
+[WHOME-REQ8](../../WebUI-PRD.md#whome-req8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count)
 (the row),
-[WHOME-AREQ9](../../WebUI-PRD.md#whome-areq9-the-sidebar-filter-box-speaks-the-filter-language-and-says-how-to-get-help)
+[WHOME-REQ9](../../WebUI-PRD.md#whome-req9-the-sidebar-filter-box-speaks-the-filter-language-and-says-how-to-get-help)
 (the filter box),
-[RS-AREQ19](../../Task-Details-Review-Sidebar.md#rs-areq19-the-tab-bar-fits-one-row-and-the-filter-box-sits-below-it)
+[RS-REQ19](../../Task-Details-Review-Sidebar.md#rs-req19-the-tab-bar-fits-one-row-and-the-filter-box-sits-below-it)
 (filter boxes aligned),
-[TDP-AREQ12](../../WebUI-Task-Details-Page.md#tdp-areq12-the-sessions-sidebar-never-silently-empties),
-[TDP-AREQ13](../../WebUI-Task-Details-Page.md#tdp-areq13-the-highlighted-session-is-the-focused-session),
-[TDP-AREQ19](../../WebUI-Task-Details-Page.md#tdp-areq19-the-pie-opens-an-anchored-progress-popup-headed-by-the-branch-name)
+[TDP-REQ12](../../WebUI-Task-Details-Page.md#tdp-req12-the-sessions-sidebar-never-silently-empties),
+[TDP-REQ13](../../WebUI-Task-Details-Page.md#tdp-req13-the-highlighted-session-is-the-focused-session),
+[TDP-REQ19](../../WebUI-Task-Details-Page.md#tdp-req19-the-pie-opens-an-anchored-progress-popup-headed-by-the-branch-name)
 (the pie's popup),
-[TDP-AREQ23](../../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-activity-feed-on-one-background)
+[TDP-REQ23](../../WebUI-Task-Details-Page.md#tdp-req23-the-central-column-is-a-cardless-activity-feed-on-one-background)
 (one background, quiet scrollbars), the Left Column and the Session Graph of
 [WebUI-PRD.md → Task Details Page](../../WebUI-PRD.md#task-details-page), and
 the history filter language of
@@ -102,10 +102,10 @@ Top workflows:
 - **LSB-1** The header block holds, top to bottom, the **top row** and the
   filter box, separated from the scroll area by one subtle 1 px rule.
   Nothing else (no "Agent Harbor [maximize]" row, no full-screen button;
-  WHOME-AREQ3). The top row is `[sessions] [tok/s] [cpu] [+ New]`: the fleet
+  WHOME-REQ3). The top row is `[sessions] [tok/s] [cpu] [+ New]`: the fleet
   pulse strip's three tiles and + New, evenly spaced (the operator,
   2026-11-24;
-  [FBAL-AREQ11](../../Fleet-Balance/Fleet-Balance.md#fbal-areq11-the-fleet-summary-is-specified-once-and-governs-the-tray-popup-and-the-webui)),
+  [FBAL-REQ11](../../Fleet-Balance/Fleet-Balance.md#fbal-req11-the-fleet-summary-is-specified-once-and-governs-the-tray-popup-and-the-webui)),
   34 px tall: the sidebars' shared header band (`--spacing-sidebar-header`,
   42 px, the right sidebar's tab bar) less its 8 px top inset (LSB-45,
   LSB-52), the strip filling the width left of the button.
@@ -156,22 +156,22 @@ Top workflows:
 ### 2.2 Groups and headings
 
 - **LSB-6** Group order: the conversations, **Active Branches**, then
-  **History** (collapsed by default) at the bottom (WHOME-AREQ2). No group
+  **History** (collapsed by default) at the bottom (WHOME-REQ2). No group
   of "other sessions", no feedback-request rows, no milestones-progress
-  section (WHOME-AREQ2).
+  section (WHOME-REQ2).
 - **LSB-7** Group headings use the one block-heading style shared with the
   right sidebar (11–12 px, semibold, uppercase, tracking, `--text-secondary`
   at ≥ 4.5:1). Today they are 10 px bold `--text-muted` (2.59:1 dark),
   unlike the right sidebar's 12 px semibold secondary. Fails.
 - **LSB-8** Heading text is title case as the operator named it: "Active
   Branches" (today "Active branches"); the conversations group is named
-  consistently with WHOME-AREQ2 (see the audit note on "Conversations" vs
+  consistently with WHOME-REQ2 (see the audit note on "Conversations" vs
   "Manager conversations").
 - **LSB-9** **History disclosure:** a button with a chevron glyph ≥ 10 px
   (today a 9 px `▶`), the label "History" and its count, ≥ 24 px tall hit
   area; the chevron rotates 90° in ≤ 150 ms when open.
 
-### 2.3 Rows (WHOME-AREQ8)
+### 2.3 Rows (WHOME-REQ8)
 
 - **LSB-10** A tree row shows exactly three items, left to right: the pie,
   the title, and at the row's end the sub-session count when more than one
@@ -189,14 +189,14 @@ Top workflows:
   semibold monospace branch names (`ux-home`, repository-qualified when
   ambiguous); conversation titles proportional; single line, ellipsis,
   full title in the tooltip (a session's handle on the tooltip's second
-  line, WSID-AREQ1).
-- **LSB-13** **The pie** (one component everywhere, WHOME-AREQ8): a 10 px
+  line, WSID-REQ1).
+- **LSB-13** **The pie** (one component everywhere, WHOME-REQ8): a 10 px
   ring drawn as a coloured outline with an empty centre; its colour is the
   state's status token (running `--status-active` blue, starting violet,
   waiting `--status-waiting` amber, paused slate, stuck orange, failed red,
   idle and done neutral grey, done a filled disc; `status-tone.ts`) and the progress is an arc of a subtly different
   shade of the same hue: the deliverables checked over all the row's
-  deliverables, the milestones when no deliverable is known (WHOME-AREQ8;
+  deliverables, the milestones when no deliverable is known (WHOME-REQ8;
   operator, 2026-11-24: "We can count the deliverables for the circles.");
   its tooltip and accessible name give both ratios, "9 of 19 deliverables ·
   0 of 3 milestones". The ring stays crisp at 1× and 2× DPR (stroke
@@ -228,9 +228,9 @@ Top workflows:
 - **LSB-19** **Hover:** a `--surface-hover` fill (perceptible: ≥ 1.1:1 is
   today's value and is too faint in light; aim for a visible step in both
   themes) without moving anything; a hovered or focused row never
-  re-orders (WHOME-AREQ2 stability).
+  re-orders (WHOME-REQ2 stability).
 - **LSB-20** **Selected** (`aria-current="page"`, the route's session,
-  TDP-AREQ13): identifiable at a glance by a brand-tinted fill edged all
+  TDP-REQ13): identifiable at a glance by a brand-tinted fill edged all
   round by a 1 px brand outline (≥ 3:1 against the sidebar) plus
   heading-coloured title, never a bar on the row's left edge
   (Design-System.md, "Borders", rule 7).
@@ -262,7 +262,7 @@ Top workflows:
   The empty workspace (`components-workspacesidebar--empty`) still shows the
   header block, the three headings and New Conversation as the obvious
   next step.
-- **LSB-26** **Error / stale** (TDP-AREQ12): for a failure that says nothing
+- **LSB-26** **Error / stale** (TDP-REQ12): for a failure that says nothing
   about access the last good list stays; a 403 or an unanswered step-up
   instead removes the refused workspace's sessions and shows the refusal card
   in their place; a one-line notice with **Retry** (≥ 24 px) sits at the top
@@ -277,7 +277,7 @@ Top workflows:
   production can no longer show fixture data, so the banner and its `mocked`
   service are removed (operator decision, 2026-11-25; HOME-27).
 
-### 2.5 Width, reflow, maximize (WHOME-AREQ3)
+### 2.5 Width, reflow, maximize (WHOME-REQ3)
 
 - **LSB-29** **Default width** 288 px; minimum 220 px; the resize handle is
   the shared one of RSB-45 (4 px line, ≥ 8 px hit area, focusable, arrows
@@ -310,7 +310,7 @@ Top workflows:
 
 - **LSB-35** Clicking a row's pie opens the progress popup (Task Progress
   Viewer) **anchored below the pie** like the top bar's, never full screen
-  and without a backdrop (TDP-AREQ19). Today the sidebar opens it
+  and without a backdrop (TDP-REQ19). Today the sidebar opens it
   unanchored; a modal or full-screen popup from a sidebar pie fails.
 - **LSB-36** The popup's top row holds the branch name (mono, selectable)
   with a copy button and the **[Milestones | Sessions]** switch; the title is
@@ -362,7 +362,7 @@ Top workflows:
   Nothing below 10 px.
 
 - **LSB-43** One style per role across the three pages (the parity of
-  WHOME-AREQ2: the same DOM and the same look on home, conversation and
+  WHOME-REQ2: the same DOM and the same look on home, conversation and
   task pages).
 
 ## 5. Colour and contrast
@@ -458,7 +458,7 @@ stories that render a fixed width (`width-*`) are captured at `1600`
   centre; the play function of the `Pages/TaskDetails` story `ReviewAreqs`
   checks 1600, 1280, 1000 and 900 px) and their heights,
   radii, fills, borders, placeholder colours and advanced toggles are
-  identical (RS-AREQ19, WHOME-AREQ9).
+  identical (RS-REQ19, WHOME-REQ9).
 - **LSB-54** **Row rhythm:** left rows are 32 px; the right sidebar's list
   rows ("In this scope", test entries, file-list rows) sit on a 4 px grid
   (28/32/44 px) so a reviewer sees one rhythm across the page; block and

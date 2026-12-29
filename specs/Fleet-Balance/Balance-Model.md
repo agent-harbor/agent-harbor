@@ -9,12 +9,12 @@ last_updated: 2026-11-26
 > with both fixes". The fixes, made the same day, are the operator block's
 > `away_until` and the snapshot example's operator supply split by running and
 > ready work ([Snapshot additions](#snapshot-additions)). Proposed 2026-11-09. Serves
-> [FBAL-AREQ1](Fleet-Balance.md#fbal-areq1-the-balance-of-inference-compute-and-backlog-is-measured-and-shown).
+> [FBAL-REQ1](Fleet-Balance.md#fbal-req1-the-balance-of-inference-compute-and-backlog-is-measured-and-shown).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite.
 >
 > ☐ **Amended (proposed 2026-11-24; operator answers of 2026-11-25 recorded in [Operator-Capacity.md](Operator-Capacity.md)):** operator capacity
 > is the fourth supply, `O`
-> ([FBAL-AREQ12](Fleet-Balance.md#fbal-areq12-operator-capacity-is-the-fourth-capacity)).
+> ([FBAL-REQ12](Fleet-Balance.md#fbal-req12-operator-capacity-is-the-fourth-capacity)).
 > The passages it changes are marked _Amended 2026-11-24_.
 
 ## Summary
@@ -29,7 +29,7 @@ signals of [Operator-Capacity.md](Operator-Capacity.md), plus the measured
 footprints. It holds no state except the [balance history](#balance-history).
 
 _Amended 2026-11-25 (✓ approved by the operator 2026-11-26, "Yes, approve both",
-[FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):_
+[FBAL-REQ16](Fleet-Balance.md#fbal-req16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):_
 the four are not symmetric. The operator: "The ultimate objective of agent
 harbor is to develop projects as fast as possible. The ultimate bottleneck
 is decision making." `I`, `C` and `B` can be grown, by buying subscriptions
@@ -159,7 +159,7 @@ I_account  = min(max_concurrent_per_account, min over windows w of sessions_w)
   ([LLM-Request-Capture.md](../LLM-Request-Capture.md)) over
   `fleet.balance.footprint-window`. Without observations it uses the plan prior
   from `plan-capacity-priors.toml`
-  ([Account-Limits-Dashboard.md → AL-AREQ12](../Account-Limits-Dashboard.md#al-areq12-what-each-plan-is-worth-from-the-operators-own-traffic)).
+  ([Account-Limits-Dashboard.md → AL-REQ12](../Account-Limits-Dashboard.md#al-req12-what-each-plan-is-worth-from-the-operators-own-traffic)).
   _Decided 2026-11-27 (agent-upgrades; the operator may overrule):_
   `plan-capacity-priors.toml` gives dollars per window, which do not convert
   to a window fraction per session-hour. So until `burn_per_session_w` is
@@ -835,6 +835,6 @@ Per [Designing Automated Tests](../../docs/contributors/Designing-Automated-Test
 - **End to end.** A hub with two enrolled test executors, the LLM proxy scenario
   mock reporting limit headers, and a fixture milestones file. Making each
   resource scarce in turn names it the binding resource in REST, SSE and the
-  CLI. This is FBAL-AREQ1's observation. The operator is made scarce by a
+  CLI. This is FBAL-REQ1's observation. The operator is made scarce by a
   scripted operator who answers questions slower than the target while the
-  other three have slack (FBAL-AREQ12's observation).
+  other three have slack (FBAL-REQ12's observation).

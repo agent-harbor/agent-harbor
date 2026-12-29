@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The registry: every identifier Agent Harbor knows, per kind, behind one
-//! constant-time lookup (CLK-AREQ5).
+//! constant-time lookup (CLK-REQ5).
 //!
 //! `specs/Clickable-Identifiers.md` § "The registry" gives each kind's index
 //! and § "Registry sources" what populates it. This type holds the indexes and
@@ -226,7 +226,14 @@ impl Registry {
             });
         }
         let slot = next_slot(self.docs.len());
-        self.doc_index_mut(kind).insert(&target.id, slot);
+        let alt = (kind == Kind::Requirement)
+            .then(|| alternate_requirement_id(&target.id))
+            .flatten();
+        let idx = self.doc_index_mut(kind);
+        idx.insert(&target.id, slot);
+        if let Some(ref alt_id) = alt {
+            idx.insert(alt_id, slot);
+        }
         self.docs.push(Some((kind, target)));
         self.generation += 1;
         Ok(EntryRef { kind, slot })
@@ -238,7 +245,14 @@ impl Registry {
         else {
             return false;
         };
-        self.doc_index_mut(kind).remove(&target.id, entry.slot);
+        let alt = (kind == Kind::Requirement)
+            .then(|| alternate_requirement_id(&target.id))
+            .flatten();
+        let idx = self.doc_index_mut(kind);
+        idx.remove(&target.id, entry.slot);
+        if let Some(ref alt_id) = alt {
+            idx.remove(alt_id, entry.slot);
+        }
         self.generation += 1;
         true
     }
@@ -346,7 +360,7 @@ impl Registry {
     /// nothing in the steady state.
     ///
     /// Each kind costs at most a fixed number of hash probes, none of which
-    /// grows with the number of registered identifiers (CLK-AREQ5); only the
+    /// grows with the number of registered identifiers (CLK-REQ5); only the
     /// number of entries appended (the candidates a token names) varies.
     pub fn resolve(
         &self,
@@ -498,6 +512,16 @@ fn push(index: &ExactIndex, key: &str, kind: Kind, out: &mut Vec<EntryRef>) -> b
     let slots = index.get(key);
     out.extend(slots.iter().map(|&slot| EntryRef { kind, slot }));
     !slots.is_empty()
+}
+
+fn alternate_requirement_id(id: &str) -> Option<String> {
+    if let Some((ns, n)) = id.rsplit_once("-REQ") {
+        Some(format!("{ns}-AREQ{n}"))
+    } else if let Some((ns, n)) = id.rsplit_once("-AREQ") {
+        Some(format!("{ns}-REQ{n}"))
+    } else {
+        None
+    }
 }
 
 fn next_slot(len: usize) -> u32 {
@@ -676,13 +700,13 @@ mod tests {
         reg.add_doc(Kind::Milestone, doc("M1", "milestones/b.milestones.org")).unwrap();
         reg.add_doc(
             Kind::Requirement,
-            doc("CLK-AREQ5", "specs/Clickable-Identifiers.md"),
+            doc("CLK-REQ5", "specs/Clickable-Identifiers.md"),
         )
         .unwrap();
         let ctx = LookupContext::default();
         assert_eq!(resolve(&reg, "M1", &ctx).1.len(), 2);
-        assert_eq!(resolve(&reg, "CLK-AREQ5", &ctx).0, Some(Kind::Requirement));
-        assert_eq!(resolve(&reg, "CLK-AREQ99", &ctx), (None, vec![]));
+        assert_eq!(resolve(&reg, "CLK-REQ5", &ctx).0, Some(Kind::Requirement));
+        assert_eq!(resolve(&reg, "CLK-REQ99", &ctx), (None, vec![]));
         assert_eq!(resolve(&reg, "M99", &ctx), (None, vec![]));
         assert!(reg.remove_doc(m1));
         assert_eq!(resolve(&reg, "M1", &ctx).1.len(), 1);
@@ -752,5 +776,57 @@ mod tests {
             vec!["c.rs", "b/c.rs", "a/b/c.rs"]
         );
         assert_eq!(component_suffixes("c.rs").collect::<Vec<_>>(), vec!["c.rs"]);
+    }
+
+    #[test]
+    fn legacy_areq_and_req_spellings_resolve_without_collision() {
+        let mut reg = workspace();
+        let ctx = LookupContext::default();
+        let doc = |id: &str, file: &str| DocTarget {
+            id: id.into(),
+            file: file.into(),
+            line: 1,
+        };
+        let clk5 = reg
+            .add_doc(
+                Kind::Requirement,
+                doc("CLK-REQ5", "specs/Clickable-Identifiers.md"),
+            )
+            .unwrap();
+        let xa5 = reg
+            .add_doc(
+                Kind::Requirement,
+                doc("XA-REQ5", "specs/Clickable-Identifiers.md"),
+            )
+            .unwrap();
+
+        // Both -REQ and legacy -AREQ resolve to the registered DocTarget.
+        assert_eq!(
+            resolve(&reg, "CLK-REQ5", &ctx),
+            (Some(Kind::Requirement), vec![clk5])
+        );
+        assert_eq!(
+            resolve(&reg, "CLK-AREQ5", &ctx),
+            (Some(Kind::Requirement), vec![clk5])
+        );
+        assert_eq!(
+            resolve(&reg, "XA-REQ5", &ctx),
+            (Some(Kind::Requirement), vec![xa5])
+        );
+        assert_eq!(
+            resolve(&reg, "XA-AREQ5", &ctx),
+            (Some(Kind::Requirement), vec![xa5])
+        );
+
+        // Negative controls: different number, different namespace, and XA-REQ5 vs X-AREQ5 boundary.
+        assert_eq!(resolve(&reg, "CLK-AREQ6", &ctx), (None, vec![]));
+        assert_eq!(resolve(&reg, "OTHER-AREQ5", &ctx), (None, vec![]));
+        assert_eq!(resolve(&reg, "X-AREQ5", &ctx), (None, vec![]));
+        assert_eq!(resolve(&reg, "X-REQ5", &ctx), (None, vec![]));
+
+        // Removing the doc removes both spellings symmetrically.
+        assert!(reg.remove_doc(clk5));
+        assert_eq!(resolve(&reg, "CLK-REQ5", &ctx), (None, vec![]));
+        assert_eq!(resolve(&reg, "CLK-AREQ5", &ctx), (None, vec![]));
     }
 }

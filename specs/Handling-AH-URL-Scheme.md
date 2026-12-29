@@ -249,7 +249,7 @@ TUI) is not part of it and builds on it.
 - **Unknown or malformed links** (an unknown host, a refused path, query or
   fragment, a port, credentials, a malformed id) open nothing and are logged;
   the window comes forward on the view it shows (a launch shows the tasks
-  view), as before. Telling the user why is AUL-AREQ1's (proposed).
+  view), as before. Telling the user why is AUL-REQ1's (proposed).
 - **Validation.** The host is matched against the fixed set of forms; the
   route is built only from validated parts (`account-limits` maps to a
   constant). As a second line, only a route that is one absolute path is
@@ -273,7 +273,7 @@ beyond the validated ids) and shows an OS notification when the link opened
 nothing. Links to `create?spec=` and `input-command/prepare` are refused by
 both, with a notification (their confirmations target the app).
 
-### AUL-AREQ4: With no viewer and no app, a link opens in a running WebUI, or says how to start one
+### AUL-REQ4: With no viewer and no app, a link opens in a running WebUI, or says how to start one
 
 Decided by the operator on 2026-12-04 ("Use the app if it's installed;
 otherwise the WebUI route in the browser if a WebUI is running; otherwise a
@@ -295,7 +295,7 @@ starts no process; with a daemon running, the browser opens
 `/tasks/<id>?panel=cost` on its origin. Why: a link from an arbitrary page
 must not start servers, and the user still learns where the link would open.
 
-### AUL-AREQ5: A confirmation with no surface to show it in asks on `ah open`'s terminal, or refuses
+### AUL-REQ5: A confirmation with no surface to show it in asks on `ah open`'s terminal, or refuses
 
 Decided by the operator on 2026-12-04 ("ah open asks on its own tty;
 ah-url-handler, which has no tty, refuses with a notification"). A popup link
@@ -304,7 +304,7 @@ session viewer that will open it ([Intents.md § Deciding](Intents.md#deciding))
 and with no viewer in the app. With no viewer and no app, `ah open` asks on its
 own terminal when its standard input and error are a terminal, with the rules
 of a confirmation from `os` (Cancel the default, the 500 ms arming, the 60 s
-timeout), and opens the route of AUL-AREQ4 only when it is confirmed; with no
+timeout), and opens the route of AUL-REQ4 only when it is confirmed; with no
 terminal (`ah-url-handler` runs it with none) it opens nothing and the handler
 shows a notification saying the link needs a confirmation that could not be
 shown. Observed: the same link with `ask` and no viewer prompts in a terminal
@@ -312,7 +312,7 @@ and opens nothing on `n`, a timeout, or `Enter`; from `xdg-open` it shows the
 notification and opens nothing. Why: the confirmation must be Agent Harbor's
 own, never skipped because there is nowhere to show it.
 
-### AUL-AREQ6: `ah-url-handler register` registers the scheme for the user, without elevation, on each OS
+### AUL-REQ6: `ah-url-handler register` registers the scheme for the user, without elevation, on each OS
 
 Decided by the operator on 2026-12-04 (Linux: "'ah-url-handler register |
 unregister | status', per user, no elevation, refusing to replace
@@ -355,11 +355,11 @@ user without administrator rights must be able to set it up.
 
 Stated by the operator on 2026-11-02 and captured here as proposed; it becomes
 authoritative only when the developer confirms it
-([Spec-Driven-Development](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
+([Spec-Driven-Development](../ah-lib/guides/Spec-Driven-Development.md#requirements-vs-design)).
 Nothing in this section is implemented unless marked ✓. Decisions awaiting the
 operator are in [Open design choices](#open-design-choices-for-links-proposed).
 
-### AUL-AREQ1: Any portal page can be opened by a link, and only portal pages
+### AUL-REQ1: Any portal page can be opened by a link, and only portal pages
 
 ☐ Proposed. `agent-harbor://portal/<page>` opens that page of the portal in the
 Electron app. Observed: `agent-harbor://portal/account-limits` shows the account
@@ -370,7 +370,7 @@ user is told why; no link can make the app load a page from outside its own
 WebUI. Why: the operator asked for a deep link to the account limits page and a
 generic way to reach the other portal pages, without an open redirect.
 
-### AUL-AREQ2: A link names the surface it opens in, and a TUI link brings the dashboard forward
+### AUL-REQ2: A link names the surface it opens in, and a TUI link brings the dashboard forward
 
 ☐ Proposed. A link may say whether it opens in the Electron app or in the TUI
 dashboard. For the TUI, the link is delivered to the designated primary
@@ -463,7 +463,7 @@ URL, an external browser tab or a file.
   characters, a port, userinfo, `surface=file`, repeated `surface`.
 - **The door gate applies unchanged.** The app navigates to `/portal/<page>`; a
   session without a credential is stopped at the door and sent to sign-in
-  ([PLCS-AREQ1](Platform-Login-and-Credential-Sync.md#plcs-areq1-an-unauthenticated-webui-session-sees-no-internal-page))
+  ([PLCS-REQ1](Platform-Login-and-Credential-Sync.md#plcs-req1-an-unauthenticated-webui-session-sees-no-internal-page))
   with a safe `return_to` of that route, so the link carries no credential and
   bypasses nothing; the handler must not render any placeholder for the page
   itself. After sign-in the user lands on the page. The TUI equivalent: the
@@ -524,7 +524,7 @@ ITERM_SESSION_ID), titleBeacon, primary }`. The daemon keeps it in memory
   uid on the control socket (the attestation of
   `crates/ah-server/src/rpc/server.rs:575-640`). A sandboxed process registers
   only when its sandbox profile allows it
-  ([Sandbox-Profiles.md SBP-AREQ7](Sandbox-Profiles.md#sbp-areq7-whether-a-sandboxed-process-may-use-agent-harbors-own-surfaces-is-a-permission-of-its-profile),
+  ([Sandbox-Profiles.md SBP-REQ7](Sandbox-Profiles.md#sbp-req7-whether-a-sandboxed-process-may-use-agent-harbors-own-surfaces-is-a-permission-of-its-profile),
   operator 2026-12-09); the built-in profiles refuse it, so by default a
   sandboxed process cannot register a window for the handler to raise. The
   same rule decides whether a session viewer may register.
@@ -553,7 +553,7 @@ terminalHints, titleBeacon }`. The daemon chooses the `id`, takes `pid` and
   popup with Switch Account's confirmation and `to` preselected, and brings
   its window forward as a dashboard's is ([Finding and focusing the hosting window](#finding-and-focusing-the-hosting-window-proposed)).
 - **No viewer.** With `no-viewer` the app opens the session's task page with
-  the matching panel of the WebUI parity design (WPAR-AREQ1 to WPAR-AREQ4),
+  the matching panel of the WebUI parity design (WPAR-REQ1 to WPAR-REQ4),
   through a new task-page parameter that names the panel
   (`/tasks/<id>?panel=cost|context|account|version`).
 - **Confirmations from `os`.** A popup or account switch that asks
@@ -602,14 +602,14 @@ the terminal title with the OSC 2 sequence; inside tmux through
 process data is ambiguous. A `HostWindowLocator` per operating system turns that
 into a window and raises it:
 
-| OS                   | Finding the hosting top-level window                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Focus and what it needs                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| macOS                | Walk the dashboard's ancestry to the first GUI application (`NSRunningApplication` for the pid). Inside tmux the dashboard's ancestors end at the tmux server (reparented to launchd), so use the tmux **client**: `tmux list-clients -F '#{client_pid} #{client_tty} #{session_name}'`, pick the client attached to the dashboard's session/window, and walk _its_ ancestry to the terminal application. Then choose the window of that application whose title carries the beacon (the AX window list of `ah desktop windows --app`, U6). | Activate the application (no Accessibility needed, raises the app and its last window) (🚧 unverified: recent macOS releases may only bring an application forward on a user's request), then `AXRaise` the beacon window. The raise and the window list need the Accessibility grant, performed by the daemon under Agent Harbor's grant ([DMI-AREQ1](Computer-Use/Computer-Use.md#dmi-areq1-one-grant-to-agent-harbor-makes-ah-desktop-work-from-anywhere)); without it the app is activated and the user is told to run `ah health fix-accessibility`. |
-| Windows              | Walk ancestry to `WindowsTerminal.exe`, `conhost.exe`/`OpenConsole.exe` or another terminal host; `GetConsoleWindow()` for a classic console; `EnumWindows` + `GetWindowThreadProcessId` for the host's top-level windows, choosing by the title beacon when the host has several windows or tabs.                                                                                                                                                                                                                                          | `SetForegroundWindow` is allowed because the handler was just started by a user's click (it then calls `AllowSetForegroundWindow`); if Windows refuses, `FlashWindowEx` and a notification. No elevation.                                                                                                                                                                                                                                                                                                                                                 |
-| Linux, X11           | `$WINDOWID` when set; otherwise match `_NET_WM_PID` of the `_NET_CLIENT_LIST` windows to the ancestry (and the tmux client as on macOS), then the title beacon (`_NET_WM_NAME`).                                                                                                                                                                                                                                                                                                                                                            | `_NET_ACTIVE_WINDOW` client message (what `wmctrl -a` sends); no special permission; some window managers turn a cross-application request into "demands attention".                                                                                                                                                                                                                                                                                                                                                                                      |
-| Linux, Wayland       | A client may not enumerate or raise other windows. Use the compositor or terminal where an interface exists: sway (`swaymsg -t get_tree` has a pid per container; `[pid=N] focus`), Hyprland (`hyprctl clients -j`, `focuswindow pid:N`), kitty (`kitty @ focus-window --match title:ah:<id>`), WezTerm (`wezterm cli activate-pane`); `xdg-activation-v1` with the token the handler received at launch (`XDG_ACTIVATION_TOKEN`) asks the compositor to focus the terminal's surface where the terminal supports it.                       | Compositor-specific and not available on GNOME or KDE for arbitrary windows: there the result is `unsupported` and the user is told ("Your desktop does not let applications raise other windows"). The link is still delivered.                                                                                                                                                                                                                                                                                                                          |
-| Inside a multiplexer | Before the window step, select the dashboard's pane: `tmux select-window -t …` and `select-pane` (as in "TUI Window Reuse"), so the right pane is showing when the window comes forward.                                                                                                                                                                                                                                                                                                                                                    | tmux needs nothing from the OS.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| Over SSH (no window) | `sessionKind = remote`: there is no local window; nothing is searched.                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | None; the link is delivered if the dashboard is on this host's daemon, else reported as unreachable.                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| OS                   | Finding the hosting top-level window                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Focus and what it needs                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| macOS                | Walk the dashboard's ancestry to the first GUI application (`NSRunningApplication` for the pid). Inside tmux the dashboard's ancestors end at the tmux server (reparented to launchd), so use the tmux **client**: `tmux list-clients -F '#{client_pid} #{client_tty} #{session_name}'`, pick the client attached to the dashboard's session/window, and walk _its_ ancestry to the terminal application. Then choose the window of that application whose title carries the beacon (the AX window list of `ah desktop windows --app`, U6). | Activate the application (no Accessibility needed, raises the app and its last window) (🚧 unverified: recent macOS releases may only bring an application forward on a user's request), then `AXRaise` the beacon window. The raise and the window list need the Accessibility grant, performed by the daemon under Agent Harbor's grant ([DMI-REQ1](Computer-Use/Computer-Use.md#dmi-req1-one-grant-to-agent-harbor-makes-ah-desktop-work-from-anywhere)); without it the app is activated and the user is told to run `ah health fix-accessibility`. |
+| Windows              | Walk ancestry to `WindowsTerminal.exe`, `conhost.exe`/`OpenConsole.exe` or another terminal host; `GetConsoleWindow()` for a classic console; `EnumWindows` + `GetWindowThreadProcessId` for the host's top-level windows, choosing by the title beacon when the host has several windows or tabs.                                                                                                                                                                                                                                          | `SetForegroundWindow` is allowed because the handler was just started by a user's click (it then calls `AllowSetForegroundWindow`); if Windows refuses, `FlashWindowEx` and a notification. No elevation.                                                                                                                                                                                                                                                                                                                                               |
+| Linux, X11           | `$WINDOWID` when set; otherwise match `_NET_WM_PID` of the `_NET_CLIENT_LIST` windows to the ancestry (and the tmux client as on macOS), then the title beacon (`_NET_WM_NAME`).                                                                                                                                                                                                                                                                                                                                                            | `_NET_ACTIVE_WINDOW` client message (what `wmctrl -a` sends); no special permission; some window managers turn a cross-application request into "demands attention".                                                                                                                                                                                                                                                                                                                                                                                    |
+| Linux, Wayland       | A client may not enumerate or raise other windows. Use the compositor or terminal where an interface exists: sway (`swaymsg -t get_tree` has a pid per container; `[pid=N] focus`), Hyprland (`hyprctl clients -j`, `focuswindow pid:N`), kitty (`kitty @ focus-window --match title:ah:<id>`), WezTerm (`wezterm cli activate-pane`); `xdg-activation-v1` with the token the handler received at launch (`XDG_ACTIVATION_TOKEN`) asks the compositor to focus the terminal's surface where the terminal supports it.                       | Compositor-specific and not available on GNOME or KDE for arbitrary windows: there the result is `unsupported` and the user is told ("Your desktop does not let applications raise other windows"). The link is still delivered.                                                                                                                                                                                                                                                                                                                        |
+| Inside a multiplexer | Before the window step, select the dashboard's pane: `tmux select-window -t …` and `select-pane` (as in "TUI Window Reuse"), so the right pane is showing when the window comes forward.                                                                                                                                                                                                                                                                                                                                                    | tmux needs nothing from the OS.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| Over SSH (no window) | `sessionKind = remote`: there is no local window; nothing is searched.                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | None; the link is delivered if the dashboard is on this host's daemon, else reported as unreachable.                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 
 **What exists and what does not** (U6-U8): `ah desktop windows` gives, on
 macOS, the app/title/focus list the beacon match needs, but no pid or window id and
@@ -719,7 +719,7 @@ said before. Investigated 2026-11-06:
 | E4  | Nothing maps a connected server or an executor to an SSH destination: the server catalog holds a URL only.                                                                                                                                                                                                                         | `crates/ah-config-types/src/server.rs` `ServerEntry`                               |
 | E5  | No code launches an editor on a workspace.                                                                                                                                                                                                                                                                                         | searched `crates/`, `electron-app/`                                                |
 
-### AUL-AREQ3: "Open IDE" opens the session's workspace in the user's editor
+### AUL-REQ3: "Open IDE" opens the session's workspace in the user's editor
 
 ☐ Proposed. In the Electron app, a task link that carries `ide` opens the
 session's workspace in an editor and does not change the app's window.
@@ -1012,7 +1012,7 @@ join`** (the terminal joiner), so `ah open agent-harbor://shared/…` opens the
      - Check PID/state file: `${cacheDir}/agent-harbor/webui.json` with `{ pid, url, startedAt }`.
      - Probe candidates `http://127.0.0.1:8080` (and any configured port) for an `/_ah/healthz` endpoint (served by WebUI process).
 
-2. Ensure WebUI is running (not for `ah open` and `ah-url-handler`, which start no WebUI for a link: [AUL-AREQ4](#aul-areq4-with-no-viewer-and-no-app-a-link-opens-in-a-running-webui-or-says-how-to-start-one), operator 2026-12-04)
+2. Ensure WebUI is running (not for `ah open` and `ah-url-handler`, which start no WebUI for a link: [AUL-REQ4](#aul-req4-with-no-viewer-and-no-app-a-link-opens-in-a-running-webui-or-says-how-to-start-one), operator 2026-12-04)
    - If no responsive WebUI is found, start it using the CLI:
      - `ah webui --local --port <port> --rest http://127.0.0.1:8081`
      - Wait up to 5s (configurable) for `/_ah/healthz` to respond 200.

@@ -32,12 +32,12 @@ renders), [Fleet-Account-Repo-Policy.md](Fleet-Account-Repo-Policy.md) (the poli
   change here is **additive** (one new optional list); that spec's fields keep their meaning. The
   owner can adopt a pointer to this section.
 
-| Overlap                 | Today                                                                                                                                     | This spec proposes                                                                                                                                      |
-| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Add-account entry point | `ah credentials` verbs per acquisition mechanism                                                                                          | `ah accounts add <provider>` dispatches to them from the descriptor; `ah credentials` stays the lower-level mechanism                                   |
-| Key-shaped onboarding   | per-agent one-offs: Amp no-echo prompt (`crates/ah-cli/src/credentials/amp.rs`), env-only keys for cursor/goose/qwen/copilot              | one descriptor-driven `api_key` path; the one-offs stay until they are migrated onto it                                                                 |
-| Account standing        | `ah credentials note` (host-local free text, no state); `AccountStatus` has no reason, no `since`, no source; a vault mark with no reason | `ah accounts disable\|enable` record and clear a synced standing (below); `MAS-AREQ8` and `MRP16` own the automatic sources and the selection exclusion |
-| Provider catalog        | fanned out over `AgentSoftware`, `ProviderKind`, `LimitProvider`, `canonical_provider`                                                    | unchanged in this spec; the fan-out is recorded as a defect (see "Provider catalog")                                                                    |
+| Overlap                 | Today                                                                                                                                     | This spec proposes                                                                                                                                     |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Add-account entry point | `ah credentials` verbs per acquisition mechanism                                                                                          | `ah accounts add <provider>` dispatches to them from the descriptor; `ah credentials` stays the lower-level mechanism                                  |
+| Key-shaped onboarding   | per-agent one-offs: Amp no-echo prompt (`crates/ah-cli/src/credentials/amp.rs`), env-only keys for cursor/goose/qwen/copilot              | one descriptor-driven `api_key` path; the one-offs stay until they are migrated onto it                                                                |
+| Account standing        | `ah credentials note` (host-local free text, no state); `AccountStatus` has no reason, no `since`, no source; a vault mark with no reason | `ah accounts disable\|enable` record and clear a synced standing (below); `MAS-REQ8` and `MRP16` own the automatic sources and the selection exclusion |
+| Provider catalog        | fanned out over `AgentSoftware`, `ProviderKind`, `LimitProvider`, `canonical_provider`                                                    | unchanged in this spec; the fan-out is recorded as a defect (see "Provider catalog")                                                                   |
 
 ## Definitions
 
@@ -302,10 +302,10 @@ ah accounts enable  <label> [--force] [--from-vault] [--dry-run] [--json]
 
 Two verbs to take an account out of use with a recorded reason and to put it back. They are the
 operator source of the **standing record** that
-[Credentials-Management.md](Credentials-Management.md) `MAS-AREQ8` requires; this spec adds the
+[Credentials-Management.md](Credentials-Management.md) `MAS-REQ8` requires; this spec adds the
 verbs, the record's storage and the restore path, and does **not** define the automatic sources
 (the provider's usage body, a `403` fault, the second-channel check) or the selection exclusion,
-which are `MAS-AREQ8`, `MAS-INV30` and milestone `MRP16` of the
+which are `MAS-REQ8`, `MAS-INV30` and milestone `MRP16` of the
 [Model Access and Reserve Planning plan](../milestones/2026-11-15-Model-Access-And-Reserve-Planning.milestones.org).
 `ah credentials disable` and `ah credentials enable` are the same two verbs (the lower-level
 mechanism keeps its names for what it owns, as for `remove`); `ah credentials standing` is not
@@ -318,7 +318,7 @@ the account's vault object, so every device and the hub read the same record
 
 | Field    | Meaning                                                                                                                              |
 | -------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `state`  | `active`, `suspended`, `payment_expired`, `disabled`, `credential_revoked` or `unknown` (the `MAS-AREQ8` set)                        |
+| `state`  | `active`, `suspended`, `payment_expired`, `disabled`, `credential_revoked` or `unknown` (the `MAS-REQ8` set)                         |
 | `detail` | A secret-free line of at most 500 characters, on one line, control characters refused; shown on every surface that shows the account |
 | `since`  | When the state began (Unix ms, the device clock for the operator, the proxy's health clock for an automatic source)                  |
 | `source` | `operator`, `usage_body`, `fault_403`, `second_channel` or `restore`                                                                 |
@@ -386,7 +386,7 @@ the account's vault object, so every device and the hub read the same record
 - **Shown.** `ah accounts list|show` and `ah credentials list|status` print the state and its
   reason (`payment_expired since Nov 14, by operator: card expired`), `--json` adds `standing`
   (`state`, `detail`, `since_ms`, `source`, `actor`). An account whose state is not `active` is never
-  shown as available and has no "available in" time (`MAS-AREQ8` measure c). `ah credentials note`
+  shown as available and has no "available in" time (`MAS-REQ8` measure c). `ah credentials note`
   stays: it is a host-local free-text note and has no state; `standing.detail` is the shared,
   structured one. _Decided while implementing ASC3 (2026-11-16):_ the date is UTC, with the year
   when it is not the current one. Every `standing` object carries all five keys, `null` where the

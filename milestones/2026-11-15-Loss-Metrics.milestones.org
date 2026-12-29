@@ -12,7 +12,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: ULL and CCL are each a documented definition with requirement ids, a Prometheus series the fleet scrapes from macbook-2012:9111, a recording rule and a dashboard panel in the infra repository, and a backtest against the recorded series. A restart of the proxy or the hub loses no loss that happened before it. No metric carries a session id, a prompt or a repository path.
-  :related_specs: [[file:../specs/Credentials-Management.md][Credentials-Management.md]] (MAS-AREQ7, the weekly boundary and forfeited quota; MAS-INV29, the hub holds no state outside its database), [[file:../specs/Account-Limits-Dashboard.md][Account-Limits-Dashboard.md]] (window readings, AL18 retention), [[file:../specs/Remote-LLM-Proxy-Account-Selection.md][Remote-LLM-Proxy-Account-Selection.md]], [[file:../specs/Repository-Account-Routing-and-Session-Affinity.md][Repository-Account-Routing-and-Session-Affinity.md]] (RAR1 cache affinity, the account cache ledger)
+  :related_specs: [[file:../specs/Credentials-Management.md][Credentials-Management.md]] (MAS-REQ7, the weekly boundary and forfeited quota; MAS-INV29, the hub holds no state outside its database), [[file:../specs/Account-Limits-Dashboard.md][Account-Limits-Dashboard.md]] (window readings, AL18 retention), [[file:../specs/Remote-LLM-Proxy-Account-Selection.md][Remote-LLM-Proxy-Account-Selection.md]], [[file:../specs/Repository-Account-Routing-and-Session-Affinity.md][Repository-Account-Routing-and-Session-Affinity.md]] (RAR1 cache affinity, the account cache ledger)
   :END:
 
   The specs are the authority; this file is the delivery ledger and defines no
@@ -83,8 +83,8 @@
    :END:
 
 *** Deliverables
-    - [X] =specs/Loss-Metrics.md= (new): requirements LOSS-AREQ1 (ULL), LOSS-AREQ2 (the
-      at-risk gauge), LOSS-AREQ3 (CCL), the invariants LOSS-INV1 (no loss figure
+    - [X] =specs/Loss-Metrics.md= (new): requirements LOSS-REQ1 (ULL), LOSS-REQ2 (the
+      at-risk gauge), LOSS-REQ3 (CCL), the invariants LOSS-INV1 (no loss figure
       is invented: a window without a reading is =unknown=), LOSS-INV2 (the series
       survive a proxy or hub restart: they derive from the hub database, MAS-INV29),
       LOSS-INV3 (no session, prompt or repository content in a label), LOSS-INV4
@@ -210,8 +210,8 @@
         (=crates/ah-credentials/tests/account_standing.rs=,
         =crates/llm-api-proxy/tests/remote_account_standing.rs=) do not exist. The registry's
         =AccountStatus= (=types.rs:341=) is Active, Inactive, Expired, Error, Retired: nothing
-        for suspended or payment. MRP16 (MAS-AREQ8) is planned. Its states include
-        =credential_revoked= and =unknown=, which LOSS-AREQ1 does not name as causes; the
+        for suspended or payment. MRP16 (MAS-REQ8) is planned. Its states include
+        =credential_revoked= and =unknown=, which LOSS-REQ1 does not name as causes; the
         detector's =AccountStanding= has the three of the spec plus =active=, and mapping the
         other two is MRP16's integration decision (a non-active standing is unreachable
         either way).
@@ -235,7 +235,7 @@
         and window kind.
     - *Spec amendment (for the operator; additive, made because the metrics catalogue test mirrors it).*
       =specs/Remote-LLM-Proxy.md= § Metrics gained one table row for the two new families
-      (marked LOSS-AREQ1), and =SERVE_REMOTE_FAMILIES= in =crates/llm-api-proxy/tests/admin_surface.rs=
+      (marked LOSS-REQ1), and =SERVE_REMOTE_FAMILIES= in =crates/llm-api-proxy/tests/admin_surface.rs=
       gained the two names (30 to 32): that test fails on any family the spec table does not
       list. =specs/Loss-Metrics.md= is unchanged. lsm-b will touch the same table row area and
       the same test list for the cold-cache families (expect a trivial merge conflict).
@@ -327,13 +327,13 @@
         (=specs/Account-Limits-Dashboard.md= § REST API, "Access control") and the
         proxy-token contract; it was not made here.
       - Open item, standing: unchanged (MRP16 does not exist); the fallback of
-        LOSS-AREQ1 is in place and tested.
+        LOSS-REQ1 is in place and tested.
       - Open item, cardinality: the fixture run is under 400. The worst case of 462 counts
         66 account-windows (33 accounts, weekly and 5-hour) at 7 series each. Window kinds
         other than weekly and 5-hour fold into =window="other"= (one read each), which
         would add to that bound, and a =per_minute= or =credits= kind is not a quota
         window whose unspent share means a loss: whether =other= should count them at all
-        needs a spec decision (LOSS-AREQ1 says "other"; LOSS-INV3 says 400).
+        needs a spec decision (LOSS-REQ1 says "other"; LOSS-INV3 says 400).
       - Regression review: =replay.rs= keeps its behaviour (the tolerance constant now
         derives from the detector's, 300 s both); =observability.rs= gained one field,
         one source field and two call sites, nothing else, so the cache-loss series of
@@ -816,7 +816,7 @@
       the request (=account_cache.rs=, =record_at=). In a real conversation the next turn
       appends an assistant reply and a user message, so its fingerprint covers more blocks
       and never equals the previous turn's. "Continuation = equal prefix_fingerprint"
-      (LOSS-AREQ3, as implemented) therefore matches only a resend of the same history with a
+      (LOSS-REQ3, as implemented) therefore matches only a resend of the same history with a
       different last block, and will rarely fire on real agent traffic; the tests use that
       shape. A faithful continuation needs the ledger to record more of the chain (for
       example the full-request tip) so a turn can be matched to its predecessor. That is a
@@ -825,7 +825,7 @@
       for the three families together; LOSS-INV3 says at most 300 for CCL. It holds per family
       only. The manager decides whether the bound is per family or per metric set.
     - Review 2026-11-16: the fourth non-loss class "the previous turn left nothing cached" is a
-      narrowing consistent with LOSS-INV1 (no invented loss) but is not in LOSS-AREQ3's list;
+      narrowing consistent with LOSS-INV1 (no invented loss) but is not in LOSS-REQ3's list;
       the =agent= label comes from the wire dialect because the ledger records no session agent.
     - Review 2026-11-16: =t_m20_credential_broker_process= fails in a package run until
       =ah-credential-broker-isolation-probe= is built (=cargo build -p ah-credential-broker
@@ -848,7 +848,7 @@
       serde-default, skipped when empty, so old ledgers load). A turn continues its
       predecessor when the predecessor's tip is in its chain tail (a follow-up that appended
       the assistant answer and a new user message) or the two share =prefix_fingerprint= (a
-      resend). Spec: LOSS-AREQ3 (outcome, measure), Design ("Continuation"), LOSS-T-15,
+      resend). Spec: LOSS-REQ3 (outcome, measure), Design ("Continuation"), LOSS-T-15,
       LOSS-MUT-8. A ledger without the tail classifies by equal fingerprints only.
       (2) Production wiring. =ColdCacheFeed= (library: persisted ledger + tracker under one
       lock) is owned by =RemoteAccounts=; the =record_usage= upstream hook records every
@@ -925,7 +925,7 @@
       that is on =origin/agents= too. =just lint-milestone-files= reports for this file the same
       four errors (lines of LSM1, LSM5-LSM7 pointers) and the one LSM4 warning as =origin/agents=;
       the contents of those lines are unchanged by this work.
-    - Review amendment audit: LOSS-AREQ3, LOSS-INV2, LOSS-INV3, LOSS-T-6, new LOSS-T-15 and
+    - Review amendment audit: LOSS-REQ3, LOSS-INV2, LOSS-INV3, LOSS-T-6, new LOSS-T-15 and
       LOSS-T-16, new LOSS-MUT-8 and the Design bullets (Continuation, Production wiring, Series
       bound, Honest limits) say what the code does; no requirement beyond the three decisions
       except the documented fallback for an unreadable ledger (in memory, file untouched).
@@ -1044,12 +1044,12 @@
     - 2026-11-16 (manager): LSM5's dependency on LSM2 is ordering only. It needs the landed detector,
       not LSM2's open production inputs (the claims source, the proxy's read access to the hub's
       history route, the =window="other"= cardinality). LSM2 stays partially_completed.
-    - 2026-11-16 (lsm-a, LSM5 was blocked here; resolved by the manager's decision below): LOSS-AREQ1 and LOSS-T-13 say 7 loss windows at the 5%
+    - 2026-11-16 (lsm-a, LSM5 was blocked here; resolved by the manager's decision below): LOSS-REQ1 and LOSS-T-13 say 7 loss windows at the 5%
       threshold of the 47. The recording has 7 windows that ended below 100% and were never limited,
       but 3 of them ended at 96%, 97% and 99% used (4%, 3% and 1% unspent), so at LD-1's 5% the
       loss windows are 4 (0.76 account-weeks), 47 completed, 0 unreachable. The thresholds and the
       test were not adjusted. The spec text "7 of 47 ended with more than 5% unspent" (Overview,
-      LOSS-AREQ1 Measure, LOSS-T-13) follows the baseline's "below 100% and never limited", not the
+      LOSS-REQ1 Measure, LOSS-T-13) follows the baseline's "below 100% and never limited", not the
       threshold. Decision for the manager and the operator: amend the spec to 4, or state the
       threshold the 7 imply (more than 0% unspent, or at least 1%). Not edited here.
     - 2026-11-16 (lsm-a): the "unreachable" split is empty on this recording, by data: the fixture
@@ -1073,12 +1073,12 @@
       holds only the metrics =healthy=, =limited=, =live_sessions=, =window_reset_timestamp_seconds=
       and =window_utilization_ratio=; =healthy= is never 0, so no standing, no 403 and no
       second-channel signal exists and the unreachable split is empty by data. What the spec needs
-      (one of): amend LOSS-AREQ1, the Overview and LOSS-T-13 to 4 loss windows (0.76
+      (one of): amend LOSS-REQ1, the Overview and LOSS-T-13 to 4 loss windows (0.76
       account-weeks) of 47 with the 7 as the "below 100%, never limited" baseline; or state the
       threshold the 7 imply (more than 0% unspent); and decide whether LOSS-T-13 may be satisfied
       on a fault-injected variant of the fixture for the unreachable split, since the recording
       itself has no fault.
-    - 2026-11-16 (lsm-a review): acct-011 is =unknown= by the spec as written (LOSS-AREQ1 and
+    - 2026-11-16 (lsm-a review): acct-011 is =unknown= by the spec as written (LOSS-REQ1 and
       LOSS-INV1: no reading in the last six hours is =unknown=, never a loss; its last reading is
       54 hours before the reset, while its =limited= gauge read 1 through its last readings). The spec does
       not say whether a recorded limit outranks the six-hour rule. Either order is no loss, so ULL
@@ -1090,7 +1090,7 @@
       manager's: the original analysis counted the 7 windows that ended below 100% and were never
       limited; only 4 of them ended with more than 5% unspent (0.31, 0.22, 0.15, 0.08), and the 5%
       threshold (LD-1) is the operator-approved definition. The baseline at 5% is 4 of 47. The spec
-      is amended (specs/Loss-Metrics.md: Overview, LOSS-AREQ1 Measure, LOSS-T-13, new LD-7) to 4 of
+      is amended (specs/Loss-Metrics.md: Overview, LOSS-REQ1 Measure, LOSS-T-13, new LD-7) to 4 of
       47 at 5%, stating that 7 of 47 ended below 100% never limited (any unspent), so both numbers
       are on record. The threshold is not weakened to reach 7. LSM5 completes on that basis.
     - 2026-11-16 (lsm-a): the "7 of 47" baseline text is corrected throughout this plan (Document,
@@ -1253,23 +1253,23 @@
      (=AccountCacheLedger::resume=); it keeps no entry in memory afterwards (=retain: false=).
      At 756 MB that is a slow start and a transient allocation of the file's size and more.
    - Likely cause, to be confirmed by D1 and D2: a turn is paired with the previous served turn
-     of its AH session (LOSS-AREQ3, "Honest limits": interleaved conversations are new
+     of its AH session (LOSS-REQ3, "Honest limits": interleaved conversations are new
      prefixes). Agents interleave side requests between main turns, so a main turn's
      predecessor is usually another conversation, the turn is =new_prefix=, and nothing is
      ever cold. The class counter (D1) shows this in production without reading the ledger.
 
 *** Deliverables
     - [X] D1. The class counter =ah_llm_proxy_cold_cache_classified_turns_total{class}=
-      (LOSS-AREQ4): seven classes, zero-born, no agent, account or session label; pinned in
+      (LOSS-REQ4): seven classes, zero-born, no agent, account or session label; pinned in
       =tests/admin_surface.rs=.
     - [X] D2. The offline report =llm-api-proxy cold-cache-ledger report --state-dir <dir>=
-      (LOSS-AREQ4): class counts, cold turns by cause, and how many =new_prefix= turns would
+      (LOSS-REQ4): class counts, cold turns by cause, and how many =new_prefix= turns would
       continue an earlier served turn of the session; streaming, read-only. The operator (or
       the proxy's user) runs it on macbook-2012 and the numbers go to the open point of
       =specs/Loss-Metrics.md= on the predecessor rule.
     - [ ] D3. The predecessor rule, only after the operator decides it on D2's numbers (the
       open point in =specs/Loss-Metrics.md=); not built before.
-    - [X] D4. Ledger retention (LOSS-AREQ4, Design "Classifier counters and ledger
+    - [X] D4. Ledger retention (LOSS-REQ4, Design "Classifier counters and ledger
       retention"): checkpoint plus segments of 64 MiB, at most one older segment, sessions idle
       7 days leave the checkpoint, a start that reads the checkpoint and streams the newer
       entries; the existing 756 MB file is read once, as the first segment, then rotated.
@@ -1278,31 +1278,31 @@
       both families (with LSM7's fleet check).
     - [X] D6. The standing fallback stated as a lower bound in =specs/Loss-Metrics.md= (Design,
       "Standing is a lower bound"); MRP16 does not exist in code, the fault-span fallback stays.
-    - [X] D7. The proposed requirement LOSS-AREQ5 (a time-series database as a history source,
+    - [X] D7. The proposed requirement LOSS-REQ5 (a time-series database as a history source,
       backend-neutral, with the retention table, the test plan and the missing inputs); no
       code.
     - [ ] D8. observability-mgr told the metric names when each part lands (LSM2b's two ULL
       families: told with the LSM2b report).
-    - [X] D9. The exporter never waits on the hub (LOSS-AREQ6, Design "Background refresh"):
+    - [X] D9. The exporter never waits on the hub (LOSS-REQ6, Design "Background refresh"):
       =LossFeed::collect= serves the last computed totals and refreshes in the background, one
       refresh at a time; each history read times out after 5 s, at most 8 at once; the gauge
       =ah_llm_proxy_loss_last_refresh_timestamp_seconds= and the counter
       =ah_llm_proxy_loss_history_reads_total{result}= keep a hub outage visible. Assigned
       2026-12-01 by the selection-and-accounts manager as "LSM8-D5" (D5 was taken).
 
-    - [X] D10. The loss counters start at 0 in every process (LOSS-AREQ7): the ULL families
+    - [X] D10. The loss counters start at 0 in every process (LOSS-REQ7): the ULL families
       count only windows that ended at or after the process start (=LossFeed::count_from=,
       set by =serve-remote= when it starts), and every account-wide window of every account
       the proxy knows is declared at 0 from the first scrape; the CCL families and the class
       counter are exported minus what the restart restored (=ColdCacheFeed::snapshot=; the
       lifetime counters stay in =lifetime_snapshot=), and every served account's CCL series
       are declared at 0 for the three causes from the first scrape (=ColdCacheFeed::declare=,
-      LOSS-AREQ3 amended; at most 297 series, 9 per served account for the first 32 and 9 for
+      LOSS-REQ3 amended; at most 297 series, 9 per served account for the first 32 and 9 for
       =other=). Assigned 2026-12-01 by the
       selection-and-accounts manager as "LSM8-D10" after OBS-M13 found each series' first
       sample to be its lifetime count; the CCL half folded in at the manager's request.
 
-    - [X] D12. A stream the agent cancels is still one exchange (RUM-AREQ2 and LRC-AREQ1
+    - [X] D12. A stream the agent cancels is still one exchange (RUM-REQ2 and LRC-REQ1
       amended): the remote proxy's HTTP/1.1 and HTTP/2 stream writers return what they relayed
       with the cause of the cut (the agent left, or the provider's stream failed) instead of an
       error, so the exchange is published (capture, usage record, usage metrics, spend
@@ -1319,7 +1319,7 @@
     - [X] D13. Read-only report (2026-12-01): the remote proxy's live and capture sessions (295
       live, 344 capture against the hub's 55 running; a capture session ends only after 24 h idle
       or at the per-device cap of 64, never on a tunnel drop; liveness moves on every request and
-      bind). Sent to the manager; it led to the operator's decision MAS-AREQ10.
+      bind). Sent to the manager; it led to the operator's decision MAS-REQ10.
     - [X] D14. The remote proxy's limit observations reach a slow hub without loss (issue
       =issues/2026-12-01-the-remote-proxys-limit-observation-buffer-stays-full-against-a-slow-hub-and-drops-the-oldest-observations-silently.org=):
       sink (c) gets its own coalescing outbox (=crates/llm-api-proxy/src/remote/limit_outbox.rs=),
@@ -1332,7 +1332,7 @@
       delivered readings equals the detector over every reading at 7k exchanges/h against a
       2 s hub (at most ~300 posts an hour), a stalled hub keeps every transition, a restart
       delivers the kept set once to the real hub, the back-off, and a binding burst.
-    - [X] D15. The docs of MAS-AREQ10 (specs/Credentials-Management.md, the live-load rule of
+    - [X] D15. The docs of MAS-REQ10 (specs/Credentials-Management.md, the live-load rule of
       specs/Remote-LLM-Proxy-Account-Selection.md step 4, EWS14 in
       milestones/2026-11-14-Expiry-Weighted-Selection.milestones.org, ledger R73); the code is
       EWS14's, for a later executor.
@@ -1342,7 +1342,7 @@
       counted in =ah_llm_proxy_usage_feed_dropped_total{reason}=, a batch refused with =400
       llm_usage_item_invalid= split until the refused item is alone, the body's code and
       message logged on every non-2xx, and a =400= without a code re-posted once without =seq=
-      (specs/LLM-Request-Capture.md LRC-AREQ1, "Record numbers"). Assigned 2026-12-02 by the
+      (specs/LLM-Request-Capture.md LRC-REQ1, "Record numbers"). Assigned 2026-12-02 by the
       selection-and-accounts manager. The hub's half (accepting =seq=, the item error's code
       and index) is ah-status-row's and lands first; the code waits for it on =agents=.
       Done 2026-12-03 (selmetrics2), after the hub's 99dec8e8c8 reached =agents=:
@@ -1500,15 +1500,15 @@
       restart restored, as the manager asked; a label set first seen in a process is still
       born at its first cold turn unless it is declared: at the manager's request (2026-12-01)
       every served account is declared at 0 for the three causes from the first scrape
-      (LOSS-AREQ3 amended), so only an account the proxy does not serve is born at a value.
-    - *D10, spec amendments (the manager agreed 2026-12-01).* LOSS-AREQ7 (new, proposed);
-      LOSS-AREQ1's measure (the detector's totals survive a restart, the exported counters
+      (LOSS-REQ3 amended), so only an account the proxy does not serve is born at a value.
+    - *D10, spec amendments (the manager agreed 2026-12-01).* LOSS-REQ7 (new, proposed);
+      LOSS-REQ1's measure (the detector's totals survive a restart, the exported counters
       count from 0); LOSS-INV2 (the verdicts survive, the counters are per process); Design
       "Window outcomes are kept" and "Production wiring" (the lifetime totals are the hub's:
       the detector over its history today, as =ah credentials status= runs it, the
-      window-outcome rows once built, and the ledger for CCL); LOSS-AREQ6 (before the first
+      window-outcome rows once built, and the ledger for CCL); LOSS-REQ6 (before the first
       refresh only the declared zeros);
-      LOSS-AREQ4's measure and LOSS-T-16, LOSS-T-18 and LOSS-T-20 (a restart restores the
+      LOSS-REQ4's measure and LOSS-T-16, LOSS-T-18 and LOSS-T-20 (a restart restores the
       lifetime counters and exports them from 0). Stated lower bound: a window that ends
       while no proxy runs is never exported, so =increase()= over 7 or 14 days under-counts
       across restarts and outages; the refresh timestamp, the read counter and the process
@@ -1523,7 +1523,7 @@
       still pins the old behaviour in the executor's landing report): LOSS-T-12, LOSS-T-16,
       LOSS-T-17, LOSS-T-18, LOSS-T-19's writer, LOSS-T-22, the 56-family pin, the late-process
       and restart controls of the first-loss and pruned-history tests, and the write-only test.
-    - *Order.* Docs slice first (this entry, =specs/Loss-Metrics.md= LOSS-AREQ4, LOSS-AREQ5,
+    - *Order.* Docs slice first (this entry, =specs/Loss-Metrics.md= LOSS-REQ4, LOSS-REQ5,
       the design bullets, the open point, LOSS-T-17 to LOSS-T-19, ledger row R72); then D1 and
       D2 together (they share the class names), then D4, then D5. D3 waits for the
       operator's decision.
@@ -1549,14 +1549,14 @@
    4. =ah:weekly_loss_account_weeks:14d= rose by about 10; one account's counter stood at 9.03.
 
 *** Deliverables
-    - [X] D1. Rules A and B (LOSS-AREQ1, the outcome table): the limit check first, then a last
+    - [X] D1. Rules A and B (LOSS-REQ1, the outcome table): the limit check first, then a last
       reading with at most 5% unspent at any age, then the six-hour rule.
-    - [X] D2. One window stands at a time (LOSS-AREQ1, LD-15; issue 728): a return to the first
+    - [X] D2. One window stands at a time (LOSS-REQ1, LD-15; issue 728): a return to the first
       reset cancels the readings in between; an early end is counted after six hours, and a
       reset displaced sooner than that is no window. What was read before an end was certain
       decides it, so a reported window never changes (LOSS-T-34, LOSS-T-35). A window that
       another reset cut short is never a =loss= (LD-16, LOSS-T-39).
-    - [X] D3. One outcome per window in a process (LOSS-AREQ7): =LossLedger= keeps the windows
+    - [X] D3. One outcome per window in a process (LOSS-REQ7): =LossLedger= keeps the windows
       it has seen, by account, window kind and reset, not the per-series maximum.
     - [X] D4. Rule C: the unspent gauge is NaN once its reading's window has passed; weekly
       windows nobody read are counted; the weekly and 5-hour histories of every served
@@ -1647,7 +1647,7 @@
       vacuity_guard: the next window is asserted to have begun before the week was over.
     - test_name: test_a_claimed_window_is_reported_without_the_six_hour_wait
       file: crates/ah-credentials/tests/unspent_limits_loss.rs
-      description: LOSS-T-5 and LOSS-AREQ1. A claim ends the window at once: =spent=, claimed, reported a minute later, its share of 0.50 counted as =claimed= and none as =expired=. The 5-hour window after a claim is a =loss= of 0.70 at its own reset.
+      description: LOSS-T-5 and LOSS-REQ1. A claim ends the window at once: =spent=, claimed, reported a minute later, its share of 0.50 counted as =claimed= and none as =expired=. The 5-hour window after a claim is a =loss= of 0.70 at its own reset.
       status: passing 2026-12-25 (nextest, ah-credentials: 32 tests run, 32 passed; the claim that waits and LOSS-MUT-43 red)
       allowed_mocks: none (the real detector over synthetic histories in the hub's shape; =FixedClock=)
       falsifying_mutation: a claim waits for six hours like an early provider reset: red at the number of windows. LOSS-MUT-43 (a claimed end is treated as another reset's): red at the outcome.
@@ -1738,7 +1738,7 @@
       vacuity_guard: the window is counted once the registry can be read; that the window is a loss without a record is asserted in test_a_disabled_accounts_window_is_unreachable_and_counted_once.
     - test_name: test_a_restart_in_the_six_hour_wait_counts_the_window_once
       file: crates/llm-api-proxy/tests/loss_metrics_export.rs
-      description: LOSS-AREQ7. An early provider reset, and the proxy restarted before and after its end became certain: over the two processes, each refreshed after that moment, the window is counted exactly once, also when the account returns to the old reset after that moment and the proxy restarts again before that reset passes.
+      description: LOSS-REQ7. An early provider reset, and the proxy restarted before and after its end became certain: over the two processes, each refreshed after that moment, the window is counted exactly once, also when the account returns to the old reset after that moment and the proxy restarts again before that reset passes.
       status: passing 2026-12-25 (nextest, llm-api-proxy: 107 tests run, 107 passed; the filter by the end and LOSS-MUT-32 red)
       allowed_mocks: =ScriptedHub= (the test file's header): a real hub cannot be made to hold weeks of history on cue
       falsifying_mutation: the filter compares the end instead of the moment it became certain: red at the second process. LOSS-MUT-32 (a late return counts): red after the old reset.
@@ -1766,7 +1766,7 @@
       vacuity_guard: the same read is taken once the hung scrape is gone.
     - test_name: test_a_thinned_history_counts_no_window_of_the_process_before
       file: crates/llm-api-proxy/tests/loss_metrics_export.rs
-      description: LOSS-T-38 (LOSS-AREQ7). One process counts an early end; the next starts after it was certain; the hub then drops the first reading of the new reset, which dates the certainty after that start. The second process counts nothing.
+      description: LOSS-T-38 (LOSS-REQ7). One process counts an early end; the next starts after it was certain; the hub then drops the first reading of the new reset, which dates the certainty after that start. The second process counts nothing.
       status: passing 2026-12-25 (nextest, llm-api-proxy: 107 tests run, 107 passed; LOSS-MUT-37 red)
       allowed_mocks: =ScriptedHub= (the test file's header): a real hub cannot be made to thin its history on cue
       falsifying_mutation: LOSS-MUT-37: red after the reading is dropped.
@@ -1780,14 +1780,14 @@
       vacuity_guard: the totals before the second kind are asserted.
     - test_name: test_an_account_without_history_is_not_a_failed_read
       file: crates/llm-api-proxy/tests/loss_metrics_export.rs
-      description: LOSS-AREQ7. The real hub answers =404= for an account it never saw: an =ok= read. A refused read, and a =404= of a server without the route, are =failed=.
+      description: LOSS-REQ7. The real hub answers =404= for an account it never saw: an =ok= read. A refused read, and a =404= of a server without the route, are =failed=.
       status: passing 2026-12-25 (nextest, llm-api-proxy: 107 tests run, 107 passed; its mutation red)
       allowed_mocks: a bare listener for the server without the route, because the real hub has it
       falsifying_mutation: every =404= taken for an empty history: red at the last count.
       vacuity_guard: the hub is asserted to answer =404= for that account.
     - test_name: the_last_weekly_window_of_a_disabled_account_is_unreachable
       file: crates/ah-cli/src/credentials/status.rs
-      description: LOSS-AREQ1 (rule D), the LAST WEEK cell: =unreachable (disabled)= for a record that began before the end.
+      description: LOSS-REQ1 (rule D), the LAST WEEK cell: =unreachable (disabled)= for a record that began before the end.
       status: passing 2026-12-25 (nextest, ah-cli: 36 tests run, 36 passed; its mutation red)
       allowed_mocks: the history fetch is a closure, the cell's own parameter
       falsifying_mutation: the cell judges without the records: red at =unreachable=.

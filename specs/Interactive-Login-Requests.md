@@ -493,7 +493,7 @@ surface **transports** are kept; their ownership/lifetime moves to the request.
   login-surface engine is pinned to a real system Chromium, so this is always a
   cross-store carry, never an in-place read.
 
-## Approval requests and session capabilities (APR-AREQ1–APR-AREQ5)
+## Approval requests and session capabilities (APR-REQ1–APR-REQ5)
 
 Stated by the operator on 2026-11-12. The motivating case: an agent that
 acquires compute for an organization searches markets, writes to sellers and
@@ -505,11 +505,11 @@ request above and the Fleet Balance purchase request
 (`specs/Fleet-Balance/Inference-Remedies.md` § The purchase request) are two
 cases of it.
 
-### APR-AREQ1: An irreversible outward step needs a capability or a person's approval `[status:approved]`
+### APR-REQ1: An irreversible outward step needs a capability or a person's approval `[status:approved]`
 
 Before an agent takes a step whose effect outside Agent Harbor cannot be
 undone, Agent Harbor resolves the step's capability under the workspace policy
-and the session's grants (APR-AREQ4, APR-AREQ7 to APR-AREQ9). If the policy
+and the session's grants (APR-REQ4, APR-REQ7 to APR-REQ9). If the policy
 denies the step, it is refused. If neither the policy nor a grant lets the
 session take it alone, the agent raises an **approval request** and waits for
 the decision. Such steps include solving a site's captcha through a solver
@@ -523,7 +523,7 @@ and when it expires. The person approves, edits and approves (where the step is
 text), or rejects with a reason. Every decision is audited, and the agent
 resumes with it.
 
-### APR-AREQ2: One request substrate for logins, purchases and approvals `[status:approved]`
+### APR-REQ2: One request substrate for logins, purchases and approvals `[status:approved]`
 
 An approval request is a kind of the durable inbox request this document
 defines for logins: the same lifecycle (`Pending → Completed | Expired |
@@ -535,7 +535,7 @@ for an offer or a payment, `legal.approve` for a contract). Only a person
 holding that grant may approve it, and no agent approves a request it or
 another agent raised.
 
-### APR-AREQ3: Without the capability, the person performs the step on a prepared surface `[status:approved]`
+### APR-REQ3: Without the capability, the person performs the step on a prepared surface `[status:approved]`
 
 When the session does not hold the capability for paying, entering identity or
 address details, accepting a transfer token in a provider's console, or
@@ -545,17 +545,17 @@ prepared, does not type into payment, identity or address fields, and does not
 record the surface. Completion is the person's confirmation or a confirmation
 Agent Harbor can verify.
 
-### APR-AREQ4: The operator grants a session capabilities, within limits, at two layers `[status:approved]`
+### APR-REQ4: The operator grants a session capabilities, within limits, at two layers `[status:approved]`
 
 Agent Harbor defines a list of capabilities that may be granted to a session,
-each covering one kind of step of APR-AREQ1 (for example: solve captchas,
+each covering one kind of step of APR-REQ1 (for example: solve captchas,
 message approved counterparties, message new counterparties, accept offers,
 accept transfer tokens, make payments). A grant carries its limits: amount
 caps per step and per period, counterparties or payees, sites, message
 templates, and an expiry. Nothing is granted to a session by default, and the
-default policy preset (APR-AREQ8) leaves every step of APR-AREQ1 waiting for a
+default policy preset (APR-REQ8) leaves every step of APR-REQ1 waiting for a
 person. Two layers decide what a session holds: a workspace policy sets the
-effect of each capability (APR-AREQ7), the ceiling and the defaults for its
+effect of each capability (APR-REQ7), the ceiling and the defaults for its
 sessions, and each session can be narrowed, or raised up to the ceiling,
 when it is launched or later, usually by naming a capability profile the
 operator defined (for example a procurement profile). A grant limited to
@@ -563,7 +563,7 @@ message templates covers only messages Agent Harbor renders itself from an
 approved template and the field values the agent supplies; text the agent
 writes, even if it names a template, is not covered. Organization policy can
 cap what may be granted, or made unattended, at all
-([Organizational-Context](Organizational-Context.md), APR-AREQ9).
+([Organizational-Context](Organizational-Context.md), APR-REQ9).
 Grants are listed where the person can revoke them, and each use is audited.
 
 A step a grant or the policy settles is announced in the inbox and waits a
@@ -572,20 +572,20 @@ configurable per capability. A window of `0` is a valid setting: the step
 happens at once and is not announced in the inbox (it is still audited). It is
 never the default for a capability that changes or sends something outside
 Agent Harbor; it is the default for a capability of class `read` or `local`
-(APR-AREQ9). _(For connector capabilities an organization may turn
+(APR-REQ9). _(For connector capabilities an organization may turn
 windows off with `connectors.cancel_windows = "off"`:
 [Department-SaaS-Connectors.md → Configuration knobs](Department-SaaS-Connectors.md#configuration-knobs);
 approved 2026-12-01 by ZK (drop-in package).)_
 
 ✓ _Approved 2026-11-28 by operator (relayed by fm-mgr) (2026-11-16,
-Department SaaS Connectors decisions P and O; revised 2026-11-24 to APR-AREQ7
-to APR-AREQ9):_ the list of
+Department SaaS Connectors decisions P and O; revised 2026-11-24 to APR-REQ7
+to APR-REQ9):_ the list of
 capabilities also holds the connector capabilities of
 [Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls)
 (`ledger.read`, `cms.draft.create`, `contracts.send`, …), each with a bundle
 (the category a person needs) and a class. A session can be granted a connector
 capability of any class, within the organization cap and the workspace ceiling
-(APR-AREQ9 item 4). When such a grant covers a held connector call, the call is
+(APR-REQ9 item 4). When such a grant covers a held connector call, the call is
 settled by the grant: it is announced, waits the cancel window and is audited
 as a use of the grant. Granting a capability, and approving a request whose
 step needs one, requires a person who holds the capability
@@ -597,7 +597,7 @@ fm-mgr, and on 2026-11-28 to cover writes as well) covers the members the set
 had when it was granted, which the grant records
 ([Capability sets](Department-SaaS-Connectors.md#capability-sets-families-connectors-and-tools)).
 
-### APR-AREQ5: Payments use a vault payment method the agent never sees `[status:approved]`
+### APR-REQ5: Payments use a vault payment method the agent never sees `[status:approved]`
 
 A session granted the payment capability pays with a payment method stored in
 the Agent Harbor vault (preferably a virtual card with its own limits, or a
@@ -607,7 +607,7 @@ identity documents never enter the agent's context, transcripts or recordings.
 The grant's caps and payee list apply to every payment, and each payment is
 audited.
 
-### APR-AREQ6: Only the person can decide a request or drive its surface, even on the agent's own host `[status:approved]`
+### APR-REQ6: Only the person can decide a request or drive its surface, even on the agent's own host `[status:approved]`
 
 Decided by the operator on 2026-11-14, after the AQ4 review found that a process
 running as the same user on the daemon's host can reach an approval surface
@@ -622,17 +622,17 @@ another local process could open. On a hosted deployment, where no OS of
 the person's is at hand, the confirmation is a WebAuthn passkey assertion with
 user verification (Touch ID, Face ID, Windows Hello or the authenticator's PIN),
 bound to the request (operator, 2026-11-17). Until a deployment meets this
-requirement, the payment capability (APR-AREQ5) cannot be granted there.
+requirement, the payment capability (APR-REQ5) cannot be granted there.
 
-_Superseded in part 2026-12-13 by APR-AREQ17 (operator decision):_ on a local
-server, a decision an approved local front-end app (APR-AREQ16) sends with its
+_Superseded in part 2026-12-13 by APR-REQ17 (operator decision):_ on a local
+server, a decision an approved local front-end app (APR-REQ16) sends with its
 app credential takes effect without an operating-system confirmation per
 decision. The rest stands: opening a request's surface and its remote view,
 and deciding from any caller that is not an approved app, still need the
 person credential confirmed by the operating system.
 
 **Replacing a lost passkey** (☐ planned, hosted deployments). This is not part
-of APR-AREQ6 and doesn't change it. A person with
+of APR-REQ6 and doesn't change it. A person with
 several passkeys removes a lost one by confirming with another. A person who has
 lost the last one has two ways back, and both end with that person registering a new
 first passkey from their signed-in browser session:
@@ -653,20 +653,20 @@ code, lockout and reset is audited. The person is notified at once by email and 
 signed-in session, and no reset is made without that notice.
 _Design choice, 2026-12-27._
 
-### APR-AREQ7: Every capability has an effect, set by the workspace admin `[status:approved]`
+### APR-REQ7: Every capability has an effect, set by the workspace admin `[status:approved]`
 
 Decided by the operator on 2026-11-24, after the operator's directive of
 2026-11-23: "We need to model everything as granular privileges/capabilities
 and the user operator (the workspace admin) can configure the system in any
 possible way, from everything requiring approval, to everything running fully
-unattended. This applies to any SaaS connector, not just QuickBooks." APR-AREQ7
-to APR-AREQ11 add a **policy layer** to the grants of APR-AREQ4; APR-AREQ1 and
-APR-AREQ4 were amended with them the same day.
+unattended. This applies to any SaaS connector, not just QuickBooks." APR-REQ7
+to APR-REQ11 add a **policy layer** to the grants of APR-REQ4; APR-REQ1 and
+APR-REQ4 were amended with them the same day.
 
 **Capabilities.** Every step an agent or a trigger can ask Agent Harbor to take
 outside it, whether it runs alone or waits for a person, has exactly one
 capability from one closed registry that Agent Harbor owns. The registry holds
-the step capabilities of APR-AREQ4 and the connector capabilities of
+the step capabilities of APR-REQ4 and the connector capabilities of
 [Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls),
 which that document lists or derives from the manifests of the connectors the
 server serves, with their tools and trigger operations. _(Amended 2026-11-28
@@ -676,7 +676,7 @@ capabilities form the family `step`), a **class**, a built-in bundle (one of
 `publication.approve`, `spend.approve` and `legal.approve`, as in
 [Organizational-Context.md → Capabilities and grant bundles](Organizational-Context.md#capabilities-and-grant-bundles)),
 an optional capability it refines, a default cancel window, and the limit
-fields that can apply to it (APR-AREQ9).
+fields that can apply to it (APR-REQ9).
 
 The classes, from least to most consequential:
 
@@ -690,20 +690,20 @@ The classes, from least to most consequential:
 | `spend`   | commits money (an offer, a transfer, a payment)                                |
 | `binding` | binds the organization to a third party (a signature)                          |
 
-The step capabilities of APR-AREQ4 have these classes: `solve_captcha`,
+The step capabilities of APR-REQ4 have these classes: `solve_captcha`,
 `message_approved` and `message_new` are `outward`; `accept_offer`,
 `accept_transfer_token` and `pay` are `spend`; `sign` is `binding`.
 
 A message step is `message_approved` when its counterparty is approved, and
 `message_new` otherwise. As
-[Communication-Channels.md EML-AREQ2](Communication-Channels.md) puts it, the
+[Communication-Channels.md EML-REQ2](Communication-Channels.md) puts it, the
 first message to a counterparty the person has not approved waits on an
 approval request; so a counterparty is approved when a person approved it:
 (i) a person approved a message to that address (the thread it started is
 bound), or (ii) the address is on the `counterparties` limit of a grant or of a
 policy entry, which a person set. A message the policy or a grant settled on
 its own does not make its address approved; only a person does (manager,
-2026-11-24, settled from EML-AREQ2).
+2026-11-24, settled from EML-REQ2).
 
 **Operations.** The policy resolves an **operation**: the capability of the
 step plus the attributes Agent Harbor knows about it. Today the only attribute
@@ -712,14 +712,14 @@ capability can cover tools in different tiers (one connector's reads run in the
 session, another connector's reads of the same kind only through the executor),
 so the tier must take part in the resolution. Department-SaaS-Connectors.md
 defines the tier values and the tier of each connector operation. A step
-capability of APR-AREQ4 has no attributes.
+capability of APR-REQ4 has no attributes.
 
 **Effects.** The workspace policy gives each operation one of three effects:
 
 - `unattended`: the step is taken without a person, within the entry's limits
-  (APR-AREQ9);
-- `approval`: the step waits for a person, as APR-AREQ1 describes, unless a
-  session grant covers it (APR-AREQ4);
+  (APR-REQ9);
+- `approval`: the step waits for a person, as APR-REQ1 describes, unless a
+  session grant covers it (APR-REQ4);
 - `denied`: the step is refused. No request is raised, and no grant or person
   can let it through. Only a change of the policy can.
 
@@ -750,7 +750,7 @@ because one capability can be in several of them.
 
 An entry's value is one effect for both contexts, or the effect for each
 context. It may also carry `limits` (the limits of a grant:
-`CapabilityLimits`, amounts in minor units of a named currency, as APR-AREQ4
+`CapabilityLimits`, amounts in minor units of a named currency, as APR-REQ4
 grants have) and a `cancelWindowSeconds`. An entry keyed by a capability set
 may also carry `exclude` and `admitted`. _(This sentence, and the capability
 sets in the key table's first row, amended 2026-11-28 by the capability
@@ -767,7 +767,7 @@ effect is the first of:
    entry ranks with the `family:`, `class:` and `bundle:` entries, not above
    or below them);
 3. the `*` entry, if it sets X;
-4. the effect the preset (APR-AREQ8) gives O in X, found by rules 1 to 3 over
+4. the effect the preset (APR-REQ8) gives O in X, found by rules 1 to 3 over
    the preset's own entries;
 5. `approval`.
 
@@ -782,16 +782,16 @@ and the effect of the same operation (same tier) under P, so a refinement can
 only make a step stricter.
 
 **Reserved decisions.** Some decisions are not capabilities, and no policy makes
-them unattended: deciding a request (APR-AREQ6), changing a policy or granting a
-capability (APR-AREQ10), and the site-pack trust gates of
-[Extensions.md SITE-AREQ2 and SITE-AREQ3](Extensions.md) (running a pack version
+them unattended: deciding a request (APR-REQ6), changing a policy or granting a
+capability (APR-REQ10), and the site-pack trust gates of
+[Extensions.md SITE-REQ2 and SITE-REQ3](Extensions.md) (running a pack version
 that is not signed, promoting it, publishing it).
 
-### APR-AREQ8: Presets span the range, and the default keeps today's behaviour `[status:approved]`
+### APR-REQ8: Presets span the range, and the default keeps today's behaviour `[status:approved]`
 
 A workspace policy names one **preset** and adds entries to it. Agent Harbor
 owns the presets. Each is a fixed set of entries, resolved by the precedence of
-APR-AREQ7 below the admin's own entries, and applies to both contexts:
+APR-REQ7 below the admin's own entries, and applies to both contexts:
 
 | Preset                | Entries                                                          | In words                                                                                                                                                              |
 | --------------------- | ---------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -803,12 +803,12 @@ APR-AREQ7 below the admin's own entries, and applies to both contexts:
 | `unattended-all`      | `*` = `unattended`                                               | Fully unattended: every step runs without a person, including messages, offers, payments and signatures; each change outside is announced and waits its cancel window |
 
 Each preset leaves unattended everything the one before it does. The
-organization cap (APR-AREQ9) bounds every preset, and an admin can make any
+organization cap (APR-REQ9) bounds every preset, and an admin can make any
 capability stricter or looser than its preset with an entry.
 
 `standard` reproduces what Agent Harbor does today. Its entries are
 `tier:read_only` = `unattended` and `tier:write_gated` = `approval`, and
-everything else falls to `approval`: every step capability of APR-AREQ4 waits
+everything else falls to `approval`: every step capability of APR-REQ4 waits
 for a person unless a session grant covers it, a connector tool in the read
 tier runs alone, and a write-gated connector tool (including the reads of a
 connector whose reads are write-gated) is held. Which operations are in which
@@ -820,13 +820,13 @@ new workspace, and every existing one, starts with `standard` and no entries,
 so the policy layer changes nothing that runs until an admin changes a
 policy.
 
-### APR-AREQ9: How the policy composes with the other layers, and what it records `[status:approved]`
+### APR-REQ9: How the policy composes with the other layers, and what it records `[status:approved]`
 
 **Order.** For every step, Agent Harbor resolves, in this order:
 
 1. **Refusals no policy changes.** A connector tool that is forbidden or not
    classified is refused (Department-SaaS-Connectors.md), with no lookup.
-2. **The organization cap.** The organization policy of APR-AREQ4, and the cap
+2. **The organization cap.** The organization policy of APR-REQ4, and the cap
    that the trusted layers of the workspace's org configuration (tenant, team,
    user) set in `[org.capability_policy.cap]`, give per key the loosest
    effect a workspace may set, and optionally bounds on `limits` and a minimum cancel window. A cap takes the same keys,
@@ -834,19 +834,19 @@ policy.
    operation no cap entry matches is not capped. When both caps match, the stricter applies. This is how an
    organization keeps a hard rule, such as "every signature needs a person"
    (`sign` = `approval`), for all its workspaces.
-3. **The workspace effect** (APR-AREQ7), made no looser than the cap.
-4. **Session grants** (APR-AREQ4), in the `session` context only. The
+3. **The workspace effect** (APR-REQ7), made no looser than the cap.
+4. **Session grants** (APR-REQ4), in the `session` context only. The
    workspace ceiling keeps its meaning, what one session may be granted beyond
    the workspace effect, and the workspace defaults and profiles keep theirs:
    - under `approval`, a grant in force that covers the step settles it, as
      today;
-   - under `unattended`, a `deny` spec of the session (APR-AREQ4's narrowing)
+   - under `unattended`, a `deny` spec of the session (APR-REQ4's narrowing)
      makes the step `approval` for that session, so a session can be launched
      stricter than its workspace;
    - under `denied`, no grant raises the step.
      The organization cap and the workspace ceiling, not a capability's class,
      limit what may be granted; this replaces the class restriction of the
-     2026-11-16 paragraph in APR-AREQ4.
+     2026-11-16 paragraph in APR-REQ4.
 5. **Limits.** An `unattended` entry with `limits` covers a step only within
    them: the caps per step and per period, the counterparties or payees, the
    sites and the templates, exactly as a grant's limits cover a step. A period
@@ -887,11 +887,11 @@ policy.
 8. **The cancel window** (below).
 
 **Requirements the policy does not lift.** An `unattended` payment still pays
-only with a vault payment method the agent never sees (APR-AREQ5), and only
-where APR-AREQ6 is met. A step the agent cannot take itself is still performed
-on a prepared surface (APR-AREQ3), by Agent Harbor when the step is settled. A
+only with a vault payment method the agent never sees (APR-REQ5), and only
+where APR-REQ6 is met. A step the agent cannot take itself is still performed
+on a prepared surface (APR-REQ3), by Agent Harbor when the step is settled. A
 message under a template limit is still covered only when Agent Harbor renders
-it (APR-AREQ4).
+it (APR-REQ4).
 
 **Cancel windows.** A step the policy settles waits the entry's
 `cancelWindowSeconds`, or, when the entry names none, the capability's default,
@@ -921,19 +921,19 @@ Department-SaaS-Connectors.md says where (the gateway's call log, which the
 server collects), so a read needs no extra call to the server. No credential or payment detail is
 in any of these records.
 
-### APR-AREQ10: Only a person changes the policy, every change is audited, and held steps follow the policy in force `[status:approved]`
+### APR-REQ10: Only a person changes the policy, every change is audited, and held steps follow the policy in force `[status:approved]`
 
 **Who.** A workspace policy is changed by a person who holds `org.change` in
 that workspace's merged org configuration (in a solo workspace, the local
-owner), presenting the person credential of APR-AREQ6. The organization policy
+owner), presenting the person credential of APR-REQ6. The organization policy
 needs `org.change` at the organization's own level. An agent's credential
 changes neither, and neither does a file the agent can write: a workspace or
 repository configuration file may only make an effect stricter, and a looser
 value there is ignored with a warning. A change that makes a capability of
 class `spend` or `binding` `unattended`, by any key, also needs the person's
-confirmation of APR-AREQ6 (the operating system's prompt locally, a passkey
+confirmation of APR-REQ6 (the operating system's prompt locally, a passkey
 with user verification on a hosted deployment), as making `pay` a workspace
-default does today, and is refused where APR-AREQ6 is not met.
+default does today, and is refused where APR-REQ6 is not met.
 
 **Audit trail.** Each change appends a `policy_changed` entry to the policy
 record's audit trail with: the person, the credential presented, the revision
@@ -946,7 +946,7 @@ waiting for a person is not settled by a later loosening; a person decides it.
 After a loosening, the WebUI offers the admin "settle the N pending requests
 the new policy would settle". Each is recorded as that admin's own approval
 (`decision.kind` `person`), and needs everything approving it one by one needs:
-the capability, the spend envelope and the person credential of APR-AREQ6.
+the capability, the spend envelope and the person credential of APR-REQ6.
 A tightening applies to every step not yet run: when a settled step's cancel
 window ends, and before the step is handed to whatever runs it, Agent Harbor
 selects the step's capability and resolves the effect again. If it is no longer
@@ -955,7 +955,7 @@ selects the step's capability and resolves the effect again. If it is no longer
 pending request whose capability becomes `denied` is rejected the same way.
 Nothing is sent in either case.
 
-### APR-AREQ11: One policy record per workspace, readable by the gateway, changed field by field `[status:approved]`
+### APR-REQ11: One policy record per workspace, readable by the gateway, changed field by field `[status:approved]`
 
 **Per workspace.** The workspace policy is kept per workspace: the workspace a
 session runs in, the same one a connector proposal of that session is held in
@@ -987,8 +987,8 @@ revision it was based on; a write based on an older revision is refused with
 
 **Surfaces.**
 
-- REST, additive under [REST-Service/API.md](REST-Service/API.md) HCC-AREQ3,
-  with the server capability `capability-policy.effects` (HCC-AREQ2):
+- REST, additive under [REST-Service/API.md](REST-Service/API.md) HCC-REQ3,
+  with the server capability `capability-policy.effects` (HCC-REQ2):
   - `GET /api/v1/capability-policy` gains `?workspace=<id>`, and per scope
     `preset`, `effects` and `revision` (`cap` for the organization scope);
   - `PUT /api/v1/capability-policy/{scope}` keeps every field the body leaves
@@ -1005,14 +1005,14 @@ revision it was based on; a write based on an older revision is refused with
     effective policy, to the session's own agent credential or a person;
   - `POST /api/v1/capability-policy/{scope}/preview` takes a merge patch and
     changes nothing: it answers the effects the change would alter, computed by
-    the server's own resolution, and whether saving it needs the APR-AREQ6
+    the server's own resolution, and whether saving it needs the APR-REQ6
     confirmation; the WebUI's review step before a save shows this;
   - `GET /api/v1/capability-policy/{scope}/pending-settlements` lists the
     pending requests the policy in force would settle, and `POST` settles only
     those the caller selects, each taking exactly what approving that request by
-    hand takes (the capability, the spend envelope and the APR-AREQ6
+    hand takes (the capability, the spend envelope and the APR-REQ6
     confirmation for that request) and recorded as the caller's own approval
-    (APR-AREQ10's "settle the N pending requests");
+    (APR-REQ10's "settle the N pending requests");
   - the preview and the pending settlements need the person credential and
     refuse an agent credential (manager, 2026-11-24);
   - a step refused by `denied` is `403` with problem type `capability-denied`,
@@ -1026,17 +1026,17 @@ revision it was based on; a write based on an older revision is refused with
 - WebUI, **Settings → Capability policy**: the preset picker; a table by family
   with one row per capability (one per tier where its tiers' effects differ)
   and `Session` and `Trigger` columns showing the effective effect and its
-  source, with the workspace `defaults` of APR-AREQ4 shown in the same table;
+  source, with the workspace `defaults` of APR-REQ4 shown in the same table;
   changing the policy, which is done here and not from the CLI; editing an entry, its limits and its cancel
   window; a review step that lists every capability whose effect would change
-  before the save; the APR-AREQ6 confirmation when a `spend` or `binding`
+  before the save; the APR-REQ6 confirmation when a `spend` or `binding`
   capability would become `unattended`; and the audit trail. Request and
   proposal cards show "Settled by policy" with the revision and key, or
   "Settled by grant", the countdown of the cancel window and a Cancel action
   during it. Department-SaaS-Connectors.md adds the connector-specific columns
   and badges.
 
-### Retired APR-AREQ12 to APR-AREQ15
+### Retired APR-REQ12 to APR-REQ15
 
 A retired requirement keeps its heading, the title it had and the reason it
 was retired, so its ID stays greppable; the ID is never reused.
@@ -1045,14 +1045,14 @@ was retired, so its ID stays greppable; the ID is never reused.
 > answer to question 3 of the local app connections plan): "REMOVE the
 > decision-key code now (enrol/revoke/decide, the challenge routes, the Linux
 > broker's decision service and its NixOS option, the macOS Secure Enclave
-> store, their owner-only key files), with APR-AREQ12–15 turned into 'Was …'
+> store, their owner-only key files), with APR-REQ12–15 turned into 'Was …'
 > stubs."
 
-Approval decisions from a local front-end app go through APR-AREQ16 and
-APR-AREQ17: the person approves the app's connection once, and its decisions
+Approval decisions from a local front-end app go through APR-REQ16 and
+APR-REQ17: the person approves the app's connection once, and its decisions
 then take effect directly. Approval decisions use no decision key, decision
-challenge or decision helper. APR-AREQ6's per-decision confirmation stays for
-every caller that is not an approved app (APR-AREQ17). The decision-key code
+challenge or decision helper. APR-REQ6's per-decision confirmation stays for
+every caller that is not an approved app (APR-REQ17). The decision-key code
 is to be removed, with the key files it keeps: the `ah approvals front-ends`
 and `ah approvals decide` commands, the server's decision-challenge routes
 and front-end records, the key-custody broker's decision service with its
@@ -1061,33 +1061,33 @@ store.
 A hosted or browser front-end is governed by
 [Third-Party Web Integration](../platform/specs/Third-Party-Web-Integration.md).
 
-#### APR-AREQ12: Retired 2026-12-15 `[status:deprecated]`
+#### APR-REQ12: Retired 2026-12-15 `[status:deprecated]`
 
 Was "An operator-trusted front-end decides approval requests itself", with a
 decision key in its platform's key store that signed a server challenge only
 after the operating system confirmed the person. Superseded 2026-12-13 by
-APR-AREQ16 and APR-AREQ17 and retired 2026-12-15, when the operator had the
+APR-REQ16 and APR-REQ17 and retired 2026-12-15, when the operator had the
 decision-key code removed (Note 1455).
 
-#### APR-AREQ13: Retired 2026-12-15 `[status:deprecated]`
+#### APR-REQ13: Retired 2026-12-15 `[status:deprecated]`
 
 Was "The person's user reaches the TPM through the `tss` group, with no
-privileged helper", for APR-AREQ12's Linux decision key. Retired with
-APR-AREQ12: with no decision key, a host needs no TPM access for approvals.
+privileged helper", for APR-REQ12's Linux decision key. Retired with
+APR-REQ12: with no decision key, a host needs no TPM access for approvals.
 
-#### APR-AREQ14: Retired 2026-12-15 `[status:deprecated]`
+#### APR-REQ14: Retired 2026-12-15 `[status:deprecated]`
 
 Was "The Linux decision helper lives inside `ah-key-custody`'s broker",
 including its owner-only key files (audit SEC-761). Retired with APR-AREQ12:
 the broker holds no decision keys.
 
-#### APR-AREQ15: Retired 2026-12-15 `[status:deprecated]`
+#### APR-REQ15: Retired 2026-12-15 `[status:deprecated]`
 
 Was "Agent Harbor's NixOS module installs the polkit action and the helper,
-enabled per host". Retired with APR-AREQ12: the module has no decision-helper
+enabled per host". Retired with APR-REQ12: the module has no decision-helper
 option and installs no polkit action for approvals.
 
-### APR-AREQ16: A local front-end app connects only once the person approves it `[status:approved]`
+### APR-REQ16: A local front-end app connects only once the person approves it `[status:approved]`
 
 > OPERATOR DIRECTION (2026-12-13, relayed by the manager in Note 1450): "In
 > the local mode, agent harbor should have a configurable knob controlling
@@ -1104,7 +1104,7 @@ option and installs no polkit action for approvals.
 > request approval."
 >
 > OPERATOR DIRECTION (2026-12-16 evening, Note 1511): the operator approved
-> APR-AREQ16 to APR-AREQ21 as revised ("Approve"), the paragraphs labelled
+> APR-REQ16 to APR-REQ21 as revised ("Approve"), the paragraphs labelled
 > Provisional (SEC-864) included. Asked whether app approval should stay off
 > by default on each platform until the safeguards are built and tested
 > there, the operator chose "On by default now".
@@ -1138,20 +1138,20 @@ credentials they already hold. Only a third-party local app that presents no
 credential is asked to connect this way.
 
 **Provisional (SEC-864): the guards ship with the feature.** APR-AREQ16 and
-APR-AREQ17 hold only together with APR-AREQ20 (no agent connects as an
-approved app) and APR-AREQ21 (no self-approval). The setting stays on by
-default, as the operator decided on 2026-12-16. Where APR-AREQ20's check is
-unavailable, approving apps is unavailable on that platform (APR-AREQ20).
+APR-REQ17 hold only together with APR-REQ20 (no agent connects as an
+approved app) and APR-REQ21 (no self-approval). The setting stays on by
+default, as the operator decided on 2026-12-16. Where APR-REQ20's check is
+unavailable, approving apps is unavailable on that platform (APR-REQ20).
 
 **Approved (SEC-864, operator, 2026-12-17): the same release.** Both guards are implemented and
 tested in the same release that turns app approval on, and no build offers
 app approval without them (audit-mgr's standing condition, Note 1516).
-macOS has no APR-AREQ20 check yet, so there the setting cannot be turned on
-until that check exists (APR-AREQ20).
+macOS has no APR-REQ20 check yet, so there the setting cannot be turned on
+until that check exists (APR-REQ20).
 
 **Approving a connection needs the person's confirmation.** Approving an
 app's connection always asks for the person's per-decision operating-system
-confirmation (APR-AREQ6), from the Agent Harbor app, the WebUI or the
+confirmation (APR-REQ6), from the Agent Harbor app, the WebUI or the
 notification.
 
 **Approved (SEC-864, operator, 2026-12-17): the UI credential and rejections.** Holding Agent
@@ -1171,14 +1171,14 @@ once.
 > or notification."
 
 **Provisional (SEC-864): what names the app.** The request names the app by
-the identity the server verified (APR-AREQ18). The name the app declares is
+the identity the server verified (APR-REQ18). The name the app declares is
 shown only marked as the app's own claim.
 
 **Approved (SEC-864, operator, 2026-12-17): own clients by credential.** An Agent Harbor client is
 exempt because it presents a credential Agent Harbor issued to it: the UI
 credential the daemon gives its own desktop app and WebUI, access to the
 daemon's control socket for the `ah` CLI and the TUI, or the credentials
-Agent Harbor gives an agent session for `ah` inside it (APR-AREQ20). It is
+Agent Harbor gives an agent session for `ah` inside it (APR-REQ20). It is
 never exempt because of a name it declares. A caller that presents no such credential is
 a third-party app, whatever it calls itself.
 
@@ -1189,7 +1189,7 @@ connected, and has a Revoke action. A revocation takes effect on the app's
 next call.
 
 **Provisional (SEC-864): with the setting off.** No local app is approved,
-and APR-AREQ6 applies in full to every decision: the person credential and
+and APR-REQ6 applies in full to every decision: the person credential and
 the per-decision operating-system confirmation. A local app that holds
 neither cannot decide a request.
 
@@ -1215,7 +1215,7 @@ without the confirmation fails this check. A rejection takes effect without
 the confirmation, its record names who rejected it, and the app's next
 connection registers a new request.
 
-### APR-AREQ17: An approved local front-end app's approval decisions take effect directly `[status:approved]`
+### APR-REQ17: An approved local front-end app's approval decisions take effect directly `[status:approved]`
 
 > OPERATOR DIRECTION (2026-12-13, relayed by the manager in Note 1450), asked
 > "Once [a local front-end app] is an approved app, how should individual
@@ -1225,36 +1225,36 @@ connection registers a new request.
 > replace the app's name in the operator's words.)
 
 **Outcome.** On a local server, an approval-request decision that an approved
-app (APR-AREQ16) sends with its app credential takes effect directly. No
+app (APR-REQ16) sends with its app credential takes effect directly. No
 operating-system confirmation and no decision key is asked for. The
 request's record names the app beside the person who approved it. A decision
 from an app that is not approved, or whose approval was revoked, is refused.
-An app's credential, like APR-AREQ6's person credential, is kept where an
-agent's sandbox cannot read it. This supersedes APR-AREQ12 for local
-front-end apps and APR-AREQ6's per-decision confirmation for them.
+An app's credential, like APR-REQ6's person credential, is kept where an
+agent's sandbox cannot read it. This supersedes APR-REQ12 for local
+front-end apps and APR-REQ6's per-decision confirmation for them.
 
 **Provisional (SEC-864): only for an approved app.** This holds only while
-APR-AREQ16's setting is on, and only for a decision sent with an approved
-app's credential. Every other decision needs APR-AREQ6 in full, the person
+APR-REQ16's setting is on, and only for a decision sent with an approved
+app's credential. Every other decision needs APR-REQ6 in full, the person
 credential and the per-decision operating-system confirmation: any decision
 on a server whose setting is off, and any decision from a caller that is
 not an approved app. Even an approved app never decides a request that it,
-or a session it started or acts in, raised (APR-AREQ21). An unverified app
-(APR-AREQ19) decides with the same power as a verified one, and each of its
+or a session it started or acts in, raised (APR-REQ21). An unverified app
+(APR-REQ19) decides with the same power as a verified one, and each of its
 decisions shows the unverified warning.
 
 **Approved (SEC-864, operator, 2026-12-17): which decisions need the confirmation.** The
-per-decision operating-system confirmation of APR-AREQ6 applies to
+per-decision operating-system confirmation of APR-REQ6 applies to
 **approval requests**: this spec's login and credential approvals, the
-outward steps of APR-AREQ1, purchases (APR-AREQ5), the setup-plan approvals
-of [Extensions](Extensions.md#the-setup-plan-and-its-operations), and AREQ,
+outward steps of APR-REQ1, purchases (APR-REQ5), the setup-plan approvals
+of [Extensions](Extensions.md#the-setup-plan-and-its-operations), and requirement,
 budget and security approvals, which
-[FM-AREQ54](Manager-Agent.md#fm-areq54-the-manager-answers-and-approves-inbox-items-with-ah-inbox)
+[FM-REQ54](Manager-Agent.md#fm-req54-the-manager-answers-and-approves-inbox-items-with-ah-inbox)
 already reserves to the operator. An approval request decided through `ah`,
 by anyone, an agent included, needs that confirmation; only an approved app
 (this requirement) skips it. A manager agent's answers to questions and
 permission gates (`ah inbox answer` and `ah inbox approve`, within its
-mandate and the consent rule, FM-AREQ54) are not
+mandate and the consent rule, FM-REQ54) are not
 approval requests and are unchanged.
 
 <!-- cspell:ignore descisions behald (the operator's words, quoted verbatim) -->
@@ -1280,7 +1280,7 @@ needs the confirmation, while a manager agent's `ah inbox answer` and
 `ah inbox approve` on questions and permission gates work as before. A
 mutant that skips the confirmation for an `ah` client fails this check.
 
-### APR-AREQ18: A connection request shows what was verified about the app, and its credential is tied to the app's signer `[status:approved]`
+### APR-REQ18: A connection request shows what was verified about the app, and its credential is tied to the app's signer `[status:approved]`
 
 > OPERATOR DIRECTION (2026-12-15, relayed by the manager in Note 1455, the
 > answer to question 2 of the local app connections plan): "Record the
@@ -1288,7 +1288,7 @@ mutant that skips the confirmation for an `ah` client fails this check.
 > team id, Windows Authenticode; unsigned Linux builds fall back to the Nix
 > store path."
 
-**Outcome.** The name in a connection request (APR-AREQ16) is only what the
+**Outcome.** The name in a connection request (APR-REQ16) is only what the
 app claims. Beside it, the server records what it verified itself about the
 process that connected, and the person sees that evidence wherever the
 request is shown, the notification included:
@@ -1298,7 +1298,7 @@ request is shown, the notification included:
 - on Linux, which has no standard code signing, the build's Nix store path.
 
 The app credential issued on approval is tied to that signer, or on Linux to
-that store path. An app with neither is covered by APR-AREQ19. A later
+that store path. An app with neither is covered by APR-REQ19. A later
 connection presenting the credential is accepted only from a process with
 the same signer (or store path), so an update the same signer signed keeps
 its approval. A different executable presenting the credential is refused,
@@ -1321,7 +1321,7 @@ from a transport whose peer the kernel records when the connection is made:
   open. A process of another user is refused;
 - the resolved path of the process's executable, read through that held
   identity;
-- its signer or store path, as above. A hash (APR-AREQ19) is of the image
+- its signer or store path, as above. A hash (APR-REQ19) is of the image
   the process is running, read through the process itself (on Linux,
   `/proc/<pid>/exe` of the held pidfd's process); where the platform cannot
   read the running image, the server hashes the file at the resolved path
@@ -1341,12 +1341,12 @@ An update keeps its approval only while all of these match. When the peer
 process is an interpreter or runtime running the app's code (a shell,
 Python, Node.js, a JVM), what the server can verify is the interpreter, not
 the app: such an app is tied to the interpreter and the hash of the script
-it runs (APR-AREQ19, the operator's decision of 2026-12-16).
+it runs (APR-REQ19, the operator's decision of 2026-12-16).
 _Approved (SEC-864, operator, 2026-12-17):_ the server takes the script from the process's real
 argument vector as the operating system records it (on Linux,
 `/proc/<pid>/cmdline` of the held process), never from anything the app
 sends, and refuses when it cannot tell which file the interpreter runs. A
-hash-tied app run by an interpreter falls under APR-AREQ19's path rule as
+hash-tied app run by an interpreter falls under APR-REQ19's path rule as
 well: the interpreter's and the script's paths.
 
 **Provisional (SEC-864): what the prompt shows.** The approval prompt, the
@@ -1359,7 +1359,7 @@ server checks it again on every call that presents the credential, not only
 when a connection opens; any mismatch refuses the call.
 
 **Rationale.** Once an app is approved its decisions take effect directly
-(APR-AREQ17), so the connection approval is the person's only check. Any
+(APR-REQ17), so the connection approval is the person's only check. Any
 process of the same user can claim any app's name; the verified signer is
 what the person actually approves, and the credential must not work for
 anything else.
@@ -1377,7 +1377,7 @@ started is refused; an app run by an interpreter is tied to the
 interpreter and its script's hash, and a changed script needs a new
 approval.
 
-### APR-AREQ19: An app with nothing verified is tied to its executable's hash, or approved as unverified with a standing warning `[status:approved]`
+### APR-REQ19: An app with nothing verified is tied to its executable's hash, or approved as unverified with a standing warning `[status:approved]`
 
 > OPERATOR DIRECTION (2026-12-16, relayed by the manager in Note 1493), asked
 > "What happens to a local app that has no signature (macOS or Windows), or a
@@ -1392,7 +1392,7 @@ approval.
 > program path, re-checked every use, with the permanent warning. Moving or
 > replacing the program needs re-approval."
 >
-> OPERATOR DIRECTION (2026-12-16 afternoon, on the APR-AREQ16 to 21 final
+> OPERATOR DIRECTION (2026-12-16 afternoon, on the APR-REQ16 to 21 final
 > text, Note 1506), on interpreted apps, chose "Hash the script too": the server also hashes the script the interpreter runs, and
 > the binding is the interpreter plus the script. On merging the hash-tied
 > and unverified cases: "The opt-in unverified doesn't name a hash, so the
@@ -1403,7 +1403,7 @@ approval.
 > path rule".
 
 **Outcome.** When the server can verify neither a signer nor a Nix store
-path for the connecting process (APR-AREQ18), as for an unsigned macOS or
+path for the connecting process (APR-REQ18), as for an unsigned macOS or
 Windows app or a Linux build outside the Nix store:
 
 - The connection request shows the hash of the app's executable as its
@@ -1448,14 +1448,14 @@ opt-in (Notes 1502 and 1509).**
 - For an app run by an interpreter, the path rule applies to the script's
   path as well as the interpreter's.
 - Only the person makes the opt-in, in the Agent Harbor app or the WebUI,
-  confirmed with APR-AREQ6's person credential and operating-system
+  confirmed with APR-REQ6's person credential and operating-system
   confirmation. An app never makes it, and the notification's actions do not
   offer it: they open that surface instead.
 - The warning, at the approval prompt and on every decision the app makes,
   says plainly that the app is UNVERIFIED and that the program at that path
   can be changed after approval and keep this permission.
 - An unverified app decides with the same power as a verified one
-  (APR-AREQ17).
+  (APR-REQ17).
 
 **Rationale.** Without a signer or a store path, the executable's hash is
 the one thing the server can verify, at the cost of approving every update
@@ -1480,9 +1480,9 @@ and on each decision says the app is UNVERIFIED and can be changed while
 keeping its permission. A mutant that skips the per-use re-check fails
 these tests.
 
-### APR-AREQ20: No agent connects as an approved app `[status:approved]`
+### APR-REQ20: No agent connects as an approved app `[status:approved]`
 
-> OPERATOR DIRECTION (2026-12-16 afternoon, on the APR-AREQ16 to 21 final
+> OPERATOR DIRECTION (2026-12-16 afternoon, on the APR-REQ16 to 21 final
 > text, Note 1506): "Can you clarify the intention that connections from
 > agents are not accepted? I definitely want the manager
 > agents to use the agent harbor API - this is already described in the
@@ -1496,12 +1496,12 @@ _Drafted 2026-12-16 from audit SEC-864 (Notes 1496, 1498, 1502, 1506 and 1509) a
 
 **Outcome.** Agents keep using Agent Harbor's API as they do today, through
 Agent Harbor's own clients and the credentials those hold: `ah` and the
-session's credentials, exempt under APR-AREQ16, as
+session's credentials, exempt under APR-REQ16, as
 [Manager-Agent](Manager-Agent.md) describes for manager agents. This
 requirement does not touch that. What it refuses is an agent's process
 registering as, or presenting the credential of, an approved app: a
 connection request, or any call presenting an app credential, is refused,
-and no request is registered for it, when the peer process (APR-AREQ18):
+and no request is registered for it, when the peer process (APR-REQ18):
 
 - descends from a process Agent Harbor started for an agent;
 - or arrives from inside a virtual machine or a container that Agent Harbor
@@ -1532,26 +1532,26 @@ following, never from anything the caller sends:
 **Approved (SEC-864, operator, 2026-12-17): what this does not cover.** A process an agent starts
 through a broker, or any unsandboxed agent's process outside these marks,
 is not attributed. For a **new** approval, the confirmation that approving
-a connection needs (APR-AREQ16, decided 2026-12-17) still stops such a
+a connection needs (APR-REQ16, decided 2026-12-17) still stops such a
 process from getting a program it controls approved. It does not protect an
 app that is **already approved**: on Linux and Windows, such a process can
 read an approved app's credential, or run its own code inside that app's
 executable (for example through an injected library), and decide approval
 requests with that app's power, with no confirmation. The operator
-decided on 2026-12-17 how this risk is handled (APR-AREQ22).
+decided on 2026-12-17 how this risk is handled (APR-REQ22).
 
 _Provisional (SEC-864, Note 1509):_ an approved app's credential is stored
 outside every agent sandbox's readable roots, and Agent Harbor's own
-clients are exempt under APR-AREQ16 by the credential they present, never
+clients are exempt under APR-REQ16 by the credential they present, never
 by a client name.
 
 Where the server cannot establish a peer's ancestry reliably, approving
 local apps is unavailable on that platform: the setting cannot be turned
-on, no app can be approved, and APR-AREQ6 applies in full (APR-AREQ16). On
+on, no app can be approved, and APR-REQ6 applies in full (APR-REQ16). On
 macOS this holds until it has such a check.
 
 **Rationale.** An approved app's decisions take effect directly
-(APR-AREQ17), so an agent that could register as an app, or present an
+(APR-REQ17), so an agent that could register as an app, or present an
 app's credential, could approve its own requests.
 
 **Observed:** a manager agent's `ah` calls to Agent Harbor's API work as
@@ -1562,10 +1562,10 @@ executable run by the person outside any agent registers as usual. On
 macOS, the setting cannot be turned on. _Provisional (SEC-864):_ a
 sandboxed agent cannot read a stored app credential.
 
-### APR-AREQ21: An app never approves for itself `[status:approved]`
+### APR-REQ21: An app never approves for itself `[status:approved]`
 
 _Drafted 2026-12-16 from audit SEC-864 (Notes 1496, 1498 and 1502) and
-approved by the operator with APR-AREQ16 to APR-AREQ19 on 2026-12-16
+approved by the operator with APR-REQ16 to APR-REQ19 on 2026-12-16
 evening (Note 1511); they hold only together with it._
 
 **Outcome.**
@@ -1576,7 +1576,7 @@ evening (Note 1511); they hold only together with it._
   refused, even when the app is approved. The person decides it from Agent
   Harbor's own app or WebUI, or from another approved app.
 - An app credential never decides a connection request, the app's own or
-  another app's, and never makes the unverified opt-in (APR-AREQ19). Those
+  another app's, and never makes the unverified opt-in (APR-REQ19). Those
   are the person's, from Agent Harbor's own surfaces.
 
 **Rationale.** An approval is the person's check on a step; an app that
@@ -1590,19 +1590,19 @@ the Agent Harbor app, can decide it. An approved app that calls the
 connection-request decision route, for itself or another app, is refused
 with `403`.
 
-### APR-AREQ22: App approval ships on Linux and Windows, with its open risk documented `[status:approved]`
+### APR-REQ22: App approval ships on Linux and Windows, with its open risk documented `[status:approved]`
 
 > OPERATOR DIRECTION (2026-12-17, Note 1527), asked how to handle the risk
 > that, on Linux and Windows, an agent process Agent Harbor cannot trace
 > could use an already approved app's credential or program and decide
-> login requests with no confirmation (APR-AREQ20, "what this does not
+> login requests with no confirmation (APR-REQ20, "what this does not
 > cover"): "Ship on windows and Linux, but document the risk and work
 > towards ways to enhance the security"
 
 **Outcome.**
 
-- App approval (APR-AREQ16 to APR-AREQ21) ships on Linux and Windows, with
-  the guards of APR-AREQ20 and APR-AREQ21. macOS stays as APR-AREQ20 says:
+- App approval (APR-REQ16 to APR-REQ21) ships on Linux and Windows, with
+  the guards of APR-REQ20 and APR-REQ21. macOS stays as APR-REQ20 says:
   the setting cannot be turned on there until its check exists.
 - The open risk is documented plainly, in this spec and in the user
   documentation of app approval: on Linux and Windows, an agent process

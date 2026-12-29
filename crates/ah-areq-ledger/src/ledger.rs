@@ -48,7 +48,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::active_branches::plans_of;
-use crate::card::{Approver, Card, Override, Person, Provenance, StatusTag};
+use crate::card::{Approver, Card, Override, Person, Provenance, StatusTag, split_areq_id};
 use crate::journal::Tracking;
 use crate::milestones::Milestone;
 use crate::source::{RepoRoles, TreeSnapshot};
@@ -225,7 +225,7 @@ pub fn compute(
 ) -> AreqListResponse {
     // Every milestone of every plan, read on the plan's own branch
     // (`crate::active_branches::plans_of`), by cited id.
-    let mut citations: HashMap<&str, Vec<Citation<'_>>> = HashMap::new();
+    let mut citations: HashMap<(String, u64), Vec<Citation<'_>>> = HashMap::new();
     for repo in &input.repos {
         for plan in plans_of(repo) {
             for (file, milestone) in &plan.tree.tree.milestones {
@@ -233,12 +233,14 @@ pub fn compute(
                     continue;
                 }
                 for id in &milestone.cites {
-                    citations.entry(id.as_str()).or_default().push(Citation {
-                        repo,
-                        file,
-                        milestone,
-                        landing: plan.landing.clone(),
-                    });
+                    if let Some((ns, num)) = split_areq_id(id) {
+                        citations.entry((ns.to_string(), num)).or_default().push(Citation {
+                            repo,
+                            file,
+                            milestone,
+                            landing: plan.landing.clone(),
+                        });
+                    }
                 }
             }
         }
@@ -247,19 +249,22 @@ pub fn compute(
     let mut items = Vec::new();
     for repo in &input.repos {
         // The union of the cards on the branches the ledger reads, the
-        // agentic mainline's version first.
+        // agentic mainline's version first. Keyed by (namespace, number) so
+        // <NS>-REQ<n> on agents reconciles cleanly with legacy <NS>-AREQ<n>
+        // on older mainline/release snapshots.
         let mut cards: Vec<(&str, &Card, Vec<String>)> = Vec::new();
-        let mut index: HashMap<&str, usize> = HashMap::new();
+        let mut index: HashMap<(&str, u64), usize> = HashMap::new();
         for tree in repo.trees() {
             for (path, card) in &tree.tree.cards {
-                match index.get(card.id.as_str()) {
+                let card_key = (card.namespace.as_str(), card.number);
+                match index.get(&card_key) {
                     Some(&i) => {
                         if !cards[i].2.contains(&tree.branch) {
                             cards[i].2.push(tree.branch.clone());
                         }
                     }
                     None => {
-                        index.insert(card.id.as_str(), cards.len());
+                        index.insert(card_key, cards.len());
                         cards.push((path.as_str(), card, vec![tree.branch.clone()]));
                     }
                 }
@@ -267,11 +272,12 @@ pub fn compute(
         }
         // A proposal still only on its `areq/propose-<id>` branch: its card
         // is on no branch read yet, but it is in the ledger already
-        // (FM-AREQ41: "before the proposing turn ends").
+        // (FM-REQ41: "before the proposing turn ends").
         for edit in repo.edits.iter().filter(|e| e.kind == EditKind::Propose) {
             for (path, card) in &edit.tree.cards {
-                if edit_names(edit, &card.id) && !index.contains_key(card.id.as_str()) {
-                    index.insert(card.id.as_str(), cards.len());
+                let card_key = (card.namespace.as_str(), card.number);
+                if edit_names(edit, &card.id) && !index.contains_key(&card_key) {
+                    index.insert(card_key, cards.len());
                     cards.push((path.as_str(), card, Vec::new()));
                 }
             }
@@ -283,7 +289,10 @@ pub fn compute(
             let pending = newest_edit(repo, base);
             // The card as its newest write leaves it.
             let card = pending.map_or(base, |p| p.card);
-            let cited = citations.get(card.id.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+            let cited = citations
+                .get(&(card.namespace.clone(), card.number))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
 
             let (stage, superseded_by) = committed_stage(card, cited, policy);
             // On no role branch: an active branch's card, keyed by it; a
@@ -489,8 +498,11 @@ struct Pending<'a> {
 
 /// Whether `edit`'s branch is a write on the card `id`.
 pub fn edit_names(edit: &PendingEdit, id: &str) -> bool {
-    EditKind::of_branch(&edit.branch)
-        .is_some_and(|(_, branch_id)| branch_id == id.to_ascii_lowercase())
+    EditKind::of_branch(&edit.branch).is_some_and(|(_, branch_id)| {
+        branch_id == id.to_ascii_lowercase()
+            || (split_areq_id(id).is_some()
+                && split_areq_id(&branch_id.to_ascii_uppercase()) == split_areq_id(id))
+    })
 }
 
 /// The writes prepared on the card `id`, newest first. A write made on
@@ -520,7 +532,12 @@ pub fn writes_on<'a>(edits: &'a [PendingEdit], id: &str) -> Vec<&'a PendingEdit>
 /// The newest write prepared on `base`, if any.
 fn newest_edit<'a>(repo: &'a RepoInput, base: &'a Card) -> Option<Pending<'a>> {
     writes_on(&repo.edits, &base.id).into_iter().find_map(|edit| {
-        let card = edit.tree.cards.iter().map(|(_, c)| c).find(|c| c.id == base.id)?;
+        let card = edit
+            .tree
+            .cards
+            .iter()
+            .map(|(_, c)| c)
+            .find(|c| c.namespace == base.namespace && c.number == base.number)?;
         Some(Pending {
             edit,
             card,

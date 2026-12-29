@@ -153,7 +153,7 @@ COMMON OPTIONS
                            without `=` is refused before anything is sent. A
                            Manager marks a worker it starts for a conversation
                            with `--label ah.conversation=<id>`
-                           (Manager-Agent.md FM-AREQ52). The key is non-empty
+                           (Manager-Agent.md FM-REQ52). The key is non-empty
                            without whitespace, and a key given two values is
                            refused. Keys in the namespaces the server owns
                            (`ah.manager.*`, `ah.workspace.*`, `ah.launch.*`,
@@ -177,7 +177,7 @@ COMMON OPTIONS
                            ([Agent-Safety-Prompts.md](../Agent-Safety-Prompts.md);
                            approval: pending). What a Manager may answer for the
                            session is its mandate, not the launch
-                           ([Manager-Agent.md](../Manager-Agent.md) FM-AREQ8;
+                           ([Manager-Agent.md](../Manager-Agent.md) FM-REQ8;
                            _Approved 2026-12-27 by ZK (Manager mandate)._), read
                            from the workspace's trusted configuration (approval:
                            pending). A
@@ -521,14 +521,14 @@ Amp by `host_home_launch_composition_matrix`
 A recorded launch with a terminal, and without `--non-interactive` or
 `--no-viewer`, opens a **pinned window** of its session
 ([TUI-PRD.md → Window Kinds](../TUI-PRD.md#window-kinds-pinned-and-manager),
-TWK-AREQ1..TWK-AREQ3): a title bar, the session's view, the right sidebar
+TWK-REQ1..TWK-REQ3): a title bar, the session's view, the right sidebar
 on demand and Agent Harbor's status bar at the bottom
 ([Session-Viewer-Status-Bar.md](../Session-Viewer-Status-Bar.md)), with no
 sessions sidebar. Its view starts as the agent's own TUI (the session viewer;
 `--agent-ui-style ah` starts it on the Agent Harbor session column of
 [Agent-Activity-TUI-PRD.md](../Agent-Activity-TUI-PRD.md#the-session-column)),
 and the status bar's `TUI` and `LLM` buttons switch it at run time
-(SVSB-AREQ21). The status bar names the leader key that reaches Agent
+(SVSB-REQ21). The status bar names the leader key that reaches Agent
 Harbor's commands at its left end (`Ctrl+6 then`). With
 `--no-viewer`, or with no terminal, the session is recorded headless and the
 agent's TUI draws on the terminal directly.
@@ -549,7 +549,7 @@ The viewer is the agent's terminal first
   agent. The `.ahr` replay viewer (`ah agent replay --viewer`) of a finished
   launch has the leader too: there it opens only the context, cost and
   versions popups, and the replay viewer's own keys stay bare
-  ([ah-agent-record.md §6.0.5 LRK-AREQ9](../ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)).
+  ([ah-agent-record.md §6.0.5 LRK-REQ9](../ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)).
 - **`Esc` is always the agent's** while the agent runs, every press, so the
   agent's own `Esc` behaviour applies: interrupt a turn, close a dialog or a
   startup review, and Claude Code's and Codex's own double-`Esc` gestures.

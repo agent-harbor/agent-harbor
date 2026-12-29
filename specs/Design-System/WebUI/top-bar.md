@@ -21,8 +21,8 @@ Components: `PageTopBar`, `TopBarIconButton`, `TopBarSearch`
 app layout's `Navbar`. The shared session's follower seek control
 (`SharedSessionTimeline`) draws the same `ActivityStrip`, over the
 recording's moments. Removed (2026-11-24): `GlobalSearchPanel` (replaced by the
-search box's completion popup, TDP-AREQ20) and `NotificationPanel` (replaced
-by the status bar's inbox, TDP-AREQ21); (2026-11-26) `AccountMenu`, which
+search box's completion popup, TDP-REQ20) and `NotificationPanel` (replaced
+by the status bar's inbox, TDP-REQ21); (2026-11-26) `AccountMenu`, which
 no route mounted (TOP-36); (2026-11-27) `SessionTimelineScrubber`, the
 earlier timeline, once the shared session moved onto `ActivityStrip`.
 
@@ -31,7 +31,7 @@ earlier timeline, once the shared session moved onto `ActivityStrip`.
 The top bar orients the operator (which workspace, which branch/session, how
 far along, how urgent) and holds the few global actions that do not belong to
 a column. It must be calm: the operator found it "overcrowded by agent edits"
-(TDP-AREQ18). Top workflows:
+(TDP-REQ18). Top workflows:
 
 1. **Know where I am**: workspace › progress › priority › title, and who is
    working (active agents) — at a glance, without opening anything.
@@ -50,10 +50,10 @@ a column. It must be calm: the operator found it "overcrowded by agent edits"
 ## 2. Elements and states
 
 Slot order is fixed by the
-[Header model](../../WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9-18).
+[Header model](../../WebUI-Task-Details-Page.md#header-model-shared-by-tdp-req2-5-6-8-9-18).
 "Branch pages" are the task details page (a branch or a session); a Manager
 conversation and the new-conversation page show only the "every page" slots
-([TDP-AREQ18](../../WebUI-Task-Details-Page.md#tdp-areq18-the-top-bar-is-one-decluttered-row-shared-by-every-page)).
+([TDP-REQ18](../../WebUI-Task-Details-Page.md#tdp-req18-the-top-bar-is-one-decluttered-row-shared-by-every-page)).
 
 ### 2.1 The bar
 
@@ -67,11 +67,11 @@ conversation and the new-conversation page show only the "every page" slots
   element appears in the row: no progress bar, no "N/M" count, no copy
   button beside the title, no chips (starting point, agent, cost, runway,
   handle, upgrade), no inbox bell, no Portal/Account-limits links
-  ([TDP-AREQ6](../../WebUI-Task-Details-Page.md#tdp-areq6-portal-and-account-limits-take-no-top-bar-space)).
+  ([TDP-REQ6](../../WebUI-Task-Details-Page.md#tdp-req6-portal-and-account-limits-take-no-top-bar-space)).
 - **TOP-3** No control paints over another or over the title at any width
   ≥ 360 px; the title is the only `flex-1 min-w-0` element and truncates
   first; no absolute positioning in the row
-  ([TDP-AREQ9](../../WebUI-Task-Details-Page.md#tdp-areq9-header-controls-never-overlap)).
+  ([TDP-REQ9](../../WebUI-Task-Details-Page.md#tdp-req9-header-controls-never-overlap)).
 - **TOP-67 Spacing and edges.** The bar follows the border rule
   ([Design-System.md, "Borders"](../Design-System.md#borders)): its one
   bottom rule (TOP-1) is the only line between the bar and the page — no
@@ -117,7 +117,7 @@ conversation and the new-conversation page show only the "every page" slots
 - **TOP-4** Every control's vertical centre is on the row's axis (± 0.5 px);
   icon glyphs are 16 px in 28 px buttons and 14 px in 24 px crumb buttons;
   stroke width 2 px everywhere in the bar (the priority chevrons may be
-  2.5 px, "a bit bolder", TDP-AREQ5).
+  2.5 px, "a bit bolder", TDP-REQ5).
 - **TOP-57 Window controls (desktop app).** Under
   `data-window-controls="start|end|both"` (the desktop app on every OS,
   WUI-SH-9; the operator, 2026-11-24: "we draw the entire window, but we
@@ -146,7 +146,7 @@ conversation and the new-conversation page show only the "every page" slots
   brand glyph), maximized (pressed + a distinct glyph or indicator, e.g. the
   panel icon filled), other-maximized (rest). Tooltip/label states the
   gesture: "Hide sidebar (double-click or Shift+Enter to maximize)"
-  ([WHOME-AREQ3](../../WebUI-PRD.md#whome-areq3-widening-a-sidebar-reflows-it-a-double-click-on-its-toggle-maximizes-it)).
+  ([WHOME-REQ3](../../WebUI-PRD.md#whome-req3-widening-a-sidebar-reflows-it-a-double-click-on-its-toggle-maximizes-it)).
 - **TOP-6** The left toggle sits horizontally inside the left sidebar's
   column when that sidebar is shown, the right toggle inside the right
   sidebar's column (alignment across columns).
@@ -184,7 +184,7 @@ conversation and the new-conversation page show only the "every page" slots
 
 - **TOP-7** A 28 px icon button (`aria-label="Menu"`, `aria-expanded`), same
   states as the other bar icon buttons (WUI-HF-8)
-  ([TDP-AREQ8](../../WebUI-Task-Details-Page.md#tdp-areq8-the-brand-label-is-a-hamburger-menu-of-every-destination)).
+  ([TDP-REQ8](../../WebUI-Task-Details-Page.md#tdp-req8-the-brand-label-is-a-hamburger-menu-of-every-destination)).
 - **TOP-8** Its panel: the shared popup surface, anchored below the button,
   left edges aligned, 4 px gap; sections Dashboard; Portal (with Account
   limits pinned); Analytics; Org & Heartbeat; Settings; the "Theme ▸" row
@@ -241,7 +241,7 @@ conversation and the new-conversation page show only the "every page" slots
 
 - **TOP-10** The workspace name as the first breadcrumb item, followed by the
   crumbs' chevron, shown once on the page
-  ([TDP-AREQ2](../../WebUI-Task-Details-Page.md#tdp-areq2-one-top-bar-one-breadcrumb),
+  ([TDP-REQ2](../../WebUI-Task-Details-Page.md#tdp-req2-one-top-bar-one-breadcrumb),
   [Workspace Navigation](../../WebUI-PRD.md#workspace-navigation)). Trigger
   24–28 px tall, the name at the breadcrumb size, **13 px, 500, sans,
   `--text-primary`** (the operator, 2026-11-24: "I think hte workspace label
@@ -257,7 +257,7 @@ conversation and the new-conversation page show only the "every page" slots
   then the counters (TOP-60) after the name. It is part of the trigger (one
   tab stop, one hover fill), not a second button; there is no ▾ after the
   name or after the counters.
-- **TOP-11** Dropdown: shared popup, 320 px wide (with the issue and AREQ
+- **TOP-11** Dropdown: shared popup, 320 px wide (with the issue and requirement
   counters beside each name, 256 px left the name about 76 px; design
   campaign, 2026-11-24), anchored below; each entry
   a two-letter initials avatar (20 px), the name, the repository count as
@@ -272,7 +272,7 @@ conversation and the new-conversation page show only the "every page" slots
 Decided (operator, 2026-11-24, verbatim, typos kept). First, as a variant to
 compare:
 
-> I'd like to see a version where the issue counts and the areqs count are
+> I'd like to see a version where the issue counts and the requirements count are
 > visibile right in the breadcrumps for the selected workspace. We can also
 > move the title before the progress bar circle and the priority setter.
 
@@ -282,15 +282,15 @@ implementation) and taking the chip fill off the counters:
 > OK, I see the stories that you are mentioning, but the task details pages
 > are still using the old designs. You really need to reduce the proliferation
 > of duplicated code and alternative implementations. Let's try to drop the
-> black background on the issues and areqs counters in the top bar.
+> black background on the issues and requirements counters in the top bar.
 
 ```text
 [▾ AG workspace ◎ 809 ▤ 430] › title (pie) (priority) … agents | share IDE
 ```
 
 - **TOP-60 Counters in the crumb.** The crumb's workspace's live issues and
-  outstanding AREQs (the selected workspace's, or on a workspace's own index
-  pages that workspace's; [Workspace-Index.md → WSIX-AREQ8](../../Workspace-Index.md#wsix-areq8-the-breadcrumbs-workspace-item-shows-the-selected-workspaces-counters-statusapproved))
+  outstanding requirements (the selected workspace's, or on a workspace's own index
+  pages that workspace's; [Workspace-Index.md → WSIX-REQ8](../../Workspace-Index.md#wsix-req8-the-breadcrumbs-workspace-item-shows-the-selected-workspaces-counters-statusapproved))
   sit after the workspace name (its ▾ leads the label, TOP-65) on every page whose switcher can
   load the counts (the shell pages' crumb and the secondary pages' `Navbar`),
   drawn by the switcher's own `WorkspaceIndexCounters` (glyphs, tabular mono
@@ -328,14 +328,14 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
 ### 2.5 Pie and the progress popup
 
 - **TOP-12** The pie is the one progress/activity ring of
-  [WHOME-AREQ8](../../WebUI-PRD.md#whome-areq8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count):
+  [WHOME-REQ8](../../WebUI-PRD.md#whome-req8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count):
   a 10 px coloured outline with an empty centre, the state's status token
   (running `--status-active` blue, waiting `--status-waiting` amber, the
   other states' tones as in LSB-13) with the progress arc in
   a subtly different shade; in a 24 px button with the crumb icon-button
   states. The arc counts the plan's deliverables checked over all its
   deliverables, falling back to its milestones when no deliverable is known
-  (WHOME-AREQ8; operator, 2026-11-24: "We can count the deliverables for the
+  (WHOME-REQ8; operator, 2026-11-24: "We can count the deliverables for the
   circles. We should probably print both milestones and deliverable rations
   in tooltips and detailed progress popups."). Tooltip "9 of 19 deliverables
   · 0 of 3 milestones", then " · now <current milestone>" when one is under
@@ -343,12 +343,12 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
   accessible name gives the same ratios and says it opens the milestones and
   sessions; the popup's overall progress (TOP-13) shows the same percentage
   and both ratios. A running ring rotates slowly; static under
-  reduced motion and while the terminal is shown (TDP-AREQ15).
+  reduced motion and while the terminal is shown (TDP-REQ15).
 - **TOP-13** Its popup (Task Progress Viewer) is anchored below the pie,
   left-aligned, 448 px wide (≤ viewport − 16 px), ≤ 70 vh, **never full
   screen**; `Escape` or a click outside closes it and returns focus to the
   pie
-  ([TDP-AREQ19](../../WebUI-Task-Details-Page.md#tdp-areq19-the-pie-opens-an-anchored-progress-popup-headed-by-the-branch-name)).
+  ([TDP-REQ19](../../WebUI-Task-Details-Page.md#tdp-req19-the-pie-opens-an-anchored-progress-popup-headed-by-the-branch-name)).
 - **TOP-14** Its top row: the branch icon, the branch name in mono 12 px,
   selectable, truncated with a tooltip, a copy button that copies exactly the
   name and says "Copied" (or "Copy failed" when the clipboard refuses) for
@@ -369,7 +369,7 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
   `low` 0); unlit chevrons visible at ≥ 3:1 against the bar so the control is
   recognizable at `low`; one small level-coloured dot as the only accent;
   `aria-label="Priority: <level>"`
-  ([TDP-AREQ5](../../WebUI-Task-Details-Page.md#tdp-areq5-priority-is-a-light-with-a-menu-in-the-top-bar)).
+  ([TDP-REQ5](../../WebUI-Task-Details-Page.md#tdp-req5-priority-is-a-light-with-a-menu-in-the-top-bar)).
   Same size, shape and hover as Share and Open in IDE.
 - **TOP-17** Menu: shared popup anchored below, left-aligned, 160 px; one
   `menuitemradio` per level with its chevron glyph, its name and its `1`–`4`
@@ -382,7 +382,7 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
 - **TOP-18** The branch/session/conversation title as **plain text** at the
   breadcrumb size (13 px, 500, `--text-primary` or `--text-heading`), up to
   40 rem wide, truncating first, the full title in a tooltip. It is **not a
-  dropdown trigger** and has no chevron (TDP-AREQ18; the sessions are the
+  dropdown trigger** and has no chevron (TDP-REQ18; the sessions are the
   progress popup's Sessions view). Today it is still a button opening the
   SessionGraph dropdown and is coloured with the hard-coded `text-cyan-300`
   — both fail.
@@ -436,12 +436,12 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
 
 - **TOP-25** A text box 28 px tall, 160 px wide (288 px from `lg`),
   background `--surface-input` (the shared filter-box background,
-  WHOME-AREQ9), a boundary that identifies it as an input (≥ 3:1 outline,
+  WHOME-REQ9), a boundary that identifies it as an input (≥ 3:1 outline,
   or a fill difference a reviewer sees at a glance — today the box is 1.04:1
   against the bar with a 1.08:1 border, close to invisible), a 14 px search
   glyph, the placeholder "Search specs, tasks, sessions…" at AA, and a
   `⌘K` / `Ctrl K` keycap at 11 px (today 10 px)
-  ([TDP-AREQ20](../../WebUI-Task-Details-Page.md#tdp-areq20-the-search-box-completes-in-a-dropdown-below-it)).
+  ([TDP-REQ20](../../WebUI-Task-Details-Page.md#tdp-req20-the-search-box-completes-in-a-dropdown-below-it)).
 - **TOP-26** Focus: a visible focus ring (3 px `--focus-ring-width` in
   `--border-active`) — not only a border
   tint; clicking or focusing opens **no** modal or overlay.
@@ -463,14 +463,14 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
   (operator, 2026-11-18: "a setting, easy to flip back": `PageTopBar`'s
   `edgePlacement`, `top` by default, `bottom` puts it under the row),
   full width less the row's padding
-  ([TDP-AREQ7](../../WebUI-Task-Details-Page.md#tdp-areq7-the-session-timeline-is-a-discreet-activity-strip-on-the-top-bar)):
+  ([TDP-REQ7](../../WebUI-Task-Details-Page.md#tdp-req7-the-session-timeline-is-a-discreet-activity-strip-on-the-top-bar)):
   at rest a 2 px bar in low-contrast theme tones (active a brand tint, idle a
   muted hatch, both on an interactive-border track; gaps outside sessions),
   ticks dimmer than the bar;
   on hover or focus it grows (≤ 4 px drawn, ≥ 16 px hit area) in ≤ 200 ms.
   It never carries text. The viewing position is a bright marker; a live
   session shows a "now" end marker that does **not** ping infinitely (today
-  `animate-ping` — fails TDP-AREQ15 and WUI-HF-12).
+  `animate-ping` — fails TDP-REQ15 and WUI-HF-12).
 - **TOP-30** Hidden for a session with no recorded moments and no span; the
   edge keeps its 10 px so the bar's height does not change.
 - **TOP-31** Hover/focus popup: the shared popup surface, 256 px, anchored at
@@ -525,7 +525,7 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
 - **TOP-40 Below 640 px** (phones; not a capture size but must not break):
   workspace name hidden behind its icon, Open in IDE folded into Share or
   hidden, popups span the viewport less 16 px.
-- **TOP-70 Safe areas** (phones; [WebUI-PRD.md WUI-PHONE-AREQ1](../../WebUI-PRD.md#wui-phone-areq1-the-shell-on-a-phone)).
+- **TOP-70 Safe areas** (phones; [WebUI-PRD.md WUI-PHONE-REQ1](../../WebUI-PRD.md#wui-phone-req1-the-shell-on-a-phone)).
   The bar pads its top by `env(safe-area-inset-top)` and its sides by
   `env(safe-area-inset-left)` / `env(safe-area-inset-right)`, so the
   installed app (`viewport-fit=cover`) clears the notch upright and held
@@ -599,7 +599,7 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
   (the focus ring, 3 px `--focus-ring-width` in `--border-active`), disabled
   (muted, no hover). The Storybook stand-in's
   `CrumbIcon` (rest `text-muted`) must match the page's buttons
-  (WHOME-AREQ7: one definition).
+  (WHOME-REQ7: one definition).
 - **TOP-51** Every trigger has `aria-haspopup` and `aria-expanded` and shows
   its pressed state while its popup is open; only one bar popup is open at a
   time — opening another closes the first.
@@ -641,7 +641,7 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
 - 9–10 px text anywhere in the bar or its popups; mono for navigation labels.
 - Hard-coded Tailwind colours (`text-cyan-300`, `bg-cyan-500/80`,
   `border-purple-400/30`, `border-white/[0.08]`) where tokens exist.
-- The stand-in story looking different from the page (WHOME-AREQ7).
+- The stand-in story looking different from the page (WHOME-REQ7).
 - In the desktop app: a control, the title or a strip tick under the
   window controls; a bar control that drags the window instead of
   responding; an inset added on top of the row padding (a visible empty

@@ -52,11 +52,11 @@ them. On 2026-11-12/13 (issue #692) that was not enough:
 
 All four were cleared by hand: directories nothing had written in 6 hours and
 nothing held open, and `debug/deps` and `debug/build` entries older than
-2 days in the live ones. CTL-AREQ6 to CTL-AREQ9 make that the tooling's job.
+2 days in the live ones. CTL-REQ6 to CTL-REQ9 make that the tooling's job.
 
 ## Requirements
 
-### CTL-AREQ1: The shared root is bounded
+### CTL-REQ1: The shared root is bounded
 
 The root as a whole stays within a size cap and keeps a free-space floor on
 its volume. Whole directories are evicted, least recently built first, until
@@ -85,7 +85,7 @@ _Observed by:_ `lru_dirs_go_first_until_the_cap_holds`,
 `tests/sweep-cargo-target-lru-test`. Implemented in
 `scripts/sweep-cargo-target-lru.sh` (CTL-M1).
 
-### CTL-AREQ2: One directory shared across revisions is bounded
+### CTL-REQ2: One directory shared across revisions is bounded
 
 A directory several sessions build into at different revisions stays within a
 per-profile cap. The cap covers the profile's `deps/`, `build/`,
@@ -107,7 +107,7 @@ _Observed by:_ `a_target_shared_by_two_revisions_stays_within_its_cap`,
 `the_current_revisions_artifacts_survive_pruning` and
 `the_current_revisions_artifacts_survive_a_feature_switch` (CTL-M2).
 
-### CTL-AREQ3: Pruning never removes anything a live build, test or session uses
+### CTL-REQ3: Pruning never removes anything a live build, test or session uses
 
 Neither sweep removes:
 
@@ -116,9 +116,9 @@ Neither sweep removes:
 - a directory named by a live process's `CARGO_TARGET_DIR` or
   `CARGO_BUILD_TARGET_DIR`;
 - a directory whose `.cargo-lock` is held;
-- a whole target directory whose checkout is in use (CTL-AREQ10).
+- a whole target directory whose checkout is in use (CTL-REQ10).
 
-The pruning inside one target dir (CTL-AREQ2) applies this to the files of a
+The pruning inside one target dir (CTL-REQ2) applies this to the files of a
 unit: a held file keeps its whole unit, and a held path at or above a profile
 dir (a nested target dir a live `CARGO_TARGET_DIR` names) keeps that profile.
 `CARGO_TARGET_DIR` naming the pruned target dir itself does not stop the
@@ -132,7 +132,7 @@ over in the meantime is restored. A process whose `/proc` entry cannot be read
 counts as holding everything its command line names. A sweep running outside
 the host's PID namespace does nothing, because it cannot see the processes
 that hold files. On macOS the same rules are read through lsof and ps
-(CTL-AREQ8).
+(CTL-REQ8).
 
 _Rationale:_ deleting a test binary while its test runs, or the target of a
 build in progress, breaks that session silently. Disk pressure does not
@@ -142,10 +142,10 @@ _Observed by:_ `held_dirs_stay_below_the_floor_at_any_age`,
 (CTL-M1), and `pruning_never_removes_a_target_another_live_session_uses` and
 `pruning_never_removes_an_artifact_a_live_process_holds` (CTL-M2).
 
-### CTL-AREQ4: Sessions share one target per checkout; they do not get one each
+### CTL-REQ4: Sessions share one target per checkout; they do not get one each
 
 Concurrent sessions on one checkout keep sharing its `<workspace-id>`
-directory, and CTL-AREQ2 bounds it. The rejected alternative was a separate
+directory, and CTL-REQ2 bounds it. The rejected alternative was a separate
 target per session, cleaned up when the session closes.
 
 _Rationale:_ on bare-002 a single worktree's own target is 188 GB. Four
@@ -154,9 +154,9 @@ the shared directory reached. Every one of them would also rebuild the
 dependency crates the shared directory builds once. The "cleaned up when the
 session closes" half would add a lifetime hook to every session kind, and it
 would fail exactly when a session is killed, which is the case that leaks.
-_Observed by:_ the CTL-AREQ2 test, which runs two revisions in one directory.
+_Observed by:_ the CTL-REQ2 test, which runs two revisions in one directory.
 
-### CTL-AREQ5: Pruning stays inside the target root and does not chase snapshot-pinned space
+### CTL-REQ5: Pruning stays inside the target root and does not chase snapshot-pinned space
 
 A sweep removes only paths under the configured root. It refuses a root that
 is not named `cargo-target`. It does not follow symlinks or mounts out of the
@@ -186,22 +186,22 @@ _Observed by:_ `a_root_not_named_cargo_target_is_refused`,
 `below_floor_eviction_stops_when_it_frees_nothing` (CTL-M1), and
 `pruning_stays_inside_the_target_root` (CTL-M2).
 
-### CTL-AREQ6: A directory nobody builds goes after N days
+### CTL-REQ6: A directory nobody builds goes after N days
 
 A directory whose last build is N or more days old is removed whole, whether
 or not the root is over its cap or the volume under its floor, unless it is
-held (CTL-AREQ3) or it is the current dev shell's. N is configurable
+held (CTL-REQ3) or it is the current dev shell's. N is configurable
 (`--max-idle-days`) and defaults to 3. "Last build" is the LRU ranking of
-CTL-AREQ1: the newest mtime among the paths Cargo writes on every build, never
+CTL-REQ1: the newest mtime among the paths Cargo writes on every build, never
 the directory's own, including those a `--target <triple>` build writes one
-level deeper (`<triple>/<profile>/deps`). The pruning of CTL-AREQ2 and CTL-AREQ7 does not count as
+level deeper (`<triple>/<profile>/deps`). The pruning of CTL-REQ2 and CTL-REQ7 does not count as
 a build: it puts back the mtimes it changes, and its own lock, run stamp and
 log are not read. The suite records `scripts/run-test-suite.sh` keeps beside
 them (a running suite's stamp, a finished suite's use record) are, since a
 checkout whose suites run daily without rebuilding is not idle.
 
 The dev shell's detached launch applies the same rule with the same default,
-not only the scheduled run (CTL-AREQ9). It is the same decision taken more
+not only the scheduled run (CTL-REQ9). It is the same decision taken more
 often: the launch is hourly at most, and a dir idle for 3 days is just as dead
 when a shell opens as when a timer fires. A host without the timer still loses
 its dead directories whenever anyone opens a shell there.
@@ -221,12 +221,12 @@ _Observed by:_ `a_dir_idle_past_max_idle_days_goes_under_the_cap`,
 `scripts/sweep-cargo-target-lru.sh` (`--max-idle-days`) and `nix/devshell.nix`
 (CTL-M3).
 
-### CTL-AREQ7: Units nobody uses go after M days
+### CTL-REQ7: Units nobody uses go after M days
 
 Inside a directory that stays, a Cargo unit whose last use is M or more days
 old is pruned, whether or not its profile is over its cap, in the manner of
 cargo-sweep. M is configurable (`--max-unused-days`) and defaults to 3. "Last
-use" is CTL-AREQ2's: the newest mtime of the unit's files, the last suite that
+use" is CTL-REQ2's: the newest mtime of the unit's files, the last suite that
 recorded it, and the last use of every unit that depends on it, so the
 dependency crates every revision links stay as long as anything that links them
 is used. That is the last build, or the last suite run through
@@ -240,11 +240,11 @@ directory; a `build.target-dir` set only in a config file is not seen): a
 `cargo nextest run` that rebuilt nothing would otherwise lose the
 binaries it has not reached yet, none of which is held between two tests. An
 idle shell carrying `CARGO_TARGET_DIR` does not defer it. Every protection of
-CTL-AREQ2 and CTL-AREQ3 applies: a unit used within the hour, a unit of a
+CTL-REQ2 and CTL-REQ3 applies: a unit used within the hour, a unit of a
 running suite, a unit with a held file, and every unit of a profile whose
 `.cargo-lock` is held stay.
 
-This is age of last use, not of creation. CTL-AREQ2's finding that "an age
+This is age of last use, not of creation. CTL-REQ2's finding that "an age
 cutoff never removes anything" was about artifacts every revision rebuilds
 within the day; the ones this removes are those no build has touched in days,
 which the cap alone left in place while it was not reached.
@@ -259,7 +259,7 @@ shared dependency kept by its dependency edge),
 `tests/prune-cargo-target-root-test`. Implemented in
 `scripts/prune-cargo-target-units.sh` (`--max-unused-days`) (CTL-M3).
 
-### CTL-AREQ8: macOS is covered, through lsof and ps
+### CTL-REQ8: macOS is covered, through lsof and ps
 
 On macOS "held" is read from lsof and ps instead of `/proc`, with the same
 rules: cwd, executable, open files and mappings from one `lsof -F pfn` over all
@@ -271,7 +271,7 @@ records it on macOS. A listing that cannot be trusted holds everything: lsof or
 ps exiting with any status but 0 or timing out, a listing without the caller's
 own process, an environment listing that shows no environment even for the
 caller. A parent ps cannot name does not make a process the caller's own. The
-run then keeps everything and exits 75 (CTL-AREQ9). Not yet run on a real Mac:
+run then keeps everything and exits 75 (CTL-REQ9). Not yet run on a real Mac:
 should its lsof exit 1 as an ordinary user, the scheduled run reports 75 there
 rather than delete. `AH_CARGO_TARGET_HOLDERS=lsof` selects this
 backend on Linux, so its tests run on every Linux host with the real lsof.
@@ -290,10 +290,10 @@ and `mount_output_is_parsed_on_both_systems` in
 `tests/prune-cargo-target-root-test`. Implemented in
 `scripts/lib/cargo-target-holders.sh` (CTL-M3).
 
-### CTL-AREQ9: It runs on a schedule, without a build
+### CTL-REQ9: It runs on a schedule, without a build
 
 One entry point, `scripts/prune-cargo-target-root.sh` (`just
-prune-cargo-target-root`), applies CTL-AREQ6 and then CTL-AREQ7 to every
+prune-cargo-target-root`), applies CTL-REQ6 and then CTL-REQ7 to every
 remaining directory of the root, in the foreground, and prints what it removed
 (or, with `--dry-run`, would remove) per directory, with the bytes freed and
 the total. The flake package `cargo-target-prune` wraps it as
@@ -305,7 +305,7 @@ see the holders this time (a listing it cannot trust, `/proc` unreadable or
 namespaced, no `flock`), so a timer tells "could not look" from "nothing to
 do"; and another non-zero status when a step failed, among them the LRU
 sweep's and the pruner's 124 (cut off by the run bound) and 75 (a lock held
-past its holder's bound), CTL-AREQ11.
+past its holder's bound), CTL-REQ11.
 
 _Rationale:_ the existing sweeps ran only on dev-shell entry and around test
 suites, so a host where nobody built kept everything. Agent Harbor's dev
@@ -318,14 +318,14 @@ _Observed by:_ `dry_run_lists_what_would_go_and_removes_nothing`,
 `tests/prune-cargo-target-root-test`. Implemented in
 `scripts/prune-cargo-target-root.sh` and `nix/packages.nix` (CTL-M3).
 
-### CTL-AREQ10: A target whose checkout is in use is held
+### CTL-REQ10: A target whose checkout is in use is held
 
 The LRU sweep holds every directory named after a checkout's workspace id
 (`<id>` and the `<id>-*` siblings agents make by hand) while:
 
 - a live process, of any kind but the sweep's own, has its cwd in the
   checkout (as far as this user can read their working directories; other users' processes are
-  judged by CTL-AREQ3 alone), and the directory was written within
+  judged by CTL-REQ3 alone), and the directory was written within
   `--active-checkout-hours`; or
 - the checkout's git index, `HEAD` or `HEAD` reflog changed within
   `--active-checkout-hours` (72 h, the age rule's 3 days). The sweep finds the
@@ -340,7 +340,7 @@ still commits, checks out and stages. The time limit on the process rule is
 there because processes outlive their sessions: on nixos-ci-bare-001 on
 2026-11-13, 15 leaked `podman pause` processes, 19 to 22 days old, sat in one
 checkout, and without the limit they would hold its target past the age rule
-(CTL-AREQ6) for good.
+(CTL-REQ6) for good.
 _Observed by:_ `a_live_process_in_the_checkout_holds_its_targets`,
 `a_live_process_in_the_checkout_holds_its_targets_via_lsof` and
 `recent_git_activity_in_the_checkout_holds_its_target` and
@@ -350,12 +350,12 @@ _Observed by:_ `a_live_process_in_the_checkout_holds_its_targets`,
 `scripts/lib/cargo-target-holders.sh` (`ah_process_cwds`) and
 `nix/devshell.nix` (CTL-M3).
 
-### CTL-AREQ11: A sweep or prune never holds its locks for ever
+### CTL-REQ11: A sweep or prune never holds its locks for ever
 
 Both deleting scripts run one at a time behind an flock, and a run that finds
 it taken skips: the LRU sweep per root (`<root>/.lru-sweep/lock`), the unit
 pruner per target directory (`<target>/.unit-prune/lock`). The pruner also
-holds each profile's `.cargo-lock` while it prunes that profile (CTL-AREQ2),
+holds each profile's `.cargo-lock` while it prunes that profile (CTL-REQ2),
 and every build into the target waits for that lock. So a run that hangs must
 not keep any of them:
 
@@ -425,7 +425,7 @@ _Observed by:_ `no_here_string_in_the_sweep_the_pruner_or_their_libraries`,
 - `target/` inside a worktree, which the dev shell no longer uses.
 - Hosts with neither `/proc` nor lsof and ps (neither Linux nor macOS, or a
   macOS host without lsof on PATH). Nothing can be proved not held there, so
-  CTL-AREQ3 wins over CTL-AREQ1, CTL-AREQ6 and CTL-AREQ7. Asked to sweep or
+  CTL-REQ3 wins over CTL-REQ1, CTL-REQ6 and CTL-REQ7. Asked to sweep or
   prune there anyway, the LRU sweep, the unit pruner and the entry point refuse
   with exit 78 and name the sweeps that do work there, rather than report a
   run that removed nothing.

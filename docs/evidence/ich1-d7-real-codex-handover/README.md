@@ -1,6 +1,6 @@
 # ICH1 D7: real Codex hand-over runs
 
-Evidence of `scripts/real-agent-sudo-handover.py` (AAH-AREQ5 "Observed"). Each
+Evidence of `scripts/real-agent-sudo-handover.py` (AAH-REQ5 "Observed"). Each
 directory is one run: `summary.json` (versions, session, the agent's
 `ask-user` calls, the recorded hand-over and return, outcome),
 `transcript-excerpt.txt` (from the agent's Codex rollout: its messages, every

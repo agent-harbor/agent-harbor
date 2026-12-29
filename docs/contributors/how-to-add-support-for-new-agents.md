@@ -790,7 +790,7 @@ See [Credentials-Management.md](../../specs/Credentials-Management.md) and
 How the fleet switches a running session of the agent to another account
 depends on what the agent does when its native login is replaced mid-session
 ([Credential-Switching.md](../../specs/3rd-Party-Agents/Credential-Switching.md),
-ACS-AREQ1). That is measured, never assumed, with the agent's vanilla
+ACS-REQ1). That is measured, never assumed, with the agent's vanilla
 configuration
 ([Credential-Switching-Measurement.md](../../specs/3rd-Party-Agents/Credential-Switching-Measurement.md)):
 

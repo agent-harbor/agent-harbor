@@ -39,13 +39,13 @@ rules use the existing [Extensions](Extensions.md) installation and enablement m
 but have a dedicated response-correction protocol rather than extending the
 UI-focused [Plugin Framework](Plugin-Framework.md) wire contract.
 
-## Authoritative requirements
+## Requirements
 
 Stated by the operator on 2026-12-16, relayed by agy-cloud-mgr (Track F6;
 operator-requests ledger R81 is the fleet-side half). Namespace `AP`. Only the
 operator changes these; the design below serves them.
 
-### AP-AREQ1: Synchronous questions can be rewritten into asynchronous ones
+### AP-REQ1: Synchronous questions can be rewritten into asynchronous ones
 
 An opt-in option of the LLM proxy turns a question tool call the model makes
 (`AskUserQuestion`, `ask_question`, `request_user_input`, …) into a submission
@@ -1210,17 +1210,17 @@ so it is kept under every session trust class. (☐ Planned: under a
 
 ### Journal-feed turns (Manager proxy-fed baseline)
 
-_Serves: [`FM-AREQ32`](Manager-Agent.md#fm-areq32-the-proxy-holds-a-manager-sessions-journal-feed-and-forwards-only-its-forks-real-turns), [`FM-AREQ36`](Manager-Agent.md#fm-areq36-claude-codes-manager-sessions-are-made-by-the-proxy-fed-baseline)._
+_Serves: [`FM-REQ32`](Manager-Agent.md#fm-req32-the-proxy-holds-a-manager-sessions-journal-feed-and-forwards-only-its-forks-real-turns), [`FM-REQ36`](Manager-Agent.md#fm-req36-claude-codes-manager-sessions-are-made-by-the-proxy-fed-baseline)._
 
 ◐ Production requirement for Claude Code (operator decision 2026-11-14,
-`FM-AREQ36`); the other agents' rows stay under evaluation in
+`FM-REQ36`); the other agents' rows stay under evaluation in
 [Manager Agent → How a Manager Session Is Made](Manager-Agent.md#how-a-manager-session-is-made-candidates-under-evaluation).
 A Manager **baseline** session is fed each Manager Journal entry as a turn, and
 the proxy answers that turn itself with one fixed reply, without calling the
 provider. The baseline's conversation is thereby the journal and fixed replies
 only, and its forks, whose requests the proxy forwards, all carry that prefix.
 The stage runs wherever the session's provider traffic is intercepted
-([Unified-Capture-Path.md, UCP-AREQ1](Unified-Capture-Path.md#ucp-areq1-local-and-remote-mode-capture-an-agents-provider-traffic-the-same-way)):
+([Unified-Capture-Path.md, UCP-REQ1](Unified-Capture-Path.md#ucp-req1-local-and-remote-mode-capture-an-agents-provider-traffic-the-same-way)):
 in local mode in the per-launch MITM (`raw-tls-mitm-launch`); in fleet mode,
 where that wrapper is a pure relay, in the fleet proxy's interception of the
 session's capture session. Either way it runs after secret shielding, so a
@@ -1295,7 +1295,7 @@ warm call carries what a forwarded request would.
   conversation id, the turn's block count and the warm-up taken or skipped,
   never a credential or a body.
 - **The seed script (the seeded start).** ◐ The design is approved by the
-  operator, 2026-11-24 ([`FM-AREQ36`](Manager-Agent.md#fm-areq36-claude-codes-manager-sessions-are-made-by-the-proxy-fed-baseline),
+  operator, 2026-11-24 ([`FM-REQ36`](Manager-Agent.md#fm-req36-claude-codes-manager-sessions-are-made-by-the-proxy-fed-baseline),
   "The seeded start"): the proxy answers the baseline with scripted turns
   whose tool calls the agent executes, then hands off, and only forks are
   forwarded. The rules below: _Approved 2026-12-04 by ZK (FM20 seed-script rules)._
@@ -1505,7 +1505,7 @@ adapter> --manager-feed '{"role":"host",…}'`; roles `baseline` and `fork`
 
 ### Prefix normalization (Manager forks)
 
-_Serves: [`FM-AREQ34`](Manager-Agent.md#fm-areq34-each-agents-manager-session-mechanism-is-the-most-efficient-one-buildable), [`FM-AREQ37`](Manager-Agent.md#fm-areq37-claude-code-acp-and-agy-have-decided-manager-mechanisms)._
+_Serves: [`FM-REQ34`](Manager-Agent.md#fm-req34-each-agents-manager-session-mechanism-is-the-most-efficient-one-buildable), [`FM-REQ37`](Manager-Agent.md#fm-req37-claude-code-acp-and-agy-have-decided-manager-mechanisms)._
 
 The proxy rewrites the unstable details that a forked or resumed session puts
 early in its requests back to the values its baseline sent, so that the fork
@@ -1513,7 +1513,7 @@ reads the baseline's provider cache. The technique, how a request is matched
 to its baseline and the risks are in
 [Manager Agent → Prefix normalization](Manager-Agent.md#prefix-normalization-g).
 
-◐ **Production for agy** (operator decision 2026-11-15, `FM-AREQ37`: agy's
+◐ **Production for agy** (operator decision 2026-11-15, `FM-REQ37`: agy's
 Manager sessions are in-process `ForkConversation` forks with prefix
 normalization), in `llm_api_proxy::prefix_normalization`:
 
@@ -1690,7 +1690,7 @@ non-goal.
 
 ## Asynchronous question rewrite
 
-_Serves: AP-AREQ1._ It is built in the transparent-capture MITM
+_Serves: AP-REQ1._ It is built in the transparent-capture MITM
 (`crates/llm-api-proxy/src/question_rewrite/`). The general correction pipeline
 above (M5/M6 of [Active-Proxy.milestones.org](../milestones/Active-Proxy.milestones.org))
 is not a prerequisite. The rewrite is a **tool substitution**, not a

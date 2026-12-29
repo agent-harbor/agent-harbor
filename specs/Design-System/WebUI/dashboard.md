@@ -15,12 +15,12 @@ left sidebar is widened past its card breakpoint or maximized.
 Surfaces covered:
 
 - `Pages/Dashboard` (`/dashboard`, reached from the hamburger menu;
-  [WebUI-PRD.md → WHOME-AREQ1](../../WebUI-PRD.md#whome-areq1-the-app-opens-on-the-new-conversation-page-the-dashboard-is-a-page-of-its-own)):
+  [WebUI-PRD.md → WHOME-REQ1](../../WebUI-PRD.md#whome-req1-the-app-opens-on-the-new-conversation-page-the-dashboard-is-a-page-of-its-own)):
   the draft card, the filter bar, the task cards
   (`TaskFeedTasksSection` → `TaskCard`) and the session cards
   (`TaskFeedSessionsSection` → `SessionCardView`), "Show more", the footer.
 - The left sidebar's card grid
-  ([WebUI-PRD.md → WHOME-AREQ3](../../WebUI-PRD.md#whome-areq3-widening-a-sidebar-reflows-it-a-double-click-on-its-toggle-maximizes-it)):
+  ([WebUI-PRD.md → WHOME-REQ3](../../WebUI-PRD.md#whome-req3-widening-a-sidebar-reflows-it-a-double-click-on-its-toggle-maximizes-it)):
   `LiveSessionCard` for sessions and `CardFrame` (the session card's frame
   around sidebar rows) for conversations, branches and History entries.
 - The card's parts and phase panels: `TaskCard` tiers (hero / expanded /
@@ -34,7 +34,7 @@ Surfaces covered:
   `ExecutorSummary` (fleet badge and its dropdown), `Pages/Org Chart`
   (`/org-chart`, in the app frame), the Promotion Monitor plugin panel, inbox items and TUI band
   stories (panels on the Analytics/dashboard panel grid,
-  [Plugin-Framework.md → PF-AREQ1](../../Plugin-Framework.md#pf-areq1-a-panel-can-ask-for-the-whole-row)).
+  [Plugin-Framework.md → PF-REQ1](../../Plugin-Framework.md#pf-req1-a-panel-can-ask-for-the-whole-row)).
 
 ## 1. Purpose and top workflows
 
@@ -42,7 +42,7 @@ The dashboard is the operator's **overview of every running and recent piece
 of work** when the left sidebar's tree is not enough: more cards on screen,
 richer per-task status, stronger filters
 ([Dashboard Layout](../../WebUI-PRD.md#dashboard-layout),
-[WDASH-AREQ1](../../WebUI-PRD.md#wdash-areq1-the-dashboard-lists-every-session-the-server-knows-statusdelivered)).
+[WDASH-REQ1](../../WebUI-PRD.md#wdash-req1-the-dashboard-lists-every-session-the-server-knows-statusdelivered)).
 The maximized sidebar gives the same cards in place, without a navigation.
 Users: a professional developer supervising 3–50 concurrent agent sessions.
 
@@ -69,7 +69,7 @@ Users: a professional developer supervising 3–50 concurrent agent sessions.
 - **DASH-1** The dashboard renders in the app frame with the shared top bar
   and the single-row status/footer bar; the top bar's height, background,
   border and icon buttons are identical to the home page's
-  (`shell` group; [TDP-AREQ18](../../WebUI-Task-Details-Page.md#tdp-areq18-the-top-bar-is-one-decluttered-row-shared-by-every-page)).
+  (`shell` group; [TDP-REQ18](../../WebUI-Task-Details-Page.md#tdp-req18-the-top-bar-is-one-decluttered-row-shared-by-every-page)).
   Any deviation must be named in the review as a defect of the dashboard, not
   of the shell.
 - **DASH-2** Order inside the scroll area, top to bottom: fleet launch notices
@@ -97,7 +97,7 @@ Users: a professional developer supervising 3–50 concurrent agent sessions.
   (today 7 px — fails); the status dot ≥ 6 px and paired with the status text.
 - **DASH-7** The opened list (today a native `<select>`) uses the shared popup
   surface of
-  [WUI-AREQ2](../../WebUI-PRD.md#wui-areq2-popups-stand-out-from-the-page) if
+  [WUI-REQ2](../../WebUI-PRD.md#wui-req2-popups-stand-out-from-the-page) if
   it is custom; a native list is acceptable only if the control at rest meets
   DASH-4/5. Either way the capture must show it open (§9).
 - **DASH-8** When the filters hide every card: a one-line "No sessions match
@@ -137,7 +137,7 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
   fill must be ≥ 3:1 against the track. Height 6 px compact, 8 px hero,
   with the `completed/total` count in its `title`. Clicking opens the
   Task Progress Viewer **anchored below the bar** as the top bar's pie does
-  ([TDP-AREQ19](../../WebUI-Task-Details-Page.md#tdp-areq19-the-pie-opens-an-anchored-progress-popup-headed-by-the-branch-name)),
+  ([TDP-REQ19](../../WebUI-Task-Details-Page.md#tdp-req19-the-pie-opens-an-anchored-progress-popup-headed-by-the-branch-name)),
   not a centred modal (today a modal variant exists — fails).
 - **DASH-14** **Research threads panel:** each thread one line, status dot
   (active pulses, completed static), query truncated with tooltip, "+N more"
@@ -169,7 +169,7 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
   in `components` captures must be indistinguishable in frame, padding, type
   sizes and pill style.
 - **DASH-21** Title is the prompt; else the `--description`; else the fleet
-  server; else "Agent on host" ([WDASH-AREQ1](../../WebUI-PRD.md#wdash-areq1-the-dashboard-lists-every-session-the-server-knows-statusdelivered)).
+  server; else "Agent on host" ([WDASH-REQ1](../../WebUI-PRD.md#wdash-req1-the-dashboard-lists-every-session-the-server-knows-statusdelivered)).
   Long prompts clamp to 2 lines; long paths in activity rows truncate in the
   middle or end with an ellipsis, never overflow the card.
 - **DASH-22** States each have a story and are distinguishable by glyph and
@@ -202,11 +202,11 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
   rendered; no layout jump > 8 px when data arrives.
 - **DASH-29** **Error:** a one-line inline error above the grid with Retry;
   the last good list stays (same rule as
-  [TDP-AREQ12](../../WebUI-Task-Details-Page.md#tdp-areq12-the-sessions-sidebar-never-silently-empties)).
+  [TDP-REQ12](../../WebUI-Task-Details-Page.md#tdp-req12-the-sessions-sidebar-never-silently-empties)).
 - **DASH-30** **Many items:** 50 cards render without overlap; the paging line
-  is reachable; scroll rail per TDP-AREQ23 (hidden until hover).
+  is reachable; scroll rail per TDP-REQ23 (hidden until hover).
 - **DASH-31** **Undelivered inventory and Managers strip** — specified
-  ([FM-AREQ44](../../Manager-Agent.md#fm-areq44-the-undelivered-inventory),
+  ([FM-REQ44](../../Manager-Agent.md#fm-req44-the-undelivered-inventory),
   [Managers Strip](../../WebUI-PRD.md#managers-strip)) but not built; when
   built they sit above the task grid as one row each and follow DASH-20's
   frame. Not judged until they exist.
@@ -221,7 +221,7 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
   (DASH-20). Conversation, branch and History cards today are rows inside the
   card frame with `p-1` — they must have the same outer padding (12–16 px),
   title size (13 px semibold) and header structure (pie · title · count of
-  [WHOME-AREQ8](../../WebUI-PRD.md#whome-areq8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count))
+  [WHOME-REQ8](../../WebUI-PRD.md#whome-req8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count))
   as a session card, so a mixed grid reads as one family.
 - **DASH-34** Group headings (Manager conversations, Active Branches,
   History) span the full grid width above their cards, in the LSB heading
@@ -231,7 +231,7 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
   width.
 - **DASH-36** Maximizing animates the width in ≤ 150 ms and the reflow
   produces no intermediate frame with overlapping cards; the URL is unchanged
-  (WHOME-AREQ3). With motion off (Design-System.md § Motion) the change is instant.
+  (WHOME-REQ3). With motion off (Design-System.md § Motion) the change is instant.
 - **DASH-37** The selected (route's) session card shows the selected style of
   DASH-24 in the grid as well; the nested-selected case highlights the
   ancestor card and expands it to show the row.
@@ -384,7 +384,7 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
 - **DASH-63** Disabled actions (e.g. Stop while stopping): 50 % opacity plus
   `cursor-not-allowed` and a tooltip saying why.
 - **DASH-64** Motion: running dots pulse at the slower period of
-  [WHOME-AREQ8](../../WebUI-PRD.md#whome-areq8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count);
+  [WHOME-REQ8](../../WebUI-PRD.md#whome-req8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count);
   activity rows scroll up in ≤ 200 ms; at most one pulsing element per card;
   with motion off (Design-System.md § Motion) nothing pulses, shimmers or slides.
 
@@ -518,7 +518,7 @@ the ExecutorSummary dropdown — all need popup-open stories (below).
   filter bar and the keyboard.
 - Popup-open: `components-taskfeed-taskfeedheader--repo-list-open`,
   `--status-list-open` and `task-feed-taskcard--progress-popup-open`: those
-  component stories are hand-written props (on the WTA-AREQ10 rule-6
+  component stories are hand-written props (on the WTA-REQ10 rule-6
   allowlist); the popups come as `pages-dashboard--*` plays instead.
 - `components-workspacesidebar--full-screen-nested-selected` (see
   [left-sidebar.md](left-sidebar.md)).

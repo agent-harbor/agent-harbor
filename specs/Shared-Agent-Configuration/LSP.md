@@ -11,7 +11,7 @@ last_updated: 2026-12-04
 # Language servers
 
 > ☐ Proposed. Part of [Shared Agent Configuration](README.md). Serves
-> SAC-AREQ2, SAC-AREQ3 and SAC-AREQ4. Security-critical (a server is a
+> SAC-REQ2, SAC-REQ3 and SAC-REQ4. Security-critical (a server is a
 > command the agent runs; [README § Security](README.md#security)).
 
 Five surveyed agents start language servers to give the model diagnostics, or

@@ -22,7 +22,11 @@
 //!   ([`AgentStartArgs::project_host_home_credentials`]) and handed to the
 //!   adapter in its environment; in remote mode the adapter is wrapped in the
 //!   device relay ([`remote_llm_proxy::prepare_agent_command`]), whose
-//!   process the server then runs in the adapter's place.
+//!   process the server then runs in the adapter's place. A Cursor CLI
+//!   adapter is asked first, at the start of the selection, before anything
+//!   reaches the proxy
+//!   ([`ah_agents::agent_init::refuse_another_program_named_cursor_agent`]);
+//!   the relay wraps the command that answered.
 //!
 //! [`AdapterSelection::pool_key`] names the account, so the server keys its
 //! adapter processes by (agent, account).
@@ -198,7 +202,16 @@ impl AdapterSelection {
 pub async fn select_for_adapter(
     request: AdapterSelectionRequest<'_>,
 ) -> anyhow::Result<AdapterSelection> {
-    let command = request.adapter.to_command_string();
+    // A Cursor CLI adapter is asked first, before remote mode is decided, an
+    // account is chosen or the proxy hears of the session, as the server
+    // starts it: on its PATH, in its directory. The command that answered is
+    // the one launched, or wrapped in the device relay.
+    let adapter = ah_agents::agent_init::refuse_another_program_named_cursor_agent(
+        request.adapter,
+        &ah_agents::agent_init::AgentInitConfig::new(),
+    )
+    .await?;
+    let command = adapter.to_command_string();
     // Remote mode is decided for the adapter as for the ACP client's bridged
     // agent (decision Q96): `acp` or the served agent in `direct-agents`
     // launches it directly, and an adapter remote mode cannot serve is
@@ -236,7 +249,7 @@ pub async fn select_for_adapter(
                 account: None,
             },
             served_agent: None,
-            adapter: request.adapter.clone(),
+            adapter,
             session_id: request.session_id.to_string(),
             cwd: request.cwd.map(Path::to_path_buf),
             launch: None,
@@ -276,7 +289,7 @@ pub async fn select_for_adapter(
     Ok(AdapterSelection {
         key,
         served_agent: Some(served_agent),
-        adapter: request.adapter.clone(),
+        adapter,
         session_id: request.session_id.to_string(),
         cwd: request.cwd.map(Path::to_path_buf),
         launch: Some(launch),
@@ -434,6 +447,8 @@ async fn prepare_remote_launch(
     session_id: &str,
     selected: Option<String>,
 ) -> anyhow::Result<PreparedAdapterLaunch> {
+    // Behind the relay the ACP spawn sees only the relay: `adapter` is the
+    // command that answered the question `select_for_adapter` asked first.
     let mut config = AgentLaunchConfig::new(home);
     if let Some(cwd) = cwd {
         config = config.working_dir(cwd.to_path_buf());

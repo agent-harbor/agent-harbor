@@ -6,7 +6,7 @@ last_updated: 2026-11-26
 # Backlog Remedies
 
 > **Status:** ☐ Proposed, 2026-11-09. Serves
-> [FBAL-AREQ5](Fleet-Balance.md#fbal-areq5-a-backlog-deficit-can-be-remedied-with-automated-help).
+> [FBAL-REQ5](Fleet-Balance.md#fbal-req5-a-backlog-deficit-can-be-remedied-with-automated-help).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite. Record, lifecycle,
 > autonomy and spend rules: [Remedies.md](Remedies.md).
 
@@ -22,7 +22,7 @@ find defects worth fixing. Every remedy here is free in money. They cost quota a
 is exactly the surplus a backlog deficit leaves unused.
 
 _Amended 2026-11-25 (✓ approved by the operator 2026-11-26, "Yes, approve both",
-[FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted))._
+[FBAL-REQ16](Fleet-Balance.md#fbal-req16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted))._
 The operator: "If there are more subscriptions, we need more hardware to
 utilize them, then we need enough of a backlog to define what the agents
 should be working on." The backlog is the last link of the chain that grows
@@ -34,7 +34,7 @@ is well defined when it states how its fix is verified ("well defined issues
 with clear verification criteria can often be fixed without steering").
 Triage records those criteria (below, **Untriaged issues**), and a hunted
 issue becomes ready only with a failing test
-([FBAL-AREQ10](Fleet-Balance.md#fbal-areq10-a-hunted-finding-is-provisional-until-a-test-demonstrates-it)).
+([FBAL-REQ10](Fleet-Balance.md#fbal-req10-a-hunted-finding-is-provisional-until-a-test-demonstrates-it)).
 
 _Amended 2026-11-26._ The operator (verbatim): "I think it's the manager
 agent job to set up the workspace properly with triggers for issue hunting
@@ -71,7 +71,7 @@ what waits on the operator and how much ready work each item would release:
 - sessions blocked on a question, a permission or a login.
 
 Only the operator can approve a spec change or a plan
-([FM-AREQ1](../Manager-Agent.md#fm-areq1-one-point-of-contact-who-turns-requests-into-owned-initiatives)).
+([FM-REQ1](../Manager-Agent.md#fm-req1-one-point-of-contact-who-turns-requests-into-owned-initiatives)).
 The fleet manager can still prepare drafted answers where the answering timeline
 allows them
 ([Agent-Question-Automation.md → The answering timeline](../Agent-Question-Automation.md#the-answering-timeline)).

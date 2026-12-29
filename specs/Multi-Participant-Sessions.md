@@ -182,9 +182,9 @@ guessing.
 When the participant whose first appearance brings the preamble is another agent (a trusted
 `PeerAgent`), its tag line opens the delivered text: the tag
 (`[agent message from <session name> (<host>) via Agent Harbor, not typed by the operator]`,
-ANC-AREQ7), then the preamble and the join announcement, then the tag again and the message. The
+ANC-REQ7), then the preamble and the join announcement, then the tag again and the message. The
 turn's first line therefore always names the agent, and the message still follows its own header
-line, where a reader of the message's words finds them (approved with ANC-AREQ7's fallback on
+line, where a reader of the message's words finds them (approved with ANC-REQ7's fallback on
 2026-12-09 by ZK, relayed by agent-upgrades).
 
 ### 2. Join and leave announcements
@@ -279,10 +279,10 @@ kind: "agent", session: <session name> })` and rendered to the recipient exactly
 participant message — resuming the recipient if it is dormant. A sender in the same
 tenant trust domain is `Trusted` and gets the agent tag line in the fleet tooling's style,
 `[agent message from <session name> (<host>) via Agent Harbor, not typed by the operator]`
-(approved 2026-12-09 by ZK, relayed by agent-upgrades; ANC-AREQ7), so a turn it starts is never
+(approved 2026-12-09 by ZK, relayed by agent-upgrades; ANC-REQ7), so a turn it starts is never
 read as the operator's own. The host is the server's record of that session, or `(host not
 reported)` when it records none, and both names are reduced to plain identifier characters
-(ANC-AREQ7 § "The fallback mimics the fleet tooling"); a
+(ANC-REQ7 § "The fallback mimics the fleet tooling"); a
 sender across a trust boundary (e.g. a [delegated agent](Delegated-Agent-Layer.md)) is
 `Untrusted` and wrapped. A **human** recipient's reply arrives as an attributed
 `ChannelParticipant` (`[from: Dana (sre), replying]`). Loop-prevention and rate limits

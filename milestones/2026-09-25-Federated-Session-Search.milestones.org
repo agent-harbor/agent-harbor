@@ -61,12 +61,17 @@
 
 *** Deliverables
     - [ ] Define `SearchNativeSessionsRequest` and `SearchNativeSessionsResponse` in `ah-core::control_plane_wire` and protobuf schemas.
-    - [ ] Implement executor RPC multiplexer in `ah-server` allowing parallel broadcast across all actively enrolled executor connections.
+    - [ ] Implement executor RPC multiplexer in `ah-server` allowing parallel broadcast across the enrolled executor connections in the caller's scope.
+    - [ ] Take the scope (tenant, principal, teams) from the caller's authenticated identity, send it with each request, and check it again on the executor. Skip stores without a known owner, and mark the result as partial (spec §3.3).
     - [ ] Implement per-executor timeout enforcement (default 3000 ms) and graceful partial response aggregation: `done` counts completed, timed-out and failed nodes, and a closed client stream cancels the query's outstanding executor requests (spec §3.1, §3.3).
 
 *** Verification
     - test_name: test_server_to_executor_search_broadcast_aggregates_responses
       description: Verifies that an incoming search request on ah-server fans out concurrently to multiple connected mock executors and collects all returned hits.
+      status: pending
+
+    - test_name: test_search_reaches_only_the_callers_scope
+      description: With two tenants and one executor shared by two teams, a member of team A gets no hit from team B's store and none from the other tenant, also when the request names that tenant. A store without a known owner is skipped and the result is marked partial. The owner of an owner-scoped executor gets its hits.
       status: pending
 
     - test_name: test_server_search_gracefully_handles_slow_or_failing_executor

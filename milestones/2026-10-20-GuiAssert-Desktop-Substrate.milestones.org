@@ -894,7 +894,7 @@ Harbor's policy layers, remote view, speech capture and
   description: The computer-use suites are green on Linux, macOS and Windows with the native backends deleted, and no Agent Harbor source spawns grim, wf-recorder, wtype, wlrctl, screencapture or tesseract for desktop automation.
   status: pending
 
-** GA7: Daemon-mediated desktop input, and the Agent Harbor grant identity (DMI-AREQ1)
+** GA7: Daemon-mediated desktop input, and the Agent Harbor grant identity (DMI-REQ1)
 :PROPERTIES:
 :status: in_progress
 :depends_on: GA3
@@ -907,7 +907,7 @@ Claimed 2026-11-03 by the GA7 implementation session; committed by the GA7
 review on 2026-11-04. Partially implemented: see the status block below.
 Design, current behavior (M1-M8), authorization model, lifecycle and the open
 decision D6 (recommended default, pending the operator) are in
-[[file:../specs/Computer-Use/Computer-Use.md][Computer-Use.md]] § "Daemon-mediated desktop input (DMI-AREQ1)"; the
+[[file:../specs/Computer-Use/Computer-Use.md][Computer-Use.md]] § "Daemon-mediated desktop input (DMI-REQ1)"; the
 =ah= side is in [[file:../specs/CLI/desktop.md][CLI/desktop.md]] § "Daemon-mediated execution on macOS". The
 finding that motivates it is recorded in
 =issues/2026-11-02-desktop-input-run-by-the-ah-cli-cannot-hold-a-stable-macos-grant-inside-tmux.org=.
@@ -1040,13 +1040,13 @@ second-slice verification were the implementer's and were not repeated here.
 
 Spec gaps (recorded here; the approved spec text is not edited):
 
-1. DMI-AREQ1 and =CLI/desktop.md= name the capabilities =read= and =input= only.
+1. DMI-REQ1 and =CLI/desktop.md= name the capabilities =read= and =input= only.
    The =observe= and =capture= classes, and =read= as the umbrella of both, are a
    decision of this slice. So is =input= admitting the =observe= and =capture=
    classes: it is a superset, not a sibling, so the rule "no class admits
    another's verbs" does not hold for =input=. Approve both shapes into the spec
    or change them.
-2. The rate limit is stated for "input events" (DMI-AREQ1 item 5). Observation
+2. The rate limit is stated for "input events" (DMI-REQ1 item 5). Observation
    and capture spend the same per-session bucket, so reads cannot pass the input
    limit. Decide whether reads get a bucket of their own.
 3. Consent is asked at the "first input request" (item 4). The implementation
@@ -1121,7 +1121,7 @@ Not done (open; the report lists them as deviations):
   GA8 to show.
 - The macOS link check (no =macos_substrate= symbol in the thin client) is not
   done.
-- Password and secure-field exclusion (Computer-Use.md § DMI-AREQ1, item 5:
+- Password and secure-field exclusion (Computer-Use.md § DMI-REQ1, item 5:
   "password and secure fields stay excluded") is not implemented for the input
   verbs. The daemon does not inspect the focused element before =type= or =key=.
 - =ah desktop resume= is not in the approved wording of CLI/desktop.md or
@@ -1152,7 +1152,7 @@ Deliverable boxes stay unchecked: none is fully satisfied by the above.
 Coordination note (2026-11-18, AQ7): GA7 has had no owner since 2026-11-04.
 The D6 work (approved 2026-11-12) is carried by AQ7 of
 [[file:2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org][Agent-Driven-Acquisition-Gaps]]
-(entry "AQ7: macOS desktop control from tmux (DMI-AREQ1)"): the macOS launchd
+(entry "AQ7: macOS desktop control from tmux (DMI-REQ1)"): the macOS launchd
 start of the daemon in =ensure_daemon_running=, the hand-over of a CLI-child
 daemon to a launchd-started successor before a desktop request, the removal of
 =daemon-not-eligible=, and the NEEDS-LIVE checks below. Status, tests and the
@@ -1219,7 +1219,7 @@ Needs a real Mac; nothing here is claimed until the operator runs it.
     =ah_audit= line and that no input happens). The same tool with no route
     selected still describes the request.
 
-** GA8: ah health desktop checks and grant fix actions; ah desktop doctor deprecated (HLTH-AREQ1, HLTH-AREQ2)
+** GA8: ah health desktop checks and grant fix actions; ah desktop doctor deprecated (HLTH-REQ1, HLTH-REQ2)
 :PROPERTIES:
 :status: in_progress
 :depends_on: GA7
@@ -1227,7 +1227,7 @@ Needs a real Mac; nothing here is claimed until the operator runs it.
 :complexity: medium
 :END:
 
-Proposed, unclaimed (recommended owner: the CLI/health owner working with the GA7 session). Spec: [[file:../specs/CLI/repo.md][CLI/repo.md]] § "Authoritative requirements for ah health", "Check registry and issues", "ah health fix-accessibility", "fix-screen-recording", "fix-daemon" and the open choices D1-D7; [[file:../specs/CLI/desktop.md][CLI/desktop.md]] § "ah desktop doctor (deprecated)". The registry is added beside the existing collectors (=health/mod.rs=), which are not rewritten.
+Proposed, unclaimed (recommended owner: the CLI/health owner working with the GA7 session). Spec: [[file:../specs/CLI/repo.md][CLI/repo.md]] § "Requirements for ah health", "Check registry and issues", "ah health fix-accessibility", "fix-screen-recording", "fix-daemon" and the open choices D1-D7; [[file:../specs/CLI/desktop.md][CLI/desktop.md]] § "ah desktop doctor (deprecated)". The registry is added beside the existing collectors (=health/mod.rs=), which are not rewritten.
 
 *** Deliverables
 

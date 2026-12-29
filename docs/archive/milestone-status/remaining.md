@@ -30,7 +30,7 @@ The “production-ready” conclusion does not establish all twelve earlier item
   at 9893 and [test_fd_open_write_copyup_from_lower](../../../crates/agentharborfs-core/src/tests/unix.rs)
   at 1322. These do not resolve the observations of an internal review record
   on macOS. Check the CLI's socket override tests at 9528–9578 and staging
-  code at 2704 against [MACSB-AREQ4](../../../specs/Sandboxing/Local-Sandboxing-on-macOS.md).
+  code at 2704 against [MACSB-REQ4](../../../specs/Sandboxing/Local-Sandboxing-on-macOS.md).
   The full overlay remains with [Native Session Migration](../../../milestones/Native-Session-Migration.milestones.org)
   lines 122–129, awaiting [BPP-M4](../../../milestones/2026-11-02-Background-Process-Packaging.milestones.org)
   (signed FSKit delivery check at 3730).
@@ -41,7 +41,7 @@ The “production-ready” conclusion does not establish all twelve earlier item
 - **10 and 12.** Archive the proposed prebuilt image, sub-100 ms benchmark,
   Seatbelt-only comparison and decision criteria (lines 375–459) alongside
   the four alternatives. The CLI already selects between approaches at
-  2650–2708. MACSB-AREQ4 specifies the full FSKit root in place of the
+  2650–2708. MACSB-REQ4 specifies the full FSKit root in place of the
   proposed minimal image. Neither prototype nor performance target is certified.
 - **11 (March 6–7).** MACINT-M2 retains limits, input validation, audit,
   timeout, cleanup and recovery. Server lines 2920 and 3802 handle inactivity.

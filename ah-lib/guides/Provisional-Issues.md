@@ -182,7 +182,7 @@ A review that finds nothing has produced a result. Do not fill a quota.
 
 A finding that would change something the developer has stated as a requirement is not an issue.
 It is a question for the developer:
-[Spec-Driven-Development.md](Spec-Driven-Development.md#authoritative-requirements-vs-design),
+[Spec-Driven-Development.md](Spec-Driven-Development.md#requirements-vs-design),
 rule 6.
 
 ## Confirming: the adversarial test

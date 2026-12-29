@@ -60,12 +60,12 @@ search over it.
 | Sealed-to-public-key write path                      | ☐      | Planned for history and `.ahr` recordings in SDS4; reused here                                                                               |
 | Capture tool, archive store, search, trust modes     | ☐      | This spec                                                                                                                                    |
 
-## Authoritative Requirements
+## Requirements
 
 `[status:proposed]`: drafted from the developer's request of 2026-10-20 and
 awaiting confirmation.
 
-### SAA-AREQ1: Capture is off until its owner opts in, per trust mode
+### SAA-REQ1: Capture is off until its owner opts in, per trust mode
 
 Nothing is captured until the person who owns the archive turns capture on
 for that mode: the user for personal recall, the user or the launch for an
@@ -73,7 +73,7 @@ agent session's archive, the organization for monitoring. Observed: on a fresh
 install no capture process runs and no archive file exists. Enabling one mode
 does not enable another.
 
-### SAA-AREQ2: Monitoring is never covert
+### SAA-REQ2: Monitoring is never covert
 
 When an archive is being captured for anyone other than the person at the
 screen (organization monitoring), a persistent indicator the monitored person
@@ -81,7 +81,7 @@ can see says so, and the person can see the policy that governs it.
 Observed: with monitoring on, the indicator is present on every display and
 in the system tray or menu bar. Disabling it ends capture instead of hiding it.
 
-### SAA-AREQ3: Text first, pixels second
+### SAA-REQ3: Text first, pixels second
 
 The capture prefers structured content (the accessibility tree, window and
 application metadata, URLs) and falls back to images plus OCR or computer
@@ -90,7 +90,7 @@ accessibility-first rule of desktop automation. Observed: an archive entry for
 an accessible application carries its text and element structure without OCR.
 OCR output appears only for windows that expose no usable text.
 
-### SAA-AREQ4: The capture path cannot read the archive
+### SAA-REQ4: The capture path cannot read the archive
 
 The process that captures and writes the archive holds only a public key.
 Reading the archive needs the private key, which the capture path never has.
@@ -98,7 +98,7 @@ Observed: a compromised capture process, or malware that takes over its
 memory, can append to the archive but cannot decrypt anything already
 written, including its own earlier output.
 
-### SAA-AREQ5: Sensitive content is excluded before it is stored
+### SAA-REQ5: Sensitive content is excluded before it is stored
 
 Password fields, private-browsing windows, DRM-protected surfaces, the
 applications and sites on a deny list, and any period the user paused are
@@ -106,15 +106,15 @@ never written to the archive, not even encrypted. Observed: a capture during
 which a password is typed and a private window is open contains neither the
 password nor any frame or text from the private window.
 
-### SAA-AREQ6: The archive is a sensitive data source
+### SAA-REQ6: The archive is a sensitive data source
 
 Reads go through the daemon and obey every control of
-[Sensitive-Data-Sources.md](Sensitive-Data-Sources.md) (SDS-AREQ1 to
-SDS-AREQ8). Observed: an agent session without a `screen-activity` grant gets
+[Sensitive-Data-Sources.md](Sensitive-Data-Sources.md) (SDS-REQ1 to
+SDS-REQ8). Observed: an agent session without a `screen-activity` grant gets
 nothing from it on any path, and a granted one gets masked, budgeted,
 audited results.
 
-### SAA-AREQ7: Search runs where the key is
+### SAA-REQ7: Search runs where the key is
 
 Decryption and search happen only in a component that holds the read key:
 the user's daemon after unlock, or a remote key holder that has proved its
@@ -122,14 +122,14 @@ identity (see the custody spec). Observed: an archive copied to another
 machine, or hosted by a holder that never received the key, can be stored and
 returned but not searched.
 
-### SAA-AREQ8: Retention is bounded and enforced
+### SAA-REQ8: Retention is bounded and enforced
 
 Every archive has a retention limit, by age and by size, and deletes what
 falls outside it. Organization archives follow the organization's retention
 policy, and the user can see it. Observed: entries older than the limit are
 gone from disk after the next sweep, including their images and index rows.
 
-### SAA-AREQ9: The archive cannot launder Agent Harbor content past its controls
+### SAA-REQ9: The archive cannot launder Agent Harbor content past its controls
 
 Agent Harbor's own windows (the Electron GUI, the WebUI in any browser tab
 served by the daemon, the TUI's terminal window) display content that is
@@ -203,15 +203,15 @@ For each change it writes an **entry**:
 - for agent sessions: the session id, and the agent action that preceded the
   change (from the automation log), so a reviewer can see cause and effect.
 - when the user has opted to archive Agent Harbor's own windows
-  (SAA-AREQ9): the data source the window shows (`llm-chat-history`, a
+  (SAA-REQ9): the data source the window shows (`llm-chat-history`, a
   session's history, and so on), taken from the window's identity, not from
   its text. An entry with no source label is plain screen activity.
 
-Exclusions are applied **before** an entry is formed (SAA-AREQ5): secure text
+Exclusions are applied **before** an entry is formed (SAA-REQ5): secure text
 fields (the accessibility role, and the OS secure-input state on macOS),
 private and incognito windows, surfaces the OS marks as protected (DRM, or
 windows that opt out of capture), the deny list, pause, and Agent Harbor's
-own windows (SAA-AREQ9; identified by process code identity and, for the
+own windows (SAA-REQ9; identified by process code identity and, for the
 WebUI, by the daemon's origin in the browser's URL). An excluded
 region is blacked out in the image and dropped from the text, and the entry
 records only that an exclusion happened.
@@ -346,16 +346,16 @@ native library is adopted. The reasons, from the measurements:
 Chosen from the Linux measurements above; to be revisited when macOS and
 Windows are measured.
 
-| Parameter                       | Default                                                                                                    | Why                                                                                                                                                                                                                                                                                                                                      |
-| ------------------------------- | ---------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Accessibility snapshot interval | 1 s, stored only on change                                                                                 | The text-first pipeline (SAA-AREQ3) costs 6.2 % of a core and 0.54 MiB an hour at this rate, the cheapest record of what was on screen                                                                                                                                                                                                   |
-| Accessibility full snapshot     | interval 5 min (the keyframe rule above), deltas between                                                   | 11 full snapshots and 905 deltas an hour; a reader needs one full snapshot and the deltas after it                                                                                                                                                                                                                                       |
-| SSIM change threshold           | 0.1 on `1 - SSIM` of the most-changed 4x4 tile                                                             | Half of the samples above 0.05 fall between 0.05 and 0.1: small changes, whose text the accessibility pipeline records anyway; above 0.1 the count falls only 17 % more by 0.15, so a higher threshold saves little and risks missing a new line                                                                                         |
-| SSIM sample interval            | 5 s, and only for windows with no usable accessible text                                                   | At 1 s the pixel pipeline costs 17.9 % of a core, nearly all of it GuiAssert's image work, which scales with the sample rate; at 5 s it costs 3.7–4.1 % (two shortened runs) and stores about 27.5 MiB an hour (likely low; see the method); a change is still recorded within 5 s                                                       |
-| Pixel keyframe interval         | 5 min (the keyframe rule above), diffs of changed 32-px blocks between                                     | 12 keyframes and 619 diffs an hour; no diff chain (diffs are against the last keyframe)                                                                                                                                                                                                                                                  |
-| Entry frequency ceiling         | one entry per pipeline per sample interval                                                                 | Follows from sampling; no burst can exceed it                                                                                                                                                                                                                                                                                            |
-| Continuous video                | off by default; 2 fps, hardware H.264 where available, else libx264 `veryfast` CRF 30, a keyframe a minute | The cheapest complete visual record (1.3 % of a core and 9.9 MiB an hour with VAAPI; 2.0 % and 21.6 MiB with libx264), but it has no per-change entries and exclusions (SAA-AREQ5) would have to be burned into every frame before encoding; for modes that require a full visual record (organization monitoring, agent-session review) |
-| GuiAssert `serve` restart       | every 20 requests                                                                                          | Bounds the daemon at about 20 × 12 MiB above its start (`ssim` peaked at 301 MiB PSS for the whole pipeline)                                                                                                                                                                                                                             |
+| Parameter                       | Default                                                                                                    | Why                                                                                                                                                                                                                                                                                                                                     |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Accessibility snapshot interval | 1 s, stored only on change                                                                                 | The text-first pipeline (SAA-REQ3) costs 6.2 % of a core and 0.54 MiB an hour at this rate, the cheapest record of what was on screen                                                                                                                                                                                                   |
+| Accessibility full snapshot     | interval 5 min (the keyframe rule above), deltas between                                                   | 11 full snapshots and 905 deltas an hour; a reader needs one full snapshot and the deltas after it                                                                                                                                                                                                                                      |
+| SSIM change threshold           | 0.1 on `1 - SSIM` of the most-changed 4x4 tile                                                             | Half of the samples above 0.05 fall between 0.05 and 0.1: small changes, whose text the accessibility pipeline records anyway; above 0.1 the count falls only 17 % more by 0.15, so a higher threshold saves little and risks missing a new line                                                                                        |
+| SSIM sample interval            | 5 s, and only for windows with no usable accessible text                                                   | At 1 s the pixel pipeline costs 17.9 % of a core, nearly all of it GuiAssert's image work, which scales with the sample rate; at 5 s it costs 3.7–4.1 % (two shortened runs) and stores about 27.5 MiB an hour (likely low; see the method); a change is still recorded within 5 s                                                      |
+| Pixel keyframe interval         | 5 min (the keyframe rule above), diffs of changed 32-px blocks between                                     | 12 keyframes and 619 diffs an hour; no diff chain (diffs are against the last keyframe)                                                                                                                                                                                                                                                 |
+| Entry frequency ceiling         | one entry per pipeline per sample interval                                                                 | Follows from sampling; no burst can exceed it                                                                                                                                                                                                                                                                                           |
+| Continuous video                | off by default; 2 fps, hardware H.264 where available, else libx264 `veryfast` CRF 30, a keyframe a minute | The cheapest complete visual record (1.3 % of a core and 9.9 MiB an hour with VAAPI; 2.0 % and 21.6 MiB with libx264), but it has no per-change entries and exclusions (SAA-REQ5) would have to be burned into every frame before encoding; for modes that require a full visual record (organization monitoring, agent-session review) |
+| GuiAssert `serve` restart       | every 20 requests                                                                                          | Bounds the daemon at about 20 × 12 MiB above its start (`ssim` peaked at 301 MiB PSS for the whole pipeline)                                                                                                                                                                                                                            |
 
 ### Capture building blocks as implemented (SDS15)
 
@@ -531,11 +531,11 @@ are unit tests over a scripted reader in `snapshot/tests.rs`.
 
 ### Trust modes
 
-| Mode            | Who enables it            | Who holds the read key                       | Visible to the person at the screen         |
-| --------------- | ------------------------- | -------------------------------------------- | ------------------------------------------- |
-| `personal`      | The user                  | The user (their vault)                       | Their own setting; indicator optional       |
-| `agent-session` | The user or the launch    | The user who launched the agent              | Shown in the session's task view            |
-| `org-monitored` | The organization's policy | The organization (org key), never the vendor | Mandatory, persistent indicator (SAA-AREQ2) |
+| Mode            | Who enables it            | Who holds the read key                       | Visible to the person at the screen        |
+| --------------- | ------------------------- | -------------------------------------------- | ------------------------------------------ |
+| `personal`      | The user                  | The user (their vault)                       | Their own setting; indicator optional      |
+| `agent-session` | The user or the launch    | The user who launched the agent              | Shown in the session's task view           |
+| `org-monitored` | The organization's policy | The organization (org key), never the vendor | Mandatory, persistent indicator (SAA-REQ2) |
 
 Each mode is a separate archive with its own key. An organization archive is
 encrypted to an organization key that the organization's administrators hold.
@@ -578,7 +578,7 @@ The archive reuses the write-only path planned for history and recordings in
   retention never reads as deletion, and a sweep interrupted after its
   transaction removes the remaining expired files on its next run. The index
   overwrites deleted pages (`secure_delete`) and the sweep checkpoints its
-  WAL, so expired text leaves no pages on disk (SAA-AREQ8). Organization
+  WAL, so expired text leaves no pages on disk (SAA-REQ8). Organization
   archives take their limits from organization policy.
 
 Residual leakage, accepted: chunk sizes and times reveal how much activity
@@ -594,7 +594,7 @@ there was and when, not what it was.
   source, in the query itself, before any match is scored or a snippet is
   cut, so an entry the principal may not read is neither returned nor
   counted. A returned labelled entry is charged to its source's budget and
-  masked as that source is (SAA-AREQ9).
+  masked as that source is (SAA-REQ9).
 - Optional semantic search through [Semantic-Index.md](Semantic-Index.md),
   computed where the key is. Embeddings are as sensitive as the text, so
   they are stored inside the encrypted index, never alongside the sealed
@@ -640,7 +640,7 @@ Rewind's capture no longer runs.
   before encoding. Whether full-record modes (organization monitoring,
   agent-session review) should use it is for SDS16 and SDS18 to decide.
 - **Images and masking.** Text is masked before it leaves the daemon
-  (SDS-AREQ7). Images can carry the same secrets. Options: return images only
+  (SDS-REQ7). Images can carry the same secrets. Options: return images only
   under a step-up grant, or redact OCR-detected secrets in the image.
 - **Organization archives and personal data.** Should an organization archive
   exclude the user's personal trust-mode windows (a personal browser profile),
@@ -666,6 +666,6 @@ Rewind's capture no longer runs.
 - Retention removes chunks and index rows past the limit.
 - A capture of the GUI and of the WebUI showing a fixture transcript contains
   none of it by default; with the opt-in, a session granted only
-  `screen-activity` cannot retrieve the transcript text (SAA-AREQ9).
+  `screen-activity` cannot retrieve the transcript text (SAA-REQ9).
 - Organization mode: the indicator is present on every display while capture
   runs, and capture stops when the indicator process is killed.

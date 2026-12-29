@@ -18,6 +18,8 @@
 # - checks.ah-fleet-hub-alone-eval-test: evaluation test of the hub module imported alone
 # - checks.ah-fleet-hub-no-idle-exit-eval-test: evaluation test that the hub never idles out
 #   and its unit restarts on a clean exit
+# - checks.ah-user-daemon-path-eval-test: evaluation test that the per-user startup
+#   service finds git, ssh and the profiles on its PATH
 # - checks.ah-fleet-hub-volume-eval-test: evaluation test of the hub's appliance mode
 # - checks.ah-oss-hub-appliance-eval-test: evaluation test of the OSS Hub appliance
 #   image configurations (nix/ah-oss-hub-images.nix), both architectures
@@ -214,6 +216,12 @@
               {
                 inherit pkgs system;
               };
+
+          # Evaluation test (no VM, a stub binary): the per-user startup
+          # service finds git, ssh and the profiles on its PATH.
+          ah-user-daemon-path-eval-test = import ./nixos-modules/tests/ah-user-daemon-path-eval-test.nix {
+            inherit pkgs system;
+          };
 
           # Evaluation test (no VM, a stub binary) of the fleet hub's appliance
           # mode: the /var/lib/ah hierarchy, RequiresMountsFor on every unit

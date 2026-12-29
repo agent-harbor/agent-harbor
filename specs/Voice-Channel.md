@@ -159,7 +159,7 @@ option of the brief; the reasons the user gave; any conditions and follow-ups, w
 is still open; and its confidence that it understood the user (high, medium or low), citing the
 turns that support it. The verdict is kept with the call's record. The hub keeps every call's record
 (its outcome, duration, decisions, and verdicts with their states) in its own store, so it survives
-a restart; the call history reads it ([WebUI-PRD.md → WCALL-AREQ7](WebUI-PRD.md#incoming-calls)).
+a restart; the call history reads it ([WebUI-PRD.md → WCALL-REQ7](WebUI-PRD.md#incoming-calls)).
 Writing the verdict is the only thing the
 assistant writes for the call, and it never writes into the workspace it reads. The verdict does not
 act on anything. What acts on it depends on how much the user has delegated:
@@ -514,7 +514,7 @@ The prompt must contain:
   glossary ([Glossary](Glossary.md)) and the names its specs give to components, requirements and
   milestones freely in the brief's plain words and in the live responder's summary, as they are, without
   swapping them for everyday words or explaining them ([The call brief](#the-call-brief)). A requirement or
-  milestone is named, not given by its id (WCALL-AREQ3, M12): ids, like every identifier, stay out of
+  milestone is named, not given by its id (WCALL-REQ3, M12): ids, like every identifier, stay out of
   speech. The live responder speaks the summary's words; its own prompt carries no vocabulary rule, since
   its context is limited. The thinking assistant's prompt carries the rule. The implementation must test
   that a glossary term the brief uses reaches the talker summary from the writer, and that the live
@@ -819,12 +819,12 @@ The WebUI must expose:
   context outside read-only summaries.
 - One ring per user, on every open tab and device, ended everywhere by the
   first answer, decline, "Later" or "Text me instead"
-  ([WebUI-PRD.md → WCALL-AREQ2](WebUI-PRD.md#wcall-areq2-one-ring-per-user-the-first-answer-stops-it-everywhere-statusproposed)).
+  ([WebUI-PRD.md → WCALL-REQ2](WebUI-PRD.md#wcall-req2-one-ring-per-user-the-first-answer-stops-it-everywhere-statusproposed)).
 - The verdict review after a call: Confirm, Edit or Discard; nothing is
   relayed before Confirm
-  ([WebUI-PRD.md → WCALL-AREQ5](WebUI-PRD.md#wcall-areq5-after-the-call-the-verdict-is-reviewed-statusproposed)).
+  ([WebUI-PRD.md → WCALL-REQ5](WebUI-PRD.md#wcall-req5-after-the-call-the-verdict-is-reviewed-statusproposed)).
 - The inbox voice mode's toggle, "Inbox by voice", which starts and ends it
-  ([WebUI-PRD.md → WCALL-AREQ6](WebUI-PRD.md#wcall-areq6-inbox-by-voice-turns-the-inbox-voice-mode-on-and-off-statusproposed)).
+  ([WebUI-PRD.md → WCALL-REQ6](WebUI-PRD.md#wcall-req6-inbox-by-voice-turns-the-inbox-voice-mode-on-and-off-statusproposed)).
 
 _The last three items: approved 2026-11-27 by ZK (call-surfaces
 question 1)._
@@ -1100,7 +1100,7 @@ mode off ends it at once, mid-item included. Nothing else turns an inbox item in
 session or manager starts one on its own.
 
 **Briefs.** Each item's brief is written by the Manager the way it processes any inbox item, by an
-event fork seeded from its journal ([Manager Agent → FM-AREQ25](Manager-Agent.md)), into the
+event fork seeded from its journal ([Manager Agent → FM-REQ25](Manager-Agent.md)), into the
 template of [The call brief](#the-call-brief), plain words first. The brief for the next item is
 prepared while the current one is discussed, so moving on does not wait for it. A brief states
 when its snapshot of the item was taken; an item whose question or state changed since then is
@@ -1108,7 +1108,7 @@ re-briefed before it is discussed.
 
 **The hub asks for each brief by
 a Manager event**, `inbox_item_brief_needed`
-([Manager-Agent.md → FM-AREQ25](Manager-Agent.md#fm-areq25-events-are-processed-by-short-lived-event-forks-seeded-from-the-journal-how-long-a-fork-lives-is-a-knob---loop-smart)):
+([Manager-Agent.md → FM-REQ25](Manager-Agent.md#fm-req25-events-are-processed-by-short-lived-event-forks-seeded-from-the-journal-how-long-a-fork-lives-is-a-knob---loop-smart)):
 for the first item when the mode starts, and for the next item each time an item becomes current.
 The voice side reads the brief as it reads a call request's
 (`GET /api/v1/manager/inbox-items/{itemId}/brief`). **When no brief is in time** (no Manager is
@@ -1155,12 +1155,12 @@ _Approved 2026-11-26 by ZK (call-demo question 8, B)._
 The surface the call is on decides how a verdict is reviewed, from its declared capabilities
 ([Surface capabilities](#surface-capabilities)):
 
-| Surface                                                              | The verdict is                                                                                                                                                                                                                                                            |
-| -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| No screen (a headset, a voice endpoint, a phone with its screen off) | read back and answered by voice ([Voice-Read-Back.md → What Is Read Back](Voice-Read-Back.md#what-is-read-back))                                                                                                                                                          |
-| A small screen (a phone)                                             | shown as a card; spoken only with `read_back_verdicts = "always"`                                                                                                                                                                                                         |
-| A desktop screen                                                     | the verdict review of [WebUI-PRD.md → WCALL-AREQ5](WebUI-PRD.md#wcall-areq5-after-the-call-the-verdict-is-reviewed-statusproposed)                                                                                                                                        |
-| A large screen, or a companion display                               | shown as a large card ([WebUI-PRD.md → WCALL-AREQ9](WebUI-PRD.md#wcall-areq9-a-large-screen-mode-readable-across-the-room-statusproposed)) **and** read back, since the user may be across the room; answered by voice, the remote or the keyboard, whichever comes first |
+| Surface                                                              | The verdict is                                                                                                                                                                                                                                                          |
+| -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| No screen (a headset, a voice endpoint, a phone with its screen off) | read back and answered by voice ([Voice-Read-Back.md → What Is Read Back](Voice-Read-Back.md#what-is-read-back))                                                                                                                                                        |
+| A small screen (a phone)                                             | shown as a card; spoken only with `read_back_verdicts = "always"`                                                                                                                                                                                                       |
+| A desktop screen                                                     | the verdict review of [WebUI-PRD.md → WCALL-REQ5](WebUI-PRD.md#wcall-req5-after-the-call-the-verdict-is-reviewed-statusproposed)                                                                                                                                        |
+| A large screen, or a companion display                               | shown as a large card ([WebUI-PRD.md → WCALL-REQ9](WebUI-PRD.md#wcall-req9-a-large-screen-mode-readable-across-the-room-statusproposed)) **and** read back, since the user may be across the room; answered by voice, the remote or the keyboard, whichever comes first |
 
 A verdict confirmed on any surface is confirmed everywhere, and the other surfaces show it as
 done.
@@ -1200,7 +1200,7 @@ The commands, in any mode:
   revision of the first.
 - ☐ A decision the user delegated is read back once, as "Recorded: <the decision>", with no
   question. "Undo" within 10 s takes it back, and the Manager relays it only after those 10 s. A
-  surface with a screen shows it as "Recorded as decided" (WCALL-AREQ5), with Undo for the same
+  surface with a screen shows it as "Recorded as decided" (WCALL-REQ5), with Undo for the same
   10 s.
   _These two: approved 2026-12-12 by ZK (call-demo's read-back questions)._
 
@@ -1243,7 +1243,7 @@ surface then becomes the call's **companion display**: it shows the call and its
 inputs act on them as the audio surface's would.
 
 The hub keeps each surface's latest declaration, and uses it to choose the verdict flow, to list
-the targets of **Show on…** (WCALL-AREQ9) and to find the surface that carries a companion
+the targets of **Show on…** (WCALL-REQ9) and to find the surface that carries a companion
 display's audio.
 
 ✓ A surface is **online** while at least one page is subscribed to the user's ring stream as it
@@ -1255,7 +1255,7 @@ _Approved 2026-12-12 by ZK (online surfaces)._
 
 ☐ A page that cannot subscribe, the display-only page of an older TV browser, polls the hub for
 the call shown on its surface instead (`GET /voice/surfaces/{surfaceId}/display`,
-[WebUI-PRD.md → WCALL-AREQ9](WebUI-PRD.md#wcall-areq9-a-large-screen-mode-readable-across-the-room-statusproposed)).
+[WebUI-PRD.md → WCALL-REQ9](WebUI-PRD.md#wcall-req9-a-large-screen-mode-readable-across-the-room-statusproposed)).
 Each poll counts its surface online for 10 s, five times its 2 s interval, so a TV that stops
 polling is offline within 10 s. _Approved 2026-12-17 by ZK (old-TV display page): an
 addition to the online surfaces approved the same day, so that Show on… reaches a polling TV._

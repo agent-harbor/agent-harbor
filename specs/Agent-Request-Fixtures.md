@@ -131,7 +131,7 @@ capture mechanism in `crates/llm-api-proxy/src/request_recorder.rs`:
   secrets). Because `agent`/`version` cannot be inferred from the wire, the launcher supplies them
   via `raw-tls-mitm-launch --agent/--agent-version/--request-log`; absent `--agent` the tee is a
   no-op and existing callers are unaffected. A live session's log carries the request bodies only
-  when fixtures are asked for ([LLM-Request-Capture.md](LLM-Request-Capture.md) LRC-AREQ8): set
+  when fixtures are asked for ([LLM-Request-Capture.md](LLM-Request-Capture.md) LRC-REQ8): set
   `llm-proxy.request-fixtures = true` in the user configuration, or `AH_REQUEST_FIXTURES=1` for one
   launch, and the launcher passes `--request-fixtures`. Otherwise each line is the request's
   metadata record (wire, tool count, the body's length and SHA-256), which `from-log` cannot

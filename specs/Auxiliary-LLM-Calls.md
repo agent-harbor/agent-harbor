@@ -15,9 +15,9 @@ last_updated: 2026-12-28
 > mode. We cannot reliably impersonate the third-party harnesses as sometimes they build traps
 > designed to catch 3rd party tools impersonating them". VUC-T7b builds the design
 > test-first. The conversation-kind router
-> ([External-Conversation-Routing.md → CKR-AREQ1](External-Conversation-Routing.md#ckr-areq1-one-routing-call-sends-a-new-conversation-to-the-manager-or-to-web-chat))
-> is its second caller. Its plan (FM26) amends CKR-AREQ1 to cite this spec. The router's keys and
-> what it does on a failure are in CKR-AREQ1, not here.
+> ([External-Conversation-Routing.md → CKR-REQ1](External-Conversation-Routing.md#ckr-req1-one-routing-call-sends-a-new-conversation-to-the-manager-or-to-web-chat))
+> is its second caller. Its plan (FM26) amends CKR-REQ1 to cite this spec. The router's keys and
+> what it does on a failure are in CKR-REQ1, not here.
 >
 > _Approved 2026-12-08 by ZK (one-shot calls through the harness, warm sessions, client-side router)._
 > _Approved 2026-12-08 by ZK (One-Shot-LLM-Calls, final)._
@@ -93,7 +93,7 @@ It is made the way `ah <agent> --non-interactive` makes one, with the following 
   ([Session-Settings.md → Model and reasoning effort](Shared-Agent-Configuration/Session-Settings.md#model-and-reasoning-effort)):
   the operator's `agent-config.model-tiers.<tier>.<agent>` when set, otherwise the tier's models in
   ah-lib's world data for the agent's provider, limited to the models that version offers
-  ([ah-lib-overview.md → AHLIB-AREQ1](ah-lib/ah-lib-overview.md#ahlib-areq1)). The names live in
+  ([ah-lib-overview.md → AHLIB-REQ1](ah-lib/ah-lib-overview.md#ahlib-req1)). The names live in
   that data, not in this spec. Every LLM provider has a fast model, so a tier that resolves to no
   model is a gap in that data; the call then fails with `no_fast_model` (`no_tier_model` for
   another tier), carrying the resolver's reason. It never runs on another model in its place
@@ -186,7 +186,7 @@ On failure, it returns one of these typed failures, each with a short message:
 
 The caller decides what a failure means. Strategy 4 logs the failure, and the read-back goes on
 without its corrections. The router's handling of a failure is in
-[CKR-AREQ1](External-Conversation-Routing.md#ckr-areq1-one-routing-call-sends-a-new-conversation-to-the-manager-or-to-web-chat); this spec adds none. Nothing in an answer chooses an account, a model, a
+[CKR-REQ1](External-Conversation-Routing.md#ckr-req1-one-routing-call-sends-a-new-conversation-to-the-manager-or-to-web-chat); this spec adds none. Nothing in an answer chooses an account, a model, a
 workspace, a profile or a permission: the library returns the answer and does nothing else with it.
 
 ## Where it runs
@@ -202,11 +202,11 @@ sessions on executors and never runs them itself
   hub only records the result and its reason with the new conversation. It takes the client's
   choice as a destination hint only, and it still applies the normal workspace, account and consent
   rules
-  ([External-Conversation-Routing.md → CKR-AREQ3](External-Conversation-Routing.md#ckr-areq3-the-router-never-decides-anything-but-the-destination)).
+  ([External-Conversation-Routing.md → CKR-REQ3](External-Conversation-Routing.md#ckr-req3-the-router-never-decides-anything-but-the-destination)).
   A warm harness on one of the user's executors, placed by the hub, was not chosen: it adds the
   placement's latency, and it needs an executor that is up when the user types.
 - **A client that cannot call.** A client with neither a daemon nor a harness, such as a browser
-  alone, cannot make a harness call. What the router does then is in CKR-AREQ1.
+  alone, cannot make a harness call. What the router does then is in CKR-REQ1.
 
 _Approved 2026-12-08 by ZK (one-shot calls through the harness, warm sessions, client-side router)._
 
@@ -337,7 +337,7 @@ Until that lands, a configured provider works only with an agent of the same typ
 ## Usage and the auxiliary calls view
 
 Each call is captured as its launch is
-([LLM-Request-Capture.md → LRC-AREQ1](LLM-Request-Capture.md#lrc-areq1-every-request-yields-one-usage-record-live-in-every-proxy-mode)),
+([LLM-Request-Capture.md → LRC-REQ1](LLM-Request-Capture.md#lrc-req1-every-request-yields-one-usage-record-live-in-every-proxy-mode)),
 with the role `auxiliary`. The record also carries the principal, the account, the agent, the
 model, the `purpose` and the `context`. It counts against the principal's usage and the account's
 limits like any request.
@@ -368,7 +368,7 @@ session's restart.
 
 - [Voice-Transcription.md → Correction Strategies](Voice-Transcription.md#correction-strategies):
   strategy 4, the first caller.
-- [External-Conversation-Routing.md → CKR-AREQ1](External-Conversation-Routing.md#ckr-areq1-one-routing-call-sends-a-new-conversation-to-the-manager-or-to-web-chat):
+- [External-Conversation-Routing.md → CKR-REQ1](External-Conversation-Routing.md#ckr-req1-one-routing-call-sends-a-new-conversation-to-the-manager-or-to-web-chat):
   the conversation-kind router, the second caller.
 - [CLI/direct-launchers.md](CLI/direct-launchers.md), [Model-Selection.md](Model-Selection.md),
   [Credentials-Management.md → Multi-Account Selection Policy](Credentials-Management.md#multi-account-selection-policy),

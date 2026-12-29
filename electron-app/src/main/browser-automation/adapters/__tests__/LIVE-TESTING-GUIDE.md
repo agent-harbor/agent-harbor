@@ -284,7 +284,7 @@ Live tests can run in CI with these considerations:
 2. **Rate Limits**: Use separate test accounts with appropriate rate limits
 3. **Parallel Execution**: Run each service's tests in parallel jobs
 4. **Test Isolation**: Each service test is independent
-5. **Failure Handling**: Treat live test failures as warnings (UI may change)
+5. **Failure Handling**: A live test failure doesn't fail CI, because the service's UI may change at any time. It does change the adapter's status. A "Live status" section (☐) in the adapter's `../docs/<Service>.design.md`, kept current unlike the historical text around it, records, for each feature, the date and commit of its last passing live run. A failed live run marks the feature `broken`, with the date, the commit and the failing test, until a later live run passes. An adapter is complete only while none of its features is `broken`. A pass doesn't expire, so a reader judges its age by its date. _Design choice, 2026-12-21._
 
 Example CI configuration:
 

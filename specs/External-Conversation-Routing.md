@@ -371,6 +371,14 @@ revocation only stops that specific user's outbound messages from
 routing as them, not the entire room. To unbind, an admin uses the
 workspace settings page or `ah manager rooms revoke <room-id>`.
 
+### Issue assignment and label triggers
+
+☐ Planned. An assignment of the bot to an issue, or its trigger label, starts
+work only when the person who made it is linked to an Agent Harbor account that may
+launch tasks in the bound workspace. A platform-role mapping alone is not enough. This is checked when the event is handled, not when the
+binding is made. The default policy of the RBAC mapping, under which every room
+member may use the agent, doesn't apply to these triggers. _Design choice, 2026-12-27._
+
 ### Group attention model
 
 Bots receive **all** messages in a group (privacy mode off; see the
@@ -825,7 +833,10 @@ resolved AH role is `"deny"` or below the role required by the
 attempted operation.
 
 Default policy: empty mappings table → "every room member can invoke
-the agent as the workspace's service account." Tenants opt into
+the agent as the workspace's service account." It doesn't cover issue
+assignments and label triggers
+([§ Issue assignment and label triggers](#issue-assignment-and-label-triggers)).
+Tenants opt into
 tighter policies by populating the table. The mappings are
 hot-reloadable (no bot restart) because the dispatcher reads them per
 message via a small TTL cache.
@@ -1194,7 +1205,7 @@ through a different `MessageHandler`. It needs:
 - A persistent **session-level pinned workspace** so multi-turn
   conversations don't re-ask. Stored on the M0 idle-window
   `session_id` so the existing 30-min clustering still applies.
-- **☐ Stale conversation resumption via Fork-from-Main-Manager (`FM-AREQ27`)**:
+- **☐ Stale conversation resumption via Fork-from-Main-Manager (`FM-REQ27`)**:
   While a conversation thread is active within the 30-minute stickiness window
   (`conversation-stickiness-secs`) and the workspace's canonical Manager session has
   not rolled over, follow-up turns stay sticky to the conversation's Manager fork.
@@ -1202,7 +1213,7 @@ through a different `MessageHandler`. It needs:
   window (or after the canonical Manager has received `ah agent notifications` updates or
   performed a zero-compaction rolling restart), continuing inside the old fork would
   miss recent fleet/spec state and hit an expired prompt cache. Instead, the router
-  **forks the latest state of the canonical Manager session** (`FM-AREQ25`) and injects
+  **forks the latest state of the canonical Manager session** (`FM-REQ25`) and injects
   a reference to the old conversation (`prior_session_id`, transcript path, and the
   last $M$ turns inline) so the resumed conversation acts on the newest Workspace
   Index, Manager Behavior Files, and Manager Journal with a warm cache.
@@ -1439,7 +1450,7 @@ production email dispatcher's inner dispatcher
 message to `ConversationTaskHandler`, under the launch settings of the
 mailbox's `channels` row, and a delivery per mailbox replies by email, threaded
 under the message it answers. A reply to a thread an agent started
-([Communication-Channels.md EML-AREQ1](Communication-Channels.md#eml-areq1-a-reply-to-a-thread-an-agent-started-reaches-that-agent-statusapproved))
+([Communication-Channels.md EML-REQ1](Communication-Channels.md#eml-req1-a-reply-to-a-thread-an-agent-started-reaches-that-agent-statusapproved))
 is matched by `In-Reply-To` / `References` and not by the sender's address, and
 admitted only when its DKIM signature verifies. A thread an agent session owns
 delivers the reply to that session itself, through the durable session
@@ -1454,7 +1465,7 @@ senders, are tasks of the conversation.
 
 ✓ (Acquisition Gaps AQ3) An agent starts a thread of its own with an address
 that has no binding
-([Communication-Channels.md EML-AREQ2](Communication-Channels.md#eml-areq2-an-agent-can-start-a-thread-with-a-new-address-statusapproved)),
+([Communication-Channels.md EML-REQ2](Communication-Channels.md#eml-req2-an-agent-can-start-a-thread-with-a-new-address-statusapproved)),
 from an Email Channel mailbox, including an organization's own IMAP/SMTP
 install (`ah_rest_server::email_first_message`). The agent tool is
 `ah agent send-email`; the REST calls are `POST /api/v1/email/outbound` (start),
@@ -1462,7 +1473,7 @@ install (`ah_rest_server::email_first_message`). The agent tool is
 `POST /api/v1/email/outbound/{id}/deliver` (send once approved). Starting a
 message raises an approval request (`publication.approve`) that carries the
 exact recipient, subject and text, and that a session's capability grant can
-cover ([Interactive-Login-Requests.md APR-AREQ4](Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-areq1apr-areq5)).
+cover ([Interactive-Login-Requests.md APR-REQ4](Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-req1apr-req5)).
 Nothing leaves the mailbox until the request is approved: the server then sends
 the _approved_ text (the person's edit, if any) to the stored recipient, once,
 through `AgentThreads::send`, so the message is recorded as above (its
@@ -1500,7 +1511,7 @@ the capability grant's named counterparties; an approved first message does not
 add its recipient to any list.
 
 ✓ (Acquisition Gaps AQ5) Every thread an agent starts is tracked
-([Communication-Channels.md EML-AREQ3](Communication-Channels.md#eml-areq3-every-thread-an-agent-conducts-is-tracked-with-its-next-step-statusapproved);
+([Communication-Channels.md EML-REQ3](Communication-Channels.md#eml-req3-every-thread-an-agent-conducts-is-tracked-with-its-next-step-statusapproved);
 `ah_rest_server::email_correspondence`, `ah_local_db::EmailThreads`, migration
 `20261114000100_email_correspondence`). Sending the first message of a thread
 makes its record in `email_threads`: counterparty (the first recipient), subject
@@ -1510,7 +1521,7 @@ is (`them` after we send, `us` after a reply, `closed` with an outcome of
 of the newest message we sent, and the pending follow-up. A message an agent
 sends in a recorded thread puts it back on `them` and reopens a closed one; a
 reply to a bound user's chat message is not correspondence and is not tracked.
-A reply that passed the mailbox's authentication gate (the gate of EML-AREQ1) is
+A reply that passed the mailbox's authentication gate (the gate of EML-REQ1) is
 recorded before it is dispatched: one row of `email_thread_replies` per
 `Message-ID` (a redelivery is the same row and changes nothing; a thread keeps at
 most 1000), `new` until `POST /api/v1/email/threads/{id}/replies/{messageId}/record`
@@ -1567,12 +1578,12 @@ the voice leader keyword that sends speech to the Manager
 and this spec's group-chat commands (`/ask`, `/work`, `/status`;
 [Group attention model](#group-attention-model)), which decide whether to invoke,
 not where. This section owns the router; the WebUI and TUI input boxes that use it
-are [WebUI-PRD.md → WHOME-AREQ5](WebUI-PRD.md#whome-areq5-messages-go-through-the-router-unless-a-mode-is-forced)
+are [WebUI-PRD.md → WHOME-REQ5](WebUI-PRD.md#whome-req5-messages-go-through-the-router-unless-a-mode-is-forced)
 and [TUI-PRD.md → Home](TUI-PRD.md#home-the-conversation-layout).
 
-### CKR-AREQ1: One routing call sends a new conversation to the Manager or to web chat
+### CKR-REQ1: One routing call sends a new conversation to the Manager or to web chat
 
-_Approved 2026-12-08 by ZK (CKR-AREQ1 one-shot router v2)._
+_Approved 2026-12-08 by ZK (CKR-REQ1 one-shot router v2)._
 
 A message sent from a new-conversation input with **Send to: Auto** is classified by one routing
 call: **Manager conversation** (anything about the workspace, its repositories, sessions, plans or
@@ -1605,7 +1616,7 @@ whose prompt holds the failure, the `[router]` configuration with its secrets re
 to this section and Configuration.md § `[router]`; the draft stays until the user sends or
 discards it (operator, 2026-12-08).
 
-### CKR-AREQ2: Trigger words force a mode
+### CKR-REQ2: Trigger words force a mode
 
 A trigger word at the very start of the message skips the router. The operator
 said trigger words exist ("with the trigger words that can force a mode") but no
@@ -1618,10 +1629,10 @@ spec named any; the words below were decided on 2026-11-19 (operator, Q16):
 
 A trigger word is matched only as the first token, exactly, so a message that
 mentions `@claude` later is not forced. The Advanced Launch Task dialog's **Send
-to** choice ([WebUI-PRD.md → WHOME-AREQ4](WebUI-PRD.md#whome-areq4-the-input-names-no-model-or-repository-settings-open-the-advanced-launch-task-dialog))
+to** choice ([WebUI-PRD.md → WHOME-REQ4](WebUI-PRD.md#whome-req4-the-input-names-no-model-or-repository-settings-open-the-advanced-launch-task-dialog))
 overrides both the router and the trigger words.
 
-### CKR-AREQ3: The router never decides anything but the destination
+### CKR-REQ3: The router never decides anything but the destination
 
 The router picks a destination and nothing else: no workspace, account,
 profile, model or permission comes from its answer or from the message text,

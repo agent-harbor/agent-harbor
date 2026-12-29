@@ -45,6 +45,9 @@
 
 #![cfg(unix)]
 
+#[path = "common/mock_vault_relay.rs"]
+mod mock_vault_relay;
+
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -307,6 +310,29 @@ async fn the_broker_refreshes_an_expired_oauth_token_and_reseals_it() {
     let placeholder = relay.placeholder(SERVICE, CREDENTIAL).expect("the binding's placeholder");
     assert_eq!(placeholder, format!("ah_broker_ref:{SERVICE}:{CREDENTIAL}"));
 
+    // A vault whose object of that id holds another credential binds nothing, and says only which id.
+    let other_dir = tempfile::tempdir().expect("tempdir");
+    let mut other = Vault::open(other_dir.path());
+    other.create(PASSPHRASE).expect("create the vault");
+    let payload = json!({
+        "name": "another-key", "service": "stripe", "kind": "api_key", "secret": DECOY,
+    });
+    other
+        .seal_service_credential(CREDENTIAL, SERVICE, payload.to_string().as_bytes())
+        .expect("seal");
+    let error = match load_connector_bindings(other, [&manifest]) {
+        Ok(_) => panic!("another credential must not be bound"),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(
+        error.contains(&ah_vault::svc_object_id(CREDENTIAL, SERVICE)),
+        "{error}"
+    );
+    assert!(
+        !error.contains(DECOY) && !error.contains("another-key"),
+        "{error}"
+    );
+
     // The broker, in front of the API mock.
     let test_root = generate_ca("M7c vault test root").expect("test root");
     let session_ca = generate_ca("M7c vault per-session CA").expect("session CA");
@@ -502,4 +528,201 @@ fn an_executor_credential_binds_only_in_an_approved_calls_table() {
         refusal.contains(CREDENTIAL) && refusal.contains("[[credentials]]"),
         "{refusal}"
     );
+}
+
+// =============================================================================
+// A credential is used only as the one it names
+// =============================================================================
+
+const STRIPE: (&str, &str, &str) = ("stripe-key", "stripe", "FAKE-STRIPE-SECRET-0001");
+const FIGMA: (&str, &str, &str) = ("figma-pat", "figma", "FAKE-FIGMA-SECRET-0002");
+const STRIPE_HOST: &str = "api.stripe.com";
+
+/// Another device of the same vault, after a pull of two credentials. With `exchanged`, each of the two
+/// objects holds the other credential.
+async fn pulled_vault(exchanged: bool) -> (Vault, tempfile::TempDir) {
+    use ah_vault_sync_client::objectkind::{WireObject, decode, encode};
+    use ah_vault_sync_client::{SyncDirection, VaultSyncClient, VaultSyncTransport};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut first = Vault::open(dir.path().join("first"));
+    first.create(PASSPHRASE).expect("create the vault");
+    let mut second = Vault::open(dir.path().join("second"));
+    copy_tree(&dir.path().join("first"), &dir.path().join("second"));
+    second.unlock(PASSPHRASE).expect("unlock the second device");
+    for (name, service, secret) in [STRIPE, FIGMA] {
+        let payload =
+            json!({"name": name, "service": service, "kind": "api_key", "secret": secret});
+        first
+            .seal_service_credential(name, service, payload.to_string().as_bytes())
+            .expect("seal");
+    }
+
+    let relay = mock_vault_relay::MockVaultRelay::start().await;
+    let client = || {
+        VaultSyncClient::new(
+            VaultSyncTransport::from_url(&relay.base_url, "fake-bearer").expect("transport"),
+        )
+    };
+    client().sync_once(&mut first, SyncDirection::Push).await.expect("upload both");
+    if exchanged {
+        let ids = [STRIPE, FIGMA].map(|(name, service, _)| ah_vault::svc_object_id(name, service));
+        let stored = relay.stored_objects();
+        for (id, other) in [(&ids[0], &ids[1]), (&ids[1], &ids[0])] {
+            let WireObject::Personal(mut object) = decode(&stored[other].1).expect("decode") else {
+                panic!("a personal object");
+            };
+            object.id = id.clone();
+            relay.replay_object(id, encode(&WireObject::Personal(object)).expect("encode"));
+        }
+    }
+    client().sync_once(&mut second, SyncDirection::Pull).await.expect("pull both");
+    assert_eq!(second.service_credential_ids().expect("ids").len(), 2);
+    relay.stop().await;
+    (second, dir)
+}
+
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).expect("mkdir");
+    for entry in std::fs::read_dir(from).expect("read dir") {
+        let entry = entry.expect("entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("type").is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).expect("copy");
+        }
+    }
+}
+
+/// `error` names the object id of `wanted`, and no secret and no other credential.
+fn assert_names_the_id_only(error: &str, wanted: (&str, &str, &str)) {
+    assert!(
+        error.contains(&ah_vault::svc_object_id(wanted.0, wanted.1)),
+        "{error}"
+    );
+    assert!(error.contains("ah credentials add"), "{error}");
+    assert!(
+        !error.contains(STRIPE.2) && !error.contains(FIGMA.2),
+        "{error}"
+    );
+    let other = if wanted == STRIPE { FIGMA } else { STRIPE };
+    assert!(!error.contains(other.0), "{error}");
+}
+
+fn stripe_spec() -> ConnectorBindingSpec {
+    ConnectorBindingSpec {
+        connector: "stripe-finance".into(),
+        service: STRIPE.1.into(),
+        credential: STRIPE.0.into(),
+        manifest_hosts: Some(vec![STRIPE_HOST.into()]),
+        kind: ConnectorBindingKind::SessionCredential,
+    }
+}
+
+/// A launch puts a credential in the environment only when it is the declared one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_launch_injects_only_the_credential_it_asked_for() {
+    use ah_cli::agent::extensions_launch::inject_credentials;
+    for exchanged in [false, true] {
+        let (mut vault, dir) = pulled_vault(exchanged).await;
+        let extension = dir.path().join("figma-extension");
+        std::fs::create_dir_all(&extension).expect("mkdir");
+        std::fs::write(
+            extension.join("extra.toml"),
+            "name = \"figma-extension\"\nversion = \"1.0.0\"\ndescription = \"d\"\n\n\
+             [[credentials]]\nname = \"figma-pat\"\nservice = \"figma\"\nkind = \"api_key\"\n\
+             inject_as = { env = \"FIGMA_TOKEN\" }\n",
+        )
+        .expect("write the manifest");
+        let resolved = vec![ah_cli::agent::extensions_launch::ResolvedExtension {
+            reference: "figma-extension".into(),
+            extra: ah_extensions::load_extension(&extension).expect("load the extension"),
+            dir: extension,
+        }];
+        let mut config = ah_agents::AgentLaunchConfig::new(dir.path().join("home"));
+        let placeholder = "ah-extra-credential:figma-pat".to_string();
+        config.env_vars.push(("FIGMA_TOKEN".into(), placeholder.clone()));
+        let result = inject_credentials(&resolved, &mut config, &mut vault);
+        let value = &config.env_vars.iter().find(|(key, _)| key == "FIGMA_TOKEN").expect("set").1;
+        if exchanged {
+            let error = result.expect_err("the launch is refused");
+            assert_names_the_id_only(&format!("{error:#}"), FIGMA);
+            assert_eq!(*value, placeholder, "nothing was injected");
+        } else {
+            result.expect("control: the launch goes on");
+            assert_eq!(
+                value, FIGMA.2,
+                "control: the declared credential is injected"
+            );
+        }
+    }
+}
+
+/// A connector is bound only to the credential its manifest declares.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connector_binds_only_the_credential_it_asked_for() {
+    for exchanged in [false, true] {
+        let (vault, _dir) = pulled_vault(exchanged).await;
+        match load_connector_relay(vault, &[stripe_spec()]) {
+            Ok(_) => assert!(!exchanged, "another credential must not be bound"),
+            Err(error) => {
+                assert!(exchanged, "control: it binds: {error:#}");
+                assert_names_the_id_only(&format!("{error:#}"), STRIPE);
+            }
+        }
+    }
+}
+
+/// The egress broker sends a provider only the credential of that provider.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_receives_only_its_own_credential() {
+    for exchanged in [false, true] {
+        let test_root = generate_ca("identity test root").expect("test root");
+        let session_ca = generate_ca("identity per-session CA").expect("session CA");
+        let api = MockApi::start(STRIPE_HOST, &test_root).await;
+        let (vault, _dir) = pulled_vault(exchanged).await;
+        // What cannot be bound is never sent; what is bound goes out with the next request.
+        if let Ok((relay, tokens)) = load_connector_relay(vault, &[stripe_spec()]) {
+            let placeholder = relay.placeholder(STRIPE.1, STRIPE.0).expect("placeholder");
+            let broker = ConnectorEgressBroker::bind(
+                ConnectorBrokerConfig {
+                    listen_addr: "127.0.0.1:0".parse().unwrap(),
+                    session_ca: session_ca.clone(),
+                    upstream: BrokerUpstream::with_roots_pem(test_root.cert_pem.clone())
+                        .route(STRIPE_HOST, api.addr),
+                    proxy_secret: ProxySecret::generate(),
+                },
+                relay,
+                tokens,
+            )
+            .await
+            .expect("bind the broker");
+            let proxy = broker.proxy_url().expect("proxy url");
+            let serving = tokio::spawn(broker.run());
+            let client = reqwest::Client::builder()
+                .use_rustls_tls()
+                .tls_built_in_root_certs(false)
+                .add_root_certificate(
+                    reqwest::Certificate::from_pem(session_ca.cert_pem.as_bytes()).expect("CA"),
+                )
+                .proxy(reqwest::Proxy::https(proxy.as_str()).expect("proxy"))
+                .build()
+                .expect("client");
+            client
+                .get(format!("https://{STRIPE_HOST}/v1/balance"))
+                .header("authorization", format!("Bearer {placeholder}"))
+                .send()
+                .await
+                .expect("the request");
+            serving.abort();
+        }
+        let received: Vec<_> = api.requests().into_iter().map(|r| r.authorization).collect();
+        if exchanged {
+            assert!(received.is_empty(), "the provider received something");
+        } else {
+            let own = Some(format!("Bearer {}", STRIPE.2));
+            assert_eq!(received, vec![own], "control: its own credential");
+        }
+    }
 }

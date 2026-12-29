@@ -311,7 +311,7 @@ The key tokens of every theme (the full set: the theme's block in app.css).
 
 The surfaces are the WebUI in a browser (a local hub, a self-hosted hub,
 the hosted app at agent-harbor.com), the Desktop App (its main window is the
-WebUI of the configured hub, [Agent-Harbor-GUI.md DAPP-AREQ3](../Agent-Harbor-GUI.md))
+WebUI of the configured hub, [Agent-Harbor-GUI.md DAPP-REQ3](../Agent-Harbor-GUI.md))
 and the Desktop App's onboarding wizard
 ([User-Onboarding.md](../User-Onboarding.md) § GUI Onboarding).
 
@@ -386,12 +386,12 @@ and the Desktop App's onboarding wizard
   The next account to sign in on the device wins (THM-8b, 3): a pending
   mark made under the previous account is never sent to it (THM-8b, 2).
 - **THM-8j The TUI.** By default the TUI follows the account's `theme`
-  ([TUI-Color-Theme.md → TCT-AREQ3](../TUI-Color-Theme.md#tct-areq3-the-tui-follows-the-accounts-theme-in-true-colour-by-default)):
+  ([TUI-Color-Theme.md → TCT-REQ3](../TUI-Color-Theme.md#tct-req3-the-tui-follows-the-accounts-theme-in-true-colour-by-default)):
   it paints the same theme as the GUI in true colour, the terminal's
   background included. The `[tui]` `theme` setting overrides it for the TUI
   only, with any of the TUI's named themes, `terminal` (the terminal's own
   palette) or a TOML file
-  ([TCT-AREQ1](../TUI-Color-Theme.md#tct-areq1-themes-are-chosen-by-name-or-by-file)).
+  ([TCT-REQ1](../TUI-Color-Theme.md#tct-req1-themes-are-chosen-by-name-or-by-file)).
   The TUI reads the account's `theme` and never writes it; `ah onboard` (the
   TUI wizard) has no theme step.
 - **THM-8k Implementation.** The rules above are not the theme's own: they
@@ -485,7 +485,7 @@ surface:
   primary first. The whole step scrolls inside its host; the actions stay
   at the end of the content, not pinned.
 - **THM-9f Stories.** The `/welcome` page in `Pages/Welcome`, its View over
-  its ViewModel (WTA-AREQ10): `Hosted` (the account has no theme yet),
+  its ViewModel (WTA-REQ10): `Hosted` (the account has no theme yet),
   `LocalOnly` (a hub that keeps no preferences) and `Narrow` (a phone
   viewport), each under every theme of the toolbar (dark and light
   captured). The step has no component stories of its own.

@@ -50,10 +50,10 @@ maintenance".
 - **Spec-file maintenance belongs to the spec-maintaining roles**: the managers
   (`manager`), the distillation agents (`agents/manager/Distill-Operator-Message.md`)
   and the specialized spec reviewers (`reviewer`, when its lens is the spec
-  files). Spec-file maintenance is writing and rewording AREQs and other
+  files). Spec-file maintenance is writing and rewording requirements and other
   requirements, recording their approval, provenance, approvers and authority,
   applying overrides, and keeping the spec files consistent with one another
-  ([`specs/Manager-Agent.md` → FM-AREQ50](../../specs/Manager-Agent.md#fm-areq50-the-approval-policy-decides-which-areqs-land-approved)).
+  ([`specs/Manager-Agent.md` → FM-REQ50](../../specs/Manager-Agent.md#fm-req50-the-approval-policy-decides-which-requirements-land-approved)).
 - **Every other role reads the approved spec files and does not maintain
   them.** An `implementation`, `planning`, `research`, `auditor` or
   `supervisor` session that finds a gap or a contradiction in a spec file

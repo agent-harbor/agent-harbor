@@ -5,7 +5,7 @@
   :next_steps: Wait for the dependencies of REL-M1 to REL-M4. WA3b, WA3d (Windows interpose without WinFsp) and WA3n (hosted sessions on every provider create branches) of the Workspace and Execution Profiles plan are milestones since 2026-11-25 (WA3b v5, approved by Zahary Karadjov) and are named in REL-M1's :external_prereqs:. The Windows arm64 build waits on reprobuild's native windows-aarch64 engine (Aarch64-Release-Legs WA-M9); RB1 was closed as superseded on 2026-11-25. Follow docs/contributors/how-to-prepare-a-release-milestones-file.md for everything else.
   :last_updated: 2026-11-25
   :current_milestone: REL-M1
-  :executive_summary: Plans the release that ships Windows ah: 0.7.0, a minor bump after v0.6.17, because Windows ah is a new feature. It waits for the Windows ah dependencies (WA3b and its Windows interpose and hosted-session branching work, Session Acquisition M10/M11, IS-M10, IS-M11), the open BPP-M2 milestones including the single package (BPP-M2p), the Windows release job (BPP-M2w) and the Windows arm64 build, and the fleet's signed macOS app (BPP-M4, PKG-AREQ8). Then the bump, a fully green dry run, and the tag. Deviations from the guide are listed per milestone. Approved by Zahary Karadjov, 2026-11-23 (bpp-answers-2026-11-23.md).
+  :executive_summary: Plans the release that ships Windows ah: 0.7.0, a minor bump after v0.6.17, because Windows ah is a new feature. It waits for the Windows ah dependencies (WA3b and its Windows interpose and hosted-session branching work, Session Acquisition M10/M11, IS-M10, IS-M11), the open BPP-M2 milestones including the single package (BPP-M2p), the Windows release job (BPP-M2w) and the Windows arm64 build, and the fleet's signed macOS app (BPP-M4, PKG-REQ8). Then the bump, a fully green dry run, and the tag. Deviations from the guide are listed per milestone. Approved by Zahary Karadjov, 2026-11-23 (bpp-answers-2026-11-23.md).
   :status: active
   :END:
 
@@ -28,7 +28,7 @@
   Approved by Zahary Karadjov, 2026-11-23 (bpp-answers-2026-11-23.md, V4):
   this file, the release guide and the 0.5.0 file's closing edit. The
   dependencies decided after the draft of 2026-11-20 (WA3b's 2026-11-23
-  revision, IS-M10, IS-M11, PKG-AREQ8, the Windows arm64 build, BPP-M2p and
+  revision, IS-M10, IS-M11, PKG-REQ8, the Windows arm64 build, BPP-M2p and
   BPP-M2w) are recorded here, not in the 0.5.0 file, as the operator
   directed.
 
@@ -99,7 +99,7 @@
     - [ ] BPP-M2m is =completed=: =build-linux= reuses the Electron x64 app and finishes within its time limit.
     - [ ] BPP-M2n is =completed=: no Nix-bundler =agent-harbor= .deb, .rpm or AppImage is built, and the AppImage activation channel is retired.
     - [ ] BPP-M2o is =completed=: the end-user Docker image is no longer built, pushed or offered as an install route.
-    - [ ] BPP-M2p is =completed=: one =agent-harbor= package combines the CLI core and the Electron app on every platform, and =agent-harbor-cli= is gone (PKG-AREQ10).
+    - [ ] BPP-M2p is =completed=: one =agent-harbor= package combines the CLI core and the Electron app on every platform, and =agent-harbor-cli= is gone (PKG-REQ10).
     - [ ] BPP-M2q is =completed=: an ordinary user's =ah= and app run from the native packages' store, and cleanup counts their references.
     - [ ] BPP-M2 is =completed=: Linux packages ship the Background Process.
     - [ ] IS-M1 is =completed=: install/ is the one installer that is served, and the tests run it.
@@ -174,7 +174,7 @@
    :END:
 
 *** Deliverables
-    - [ ] BPP-M4 is =completed= in [[file:2026-11-02-Background-Process-Packaging.milestones.org][Background Process Packaging]]: fleet Macs install the full, CI-signed end-user app of the pinned revision, every activation step runs and is checked, and a deploy check failure is loud (PKG-AREQ8, with the fleet signing workflow of PKG-AREQ9).
+    - [ ] BPP-M4 is =completed= in [[file:2026-11-02-Background-Process-Packaging.milestones.org][Background Process Packaging]]: fleet Macs install the full, CI-signed end-user app of the pinned revision, every activation step runs and is checked, and a deploy check failure is loud (PKG-REQ8, with the fleet signing workflow of PKG-REQ9).
 
 *** Verification
     - test_name: Background Process Packaging BPP-M4 Verification

@@ -5,7 +5,7 @@
 > **Status:** ☐ Approved by the operator on 2026-10-26 (commit `bd53ba150`),
 > with the seven open questions resolved (§ Open Questions). Nothing here is
 > implemented except the adoption interface of Q77 (as Q80). It serves
-> [VAR-AREQ1](Credentials-Management.md#var-areq1-every-account-the-fleet-uses-is-managed-and-observed-in-the-vault),
+> [VAR-REQ1](Credentials-Management.md#var-req1-every-account-the-fleet-uses-is-managed-and-observed-in-the-vault),
 > stated in [Credentials-Management.md § Vault Account Registry](Credentials-Management.md#vault-account-registry).
 > It amends the custody design of
 > [Remote-LLM-Proxy-Held-Login-Custody.md](Remote-LLM-Proxy-Held-Login-Custody.md)
@@ -14,11 +14,11 @@
 > current code. Decisions Q67-Q79 continue the series indexed in
 > [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
 >
-> ☐ **Revision approved 2026-10-27** (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2):
+> ☐ **Revision approved 2026-10-27** (approved by the operator's instruction to implement VAR-REQ1 and VAR-REQ2):
 > [Vault-Account-Credentials.md](Vault-Account-Credentials.md) separates an
 > **account** from the **credentials** minted in it, so several devices can
 > use one account at once, each with its own credential
-> ([VAR-AREQ2](Credentials-Management.md#var-areq2-one-account-can-be-used-on-several-devices-at-once),
+> ([VAR-REQ2](Credentials-Management.md#var-req2-one-account-can-be-used-on-several-devices-at-once),
 > decisions Q81-Q92). The approved text below is kept as approved; each part
 > that revision supersedes carries a **Revised by** marker, and
 > [its table](Vault-Account-Credentials.md#what-changes-in-q67-q79) lists
@@ -97,7 +97,7 @@ proxy status` (names and refresh states from the server registration) shows
 
 ## Goals
 
-Serves: VAR-AREQ1.
+Serves: VAR-REQ1.
 
 - Every account the fleet uses has one record in the vault, readable by every
   enrolled device. For a single-holder login the record carries no secret.
@@ -116,11 +116,11 @@ Serves: VAR-AREQ1.
   stand).
 - Changing how shareable credentials (API keys, long-lived tokens, Google
   logins) sync: their vault object already is their record and carries their
-  secret (CRED-AREQ2).
+  secret (CRED-REQ2).
 - Replacing the account-limits store. It keeps the full windows and history
   ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md)); the vault
   carries a summary.
-- The WebUI and TUI views of CRED-AREQ1. They read the same registry and gain
+- The WebUI and TUI views of CRED-REQ1. They read the same registry and gain
   the same fields; their layout is theirs.
 
 ## Terms
@@ -144,7 +144,7 @@ Serves: VAR-AREQ1.
 
 ### The vault is the account registry (Q67)
 
-Serves: VAR-AREQ1.
+Serves: VAR-REQ1.
 
 > **Revised by Q81, Q83**
 > ([Vault-Account-Credentials.md](Vault-Account-Credentials.md#data-model-and-vault-objects-q83)):
@@ -185,7 +185,7 @@ and a request naming it is refused like an inactive account
 
 ### The held entry (Q68)
 
-Serves: VAR-AREQ1.
+Serves: VAR-REQ1.
 
 > **Revised by Q83, Q82**
 > ([Vault-Account-Credentials.md](Vault-Account-Credentials.md#data-model-and-vault-objects-q83)).
@@ -317,7 +317,7 @@ retired by name alone.
 
 ### Any device can hold a login (Q69)
 
-Serves: VAR-AREQ1.
+Serves: VAR-REQ1.
 
 > **Revised by Q84, Q92**
 > ([Vault-Account-Credentials.md](Vault-Account-Credentials.md#several-credentials-one-holder-each-q84)).
@@ -366,7 +366,7 @@ Q71 resolves those.
 
 ### Holder status: state, plan and limits (Q70)
 
-Serves: VAR-AREQ1.
+Serves: VAR-REQ1.
 
 > **Revised by Q87**
 > ([Vault-Account-Credentials.md](Vault-Account-Credentials.md#status-per-credential-q87)).
@@ -463,7 +463,7 @@ observes them itself.
 
 ### Edits from several devices (Q71)
 
-Serves: VAR-AREQ1.
+Serves: VAR-REQ1.
 
 > **Revised by Q88**
 > ([Vault-Account-Credentials.md](Vault-Account-Credentials.md#merging-concurrent-edits-q88)):
@@ -526,7 +526,7 @@ Timestamps are device clocks, with the limits recorded for deletion tombstones
 
 ### Handover keeps one holder and a recoverable copy (Q72)
 
-Serves: VAR-AREQ1, CRED-AREQ6.
+Serves: VAR-REQ1, CRED-REQ6.
 
 > **Revised by Q92**
 > ([Vault-Account-Credentials.md](Vault-Account-Credentials.md#custody-operations-act-on-credentials-q92)):
@@ -595,7 +595,7 @@ entry as a holder tombstone naming T, which is correct.
 
 ### Retire and remove from any device (Q73)
 
-Serves: VAR-AREQ1.
+Serves: VAR-REQ1.
 
 > **Revised by Q89, Q85**
 > ([Vault-Account-Credentials-Operations.md](Vault-Account-Credentials-Operations.md#retire-and-remove-at-both-levels-q89)).
@@ -648,12 +648,12 @@ then hands it to the custodian.
 
 ### The separate proxy store (Q74)
 
-Serves: VAR-AREQ1, RLP-AREQ3.
+Serves: VAR-REQ1, RLP-REQ3.
 
 The "separate proxy store" bundles two things, and the answer differs:
 
 1. **A separate registry**, the only place that lists held logins. This is
-   what VAR-AREQ1 removes, and under this design it no longer exists: the
+   what VAR-REQ1 removes, and under this design it no longer exists: the
    store's `accounts.toml` is the vault's view plus the secrets this device
    holds, like on every device, and every other device lists what it holds.
 2. **A separate vault device and secret store**, owned by the user that runs
@@ -700,7 +700,7 @@ needs no sign-in: start `serve-remote` on the new store, and `push
 
 ### The custodian syncs unattended; the proxy reads the view (Q75)
 
-Serves: VAR-AREQ1.
+Serves: VAR-REQ1.
 
 > **Revised by Q86**
 > ([Vault-Account-Credentials-Operations.md](Vault-Account-Credentials-Operations.md#selection-and-limits-per-account-q86)):
@@ -817,7 +817,7 @@ account-limits sync server. No `Environment=` line carries the passphrase.
 
 ### When the vault and the secrets disagree (Q76)
 
-Serves: VAR-AREQ1.
+Serves: VAR-REQ1.
 
 > **Revised**
 > ([Vault-Account-Credentials.md](Vault-Account-Credentials.md#when-the-vault-and-the-secrets-disagree-q76-per-credential)):
@@ -852,7 +852,7 @@ missing`, the separator of every state in Q90's listing.
 
 ### Adoption (Q77)
 
-Serves: VAR-AREQ1.
+Serves: VAR-REQ1.
 
 > **Revised by Q92**: adoption records the login as a credential of the
 > account of its identity
@@ -913,7 +913,7 @@ here` and left alone.
 
 ### Holder tombstones and inert copies (Q78)
 
-Serves: VAR-AREQ1.
+Serves: VAR-REQ1.
 
 > **Revised by Q92**: a holder tombstone reads as an account with one
 > credential
@@ -938,7 +938,7 @@ true`, `holder`), so the tombstones on the relay are already held entries
 
 ### CLI presentation (Q79)
 
-Serves: VAR-AREQ1.
+Serves: VAR-REQ1.
 
 > **Revised by Q90**
 > ([Vault-Account-Credentials-Operations.md](Vault-Account-Credentials-Operations.md#cli-presentation-q90)).
@@ -1035,7 +1035,7 @@ the daemon's registry provider, which already reads the registry.
 
 ## Migration of the current deployment
 
-Serves: VAR-AREQ1.
+Serves: VAR-REQ1.
 
 > **Revised by Q91**: replaced by
 > [Vault-Account-Credentials-Migration.md § Migration](Vault-Account-Credentials-Migration.md#migration-of-the-current-deployment-q91),
@@ -1112,7 +1112,7 @@ and marked in the sections above.
 
 - **Q67. The vault is the account registry.** Every account has one entry in
   the vault; a device's `accounts.toml` is its view plus the secrets the
-  device holds (§ The vault is the account registry). _Rationale:_ VAR-AREQ1's
+  device holds (§ The vault is the account registry). _Rationale:_ VAR-REQ1's
   constraint names the vault as the one place; a view that every device
   derives from it is the only reading in which no host-local registry can hold
   an account the vault does not list.
@@ -1250,7 +1250,7 @@ Each test runs the real `ah` and `llm-api-proxy` binaries against a real
 stores play a custodian (with `serve-remote`), workstation A and
 workstation B.
 
-1. **VAR-AREQ1 end to end.** The custodian holds two Codex logins (one by
+1. **VAR-REQ1 end to end.** The custodian holds two Codex logins (one by
    `add`, one by adoption), A holds a grok login (`serves = "device"`), and a
    shared API key exists. On B, `list --json` and `status --json` show all
    four with holder, state, plan, limit summary and `secret_here`, and B holds

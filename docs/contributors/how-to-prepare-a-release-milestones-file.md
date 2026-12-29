@@ -156,7 +156,7 @@ Every release file uses these milestones, in this order. IDs are prefixed
    Release Checklist § "Creating a Release"). The release is not done until
    `public-channels-gate` passes
    ([Packaging.md § Release gate and daily check](../../specs/Packaging.md#release-gate-and-daily-check);
-   PKG-AREQ3). Then do the Release Checklist § "Post-Release Verification"
+   PKG-REQ3). Then do the Release Checklist § "Post-Release Verification"
    for every channel this release publishes. If it fails, follow the
    checklist's "Rollback Procedure".
 

@@ -6,16 +6,16 @@
 
 > **Status:** ✓ Implemented (2026-11-24, Agent-Driven Acquisition Gaps AQ11).
 > Behaviour is specified in
-> [Interactive-Login-Requests.md](../Interactive-Login-Requests.md) APR-AREQ7 to
-> APR-AREQ11; the server side is
-> [REST-Service/API.md](../REST-Service/API.md#capability-policy-apr-areq7-to-apr-areq11).
+> [Interactive-Login-Requests.md](../Interactive-Login-Requests.md) APR-REQ7 to
+> APR-REQ11; the server side is
+> [REST-Service/API.md](../REST-Service/API.md#capability-policy-apr-req7-to-apr-req11).
 
 Every step an agent or a trigger asks Agent Harbor to take outside it has one
 capability, and the workspace's **capability policy** gives each one an effect:
 `unattended`, `approval` or `denied`. These commands read the registry of
 capabilities, the policy, and who settled each approval request. They only
 read: no command changes a policy. A change needs the person credential of
-APR-AREQ6 and a review of every effect it changes, which the WebUI page
+APR-REQ6 and a review of every effect it changes, which the WebUI page
 (Settings → Capability policy) asks for; each command that shows a policy ends
 by pointing there.
 

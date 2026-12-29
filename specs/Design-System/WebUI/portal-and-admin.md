@@ -144,7 +144,7 @@ requireAdmin`); the portal keeps `HostedAuthGate`.
   status, not a different row background that reads as selection.
 - **PORT-13 Row action.** "Revoke" as a danger ghost button visible at rest,
   24 px tall minimum, with the key's name in its accessible name.
-- **PORT-14 Create modal.** Shared popup surface (WUI-AREQ2) at 448 px,
+- **PORT-14 Create modal.** Shared popup surface (WUI-REQ2) at 448 px,
   modal backdrop 50–60 % with blur ≤ 4 px, `role="dialog"`, `aria-modal`,
   focus trapped and returned, Escape closes; title 18 px; labelled fields
   (Description optional, Expires in days with helper "Leave empty for a
@@ -343,7 +343,7 @@ SET-1–SET-35.
   text on a tinted pill unless ≥ 4.5:1 (SET-32).
 - **PORT-112** Control and table-frame boundaries ≥ 3:1 where they delimit a
   control (SET-122); modals separated from the backdrop by the popup border
-  and shadow (WUI-AREQ2).
+  and shadow (WUI-REQ2).
 
 ## 6. Interaction states
 

@@ -1,6 +1,6 @@
 # Vault Accounts and Their Credentials: Migration and Verification
 
-> **Status:** ☐ Approved 2026-10-27 (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2); implemented (phase 1:
+> **Status:** ☐ Approved 2026-10-27 (approved by the operator's instruction to implement VAR-REQ1 and VAR-REQ2); implemented (phase 1:
 > step 4's publication of the custodian's held entries; phase 3, 2026-10-27:
 > every step, verified end to end as Verification 7 describes, with each
 > step interrupted and run again and the whole sequence run twice; step 7
@@ -19,7 +19,7 @@
 
 ## Migration of the current deployment (Q91)
 
-Serves: VAR-AREQ1, VAR-AREQ2.
+Serves: VAR-REQ1, VAR-REQ2.
 
 The deployment is the approved design's: a proxy host whose `serve-remote`
 serves a separate store (the custodian, its own vault device); three Codex
@@ -136,7 +136,7 @@ workstation B. The approved tests of
 [Vault-Account-Registry.md § Verification](Vault-Account-Registry.md#verification)
 run per credential; these are added.
 
-1. **VAR-AREQ2: one account on several devices at once.** One simulated
+1. **VAR-REQ2: one account on several devices at once.** One simulated
    ChatGPT account. The custodian holds a credential (device-code mint), A
    one (`add`), B one (`mint`). Sessions run concurrently on A, on B and
    through the proxy from a fourth store, each refreshing several times.

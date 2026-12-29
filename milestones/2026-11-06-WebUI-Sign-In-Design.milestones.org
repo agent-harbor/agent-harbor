@@ -14,7 +14,7 @@
   :END:
 
   Operator decision of 2026-11-06 (ledger row R31). The requirement is
-  WSIGN-AREQ2 in specs/WebUI-PRD.md. Owned by webui-signin since 2026-11-06
+  WSIGN-REQ2 in specs/WebUI-PRD.md. Owned by webui-signin since 2026-11-06
   (agreed with webui-taskpage, which reviews the screenshots); the session and
   its lifetime are [[file:2026-11-06-WebUI-Sign-In-Sessions.milestones.org][the sign-in sessions milestone]].
 
@@ -27,8 +27,8 @@
    :END:
 
 *** Deliverables
-    - [x] WSIGN-AREQ2 with design and observable checks in specs/WebUI-PRD.md
-    - [x] The keepSignedIn field of the request and the session lifetimes: WSIGN-AREQ4
+    - [x] WSIGN-REQ2 with design and observable checks in specs/WebUI-PRD.md
+    - [x] The keepSignedIn field of the request and the session lifetimes: WSIGN-REQ4
 
 *** Verification
     - test_name: just lint-specs

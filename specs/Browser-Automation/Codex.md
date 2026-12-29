@@ -6,9 +6,9 @@
 
 Automate the Codex WebUI to initiate coding sessions for both local and cloud agent workflows using shared agent browser profiles. The automation supports the `cloud-codex` agent type and manages the reusable environments where cloud sessions run.
 
-### Authoritative requirements
+### Requirements
 
-#### CODEX-AREQ1 Create reusable Codex Cloud environments
+#### CODEX-REQ1 Create reusable Codex Cloud environments
 
 Agent Harbor's cloud automation must create and publish a reusable environment
 in the selected Codex Cloud workspace using the requested settings. This lets
@@ -16,7 +16,7 @@ operators prepare new environments through Agent Harbor. The requirement is
 satisfied when a new Codex Cloud session can select the created environment
 and observe its published configuration.
 
-#### CODEX-AREQ2 Modify reusable Codex Cloud environments
+#### CODEX-REQ2 Modify reusable Codex Cloud environments
 
 Agent Harbor's cloud automation must update and republish an existing
 environment that the selected account can edit. This lets operators adjust a
@@ -33,7 +33,7 @@ applies published settings when a new task starts.
 
 ### Environment operations
 
-CODEX-AREQ1 and CODEX-AREQ2 are met over HTTPS, not through the web page.
+CODEX-REQ1 and CODEX-REQ2 are met over HTTPS, not through the web page.
 The `chatgpt.com/codex` settings page writes environments through the same
 API, so the page is not needed for them (operations verified on 2026-12-16,
 `milestones/2026-12-14-Codex-Cloud-Environments.milestones.org` § CODEX-M1).

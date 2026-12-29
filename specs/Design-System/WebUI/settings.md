@@ -109,7 +109,7 @@ Top workflows the surfaces must make fast:
 
 - **SET-10 Height and radius.** Text inputs, selects, number inputs and
   secondary buttons share one height per density: 36 px default (forms), 32
-  px compact (toolbars, table rows), 40 px on the auth pages (WSIGN-AREQ2).
+  px compact (toolbars, table rows), 40 px on the auth pages (WSIGN-REQ2).
   One radius for all of them (8 px, `rounded-lg`); buttons and inputs in the
   same row share height and radius exactly (±0 px).
 - **SET-11 Input surface and boundary.** Inputs sit on `--surface-input`
@@ -143,7 +143,7 @@ Top workflows the surfaces must make fast:
   inside the right padding, value text 14 px `--text-primary`, min-width fits the longest
   option; the native option list follows the theme (`color-scheme`). Selects
   that open a custom listbox use the shared popup surface
-  ([WUI-AREQ2](../../WebUI-PRD.md#wui-areq2-popups-stand-out-from-the-page)).
+  ([WUI-REQ2](../../WebUI-PRD.md#wui-req2-popups-stand-out-from-the-page)).
 - **SET-16 Number input.** Right-aligned or centred tabular digits, width for
   the max value plus steppers, `min`/`max` enforced with an error (SET-13),
   not silently clamped.
@@ -249,7 +249,7 @@ implement [Voice-Channel.md → WebUI and desktop voice surfaces](../../Voice-Ch
 and [Extensions-Marketplace-WebUI → default editors](../../Extensions-Marketplace-WebUI.md#per-workspace--per-repository-default-editors).
 
 - **SET-50 Tab bar.** Nine tabs: General, Voice, Calls
-  ([WebUI-PRD.md → WCALL-AREQ8](../../WebUI-PRD.md#wcall-areq8-calls-settings-statusproposed);
+  ([WebUI-PRD.md → WCALL-REQ8](../../WebUI-PRD.md#wcall-req8-calls-settings-statusproposed);
   ☐ proposed, call-surfaces question 1), Keyboard Shortcuts, Agent
   Settings, Active Agents, Extensions, Telemetry, Public Badge, per SET-34. At
   900 px all nine fit or scroll without wrapping (eight needed ~900 px at 16 px
@@ -315,12 +315,12 @@ and [Extensions-Marketplace-WebUI → default editors](../../Extensions-Marketpl
     What the settings do is [Design-System.md → Motion](../Design-System.md#motion).
 - **SET-51a Activity feed (☐ planned, not built yet).** The personal GUI
   style settings of
-  [Executive-Turn-Summary.md](../../Executive-Turn-Summary.md) ETS-AREQ14..16
+  [Executive-Turn-Summary.md](../../Executive-Turn-Summary.md) ETS-REQ14..16
   (operator, 2026-11-23: "the user should be able to specify rules such as
   \"I want to use the executive summary UI if the screen size is smaller than
   X\"", and each style's collapsing behaviour, with its spacing, FST-B-52)
   get a section here when they are built; today the default style is saved
-  from the feed's `[[E] GUI]` control (ETS-AREQ3) and nothing else is
+  from the feed's `[[E] GUI]` control (ETS-REQ3) and nothing else is
   configurable.
 - **SET-52 Voice.** The `VoicePanel` (audio mode, microphone and screen
   context permissions, TTS engine/voice with preview, leader and wake
@@ -399,7 +399,7 @@ services, to SET-70..SET-74.
 - **SET-70** Header: title (14–16 px 600, sans, not mono for a heading),
   description, and an "Add channel" primary button whose label is
   `--text-inverse` (not `text-black`, which inverts wrongly in light).
-- **SET-71** Add menu: the shared popup surface (WUI-AREQ2), 176–224 px wide,
+- **SET-71** Add menu: the shared popup surface (WUI-REQ2), 176–224 px wide,
   items 32 px with a 16 px icon, arrow-key navigation, Escape closes and
   returns focus to the button, click-outside closes.
 - **SET-72** Table: channel (icon + name + target in 12 px secondary), status
@@ -432,12 +432,12 @@ production badge over the stand-in service (`stand-ins/executors.ts`), and
 ### 2.8 Account-limits dashboard (`/portal/account-limits`)
 
 Spec: [Account-Limits-Dashboard.md → WebUI dashboard](../../Account-Limits-Dashboard.md#webui-dashboard)
-([AL-AREQ1](../../Account-Limits-Dashboard.md#al-areq1-every-accounts-limit-state-and-reset-time-in-one-view),
-[AL-AREQ2](../../Account-Limits-Dashboard.md#al-areq2-every-accounts-credential-expiry-in-the-same-view),
-[AL-AREQ6](../../Account-Limits-Dashboard.md#al-areq6-no-secret-on-any-surface),
-[AL-AREQ14](../../Account-Limits-Dashboard.md#al-areq14-opening-the-dashboard-refreshes-what-is-stale-without-waiting-for-it),
-[AL-AREQ15](../../Account-Limits-Dashboard.md#al-areq15-usage-is-shown-as-a-number-coloured-by-severity),
-[AL-AREQ16](../../Account-Limits-Dashboard.md#al-areq16-dead-accounts-do-not-clutter-the-listing);
+([AL-REQ1](../../Account-Limits-Dashboard.md#al-req1-every-accounts-limit-state-and-reset-time-in-one-view),
+[AL-REQ2](../../Account-Limits-Dashboard.md#al-req2-every-accounts-credential-expiry-in-the-same-view),
+[AL-REQ6](../../Account-Limits-Dashboard.md#al-req6-no-secret-on-any-surface),
+[AL-REQ14](../../Account-Limits-Dashboard.md#al-req14-opening-the-dashboard-refreshes-what-is-stale-without-waiting-for-it),
+[AL-REQ15](../../Account-Limits-Dashboard.md#al-req15-usage-is-shown-as-a-number-coloured-by-severity),
+[AL-REQ16](../../Account-Limits-Dashboard.md#al-req16-dead-accounts-do-not-clutter-the-listing);
 the planned [numeric severity cells (AL54)](../../Account-Limits-Dashboard.md#numeric-usage-coloured-by-severity-al54-planned)).
 Route `routes/portal/account-limits.tsx`, page View
 `pages/account-limits/AccountLimitsPageView.tsx` over
@@ -493,7 +493,7 @@ Limits`, in the portal frame over the stand-in daemon
   the table, use the info banner style inside the table, show the command in a
   code span with copy, and have a 24 px dismiss button named "Dismiss: …".
 - **SET-89 No secrets.** No token, key fragment, seed or code appears in any
-  cell, tooltip or detail (AL-AREQ6); account names and plan only.
+  cell, tooltip or detail (AL-REQ6); account names and plan only.
 
 ## 3. Layout and density
 
@@ -551,7 +551,7 @@ Limits`, in the portal frame over the stand-in daemon
 - **SET-122 Boundaries.** Inputs, selects, switches (off), checkboxes,
   secondary buttons and table frames that delimit a control ≥ 3:1 against
   the adjacent colour (SET-11, SET-17). Decorative section borders may stay
-  subtle (TDP-AREQ23 direction) because they are not controls.
+  subtle (TDP-REQ23 direction) because they are not controls.
 - **SET-123 Status.** Status colours are never the only signal (SET-32): a
   word, icon or shape accompanies each. Severity colours of the account
   limits (green/amber/red) carry the words "ok/high/near limit/limit reached".

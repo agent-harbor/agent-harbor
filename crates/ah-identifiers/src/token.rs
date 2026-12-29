@@ -355,9 +355,9 @@ pub fn normalize_rel_into(path: &str, out: &mut String) -> bool {
     true
 }
 
-/// `<NS>-AREQ<n>`: an authoritative requirement id.
+/// `<NS>-REQ<n>` (or retired `<NS>-AREQ<n>`): a requirement id.
 pub fn is_requirement_id(token: &str) -> bool {
-    let Some((ns, n)) = token.rsplit_once("-AREQ") else {
+    let Some((ns, n)) = token.rsplit_once("-REQ").or_else(|| token.rsplit_once("-AREQ")) else {
         return false;
     };
     let mut ns_bytes = ns.bytes();
@@ -594,5 +594,15 @@ mod tests {
         assert!(!looks_like_path("--foo"));
         assert!(!looks_like_path("v1.2"));
         assert!(!looks_like_path(".bashrc"));
+    }
+
+    #[test]
+    fn requirement_ids_accept_req_and_legacy_areq() {
+        assert!(is_requirement_id("CLK-REQ5"));
+        assert!(is_requirement_id("FM-REQ39"));
+        assert!(is_requirement_id("A-B-REQ12"));
+        assert!(is_requirement_id("CLK-AREQ5"));
+        assert!(!is_requirement_id("clk-REQ5"));
+        assert!(!is_requirement_id("CLK-REQ"));
     }
 }

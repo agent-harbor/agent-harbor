@@ -10,11 +10,11 @@ last_updated: 2026-12-17
 > **Status:** ✓ Approved by the operator, 2026-11-26 (FBAL-M0): "Approve,
 > with both fixes" (the fixes are in [Balance-Model.md](Balance-Model.md)).
 > Proposed 2026-11-09. Serves
-> [FBAL-AREQ3](Fleet-Balance.md#fbal-areq3-an-inference-deficit-can-be-remedied-with-automated-help),
-> [FBAL-AREQ4](Fleet-Balance.md#fbal-areq4-a-compute-deficit-can-be-remedied-with-automated-help) and
-> [FBAL-AREQ5](Fleet-Balance.md#fbal-areq5-a-backlog-deficit-can-be-remedied-with-automated-help),
+> [FBAL-REQ3](Fleet-Balance.md#fbal-req3-an-inference-deficit-can-be-remedied-with-automated-help),
+> [FBAL-REQ4](Fleet-Balance.md#fbal-req4-a-compute-deficit-can-be-remedied-with-automated-help) and
+> [FBAL-REQ5](Fleet-Balance.md#fbal-req5-a-backlog-deficit-can-be-remedied-with-automated-help),
 > and (☐ amended, proposed 2026-11-24)
-> [FBAL-AREQ13](Fleet-Balance.md#fbal-areq13-an-operator-deficit-is-remedied-by-dreaming-and-an-interview-that-codifies-policy).
+> [FBAL-REQ13](Fleet-Balance.md#fbal-req13-an-operator-deficit-is-remedied-by-dreaming-and-an-interview-that-codifies-policy).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite.
 >
 > ✓ Five amendments approved by the operator, 2026-12-10 (relayed by
@@ -118,7 +118,7 @@ operator's own actions are in
 ## Ranking principles
 
 _Amended 2026-11-25 (✓ approved by the operator 2026-11-26, "Yes, approve both",
-[FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted))._
+[FBAL-REQ16](Fleet-Balance.md#fbal-req16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted))._
 The operator: "Ultimately, our goal is to bring everything to the state
 where the operator is the bottleneck and we've exhausted the resounable
 remedies to improve things further." The objective is speed
@@ -140,7 +140,7 @@ operator is needed for:
    interview and autonomy changes, and the backlog remedies that make work
    need less steering: plans from detailed specs, and issues with clear
    verification criteria (a hunted issue becomes ready only with a failing
-   test, [FBAL-AREQ10](Fleet-Balance.md#fbal-areq10-a-hunted-finding-is-provisional-until-a-test-demonstrates-it)).
+   test, [FBAL-REQ10](Fleet-Balance.md#fbal-req10-a-hunted-finding-is-provisional-until-a-test-demonstrates-it)).
    None asks the operator to answer faster.
 3. **Reassure at the limit.** When the operator binds and nothing reasonable
    is left, the presentations say so ([§ Near the practical limit](#near-the-practical-limit)).
@@ -161,7 +161,7 @@ operating near what's practically possible".
 The fleet is **near the practical limit** when, over the operator's activity
 span ([Fleet-Summary.md → The dialog](Fleet-Summary.md#the-dialog), the last
 7 days by default), all four hold (the fourth _amended 2026-11-25_,
-[FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):
+[FBAL-REQ16](Fleet-Balance.md#fbal-req16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):
 
 1. **The operator binds** the pool `any` (alone or with another capacity).
 2. **Resolved without you is high**: the blocked items answered by the
@@ -395,14 +395,14 @@ schema validation of the whole configuration load.
   purchase is paid by Agent Harbor only in a session the operator granted the
   payment capability, within its caps and payees, from a vault payment method
   the agent never sees
-  ([Interactive-Login-Requests.md APR-AREQ4, APR-AREQ5](../Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-areq1apr-areq5)).
+  ([Interactive-Login-Requests.md APR-REQ4, APR-REQ5](../Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-req1apr-req5)).
   Otherwise the payment is made by a person, for LLM subscriptions on the
   provider's own page
   ([Inference-Remedies.md → The purchase request](Inference-Remedies.md#the-purchase-request)).
 
 ## Prices
 
-[WUI-AREQ1](../WebUI-PRD.md#wui-areq1) governs what tokens cost: in
+[WUI-REQ1](../WebUI-PRD.md#wui-req1) governs what tokens cost: in
 subscription-equivalent dollars, with API-rate equivalents only labelled as
 such, because API list prices are not what a subscriber pays. A remedy's
 `price` is something else: the list price of what the operator would
@@ -488,7 +488,7 @@ FBAL-M4; ☐ not yet approved by the operator):_
   again" records a standing rule, listed and removable in
   `ah fleet remedy rules`.
 - Every state change is a key event
-  ([Fleet-Observability.md → FOBS-AREQ1](../Fleet-Observability.md#fobs-areq1-key-transitions-are-named-events))
+  ([Fleet-Observability.md → FOBS-REQ1](../Fleet-Observability.md#fobs-req1-key-transitions-are-named-events))
   naming the person or policy behind it.
 
 ## REST

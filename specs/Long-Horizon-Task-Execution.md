@@ -65,7 +65,8 @@ The Rust layer provides these primitives through the REST API and persists them 
 > because it would run a tenant's orchestration on the hosted server. Local
 > deployments still accept it — `ah task`'s loop-driver request and
 > `ah plan refine`'s effective engine still select it — and removing it
-> there is a separate decision. The rest of this section describes that engine
+> there is a separate decision. To a hosted server, `ah task` and `ah plan new`
+> send `manager-harness` instead (☐; [CLI/task.md](CLI/task.md#ah-task)). The rest of this section describes that engine
 > as built.
 
 The TypeScript layer is **higher-level execution logic** that orchestrates agent sessions using the Agent Harbor platform. It can be modified freely for each task:
@@ -76,6 +77,8 @@ The TypeScript layer is **higher-level execution logic** that orchestrates agent
   - `loop-config.json`: Strategy selection and custom loop configuration
   - `loop-state.json`: Current iteration, phase, and progress markers
   - Custom files for strategy-specific needs
+
+- **One live campaign per in-place working copy** (☐): the loop state, the backlog and the context files under `.ah/` belong to the working copy, not to the task. So a loop-driven task that would work in place in the working copy of another live loop-driven task is refused, and the refusal names that task. The check and the start of the task are one atomic step, also when different servers run the two tasks, so two tasks started at the same moment can't both pass. A campaign that has to run beside another takes an isolated, worktree or copy-on-write working copy, which has its own `.ah/`. Several sessions of one campaign, such as concurrent in-place reviewers, are not affected. _Design choice, 2026-12-23._
 
 - **Flexibility**: Since the TypeScript layer can be customized per task, the JSON/filesystem approach offers full flexibility. Different execution strategies can maintain different state shapes without schema changes.
 
@@ -1084,17 +1087,17 @@ workflow orchestration exposes the same choices for the phase loop
 
 2. **`smart` — fixed loop + a Manager spawned to decide** — the same fixed loop,
    but at each decision point (heartbeat, stalled task, implementer question, review
-   merge conflict) the loop **spawns a Manager session from the journal** (`FM-AREQ25` in
+   merge conflict) the loop **spawns a Manager session from the journal** (`FM-REQ25` in
    [`Manager-Agent.md`](Manager-Agent.md#spawn-from-journal-execution-manager-journal-discipline-and-stale-resumption);
    operator decision, 2026-11-13, replacing a fork of a long-lived canonical Manager
    session) to inject judgment: continue / steer / continue-while-asking-async /
    answer-a-blocked-question / make-a-product-decision / rewind, governed by the
-   self-adjusting autonomy model (`FM-AREQ30`) and autonomy bias. Because every
+   self-adjusting autonomy model (`FM-REQ30`) and autonomy bias. Because every
    spawn's seed shares the previous spawn's prefix (Workspace Index, Manager Behavior
    Files, and Manager Journal, in a fixed order with new entries appended:
    [`Manager-Agent.md` → The seed](Manager-Agent.md#the-seed-fixed-order-append-only)), each
    `--loop smart` decision sees full workspace context at cached-read cost, reads the
-   referenced specs and logs before deciding (`FM-AREQ26`), and writes back at most
+   referenced specs and logs before deciding (`FM-REQ26`), and writes back at most
    1–2 short Manager Journal entries before exiting. The loop skeleton stays fixed; the
    spawned Manager adds judgment. This corresponds to
    [**Opaque API Mode**](#opaque-api-mode) — the Manager orchestrates by calling
@@ -1289,7 +1292,9 @@ than by trusting an agent to hand-edit `:status:`. This command runs `ah lint`
 plus the `ah milestone check` gates (structural integrity, all deliverables
 `[x]`, verification criteria satisfied) and only then flips the milestone
 `:status:` to `completed`; otherwise it fails loudly and leaves the status
-unchanged. Rationale: agents given only prompt instructions routinely forget to
+unchanged. An orchestrator always passes `--run-tests` (☐), so that the milestone
+closes on tests run at `HEAD` and not on recorded statuses
+([CLI/milestone.md](CLI/milestone.md#ah-milestone-complete)). Rationale: agents given only prompt instructions routinely forget to
 correctly update the milestone file, so the enforced check-then-close boundary is
 more reliable than a prompt reminder. It complements the existing
 [`ah milestone check`](Milestones-Files.md#milestone-file-linter) (which only

@@ -53,6 +53,7 @@ fn test_feedback_contract_round_trips_all_types() {
 
     let create_variants = [
         CreateFeedbackRequest {
+            tags: Vec::new(),
             questions: None,
             feedback_type: FeedbackType::Question,
             question: "What should the agent do next?".to_string(),
@@ -67,6 +68,7 @@ fn test_feedback_contract_round_trips_all_types() {
             reframes: None,
         },
         CreateFeedbackRequest {
+            tags: Vec::new(),
             questions: None,
             feedback_type: FeedbackType::Options,
             question: "Pick a branch".to_string(),
@@ -81,6 +83,7 @@ fn test_feedback_contract_round_trips_all_types() {
             reframes: None,
         },
         CreateFeedbackRequest {
+            tags: Vec::new(),
             questions: None,
             feedback_type: FeedbackType::Confirmation,
             question: "Approve the patch?".to_string(),
@@ -95,6 +98,7 @@ fn test_feedback_contract_round_trips_all_types() {
             reframes: None,
         },
         CreateFeedbackRequest {
+            tags: Vec::new(),
             questions: None,
             feedback_type: FeedbackType::Information,
             question: "Build completed.".to_string(),
@@ -109,6 +113,7 @@ fn test_feedback_contract_round_trips_all_types() {
             reframes: None,
         },
         CreateFeedbackRequest {
+            tags: Vec::new(),
             questions: None,
             feedback_type: FeedbackType::CustomForm,
             question: "Fill in deployment metadata.".to_string(),
@@ -134,6 +139,7 @@ fn test_feedback_contract_round_trips_all_types() {
     }
 
     let response = FeedbackResponse {
+        tags: Vec::new(),
         questions: None,
         id: "fb-1".to_string(),
         task_id: "task-1".to_string(),
@@ -333,6 +339,7 @@ fn test_an_anchor_is_representable_on_both_the_request_and_the_response() {
         derived: None,
     }];
     let create = CreateFeedbackRequest {
+        tags: Vec::new(),
         questions: None,
         feedback_type: FeedbackType::Options,
         question: "Which layout, and what is wrong with it?".to_string(),
@@ -429,6 +436,7 @@ fn test_an_anchor_is_representable_on_both_the_request_and_the_response() {
 
     // Hop 3: the recorded feedback the agent reads.
     let recorded = FeedbackResponse {
+        tags: Vec::new(),
         questions: None,
         id: "fb-1".to_string(),
         task_id: "task-1".to_string(),
@@ -886,6 +894,7 @@ fn test_a_pending_request_carries_the_set_of_answers_being_explored() {
     });
 
     let request = FeedbackResponse {
+        tags: Vec::new(),
         questions: None,
         id: "fb-speculate".to_string(),
         task_id: "task-1".to_string(),
@@ -1173,4 +1182,43 @@ fn feedback_create_requires_the_asking_session() {
         schema["properties"]["sessionId"]["type"], "string",
         "{schema}"
     );
+}
+
+/// A create body whose tags break the tag rules (`specs/Agent-Feedback.md`
+/// § Tags, AFB-REQ8) fails the contract the server applies to
+/// `POST .../feedback`: a format character (a bidi override, a zero-width
+/// space, the byte-order mark), a line or paragraph separator, a control
+/// character, and a `#` after whitespace. Fails if any of them passes, or if
+/// a printable tag is refused (the negative control).
+///
+/// @tag agent-question
+/// @spec specs/Agent-Feedback.md#tags
+#[test]
+fn feedback_create_refuses_tags_with_invisible_or_separator_characters() {
+    let body = |tag: &str| -> CreateFeedbackRequest {
+        serde_json::from_value(json!({
+            "type": "question",
+            "question": "Ship it?",
+            "sessionId": "session-1",
+            "tags": ["ok", tag],
+        }))
+        .expect("the request reads")
+    };
+    for (tag, why) in [
+        ("rel\u{202E}etag", "U+202E"),
+        ("rel\u{2066}ease", "U+2066"),
+        ("bi\u{200B}os", "U+200B"),
+        ("\u{FEFF}x\u{FEFF}y", "U+FEFF"),
+        ("two\u{2028}lines", "U+2028"),
+        ("two\u{2029}paras", "U+2029"),
+        ("bell\u{7}", "U+0007"),
+        ("a #b", "after whitespace"),
+    ] {
+        let refusal = body(tag).validate_contract().expect_err(tag);
+        assert!(refusal.contains(why), "{tag:?}: {refusal}");
+    }
+    body("sitting-at:workstation")
+        .validate_contract()
+        .expect("a printable tag is valid");
+    body("c#").validate_contract().expect("`#` not after whitespace is valid");
 }

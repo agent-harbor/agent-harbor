@@ -98,6 +98,13 @@ function stubInbox(
     nextSessionId: neighbours.next,
     openingSessionId: neighbours.opening,
     prevSessionId: neighbours.prev,
+    // No search in this test (WINBOX-REQ4): every item walks.
+    search: () => '',
+    searchActive: () => false,
+    setSearch: () => undefined,
+    openSearch: () => undefined,
+    clearSearch: () => undefined,
+    matching: () => [],
   } as InboxContextValue;
 }
 

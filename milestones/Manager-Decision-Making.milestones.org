@@ -10,7 +10,7 @@
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Build the prompt-driven decision-making of the Manager Agent: on each invocation it reviews the implementer agent's messages and decides whether to continue the campaign, continue while asking the developer for async feedback, answer a question the agent is blocked on, or make a product decision — governed by a configurable autonomy bias (anchored to the developer's authoritative requirements, which the Manager READS from the project's spec files — Authoritative-Requirements.md + :origin: developer features — not from injected content) that can vary as a curve over elapsed time, and optionally backed by heavy-web-research recommendations. The behavior is implemented as prompts over a relatively stateless Manager; the system assembles context and injects the computed autonomy bias as a template variable; the heartbeat drives revisiting; minimal per-request state tracks that feedback was requested and whether a recommendation exists.
+  :initiative_goals: Build the prompt-driven decision-making of the Manager Agent: on each invocation it reviews the implementer agent's messages and decides whether to continue the campaign, continue while asking the developer for async feedback, answer a question the agent is blocked on, or make a product decision — governed by a configurable autonomy bias (anchored to the developer's requirements, which the Manager READS from the project's spec files — Authoritative-Requirements.md + :origin: developer features — not from injected content) that can vary as a curve over elapsed time, and optionally backed by heavy-web-research recommendations. The behavior is implemented as prompts over a relatively stateless Manager; the system assembles context and injects the computed autonomy bias as a template variable; the heartbeat drives revisiting; minimal per-request state tracks that feedback was requested and whether a recommendation exists.
   :related_specs: [[file:../specs/Manager-Agent.md][Manager Agent]], [[file:../specs/Manager-Agent-Invocations.md][Manager Agent Invocations]], [[file:../specs/Session-Lifecycle.md][Session Lifecycle]], [[file:Session-Lifecycle.milestones.org][Session Lifecycle Milestones]], [[file:../specs/Prevented-Halts-Metric.md][Prevented Halts Metric]], [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon Task Execution]], [[file:../specs/Session-Analytics.md][Session Analytics]], [[file:../specs/Agent-Question-Automation.md][Agent Question Automation]], [[file:Agent-Question-Automation.milestones.org][Agent Question Automation Milestones]], [[file:../specs/External-Conversation-Routing.md][External Conversation Routing]], [[file:../specs/Manager-Agent-Invocations.md][Manager Agent Invocations]], [[file:../specs/Spec-Writing.md][Spec Writing]], [[file:../specs/Feature-Catalog.md][Feature Catalog]], [[file:../specs/Glossary.md][Glossary]]
   :END:
 
@@ -34,7 +34,7 @@
     - [X] The general decision prompt: review the implementer agent's recent messages and choose an action — continue the campaign; continue while asking the user for async feedback (urge a direction, possibly modify the plan, proceed now); answer a question the agent is blocked on; or make a product decision — modelled as =decision::ManagerAction= / =ManagerActionKind= parsed from the Manager's response
     - [X] Surface BOTH situations to the Manager: a session parked on a feedback request (=SessionAwaitingInput=) and an implementer that simply ended its turn with a report — =decision::DecisionPoint= (=parked= / =from_awaiting_input= vs =turn_end=), each mapping to its situation/template
     - [X] System-assembled context injected into each template (plan, implementer messages, outstanding requests + computed bias, instructions inbox, available CLI tools, and the project SPEC ROOT) — =decision::DecisionContext=; sufficiency verified per [[file:../specs/Manager-Agent-Invocations.md][Manager Agent Invocations]] by asserting each situation's variables reach the assembled prompt. The autonomy-bias *computation* is M2; M0 accepts the bias as a neutral/fixed input
-    - [X] Source authoritative requirements by having the Manager READ the project spec files (=Authoritative-Requirements.md= + =:origin: developer= features per [[file:../specs/Spec-Writing.md][Spec Writing]] / [[file:../specs/Feature-Catalog.md][Feature Catalog]]) — inject only the spec-root location, never the goals as content; implemented as =decision::AuthoritativeRequirements::read= and tested against a fixture spec-root. Production population of those files remains the Authoritative-Requirements initiative's job (see Outstanding Tasks)
+    - [X] Source requirements by having the Manager READ the project spec files (=Authoritative-Requirements.md= + =:origin: developer= features per [[file:../specs/Spec-Writing.md][Spec Writing]] / [[file:../specs/Feature-Catalog.md][Feature Catalog]]) — inject only the spec-root location, never the goals as content; implemented as =decision::AuthoritativeRequirements::read= and tested against a fixture spec-root. Production population of those files remains the Authoritative-Requirements initiative's job (see Outstanding Tasks)
     - [X] Consent/safety boundary configuration: which decisions/questions the Manager may act on vs. defer to the human — =decision::ConsentBoundary= (=conservative= / =permissive=) enforced in code via =evaluate= → =ConsentDecision=
     - [X] TEST DETERMINISM (whole initiative): all Manager decision behavior in M0 is tested by driving the Manager with **scripted LLM responses** (=decision::ScriptedManagerLlm=, the unit-layer analogue of the LLM API Proxy / mock-agent =llmResponse= scenario mechanism) — never live providers; the LLM is the only mocked boundary
 
@@ -50,7 +50,7 @@
       file: crates/ah-manager-agent/tests/decision_framework.rs
 
 *** Outstanding Tasks
-    - [ ] The authoritative requirements the Manager reads are produced by the [[file:Authoritative-Requirements.milestones.org][Authoritative Requirements & Provenance]] initiative (the spec-generation process emits =Authoritative-Requirements.md= + =:origin:= provenance) — this milestone implements only the *reading* mechanism (=decision::AuthoritativeRequirements=), tested against a fixture spec-root, and depends on that initiative for production population.
+    - [ ] The requirements the Manager reads are produced by the [[file:Authoritative-Requirements.milestones.org][Requirements & Provenance]] initiative (the spec-generation process emits =Authoritative-Requirements.md= + =:origin:= provenance) — this milestone implements only the *reading* mechanism (=decision::AuthoritativeRequirements=), tested against a fixture spec-root, and depends on that initiative for production population.
 
 ** M1: Decision Delivery via the Session Abstraction
    :PROPERTIES:
@@ -83,7 +83,7 @@
    :END:
 
 *** Deliverables
-    - [X] Autonomy-bias configuration anchored to the developer's authoritative requirements (read from the spec files, not injected): high autonomy may make product decisions aligned with those goals; low autonomy still prioritizes not stopping progress but avoids expanding any area that depends on still-awaited developer input — the effective bias is computed by =AutonomyCurve= (=decision::autonomy=) and only the spec-root location is injected (=AuthoritativeRequirements::read= remains the reader); the prompt worked examples (=Heartbeat-Decision.md=, =Answer-Implementer-Question.md=) tell low-autonomy to steer to independent work and NOT expand the dependent area, high-autonomy to decide aligned with the authoritative requirements
+    - [X] Autonomy-bias configuration anchored to the developer's requirements (read from the spec files, not injected): high autonomy may make product decisions aligned with those goals; low autonomy still prioritizes not stopping progress but avoids expanding any area that depends on still-awaited developer input — the effective bias is computed by =AutonomyCurve= (=decision::autonomy=) and only the spec-root location is injected (=AuthoritativeRequirements::read= remains the reader); the prompt worked examples (=Heartbeat-Decision.md=, =Answer-Implementer-Question.md=) tell low-autonomy to steer to independent work and NOT expand the dependent area, high-autonomy to decide aligned with the requirements
     - [X] Autonomy-as-a-curve: the effective bias is a pure, configurable function of elapsed time since a feedback request was created (defer at =initial= for =defer_for=, ramp to =plateau= over =ramp=) — =AutonomyCurve::bias_at= / =bias_at_ms=, never reading a wall clock
     - [X] System computes the current effective bias per outstanding decision and injects it into the Manager prompt as a template variable — =DecisionContext::recompute_bias= evaluates the curve per =OutstandingRequest= and stamps both each request's =bias= and the wake's ={{AUTONOMY_BIAS}}=; the prompt interprets it with worked examples
     - [X] Minimal per-request decision state (feedback requested + timestamp; recommendation-provided flag) — =OutstandingRequest= carries =created_at_ms= (+ derived =elapsed_ms=) and =has_recommendation=, built via =OutstandingRequest::opened=
@@ -96,7 +96,7 @@
       file: crates/ah-manager-agent/tests/autonomy_curve.rs
 
     - test_name: test_low_autonomy_avoids_dependent_expansion
-      description: Under low autonomy the Manager keeps progress on independent work but does not expand areas dependent on awaited user input; under high autonomy it may decide aligned with authoritative requirements
+      description: Under low autonomy the Manager keeps progress on independent work but does not expand areas dependent on awaited user input; under high autonomy it may decide aligned with requirements
       status: passing
       file: crates/ah-manager-agent/tests/autonomy_curve.rs
 
@@ -186,7 +186,7 @@
    Code corrections so that a Manager decision uses the state that holds when it is made:
    a recommendation only while it still holds
    ([[file:../specs/Manager-Agent.md][Manager Agent]] §Research-backed recommendations), a DM
-   pin only while its workspace is reachable, and the authoritative requirements of the
+   pin only while its workspace is reachable, and the requirements of the
    workspace the Manager acts in
    ([[file:../specs/Manager-Agent-Invocations.md][Manager Agent Invocations]] §Personal-assistant DM).
 

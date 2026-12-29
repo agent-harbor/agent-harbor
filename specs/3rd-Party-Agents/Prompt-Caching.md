@@ -350,7 +350,7 @@ prefix the requests carry; it gives no cache figure.
 
 The operator requires every Manager mechanism to read the cache as well as a
 session that continues forward, the baseline answering each event as its own
-next turn ([Manager-Agent.md, FM-AREQ35](../Manager-Agent.md#fm-areq35-every-manager-mechanism-reads-the-cache-as-well-as-continuing-forward)).
+next turn ([Manager-Agent.md, FM-REQ35](../Manager-Agent.md#fm-req35-every-manager-mechanism-reads-the-cache-as-well-as-continuing-forward)).
 The mechanisms send the same journal in the same order on one account, so a
 mechanism that reads less is a defect: one of the details below, or one not yet
 listed, differs in its requests. Each one found is added here with the
@@ -393,7 +393,7 @@ date) is not exercised by the fork tests, which run within one day.
 > documentation audit 2026-10-16, probe and telemetry landed, simulator findings
 > recorded below; real-account measurements pending accounts (see
 > [Empirical Findings](#empirical-findings-2026-10-16)).
-> Serves: [`RAR-AREQ6`, `RAR-AREQ7`](../Credentials-Management.md#authoritative-requirements).
+> Serves: [`RAR-REQ6`, `RAR-REQ7`](../Credentials-Management.md#authoritative-requirements).
 
 When an operator has multiple accounts for the same provider (for example, two
 Claude Pro/Max subscription accounts, two ChatGPT Plus/Pro accounts on

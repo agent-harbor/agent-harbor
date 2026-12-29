@@ -39,7 +39,7 @@ Even in the largest monorepos, tasks start sub-second while **saving substantial
 
 Talking to Agent Harbor is like talking to a **C-suite of executives**. Instead of micromanaging individual terminal tabs, you brief a **Two-Tier Persistent Manager Hierarchy** — one **`@fleet-manager`** overseeing cross-campaign priorities, conflicts, and fleet health across your entire workspace, and dedicated **`@<plan-slug>` Campaign Managers** driving individual milestone plans (`Specify → Approve → Plan → Assign`) alongside specialist roles across development, marketing, finance, and legal.
 
-Manager Agents automatically **self-adjust their autonomy** to match your live bandwidth (asking for collaborative input when you are actively watching 1–3 sessions and responding in minutes, and shifting to high-autonomy fleet-shepherd mode when you step away or run 50–100+ concurrent sessions), and **distill every durable statement you make** into project `AREQs` or workspace behavior files so you never repeat yourself twice.
+Manager Agents automatically **self-adjust their autonomy** to match your live bandwidth (asking for collaborative input when you are actively watching 1–3 sessions and responding in minutes, and shifting to high-autonomy fleet-shepherd mode when you step away or run 50–100+ concurrent sessions), and **distill every durable statement you make** into project requirements or workspace behavior files so you never repeat yourself twice.
 
 Agent Harbor supports **scheduled recurring tasks** (including periodic **Executive / CEO Trajectory Reviews** that weigh external market, issue, and telemetry inflows against internal campaign velocity), equips agents with their own **email addresses**, and gives them native presence in your communication systems (**Slack**, **Telegram**, **WhatsApp**, **Matrix**, **Zulip**, **IRC**, and **real-time voice**). One human can own what previously required an entire department, collaborating asynchronously through durable textual artifacts that agents summarize and report on demand.
 
@@ -81,7 +81,7 @@ A single stateless supervisor or a long-lived chat session that relies on lossy 
 
 - **Two-Tier Persistent Hierarchy (`@fleet-manager` + `@<plan-slug>` Campaign Managers)**: One **`@fleet-manager`** per operator oversees the initiative pipeline (`Specify → Approve → Plan → Assign`), detects cross-campaign conflicts across repositories, remediates fleet capacity or account-quota issues, and guards your Smart Inbox. Dedicated **`@<plan-slug>` Campaign Managers** own individual milestone plans (`ah implement --loop smart`), driving deliverables, multi-vendor code reviews, and verification gates to completion.
 - **Three-Part Warm Prefix & Zero-Compaction Rollover**: Each canonical Manager session holds a byte-stable cached prefix composed of (1) the **Workspace Index** (`.ah/workspace-index.md` — repository boundaries plus a 1-line-per-spec discovery map), (2) **Manager Behavior & Autonomy Files** (`AGENTS.md`, `.ah/manager/*.md`, `.ah/autonomy.md`), and (3) a windowed **Org-Mode Manager Journal** (`.ah/manager-journal/`), kept continuously up to date in-context via `ah agent notifications` live deltas. When the session reaches its token budget, it performs a **Zero-Compaction Rolling Restart** over the newest journal window — never spending tokens on or losing ground-truth facts to `/compact`.
-- **Ephemeral Warm-Cache Forks (`Fork-to-Act` & `Fork-to-Distill`)**: Every wake-up evaluation, stalled-worker diagnosis, `ah session rewind` intervention, or post-message **`Fork-to-Distill`** turn **forks the canonical Manager's warm prefix** (achieving a **~90% cheaper cached input read**). Heavy intermediate tool calls (`ah session transcript`, `ah session diff`, spec reads) stay inside the disposable fork and are discarded on exit after writing a 2–6 line pointer-rich `.org` entry back to `.ah/manager-journal/`. Every operator message is also evaluated in a background fork that distills durable requirements into **Project `AREQs`**, **Manager Behavior Files**, or **Host Memory** — highlighted at a glance in the Review Sidebar with **1-click `[Undo / Revert]`**.
+- **Ephemeral Warm-Cache Forks (`Fork-to-Act` & `Fork-to-Distill`)**: Every wake-up evaluation, stalled-worker diagnosis, `ah session rewind` intervention, or post-message **`Fork-to-Distill`** turn **forks the canonical Manager's warm prefix** (achieving a **~90% cheaper cached input read**). Heavy intermediate tool calls (`ah session transcript`, `ah session diff`, spec reads) stay inside the disposable fork and are discarded on exit after writing a 2–6 line pointer-rich `.org` entry back to `.ah/manager-journal/`. Every operator message is also evaluated in a background fork that distills durable requirements into **Project requirements**, **Manager Behavior Files**, or **Host Memory** — highlighted at a glance in the Review Sidebar with **1-click `[Undo / Revert]`**.
 
 ---
 
@@ -201,11 +201,18 @@ If you prefer to run your own infrastructure, we also provide ready-to-use cloud
 - **Direct CLI Server**:
 
 ```bash
-# Start a self-hosted Agent Harbor server
-ah server start --host 0.0.0.0 --port 8080
+# 1. On the server: create an API key in a file that only you can read
+(umask 077 && head -c 32 /dev/urandom | base64 > ~/ah-api-key)
 
-# Connect any workstation or executor to your self-hosted server
-ah login --server https://harbor.yourcompany.com
+# 2. Start the server with sign-in. It listens on 127.0.0.1:8080; an HTTPS
+#    proxy on the same machine serves harbor.example.com and forwards to it.
+#    It needs an ACP agent: goose on the PATH, or one you name with, for
+#    example, --acp-agent-cmd "opencode acp"
+AH_API_KEY_FILE=~/ah-api-key AH_DAEMON_ALLOWED_HOSTS=harbor.example.com \
+  ah server start --rest-port 8080
+
+# 3. On each workstation: copy the key file there, keep it private, and sign in
+ah login --server https://harbor.example.com --api-key-file ~/ah-api-key
 ```
 
 ---

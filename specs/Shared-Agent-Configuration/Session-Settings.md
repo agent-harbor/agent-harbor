@@ -11,7 +11,7 @@ last_updated: 2026-12-08
 # Session settings
 
 > ☐ Proposed. Part of [Shared Agent Configuration](README.md). Serves
-> SAC-AREQ2 and SAC-AREQ3.
+> SAC-REQ2 and SAC-REQ3.
 
 Settings that shape a whole session rather than adding a named item. They are
 ordinary preferences unless marked security-critical. Every key here also has
@@ -22,7 +22,7 @@ The "native forms" lists on this page are a dated snapshot of the
 [configuration facet](README.md#capability-facets-and-the-launch-report) of the
 Agent Capability Model, which is the authoritative per-version record; each
 list names the date and how it was established. Concepts promoted from the
-agent-specific survey (SAC-AREQ4) were measured on 2026-12-07 against the
+agent-specific survey (SAC-REQ4) were measured on 2026-12-07 against the
 installed agents ([Promoted-Keys-Measurements.md](../../docs/research/Agent-Configuration-Survey-2026-12/Promoted-Keys-Measurements.md); SAC-M11, approval: pending): Qwen Code (not installed)
 keeps its documentation facts, Goose (not installed) rests on its source at
 `52b3d7164`, and ZCode (never run) stays `unverified`. Kimi Code and Crush,
@@ -84,7 +84,7 @@ unchanged.
 
 Which model fills each tier, and the providers' current models and prices, are
 world data
-([AHLIB-AREQ1](../ah-lib/ah-lib-overview.md#ahlib-areq1)),
+([AHLIB-REQ1](../ah-lib/ah-lib-overview.md#ahlib-req1)),
 updated without an Agent Harbor release; what an agent version can select
 stems from its code and stays in the Agent Capability Model. For example, the
 world data as of 2026-12-09 resolves Codex 0.167.1's tiers to `gpt-6-luna`,

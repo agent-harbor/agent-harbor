@@ -181,13 +181,16 @@ async fn e2e_local_refresh_service_seals_into_vault() {
     }
 
     // The credential the deterministic mock figma login page mints after submit.
-    let minted = json!({
-        "name": "figma-pat",
-        "service": "figma",
+    // It names another credential: what is sealed has the name and service of the refresh.
+    let page = json!({
+        "name": "a-name-from-the-page",
         "kind": "bearer_token",
         "token": "figd_FRESH-from-figma-login-d7",
     });
-    let primitive = MockLoginPagePrimitive::new(minted.clone());
+    let mut minted = page.clone();
+    minted["name"] = "figma-pat".into();
+    minted["service"] = "figma".into();
+    let primitive = MockLoginPagePrimitive::new(page);
     let input = LoginInput {
         username: "designer@example.com".into(),
         password: "s3cret".into(),
@@ -237,7 +240,7 @@ async fn e2e_local_refresh_service_seals_into_vault() {
     );
 
     // The freshly minted secret was SEALED via seal_service_credential and reads
-    // back byte-identically via open_service_credential.
+    // back via open_service_credential, under the name and service of the refresh.
     let expected_bytes = serde_json::to_vec(&minted).expect("serialize minted");
     let sealed_bytes = {
         let mut v = ah_vault::Vault::open(&creds);
@@ -247,10 +250,10 @@ async fn e2e_local_refresh_service_seals_into_vault() {
     };
     assert_eq!(
         sealed_bytes, expected_bytes,
-        "the sealed service credential is the freshly minted secret, byte-for-byte"
+        "the sealed service credential is the freshly minted secret, named as it was asked for"
     );
 
-    // And it round-trips back to the exact JSON the mock login page minted.
+    // And it parses back to the JSON the mock login page minted, with that name and service.
     let recovered: Value = serde_json::from_slice(&sealed_bytes).expect("json");
     assert_eq!(
         recovered, minted,

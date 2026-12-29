@@ -50,23 +50,23 @@
     - [X] Implement multi-=.ahr= ingestion supporting split
       ={recordings_dir}/{session_id}/{recording,events}.ahr= directories,
       standalone =.ahr= files, optional =fleet-sessions.json= metadata sidecar,
-      and parallel indexing across sessions (ICSR-AREQ1).
+      and parallel indexing across sessions (ICSR-REQ1).
     - [X] Implement deterministic cross-host clock-skew normalization (explicit
       host offset map + causal parent→child difference-constraint solver)
-      preserving raw timestamps and per-host =clock_skew_ms= (ICSR-AREQ1).
+      preserving raw timestamps and per-host =clock_skew_ms= (ICSR-REQ1).
     - [X] Implement headless VT100 cell-grid keyframe + sparse row-delta
       encoder emitting planar RLE =AHCF= v1 binary chunks (with configurable
       keyframe cadence, 16 ms delta coalescing, pre-computed Medium-LOD
       syntax rasters, and 250 ms Far-LOD PTY byte-throughput series)
-      (ICSR-AREQ2).
+      (ICSR-REQ2).
     - [X] Implement =replay-manifest.json= (v1) writer/validator and portable
       single-file =.ahrc= container (=AHCR= v1 header + 4 KiB-aligned chunks +
       range-addressable trailer TOC) alongside unpacked directory output
-      (ICSR-AREQ1, ICSR-AREQ2).
+      (ICSR-REQ1, ICSR-REQ2).
     - [X] Implement deterministic curation pass: =ah-credentials= secret
       detection + hostname/home-path redaction preserving cell alignment,
       fleet-wide dead-air span detection, and highlight bookmark extraction
-      with audit hashes (ICSR-AREQ3).
+      with audit hashes (ICSR-REQ3).
     - [X] Provide a deterministic synthetic 250-session multi-=.ahr= bundle
       generator helper for downstream M1–M5 performance and visual tests.
 
@@ -120,19 +120,19 @@
     - [X] Implement TypeScript =AHCF= v1 binary chunk decoder, =.ahrc= HTTP
       =Range= / directory chunk fetcher, WebWorker decode pool, and bounded
       LRU chunk cache (default 256 MB) with LOD-aware selective decoding
-      (ICSR-AREQ2, ICSR-AREQ10).
+      (ICSR-REQ2, ICSR-REQ10).
     - [X] Implement world-space 2D camera controller (=zoom ∈ [0.05, 4.0]=,
       zoom-to-pointer anchoring, inertial pan, van Wijk & Nuij smooth
       zoom-pan flight interpolation, and spatial frustum culling)
-      (ICSR-AREQ4).
+      (ICSR-REQ4).
     - [X] Implement deterministic dynamic session lifecycle state machine:
       250 ms spring pop-in (=scale 0.85→1.0=, =opacity 0→1=) at
       =t >= started_at_ms=, active streaming across =[started_at_ms, ended_at_ms]=,
       configurable post-end linger, and smooth collapse/fade-out or
-      low-opacity completion tombstone mode (ICSR-AREQ6).
+      low-opacity completion tombstone mode (ICSR-REQ6).
     - [X] Expose deterministic step interface =stepFrame(frameIdx, videoTimeS)=
       so both interactive =requestAnimationFrame= and M4 headless export drive
-      the exact same scene state machine (ICSR-AREQ11).
+      the exact same scene state machine (ICSR-REQ11).
 
 *** Verification
     - test_name: test_ts_ahcf_decoder_matches_rust_golden_chunks
@@ -174,22 +174,22 @@
       =milestone_cluster= (cluster halos + milestone progress headers),
       =host_grid= (host swimlanes/tiles), =hierarchy_tree= (parent→child
       lineage tree + animated Bézier spawn edges), and =timeline_spiral=
-      (chronological non-overlapping spiral packing) (ICSR-AREQ6).
+      (chronological non-overlapping spiral packing) (ICSR-REQ6).
     - [X] Build HiDPI monospace font glyph atlas generator (=JetBrains Mono= /
       =Geist Mono= / =SpaceMono= + dynamic LRU Unicode fallback page) with
       support for 24-bit TrueColor, 256-color, ANSI 16, bold/dim/italic/
-      underline/reverse, and cursor rendering (ICSR-AREQ5).
+      underline/reverse, and cursor rendering (ICSR-REQ5).
     - [X] Implement WebGL2 4-pass instanced renderer:
       (1) backdrop/halos/edges, (2) Far LOD heat-tiles driven by real PTY byte
       throughput (< 60 px), (3) Medium LOD mini-terminal line-bar syntax
       rasters + activity pulse + semantic status rims (60–240 px; cobalt
       running, amber inbox, crimson→emerald anti-halting recovery, rose error,
       slate completed), and (4) Close LOD full crisp glyph grid + header
-      chrome (>= 240 px) with ±8% LOD hysteresis (ICSR-AREQ4, ICSR-AREQ5).
+      chrome (>= 240 px) with ±8% LOD hysteresis (ICSR-REQ4, ICSR-REQ5).
     - [X] Implement Canvas2D fallback renderer consuming the same scene graph
-      and 3-tier LOD selector when WebGL2 is unavailable (ICSR-AREQ4).
+      and 3-tier LOD selector when WebGL2 is unavailable (ICSR-REQ4).
     - [ ] Add Playwright 4K stress benchmark (=200+= concurrent panes) and
-      Close/Medium/Far visual regression golden tests (ICSR-AREQ4, ICSR-AREQ5).
+      Close/Medium/Far visual regression golden tests (ICSR-REQ4, ICSR-REQ5).
 
 *** Verification
     - test_name: test_all_four_layouts_zero_overlap_250_sessions
@@ -232,20 +232,20 @@
     - [X] Implement unified global timeline clock supporting preset speeds
       (=0.25×=, =1×=, =5×=, =25×=, =100×=, =300×=), continuous logarithmic
       slider, optional dead-air auto-acceleration, and interactive concurrency
-      sparkline + event-pin scrubber (ICSR-AREQ7).
+      sparkline + event-pin scrubber (ICSR-REQ7).
     - [X] Implement keyboard and pointer control dispatcher (=Space=, =[=/=]=,
       =,=/=.=, =f=, =0=, =1=–=4=, click-pane lock/follow, =Esc= release)
-      (ICSR-AREQ7).
+      (ICSR-REQ7).
     - [X] Implement declarative =choreography.json= / =.yaml= (v1) parser,
       validator, exact analytical / Gauss-Legendre monotonic time-warp speed
       integral with =time_anchors[]=, semantic camera targets (=focus_session=,
       =fit_milestone=, =fit_active=, =fit_all=, explicit pose), spotlight
-      dimming, and lower-third milestone caption overlay (ICSR-AREQ8).
+      dimming, and lower-third milestone caption overlay (ICSR-REQ8).
     - [X] Build the Verifiable Provenance Inspector side drawer displaying
       exact =session_id=, =host=, =agent=, =role=, =milestone=, clickable
       parent/child links, =repo=, =commits[]=, clickable =events[]=, exact
       visible terminal text copy, =source_ahr.sha256= + redaction audit, and
-      raw =.ahr= download / WebUI Task Details link (ICSR-AREQ9).
+      raw =.ahr= download / WebUI Task Details link (ICSR-REQ9).
 
 *** Verification
     - test_name: test_choreography_time_warp_strictly_monotonic_and_anchor_exact
@@ -285,18 +285,18 @@
 *** Deliverables
     - [X] Add =ah replay canvas= subcommand group (=build=, =validate=,
       =serve=, =export=) in =crates/ah-cli/src/replay_canvas.rs= wired into
-      =crates/ah-cli/src/lib.rs= and =main.rs= (ICSR-AREQ11).
+      =crates/ah-cli/src/lib.rs= and =main.rs= (ICSR-REQ11).
     - [X] Implement =?exportMode=1= deterministic stepping hook
       (=window.__AH_REPLAY_READY__= and =window.__AH_REPLAY_STEP__(idx, t)=)
       in =@agent-harbor/canvas-replay= disabling wall-clock =rAF= timing,
       awaiting chunk hydration + font atlas + =gl.finish()=, and returning
-      per-frame SHA-256 digests (ICSR-AREQ11).
+      per-frame SHA-256 digests (ICSR-REQ11).
     - [X] Implement headless Chromium/CDP frame-stepping driver in
       =ah replay canvas export= (=--export-4k60=, =--width=, =--height=,
       =--fps=, =--choreography=, =--codec=, =--crf 14=,
       =--verify-determinism=, =--frame-hashes-out=) streaming raw RGBA/PNG
       frames directly into =ffmpeg='s stdin pipe with zero dropped frames
-      and zero temp frame bloat (ICSR-AREQ11).
+      and zero temp frame bloat (ICSR-REQ11).
     - [X] Embed or resolve the static viewer bundle for zero-config
       =ah replay canvas serve= and =export= runs.
 
@@ -330,18 +330,18 @@
       element (=<ah-canvas-replay>=) and ES module (=mountCanvasReplay=)
       from =webui/canvas-replay/= with URL-hash deep-linking
       (=#t=&session=&layout=&zoom=&x=&y=) and responsive layout for Show HN
-      and =docs.agent-harbor.com= embeds (ICSR-AREQ10).
+      and =docs.agent-harbor.com= embeds (ICSR-REQ10).
     - [X] Add REST endpoints in
       =crates/ah-rest-server/src/handlers/canvas_replay.rs=:
       =GET /api/v1/replay/canvas/{bundle_id}/manifest=,
       =GET /api/v1/replay/canvas/{bundle_id}/chunks/{*path}= (with HTTP
       =Range= and immutable caching), and =POST /api/v1/replay/canvas/build=
       (async campaign/session indexing from local ={recordings_dir}=)
-      (ICSR-AREQ10).
+      (ICSR-REQ10).
     - [X] Add authenticated SSR-safe WebUI route
       =webui/app/src/routes/(app)/replay/canvas.tsx= dynamically mounting
       =@agent-harbor/canvas-replay= and linking the Provenance Inspector
-      directly to =/tasks/{session_id}= (ICSR-AREQ9, ICSR-AREQ10).
+      directly to =/tasks/{session_id}= (ICSR-REQ9, ICSR-REQ10).
     - [X] Add "Replay in Canvas" entry affordance on Fleet Campaign / multi-
       session views in WebUI and verify first-paint budget (< 1.5 s on a
       250-session bundle served statically).

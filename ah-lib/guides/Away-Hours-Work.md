@@ -190,7 +190,7 @@ link everything, and settle it once read. No work, no report.
 ## Tailor it to this fleet
 
 Read before deciding: the evidence above, the
-[Workspace Index](../../specs/Manager-Agent.md#fm-areq22-unified-three-part-manager-context-workspace-index-manager-behavior-files-manager-journal),
+[Workspace Index](../../specs/Manager-Agent.md#fm-req22-unified-three-part-manager-context-workspace-index-manager-behavior-files-manager-journal),
 your journal, the operator's interview answers and the workspace knowledge
 base. Weigh, for example:
 

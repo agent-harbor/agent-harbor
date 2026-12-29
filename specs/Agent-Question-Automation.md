@@ -112,7 +112,7 @@ vs. Async Feedback Requests") that M12 reuses.
 ### Gap 3 — the browser does not get every prompt whole, and cannot approve a safety prompt
 
 Measured 2026-12-03 in [Agent-Prompt-Parity.md](Agent-Prompt-Parity.md), against the operator's
-requirement that is [AQA-AREQ4](#aqa-areq4): of the 16 supported agents' prompts, questions reach
+requirement that is [AQA-REQ4](#aqa-req4): of the 16 supported agents' prompts, questions reach
 the browser as labels only; three agents' permission dialogs arrive as a bare yes/no; a safety
 prompt cannot be answered from the browser at all; plan approvals and login dialogs are
 recognized for no agent; and the answer route reports a delivery as accepted before the agent
@@ -205,7 +205,7 @@ Whether Agent Harbor **automatically answers** a blocking question (or an approv
 async feedback request, or makes a product decision) on the user's behalf — instead of asking a
 human — is the Manager's **mandate**: part of the workspace configuration, whatever the
 session's operator or its launch setting
-([Manager-Agent.md → FM-AREQ8](Manager-Agent.md#fm-areq8-drafted-and-automatic-answers-on-a-timeline),
+([Manager-Agent.md → FM-REQ8](Manager-Agent.md#fm-req8-drafted-and-automatic-answers-on-a-timeline),
 _Approved 2026-12-27 by ZK (Manager mandate)._). Its configured policy is the
 `[manager] auto-answer` key, a **set** of category values read only from the trusted
 configuration layers
@@ -338,7 +338,7 @@ The answer reaches the held question by the route that parked it:
 A person's answer to a held question takes the same route as the Manager's, with the person as
 the deliverer: a feedback request through the feedback table, a native TUI question through the
 session's recorder as `DeliverQuestionAnswer`
-([AQA-AREQ1](#aqa-areq1) – [AQA-AREQ3](#aqa-areq3), ☐ proposed; [AQA-AREQ4](#aqa-areq4),
+([AQA-REQ1](#aqa-req1) – [AQA-REQ3](#aqa-req3), ☐ proposed; [AQA-REQ4](#aqa-req4),
 approved).
 
 <a id="answering-a-permission-gate"></a>
@@ -431,7 +431,7 @@ Whether the Manager answers a question in the set is its judgement under the Beh
 **Where the mandate is consulted.** Only where an agent can raise a blocking question. Any run
 with a Manager available consults it on demand: when a question arises, the Manager's
 [`DecisionContext`](Manager-Agent.md) is assembled at that moment (from the task, the raised
-question, and the authoritative requirements) and the boundary is applied to that single
+question, and the requirements) and the boundary is applied to that single
 decision. The rigid generation phases (`ah spec new`, `ah research new`, `ah plan new`) are
 single-turn and cannot pause to ask, so no decision arises there.
 
@@ -456,10 +456,10 @@ mandate and so read from the `configured` layers only; the per-task REST field
 (`manager.questionAutomation`) is ignored, as a launch does not change the mandate
 (approval: pending). It has two values:
 
-| Value              | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `manager`          | The default. The Manager Agent answers when the mandate allows `questions`; otherwise the question waits in the human Inbox.                                                                                                                                                                                                                                                                                                         |
-| `oracle-consensus` | The zero-human mode. Forks of the Manager session, each seeded with its unified context ([FM-AREQ22](Manager-Agent.md#fm-areq22-unified-three-part-manager-context-workspace-index-manager-behavior-files-manager-journal)), answer from existing textual artifacts on at least `min_review_vendors` independent model families, and they must agree. The human Inbox is not used unless `question_automation.no_quorum` is `human`. |
+| Value              | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `manager`          | The default. The Manager Agent answers when the mandate allows `questions`; otherwise the question waits in the human Inbox.                                                                                                                                                                                                                                                                                                       |
+| `oracle-consensus` | The zero-human mode. Forks of the Manager session, each seeded with its unified context ([FM-REQ22](Manager-Agent.md#fm-req22-unified-three-part-manager-context-workspace-index-manager-behavior-files-manager-journal)), answer from existing textual artifacts on at least `min_review_vendors` independent model families, and they must agree. The human Inbox is not used unless `question_automation.no_quorum` is `human`. |
 
 ☐ Proposed (2026-11-30; not built:
 [record](../issues/2026-11-30-oracle-consensus-answers-through-a-coordinator-oracle-fm-areq22-replaced-and-a-single-manager-answers-under-its-label.org)).
@@ -510,9 +510,9 @@ timeline, measured from the moment it entered the inbox:
   held; it resumes, with the time already elapsed, when they navigate away. Drafting
   is not held: a draft appearing while they read is help, not a race.
 - **Who drafts** is the Manager's event fork
-  ([Manager-Agent.md → FM-AREQ25](Manager-Agent.md#fm-areq25-events-are-processed-by-short-lived-event-forks-seeded-from-the-journal-how-long-a-fork-lives-is-a-knob---loop-smart)),
+  ([Manager-Agent.md → FM-REQ25](Manager-Agent.md#fm-req25-events-are-processed-by-short-lived-event-forks-seeded-from-the-journal-how-long-a-fork-lives-is-a-knob---loop-smart)),
   which takes the campaign's context from the journal and the specs; it may also reframe
-  the question or pass it on (FM-AREQ55). See
+  the question or pass it on (FM-REQ55). See
   [Manager-Agent-Invocations.md → Draft answer](Manager-Agent-Invocations.md#-draft-answer).
   The operator removed the `manager.drafter` choice between a campaign-manager fork and a
   fresh agent (approved 2026-11-27 by ZK (ah-manager-questions q2)).
@@ -586,6 +586,24 @@ production configuration gives one yet, so in a shipped daemon or hub the settin
 still does not change when a running session is answered
 ([issue](../issues/2026-11-05-manager-has-no-evaluation-scheduler.org)).
 
+### Interaction with adopted Design Principles and batch pacing
+
+While `--auto-answer` and the consent boundary gate _permission_ (never
+permitting autonomous resolution of security or sandbox loosening, credentials
+including any `PENDING` credential-minting clause, spending or billing, public
+publication, or requirement/principle approval) and `AutonomyCurve` shapes
+_timing_ for open-ended judgment calls, adopting approved product and shared
+[`Design-Principles.md`](Design-Principles.md) widens the class of in-boundary
+technical questions the Manager can answer immediately with high-confidence
+alignment, informed by online state-of-the-art research (which informs
+trade-offs without acting as standalone authority, using generic technical
+search queries that carry no workspace code, internal names, paths, or private
+content;
+[Manager-Agent.md → Adopting Design Principles to Increase Aligned Autonomy](Manager-Agent.md#adopting-design-principles-to-increase-aligned-autonomy)).
+When settling multiple queued questions after a principle is adopted, delivery
+is paced per target session so each active session has time to react to an
+arriving answer notification before receiving another.
+
 ## Human Fallback: Inline Card + Inbox-on-Stop
 
 When a blocking question's category is **not** in the mandate (so Agent Harbor will not
@@ -617,7 +635,7 @@ rationale and confidence, and a **Send draft** button beside **Submit**.
 ☐ A question the Manager reframed reaches the human as the Manager's reframed question,
 which takes the original's place in the inbox, and a question it passed on reaches them
 as the agent's own, with the Manager's note and its proposal when it wrote them
-([Manager-Agent.md → FM-AREQ55](Manager-Agent.md#fm-areq55-the-manager-answers-reframes-or-passes-on-a-sub-agents-question-as-the-answering-modes-allow);
+([Manager-Agent.md → FM-REQ55](Manager-Agent.md#fm-req55-the-manager-answers-reframes-or-passes-on-a-sub-agents-question-as-the-answering-modes-allow);
 approved 2026-11-27 by ZK (ah-manager-questions q2); not built).
 
 This is the human half of the same mechanism the Manager uses when a category **is** in
@@ -625,9 +643,9 @@ the mandate: the answer transport (`Session::deliver`) and the originating reque
 lifecycle (reaching `Answered`) are identical; only the **answerer** (human vs. Manager)
 differs.
 
-<a id="aqa-areq1"></a>
+<a id="aqa-req1"></a>
 
-### AQA-AREQ1: A person's answer to a native TUI question is delivered to the session's recorder
+### AQA-REQ1: A person's answer to a native TUI question is delivered to the session's recorder
 
 ☐ Proposed (2026-11-24). Operator requirement (2026-11-24), verbatim: "You should build the
 gaps that were identified."
@@ -675,7 +693,7 @@ the inbox has that answer driven into the agent's question, or is told why it wa
     not offer is refused before anything is sent.
 - **What the recorder does** is unchanged: the pipe drives the keystrokes, confirms them on the
   re-read screen, emits `SessionResumed { deliverer: Human }`, and marks the session attended
-  ([Halt-Discovery.md HD-AREQ2](Halt-Discovery.md#hd-areq2-a-session-that-stops-making-llm-requests-is-noticed-whatever-the-cause)).
+  ([Halt-Discovery.md HD-REQ2](Halt-Discovery.md#hd-req2-a-session-that-stops-making-llm-requests-is-noticed-whatever-the-cause)).
   Nothing is typed into the terminal by the server.
 - **Acknowledgement.** The route answers once the recorder has reported for `{requestId}`:
   success when its `SessionResumed { Human }` names the request; refusal when the recorder
@@ -704,9 +722,9 @@ label to the test controller, which replies with `SessionResumed { Human }`; the
 Claude Code leaf's `AskUserQuestion`, answered through the route, continues with the chosen
 option, and the session is attended).
 
-<a id="aqa-areq2"></a>
+<a id="aqa-req2"></a>
 
-### AQA-AREQ2: The answer route says whether the answer was taken, with a reason code
+### AQA-REQ2: The answer route says whether the answer was taken, with a reason code
 
 ☐ Proposed (2026-11-24). Operator requirement (2026-11-24), verbatim: "You should build the
 gaps that were identified."
@@ -749,9 +767,9 @@ Observed by: `answer_route_reports_each_refusal_reason` in `crates/ah-rest-serve
 case per row: the response is `200` with `accepted: false` and that `reason`, a non-empty
 `message`, and the question still open where the row says so), plus `answer_route_replay_is_not_a_conflict`.
 
-<a id="aqa-areq3"></a>
+<a id="aqa-req3"></a>
 
-### AQA-AREQ3: The WebUI shows a refused answer as a failure, with the server's message
+### AQA-REQ3: The WebUI shows a refused answer as a failure, with the server's message
 
 ☐ Proposed (2026-11-24). Operator requirement (2026-11-24), verbatim: "You should build the
 gaps that were identified."
@@ -771,7 +789,7 @@ the card they answered, and can answer again.
   help; today the card stays answerable for every reason.
 - A `200` without `accepted`, or with `accepted: true`, is a success, as before.
 
-Built in the WebUI (2026-11-24, branch `ux-gaps`); the server half is AQA-AREQ1 and AQA-AREQ2.
+Built in the WebUI (2026-11-24, branch `ux-gaps`); the server half is AQA-REQ1 and AQA-REQ2.
 Observed by: `js-libs/rest-client/tests/answer-not-accepted.test.ts` (a `200 { accepted: false,
 reason: "no_recorder", message: "…" }` rejects with that reason and message; one with only
 `stopReason` rejects with it; `accepted: true` resolves),
@@ -780,11 +798,11 @@ rest-client shows the server's message and stays answerable), and
 `webui/app/src/pages/home/__tests__/home-gaps.test.tsx` (the strip row shows the reason and
 keeps the question).
 
-<a id="aqa-areq4"></a>
+<a id="aqa-req4"></a>
 
-### AQA-AREQ4: Every prompt a terminal agent shows reaches the browser whole, and any of its options can be submitted from there
+### AQA-REQ4: Every prompt a terminal agent shows reaches the browser whole, and any of its options can be submitted from there
 
-_Approved 2026-12-06 by ZK (AQA-AREQ4 and the held prompt)._
+_Approved 2026-12-06 by ZK (AQA-REQ4 and the held prompt)._
 
 Operator requirement (2026-12-03), verbatim: "The browser should be
 able to recreate any prompt or dialog displayed by the terminal agent and we should be able to
@@ -815,13 +833,13 @@ and login and other dialogs. Where each agent stands is measured in
   ([Agent-Safety-Prompts.md § Exec-time veto](Agent-Safety-Prompts.md#exec-time-veto)), and the
   approval is logged with the command and the person, as the gate's acceptances are.
 - **Taken or refused.** Each submission is confirmed as taken, or refused with a reason
-  ([AQA-AREQ2](#aqa-areq2)): taken once the agent's screen showed the answer land, refused when
+  ([AQA-REQ2](#aqa-req2)): taken once the agent's screen showed the answer land, refused when
   it did not, never "accepted" because a frame was written.
 - **The terminal first.** An answer given at the terminal first closes the browser's copy: the
   card stops taking answers, and an answer sent after it is refused as `question_not_held`.
 - **Never a false success.** A failed delivery is never shown as success: the card says "sent"
   until the agent's confirmation arrives and "answered" only then, and shows a refusal's message
-  (AQA-AREQ3).
+  (AQA-REQ3).
 - **A step that only confirms the browser's answer** (Claude Code's "Review your answers",
   ZCode's "Review answers") is submitted with that answer, not shown as a second prompt.
 
@@ -1317,5 +1335,5 @@ answer (human path and Manager path with the M8 golden). See
 ## Key Integration Tests
 
 - [`crates/ah-manager-agent/tests/auto_answer_boundary_m5.rs`](../crates/ah-manager-agent/tests/auto_answer_boundary_m5.rs): Automated question answering policy boundaries and user fallback
-- [`crates/ah-manager-agent/tests/authoritative_requirements.rs`](../crates/ah-manager-agent/tests/authoritative_requirements.rs): Extraction and validation of authoritative requirements during question resolution
+- [`crates/ah-manager-agent/tests/authoritative_requirements.rs`](../crates/ah-manager-agent/tests/authoritative_requirements.rs): Extraction and validation of requirements during question resolution
 - [`crates/ah-manager-agent/tests/research_recommendations.rs`](../crates/ah-manager-agent/tests/research_recommendations.rs): Verification of recommendation logic for ambiguous developer questions

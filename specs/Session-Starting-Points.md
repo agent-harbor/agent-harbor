@@ -524,7 +524,7 @@ For a named starting point (a workspace or a subset of one) the same rule holds
 per `(workspace, starting point, execution-environment, ref)`, and every tracked
 ref of the definition moves the one starting point it keeps current; the previous
 publication is served until its replacement is published
-([Named Starting Points](Named-Starting-Points.md#preparation-serves-nsp-areq1-nsp-areq2-nsp-areq3--nsp3)).
+([Named Starting Points](Named-Starting-Points.md#preparation-serves-nsp-req1-nsp-req2-nsp-req3--nsp3)).
 Its maintenance loop is the REST server's named starting-point maintenance
 worker, started beside this one and, like it, only when configured
 (`[named-starting-points]`): instead of fetching the tracked refs on its own

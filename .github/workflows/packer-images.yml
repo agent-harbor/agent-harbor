@@ -3,14 +3,20 @@
 #
 # Packer ZFS Image Build Pipeline
 #
-# Builds, tests, and publishes pre-built ZFS-enabled VM images for Agent
-# Harbor.  These images provide an optimal out-of-box experience for users
-# who want fast filesystem snapshots without manual ZFS configuration.
+# OFF: every job below has a fixed `false` in its `if:`, so no tag, input or
+# manual run builds, tests, uploads or publishes an image.  Remove the four
+# together, and only with a test that checks the images' login settings in the
+# booted image.
+#
+# When on, this workflow builds, tests, and publishes pre-built ZFS-enabled VM
+# images for Agent Harbor.  These images provide an optimal out-of-box
+# experience for users who want fast filesystem snapshots without manual ZFS
+# configuration.
 #
 # Images are optional conveniences -- the standard installation approach
 # (any distro + install script) remains the primary method.
 #
-# Triggers:
+# Triggers (each run skips every job while the workflow is off):
 #   - On release: tag push matching v*
 #   - On manual dispatch: workflow_dispatch
 #
@@ -61,7 +67,8 @@ jobs:
   # --------------------------------------------------------------------------
   build-alpine-zfs:
     name: Build Alpine ZFS image
-    if: ${{ github.event_name == 'push' || inputs.alpine_enabled }}
+    # Off: see the top of this file.
+    if: ${{ false && (github.event_name == 'push' || inputs.alpine_enabled) }}
     # `kvm`: packer drives qemu with /dev/kvm. Served by the ephemeral KVM runner class.
     runs-on: [self-hosted, linux, x64, kvm]
     timeout-minutes: 60
@@ -141,7 +148,8 @@ jobs:
   # --------------------------------------------------------------------------
   build-ubuntu-zfs:
     name: Build Ubuntu ZFS image
-    if: ${{ github.event_name == 'push' || inputs.ubuntu_enabled }}
+    # Off: see the top of this file.
+    if: ${{ false && (github.event_name == 'push' || inputs.ubuntu_enabled) }}
     # `kvm`: packer drives qemu with /dev/kvm. Served by the ephemeral KVM runner class.
     runs-on: [self-hosted, linux, x64, kvm]
     timeout-minutes: 90
@@ -226,8 +234,10 @@ jobs:
     name: Test built images
     needs: [build-alpine-zfs, build-ubuntu-zfs]
     # Run even if one build was skipped (use always() + explicit checks).
+    # Off: see the top of this file.
     if: >-
-      always()
+      false
+      && always()
       && (needs.build-alpine-zfs.result == 'success' || needs.build-ubuntu-zfs.result == 'success')
     # `kvm`: boots the built images under qemu/KVM.
     runs-on: [self-hosted, linux, x64, kvm]
@@ -364,8 +374,10 @@ jobs:
   publish:
     name: Publish images
     needs: [build-alpine-zfs, build-ubuntu-zfs, test-images]
+    # Off: see the top of this file.
     if: >-
-      always()
+      false
+      && always()
       && !inputs.dry_run
       && startsWith(github.ref, 'refs/tags/v')
       && (needs.build-alpine-zfs.result == 'success' || needs.build-ubuntu-zfs.result == 'success')

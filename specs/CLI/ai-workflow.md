@@ -625,7 +625,7 @@ ah plan new --from-spec specs/my-project/ --milestones 8
 ah plan refine --until-converged
 ```
 
-Like `ah task`, `ah plan` defaults its execution engine to `agent-harbor` (`--task-executor`).
+Like `ah task`, `ah plan` defaults its execution engine to `agent-harbor` (`--task-executor`); for a hosted server see [task.md](task.md#ah-task).
 What the Manager may answer is its mandate, not the launch (_Approved 2026-12-27 by ZK
 (Manager mandate)._), read only from the trusted configuration layers (approval: pending). It applies to **all**
 modes, including the one-shot `ah plan new`: if generation raises a blocking question, the

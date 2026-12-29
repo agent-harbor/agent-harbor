@@ -158,7 +158,7 @@ profile's publisher held, not under a person's.
 needs (`ah execution-profile publish`: the permission to manage the team's
 resources); writing the layer needs the right to write the profile's configuration.
 No new right is added. The approver also holds every capability the entry reaches
-(APR-AREQ4) when **Always** writes it, as for **Approve during session**. The
+(APR-REQ4) when **Always** writes it, as for **Approve during session**. The
 **Always** answer shows the profile route only to an approver who holds both rights,
 and the workspace-policy route needs `org.change`.
 
@@ -425,7 +425,7 @@ which is bound at launch).
 | SDK sub-session                         | narrowed from the task's contract (caller `sub-session`), `spawnSession.execution` and `launchSlot` resolved against it ([Task Orchestration SDK](Task-Orchestration-SDK.md#the-sub-sessions-execution-contract))                                                                                                                                                                                                                                                                                                                                                                                                    |
 | GW1 session operation                   | its session's contract (caller `operation`, reference the operation id); the `task_operations` record names it (`executionContract`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | Conversation dispatch                   | an inbound chat message becomes a task through the same path ([External Conversation Routing](External-Conversation-Routing.md#conversation-dispatch)): caller `conversation`, reference `<channel>/<conversation>/<message>`, the dispatch as its idempotency key and the channel (`conversation:<channel-id>`) as its binding; the settings come only from the channel's registration (`execution_profile`), never from the message text                                                                                                                                                                           |
-| Manager session                         | ☐ Proposed: a session the server spawns for one evaluation of the Manager ([Manager Agent](Manager-Agent.md#the-seed-fixed-order-append-only-fm-areq22), "the fresh spawn host") is created in process through the same path: caller `manager`, reference `evaluation`, in the default organization as its owner on a single-user deployment; its settings come only from the server's Manager configuration (`manager.agent`, `manager.model`), its prompt only from the seed and the event; it has no idempotency key and no binding, so no binding budget counts it                                               |
+| Manager session                         | ☐ Proposed: a session the server spawns for one evaluation of the Manager ([Manager Agent](Manager-Agent.md#the-seed-fixed-order-append-only-fm-req22), "the fresh spawn host") is created in process through the same path: caller `manager`, reference `evaluation`, in the default organization as its owner on a single-user deployment; its settings come only from the server's Manager configuration (`manager.agent`, `manager.model`), its prompt only from the seed and the event; it has no idempotency key and no binding, so no binding budget counts it                                                |
 
 ## Planned Changes
 
@@ -553,7 +553,7 @@ forking from), and seals the contraction record. The algorithm and its
 guarantees are in [Named Starting Points](Named-Starting-Points.md#eligibility-at-admission-nsp5).
 
 **Hosted named-starting-point launches amend RAR6's trust model
-(NSP-AREQ12, developer decision 2026-11-20).** For a launch from a named
+(NSP-REQ12, developer decision 2026-11-20).** For a launch from a named
 starting point on a hosted executor (the server's own executor, which prepares
 the view as an access boundary), admission does not take the accounts from the
 caller: it decides the contraction from the accounts the server holds for the
@@ -581,8 +581,8 @@ repositories of its view.
 ✓ (`RAR3`) From the resolved repository closure (`GovernedRepos(S)`, the union of the
 remaining list of repositories visible to the run after project selection,
 parent-session narrowing, or Manager workspace reduction and any
-`HistoryExposedRepos(S)` inherited from a parent transcript; _Serves: `RAR-AREQ1`,
-`RAR-AREQ2`, `RAR-AREQ3`, `RAR-AREQ4`_), `resolve_contract`
+`HistoryExposedRepos(S)` inherited from a parent transcript; _Serves: `RAR-REQ1`,
+`RAR-REQ2`, `RAR-REQ3`, `RAR-REQ4`_), `resolve_contract`
 (`crates/ah-execution-profiles/src/contract.rs`) computes the run's **effective
 LLM provider and account policy**: the intersection of `allowed-providers` and
 `allowed-accounts` across every repository in `GovernedRepos(S)`, combined with
@@ -591,7 +591,7 @@ matching `[[credentials.routing.rules]]` from trusted scopes
 Untrusted repository scopes may only narrow this set, never widen a trusted rule
 or pin. If the resulting provider or account intersection is empty for the
 profile's selected agent (and the run is not a Manager entering manifest-only
-triage mode per `RAR-AREQ5`), admission and `execution-profile preview` refuse
+triage mode per `RAR-REQ5`), admission and `execution-profile preview` refuse
 with a `disjoint-repository-llm-policy` (`DisjointRepositoryLlmPolicy`)
 diagnostic that lists the conflicting repositories and their rule origins.
 
@@ -613,7 +613,7 @@ publish and launch admission (`RAR6`) hold no credential account registry and no
 the executor's session root, so the caller reports its accounts as labels
 (`PreviewConfiguredAccount`, `configured_accounts`) and the server resolves the policy
 against the planned closure with no parked or history-exposed members. A launch from a named
-starting point is the exception (NSP-AREQ12, above): its accounts are the server's and the
+starting point is the exception (NSP-REQ12, above): its accounts are the server's and the
 caller's labels only narrow them.
 `restore_parked_repository_in_place` always refuses a parked repository
 (`parked-repository-restore-rejected`): expansion is a new preparation, and the refusal

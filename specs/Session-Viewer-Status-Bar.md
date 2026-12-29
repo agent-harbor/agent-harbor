@@ -17,26 +17,26 @@ shows, and the popups its segments and that row open.
 It defines no data. What each figure means is defined by the spec that owns
 the data, linked from each segment:
 
-| Figure                                                   | Owner                                                                                                                                                                     |
-| -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Prevented halts                                          | [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md)                                                                                                                    |
-| Recorded changes and their disk footprint                | [Session-Analytics.md § Snapshots & disk footprint](Session-Analytics.md)                                                                                                 |
-| Context occupancy and the context breakdown              | [LLM-Request-Capture.md § Context occupancy](LLM-Request-Capture.md#lrc-areq3) and [§ The context breakdown](LLM-Request-Capture.md#lrc-areq4)                            |
-| Session cost and spending rate (API-equivalent and real) | [LLM-Request-Capture.md § The session cost ledger](LLM-Request-Capture.md#lrc-areq2) and [Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost) |
-| Runway to rotation                                       | [Account-Limits-Dashboard.md § Runway](Account-Limits-Dashboard.md#al-areq13)                                                                                             |
-| Inbox count                                              | [Agent-Activity-TUI-PRD.md § Inbox and Progress in the Status Line](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line)                                      |
-| Relay notices                                            | [ah-agent-record.md § Relay guarantees](ah-agent-record.md)                                                                                                               |
-| A hub's Agent Harbor version                             | [REST-Service/API.md § Health and Version](REST-Service/API.md#health-and-version)                                                                                        |
+| Figure                                                   | Owner                                                                                                                                                                    |
+| -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Prevented halts                                          | [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md)                                                                                                                   |
+| Recorded changes and their disk footprint                | [Session-Analytics.md § Snapshots & disk footprint](Session-Analytics.md)                                                                                                |
+| Context occupancy and the context breakdown              | [LLM-Request-Capture.md § Context occupancy](LLM-Request-Capture.md#lrc-req3) and [§ The context breakdown](LLM-Request-Capture.md#lrc-req4)                             |
+| Session cost and spending rate (API-equivalent and real) | [LLM-Request-Capture.md § The session cost ledger](LLM-Request-Capture.md#lrc-req2) and [Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost) |
+| Runway to rotation                                       | [Account-Limits-Dashboard.md § Runway](Account-Limits-Dashboard.md#al-req13)                                                                                             |
+| Inbox count                                              | [Agent-Activity-TUI-PRD.md § Inbox and Progress in the Status Line](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line)                                     |
+| Relay notices                                            | [ah-agent-record.md § Relay guarantees](ah-agent-record.md)                                                                                                              |
+| A hub's Agent Harbor version                             | [REST-Service/API.md § Health and Version](REST-Service/API.md#health-and-version)                                                                                       |
 
 The leader key, its followers and the command palette are specified in
 [ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder);
-this spec places the leader caption (LRK-AREQ5) and the inbox segment
-(LRK-AREQ7). The dashboard TUI's footer ([TUI-PRD.md](TUI-PRD.md)) is
+this spec places the leader caption (LRK-REQ5) and the inbox segment
+(LRK-REQ7). The dashboard TUI's footer ([TUI-PRD.md](TUI-PRD.md)) is
 another surface and is not covered here. The WebUI offers the cost, spending
 rate, context, runway and account features of this spec with similar
 interaction, on its task details page
 ([WebUI-PRD.md § WebUI parity with the status row](WebUI-PRD.md#webui-status-row-parity),
-WPAR-AREQ1 to WPAR-AREQ4); it references the requirements here and does not
+WPAR-REQ1 to WPAR-REQ4); it references the requirements here and does not
 restate them.
 
 ## Views
@@ -51,28 +51,28 @@ stays put across a runtime UI switch
   ([ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)).
 - **Native post-record viewer**: the native view of `ah session view` and
   `.ahr` replay. The `.ahr` replay viewer (`ah agent replay --viewer`) has
-  the leader ([ah-agent-record.md §6.0.5 LRK-AREQ9](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)),
+  the leader ([ah-agent-record.md §6.0.5 LRK-REQ9](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)),
   its caption and its own [leader-mode row](#leader-mode); the post-record
   viewer has none of them.
 - **Agent Activity view**: [Agent-Activity-TUI-PRD.md](Agent-Activity-TUI-PRD.md),
   live or recorded.
 
-## Authoritative requirements
+## Requirements
 
 Operator decisions of 2026-11-04 and 2026-11-05, approved 2026-11-05
-(SVSB-AREQ1 to SVSB-AREQ10), and of 2026-11-15, approved 2026-11-15
-(SVSB-AREQ11, SVSB-AREQ12), with SVSB-AREQ12's replay-viewer and
+(SVSB-REQ1 to SVSB-REQ10), and of 2026-11-15, approved 2026-11-15
+(SVSB-REQ11, SVSB-REQ12), with SVSB-REQ12's replay-viewer and
 attach-viewer parts approved 2026-11-17; and of 2026-11-19, refined
-2026-11-21 (SVSB-AREQ14, implemented); and of 2026-12-02 (SVSB-AREQ15 to
-SVSB-AREQ18, and SVSB-AREQ7 and SVSB-AREQ14 amended by them); and of
-2026-12-04 (SVSB-AREQ19, with its TUI destination decided 2026-12-07); and of 2026-12-09 (SVSB-AREQ20, amending
-SVSB-AREQ14). SVSB-AREQ13 is
+2026-11-21 (SVSB-REQ14, implemented); and of 2026-12-02 (SVSB-REQ15 to
+SVSB-REQ18, and SVSB-REQ7 and SVSB-REQ14 amended by them); and of
+2026-12-04 (SVSB-REQ19, with its TUI destination decided 2026-12-07); and of 2026-12-09 (SVSB-REQ20, amending
+SVSB-REQ14). SVSB-REQ13 is
 still proposed; its widget is live in the live recorder and the post-record
 viewer (the replay viewer is given no port that configures a tool yet).
-SVSB-AREQ21 (the TUI and LLM buttons in the centre, operator feedback of
-2026-12-08) is approved (2026-12-12) and amends SVSB-AREQ14.
+SVSB-REQ21 (the TUI and LLM buttons in the centre, operator feedback of
+2026-12-08) is approved (2026-12-12) and amends SVSB-REQ14.
 
-<a id="svsb-areq1"></a>
+<a id="svsb-req1"></a>
 
 > **One status row for both renderings (operator, 2026-11-19).** "the status
 > line is shared between our own agent activity and the third-party TUI (and we
@@ -80,14 +80,14 @@ SVSB-AREQ21 (the TUI and LLM buttons in the centre, operator feedback of
 > consistent workflows and terminology, so feel free to align the design of
 > the TUI to the latest changes to the WebUI." The Agent Activity view and the
 > agent's native TUI show the same row, from the same template and
-> SVSB-AREQ14 groups. Its leader caption (`Ctrl+6 then`, SVSB-AREQ20) is shown in both,
+> SVSB-REQ14 groups. Its leader caption (`Ctrl+6 then`, SVSB-REQ20) is shown in both,
 > and only the switch affordance's destination differs. Where this document's
 > per-view templates or "Shown when" rules differ between the two, they are to
 > be aligned to this rule. The TUI follows the WebUI's workflows and terms:
 > Questions, Next in inbox, New conversation, All shortcuts, GUI/TUI/LLM,
 > and the indicator order.
 
-### SVSB-AREQ1: The changes segment follows the snapshot mode
+### SVSB-REQ1: The changes segment follows the snapshot mode
 
 A session that runs with filesystem snapshots disabled (`--fs-snapshots
 disable`) shows no changes segment in any view, and the recorded-changes
@@ -96,16 +96,16 @@ _Why_: with snapshots disabled the count can only be 0. _Observed_: an
 `ah claude --fs-snapshots disable` session's row contains no `changes
 recorded`.
 
-<a id="svsb-areq2"></a>
+<a id="svsb-req2"></a>
 
-### SVSB-AREQ2: No scroll position in the row
+### SVSB-REQ2: No scroll position in the row
 
 The row shows no scroll position (such as `42/61 ↕`) in any view. _Why_: it
 carries nothing the operator uses. _Observed_: no `↕` in any rendered row.
 
-<a id="svsb-areq3"></a>
+<a id="svsb-req3"></a>
 
-### SVSB-AREQ3: `N% ctx`, clickable
+### SVSB-REQ3: `N% ctx`, clickable
 
 The context figure reads `N% ctx` and is shown whenever a usage source is
 attached, including the native live recorder of a session launched through
@@ -117,7 +117,7 @@ _Observed_: a remote-proxy Claude Code session shows a nonzero `N% ctx` that
 opens the breakdown.
 
 **As implemented (M3, 2026-11-09).** The usage source is the session's
-usage records (LLM-Request-Capture.md LRC-AREQ1), which reach every view as
+usage records (LLM-Request-Capture.md LRC-REQ1), which reach every view as
 session events (`llm_usage`, bridged into the core session event
 `LlmUsage`) and feed one usage ledger per view:
 
@@ -134,7 +134,7 @@ A view with no records (a recording made before the recorder wrote them, a
 structured-only ACP session, which runs outside the recorder) shows no
 segment. The `.ahr` replay viewer, which is not a switchable view, opens the
 same popup from its row's `N% ctx` cells and as its leader followed by `c`
-(ah-agent-record.md §6.0.5 LRK-AREQ9), and closes it on `Esc` or a click
+(ah-agent-record.md §6.0.5 LRK-REQ9), and closes it on `Esc` or a click
 outside.
 `ah session attach` draws its own one-line
 chrome (Live-Upgrades-M3-Snapshot-Attach-Design.md § The viewer), not this
@@ -142,8 +142,8 @@ row; its leader followed by `Tab` or `F4` opens the AH TUI, and followed by `v`
 the [version popup](#the-version-popup-in-the-attach-viewer).
 
 The follower is `c` (`keys:show-context-breakdown`, ah-agent-record.md
-§6.0.5 LRK-AREQ2), in either view of the live recorder and in the `.ahr`
-replay viewer (LRK-AREQ9). `F2`
+§6.0.5 LRK-REQ2), in either view of the live recorder and in the `.ahr`
+replay viewer (LRK-REQ9). `F2`
 (`keys:toggle-context-sidebar`) is the Agent Activity view's own key for its
 context sidebar (Agent-Activity-TUI-PRD.md § Context Sidebar), which shows the
 same content; it opens no popup in the native view, the post-record viewer or
@@ -151,9 +151,9 @@ the replay viewer. The command palette lists the popup as "Show the context
 breakdown" (`Ctrl+6 c`). A click on the segment opens the popup in either view
 of the live recorder.
 
-<a id="svsb-areq4"></a>
+<a id="svsb-req4"></a>
 
-### SVSB-AREQ4: No switch affordance in the native live recorder
+### SVSB-REQ4: No switch affordance in the native live recorder
 
 The native live recorder's row shows no `Switch to AH TUI` affordance. The
 switch remains reachable as the leader followed by
@@ -163,13 +163,13 @@ leader already reaches it, and the row needs the width. _Observed_: the
 native live row contains no `Switch to AH TUI`.
 
 Operator decision (2026-11-21, Q2): "\"Switch to AH TUI\" is hidden in the
-native live recorder (SVSB-AREQ4 stands). Remove the affordance from the
+native live recorder (SVSB-REQ4 stands). Remove the affordance from the
 recorder's status row only; the Agent Activity view and the post-record viewer
 keep it. It stays reachable through the leader key and the command palette."
 
-<a id="svsb-areq5"></a>
+<a id="svsb-req5"></a>
 
-### SVSB-AREQ5: The row's gutter matches the agent's
+### SVSB-REQ5: The row's gutter matches the agent's
 
 In the native views the blank columns at the two ends of the row are measured
 from the session's third-party agent's own screen: the left gutter is the
@@ -184,9 +184,9 @@ Claude Code's `⏵⏵ bypass permissions` line; in an agy session it is in the
 first column, where agy's `? for shortcuts` footer starts. _Amended 2026-11-12 (approved by the operator 2026-11-12;
 the measurement rules are the manager's design, delegated)._
 
-<a id="svsb-areq6"></a>
+<a id="svsb-req6"></a>
 
-### SVSB-AREQ6: The session cost, switchable between real and API-equivalent
+### SVSB-REQ6: The session cost, switchable between real and API-equivalent
 
 The row shows the session's cost in dollars. Clicking it opens the
 [cost popup](#cost-popup), which breaks the cost down and has a **Show real
@@ -197,18 +197,18 @@ costs in money and how that compares with API list prices. _Observed_: the
 row's figure changes when the checkbox is toggled, survives a restart of the
 viewer, and the popup shows both figures.
 
-<a id="svsb-areq7"></a>
+<a id="svsb-req7"></a>
 
-### SVSB-AREQ7: Runway to rotation, with Switch Account
+### SVSB-REQ7: Runway to rotation, with Switch Account
 
 The `runway` widget shows how long the session's current account lasts before
 a rotation is needed. A template may name it; the default templates do not
-(SVSB-AREQ17, operator 2026-12-02), and the cost popup names the account, its
+(SVSB-REQ17, operator 2026-12-02), and the cost popup names the account, its
 limits and their resets instead. Clicking the widget, or the cost popup's
 account line, opens the [account popup](#account-popup), which shows
 the active account and has a **Switch Account** button. The button opens the
-[account picker](Credentials-Management.md#account-picker) (ACCP-AREQ1,
-ACCP-AREQ3); choosing an item opens a confirmation that names the target and
+[account picker](Credentials-Management.md#account-picker) (ACCP-REQ1,
+ACCP-REQ3); choosing an item opens a confirmation that names the target and
 states what the switch costs, and confirming performs the operator-initiated
 switch. _Why_: the operator wants to anticipate and steer rotations, and to
 choose either an account or how Agent Harbor chooses one. _Observed_: in a
@@ -218,9 +218,9 @@ chosen and the confirmation accepted, moves the session's next request to that
 account, and an **Auto** entry moves it to the account its strategy picks.
 The Switch Account design is approved by the operator on 2026-11-12.
 
-<a id="svsb-areq8"></a>
+<a id="svsb-req8"></a>
 
-### SVSB-AREQ8: The row is a user-configurable template of named widgets
+### SVSB-REQ8: The row is a user-configurable template of named widgets
 
 What the row shows, and in what order, is a template the user sets in
 configuration, naming each widget by its name
@@ -234,9 +234,9 @@ enabled Extension declares is a warning in `ah config` (operator, 2026-11-23;
 different things in the row, and extensions add their own. _Observed_: a
 template of `{cost} {spacer} {context}` renders exactly those two widgets.
 
-<a id="svsb-areq9"></a>
+<a id="svsb-req9"></a>
 
-### SVSB-AREQ9: Extensions contribute widgets
+### SVSB-REQ9: Extensions contribute widgets
 
 An [Extension](Extensions.md) can contribute status-bar widgets, which a
 template names as `<plugin-id>.<widget-id>`. A contributed widget behaves like a
@@ -247,21 +247,21 @@ agent has them. _Why_: the row is where session-level signals live, and
 Agent Harbor cannot ship every signal a team wants. _Observed_: an Extension's
 widget named in the template renders, updates, shortens and opens its panel.
 
-<a id="svsb-areq10"></a>
+<a id="svsb-req10"></a>
 
-### SVSB-AREQ10: The spending rate, next to the total, by default
+### SVSB-REQ10: The spending rate, next to the total, by default
 
 The row shows the session's spending rate in dollars per hour (`$4.20/h`) next
 to its total cost, and the default templates show both. The rate follows the
-same **Show real cost** choice as the total (SVSB-AREQ6). Clicking it opens the
+same **Show real cost** choice as the total (SVSB-REQ6). Clicking it opens the
 cost popup. _Why_: the total says what the session has cost; the rate says
 what it is costing now. _Observed_: in a busy session the rate rises, in an
 idle one it falls toward `$0.00/h`, and toggling the checkbox switches both
 figures.
 
-<a id="svsb-areq11"></a>
+<a id="svsb-req11"></a>
 
-### SVSB-AREQ11: Every status-row popup is the one shared popup
+### SVSB-REQ11: Every status-row popup is the one shared popup
 
 Approved by the operator 2026-11-15.
 
@@ -280,9 +280,9 @@ same frame, open above their segments by the same rule, scroll with the same
 keys and close on `Esc` and on a click outside, and one test of that
 behaviour passes against every popup.
 
-<a id="svsb-areq12"></a>
+<a id="svsb-req12"></a>
 
-### SVSB-AREQ12: The Agent Harbor version in the leader-mode row, and the version popup
+### SVSB-REQ12: The Agent Harbor version in the leader-mode row, and the version popup
 
 Approved by the operator 2026-11-15; its replay-viewer and attach-viewer
 parts approved by the operator 2026-11-17.
@@ -295,9 +295,9 @@ in [The version item](#the-version-item). A click on it opens the
 then each hub this machine is connected to with its Agent Harbor version,
 then the agentic software the session runs under with its versions. Every
 value comes from a real source, and one that cannot be found reads `unknown`,
-never a guess. `Esc` or a click outside closes the popup (SVSB-AREQ11). This
+never a guess. `Esc` or a click outside closes the popup (SVSB-REQ11). This
 applies in the live recorder and in the `.ahr` replay viewer, whose leader
-([ah-agent-record.md §6.0.5 LRK-AREQ9](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder))
+([ah-agent-record.md §6.0.5 LRK-REQ9](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder))
 opens a leader-mode row that ends in the same item
 ([Leader mode](#leader-mode)). In a replay the popup notes that its agent
 rows are the recording's and its Agent Harbor and hub rows are the versions
@@ -311,9 +311,9 @@ connected hub's version as the hub's `GET /api/v1/version` answers it, and
 the agent CLI's version as the session recorded it; in a replay the agent
 row reads the version the recording holds.
 
-<a id="svsb-areq13"></a>
+<a id="svsb-req13"></a>
 
-### SVSB-AREQ13: The workspace tools are listed in the row
+### SVSB-REQ13: The workspace tools are listed in the row
 
 ☐ Proposed (2026-10-23; the operator's request is quoted in
 [TUI-PRD.md § Task Window and Workspace Tools](TUI-PRD.md#task-window-and-workspace-tools)).
@@ -331,23 +331,23 @@ and takes no space.
 The `tools` widget shows one chip per configured workspace tool (terminal,
 changes viewer, editor), each with its follower from the live keymap after the
 resolved leader (`t Shell  g Changes  e Editor`, the leader named once by the
-caption at the row's left end, SVSB-AREQ14; ah-agent-record.md §6.0.5 LRK-AREQ2), and a click on a chip does what its key does: it opens the tool in the task's workspace, or
-focuses it when it is already open (TWT-AREQ2). A tool with no command
+caption at the row's left end, SVSB-REQ14; ah-agent-record.md §6.0.5 LRK-REQ2), and a click on a chip does what its key does: it opens the tool in the task's workspace, or
+focuses it when it is already open (TWT-REQ2). A tool with no command
 configured has no chip. The post-record viewer has no leader, and the `.ahr`
-replay viewer's leader opens only its popups (ah-agent-record.md LRK-AREQ9):
+replay viewer's leader opens only its popups (ah-agent-record.md LRK-REQ9):
 there the chips carry no keys (`Shell  Changes  Editor`) and are clicked. It is
-one of the row's contextual shortcut widgets (SVSB-AREQ14;
+one of the row's contextual shortcut widgets (SVSB-REQ14;
 [Agent-Activity-TUI-PRD.md § Footer Shortcuts](Agent-Activity-TUI-PRD.md#footer-shortcuts--help-modal)
 keeps every shortcut in the `?` modal): a task's window runs only the session TUI
-(TWT-AREQ1), so the row is where these tools are discovered. _Why_: the
+(TWT-REQ1), so the row is where these tools are discovered. _Why_: the
 operator asked for the shortcuts to be listed in the session's status bar.
 _Observed_: with `terminal` and `editor` configured, the Agent Activity view's
 row's left group lists `t Shell  e Editor`; a click on `e Editor`
 opens the editor pane, and a second click focuses it.
 
-<a id="svsb-areq14"></a>
+<a id="svsb-req14"></a>
 
-### SVSB-AREQ14: The leader caption and the shortcuts on the left, the indicators on the right
+### SVSB-REQ14: The leader caption and the shortcuts on the left, the indicators on the right
 
 Requested by the operator 2026-11-19, refined by the operator's decisions of
 2026-11-21 (below), and laid out as the operator decided on 2026-12-02
@@ -355,16 +355,16 @@ Requested by the operator 2026-11-19, refined by the operator's decisions of
 `crates/ah-tui/src/view/status_bar.rs` (the default templates, the leader
 caption and the shortcut widgets' click targets); the 2026-12-02 layout is ☐
 planned (milestone M16 of the status-row plan). The `tools` widget
-(SVSB-AREQ13) is live in the live recorder and the post-record viewer, not yet
+(SVSB-REQ13) is live in the live recorder and the post-record viewer, not yet
 in the replay viewer, and the inbox widgets are built but not yet wired to a
 live inbox source (see the inbox note below).
 
 The operator, 2026-12-02: the left edge has the leader caption
-(`Ctrl+6 then` since SVSB-AREQ20), followed at once by the leader keys (`n New conversation`,
+(`Ctrl+6 then` since SVSB-REQ20), followed at once by the leader keys (`n New conversation`,
 `? All shortcuts`), then the contextual shortcut keys appended to that left
 section; there is no centre column, and the indicators move to the right
 edge. It mirrors the WebUI's status bar in its terms and its indicator order
-([WebUI-Task-Details-Page.md → TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)).
+([WebUI-Task-Details-Page.md → TDP-REQ21](WebUI-Task-Details-Page.md#tdp-req21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)).
 _Why_: the caption explains the keys after it only when it comes before them,
 and the row reads left to right as one list of commands, then the session's
 figures. _Observed_: at 80, 120 and 200 columns the native live recorder's row
@@ -375,7 +375,7 @@ indicators end at the right gutter, and nothing is centred.
   are left-aligned, the ones after it right-aligned.
 - **Left (the leader caption, then the shortcuts)**, in order:
   - `leader`: the leader key, `<leader>`, first, followed by the template's
-    text `then` (SVSB-AREQ20);
+    text `then` (SVSB-REQ20);
   - the global leader commands: `new` (`<key> New conversation`) and `help`
     (`<key> All shortcuts`);
   - the global shortcuts that need no leader: `inbox` (the bell with its
@@ -386,13 +386,13 @@ indicators end at the right gutter, and nothing is centred.
 
   `leader`, `switch` and `acp` are docked: two spaces separate them from
   their neighbors instead of `•`. A widget followed by template text is set
-  off from the next widget by one space (SVSB-AREQ20).
+  off from the next widget by one space (SVSB-REQ20).
 
 - **Right (indicators)**, in the WebUI's order: `model`, `cost` and
   `cost-rate`, `context`, `halts`, `changes`, then `shared`. The runway is not
-  in the default templates (SVSB-AREQ17); a template may name it. A built-in
+  in the default templates (SVSB-REQ17); a template may name it. A built-in
   indicator whose fact the session's agent already shows on its own screen is
-  hidden in the native views (SVSB-AREQ16).
+  hidden in the native views (SVSB-REQ16).
 - **Templates with one or two spacers stay valid.** A template with two
   spacers keeps the three-group layout of [Layout](#layout): the widgets
   between the two spacers are centred in the free room.
@@ -403,7 +403,7 @@ indicators end at the right gutter, and nothing is centred.
 - **Post-leader keys, after the leader caption.** Agent Harbor's commands in
   the session TUI need the leader
   ([ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder));
-  only `keys:inbox-next` and `keys:inbox-prev` do not (LRK-AREQ7). The
+  only `keys:inbox-next` and `keys:inbox-prev` do not (LRK-REQ7). The
   operator, 2026-11-19: "the strategy could be displaying the post-leader key
   before each shortcut and stating at the rightmost items "Press Ctrl+6
   before any AH shortcut" (or something shorter that you can propose)"; the
@@ -414,7 +414,7 @@ indicators end at the right gutter, and nothing is centred.
     `F4 Switch to Claude TUI`).
   - The leftmost item is the leader caption: the `{leader}` widget, which
     shows the leader key alone (`Ctrl+6`), and the default template's text
-    `then` after it (SVSB-AREQ20): `Ctrl+6 then`, compact `Ctrl+6 …`. It is
+    `then` after it (SVSB-REQ20): `Ctrl+6 then`, compact `Ctrl+6 …`. It is
     shown while any leader command is shown, and it drops after all of
     them. The wording is the default template's; a user's template may
     write other text.
@@ -428,7 +428,7 @@ indicators end at the right gutter, and nothing is centred.
   - The keys are the user's bindings (`keys:*`), never hard-coded.
 - The default templates are those of [Layout](#layout)
   (`StatusView::default_template_text()`), with their default priorities
-  (SVSB-AREQ15).
+  (SVSB-REQ15).
 
 - **Inbox widgets not yet live.** `inbox` and `next`, the bell's inbox list
   (decision Q1) and Next's focus of an item's own pane are implemented, but
@@ -440,10 +440,10 @@ indicators end at the right gutter, and nothing is centred.
   Planned: an inbox source adapter over the server's inbox
   (`GET /api/v1/inbox`, which `ah inbox list` already reads) through the
   daemon, attached by the live recorder and the session viewers
-  (ah-agent-record.md LRK-AREQ7).
+  (ah-agent-record.md LRK-REQ7).
 
 - **Dropping by priority.** When the row is too narrow, after the shortening
-  steps, the row gives up whole widgets by their priorities (SVSB-AREQ15,
+  steps, the row gives up whole widgets by their priorities (SVSB-REQ15,
   [When the row is too narrow](#when-the-row-is-too-narrow)). The default
   priorities give up the contextual shortcuts first, then the global
   shortcuts, then the indicators, and the inbox widgets last of all.
@@ -454,7 +454,7 @@ indicators end at the right gutter, and nothing is centred.
 
 Operator decision (2026-11-19), the indicator order, to match the WebUI's
 indicator group
-([WebUI-Task-Details-Page.md → TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons)):
+([WebUI-Task-Details-Page.md → TDP-REQ24](WebUI-Task-Details-Page.md#tdp-req24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons)):
 "The TUI indicators can be re-ordered to match the GUI"; and "we don't need
 the shield-like symbol in front of N. It can be removed from the TUI as
 well". The indicators are model · spend (cost, then spending rate) · context ·
@@ -490,9 +490,9 @@ Operator decisions (2026-11-21):
   live recorder (`SwitchableSession`) replaces that with shortcuts that
   include New conversation.
 
-<a id="svsb-areq15"></a>
+<a id="svsb-req15"></a>
 
-### SVSB-AREQ15: Each widget's priority is set in the template
+### SVSB-REQ15: Each widget's priority is set in the template
 
 The operator, 2026-12-02 (decision 1): the user decides what goes and what
 stays by giving each widget a numeric priority in the template itself. A
@@ -515,14 +515,14 @@ templates give up widgets in the default order, and a file with `tiers` or
 `drop-order` under `[tui.status-bar]` makes `ah config` print a fault naming
 the key and telling the user to give the widget a priority in the template.
 
-<a id="svsb-areq16"></a>
+<a id="svsb-req16"></a>
 
-### SVSB-AREQ16: An indicator the agent already shows is hidden
+### SVSB-REQ16: An indicator the agent already shows is hidden
 
 The operator, 2026-12-02 (decision 2): in the terminal session viewer, a
 built-in widget whose fact the session's agent already shows on its own
 screen is hidden. Which facts an agent shows is a record of the
-[Agent Capability Model](Agent-Capability-Model.md#acm-areq2) (ACM-AREQ2), per
+[Agent Capability Model](Agent-Capability-Model.md#acm-req2) (ACM-REQ2), per
 agent and version, and the viewer asks that record: there is no per-agent case
 in the viewer. The widgets and their facts are `model`, `cost`, `cost-rate`,
 `context` and `runway`. The native views hide them (the native live recorder,
@@ -536,16 +536,16 @@ repeat what is already on the screen above it. _Observed_: the native live
 recorder of an agy session shows no model widget, a Claude Code session shows
 it, and the Agent Activity view of the agy session shows it.
 
-<a id="svsb-areq17"></a>
+<a id="svsb-req17"></a>
 
-### SVSB-AREQ17: The cost popup names the account in use, its limits and their resets
+### SVSB-REQ17: The cost popup names the account in use, its limits and their resets
 
 The operator, 2026-12-02 (decision 3): the runway (`⟳ resets <time>`) leaves
 the default templates and stays available to user templates; the cost popup
 gains one or two lines naming the account in use, its current limits and
 when they reset, "mainly to see which account is in use". This applies to
 the terminal cost popup and to the WebUI's spending popup alike
-([WebUI-PRD.md → WPAR-AREQ1](WebUI-PRD.md#wpar-areq1)). The lines are
+([WebUI-PRD.md → WPAR-REQ1](WebUI-PRD.md#wpar-req1)). The lines are
 specified in [Cost popup](#cost-popup). _Why_: the operator looked at the
 runway mainly to see which account was in use, and the account belongs with
 the spend. _Observed_: no default template names `{runway}`; in a
@@ -553,9 +553,9 @@ remote-proxy session the cost popup, in the TUI and in the WebUI, names the
 account that served the latest request and each of its windows' use and
 reset.
 
-<a id="svsb-areq18"></a>
+<a id="svsb-req18"></a>
 
-### SVSB-AREQ18: New conversation is offered only under Agent Harbor's own multiplexer
+### SVSB-REQ18: New conversation is offered only under Agent Harbor's own multiplexer
 
 The operator, 2026-12-02, deciding how New conversation works in a session
 whose terminal multiplexer Agent Harbor did not start (such as a fleet
@@ -579,7 +579,7 @@ conversation; under Agent Harbor's own tmux all three are there.
 Design (☐ M16): the command starts from the session's latest snapshot moment
 and does nothing without one, so the live recorder also withholds the three
 while the session records no filesystem snapshots, as the changes segment
-follows the snapshot mode (SVSB-AREQ1). The live recorder learns whether its
+follows the snapshot mode (SVSB-REQ1). The live recorder learns whether its
 session runs inside Agent Harbor's own tmux from `$TMUX`
 (`ah_mux::tmux::is_in_ah_tmux`). The attach viewer, which runs no New
 conversation, does not list it in its palette. That New conversation launches a task
@@ -587,16 +587,16 @@ of a fixed agent rather than a conversation of the session's agent is an open
 defect
 ([issue](../issues/2026-12-02-new-conversation-does-nothing-without-a-snapshot-moment-and-otherwise-launches-a-codex-task-in-agent-harbors-private-tmux.org)).
 
-<a id="svsb-areq19"></a>
+<a id="svsb-req19"></a>
 
-### SVSB-AREQ19: The halts indicator opens a popup of what was counted
+### SVSB-REQ19: The halts indicator opens a popup of what was counted
 
 Approved by the operator 2026-12-04.
 
 Clicking the halts indicator opens the [halts popup](#halts-popup), a
-status-row popup (SVSB-AREQ11) that lists the session's non-zero prevented-halt
+status-row popup (SVSB-REQ11) that lists the session's non-zero prevented-halt
 leaves by their names with their counts
-([Prevented-Halts-Metric.md PHM-AREQ2](Prevented-Halts-Metric.md#phm-areq2)).
+([Prevented-Halts-Metric.md PHM-REQ2](Prevented-Halts-Metric.md#phm-req2)).
 The WebUI's halts chip opens the same content in its shared popup. The popup's
 last line opens the Session Analytics session view, which the indicator opened
 directly before. _Why_: the operator, 2026-12-04: "I find it a bit confusing as
@@ -616,20 +616,20 @@ draws itself. _Observed_ (2026-12-07, `agents` at `96ebc1aac0`): `Open
 analytics` closed the popup and opened nothing in those hosts
 (`issues/2026-12-06-open-analytics-in-the-halts-popup-reaches-no-analytics-view-in-the-recorder-and-viewers.org`).
 
-<a id="svsb-areq20"></a>
+<a id="svsb-req20"></a>
 
-### SVSB-AREQ20: The leader is a widget, and `then` is template text
+### SVSB-REQ20: The leader is a widget, and `then` is template text
 
 The operator, 2026-12-09: "In the default status bar template, the leader key
 should exist as an entry, but the 'then key' should be part of the template.
 In the default template, we should say just 'then'. This will result in a
-status bar reading '{leader} then {other shortcuts}'". It amends SVSB-AREQ14,
+status bar reading '{leader} then {other shortcuts}'". It amends SVSB-REQ14,
 [Layout](#layout), the segment table's Leader caption row and the template
 grammar of [Configuration](#configuration). ☐ Planned: milestone M17 of the
 status-row plan.
 
 - **The `{leader}` widget shows the leader key alone**: `Ctrl+6`, or
-  `Ctrl+Shift+6` where the host delivers only that (LRK-AREQ2). It has one
+  `Ctrl+Shift+6` where the host delivers only that (LRK-REQ2). It has one
   form. _Why_: the words around the key are the template's, so a user can
   reword them without a new widget.
 - **A template may write text between its entries.** The three default
@@ -666,9 +666,9 @@ _Observed_: on 2026-12-09 the leader caption was one widget, `Ctrl+6 then
 key` (compact `Ctrl+6 …`), and text outside braces in a template was an
 error.
 
-<a id="svsb-areq21"></a>
+<a id="svsb-req21"></a>
 
-### SVSB-AREQ21: The TUI and LLM buttons are the row's centre section
+### SVSB-REQ21: The TUI and LLM buttons are the row's centre section
 
 _Approved 2026-12-12 by the operator (relayed by agent-upgrades)._
 
@@ -679,11 +679,11 @@ switch between agent harbor and the natuve TUI. Any click outside of the menu
 automatically dismisses it. These two buttons can be new central section of
 the default status bar perhaps." Designed in
 [TUI-Activity-Design-Directions.md §25](Design-System/TUI-Activity-Design-Directions.md#25-the-session-column-the-status-bar-and-the-tui-menu).
-It amends SVSB-AREQ14's "no centre column".
+It amends SVSB-REQ14's "no centre column".
 
 - **The `views` widget.** Two buttons, `TUI` and `LLM`, the WebUI
   Instructions Card's view switch
-  ([TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons))
+  ([TDP-REQ24](WebUI-Task-Details-Page.md#tdp-req24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons))
   without GUI: in a terminal the Agent Harbor TUI is the GUI's counterpart.
   The shown view's button is drawn on the hover surface in bold (reverse
   video without colour); the other is secondary text. Every default
@@ -692,7 +692,7 @@ It amends SVSB-AREQ14's "no centre column".
 - **Anchored at the row's middle.** The centre section is centred on the
   row, not in the room between the side groups, so it does not move when a
   contextual hint appears or a figure grows. The side groups give up widgets
-  by priority (SVSB-AREQ15) before they come within three columns of it.
+  by priority (SVSB-REQ15) before they come within three columns of it.
 - **TUI.** A click (or `keys:toggle-agent-activity-ui`, `F4`, from the LLM
   view) shows the TUI the session last showed and opens the TUI menu above
   the button: `Agent Harbor` and `<agent> TUI` (the native view), the shown
@@ -702,17 +702,17 @@ It amends SVSB-AREQ14's "no centre column".
   out in the last 400 ms; at once with motion off) unless the pointer is over
   it; any click outside it, `Esc`, or any key that is not the menu's closes
   it at once, and that click or key is not passed on. It keeps the shared
-  status-row popup's keys and dismissal (SVSB-AREQ11) but not its border:
+  status-row popup's keys and dismissal (SVSB-REQ11) but not its border:
   it is drawn on the button's own surface, right above it, so the two read
   as one shape (the operator asks for fewer high-contrast borders).
 - **LLM.** A click (or `keys:show-llm-view`, default `l` after the leader)
   replaces the session's centre with the LLM traffic view
   ([LLM-Traffic-Visualizer.md § Terminal UI and command](LLM-Traffic-Visualizer.md#terminal-ui-and-command),
   the view `ah session traffic` opens), selecting the last exchange started
-  at or before the TUI's current moment (LTV-AREQ7). The row stays; TUI (or
+  at or before the TUI's current moment (LTV-REQ7). The row stays; TUI (or
   `T` in that view) goes back. It opens no menu: there is one LLM view.
 - **Not shown** in the native live recorder's native view while the agent
-  owns the keyboard and no capture is attached (SVSB-AREQ4 for the switch),
+  owns the keyboard and no capture is attached (SVSB-REQ4 for the switch),
   nor for a structured-only ACP session, whose `acp` label keeps its slot.
 - _Observed (planned)_: at 120 and 200 columns the buttons' cells are the
   same with and without a contextual hint; a click on TUI opens the menu and
@@ -722,32 +722,32 @@ It amends SVSB-AREQ14's "no centre column".
 
 ## Segments
 
-| Segment             | Full label                                                  | Compact label                        | Shown when                                                                                                                                                                                        | Click / key                                                                                                                                                                | Meaning                                                                                                                               |
-| ------------------- | ----------------------------------------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| Relay notice        | `⚠ <notice>`                                               | clipped at its end                   | the relay is degraded, or a moment jump lands past the scrollback                                                                                                                                 | none                                                                                                                                                                       | [ah-agent-record.md § Relay guarantees](ah-agent-record.md)                                                                           |
-| Inbox               | `◉ N`                                                       | same                                 | an inbox source is attached (LRK-AREQ7); no production viewer attaches one yet, so today it is never shown ([SVSB-AREQ14](#svsb-areq14))                                                          | opens the inbox list in the [shared popup](#the-shared-status-row-popup), as the WebUI bell does (default); Prev is `keys:inbox-prev` (`Alt+[`), no leader, with no button | [Agent-Activity-TUI-PRD.md § Inbox](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line)                                  |
-| Next in inbox       | `Alt+] Next in inbox`                                       | same                                 | an inbox source is attached (LRK-AREQ7); not yet in production, as Inbox                                                                                                                          | goes to the next waiting item; `keys:inbox-next`, no leader                                                                                                                | [Agent-Activity-TUI-PRD.md § Inbox](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line)                                  |
-| New conversation    | `<key> New conversation`                                    | same                                 | the session runs inside Agent Harbor's own tmux server and records filesystem snapshots ([SVSB-AREQ18](#svsb-areq18)); elsewhere the widget, its follower and its palette row are withheld        | `keys:new-conversation` (default `n`; after the leader in the live recorder); does what its key does                                                                       | [SVSB-AREQ14](#svsb-areq14)                                                                                                           |
-| All shortcuts       | `<key> All shortcuts`                                       | same                                 | always                                                                                                                                                                                            | opens the list of every shortcut; `keys:show-help`                                                                                                                         | [Agent-Activity-TUI-PRD.md § Footer Shortcuts](Agent-Activity-TUI-PRD.md#footer-shortcuts--help-modal)                                |
-| GUI style (planned) | `[E] Executive` (padded to the longest name)                | `[E]`                                | planned, not built: the Agent Activity view only, never the native views, which keep its slot blank (ETS-AREQ17, ETS-AREQ18)                                                                      | planned: opens the GUI style picker in the [shared popup](#the-shared-status-row-popup); `keys:pick-gui-style` (default `v`); `keys:cycle-gui-style` (`Alt+V`) cycles      | [Executive-Turn-Summary.md → ETS-AREQ17](Executive-Turn-Summary.md#ets-areq17-a-gui-style-picker-in-the-agent-harbor-tuis-status-row) |
-| Model               | `<model>`                                                   | same                                 | a usage source is attached; not in a native view whose agent shows it ([SVSB-AREQ16](#svsb-areq16))                                                                                               | opens the [cost popup](#cost-popup) at its per-model spend, with the model switch of Agent-Session-Supervision.md §7.5 where the agent supports it (default)               | [SVSB-AREQ14](#svsb-areq14)                                                                                                           |
-| Cost                | `$12.34` / `≈$12.34` / `~$12.34`                            | same                                 | a usage source is attached; not in a native view whose agent shows it ([SVSB-AREQ16](#svsb-areq16))                                                                                               | opens the [cost popup](#cost-popup)                                                                                                                                        | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq2)                                                                            |
-| Spending rate       | `$4.20/h` / `≈$4.20/h` / `~$4.20/h`                         | same                                 | a usage source is attached; not in a native view whose agent shows it ([SVSB-AREQ16](#svsb-areq16))                                                                                               | opens the [cost popup](#cost-popup)                                                                                                                                        | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq2)                                                                            |
-| Runway              | `⟳ 1h40m` / `⟳ resets 2h`                                   | same                                 | the account has window observations, in a template that names it (no default template does, [SVSB-AREQ17](#svsb-areq17)); not in a native view whose agent shows it ([SVSB-AREQ16](#svsb-areq16)) | opens the [account popup](#account-popup), as the cost popup's account line does                                                                                           | [Account-Limits-Dashboard.md](Account-Limits-Dashboard.md#al-areq13)                                                                  |
-| Context             | `N% ctx`                                                    | same                                 | a usage source is attached; not in a native view whose agent shows it ([SVSB-AREQ16](#svsb-areq16))                                                                                               | opens the [context breakdown](#context-breakdown)                                                                                                                          | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq3)                                                                            |
-| Halts               | `N halts prevented`                                         | `N halts`                            | always                                                                                                                                                                                            | opens the [halts popup](#halts-popup) ([SVSB-AREQ19](#svsb-areq19))                                                                                                        | [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md)                                                                                |
-| Changes             | `N changes recorded · S MB`                                 | `N changes · S MB`, then `N changes` | snapshots enabled (SVSB-AREQ1)                                                                                                                                                                    | opens the recorded-changes modal; `keys:show-recorded-changes`                                                                                                             | [Session-Analytics.md](Session-Analytics.md)                                                                                          |
-| Shared              | `shared · N`                                                | same                                 | not built: every default template names `{shared}`, but no view supplies the widget, so it renders nothing; planned: while a share of the session is active                                       | planned: opens the Share popup                                                                                                                                             | [Session-Sharing.md](Session-Sharing.md)                                                                                              |
-| Tools               | `t Shell  g Changes  e Editor`                              | `t g e`; keyless: none (as built)    | while at least one workspace tool is configured (SVSB-AREQ13: configured in the live recorder and the post-record viewer; the replay viewer has none yet)                                         | a chip opens or focuses its tool, as its `keys:open-workspace-*` key does                                                                                                  | [TUI-PRD.md § Task Window](TUI-PRD.md#task-window-and-workspace-tools)                                                                |
-| View buttons        | `TUI` `LLM` (the shown view's in bold on the hover surface) | same                                 | approved ([SVSB-AREQ21](#svsb-areq21)): every view with a native view or an LLM capture                                                                                                           | TUI shows the TUI and opens the TUI menu; LLM shows the LLM traffic view                                                                                                   | [SVSB-AREQ21](#svsb-areq21)                                                                                                           |
-| Switch affordance   | `<key> Switch to <destination> TUI`                         | `<destination> TUI`                  | the session has a native view, except in the native live recorder (SVSB-AREQ4)                                                                                                                    | flips views                                                                                                                                                                | [ah-agent-record.md §6.0.2](ah-agent-record.md#602-runtime-ui-switch-native-tui--agent-activity)                                      |
-| ACP label           | `<agent> (ACP)`                                             | same                                 | a structured-only ACP session                                                                                                                                                                     | none (passive)                                                                                                                                                             | [ah-agent-record.md §6.0.2](ah-agent-record.md#602-runtime-ui-switch-native-tui--agent-activity)                                      |
-| Leader caption      | `<leader>` and its text, `Ctrl+6 then`                      | `<leader>` and `…`                   | native live recorder (LRK-AREQ5); `.ahr` replay viewer (LRK-AREQ9); while any leader command is shown                                                                                             | enters leader mode                                                                                                                                                         | [ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)                         |
-| Version             | `Agent Harbor <version>`                                    | `<version>`                          | leader mode is active (SVSB-AREQ12): the leader-mode row's right end                                                                                                                              | opens the [version popup](#version-popup); `keys:show-version-popup`                                                                                                       | [The version item](#the-version-item)                                                                                                 |
+| Segment             | Full label                                                  | Compact label                        | Shown when                                                                                                                                                                                    | Click / key                                                                                                                                                                | Meaning                                                                                                                             |
+| ------------------- | ----------------------------------------------------------- | ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| Relay notice        | `⚠ <notice>`                                               | clipped at its end                   | the relay is degraded, or a moment jump lands past the scrollback                                                                                                                             | none                                                                                                                                                                       | [ah-agent-record.md § Relay guarantees](ah-agent-record.md)                                                                         |
+| Inbox               | `◉ N`                                                       | same                                 | an inbox source is attached (LRK-REQ7); no production viewer attaches one yet, so today it is never shown ([SVSB-REQ14](#svsb-req14))                                                         | opens the inbox list in the [shared popup](#the-shared-status-row-popup), as the WebUI bell does (default); Prev is `keys:inbox-prev` (`Alt+[`), no leader, with no button | [Agent-Activity-TUI-PRD.md § Inbox](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line)                                |
+| Next in inbox       | `Alt+] Next in inbox`                                       | same                                 | an inbox source is attached (LRK-REQ7); not yet in production, as Inbox                                                                                                                       | goes to the next waiting item; `keys:inbox-next`, no leader                                                                                                                | [Agent-Activity-TUI-PRD.md § Inbox](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line)                                |
+| New conversation    | `<key> New conversation`                                    | same                                 | the session runs inside Agent Harbor's own tmux server and records filesystem snapshots ([SVSB-REQ18](#svsb-req18)); elsewhere the widget, its follower and its palette row are withheld      | `keys:new-conversation` (default `n`; after the leader in the live recorder); does what its key does                                                                       | [SVSB-REQ14](#svsb-req14)                                                                                                           |
+| All shortcuts       | `<key> All shortcuts`                                       | same                                 | always                                                                                                                                                                                        | opens the list of every shortcut; `keys:show-help`                                                                                                                         | [Agent-Activity-TUI-PRD.md § Footer Shortcuts](Agent-Activity-TUI-PRD.md#footer-shortcuts--help-modal)                              |
+| GUI style (planned) | `[E] Executive` (padded to the longest name)                | `[E]`                                | planned, not built: the Agent Activity view only, never the native views, which keep its slot blank (ETS-REQ17, ETS-REQ18)                                                                    | planned: opens the GUI style picker in the [shared popup](#the-shared-status-row-popup); `keys:pick-gui-style` (default `v`); `keys:cycle-gui-style` (`Alt+V`) cycles      | [Executive-Turn-Summary.md → ETS-REQ17](Executive-Turn-Summary.md#ets-req17-a-gui-style-picker-in-the-agent-harbor-tuis-status-row) |
+| Model               | `<model>`                                                   | same                                 | a usage source is attached; not in a native view whose agent shows it ([SVSB-REQ16](#svsb-req16))                                                                                             | opens the [cost popup](#cost-popup) at its per-model spend, with the model switch of Agent-Session-Supervision.md §7.5 where the agent supports it (default)               | [SVSB-REQ14](#svsb-req14)                                                                                                           |
+| Cost                | `$12.34` / `≈$12.34` / `~$12.34`                            | same                                 | a usage source is attached; not in a native view whose agent shows it ([SVSB-REQ16](#svsb-req16))                                                                                             | opens the [cost popup](#cost-popup)                                                                                                                                        | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-req2)                                                                           |
+| Spending rate       | `$4.20/h` / `≈$4.20/h` / `~$4.20/h`                         | same                                 | a usage source is attached; not in a native view whose agent shows it ([SVSB-REQ16](#svsb-req16))                                                                                             | opens the [cost popup](#cost-popup)                                                                                                                                        | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-req2)                                                                           |
+| Runway              | `⟳ 1h40m` / `⟳ resets 2h`                                   | same                                 | the account has window observations, in a template that names it (no default template does, [SVSB-REQ17](#svsb-req17)); not in a native view whose agent shows it ([SVSB-REQ16](#svsb-req16)) | opens the [account popup](#account-popup), as the cost popup's account line does                                                                                           | [Account-Limits-Dashboard.md](Account-Limits-Dashboard.md#al-req13)                                                                 |
+| Context             | `N% ctx`                                                    | same                                 | a usage source is attached; not in a native view whose agent shows it ([SVSB-REQ16](#svsb-req16))                                                                                             | opens the [context breakdown](#context-breakdown)                                                                                                                          | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-req3)                                                                           |
+| Halts               | `N halts prevented`                                         | `N halts`                            | always                                                                                                                                                                                        | opens the [halts popup](#halts-popup) ([SVSB-REQ19](#svsb-req19))                                                                                                          | [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md)                                                                              |
+| Changes             | `N changes recorded · S MB`                                 | `N changes · S MB`, then `N changes` | snapshots enabled (SVSB-REQ1)                                                                                                                                                                 | opens the recorded-changes modal; `keys:show-recorded-changes`                                                                                                             | [Session-Analytics.md](Session-Analytics.md)                                                                                        |
+| Shared              | `shared · N`                                                | same                                 | not built: every default template names `{shared}`, but no view supplies the widget, so it renders nothing; planned: while a share of the session is active                                   | planned: opens the Share popup                                                                                                                                             | [Session-Sharing.md](Session-Sharing.md)                                                                                            |
+| Tools               | `t Shell  g Changes  e Editor`                              | `t g e`; keyless: none (as built)    | while at least one workspace tool is configured (SVSB-REQ13: configured in the live recorder and the post-record viewer; the replay viewer has none yet)                                      | a chip opens or focuses its tool, as its `keys:open-workspace-*` key does                                                                                                  | [TUI-PRD.md § Task Window](TUI-PRD.md#task-window-and-workspace-tools)                                                              |
+| View buttons        | `TUI` `LLM` (the shown view's in bold on the hover surface) | same                                 | approved ([SVSB-REQ21](#svsb-req21)): every view with a native view or an LLM capture                                                                                                         | TUI shows the TUI and opens the TUI menu; LLM shows the LLM traffic view                                                                                                   | [SVSB-REQ21](#svsb-req21)                                                                                                           |
+| Switch affordance   | `<key> Switch to <destination> TUI`                         | `<destination> TUI`                  | the session has a native view, except in the native live recorder (SVSB-REQ4)                                                                                                                 | flips views                                                                                                                                                                | [ah-agent-record.md §6.0.2](ah-agent-record.md#602-runtime-ui-switch-native-tui--agent-activity)                                    |
+| ACP label           | `<agent> (ACP)`                                             | same                                 | a structured-only ACP session                                                                                                                                                                 | none (passive)                                                                                                                                                             | [ah-agent-record.md §6.0.2](ah-agent-record.md#602-runtime-ui-switch-native-tui--agent-activity)                                    |
+| Leader caption      | `<leader>` and its text, `Ctrl+6 then`                      | `<leader>` and `…`                   | native live recorder (LRK-REQ5); `.ahr` replay viewer (LRK-REQ9); while any leader command is shown                                                                                           | enters leader mode                                                                                                                                                         | [ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)                       |
+| Version             | `Agent Harbor <version>`                                    | `<version>`                          | leader mode is active (SVSB-REQ12): the leader-mode row's right end                                                                                                                           | opens the [version popup](#version-popup); `keys:show-version-popup`                                                                                                       | [The version item](#the-version-item)                                                                                               |
 
 The rows list the global shortcuts, the indicators (model · spend · context
 · halts prevented · changes recorded, the order of the WebUI's indicator
-group, decided by the operator 2026-11-19, [SVSB-AREQ14](#svsb-areq14)), then
+group, decided by the operator 2026-11-19, [SVSB-REQ14](#svsb-req14)), then
 the contextual shortcuts; the default templates' order is in
 [Layout](#layout). Neither the Halts nor the Changes label has a symbol before its
 count.
@@ -755,7 +755,7 @@ count.
 Label details:
 
 - **Shortcut widgets** (`inbox`, `next`, `new`, `help`, `tools`, `switch`,
-  `leader`; SVSB-AREQ14). Each shows the keys that run its command, from the
+  `leader`; SVSB-REQ14). Each shows the keys that run its command, from the
   user's bindings (`keys:*`), never hard-coded. A command that needs the
   leader shows only its post-leader key (`n New conversation`,
   `? All shortcuts`, `t Shell`); a key that needs no leader is written whole
@@ -786,7 +786,7 @@ Label details:
 - **Runway.** `⟳ <duration>` is the time until the binding window reaches the
   rotation point; `⟳ resets <duration>` when the window resets first. The
   viewer renders what the hub serves of the session's account
-  ([Account-Limits-Dashboard.md § Runway](Account-Limits-Dashboard.md#al-areq13))
+  ([Account-Limits-Dashboard.md § Runway](Account-Limits-Dashboard.md#al-req13))
   and works out no rate or runway itself (approved by the operator on
   2026-11-20). The session's account is the one that
   served its latest request (the usage record's `account`), looked up in
@@ -807,10 +807,10 @@ Label details:
   hub's first answer; a hub that stops answering leaves the last answer in
   place. The durations are the account limits page's (`1h40m`, `2h`, `<1m`).
 - **Leader caption.** `<leader>` is the key the operator types: `Ctrl+6`, or
-  `Ctrl+Shift+6` in hosts that deliver only the shifted form (LRK-AREQ2).
+  `Ctrl+Shift+6` in hosts that deliver only the shifted form (LRK-REQ2).
   The `{leader}` widget shows it alone; the default template's text after
   it, `then`, says that the post-leader key shown before a label is typed
-  after the leader (SVSB-AREQ20). It is the row's leftmost item (SVSB-AREQ14), shown
+  after the leader (SVSB-REQ20). It is the row's leftmost item (SVSB-REQ14), shown
   while any leader command is shown, and it drops after all of them. Clicking
   it enters leader mode.
 - **Version.** It is an item of the leader-mode row, not of the ordinary row,
@@ -822,8 +822,8 @@ Label details:
 
 ## Layout
 
-The row is laid out from its view's template (SVSB-AREQ8). The default
-templates have one `{spacer}` (SVSB-AREQ14): the widgets before it form the
+The row is laid out from its view's template (SVSB-REQ8). The default
+templates have one `{spacer}` (SVSB-REQ14): the widgets before it form the
 left group (the leader caption, then the shortcuts), left-aligned after the
 left gutter, and those after it form the right group (the indicators),
 right-aligned before the right gutter. A template with two `{spacer}`s has
@@ -832,10 +832,10 @@ two are centred in the free room between the other two groups, and those
 after the second are right-aligned. A template with no `{spacer}` has only
 the left group. Adjacent widgets in a group are separated by `•` (docked
 widgets: `switch`, `acp`, `leader`, by two spaces; a widget followed by
-template text, by one space, SVSB-AREQ20). Template text is drawn after the
+template text, by one space, SVSB-REQ20). Template text is drawn after the
 widget before it, one space from it, and only while that widget is shown. Each spacer is at least two
 columns wide, so the groups never read as one. A widget that is not shown at
-the moment (the segment table's "Shown when", and SVSB-AREQ16) takes no space
+the moment (the segment table's "Shown when", and SVSB-REQ16) takes no space
 and no separator. The relay notice is not a template widget: it always takes
 the left edge.
 
@@ -846,8 +846,8 @@ are the templates `default_template_text()` returns in
 widgets and the contextual shortcuts on the left; the model, the spend (the
 cost and its rate), the context, the halts prevented, the changes recorded and
 the shared badge on the right. Each entry carries its default priority
-(SVSB-AREQ15, [When the row is too narrow](#when-the-row-is-too-narrow)). No
-default template names `{runway}` (SVSB-AREQ17).
+(SVSB-REQ15, [When the row is too narrow](#when-the-row-is-too-narrow)). No
+default template names `{runway}` (SVSB-REQ17).
 
 | View                      | Default template                                                                                                                                                                        |
 | ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -860,7 +860,7 @@ yet, and `{tools}` nothing while no workspace tool is configured
 ([Segments](#segments)).
 
 ☐ Planned, not built: the GUI style picker (operator decision 2026-11-23,
-[Executive-Turn-Summary.md → ETS-AREQ17, ETS-AREQ18](Executive-Turn-Summary.md#ets-areq17-a-gui-style-picker-in-the-agent-harbor-tuis-status-row)).
+[Executive-Turn-Summary.md → ETS-REQ17, ETS-REQ18](Executive-Turn-Summary.md#ets-req17-a-gui-style-picker-in-the-agent-harbor-tuis-status-row)).
 No `gui-style` widget exists in the code yet, and the templates above do not
 name it. The operator, 2026-11-23: "Just to clarify the UI style button is
 present only when the agent harbor TUI is used, not when the native
@@ -876,8 +876,8 @@ changing modes". When it is built:
 - the native views simply leave it out; switching views may move other
   items. Within a view, using a control moves nothing else: the widget is
   padded to its widest style name, as every widget whose text changes with
-  use is (ETS-AREQ18, clarified by the operator 2026-12-03);
-- its default priority is 40, as All shortcuts' (ETS-AREQ17).
+  use is (ETS-REQ18, clarified by the operator 2026-12-03);
+- its default priority is 40, as All shortcuts' (ETS-REQ17).
 
 The `.ahr` replay viewer is laid out from the native post-record viewer's
 template (`template-post-record`): it shows the leader caption, which the
@@ -886,7 +886,7 @@ post-record viewer shows.
 
 Native live recorder of a Claude Code session (gutter 2), with an inbox source
 and the `terminal` and `editor` tools configured (neither is live yet:
-[SVSB-AREQ14](#svsb-areq14), [SVSB-AREQ13](#svsb-areq13)), 200 columns:
+[SVSB-REQ14](#svsb-req14), [SVSB-REQ13](#svsb-req13)), 200 columns:
 
 ```text
   Ctrl+6 then n New conversation • ? All shortcuts • ◉ 3 • Alt+] Next in inbox • t Shell  e Editor                                             opus-4 • $3.12 • $4.20/h • 34% ctx • 0 halts prevented
@@ -914,7 +914,7 @@ Native post-record viewer with snapshots, 160 columns:
 ```
 
 Agent Activity view of the live recorder, with an inbox source (not yet live,
-[SVSB-AREQ14](#svsb-areq14)), 160 columns:
+[SVSB-REQ14](#svsb-req14)), 160 columns:
 
 ```text
  Ctrl+6 then n New conversation • ? All shortcuts • ◉ 3 • Alt+] Next in inbox  F4 Switch to Claude TUI  opus-4 • $3.12 • $4.20/h • 45% ctx • 3 halts prevented
@@ -923,7 +923,7 @@ Agent Activity view of the live recorder, with an inbox source (not yet live,
 ### Gutters
 
 The native views' row keeps a gutter of blank columns at each end, measured
-from the third-party agent's own screen (SVSB-AREQ5). The Agent Activity view
+from the third-party agent's own screen (SVSB-REQ5). The Agent Activity view
 and structured sessions use 1 at both ends.
 
 The measurement looks at the agent's screen only, the grid its output is drawn
@@ -982,13 +982,13 @@ views' gutter instead of measuring it; the Agent Activity view keeps 1.
 
 ### When the row is too narrow
 
-Serves: SVSB-AREQ14, SVSB-AREQ15.
+Serves: SVSB-REQ14, SVSB-REQ15.
 
 The row never cuts a label mid-word. When everything does not fit, it first
 shortens labels, in this order:
 
 1. the text a template writes between entries shortens to `…`, so the
-   leader caption reads `<leader> …` (SVSB-AREQ20);
+   leader caption reads `<leader> …` (SVSB-REQ20);
 2. the switch affordance shortens to `<destination> TUI`;
 3. the halts and changes labels take their compact forms (`N halts`,
    `N changes · S MB`);
@@ -997,7 +997,7 @@ shortens labels, in this order:
 6. contributed widgets take their shorter forms.
 
 When the shortest forms still do not fit, it gives up whole widgets by
-priority (SVSB-AREQ15):
+priority (SVSB-REQ15):
 
 7. the widget with the lowest priority gives up its space first, then the
    next lowest, and so on; of two widgets with the same priority, the
@@ -1040,7 +1040,7 @@ narrows by its own rule ([The version item](#the-version-item)).
 
 ## Leader mode
 
-While leader mode is active (LRK-AREQ3) the native live recorder's row is the
+While leader mode is active (LRK-REQ3) the native live recorder's row is the
 **leader-mode row**: it lists the most prominent followers instead of its
 segments, from the left gutter, in this order, each with its resolved key:
 `h All commands`, `Tab Switch to AH TUI`, `c Context`, `$ Cost`, `a Account`
@@ -1048,11 +1048,11 @@ segments, from the left gutter, in this order, each with its resolved key:
 `<view-switcher> Views`, `t Shell`, `g Changes` and `e Editor` (each while its
 workspace tool is configured), `PgUp/PgDn Scroll`, `Esc Cancel`, separated by three
 blank columns. At its right end is the [version item](#the-version-item)
-(SVSB-AREQ12). A command is named by its mnemonic follower where it has one
-(ah-agent-record.md §6.0.5 LRK-AREQ2), by its own key otherwise. Leaving
+(SVSB-REQ12). A command is named by its mnemonic follower where it has one
+(ah-agent-record.md §6.0.5 LRK-REQ2), by its own key otherwise. Leaving
 leader mode restores the ordinary row. The leader-mode row is not a template
-(SVSB-AREQ8): no configuration omits or moves its items. In the live
-recorder's Agent Activity view leader mode changes no row (LRK-AREQ3), and the
+(SVSB-REQ8): no configuration omits or moves its items. In the live
+recorder's Agent Activity view leader mode changes no row (LRK-REQ3), and the
 followers, `v` among them, act there all the same.
 
 Native live recorder of a Claude Code session in leader mode, 120 columns:
@@ -1062,7 +1062,7 @@ Native live recorder of a Claude Code session in leader mode, 120 columns:
 ```
 
 The `.ahr` replay viewer has a leader-mode row of its own
-([ah-agent-record.md §6.0.5 LRK-AREQ9](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)).
+([ah-agent-record.md §6.0.5 LRK-REQ9](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)).
 It lists only the followers that apply in a replay, from the left gutter, in
 this order, each with its resolved key: `c Context`, `$ Cost`, `Esc Cancel`,
 separated by three blank columns, and the [version item](#the-version-item)
@@ -1079,7 +1079,7 @@ Defaults set by the manager, 2026-11-17, open to the operator's override.
 
 ### The version item
 
-Serves: SVSB-AREQ12.
+Serves: SVSB-REQ12.
 
 - **Text.** `Agent Harbor <version>`, or `<version>` alone when the row is too
   narrow for it. `<version>` is the local Agent Harbor version, the first
@@ -1091,7 +1091,7 @@ Serves: SVSB-AREQ12.
   there (`Agent Harbor unknown`), as the popup's first row does.
   `Agent Harbor` is `color:muted`, the version `color:text`.
 - **Place.** Its last column is the last one before the row's right gutter
-  (SVSB-AREQ5, § Gutters), the column the ordinary row's rightmost widget ends
+  (SVSB-REQ5, § Gutters), the column the ordinary row's rightmost widget ends
   in. At least three blank columns separate it from the last follower drawn.
 - **When the row is too narrow.** The version item is laid out first and the
   followers in the room it leaves, so every follower gives way before it:
@@ -1110,8 +1110,8 @@ Serves: SVSB-AREQ12.
 - **Click and keys.** The item registers a hit zone for exactly its cells. A
   click on it ends leader mode and opens the version popup, as the leader
   followed by `v` (`keys:show-version-popup`, ah-agent-record.md §6.0.5
-  LRK-AREQ2) does; the follower acts in either view of the live recorder and
-  in the `.ahr` replay viewer (LRK-AREQ9), whose leader-mode row draws the
+  LRK-REQ2) does; the follower acts in either view of the live recorder and
+  in the `.ahr` replay viewer (LRK-REQ9), whose leader-mode row draws the
   item by the same rules. The command palette
   lists the popup as "Show the Agent Harbor versions" (`Ctrl+6 v`). The
   leader-mode row lists no `v` follower of its own: the version item is that
@@ -1150,11 +1150,11 @@ Serves: SVSB-AREQ12.
 Every segment with a click target in the [segment table](#segments) registers a
 hit zone for exactly the cells it is drawn in. A click on a shortcut widget's
 label runs its command without the leader, whether or not its key needs the
-leader; a click on the leader caption enters leader mode (SVSB-AREQ14). In the native live recorder the
+leader; a click on the leader caption enters leader mode (SVSB-REQ14). In the native live recorder the
 row's events are the recorder's even while the agent tracks the mouse
-([ah-agent-record.md §6.0.5 LRK-AREQ8](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder));
+([ah-agent-record.md §6.0.5 LRK-REQ8](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder));
 each popup is also reachable as a leader follower and from the command palette.
-The followers are the mnemonic ones of LRK-AREQ2:
+The followers are the mnemonic ones of LRK-REQ2:
 
 | Follower | Opens                                       | Its segment                            |
 | -------- | ------------------------------------------- | -------------------------------------- |
@@ -1164,7 +1164,7 @@ The followers are the mnemonic ones of LRK-AREQ2:
 | `v`      | the [version popup](#version-popup)         | the version item, in leader mode       |
 
 They act in either view of the live recorder. In the `.ahr` replay viewer
-`c`, `$` and `v` act too (ah-agent-record.md §6.0.5 LRK-AREQ9), and its leader
+`c`, `$` and `v` act too (ah-agent-record.md §6.0.5 LRK-REQ9), and its leader
 caption is a click target that enters leader mode; its popups also open from
 its segments, as they do without the leader. The version item is drawn only
 in a leader-mode row; a click on it ends leader mode as it opens the popup.
@@ -1175,24 +1175,24 @@ the Agent Activity view's context sidebar key and opens no popup.
 ## Popups
 
 Every popup the status row and its leader-mode row open is the
-[shared status-row popup](#the-shared-status-row-popup) (SVSB-AREQ11): the
+[shared status-row popup](#the-shared-status-row-popup) (SVSB-REQ11): the
 cost popup, the context breakdown, the account popup, the version popup, the
 halts popup and a contributed widget's panel popup ([Contributed widgets](#contributed-widgets)).
 The sections after the first give each popup's content only. The WebUI opens
 the cost popup and the context breakdown from the spend and context indicators
 of the task page's Instructions Card, and its spend popup also holds the choice
 of agents
-([WebUI-Task-Details-Page.md → TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons),
+([WebUI-Task-Details-Page.md → TDP-REQ24](WebUI-Task-Details-Page.md#tdp-req24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons),
 operator 2026-11-18/19). The Share popup
 the shared badge opens ([Session-Sharing.md](Session-Sharing.md)), the
-recorded-changes modal and the command palette (LRK-AREQ4) are dialogs centred
+recorded-changes modal and the command palette (LRK-REQ4) are dialogs centred
 on the screen, not status-row popups, and the account picker the account
 popup opens is the picker dialog of
-[TUI-PRD.md](TUI-PRD.md) (TPK-AREQ1 to TPK-AREQ5).
+[TUI-PRD.md](TUI-PRD.md) (TPK-REQ1 to TPK-REQ5).
 
 ### The shared status-row popup
 
-Serves: SVSB-AREQ11.
+Serves: SVSB-REQ11.
 
 One implementation in `ah-tui` draws and drives every status-row popup, in
 every view that opens one: the live recorder's two views, the native
@@ -1263,7 +1263,7 @@ for every popup.
 
 ### Cost popup
 
-Serves: SVSB-AREQ6.
+Serves: SVSB-REQ6.
 
 Title `Session cost`, 56 columns wide.
 
@@ -1280,16 +1280,16 @@ tier` when the plan-tier mapping is not confirmed and `unrescaled` when the
   1-hour cache writes, output) and by account.
 - The lineage total when the conversation was resumed from an earlier
   session, and whether any figure is partial or estimated
-  ([LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq1)).
+  ([LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-req1)).
 - The agent's own total (Claude Code's `total_cost_usd`) as a cross-check,
   when known.
 - The spending rate in both figures, with the session's rate over its life
-  as a sparkline of 1-minute buckets (SVSB-AREQ10).
+  as a sparkline of 1-minute buckets (SVSB-REQ10).
 - **Show real cost** `[x]`: checked, the row's cost and spending rate show
   the real figures; unchecked, the API-equivalent ones. It writes
   `tui.status-bar.cost = "real" | "api-equivalent"` (default `"real"`,
   [Configuration](#configuration)), and is also a command-palette entry.
-- **The account in use, its limits and their resets** (SVSB-AREQ17, operator
+- **The account in use, its limits and their resets** (SVSB-REQ17, operator
   2026-12-02): two rows right below the checkbox, so they are in view when
   the popup opens. Implemented in milestone M16 of the status-row plan
   (2026-12-04), in the TUI and the WebUI.
@@ -1317,9 +1317,9 @@ resets 3d 4h`), the durations in the account limits page's form; a
   - Where the [account popup](#account-popup) is offered, the `Account` row is
     a click target: a click closes the cost popup and opens the account
     popup, anchored where the cost popup was (the shared popup keeps one popup
-    open, SVSB-AREQ11). `a` after the leader opens it as before.
+    open, SVSB-REQ11). `a` after the leader opens it as before.
   - The WebUI's spending popup shows the same two rows in the same place,
-    from the account limits its runway already reads (WPAR-AREQ3), and a
+    from the account limits its runway already reads (WPAR-REQ3), and a
     click on its `Account` row opens its account popup.
 
 **As implemented (M5, 2026-11-10).**
@@ -1336,7 +1336,7 @@ resets 3d 4h`), the durations in the account limits page's form; a
   the configured window, the sparkline, then the breakdowns by model, role,
   token kind (API-equivalent) and account in the shown figure, and notes for
   unpriced, partial or estimated figures.
-- **The WebUI's cost popup (2026-11-25, [WUI-AREQ1](WebUI-PRD.md#wui-areq1)).**
+- **The WebUI's cost popup (2026-11-25, [WUI-REQ1](WebUI-PRD.md#wui-req1)).**
   The real figure is the subscription-equivalent one: its name's tooltip says
   so, and its basis adds `subscription: share of the plan price (N requests)`
   for the requests served on a plan with a plan-cost estimate. The
@@ -1356,7 +1356,7 @@ resets 3d 4h`), the durations in the account limits page's form; a
   session cost" (opens the popup, `Ctrl+6 $`) and "Show real cost" (toggles
   the checkbox, no key).
 - The lineage total is shown in every view when the conversation continues
-  earlier sessions this machine recorded (LLM-Request-Capture.md LRC-AREQ2,
+  earlier sessions this machine recorded (LLM-Request-Capture.md LRC-REQ2,
   as implemented), with a note when some earlier session's cost could not be
   read (a resumed recording viewed away from its daemon reads partial); Claude Code's own total, from its status line, is shown below it as
   the cross-check, with a note that it is one.
@@ -1380,13 +1380,13 @@ resets 3d 4h`), the durations in the account limits page's form; a
 
 ### Context breakdown
 
-Serves: SVSB-AREQ3.
+Serves: SVSB-REQ3.
 
 Title `Context`, 48 columns wide.
 
 Approved by the operator on 2026-11-11. Shows, for the last main-conversation
 request, what
-[LLM-Request-Capture.md § The context breakdown](LLM-Request-Capture.md#lrc-areq4)
+[LLM-Request-Capture.md § The context breakdown](LLM-Request-Capture.md#lrc-req4)
 provides. The breakdown is **asked for, not pushed**: it is not carried on the
 event stream and the viewer never requests it per record. Two kinds of rows
 therefore appear:
@@ -1432,7 +1432,7 @@ finished; press r` (the `409`), `the proxy did not answer`, `too many
 requests, try again in Ns`, and for a missing session or a user who may not
   see it, the same `not available`.
 
-A partial or estimated ledger (LLM-Request-Capture.md LRC-AREQ1) says so at the
+A partial or estimated ledger (LLM-Request-Capture.md LRC-REQ1) says so at the
 bottom. The Agent Activity view's `F2` context sidebar puts the same rows above
 its list of context files; the files list of the breakdown replaces the
 sidebar's guessed grouping where an answer exists and the grouping
@@ -1441,12 +1441,12 @@ loads or when it is unavailable.
 
 ### Account popup
 
-Serves: SVSB-AREQ7.
+Serves: SVSB-REQ7.
 
 Title `Account`.
 
 The runway segment's click (in a template that names it), a click on the cost
-popup's `Account` row (SVSB-AREQ17), the leader followed by `a`
+popup's `Account` row (SVSB-REQ17), the leader followed by `a`
 (`keys:show-account-popup`) and the command palette open it (approved by the
 operator on 2026-11-20 and 2026-12-02). The popup is
 **offered** while a hub serves the session's account (a remote-proxy launch):
@@ -1458,7 +1458,7 @@ the account's limits and for the alternates.
 
 - The active account, its plan, and each window with utilization, reset time,
   burn rate and runway
-  ([Account-Limits-Dashboard.md § Runway](Account-Limits-Dashboard.md#al-areq13)).
+  ([Account-Limits-Dashboard.md § Runway](Account-Limits-Dashboard.md#al-req13)).
   The windows are the account-wide ones the hub serves, the 5-hour window, the
   weekly window, then a daily or monthly one; each reads `Used`, `Resets in`
   and, for the 5-hour and weekly windows, the fleet's `Burn rate` and `Runway`
@@ -1473,11 +1473,11 @@ the account's limits and for the alternates.
 - A **Switch Account** button
   ([Remote-LLM-Proxy-Account-Selection.md § Operator-initiated switch](Remote-LLM-Proxy-Account-Selection.md#operator-initiated-switch)).
   It opens the [account picker](Credentials-Management.md#account-picker) with
-  the confirm step of TPK-AREQ5, so nothing is sent until the operator
+  the confirm step of TPK-REQ5, so nothing is sent until the operator
   confirms. A session launched with a named account (`pinned`) shows the button
   disabled with that reason instead.
 
-**The confirmation** is the picker's confirm text (TPK-AREQ5) and has three
+**The confirmation** is the picker's confirm text (TPK-REQ5) and has three
 parts:
 
 - **The target.** For an account, `Switch to <account>`; for an **Auto** entry,
@@ -1488,7 +1488,7 @@ parts:
   wrote (the whole cached prefix is written again), so the confirmation says
   `The next request rewrites the cached prefix: about <cost> if the cache is
 warm`, taking the cost from the
-  [context breakdown's](#context-breakdown) cost if cold (LRC-AREQ4), the
+  [context breakdown's](#context-breakdown) cost if cold (LRC-REQ4), the
   API-equivalent figure marked `~`. While the breakdown is loading it says
   `counting…` and the operator may confirm; when it is unavailable, `cost not
 known`; when the cache has already expired, `the cache has expired: no extra
@@ -1511,7 +1511,7 @@ in the popup, and the session stays on its account.
   `pinned`; neither the click nor `Enter` does anything then. The button is
   offered once the hub has listed the session's account (the picker needs
   its agent).
-- The picker is the dialog of TPK-AREQ1 in the modal style, titled
+- The picker is the dialog of TPK-REQ1 in the modal style, titled
   `Account · <agent>`, over the popup, which stays open under it. While it
   is open it takes every key and click, a click outside it does nothing, and
   `Esc` on the list closes it (the popup remains). Opening it asks for the
@@ -1544,7 +1544,7 @@ answer`). The note stays until the popup is opened again.
 
 ### Version popup
 
-Serves: SVSB-AREQ12.
+Serves: SVSB-REQ12.
 
 Title `Versions`, 64 columns wide. A click on the
 [version item](#the-version-item), the leader followed by `v`
@@ -1612,7 +1612,7 @@ no hub is connected`; when the daemon is running and has no enabled
      read `unknown`.
    - `Model`, the model of the session's last main-conversation request, as
      its usage record names it (`model`,
-     [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq1)), the request
+     [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-req1)), the request
      `N% ctx` measures. It reads `unknown` before the first main request
      completes and in a view with no usage source.
 
@@ -1622,7 +1622,7 @@ no hub is connected`; when the daemon is running and has no enabled
 
 **In a replay.** The `.ahr` replay viewer opens the popup as its leader
 followed by `v` or from the version item of its leader-mode row
-(ah-agent-record.md §6.0.5 LRK-AREQ9), with the same groups and rules, and
+(ah-agent-record.md §6.0.5 LRK-REQ9), with the same groups and rules, and
 one row more: its first row, above the `Agent Harbor` heading, is the note
 
 ```text
@@ -1643,7 +1643,7 @@ It says where each value comes from:
   event does not parse) read `unknown`, labelled `Agent` when the event names
   no agent.
 - `Model` is the model of the recording's last main-conversation request, from
-  its usage records, the replay viewer's usage source (SVSB-AREQ3), the
+  its usage records, the replay viewer's usage source (SVSB-REQ3), the
   request its `N% ctx` measures; `unknown` for a recording with no usage
   records.
 
@@ -1651,10 +1651,10 @@ It says where each value comes from:
 
 ### Halts popup
 
-Serves: SVSB-AREQ19.
+Serves: SVSB-REQ19.
 
 Opened by a click on the halts indicator. Titled `Halts prevented`. Its rows
-come from the published level only (PHM-AREQ1): one row per non-zero leaf,
+come from the published level only (PHM-REQ1): one row per non-zero leaf,
 `<count> × <name>`, in the order of the leaf table in
 [Prevented-Halts-Metric.md § Leaf counters and their names](Prevented-Halts-Metric.md#leaf-counters-and-their-names),
 with that section's group headings and its note under "Stuck commands". The
@@ -1670,7 +1670,7 @@ The WebUI shows the same rows in its shared popup, anchored to the halts chip.
 
 #### Open analytics in the recorder and the viewers
 
-Serves: SVSB-AREQ19 (amended 2026-12-07).
+Serves: SVSB-REQ19 (amended 2026-12-07).
 
 The live recorder (both views), the post-record viewer and the `.ahr` replay
 viewer are not hosted by the dashboard and have no daemon to ask for a
@@ -1691,7 +1691,7 @@ again.
   therefore lists the leaves the halts popup lists, with the same counts,
   because both come from `PreventedHaltsDerivation` over the same events in
   the process that hosts the session ([Prevented-Halts-Metric.md
-  PHM-AREQ1](Prevented-Halts-Metric.md#phm-areq1)).
+  PHM-REQ1](Prevented-Halts-Metric.md#phm-req1)).
 - **Changes recorded.** The snapshot count and the disk size are the ones the
   row's changes segment shows. The host does not ask the snapshot store what
   could be reclaimed, so `reclaimable` reads `unknown`.
@@ -1711,7 +1711,7 @@ show.` instead of zeros.
 
 ### The version popup in the attach viewer
 
-Serves: SVSB-AREQ12.
+Serves: SVSB-REQ12.
 
 `ah session attach` draws its own chrome: the one status row and the command
 palette are escape sequences written around the session's passthrough output
@@ -1771,22 +1771,22 @@ the same popup.
 
 ## Configuration
 
-Serves: SVSB-AREQ5, SVSB-AREQ8, SVSB-AREQ10, SVSB-AREQ14, SVSB-AREQ15.
+Serves: SVSB-REQ5, SVSB-REQ8, SVSB-REQ10, SVSB-REQ14, SVSB-REQ15.
 
 ```toml
 [tui.status-bar]
 # One template for every view, or per view (the per-view key wins).
 # A widget may carry a priority, 0 to 99: the higher is kept longer when the
-# row is too narrow (SVSB-AREQ15); without one it has its default.
+# row is too narrow (SVSB-REQ15); without one it has its default.
 template = "{leader} {help:90} {spacer} {model} {cost:20} {context} {runway:60} {repo-stats.ci:10}"
 template-native-live = "..."
 template-post-record = "..."
 template-activity = "..."
 # Which figure `cost` and `cost-rate` show (the cost popup's checkbox writes it).
 cost = "real"   # or "api-equivalent"
-# The spending rate's trailing window, 1 to 5 minutes (LLM-Request-Capture.md LRC-AREQ2).
+# The spending rate's trailing window, 1 to 5 minutes (LLM-Request-Capture.md LRC-REQ2).
 cost-rate-window = "5m"
-# The native views' gutter (SVSB-AREQ5, § Gutters): "auto" (the default)
+# The native views' gutter (SVSB-REQ5, § Gutters): "auto" (the default)
 # measures it from the agent's screen; <n> sets both ends, [<left>, <right>]
 # each, 0 to 4.
 gutter = "auto"
@@ -1809,7 +1809,7 @@ loader and in the viewer; the loader reports a template that does not parse
 file and the widget, which `ah config` prints like every layer fault
 ([Configuration.md § A layer that does not load](Configuration.md#a-layer-that-does-not-load)).
 `tiers` and `drop-order` under `[tui.status-bar]` are not keys any more
-(SVSB-AREQ15, operator 2026-12-02): the loader reports either one, of any
+(SVSB-REQ15, operator 2026-12-02): the loader reports either one, of any
 value, as a fault of its layer whose problem names the replacement,
 `tui.status-bar.<key> is no longer read: give each widget a priority in the
 template instead, e.g. {tools:10} (a higher priority is kept longer)`, and the
@@ -1835,9 +1835,9 @@ template was rejected for 10 seconds from the first frame it is rejected in,
 as `tui.status-bar.<key> rejected: <reason>`, and not again while the
 rejection is the same. A template is the widgets' names in braces, in order;
 a name may be followed by a colon and its priority, an integer from 0 to 99
-(`{cost:80}`, SVSB-AREQ15; spaces around the name, the colon and the number
+(`{cost:80}`, SVSB-REQ15; spaces around the name, the colon and the number
 are allowed). Between two entries a template may write text, which belongs
-to the entry before it (SVSB-AREQ20): `{leader} then {new}`. In text, `{{`
+to the entry before it (SVSB-REQ20): `{leader} then {new}`. In text, `{{`
 and `}}` write `{` and `}`:
 
 | Widget                    | Segment                                                          |
@@ -1854,10 +1854,10 @@ and `}}` write `{` and `}`:
 | `runway`                  | runway                                                           |
 | `shared`                  | shared badge (not built: renders nothing)                        |
 | `context`                 | context                                                          |
-| `tools`                   | workspace tools (SVSB-AREQ13; nothing while none is configured)  |
+| `tools`                   | workspace tools (SVSB-REQ13; nothing while none is configured)   |
 | `switch`                  | switch affordance                                                |
 | `acp`                     | ACP label                                                        |
-| `leader`                  | the leader key (the caption with the text after it, SVSB-AREQ20) |
+| `leader`                  | the leader key (the caption with the text after it, SVSB-REQ20)  |
 | `spacer`                  | the boundary between two groups (at most two; [Layout](#layout)) |
 | `<plugin-id>.<widget-id>` | a [contributed widget](#contributed-widgets)                     |
 
@@ -1877,7 +1877,7 @@ written there.
 
 ## Contributed widgets
 
-Serves: SVSB-AREQ9.
+Serves: SVSB-REQ9.
 
 An Extension contributes a widget as a [Plugin Framework](Plugin-Framework.md)
 `slot` whose location is `session-viewer.status-bar`
@@ -1901,7 +1901,7 @@ degrading every widget the same way:
   (approved by the operator on 2026-11-25; ☐ not implemented yet), sends an
   Agent Harbor intent with the widget's Extension as its origin. It runs only
   when that Extension holds the grant for the intent's form, and with no
-  confirmation then ([Intents.md](Intents.md), INT-AREQ3 and INT-AREQ7). Until
+  confirmation then ([Intents.md](Intents.md), INT-REQ3 and INT-REQ7). Until
   it is built (the plan's M9c), a widget with this action has none. The `command` action stays as specified and waits for
   [Input Commands](Input-Commands.md); a click on it does nothing until they
   are implemented.
@@ -1949,18 +1949,18 @@ opens nothing, and its plugins send it only unaddressed content.
 ## Not in the row
 
 - The vi-style `EDITING`/`SEARCH`/`NORMAL` mode indicator.
-- Shortcuts other than the shortcut widgets (SVSB-AREQ14); every shortcut is
+- Shortcuts other than the shortcut widgets (SVSB-REQ14); every shortcut is
   listed in the `?` help modal, and in the native live recorder in the
   command palette.
 - The `Target: <branch>` label.
-- The scroll position (SVSB-AREQ2).
+- The scroll position (SVSB-REQ2).
 
 ## Open questions
 
 1. Where do the tool-execution followers of
    [ah-agent-record.md](ah-agent-record.md) appear in the row, and with what
    label?
-2. Should the WebUI task header's chips follow SVSB-AREQ1 too (hide the changes
+2. Should the WebUI task header's chips follow SVSB-REQ1 too (hide the changes
    chip without snapshots)?
 
 ## Implementation
@@ -1977,12 +1977,12 @@ opens nothing, and its plugins send it only unaddressed content.
   the gutter's measurement and hysteresis, which `TerminalState` runs on each
   full redraw and resize, so every native view measures the same way.
 - `crates/ah-tui/src/view/status_popup.rs`: the shared status-row popup
-  (SVSB-AREQ11): its frame, size, placement and anchor, focus, keys,
+  (SVSB-REQ11): its frame, size, placement and anchor, focus, keys,
   scrolling, clicks and resize, and the interface a popup's content
   implements. `crates/ah-tui/src/switchable.rs` (`SwitchableSession`) and
   `crates/ah-tui/src/viewer.rs` (`ViewerContextBreakdown`, the `.ahr` replay
   viewer) each hold the one open popup and route keys and clicks to it.
-  `viewer.rs` also holds the replay viewer's leader mode (LRK-AREQ9) in
+  `viewer.rs` also holds the replay viewer's leader mode (LRK-REQ9) in
   `ReplayViewer`, which routes its keys and mouse apart from the terminal
   `ViewerEventLoop` draws on, and hands its caption and leader-mode row to the
   view model;
@@ -1999,7 +1999,7 @@ opens nothing, and its plugins send it only unaddressed content.
   segments come from `SessionUsage::cost_segment`
   (`view_model/context_breakdown.rs`).
 - `crates/ah-tui/src/view/halts_popup.rs`: the halts popup's lines and
-  content (SVSB-AREQ19), laid out from the published leaves the view models
+  content (SVSB-REQ19), laid out from the published leaves the view models
   hold (`SessionIndicatorsViewModel::halts_leaves`) and the leaf table
   `ah_analytics::prevented_halts::leaf`, which holds every name, group and
   note. Its `Open analytics` (`PopupAction::OpenAnalytics`) opens the host's
@@ -2042,8 +2042,8 @@ opens nothing, and its plugins send it only unaddressed content.
 - `crates/ah-tui/src/view_model/session_indicators.rs`: indicator labels.
 - ☐ Planned (M16): `crates/ah-scenario-format/src/agent_question/screen_facts.rs`,
   the capability record of the facts an agent shows on its own screen
-  (Agent-Capability-Model.md ACM-AREQ2), which the native views ask to hide
-  a widget (SVSB-AREQ16).
+  (Agent-Capability-Model.md ACM-REQ2), which the native views ask to hide
+  a widget (SVSB-REQ16).
 - `crates/ah-tui/src/view/session_viewer.rs` (`live_status_dock`,
   `render_leader_followers`) and `view/agent_session_view.rs`: hit-zone
   registration, the version item's included.

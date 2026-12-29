@@ -13,7 +13,7 @@
   :related_specs: [[file:../specs/Activity-View-Fidelity.md][Activity-View-Fidelity]], [[file:../specs/Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD]], [[file:../specs/WebUI-PRD.md][WebUI-PRD]], [[file:../specs/Scenario-Format.md][Scenario-Format]]
   :END:
 
-  Operator request R19 (2026-11-05). Areqs: AFID-AREQ1..7 in
+  Operator request R19 (2026-11-05). Areqs: AFID-REQ1..7 in
   [[file:../specs/Activity-View-Fidelity.md][Activity-View-Fidelity.md]] (all =[status:proposed]= until a human confirms
   the wording). Evidence: [[file:../docs/audits/Activity-View-Fidelity-Audit-2026-11-05.md][the audit]].
 
@@ -34,9 +34,9 @@
    :complexity: low
    :END:
 *** Deliverables
-    - Audit document, AFID areqs, per-state design, this plan.
+    - Audit document, AFID requirements, per-state design, this plan.
 *** Verification
-    - Human confirmation of the areq wording (cannot be done by an agent).
+    - Human confirmation of the requirement wording (cannot be done by an agent).
 
 ** AF-M1: Checklist harness and honest goldens
    :PROPERTIES:
@@ -75,7 +75,7 @@
    :complexity: high
    :END:
 *** Deliverables
-    - Tool call and result joined; arguments for every tool kind; complete output behind expand; stderr distinguished; no first-line cut; viewport overflow markers (AFID-AREQ3).
+    - Tool call and result joined; arguments for every tool kind; complete output behind expand; stderr distinguished; no first-line cut; viewport overflow markers (AFID-REQ3).
 *** Verification
     - =tool_output_200_lines_fully_reachable=, =non_shell_tool_args_preserved=, =tool_result_joins_call=, =viewport_overflow_marks_hidden_cards=, =long_line_wraps_or_marks_truncation= (TUI); WebUI equivalents =tool-call-join.test.ts=, =tool-output-expand.test.ts=; checklist =claude_long_output_preserves=, =codex_long_output_preserves=.
     - Update/remove tests that encode lossy behaviour (3-row cap tests, "returns null" tests) in the same change, with the reason in the commit.

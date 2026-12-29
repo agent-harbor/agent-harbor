@@ -10,11 +10,11 @@
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Implement AD-AREQ9 (operator, 2026-11-25): work every concurrent =ah= process would repeat is done once, by the daemon.
-  :related_specs: [[file:../specs/Auto-Daemonization.md::### AD-AREQ9: Work every concurrent `ah` process would repeat is done once, by the daemon][Auto-Daemonization.md AD-AREQ9]], [[file:../specs/Auto-Daemonization.md::## Work that runs once per host][Auto-Daemonization.md § Work that runs once per host]] (the findings R1–R11, the measurements, the designs), [[file:../specs/AHR-Event-Fusion.md::#### Discovery wakeups][AHR-Event-Fusion.md § Discovery wakeups]], [[file:2026-11-24-Hub-Hot-Path-Performance.milestones.org][Hub Hot-Path Performance]] (HHP-M5's group committer)
+  :initiative_goals: Implement AD-REQ9 (operator, 2026-11-25): work every concurrent =ah= process would repeat is done once, by the daemon.
+  :related_specs: [[file:../specs/Auto-Daemonization.md::### AD-REQ9: Work every concurrent `ah` process would repeat is done once, by the daemon][Auto-Daemonization.md AD-REQ9]], [[file:../specs/Auto-Daemonization.md::## Work that runs once per host][Auto-Daemonization.md § Work that runs once per host]] (the findings R1–R11, the measurements, the designs), [[file:../specs/AHR-Event-Fusion.md::#### Discovery wakeups][AHR-Event-Fusion.md § Discovery wakeups]], [[file:2026-11-24-Hub-Hot-Path-Performance.milestones.org][Hub Hot-Path Performance]] (HHP-M5's group committer)
   :END:
 
-  Operator decision (2026-11-25), verbatim, recorded as AD-AREQ9: "We should
+  Operator decision (2026-11-25), verbatim, recorded as AD-REQ9: "We should
   work on a quick fix and land it through the fast lane. I think we can land
   the latest agents in the process. The correct solution here seems to be to
   move the monitoring to the single instance of the daemon. An audit of the
@@ -156,7 +156,7 @@
    :END:
 
 *** Deliverables
-    - [X] AD-AREQ9 with the operator's words, and § Work that runs once per host (findings R1–R11, measurements, designs, order of work) in =specs/Auto-Daemonization.md=.
+    - [X] AD-REQ9 with the operator's words, and § Work that runs once per host (findings R1–R11, measurements, designs, order of work) in =specs/Auto-Daemonization.md=.
     - [X] =bench/idle-sessions/=: N idle =ah claude= sessions in an isolated home around a stand-in agent, a per-process and per-thread sampler, an optional transcript writer for the N × M case.
     - [X] Measured at 1, 10 and 50 sessions on xps-nixos (pin 25), and in production on nixos-ci-bare-002.
     - [X] Findings routed: R3 and the discovery leftovers to ingest-watch (IDLE2b); R2 to EXIT2 and MEM3; fix remainders to IDLE4(c); R4's hub side to hub-perf-lead.

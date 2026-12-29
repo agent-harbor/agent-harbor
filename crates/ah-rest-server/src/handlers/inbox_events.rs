@@ -151,6 +151,10 @@ pub(crate) struct Seen {
     /// Each item's claim: claimant and lapse, in Unix milliseconds.
     pub(crate) claims: BTreeMap<String, Option<(String, u64)>>,
     pub(crate) next_change_at: Option<DateTime<Utc>>,
+    /// Each item's tags (`specs/Agent-Feedback.md` § Tags): a change to an
+    /// item's content the reader must re-read for, reported as `rank` (an
+    /// item's content changed). Only items with tags are listed.
+    pub(crate) tags: BTreeMap<String, Vec<String>>,
 }
 
 /// The frame telling `before`'s reader what `after` changed, if anything.
@@ -191,7 +195,12 @@ pub(crate) fn diff(before: &Seen, after: &Seen, epoch: &str, seq: u64) -> Option
     if !claims.is_empty() {
         reasons.push(InboxChangeReason::Claim);
     }
-    if reordered || before.next_change_at != after.next_change_at {
+    // An item both reads list whose tags changed: its content changed.
+    let retagged = after
+        .order
+        .iter()
+        .any(|id| before.claims.contains_key(id) && before.tags.get(id) != after.tags.get(id));
+    if reordered || retagged || before.next_change_at != after.next_change_at {
         reasons.push(InboxChangeReason::Rank);
     }
     (!reasons.is_empty()).then(|| InboxChanged {
@@ -340,6 +349,12 @@ impl InboxFeed {
             order: inbox.items.iter().map(|item| item.id.clone()).collect(),
             claims,
             next_change_at: inbox.next_change_at,
+            tags: inbox
+                .items
+                .iter()
+                .filter(|item| !item.tags.is_empty())
+                .map(|item| (item.id.clone(), item.tags.clone()))
+                .collect(),
         };
         let previous = self.seen.replace(seen.clone());
         let recovered = std::mem::replace(&mut self.failing, false);

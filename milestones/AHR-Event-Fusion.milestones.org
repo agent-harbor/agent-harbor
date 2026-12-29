@@ -226,8 +226,13 @@
       grant: when the sink is unreachable, block grant/relay/connector/tool-invoke
       actions that would emit a security-audit record with a typed
       =security_audit_unavailable= error rather than proceeding without evidence.
-    - [ ] Allow a short bounded local durable buffer to absorb a transient blip;
-      once exhausted or its bound is exceeded, block rather than drop evidence.
+    - [ ] Authorize a protected action only once the sink has acknowledged a
+      sequenced intent record; append the outcome under the same id afterwards.
+      A revocation takes effect without waiting for the sink.
+    - [ ] After a restart, send the buffer first, then record an intent that still has no outcome as "outcome unknown".
+    - [ ] Allow a short bounded local durable buffer to hold outcome and
+      revocation records through a transient blip, never an intent; once exhausted or its bound is
+      exceeded, block rather than drop evidence.
     - [ ] Permit trusted local sessions (no third-party grant) to continue with a
       =SecurityAuditDegraded= marker; a third-party grant MUST NOT.
     - [ ] Implement the component signing-key lifecycle: per-component provisioning
@@ -238,7 +243,7 @@
 
 *** Verification
     - test_name: test_audit_sink_unavailable_blocks_third_party_grant
-      description: An unreachable WORM audit sink blocks third-party grant actions with security_audit_unavailable once the local buffer is exhausted.
+      description: An unreachable WORM audit sink blocks third-party grant actions with security_audit_unavailable, also while the local buffer still has room.
       status: pending
     - test_name: test_audit_buffer_bound_blocks_rather_than_drops
       description: When the bounded local durable buffer is exceeded the session blocks rather than dropping evidence.

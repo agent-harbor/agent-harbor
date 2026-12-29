@@ -135,7 +135,7 @@ those operations are fast, the architecture that follows from it, and the
 targets they are measured against. The audit and the plan are in
 [`milestones/2026-11-24-Hub-Hot-Path-Performance.milestones.org`](../../milestones/2026-11-24-Hub-Hot-Path-Performance.milestones.org).
 
-##### HPA-AREQ1: The hub's hot paths have superb performance, from in-memory state for active sessions `[status:approved]`
+##### HPA-REQ1: The hub's hot paths have superb performance, from in-memory state for active sessions `[status:approved]`
 
 Operator requirement (2026-11-24), verbatim: "I've tried to interact with the hub
 as currently deployed on macbook-2012 and it feels very sluggish. I think we
@@ -172,12 +172,12 @@ of a hot-path request grows only with what it returns (the events delivered, the
 rows listed). The hub's total work at a steady workload is proportional to the
 data it receives and delivers, not to the number of requests that poll it, the
 size of its databases or the length of a recording. Measured against the
-targets of HPA-AREQ2, on the reference workload, by the load harness of
-HPA-AREQ3.
+targets of HPA-REQ2, on the reference workload, by the load harness of
+HPA-REQ3.
 
 ##### The architecture that follows from it
 
-These are the chat-server designs HPA-AREQ1 asks the hub to be evaluated
+These are the chat-server designs HPA-REQ1 asks the hub to be evaluated
 against. Each names the rule a hot-path change is reviewed against.
 
 - **A topic per active session, held in memory.** An active session has one
@@ -268,7 +268,7 @@ against. Each names the rule a hot-path change is reviewed against.
 /api/v1/account-limits` and `GET /api/v1/account-limits/{account_id}` read
   the stored part of an organization's accounts from a view held in memory.
   A poll that finds nothing written issues no statement on the request path
-  and is answered from memory (the Poll target of HPA-AREQ2). The view's
+  and is answered from memory (the Poll target of HPA-REQ2). The view's
   freshness checks run in the background. Writes keep the view current:
   - **Targeted rebuilds.** Every write through the account-limit store sends
     a change notice naming the organization and the accounts written. The
@@ -332,7 +332,7 @@ against. Each names the rule a hot-path change is reviewed against.
   `explained`, `external`, `failed`) and
   `ah_hub_account_limits_view_stale_serves_total` (counter, no labels).
 
-##### HPA-AREQ2: Measurable targets for the hot paths `[status:approved]`
+##### HPA-REQ2: Measurable targets for the hot paths `[status:approved]`
 
 Approved by the operator on 2026-11-24 as proposed (relayed by
 agent-upgrades). Targets are measured on the **reference hardware** (a 4-core 2012-class x86-64 laptop, 16 GB RAM, SATA SSD, as
@@ -377,14 +377,14 @@ in-memory topics. The whole-hub targets are what makes them hold under load.
 The production readings show the hub misses each by one to three orders of
 magnitude today.
 
-##### HPA-AREQ3: A load harness measures the targets, before and after each change `☐ Proposed 2026-11-24`
+##### HPA-REQ3: A load harness measures the targets, before and after each change `☐ Proposed 2026-11-24`
 
 A load harness (`bench/hub-hot-paths/`) starts a local hub, seeds it with a
 history of the reference shape (scaled by a factor, 1.0 being the reference),
 and replays the reference workload: `N` sessions appending AHR frames at
 production-shaped rates, `M` SSE followers, late joiners, and the WebUI's and
 the CLI's polls at their default intervals. It reports p50, p99 and p99.9 per
-target of HPA-AREQ2, the hub's CPU, bytes read and RSS, and the longest Tokio
+target of HPA-REQ2, the hub's CPU, bytes read and RSS, and the longest Tokio
 worker busy period, as JSON and as a table. A request is measured by its
 start; one still open when the run's drain ends counts as incomplete. The full
 run is made on reference-class hardware before a change to a hot path lands.
@@ -409,15 +409,15 @@ publishes the table (step summary and artifact) and a `REGRESSION` line, but
 does not fail the build. The repository variable `HUB_PERF_GATE=enforce` makes
 it blocking.
 
-##### HPA-AREQ4: A steady-state CPU budget, held by continuous profiling `☐ Proposed 2026-11-30`
+##### HPA-REQ4: A steady-state CPU budget, held by continuous profiling `☐ Proposed 2026-11-30`
 
 Asked for by the operator on 2026-11-30 (relayed by agent-upgrades). The hub is
 a chat server: a connected client that does nothing costs almost nothing, and
 the work a request does is proportional to what it returns, not to the hub's
-history. HPA-AREQ2's whole-hub CPU target (≤ 0.5 core at the reference
+history. HPA-REQ2's whole-hub CPU target (≤ 0.5 core at the reference
 workload) is the sum; this budget is its parts, so a regression shows which
 part grew. Each line is CPU time on the reference hardware, measured by the
-load harness of HPA-AREQ3 with only that dimension varied, and checked in
+load harness of HPA-REQ3 with only that dimension varied, and checked in
 production from the continuous profiler.
 
 | Budget line                                                                          | Value                         | What a chat server meets it with                                                                  |
@@ -433,7 +433,7 @@ production from the continuous profiler.
 | **Catch-up**: per follower that reconnects already at the head                       | ≤ 0.1 ms                      | the at-head fast path: no read of the store or the recording                                      |
 | **Start-up**: from process start to every budget line above holding                  | ≤ 60 s at the reference shape | no eager rebuild of history; deploy-time work paced, live sessions first, the rest lazily on read |
 
-At the reference workload these sum to well under HPA-AREQ2's 0.5 core.
+At the reference workload these sum to well under HPA-REQ2's 0.5 core.
 Production on 2026-11-30 (0.6.17, about 600 mostly idle clients) ran at
 1.9–2.8 cores, throttled at its CPU quota: one to two orders of magnitude over.
 
@@ -923,7 +923,7 @@ terminal. See [Agent-Session-Supervision.md § 2.1](../Agent-Session-Supervision
   browser page of another origin sent that changes state (any method but
   `GET`, `HEAD` and `OPTIONS`), upgrades to a WebSocket, asks for an event
   stream, or is a `GET` with a side effect (a delivery operation marked
-  retrieved, the AREQ ledger recomputed, a chat integration's install flow
+  retrieved, the requirements ledger recomputed, a chat integration's install flow
   started). "Another origin" is any `Origin` but the request host's own
   (over `http` or `https`, whatever scheme the listener itself serves, so
   that a daemon behind a TLS-terminating proxy without a configured public
@@ -995,7 +995,7 @@ only: `/apiary` is a client-side route.
 
 The directories the WebUI build writes its own files to (`/assets/`,
 `/_build/`, and `/legacy/` for the display-only page's legacy bundle,
-WebUI-PRD.md WCALL-AREQ9, "Older TV browsers") are not client-side routes
+WebUI-PRD.md WCALL-REQ9, "Older TV browsers") are not client-side routes
 either: a path under one that names no file is a `404`, and so is a missing
 service worker or web app manifest. A browser loading a script or stylesheet
 from there would otherwise get the SPA's page and fail on it as a file that
@@ -1256,7 +1256,7 @@ Notes:
 - `prompt` is a required non-empty text string in the current REST contract. Use `contextFiles` or `taskContextFiles` for additional workspace context; multi-modal ACP content blocks are not accepted by REST task creation.
 
 - ✓ **Admission** ([Execution Profiles](../Execution-Profiles.md#admission), WA5). `executionProfile` (optional `{ profile?, revision?, overrides? }`) names the execution profile the task runs under — its configuration layers in the caller's organization, team and (when `workspace.id` names one) workspace scope, or a published revision of the caller's team — and the launch's explicit overrides of it. The request's inline fields resolve together with it; a field set both inline and by the profile without an override is refused as `ambiguous-field`, and an empty `agents` list leaves the agent to the profile. The resolved contract is authorized against what holds now (the workspace, the pinned sandbox profile, untrusted layers, the dependency closure against the repository grant, credential release) and persisted before the task row exists; everything the server does next works on the request rebuilt from it. A refusal is `422` `{ "error": "admission_refused", "detail", "diagnostics": [FieldDiagnostic] }`. `Idempotency-Key` makes a retry run under the contract it was admitted with: `200` with the original task, or the task created under the persisted contract when the original stopped before its task existed; changed configuration defaults do not apply, and the same key with a different request is `409`. `GET /api/v1/tasks/{id}/execution-contract` returns the task's `ExecutionContractRecord`.
-- ✓ **Launch from a named starting point** ([Named Starting Points](../Named-Starting-Points.md#eligibility-at-admission-nsp5), NSP5). `executionProfile.namedStartingPoint` (`{ name, contraction?: "accept" | "decline", inheritsFromSession?, configuredAccounts?: [{ agent, name, provider? }] }`) starts the task's session from the current publication of the starting point `name` of the task's workspace. Admission offers the largest selection of its closure the agent is admissible on (by the accounts the server holds for the agent in its credential registry, narrowed by `configuredAccounts` when sent, and the repositories' `[repo.llm-policy]`; NSP-AREQ12) and records it in the contract's `contraction` (`removedRepositories`, `removalReasons`, `reason`); `422` diagnostics on `executionProfile.namedStartingPoint`: `unknown-starting-point`, `contraction-cuts-dependency` (naming each `repository → dependency` edge), `contraction-declined` (the offered record in the message), `session-accounts-undetermined` (the server cannot determine the accounts of the session's agent: the request carries `llmProvider`, names no single known agent, or the server holds no credential registry or no active account of the agent; never admitted on the full selection), `reported-accounts-not-held` (`configuredAccounts` names none of the server's accounts of the agent; labels only narrow), `named-starting-point-conflicts-with-starting-point` (the request also selects another starting point with `fromSnapshot` or the profile's `starting-point`; a `repo.url` is accepted, and the executor selects no starting point on top of the view), `session-history-undetermined` (a session of the inherited lineage is absent, has no admitted contract, or records no policy, contraction or closure to read its exposure from; never read as an empty history), and RAR3's `disjoint-repository-llm-policy` on `repositories` for an inherited transcript that has seen a removed repository — the history of the session the task's `parentSessionId` names (recorded as the session it forks from), and transitively of every session the server records it as spawned by, forked from or continuing, is inherited whether or not `inheritsFromSession` names it. The session's contraction is read with `GET /api/v1/sessions/{id}/execution-contract` (`contract.contraction`).
+- ✓ **Launch from a named starting point** ([Named Starting Points](../Named-Starting-Points.md#eligibility-at-admission-nsp5), NSP5). `executionProfile.namedStartingPoint` (`{ name, contraction?: "accept" | "decline", inheritsFromSession?, configuredAccounts?: [{ agent, name, provider? }] }`) starts the task's session from the current publication of the starting point `name` of the task's workspace. Admission offers the largest selection of its closure the agent is admissible on (by the accounts the server holds for the agent in its credential registry, narrowed by `configuredAccounts` when sent, and the repositories' `[repo.llm-policy]`; NSP-REQ12) and records it in the contract's `contraction` (`removedRepositories`, `removalReasons`, `reason`); `422` diagnostics on `executionProfile.namedStartingPoint`: `unknown-starting-point`, `contraction-cuts-dependency` (naming each `repository → dependency` edge), `contraction-declined` (the offered record in the message), `session-accounts-undetermined` (the server cannot determine the accounts of the session's agent: the request carries `llmProvider`, names no single known agent, or the server holds no credential registry or no active account of the agent; never admitted on the full selection), `reported-accounts-not-held` (`configuredAccounts` names none of the server's accounts of the agent; labels only narrow), `named-starting-point-conflicts-with-starting-point` (the request also selects another starting point with `fromSnapshot` or the profile's `starting-point`; a `repo.url` is accepted, and the executor selects no starting point on top of the view), `session-history-undetermined` (a session of the inherited lineage is absent, has no admitted contract, or records no policy, contraction or closure to read its exposure from; never read as an empty history), and RAR3's `disjoint-repository-llm-policy` on `repositories` for an inherited transcript that has seen a removed repository — the history of the session the task's `parentSessionId` names (recorded as the session it forks from), and transitively of every session the server records it as spawned by, forked from or continuing, is inherited whether or not `inheritsFromSession` names it. The session's contraction is read with `GET /api/v1/sessions/{id}/execution-contract` (`contract.contraction`).
 
 - `extensions` is an optional `ExtensionsRequest` (serde default — omitting it falls through to the layered/database defaults, exactly as `manager.auto_answer` is carried on `CreateTaskRequest`). It carries the per-task [Extensions](../Extensions.md) selection:
 
@@ -1855,7 +1855,7 @@ its `path`: `keyset` (a page after a cursor), `window` (a page asked for by
 the sessions before it too) or `roster` (answered from the roster of active
 sessions).
 
-`status` `[status:proposed]` (FES-AREQ9,
+`status` `[status:proposed]` (FES-REQ9,
 [issue](../../issues/2026-11-27-the-session-list-cannot-serve-a-large-fleet-status-running-times-out-a-status-list-answers-nothing-and-page-1-takes-ten-seconds.org);
 proposed by the FES-M2 driver 2026-11-27, awaiting approval):
 
@@ -1879,7 +1879,7 @@ each combinable with the others and with paging, the total counting only the
 matching sessions:
 
 - `handle=<handle>`: the sessions shown with that handle (`handle` below,
-  [Session-Handles.md](../Session-Handles.md) SH-AREQ6). A full handle
+  [Session-Handles.md](../Session-Handles.md) SH-REQ6). A full handle
   `<qualifier>:<name>` matches that scope's sessions; a name, written `@<name>`
   or bare, matches it in every scope. The session holding it now and those that
   held it last (`"superseded": true`) all match, so a tmux window's sessions are
@@ -1888,10 +1888,10 @@ matching sessions:
   `manager` filter, its shown form included; `parentSessionId` lists it. A
   full handle's qualifier compares case-insensitively, as the resolver
   compares it. A value that is not a
-  handle or a name (SH-AREQ2) is refused with `400`.
+  handle or a name (SH-REQ2) is refused with `400`.
 - `manager=<manager>`: the sessions whose handle's name ends in `@<manager>`,
   the manager that launched them on a home fleet (Session-Handles.md D4:
-  `<window>@<manager>`). The value is the part after `@`, a name of SH-AREQ2
+  `<window>@<manager>`). The value is the part after `@`, a name of SH-REQ2
   without `@`; any other is refused with `400`.
 - `parentSessionId=<id>`: the sessions that name `<id>` among their
   `parentSessionIds`: its direct children (the session DAG of
@@ -1917,7 +1917,7 @@ Each session object includes:
 - `baseSnapshot` / `headSnapshot`: (optional) Snapshot anchors for the session branch.
 - `allowedTools`: (optional) The task's tool allow-list as the session's launch applies it ([Per-task tool allow-list](#per-task-tool-allow-list)). Absent when the task set none: the agent then holds every tool of its CLI.
 - `description`: (optional) The one-line label the operator gave the launch (`--description`), shown by `ah session list` and `show`. Absent when the launch had none.
-- `handle`: (optional) The session's handle, the name it is quoted by ([Session-Handles.md](../Session-Handles.md) SH-AREQ1, SH-AREQ6): `{ "scope", "qualifier", "name", "display" }`, where `scope` is `host`, `workspace`, `project` or `org`, `qualifier` names the scope's instance (the device name for `host`), and `display` is always the full form `<qualifier>:<name>` (`nixos-ci-bare-002:webui-term-links@agent-upgrades`). A client that shows sessions of one scope only may shorten it to `@<name>`. A child session (`<parent>.<suffix>`, such as an `ah review` reviewer, whose parent is a session of the store) has no handle of its own and is shown with its parent's followed by `.<suffix>`. A session that holds a handle of its own is shown with it, so a dotted id whose head names no session (an imported `foo.bar`) shows its own handle. `"superseded": true` is present when the session no longer holds the handle (it moved to another session with `--replace`, or was claimed after the session ended), which the session keeps in its record. Absent for a session written before handles existed. Inbox items carry the same `handle` on their `session`, and the inbox `label` names a session with a handle by it (`<display> · <title>`).
+- `handle`: (optional) The session's handle, the name it is quoted by ([Session-Handles.md](../Session-Handles.md) SH-REQ1, SH-REQ6): `{ "scope", "qualifier", "name", "display" }`, where `scope` is `host`, `workspace`, `project` or `org`, `qualifier` names the scope's instance (the device name for `host`), and `display` is always the full form `<qualifier>:<name>` (`nixos-ci-bare-002:webui-term-links@agent-upgrades`). A client that shows sessions of one scope only may shorten it to `@<name>`. A child session (`<parent>.<suffix>`, such as an `ah review` reviewer, whose parent is a session of the store) has no handle of its own and is shown with its parent's followed by `.<suffix>`. A session that holds a handle of its own is shown with it, so a dotted id whose head names no session (an imported `foo.bar`) shows its own handle. `"superseded": true` is present when the session no longer holds the handle (it moved to another session with `--replace`, or was claimed after the session ended), which the session keeps in its record. Absent for a session written before handles existed. Inbox items carry the same `handle` on their `session`, and the inbox `label` names a session with a handle by it (`<display> · <title>`).
 - `withheld`: (optional) The fields this server does not know because the machine running the session withholds them — `workspace` (its path), `prompt`, `vcs` — for a session registered by another machine's daemon (`PUT /api/v1/sessions/{id}/direct`). A withheld field is empty or `null`, never a placeholder. Absent when nothing is withheld.
 - `failure_reason`: (optional) Why a `failed` session failed, or why an `interrupted` session's agent exited with a non-zero code no stop explains (operator decision, 2026-11-12: such an exit is `interrupted`, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 2), in words for a person: what `ah session show` prints as `Failure:`. An `interrupted` session carries the same field whatever lost its execution: it is the first error that execution recorded, so one lost another way shows the exit its recorder reported when it reported one (`agent exited with status 143 (SIGTERM)` after a reboot's `SIGTERM`), and none when nothing was recorded (a daemon's startup mark). Absent for every other status, and cleared where a later execution starts or the session shows it recovered: a `queued`, `provisioning`, `resuming`, `running` or `paused` status, a `session_resumed` event or a local resume attempt (the one definition of an execution's start, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 2), so an earlier execution's reason never explains a later one's end. It is the first error the session recorded since then: a task refused before it started ([its Extensions](#create-task--session), for one), an error the agent reported (a turn its model rejected), or the agent's exit. A tool's output is never the reason, although the daemon logs a tool's stderr at error level: a log that names the tool execution it belongs to (`tool_execution_id`) is the tool's, not the session's. An agent whose recorder reports a non-zero exit status `N` gives its session the reason `agent exited with status N`, whether the session ends `interrupted` (a crash, as above) or `failed`. When `N` is `128 + S` for one of the standard signals `S` that end a process on the host running the agent (`SIGTERM`, `SIGKILL`, `SIGSEGV`, `SIGINT`, ...), the signal is named, as in `agent exited with status 143 (SIGTERM)`: that is the shell's report of a process the signal ended. It is a convention, not proof, because an agent can also exit with such a status itself, so the number is always kept. An agent whose recorder saw no exit status at all (its terminal closed first) reads `agent ended without reporting an exit status`. The exit is also logged as `[exit] status=N`. A recorder that reports no exit status (the passthrough recorder) records no such error; on a single-user server the session detail then reads the reason of a `failed` or `interrupted` session from the launch's stored report (`ah session report`), when it has one and that report was finished after the session's latest start (a resume does not rewrite the report, so a resumed session later interrupted with no error of its own does not show the earlier execution's failure). An earlier error stays the reason, because it is the more specific one.
 - `cost`: (optional; items of this list only, not `GET /api/v1/sessions/{id}`) the figure behind the compact cost chip of a task card or list row (the chip is approved by the operator on 2026-11-14; its freshness is the `card` level of the session watch stream, [Session watch streams](#session-watch-streams), approved 2026-11-17): `{ "apiEquivalentMicroUsd", "realMicroUsd", "realApproximate" }`, the three fields of `cost` in [Session Usage Summary](#session-usage-summary) with their names, units and meaning (`ah_rest_api_contract::SessionListCost`), for the same usage records. It is present only when the summary's `usageSource` is `true` and the caller may read the session's usage records as [Session Usage Summary](#session-usage-summary) authorizes; otherwise it is absent and a client shows no chip. The server reads it from a per-session ledger it keeps up to date as usage records arrive, so a page of items costs no re-reading of a session's history. It changes only when a record is counted, so it is as fresh as the list, which a client already reads again for the status of its cards, and it takes no stream and no request per card. Between reloads it is refreshed by the `card` level of the session watch stream ([Session watch streams](#session-watch-streams)), which carries the same `cost` for that card.
@@ -2186,7 +2186,7 @@ request answered at once; nothing waits for the person or the command.
 to address the session (tenant-scoped, `{id}` resolved as above). The routes
 are not in the Manager token allowlist, so a Manager credential is refused
 (`403`): typing into, killing or handing back a command that waits for a person
-is the person's (AAH-AREQ5). A session capability token is refused, as on every
+is the person's (AAH-REQ5). A session capability token is refused, as on every
 route outside the data and session-tool routes, so the agent cannot type into a
 command it handed to a person through these routes. The PTY stream has the
 permissions of `GET /api/v1/sessions/{id}/pty`.
@@ -2239,7 +2239,7 @@ nothing (test `rest_keys_kill_hand_back_and_pty_stream`).
 
   **`{id}` takes a handle.** On a single-user server, the `{id}` of every `/api/v1/sessions/{id}/…` route accepts what `GET /api/v1/sessions/resolve` accepts (below): an exact session id, a full handle, a short handle or an id prefix, percent-encoded or not (`/api/v1/sessions/nixos-ci-bare-002:review-2`, `/api/v1/sessions/%40review-2`). The reference is read before routing and replaced by the id it names, so every route and its authorization see that id. A reference naming more than one session is decided once the caller is authenticated, among the candidates the caller may address, as the resolve route decides it: one such candidate is the session the route serves, several answer `409` with those candidates, and none answers `404`. One naming nothing reaches the route as sent and meets its ordinary `404`. A reference the server could not read because its store failed (a busy or unavailable database) still reaches the route as sent, which may serve it or refuse the caller, but the route's `404` is then answered `503 Service Unavailable`: a store that cannot answer has not shown that the reference names nothing `[status:proposed]` ([issue](../../issues/2026-11-17-ah-session-show-by-handle-hangs-on-a-loaded-hub-and-a-failed-path-resolution-answers-404.org)). A `404` for a reference that was replaced by an id (the session is one the caller may not address) names the reference as sent, never the id it was replaced by. Three routes take the id exactly as sent and never resolve it, because a machine addresses its session there by the id it chose: `PUT /api/v1/sessions/{id}/direct` and the recording uploads `POST …/recording/append` and `POST …/recording/finalize` (a daemon resumes an upload from the acknowledgements these return, so no other recording route is part of it). The recording read routes (`GET …/recording`, `GET …/recording/moments`, `POST …/recording/seek`, `GET …/recording/history`) resolve the reference like every other route. A canonical UUID id (with or without a child suffix) is used as given with no lookup. A multi-tenant server does not resolve `{id}` references yet (its store claims no handles until [Session-Handles milestone M7](../../milestones/2026-11-06-Session-Handles.milestones.org)); its resolve route answers exact ids and id prefixes.
 
-- `GET /api/v1/sessions/resolve?ref=<reference>` → the session a reference names ([Session-Handles.md](../Session-Handles.md) SH-AREQ7), tried in this order:
+- `GET /api/v1/sessions/resolve?ref=<reference>` → the session a reference names ([Session-Handles.md](../Session-Handles.md) SH-REQ7), tried in this order:
   1. an exact session id;
   2. a full handle `<qualifier>:<name>`;
   3. a short handle `@<name>`, or a bare name that holds an `@`, matched in every scope the caller can see;
@@ -2357,7 +2357,7 @@ session's task. `POST /api/v1/sessions/{id}/input` with `keystrokes` or an
 Approved 2026-11-05 (operator); the strategy field approved by the operator on
 2026-11-12. The switch can name an automatic strategy, because the account
 picker offers one **Auto** entry per strategy
-([ASTR-AREQ1](../Remote-LLM-Proxy-Account-Selection.md#astr-areq1)).
+([ASTR-REQ1](../Remote-LLM-Proxy-Account-Selection.md#astr-req1)).
 
 - `POST /api/v1/sessions/{id}/account-switch` with
   `{ "target_account"?: string, "strategy"?: string }`
@@ -2575,11 +2575,11 @@ the CLI, which prints each on stderr.
 #### Create Task / Session: the Manager's baseline conversation
 
 ☐ Proposed (2026-11-15), for the operator; it implements the operator's decision of
-2026-11-14 ([Manager-Agent.md FM-AREQ36](../Manager-Agent.md#fm-areq36-claude-codes-manager-sessions-are-made-by-the-proxy-fed-baseline)).
+2026-11-14 ([Manager-Agent.md FM-REQ36](../Manager-Agent.md#fm-req36-claude-codes-manager-sessions-are-made-by-the-proxy-fed-baseline)).
 An entry of `agents[]` may carry `managerFeed` in its `settings` map:
 `{ "conversation": <uuid>, "launch": "start" | "resume" | "fork", "stateDir": <absolute path> }`.
 It names one process of the Manager's proxy-fed baseline conversation
-([Manager-Agent.md § the proxy-fed baseline host](../Manager-Agent.md#the-seed-fixed-order-append-only-fm-areq22)). The
+([Manager-Agent.md § the proxy-fed baseline host](../Manager-Agent.md#the-seed-fixed-order-append-only-fm-req22)). The
 executor hands Claude Code `--session-id <uuid>`, `--resume <uuid>` or `--resume <uuid>
 --fork-session` as arguments after the launcher's `--`. Only the Manager's own launches
 (launch caller `manager`) may carry it, and only for Claude Code launched natively by
@@ -2594,7 +2594,7 @@ inherits the setting.
 A session that joined the Manager's task, or was branched from a Manager session, is
 not refused for a `managerFeed` or `modelFallback` it carries by copy. It starts
 without them
-([Manager-Agent.md FM-AREQ36](../Manager-Agent.md#fm-areq36-claude-codes-manager-sessions-are-made-by-the-proxy-fed-baseline)).
+([Manager-Agent.md FM-REQ36](../Manager-Agent.md#fm-req36-claude-codes-manager-sessions-are-made-by-the-proxy-fed-baseline)).
 `POST /api/v1/sessions/{id}/branch` answers `400` when the Manager's launch
 configuration sets a variable the branch would lose, and names the variable and not its
 value. That holds for a person's request and for one with the task's SDK token.
@@ -2602,7 +2602,7 @@ value. That holds for a person's request and for one with the task's SDK token.
 #### Context Breakdown
 
 Approved by the operator on 2026-11-11
-([LLM-Request-Capture.md LRC-AREQ4](../LLM-Request-Capture.md#lrc-areq4)). A
+([LLM-Request-Capture.md LRC-REQ4](../LLM-Request-Capture.md#lrc-req4)). A
 normal request and response, computed **on demand** by the component that holds
 the request's plaintext; it is not an event and never travels on a session's
 event stream.
@@ -2789,9 +2789,9 @@ Approved by the operator on 2026-11-14
 ([WebUI-PRD.md § Where the figures come from](../WebUI-PRD.md#webui-parity-data)).
 The figures of a session's status row for a client that holds no price table
 and no ledger rules, the WebUI: the session's cost
-([LLM-Request-Capture.md LRC-AREQ2](../LLM-Request-Capture.md#lrc-areq2)), its
+([LLM-Request-Capture.md LRC-REQ2](../LLM-Request-Capture.md#lrc-req2)), its
 spending rate and its context occupancy
-([LRC-AREQ3](../LLM-Request-Capture.md#lrc-areq3)), computed by
+([LRC-REQ3](../LLM-Request-Capture.md#lrc-req3)), computed by
 `ah_llm_cost` from the session's usage records
 ([Usage records](#logs-and-events)). Two routes carry it: a one-shot read for
 the initial state, and a dedicated Server-Sent Events stream that pushes each
@@ -2901,7 +2901,7 @@ part of the session event stream.
 ```
 
 - `usageSource`: a usage source is attached to the session
-  ([SVSB-AREQ3](../Session-Viewer-Status-Bar.md#svsb-areq3)); `false` means a
+  ([SVSB-REQ3](../Session-Viewer-Status-Bar.md#svsb-req3)); `false` means a
   client shows no cost or context chip. `requests` is the number of counted
   requests, and `0` with `usageSource: true` is the `0% ctx` of a session
   before its first main request.
@@ -2912,7 +2912,7 @@ part of the session event stream.
   `cacheWritePercent` covers all three cache lifetimes. Each share rounds alone,
   so the four need not sum to 100.
 - `partial`, `estimated` and `unpricedRequests` are the ledger's
-  ([LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1)): a gap marker, a cut
+  ([LRC-REQ1](../LLM-Request-Capture.md#lrc-req1)): a gap marker, a cut
   stream's estimated usage and requests the price table cannot price, which
   are in no figure.
 - `cost.apiEquivalentMicroUsd` and `cost.realMicroUsd` are
@@ -3029,7 +3029,7 @@ frames: the latest summary is the whole state.
   change with the passing of time as well as with records: a rate is the cost
   of a trailing window divided by the window and falls to zero one window after
   the last response
-  ([LRC-AREQ2](../LLM-Request-Capture.md#lrc-areq2), spending rate), and a
+  ([LRC-REQ2](../LLM-Request-Capture.md#lrc-req2), spending rate), and a
   streaming response raises it while it runs. So the server recomputes the
   summary when a usage record is counted (the one that replaces an estimated
   record included) and, while either rate is not zero, every 2 seconds, and
@@ -3160,7 +3160,7 @@ request and no protocol field are needed._
 - Over HTTP/1.1 the behaviour is today's: the dashboard keeps four live slots for
   per-session event streams, the cards without a slot show status and
   awaits-input from the session list refreshed every 30 seconds
-  (WDASH-AREQ1, WebUI-PRD.md), and the details page keeps its usage-summary
+  (WDASH-REQ1, WebUI-PRD.md), and the details page keeps its usage-summary
   stream. The card chip's figure comes from the list's `cost` field at that
   30-second refresh.
 
@@ -3425,6 +3425,25 @@ _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)
   `budget_approval_required`, `security_approval`, `areq_approval`,
   `interactive_command`, `call_verdict` or `unreviewed_note`. A blocked question carries its text as
   `question`; an approval request its step's summary.
+- ☐ `tags` (AFB-REQ8, approved 2026-12-26): the tags of the feedback request
+  behind the item, on an `async_feedback` item and on a `blocked_question` whose
+  `requestId` names a feedback request; omitted when empty. The item's
+  originating session is its `session` (`id`, `title`, `handle`, `label`), or
+  `taskId` and `taskTitle` on an item no session raised. A tag change wakes the
+  inbox stream (`rank`).
+- ☐ Search (WINBOX-REQ4, approved 2026-12-26): `?q=<query>` keeps only the
+  items matching the inbox search grammar
+  ([Inbox-Prioritization.md § Searching the inbox](../Inbox-Prioritization.md#searching-the-inbox));
+  `?tag=<tag>` adds the term `tag:<tag>` and `?session=<name>` the term
+  `session:<name>` to it, so `?tag=bios&session=fix-parser` keeps the items
+  tagged `bios` of a session named like `fix-parser`. Like `live_blocking`, a
+  search removes items and moves none: the matches keep the selector's order and
+  their `position` in the whole inbox. A daemon applies it after merging its
+  fleet's items, so a connected server's items are searched by the tags they
+  carry. A cursor read (`?cursor=`) with a search reports the cursor's place
+  among the matches, and `POST /api/v1/inbox/cursors/{name}/next` and `…/prev`
+  take the same `q`, `tag` and `session` and move through the matches only
+  ([Inbox cursors](#inbox-cursors-fes-m0-for-fes-m13)).
 - A `login_expired` item (the agent's own login expired and ended its turn,
   [Session-Activity-States.md § An expired login](../Session-Activity-States.md#an-expired-login))
   carries `rotation`: `outcome` (`rotating` while credential rotation runs;
@@ -3458,15 +3477,15 @@ _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)
     out.
 
   A park and a decision wake the inbox stream.
-  A server lists `areq_approval` items too: one for each AREQ in its
+  A server lists `areq_approval` items too: one for each requirement in its
   ledger's `proposed` stage, on the Manager session behind it (the session
   that answered the proposal's conversation last, its `currentSessionId`,
   else the first session the ledger tracks for it) when the caller's inbox
   scopes that session in; a proposal with neither is not listed. It is
   `normal`, `high` when that session is high or urgent, entered when the
-  AREQ became proposed, and leaves when it is approved, rejected or
+  requirement became proposed, and leaves when it is approved, rejected or
   withdrawn. The ledger is read as it last computed; a computation that
-  changes which AREQs await approval (its periodic refresh, or the one an
+  changes which requirements await approval (its periodic refresh, or the one an
   approval, rejection or proposal write makes) wakes the inbox stream. On a
   server with several organizations, a proposal whose conversation another
   organization holds falls back to the sessions the ledger tracks for it.
@@ -3494,7 +3513,7 @@ _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)
     `POST /sessions/{id}/commands/{commandId}/keys`, `/kill` and `/hand-back`
     acting on it ([§ Commands Handed to a Person](#commands-handed-to-a-person),
     built, ICH1 D6)
-    ([Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved)).
+    ([Agent-Anti-Halting.md → AAH-REQ5](../Agent-Anti-Halting.md#aah-req5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved)).
     Agreed 2026-12-04 between the ask-user lane and the inbox lane
     (tmux-ah-buttons): `pty` is a string path,
     `/api/v1/sessions/{sid}/commands/{cmdId}/pty`, and `lastOutput` is an
@@ -3610,7 +3629,7 @@ _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)
   (_Approved 2026-12-27 by ZK (record of a Manager act)._ "The Manager's name,
   plus a link to its session when known";
   [Manager-Agent.md → The record of a Manager act](../Manager-Agent.md#the-record-of-a-manager-act))
-  ([Manager-Agent.md → FM-AREQ55](../Manager-Agent.md#fm-areq55-the-manager-answers-reframes-or-passes-on-a-sub-agents-question-as-the-answering-modes-allow)).
+  ([Manager-Agent.md → FM-REQ55](../Manager-Agent.md#fm-req55-the-manager-answers-reframes-or-passes-on-a-sub-agents-question-as-the-answering-modes-allow)).
   An item the Manager owns is not listed; its reframed question is, with
   `reframes` naming it. The field is the contract's `InboxManagerDisposition`.
   The server's evaluation scheduler fills it from its record of the item
@@ -3848,7 +3867,7 @@ loop's decision point and an agentic campaign manager all claim here.
       check. An ended turn asks for a prompt, so its claim needs what
       a prompt needs (`continue`, or any category that implies it),
       and an item of any other kind (a login, an approval, a budget, async
-      feedback, a sudo or egress gate, an AREQ's approval, an interactive
+      feedback, a sudo or egress gate, a requirement's approval, an interactive
       command, a call's verdict, an unreviewed note) is a person's to decide, which no mandate covers: a Manager's
       claim on it is refused with `403`. _Approved 2026-12-09 by ZK (Manager claim kinds)._
       ☐ Not built. _Approved 2026-12-10 by ZK (q7: Manager auto-answer of async feedback; user default set)._ (ah-manager-questions q7, amending the 2026-12-09 Manager claim kinds ruling; the operator, 2026-12-10: "Yes, when opted in"): async feedback leaves that list. An
@@ -4188,7 +4207,7 @@ data: {"epoch":"3f6c2a9d1e0b4c77","seq":2,"left":["01HVZ6K9T1N8S6M3V3Q3F0X5B7@17
 
 <!-- cspell:ignore asynchronity (the operator's word, quoted verbatim) -->
 
-> **Status:** ✓ FES-AREQ11 and the cursor contract below approved by the
+> **Status:** ✓ FES-REQ11 and the cursor contract below approved by the
 > operator, 2026-11-26. The latency mechanism in § Fast Next and Prev is ☐
 > proposed, awaiting operator approval, and so are the clarifications marked
 > ☐ below (FES-M13, 2026-11-27). Being implemented on branch `fes-m13` (FES-M13
@@ -4197,8 +4216,8 @@ data: {"epoch":"3f6c2a9d1e0b4c77","seq":2,"left":["01HVZ6K9T1N8S6M3V3Q3F0X5B7@17
 > ("server state per user: the item it is on and the items it visited") a wire
 > contract, so that every front-end walks the inbox with one cursor.
 >
-> OPERATOR DIRECTION (2026-11-26, Note 349): FES-AREQ11 approved; one walk per
-> user across devices; Prev at the first item wraps to the last. On FES-AREQ11,
+> OPERATOR DIRECTION (2026-11-26, Note 349): FES-REQ11 approved; one walk per
+> user across devices; Prev at the first item wraps to the last. On FES-REQ11,
 > verbatim: "Server-side cursors are fine, but ideally they won't slow down the
 > transitions. Either the server will hand in advance what the client should
 > switch to on the next few next/prev presses or we introduce some
@@ -4206,12 +4225,12 @@ data: {"epoch":"3f6c2a9d1e0b4c77","seq":2,"left":["01HVZ6K9T1N8S6M3V3Q3F0X5B7@17
 >
 > OPERATOR DECISIONS (2026-11-30, Notes 716 and 717, relayed by the manager
 > from agent-upgrades and confirmed by the operator to the manager directly):
-> FES-AREQ11 approved as written. The inbox default cursor is per user across
+> FES-REQ11 approved as written. The inbox default cursor is per user across
 > all devices: `default` is not keyed by `X-AH-Device-Id`; named tool cursors
 > stay as drafted. Prev past the start wraps to the last item of the order
 > (operator, 2026-11-27, confirmed 2026-11-30).
 
-**✓ FES-AREQ11: Any front-end continues the operator's walk through the inbox
+**✓ FES-REQ11: Any front-end continues the operator's walk through the inbox
 where another left off** (approved, operator, 2026-11-26; confirmed as
 written, operator, 2026-11-30). Why: the operator
 moves between the WebUI, the TUI, a terminal and CodeTracer and expects Next and
@@ -4222,7 +4241,7 @@ first again; Prev in CodeTracer then returns to the first.
 **Design requirement (from the operator's direction of 2026-11-26): a Next or
 Prev press never waits on a server round-trip.** The front-end switches to the
 next item at once, from what it already holds; the server's bookkeeping follows
-asynchronously. Serves: FES-AREQ11.
+asynchronously. Serves: FES-REQ11.
 
 - `POST /api/v1/inbox/cursors/{name}/next`
 - `POST /api/v1/inbox/cursors/{name}/prev`
@@ -4234,7 +4253,7 @@ front-ends and not keyed by the device (`X-AH-Device-Id`) (operator,
 2026-11-26, confirmed 2026-11-30), and any other name (`[a-z0-9-]{1,64}`) is a
 cursor a tool keeps for itself. A cursor is created on first use, holds the item
 it is on and the stack of items it visited, and lives in the server's store, so
-it survives a restart. Serves: FES-AREQ11.
+it survives a restart. Serves: FES-REQ11.
 
 - `next` moves to the first item of the selector's current order
   ([§ Next-Item Selector](../Inbox-Prioritization.md#next-item-selector)) that is
@@ -4296,7 +4315,7 @@ it survives a restart. Serves: FES-AREQ11.
 - A move is told to other readers by the inbox stream: a `changed` frame with
   `reasons: ["cursor"]` and `cursors: [{"name", "itemId", "cursorVersion"}]` on
   each of the caller's streams, so a front-end showing the cursor's item
-  follows a move made in another (Serves: FES-AREQ11).
+  follows a move made in another (Serves: FES-REQ11).
   - ☐ Each `cursors` entry is the whole position object of
     `GET /api/v1/inbox?cursor=`, `visitedDepth` and `ahead` included. Its
     `ahead` is the one the mover's answer carried, computed over the inbox the
@@ -4320,7 +4339,7 @@ it survives a restart. Serves: FES-AREQ11.
 
 ##### Fast Next and Prev (☐ proposed, awaiting operator approval)
 
-Serves: the design requirement above, and FES-AREQ11.
+Serves: the design requirement above, and FES-REQ11.
 
 1. **Targets in advance.** Every cursor answer, every `GET /api/v1/inbox`
    response read with `?cursor=<name>`, and every `changed` frame with a
@@ -4574,7 +4593,7 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   agent can edit. A proposal the server cannot record is not held (`500`), and
   its artifact is removed.
 - **Capabilities (approved 2026-11-28 by operator (relayed by fm-mgr);
-  2026-11-16, revised 2026-11-24 to APR-AREQ7 to APR-AREQ11 of
+  2026-11-16, revised 2026-11-24 to APR-REQ7 to APR-REQ11 of
   Interactive-Login-Requests.md; mostly not built).** A
   held call needs one capability, which the server selects from the rule in its
   own Extension store and the trusted option values (a `capability` in the
@@ -4694,12 +4713,12 @@ item 3, decision D6).
   grant a launch without a token registers nothing, and a failed registration
   is logged and does not stop the launch.
 
-#### Capability policy (APR-AREQ7 to APR-AREQ11)
+#### Capability policy (APR-REQ7 to APR-REQ11)
 
-Server capability: `capability-policy.effects` (HCC-AREQ2). All additive
-(HCC-AREQ3). Behaviour:
-[Interactive-Login-Requests.md](../Interactive-Login-Requests.md) APR-AREQ7 to
-APR-AREQ11.
+Server capability: `capability-policy.effects` (HCC-REQ2). All additive
+(HCC-REQ3). Behaviour:
+[Interactive-Login-Requests.md](../Interactive-Login-Requests.md) APR-REQ7 to
+APR-REQ11.
 
 - `GET /api/v1/capability-policy[?workspace=<ws_ULID>]`: the organization's
   policy and the workspace's, in that order; each has `revision` and, for a
@@ -4713,7 +4732,7 @@ APR-AREQ11.
   and nothing changes. A workspace's first write starts from the tenant default
   it used, at that default's revision. Needs the person credential and
   `org.change` in that workspace's org configuration; making a `spend` or
-  `binding` capability `unattended` also needs the APR-AREQ6 confirmation.
+  `binding` capability `unattended` also needs the APR-REQ6 confirmation.
   `400` for an unknown key, limits no matched capability can take, limits on a
   read or local capability, or a `spend` capability left `unattended` without
   a per-step and a period cap (the message names the capability and the key).
@@ -4773,7 +4792,7 @@ Behavior:
   is not running is resumed and then consumes the queued message. The caller does not need to
   know which launcher started the session.
 - A paused session is therefore **resumed**, not rejected.
-- **A session as the sender** (approved 2026-12-09 by ZK, relayed by agent-upgrades; ANC-AREQ7,
+- **A session as the sender** (approved 2026-12-09 by ZK, relayed by agent-upgrades; ANC-REQ7,
   [Agent-Notification-Channel.md](../Agent-Notification-Channel.md)). On a single-user server,
   this route and `POST /api/v1/sessions/{id}/messages` accept
   `Authorization: AhSessionToken <token>`: the capability token of a session this server
@@ -4781,7 +4800,7 @@ Behavior:
   (`fromSession`); the request cannot name it. That message is from another session, authenticated:
   - with an active notification channel at the recipient, it is delivered as a `session.messaged`
     element that carries its text inline, framed with the sender session's id, name and host from
-    this server's record (ANC-AREQ7); without one, it is typed as a turn whose first line is
+    this server's record (ANC-REQ7); without one, it is typed as a turn whose first line is
     `[agent message from <session name> (<host>) via Agent Harbor, not typed by the operator]`;
   - a request with both the token and a body `from` is `400` (the token alone names the sender);
     so is one whose target is the sender itself. A token whose session has ended is `401`;
@@ -4803,7 +4822,7 @@ client says; not typed by the operator]`), never as an untagged operator turn.
     names, whatever its body or headers say, `x-ah-device-id` included. (A credential that may
     assert one, such as a channel bridge or the Manager's, keeps asserting it.) Its text may open
     with the tag a sending client added (`[agent message from <session name> (<host>), as the
-sending client says; not typed by the operator]`, ANC-AREQ7): that is part of the text, typed
+sending client says; not typed by the operator]`, ANC-REQ7): that is part of the text, typed
     as written, and claims nothing to this server.
 - **A direct session** (one a local daemon registered with this server, `PUT /api/v1/sessions/{id}/direct`) is
   delivered by its origin, not by this server, which holds no live connection to its agent. The
@@ -4937,6 +4956,16 @@ Responses:
   answers the settled operation, and then says `processed` once the turn has started.
   `ah session prompt` prints it on success (`accepted` when the server predates the field).
 
+- `turn` is present once the operation started an agent turn: `{state, endedAt?, failureReason?}`,
+  where `state` is `running`, `completed`, `failed`, `cancelled` or `unknown`. It is the outcome of that turn
+  and of no other, so a caller reads the result of its own prompt by its `operationId`, also when
+  several clients prompt one session. [Read One Delivery](#read-one-delivery) carries it too. It
+  needs the session's recorder or structured consumer to report the end of a turn against the
+  operation; where none can, `turn` is absent (a detail added here). `unknown` is final: the turn
+  started, and its outcome can no longer be determined, for example because the recorder was lost
+  while it ran. `failureReason` then says why, and a caller treats it neither as `completed` nor as
+  `failed`. _Design choice, 2026-12-21._ ☐ Not yet built.
+
 - When `accepted` is `false` the body carries a `stopReason`, one of
   `structured_prompt_unavailable` (no transport could reach the session),
   `delivery_rejected` (a registered consumer explicitly refused the frame),
@@ -5005,7 +5034,7 @@ That failed in two ways. Its outcome was `accepted: false` with
 
 The operator's own tools use this route to put one line on a session's
 notification channel ([Agent-Notification-Channel.md](../Agent-Notification-Channel.md)
-ANC-AREQ8). It never opens a turn. `ah session notify` sends it.
+ANC-REQ8). It never opens a turn. `ah session notify` sends it.
 
 Request:
 
@@ -5087,7 +5116,7 @@ Returns one durable delivery addressed to the session, by its stable operation i
   which name the operation id and never the message; `ah session delivery` is the CLI.
 - `promptStatus` (**proposed amendment, 2026-12-08**) is how far the message got into
   the agent, as on the prompt response. For a message delivered on the session's
-  notification channel (ANC-AREQ7) it is `accepted` until a reader that writes into the
+  notification channel (ANC-REQ7) it is `accepted` until a reader that writes into the
   agent (its own `ah agent notifications`, the hook, the Active Proxy note, TUI
   injection) has passed the `session.messaged` pointer, then `delivered`, and
   `processed` once the session read the message here.
@@ -5197,7 +5226,7 @@ A shell tool call's `tool_result` may also carry `exit_code`, `output_metrics` a
 in bytes), filled by the command tracer and present only when every stage was measured; it is
 absent, never zeros, otherwise. It is served the same on the SSE stream and in both history
 endpoints. Producer, shape and absence rules:
-[Command-Execution-Tracing.md CET-AREQ2 – CET-AREQ7](../Command-Execution-Tracing.md#pipeline-byte-counts)
+[Command-Execution-Tracing.md CET-REQ2 – CET-REQ7](../Command-Execution-Tracing.md#pipeline-byte-counts)
 (☐ proposed, 2026-11-24: no production code fills the field yet).
 
 ```json
@@ -5345,7 +5374,7 @@ The `mountPath` field in the `ready` event provides the actual filesystem path w
 
 - `isSessionTied`: `true` for requests that are part of the conversation flow (contain tool results, match the main system prompt). `false` for auxiliary requests (summarization, context compression, title generation) that don't produce session file entries.
 
-**Usage records** (`specs/LLM-Request-Capture.md` LRC-AREQ1): one per LLM request the
+**Usage records** (`specs/LLM-Request-Capture.md` LRC-REQ1): one per LLM request the
 session made, whichever proxy served it, with no request or response body
 (`ah_rest_api_contract::SessionLlmUsageEvent`):
 
@@ -5381,14 +5410,14 @@ session made, whichever proxy served it, with no request or response body
   the holder of the request decided it (1,000,000 when the request asked for the
   1M window, else the model's catalog window, absent when unknown). A reader
   measures occupancy against it when present
-  ([LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1)).
+  ([LLM-Request-Capture.md LRC-REQ1](../LLM-Request-Capture.md#lrc-req1)).
 - `seq` and `captureSessionId` (optional, on the remote proxy's records of the
   owner stream): the record's number within the capture session it was produced
   under, from 1, as the proxy posted it (`POST /api/v1/llm-proxy/usage`). A
   number past the next one expected means records were lost before the hub
   forwarded them; a repeated number with the same `requestId` is the same record
   again. Absent from a proxy that does not number its records
-  ([LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1),
+  ([LLM-Request-Capture.md LRC-REQ1](../LLM-Request-Capture.md#lrc-req1),
   "Record numbers").
 - Readers count each `requestId` once.
 - On a session's owner stream (not `?view=shared`), the hub also sends the usage
@@ -5503,11 +5532,11 @@ Query parameters for events endpoint:
 
 #### Session Lifecycle Feed (Federated-Remote-Daemon M2)
 
-- `GET /api/v1/session-lifecycle/events[?after=<cursor>]` (SSE) → every lifecycle change of the sessions the caller may list (same authentication and tenant/team scoping as `GET /api/v1/sessions`). A local daemon follows it per connected server to keep its index of remote sessions (`specs/Remote-Mode.md` §3.2). The WebUI sidebar follows it too, instead of polling `GET /api/v1/sessions`: it reads the list once on show and on `resync` and applies each frame to its rows, and polls slowly only while the feed is unavailable; one browser tab holds the stream and relays it to the others (OBS-M16; [WebUI-PRD.md → WHOME-AREQ2](../WebUI-PRD.md#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-active-branches)).
+- `GET /api/v1/session-lifecycle/events[?after=<cursor>]` (SSE) → every lifecycle change of the sessions the caller may list (same authentication and tenant/team scoping as `GET /api/v1/sessions`). A local daemon follows it per connected server to keep its index of remote sessions (`specs/Remote-Mode.md` §3.2). The WebUI sidebar follows it too, instead of polling `GET /api/v1/sessions`: it reads the list once on show and on `resync` and applies each frame to its rows, and polls slowly only while the feed is unavailable; one browser tab holds the stream and relays it to the others (OBS-M16; [WebUI-PRD.md → WHOME-REQ2](../WebUI-PRD.md#whome-req2-the-left-sidebar-is-a-tree-conversations-then-active-branches)).
 
 Frames:
 
-- `event: lifecycle`, `id: <epoch>-<seq>`, `data`: `{"kind": "session_created" | "session_status_changed" | "session_completed" | "session_removed", "sessionId", "status", "previousStatus"?, "agent"?, "repo"?, "createdAt"?, "updatedAt"?, "endedAt"?, "executor"?, "at"}`. `session_completed` covers every terminal status; `status` says which. `executor` is the enrolled executor the session ran on when the change was recorded (the `executorId` of `GET /api/v1/sessions/{id}/info`: its executor route, else the executor its placement assigned it to), absent for a server-resident or not yet placed session and for `session_removed`. It is fixed when the change is recorded, not looked up per frame (Hub Hot-Path Performance L9). When an active session's executor changes (it is placed or routed after it was created), the server records a `session_status_changed` with `previousStatus` equal to `status` and the new `executor`, so a follower learns where the session runs now. A follower treats it as an update of the session, not as a change of its status. An ended session's executor change is not recorded. A rename of an active session (`PATCH /api/v1/sessions/{id}` with `name`, or a registration whose name the server follows, `specs/Session-Handles.md` SH-AREQ8) is recorded the same way: a `session_status_changed` with `previousStatus` equal to `status` and the new `handle`, so a follower's session list (the WebUI sidebar, WSID-AREQ1) shows the new name without reading the session again. A frame without `handle` leaves the follower's handle as it was.
+- `event: lifecycle`, `id: <epoch>-<seq>`, `data`: `{"kind": "session_created" | "session_status_changed" | "session_completed" | "session_removed", "sessionId", "status", "previousStatus"?, "agent"?, "repo"?, "createdAt"?, "updatedAt"?, "endedAt"?, "executor"?, "at"}`. `session_completed` covers every terminal status; `status` says which. `executor` is the enrolled executor the session ran on when the change was recorded (the `executorId` of `GET /api/v1/sessions/{id}/info`: its executor route, else the executor its placement assigned it to), absent for a server-resident or not yet placed session and for `session_removed`. It is fixed when the change is recorded, not looked up per frame (Hub Hot-Path Performance L9). When an active session's executor changes (it is placed or routed after it was created), the server records a `session_status_changed` with `previousStatus` equal to `status` and the new `executor`, so a follower learns where the session runs now. A follower treats it as an update of the session, not as a change of its status. An ended session's executor change is not recorded. A rename of an active session (`PATCH /api/v1/sessions/{id}` with `name`, or a registration whose name the server follows, `specs/Session-Handles.md` SH-REQ8) is recorded the same way: a `session_status_changed` with `previousStatus` equal to `status` and the new `handle`, so a follower's session list (the WebUI sidebar, WSID-REQ1) shows the new name without reading the session again. A frame without `handle` leaves the follower's handle as it was.
 - `event: resync`, `data`: `{"cursor", "reason": "no_cursor" | "invalid_cursor" | "unknown_epoch" | "cursor_expired" | "lagged"}` — sent first when the cursor cannot be replayed (none, malformed, from before a server restart, older than the server's window of 4096 changes). The client rebuilds its view from `GET /api/v1/sessions` and keeps reading: the stream continues with the changes after `cursor`.
 - `event: caught_up`, `data`: `{"cursor", "replayed"}` — after the replay that follows a valid cursor; later frames are live.
 
@@ -5523,7 +5552,7 @@ origin's recording. Every `lifecycle` frame, and every row of
 `tui`, `manager`, an extension's front-end id, or `unknown` for sessions
 recorded before the field). See
 [Session-Lifecycle.md § Every Session on the Lifecycle Feed](../Session-Lifecycle.md#every-session-on-the-lifecycle-feed-fes-m0)
-(FES-AREQ9, FES-AREQ10).
+(FES-REQ9, FES-REQ10).
 
 _Amendment (FES-M2, proposed 2026-11-26, awaiting the operator's approval):_
 the request that creates a session names its origin: `originFrontEnd`
@@ -5641,11 +5670,11 @@ them identically:
 
 - `PUT /api/v1/sessions/{id}/direct`
 
-  Register, or update, a live session that runs on the calling machine and reports to that machine's local daemon (a direct launch such as `ah claude`, [Auto-Daemonization.md § AHR streaming upstream](../Auto-Daemonization.md#ahr-streaming-upstream), AD-AREQ1). The local daemon calls it over its connection to this server, with the catalog entry's credential, before the session's first `recording/append`, and again whenever the session's status, what it learns of the agent (a model selected after launch, a version detected late), or the session's upgrade state changes. Served by a single-user server; a multi-tenant server answers `404`.
+  Register, or update, a live session that runs on the calling machine and reports to that machine's local daemon (a direct launch such as `ah claude`, [Auto-Daemonization.md § AHR streaming upstream](../Auto-Daemonization.md#ahr-streaming-upstream), AD-REQ1). The local daemon calls it over its connection to this server, with the catalog entry's credential, before the session's first `recording/append`, and again whenever the session's status, what it learns of the agent (a model selected after launch, a version detected late), or the session's upgrade state changes. Served by a single-user server; a multi-tenant server answers `404`.
 
   Required request header `X-AH-Device-Id`: the calling machine's device id (the one `ah` keeps for this machine, as for account-limit batches). It is the session's **origin**: the first registration of `{id}` records it, and every later registration and every `recording/append` and `recording/finalize` of the session must name the same one. The device id is a label the caller declares, not a credential: on a single-user server the credential already carries the user's whole authority, and the origin keeps the sessions of the user's machines apart (one machine's daemon does not overwrite or answer for another's); it does not authenticate the machine.
 
-  The first registration also records the session's **launcher on record**: the user it is authenticated as (none for a credential without a user, such as a single-user server's owner key). A direct session has no task, so this is whose remote-proxy usage records the session takes and serves (`POST /api/v1/llm-proxy/usage`, LRC-AREQ1); the registering machine's device token is issued by the same user. A re-registration never changes it.
+  The first registration also records the session's **launcher on record**: the user it is authenticated as (none for a credential without a user, such as a single-user server's owner key). A direct session has no task, so this is whose remote-proxy usage records the session takes and serves (`POST /api/v1/llm-proxy/usage`, LRC-REQ1); the registering machine's device token is issued by the same user. A re-registration never changes it.
 
   Request — only what the server needs to list the session; no working directory, prompt, repository or environment:
 
@@ -5670,21 +5699,21 @@ them identically:
 
   This is everything the server may learn of the session besides its events: the agent with its version and model, the authentication mode of its credentials, the name of the machine it runs on, the operator's description, the daemon that sends it, the status and the times. `agent` is optional (1–64 ASCII letters, digits, `-`, `_`, `.`). `agentVersion` and `model` are optional, each 1–128 printable ASCII characters, and are sent only when the machine knows them. The model is the launch's (a model chosen after `--`, else `ah`'s `--model`) until the session's `model_selected` event reports the agent's own, which replaces it ([Auto-Daemonization.md](../Auto-Daemonization.md) § AHR streaming upstream, step 0). A launch-time stand-in (`latest`, `default`, `unknown`) is not a value and is omitted, and the server stores an omitted one as not reported (an empty string in `Session.agent`), never as a guess. `host` is optional: the machine's device name (its host name, or `AH_DEVICE_NAME` when set), 1–253 ASCII letters, digits, `-`, `_`, `.`. `description` is optional: the launch's `--description` ([CLI/session.md](../CLI/session.md#ah-session-new)), one line of at most 200 characters with no control characters; a launch without one sends none, and nothing derives one from the working directory. A machine whose host name or description would not pass these rules omits the field instead of having its registration refused. `status` is a session status; `endedAt` is set once the status is terminal. Every registration carries the whole identity, and a re-registration replaces the stored one.
 
-  `name` is optional: the session's name on its machine ([Session-Handles.md](../Session-Handles.md) SH-AREQ1), the launch's `--name` or the name its daemon generated, a slug of SH-AREQ2 (1–64 characters, `[a-z0-9]` then `[a-z0-9._-]`, at most one inner `@`). A refused name is named by its rule, never echoed; a daemon whose name would be refused omits it. `replace` is optional (default `false`, omitted when false): the launch passed `--replace`. The server claims the name in the host scope the registration names (`host`; this server's own device name when it names none or names one it drops as invalid), and never refuses a registration over a name (SH-AREQ5): with `replace` the handle moves to the registered session (the one that held it keeps it, superseded); without it, a name a live session of that host holds is not taken over and the session is given a generated name (`<adjective>-<noun>-<nn>`). A session without a `name` is given a generated one too. Only the first registration claims a handle: a re-registration never changes it. A child session (`<parent>.<suffix>` whose parent is a session of this server) gets no handle of its own; a dotted id whose head names no session is a session of its own and claims one. A registration claimed in this server's own host scope (one with no `host`) never takes a name over: its `replace` is ignored, so another machine's session cannot move the handle of one of this server's own sessions, and a held name gets it a generated one.
+  `name` is optional: the session's name on its machine ([Session-Handles.md](../Session-Handles.md) SH-REQ1), the launch's `--name` or the name its daemon generated, a slug of SH-REQ2 (1–64 characters, `[a-z0-9]` then `[a-z0-9._-]`, at most one inner `@`). A refused name is named by its rule, never echoed; a daemon whose name would be refused omits it. `replace` is optional (default `false`, omitted when false): the launch passed `--replace`. The server claims the name in the host scope the registration names (`host`; this server's own device name when it names none or names one it drops as invalid), and never refuses a registration over a name (SH-REQ5): with `replace` the handle moves to the registered session (the one that held it keeps it, superseded); without it, a name a live session of that host holds is not taken over and the session is given a generated name (`<adjective>-<noun>-<nn>`). A session without a `name` is given a generated one too. Only the first registration claims a handle: a re-registration never changes it. A child session (`<parent>.<suffix>` whose parent is a session of this server) gets no handle of its own; a dotted id whose head names no session is a session of its own and claims one. A registration claimed in this server's own host scope (one with no `host`) never takes a name over: its `replace` is ignored, so another machine's session cannot move the handle of one of this server's own sessions, and a held name gets it a generated one.
 
   `daemonVersion`, `daemonCommit` and `daemonInstance` name the daemon that sends the registration, so the server shows which build records each session (operator decision of 2026-11-04, [Fleet-Observability.md D6](../Fleet-Observability.md#d6-the-daemons-version-in-a-registration)). All three are optional. A daemon from before that decision sends none of them. `daemonVersion` is what `ah --version` prints for the daemon's binary (a development build's includes its branch), 1–128 ASCII letters, digits, `.`, `+`, `-`, `_`, with any other character sent as `-`. `daemonCommit` is the commit the binary was built from, 7–64 lowercase hexadecimal characters, and is sent only when the build embeds one. `daemonInstance` is `primary` for the daemon that holds the machine's reverse stream, `isolated` for another daemon without a worktree suffix (an `AH_HOME`, an `AH_SOCKET_DIR` or a custom `--acp-uds`), or the `<dirname>-<hash>` suffix of a daemon a dev shell started for an agent-harbor checkout: 1–128 ASCII letters, digits, `-`, `_`, `.`, with any other character of the directory name sent as `_`, and never the checkout's path. A daemon whose values would not pass these rules omits the field. Unlike the agent's version and model, a re-registration that omits one does not keep the stored value: it reports the daemon now sending, which may be a different build.
 
-  `authMode` is optional: the authentication mode of the credentials account the launch picked, `subscription` or `api_key` (operator decision of 2026-11-10, [Auto-Daemonization.md](../Auto-Daemonization.md) AD-AREQ6). The server keys a session's cache-warmth surface on it ([Inbox-Prioritization.md](../Inbox-Prioritization.md) § Surface identification). A launch that picked no account omits it, and the server never infers a mode, so the session's warmth stays `unknown`. The registration carries no plan or plan state, and names no account: any account may serve the session, as the repository and resource access rules allow (operator decision of 2026-11-10). The server reads the plan and plan state from its account-limits ledger, for the account that served the session's latest recorded request; until a request is recorded the estimate uses the registered mode alone. Any other value is refused with `400`, naming the field. Like the agent's model, a re-registration that omits it keeps the stored value.
+  `authMode` is optional: the authentication mode of the credentials account the launch picked, `subscription` or `api_key` (operator decision of 2026-11-10, [Auto-Daemonization.md](../Auto-Daemonization.md) AD-REQ6). The server keys a session's cache-warmth surface on it ([Inbox-Prioritization.md](../Inbox-Prioritization.md) § Surface identification). A launch that picked no account omits it, and the server never infers a mode, so the session's warmth stays `unknown`. The registration carries no plan or plan state, and names no account: any account may serve the session, as the repository and resource access rules allow (operator decision of 2026-11-10). The server reads the plan and plan state from its account-limits ledger, for the account that served the session's latest recorded request; until a request is recorded the estimate uses the registered mode alone. Any other value is refused with `400`, naming the field. Like the agent's model, a re-registration that omits it keeps the stored value.
 
   `runnerBehind` and `agentUpgradePending` are the session's upgrade state as its daemon judges it ([Live-Upgrades.md § Display](../Live-Upgrades.md#display)): its runner is on an older Agent Harbor build than the one installed on its machine, and a new launch of its agent would run another executable. Both are optional booleans, sent only when true, and a daemon sends them only for a `running` session. A re-registration replaces them like the rest of the registration, so one that omits them clears them. The server shows them as the `Session`'s `runner_behind` and `agent_upgrade_pending` while the session is `running`, as reported rather than judged: it sees neither the origin's installed version nor its runners. A daemon from before them sends neither, and its sessions read unmarked.
 
-  `manager` is optional: the session's Manager timing settings, the block a task carries on `POST /api/v1/tasks` and an interactive session on `POST /api/v1/sessions` (`{"autoAnswerTiming": "earliest"}`), as its launch recorded it ([CLI/direct-launchers.md](../CLI/direct-launchers.md)). The server stores it with the session. It grants and withholds nothing: what a Manager may decide for the session is the mandate this server reads for the session's workspace ([Manager-Agent.md](../Manager-Agent.md#the-mandate-and-the-consent-rule) FM-AREQ8; _Approved 2026-12-27 by ZK (Manager mandate)._). An `autoAnswer` in the block, sent by a daemon from before the decision, is accepted and its Manager categories are ignored (approval: pending). A re-registration replaces the block like the rest of the registration.
+  `manager` is optional: the session's Manager timing settings, the block a task carries on `POST /api/v1/tasks` and an interactive session on `POST /api/v1/sessions` (`{"autoAnswerTiming": "earliest"}`), as its launch recorded it ([CLI/direct-launchers.md](../CLI/direct-launchers.md)). The server stores it with the session. It grants and withholds nothing: what a Manager may decide for the session is the mandate this server reads for the session's workspace ([Manager-Agent.md](../Manager-Agent.md#the-mandate-and-the-consent-rule) FM-REQ8; _Approved 2026-12-27 by ZK (Manager mandate)._). An `autoAnswer` in the block, sent by a daemon from before the decision, is accepted and its Manager categories are ignored (approval: pending). A re-registration replaces the block like the rest of the registration.
 
   The server's `SessionView` of a direct session (`GET /api/v1/sessions/{id}`) carries an `origin` object with the same three fields, each absent when the daemon did not report it, and `{}` when it reported none. A session that is not a direct one has no `origin`, and neither has a direct session the server recorded before it kept the daemon, until its daemon registers it again.
 
   The server's `Session` of a direct session names its origin's host in `workspace.host` and carries the operator's `description` as the label that identifies it in place of the withheld working directory. What is withheld is listed in the session's `withheld` array (`workspace`, `prompt`, `vcs`) and is never filled in with a placeholder: `workspace.mountPath` and `task.prompt` are empty strings, `vcs` is all `null`, and `workspace.snapshotProvider` is empty until the session's own `session_metadata` event names the kind of workspace. Clients show a withheld field as withheld (`ah session show` prints `Workspace: not disclosed by its host (runs on <host>)`).
 
-  Response `201 Created` for a new registration, `200 OK` for an update, both `{ "sessionId": "…", "origin": "…", "handle": { "scope", "qualifier", "name", "display" } }`: `handle` is the one the server gave the session (SH-AREQ5), and is absent from a server that claims no handles. The daemon adopts its `name` as the session's name on its machine (SH-AREQ3) when all of these hold: the registration sent a `name`; the answered `name` differs from it; the answered `qualifier` folds (lowercase, the device-name rule of SH-AREQ1) to the same qualifier as the registration's `host`, so a handle given in another scope, such as this server's own for a registration with no `host`, is never adopted; and the session has not changed its name before, that is, its handle history on the daemon's machine has no binding released as `renamed`. The last rule makes the adoption happen at most once per session: a daemon registering one session with several servers that answer different names follows the first and keeps that name. When the answered name is held by another live session on the daemon's machine, or the rename fails, the daemon logs a warning and keeps its name; the registration and the upload go on. The next registration carries the adopted name, which the server keeps (it gives a session its handle once). Response `409 Conflict` (`{"code": "session_conflict"}`) when `{id}` is a session this server holds that was not registered by this origin — a session it placed itself, an imported one, or one another machine registered — and nothing changes. A registration the server fails to write for any other reason is `500`, never `409`. `400` for a missing device id or a malformed body. Response `410 Gone` (`{"code": "session_deleted"}`) when `{id}` is a session deleted on this server (`DELETE /api/v1/sessions/{id}`): nothing is created, and the same `410` answers the session's `recording/append` and `recording/finalize`. The daemon reads it as "stop": it never registers or uploads that session to this server again, and deletes its own copy of the session (operator decision, 2026-11-12, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 6; before it the daemon kept its copy). A daemon whose upload of the session already ended learns of the deletion from the `sessionDeleted` request of its reverse stream instead (`GET /api/v1/daemon-channel` below). A `404` is different: the server lost the session, and the daemon registers it again.
+  Response `201 Created` for a new registration, `200 OK` for an update, both `{ "sessionId": "…", "origin": "…", "handle": { "scope", "qualifier", "name", "display" } }`: `handle` is the one the server gave the session (SH-REQ5), and is absent from a server that claims no handles. The daemon adopts its `name` as the session's name on its machine (SH-REQ3) when all of these hold: the registration sent a `name`; the answered `name` differs from it; the answered `qualifier` folds (lowercase, the device-name rule of SH-REQ1) to the same qualifier as the registration's `host`, so a handle given in another scope, such as this server's own for a registration with no `host`, is never adopted; and the session has not changed its name before, that is, its handle history on the daemon's machine has no binding released as `renamed`. The last rule makes the adoption happen at most once per session: a daemon registering one session with several servers that answer different names follows the first and keeps that name. When the answered name is held by another live session on the daemon's machine, or the rename fails, the daemon logs a warning and keeps its name; the registration and the upload go on. The next registration carries the adopted name, which the server keeps (it gives a session its handle once). Response `409 Conflict` (`{"code": "session_conflict"}`) when `{id}` is a session this server holds that was not registered by this origin — a session it placed itself, an imported one, or one another machine registered — and nothing changes. A registration the server fails to write for any other reason is `500`, never `409`. `400` for a missing device id or a malformed body. Response `410 Gone` (`{"code": "session_deleted"}`) when `{id}` is a session deleted on this server (`DELETE /api/v1/sessions/{id}`): nothing is created, and the same `410` answers the session's `recording/append` and `recording/finalize`. The daemon reads it as "stop": it never registers or uploads that session to this server again, and deletes its own copy of the session (operator decision, 2026-11-12, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 6; before it the daemon kept its copy). A daemon whose upload of the session already ended learns of the deletion from the `sessionDeleted` request of its reverse stream instead (`GET /api/v1/daemon-channel` below). A `404` is different: the server lost the session, and the daemon registers it again.
 
   The session's status is its origin's: the server records what a registration names and writes no event of its own into the session's recording (a server-written record would take the sequence number of the origin's next one), not on a status change and not when it restarts with the session still running.
 
@@ -5712,7 +5741,7 @@ them identically:
   - _Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, stop-manager)._ `stopManager`: `{"id", "kind": "stopManager", "sessionId", "itemId"}`. The user stops the Manager on an item of a direct session at its origin, answered as `POST /api/v1/inbox/items/{itemId}/stop-manager` would answer it on that machine for a local caller that presents no credential (§ Stop the Manager's activity on an item), within 4 s as a claim. The same session rule as for `prompt` applies.
   - ☐ `fileAction`: `{"id", "kind": "fileAction", "sessionId", "idempotencyKey", "request": <the body of POST /api/v1/sessions/{id}/file-actions>}` — a UI action on the session's workspace, applied by the origin as that route specifies ([UI-Actions-On-Session-Files.md](../UI-Actions-On-Session-Files.md)), answered `{"status", "body"}` with the route's answer. Only for a session the origin uploads to this server, as for `prompt`.
   - `sessionDeleted`: `{"id", "kind": "sessionDeleted", "sessionId"}` — this server deleted the session (`DELETE /api/v1/sessions/{id}`), and the origin deletes its own copy (operator decision, 2026-11-12, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 6). The server sends one for every session of this origin it deleted and the origin has not acknowledged: at the deletion when the origin's stream is live, and again on every new stream of the origin until it is acknowledged. The origin deletes its copy as a local `DELETE` would (no `session.finished` is published again) and acknowledges with `{"status": 204}` once it holds no copy, its copy having been deleted or never held; the server then forgets the request. The origin deletes only a session it uploads to this server (it holds an upload record for it under the catalog entry that holds the stream): a server can delete only what it was given, so a request naming any other session is acknowledged `204` with nothing deleted, as one the origin holds no copy of on this server's behalf (amended 2026-11-14 when building it; otherwise any server in an origin's catalog could delete that machine's sessions, including ones uploaded only elsewhere). Any other answer, or none, is not an acknowledgement, so a daemon that predates this kind (and answers it as unknown, or not at all) keeps being sent it on its later streams. The server keeps the unacknowledged deletions across its own restarts.
-  - ☐ Proposed (ANC-AREQ3, 2026-12-01): `standingDigest`: `{"id", "kind": "standingDigest", "sessionId", "digest": {"label", "tokenName", "unacknowledged", "notificationId"}}` — the condition of a responsibility's one standing entry in the queue of the session holding it, "`unacknowledged` unacknowledged digests for `label`" ([Agent-Notification-Channel.md](../Agent-Notification-Channel.md) ANC-AREQ3). The server sends it whenever a digest addressed to the responsibility is published or acknowledged, and for every bound responsibility on each new stream of the origin, so a line lost while the origin was away is restated. The origin writes the entry for a session it uploads to this server only (the rule of `prompt`; any other is answered `404` `{"code": "session_not_found"}`), composing its text from the checked fields: it appends the entry, replaces it when the count changed, leaves it when it says the same, and retracts it at `0`. It answers `{"status": 200, "body": {"outcome", "eventId"}}`, `422` for a field that fails its check. Nothing is reported to the server as delivered: the digests stay `pending` there.
+  - ☐ Proposed (ANC-REQ3, 2026-12-01): `standingDigest`: `{"id", "kind": "standingDigest", "sessionId", "digest": {"label", "tokenName", "unacknowledged", "notificationId"}}` — the condition of a responsibility's one standing entry in the queue of the session holding it, "`unacknowledged` unacknowledged digests for `label`" ([Agent-Notification-Channel.md](../Agent-Notification-Channel.md) ANC-REQ3). The server sends it whenever a digest addressed to the responsibility is published or acknowledged, and for every bound responsibility on each new stream of the origin, so a line lost while the origin was away is restated. The origin writes the entry for a session it uploads to this server only (the rule of `prompt`; any other is answered `404` `{"code": "session_not_found"}`), composing its text from the checked fields: it appends the entry, replaces it when the count changed, leaves it when it says the same, and retracts it at `0`. It answers `{"status": 200, "body": {"outcome", "eventId"}}`, `422` for a field that fails its check. Nothing is reported to the server as delivered: the digests stay `pending` there.
 
   One stream per origin is live; a newer one replaces the older. The server sends a keep-alive comment at least every 15 s. Served by a single-user server. The daemon opens one such stream per server, and reopens a stream that ends soon after it opened only after a backoff (Auto-Daemonization.md § Daemon as local proxy, item 6).
 
@@ -5722,7 +5751,7 @@ them identically:
   - For `diff`, `logs`, `files`, `fileMetadata`, `fileContent`, `fileDiff` and `prompt` (and `managerDecision`, `claimItem` and `releaseClaim`, _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._; `gateDecision`, _Approved 2026-12-05 by ZK (sudo and egress approval transport)._; ☐ proposed, M9h, `viewerIntent`): `application/json` `{"status": <http status>, "body": <the response, or the error body>}`, at most 16 MiB. A file may be binary and the answer is JSON, so a successful `fileContent` body is `{"path", "snapshotId", "contentType", "bytesB64"}`: the file's bytes in standard, padded base64, with the content type, snapshot and path the origin served them with. A file larger than 11 MiB (whose encoded answer would not fit) is answered `413` with `{"code": "file_too_large_for_relay"}`.
   - For `attach`: `application/vnd.ah.attach-stream`, streamed for as long as the attachment lasts. It starts with one length-prefixed (`u32` little-endian) JSON `AttachOk` or `AttachErr` (the enrollment channel's answers, with their codes), followed, after `AttachOk`, by the session's follower-protocol frames (backlog first, then live output). The server relays it to `WS /api/v1/sessions/{id}/terminal` exactly as it relays an executor's attach stream. Read-only is enforced by the daemon as well: it drops input for a `ro` attachment.
 
-  `GET /sessions/{id}/logs` of a direct session is answered by its origin over this stream, and so are `GET /sessions/{id}/files`, `…/files/{path}`, `…/files/content/{path}` and `…/diff/{path}`: the server relays the origin's status and body, its errors included (an origin's `503 inspection_in_progress` keeps its `Retry-After`, taken from the body's `retryAfterSeconds`), and never answers them from its own inspection store, which holds no launch baseline for a workspace on another machine. It decodes `fileContent` bytes and serves them raw, applying any share-token redaction and answering `Range` requests itself. While no reverse stream of the session's origin is live, the terminal WebSocket and `GET /sessions/{id}/diff` of a direct session answer `503` with `{"code": "origin_unreachable"}` (`origin_no_answer` when the origin does not answer in 5 s for the panel reads, which are the diff, participants, file list, file metadata, per-file diff and snapshot list, and in 30 s for logs and file content; PLB-AREQ7 in `WebUI-Task-Page-Load-Budget.md`), and so do `GET /sessions/{id}/logs` (what was uploaded holds no terminal output, so answering from it would print an interactive session as silent) and the file endpoints above; `ah session list` and `show` keep answering from what the daemon uploaded.
+  `GET /sessions/{id}/logs` of a direct session is answered by its origin over this stream, and so are `GET /sessions/{id}/files`, `…/files/{path}`, `…/files/content/{path}` and `…/diff/{path}`: the server relays the origin's status and body, its errors included (an origin's `503 inspection_in_progress` keeps its `Retry-After`, taken from the body's `retryAfterSeconds`), and never answers them from its own inspection store, which holds no launch baseline for a workspace on another machine. It decodes `fileContent` bytes and serves them raw, applying any share-token redaction and answering `Range` requests itself. While no reverse stream of the session's origin is live, the terminal WebSocket and `GET /sessions/{id}/diff` of a direct session answer `503` with `{"code": "origin_unreachable"}` (`origin_no_answer` when the origin does not answer in 5 s for the panel reads, which are the diff, participants, file list, file metadata, per-file diff and snapshot list, and in 30 s for logs and file content; PLB-REQ7 in `WebUI-Task-Page-Load-Budget.md`), and so do `GET /sessions/{id}/logs` (what was uploaded holds no terminal output, so answering from it would print an interactive session as silent) and the file endpoints above; `ah session list` and `show` keep answering from what the daemon uploaded.
 
   `GET /sessions/{id}/participants` and `GET /sessions/{id}/fs-snapshots` of a direct session are answered by its origin over this stream too (`participants`, `fsSnapshots`; the answer is `{"status", "body"}` as for `diff`), and answer `503 origin_unreachable` while it is not live: the server relays the attachments but does not know the ones made on the machine itself, and knows nothing of its snapshots.
 
@@ -6195,6 +6224,12 @@ A feedback request flows through four stages:
     `information`, `custom_form`. See [Agent-Feedback.md §Feedback types](../Agent-Feedback.md#feedback-types)
     for the per-type response shapes.
   - `question` _(required)_: Markdown text rendered above the controls.
+  - ☐ `tags` _(optional)_: free-form tags, normalized and bounded as in
+    [Agent-Feedback.md § Tags](../Agent-Feedback.md#tags) (trimmed, no control,
+    format or line/paragraph-separator characters, no `#` after whitespace, at
+    most 128 bytes each, case-insensitive duplicates dropped, at
+    most 32); a tag the rules refuse is `400` naming it. Absent means `[]`. Every
+    feedback request the API returns carries its `tags` (AFB-REQ8).
   - `attachments` _(optional)_: array of [`MediaAttachment`](../Agent-Feedback.md#attachment-data-model).
     Allowed for every type. Cumulative limit per request: 50 MiB across
     all attachments and content files combined. A mockup derived from the
@@ -6230,9 +6265,9 @@ A feedback request flows through four stages:
     Reads carry it as stored. A Manager's request is raised as the Manager's
     own session (`sessionId`); one that names another session is refused with
     `403`. A Manager token has every feedback route, as any session token has
-    ([Manager-Agent.md → A sub-agent's question](../Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55)).
+    ([Manager-Agent.md → A sub-agent's question](../Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-req55)).
     _Approved 2026-12-01 by ZK (whose request a reframed question is)._
-    _Approved 2026-12-02 by ZK (FM-AREQ55 simplified: Manager sends reframes,
+    _Approved 2026-12-02 by ZK (FM-REQ55 simplified: Manager sends reframes,
     full feedback routes)._
   - `origin` _(optional)_: the channel to deliver on. Normally omitted:
     the server copies the origin recorded on the task, so the request
@@ -6394,7 +6429,11 @@ headers described in [Agent-Feedback.md §CSP applied to served content](../Agen
   and filtering.
 
   Query parameters: `status` (`pending`, `answered`, `expired`, `withdrawn`),
-  `type` (any of the five types), `page`, `perPage` (default 20).
+  `type` (any of the five types), `page`, `perPage` (default 20). ☐ `tag`: only
+  the requests carrying that tag (compared ignoring case); `q`: only the requests
+  matching the inbox search grammar over their tags and their session id
+  ([Inbox-Prioritization.md § Searching the inbox](../Inbox-Prioritization.md#searching-the-inbox)).
+  Each item carries its `tags`.
 
   Response `200 OK`:
 
@@ -6418,6 +6457,48 @@ headers described in [Agent-Feedback.md §CSP applied to served content](../Agen
 
   Full request with `attachments`, `options`, and (once answered) the
   `response` object.
+
+- ☐ `PATCH /api/v1/tasks/{taskId}/feedback/{feedbackId}/tags`
+- ☐ `PATCH /api/v1/sessions/{sessionId}/feedback/{requestId}/tags`
+
+  Change a request's tags at any time, whatever its status (AFB-REQ8;
+  [Agent-Feedback.md § Tags](../Agent-Feedback.md#tags)). Body: any of `add`
+  (array), `remove` (array), `set` (array), `clear` (`true`), applied `clear` or
+  `set`, then `remove`, then `add`; `set` with `clear`, or a body with no
+  operation, is `400`, as is a tag the normalization refuses. The session form
+  finds the request among those the session raised (`404` otherwise), so a
+  client holding an inbox item's `session.id` and `requestId` needs no task id.
+
+  Response `200 OK`: `{ "id", "taskId", "sessionId"?, "tags" }`, the tags after
+  the change. The change wakes `GET /api/v1/inbox/events` (a `changed` frame,
+  reason `rank`) and is logged on the session as `feedback_tags_changed`. A
+  change that leaves the tags as they are is a true no-op: it answers `200`
+  with the stored tags, writes nothing, sends no frame and logs nothing.
+
+  Neither a restricted Manager token (FM23) nor `TaskOrchestrationSDK`'s
+  `AhSdkToken` may call either route (`403`): neither route is on the
+  Manager-token or `AhSdkToken` `PATCH` allowlist, pending an operator
+  decision on token scope ([Agent-Feedback.md § Tags](../Agent-Feedback.md#tags),
+  "Who changes them").
+
+  On a daemon, the session form forwards a change for a session of a connected
+  server (a fleet item of its merged inbox, which the daemon's fleet index
+  lists and the daemon does not hold) to that server's same route, as the
+  answer route forwards an answer
+  ([Inbox-Prioritization.md § A fleet's inbox through the local daemon](../Inbox-Prioritization.md#a-fleets-inbox-through-the-local-daemon)).
+  That server's answer is relayed, its `tags` cleaned as every connected
+  server's tags are (below), and its refusal (`400`, `404`) is relayed with
+  its status. The task form is not forwarded: a connected server's item with no
+  session is `404` there.
+
+  **Tags from other servers.** The tags a daemon shows of a connected server's
+  items, and those a hand-off relay's mirror carries (kept in step with the
+  remote request while both wait), are cleaned whatever that server allowed:
+  every character a tag may not hold (`Cc`, `Cf`, `Zl`, `Zp`) is removed, each
+  tag trimmed and cut to 128 bytes, an emptied tag, a tag with `#` right after
+  whitespace, or a case-duplicate tag dropped, and at most 32 kept. A local
+  `PATCH` on a hand-off mirror is refused (`409`). The CLI also prints any
+  such character of a tag as `\u{XXXX}`, never raw.
 
 - `POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/respond`
 
@@ -6633,8 +6714,8 @@ headers described in [Agent-Feedback.md §CSP applied to served content](../Agen
 
 ##### The held prompt
 
-_Approved 2026-12-06 by ZK (AQA-AREQ4 and the held prompt)._ Requirement:
-[AQA-AREQ4](../Agent-Question-Automation.md#aqa-areq4); where each agent stands:
+_Approved 2026-12-06 by ZK (AQA-REQ4 and the held prompt)._ Requirement:
+[AQA-REQ4](../Agent-Question-Automation.md#aqa-req4); where each agent stands:
 [Agent-Prompt-Parity.md](../Agent-Prompt-Parity.md).
 
 Every prompt a terminal agent shows (a question, a permission dialog, a safety prompt, a plan
@@ -6691,7 +6772,7 @@ The answer is [Answer a held question](#answer-a-held-question)'s `response`, wh
 `{ "optionIds": ["opt-4"], "text": "…" }` chooses an option that takes typed text;
 `{ "text": "…" }` answers a free-text question; `{ "confirm": true | false }` stays an alias for
 the allowing or refusing option. The route answers `accepted: true` only once the agent took the
-answer, and `accepted: false` with a reason otherwise (AQA-AREQ2).
+answer, and `accepted: false` with a reason otherwise (AQA-REQ2).
 
 <a id="answer-a-held-question"></a>
 
@@ -6701,11 +6782,11 @@ Registered (2026-11-24, branch `ux-gaps`;
 `crates/ah-rest-server/src/handlers/session_question_answer.rs`). ☐ Partial: `accepted: true`
 means the recorder took the `DeliverQuestionAnswer` frame; waiting for the
 recorder's `SessionResumed`, and the `answer_not_recognized` / `answer_not_confirmed` /
-`recorder_timeout` / `session_unreachable` reasons, are not built (AQA-AREQ1). Built reasons:
+`recorder_timeout` / `session_unreachable` reasons, are not built (AQA-REQ1). Built reasons:
 `question_not_held` (no open `agent_question` with that request, or the feedback route's
 `409`), `no_recorder`, and `needs_a_human_choice` (a `confirm` answer to a permission gate that
 offers no option the confirmation may choose).
-Requirements: [Agent-Question-Automation.md AQA-AREQ1 – AQA-AREQ3](../Agent-Question-Automation.md#aqa-areq1).
+Requirements: [Agent-Question-Automation.md AQA-REQ1 – AQA-REQ3](../Agent-Question-Automation.md#aqa-req1).
 
 - `POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond`
 
@@ -6758,7 +6839,7 @@ Requirements: [Agent-Question-Automation.md AQA-AREQ1 – AQA-AREQ3](../Agent-Qu
 
   `reason` is one of `question_not_held`, `needs_a_human_choice`, `session_closed`, `no_recorder`,
   `answer_not_recognized`, `answer_not_confirmed`, `recorder_timeout`,
-  `session_unreachable` (meanings: AQA-AREQ2). The task-scoped route's `409` maps to
+  `session_unreachable` (meanings: AQA-REQ2). The task-scoped route's `409` maps to
   `question_not_held`, its `400` for a rejected answer to `answer_not_recognized`, its transport
   failures to `session_unreachable`. A client must treat `accepted: false` as a failure and show
   `message`. An exact replay of an accepted answer is `accepted: true` and delivers nothing again.
@@ -6813,7 +6894,7 @@ and the gate never reached anyone. From now on:
   An answer that names no option leaves the gate held.
 
 _Proposed amendment 2026-12-04 (Note 939, a provisional manager decision under
-ACI-AREQ4): the held gates reach every ACP launch the server makes._ A
+ACI-REQ4): the held gates reach every ACP launch the server makes._ A
 session the server launches is driven by the launcher itself
 (`ah agent start`, which forwards to the task manager), not by
 `ah tui acp-client`, and that launcher opened no turn-control link, so its
@@ -6851,7 +6932,7 @@ now on:
 
 ☐ Specified (2026-11-25), not built. Requirements, routing and the holder's
 algorithm: [UI-Actions-On-Session-Files.md](../UI-Actions-On-Session-Files.md)
-(UIA-AREQ1 – UIA-AREQ12).
+(UIA-REQ1 – UIA-REQ12).
 
 - `POST /api/v1/sessions/{sessionId}/file-actions`
 
@@ -7404,7 +7485,7 @@ are updated.
     cost and spending-rate chips of the task details page and the compact cost
     chip of a task card or list row show the real figure when it is `true` and
     the API-equivalent one when it is `false`
-    ([WPAR-AREQ1](../WebUI-PRD.md#wpar-areq1)).
+    ([WPAR-REQ1](../WebUI-PRD.md#wpar-req1)).
   - `manager_default_auto_answer` is not read: a request that names no session is decided
     under the mandate of its task's workspace
     ([Manager-Agent.md → The mandate and the consent rule](../Manager-Agent.md#the-mandate-and-the-consent-rule);
@@ -7413,12 +7494,12 @@ are updated.
     the user's copy of their personal `[ui.activity]` configuration table
     (the saved GUI style, the style rules, each style's overrides and the
     Executive trigger and budget), with the schema of
-    [Executive-Turn-Summary.md → ETS-AREQ15, ETS-AREQ16](../Executive-Turn-Summary.md#ets-areq15-the-gui-style-settings-are-personal-configuration).
+    [Executive-Turn-Summary.md → ETS-REQ15, ETS-REQ16](../Executive-Turn-Summary.md#ets-req15-the-gui-style-settings-are-personal-configuration).
     A local server reads and writes that table in the user's configuration
     file instead. The server reads it to decide whether a parked turn gets
     an executive summary. A `PUT` whose `ui_activity` fails the schema is
     `400` with the offending keys named. `GET /api/v1/user/reader-hints` ☐
-    returns the reader hints of ETS-AREQ6 that do not depend on a view
+    returns the reader hints of ETS-REQ6 that do not depend on a view
     (`presence`, `quiet_hours`, `busyness` with its figures, `local_time`).
 
 - `PUT /api/v1/user/preferences` - Update user preferences (merge).
@@ -7830,7 +7911,7 @@ Shared Design Principle 14, _Single Contract Ownership, Pragmatic Spec–Impleme
 the transport is the long-running-operation shape described below; the
 stateless fallback is the honest interim state for a server with no Manager)
 ([Long-Horizon-Task-Execution.md → Axis A](../Long-Horizon-Task-Execution.md#axis-a--the-rigiddynamic-spectrum-the-outer-loop);
-[Manager-Agent.md](../Manager-Agent.md) FM-AREQ25).
+[Manager-Agent.md](../Manager-Agent.md) FM-REQ25).
 
 - `POST /api/v1/manager/loop-decisions`
 - `GET /api/v1/manager/loop-decisions/{id}[?wait=<seconds, 0..30>]`
@@ -7838,7 +7919,7 @@ stateless fallback is the honest interim state for a server with no Manager)
 The loop sends the decision point and the prompt it rendered from the
 situation's template. The server processes it as an event: an event fork of
 its Manager, seeded from the journal and chosen as
-[Manager-Agent.md → Event forks and their lifetime](../Manager-Agent.md#event-forks-and-their-lifetime-fm-areq25)
+[Manager-Agent.md → Event forks and their lifetime](../Manager-Agent.md#event-forks-and-their-lifetime-fm-req25)
 says, with the journal duty after the prompt. The fork runs for
 minutes, so the `POST` does not wait for it: it answers `202 Accepted` with
 the decision's id at once, and the loop reads the outcome with the `GET`
@@ -8207,23 +8288,23 @@ _Approved 2026-11-27 by ZK (the phone proposal, rough notes)._
 - `POST /api/v1/manager/urgent-calls` — the Manager places an urgent call with its reason, urgency and brief, and optionally the talker's `summary`, the `identifiers` and the `origin`, as for a call request; refused over budget.
 - `POST /api/v1/manager/urgent-calls/{callId}/respond` — `answer`, `decline`, `later` or `text_me`, naming the surface; the first response wins, as for a call request.
 - ☐ On a hub with users a member has at most 4 answered calls open at a time in an organization, over all their devices and teams. An organization has at most 32, and on a single-user hub only that limit holds, since its one user may be a whole household. With no room left, answering another ring is `429` with the reason, and the ring goes on: it can be declined, answered once a call has ended, or answered by somebody who has room. A call is open until its conversation ends, so one whose verdict is still being written or confirmed does not count. The inbox voice mode's call counts, but starting the mode is never refused for these limits. Credentials that name no user count as one member. _Approved 2026-12-27 by the principles council (q-20261226T013713-13c590)._
-- The response routes of call requests and urgent calls accept the user's session cookie from a service worker's same-origin `fetch`, so a notification's Decline, Later and Text me instead need no window. An answer needs the page, which opens the microphone ([WebUI-PRD.md → WCALL-AREQ3](../WebUI-PRD.md#wcall-areq3-the-microphone-is-asked-on-answer-notifications-from-the-settings-statusproposed)).
+- The response routes of call requests and urgent calls accept the user's session cookie from a service worker's same-origin `fetch`, so a notification's Decline, Later and Text me instead need no window. An answer needs the page, which opens the microphone ([WebUI-PRD.md → WCALL-REQ3](../WebUI-PRD.md#wcall-req3-the-microphone-is-asked-on-answer-notifications-from-the-settings-statusproposed)).
 - `GET /api/v1/voice/rings` — the user's call requests and urgent calls that are ringing now, each with its kind, title, situation, reason and Why now (urgent), first question, `ringEndsAt`, whether the call engine is ready (`engineReady`) and whether the call's opening is prepared (`openingReady`: its words and audio are made, and play the instant the call is answered; false while it is made, when it failed, and for a talker that opens live) ([WebUI-PRD.md → Incoming Calls](../WebUI-PRD.md#incoming-calls)).
 - `GET /api/v1/voice/rings/events` — Server-Sent Events: `ring_started` (the ring, as listed above), `ring_updated` (the engine's preparing/ready state, and the opening's) and `ring_ended` (`outcome`: `answered`, `declined`, `later`, `text_me` or `unanswered`, and the surface that gave it), and ✓ `display` (`callId`, `title`, `surface`: a call to show on that surface, see `POST /api/v1/voice/calls/{callId}/display`). On connect it first sends `ring_started` for every ring still ringing. A keep-alive comment every 15 s. `?surface=<id>` names the subscribing surface, declared before with `PUT /api/v1/voice/surfaces/{surfaceId}`, and refreshes when it was last seen. A ring ends on every subscriber within 1 s of its first response. The `display` event: _approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 5)._
 - `GET /api/v1/voice/calls/{callId}/events` — Server-Sent Events of an answered call: `state`, `transcript` (`role`, `turn`, `text`, and ☐ for a voice app with characters the speaking `character`, [Voice-Apps.md → Characters](../Voice-Apps.md#characters); _Approved 2026-12-12 by ZK (VA-I8 segment tags)_), `assistant` (a question asked, then `finding`, `nothing` or `failed`, with seconds; `reported` when a finding is handed to the talker), `timing` (each with `what`; `first_audio` is the hub's own measure, from the answer reaching the engine to the call's first audio reaching the surface, with `prepared`: whether the opening was prepared), `readback`, `decision` (with its `source`: the thinking assistant, or a yes to the talker's read-back), `open`, `item` and `item_done` (the inbox voice mode), `ended` (`reason`) and `verdict` (its number, state, text and, when the assistant named one, its `confidence`: `{ "level": "high" | "medium" | "low", "turns": [2, 4] }`, the turns it cites; a decision the user delegated is `delegated`). On connect it replays the call's events so far.
 - `GET /api/v1/voice/calls/{callId}/media` — WebSocket upgrade, for the surface that answered only: binary frames of PCM16 mono audio, 16 kHz from the surface and 24 kHz to it, 20 ms each; text frames only for diagnostics (`ping`, `player_stats`). Refused before the answer and for any other surface. Closing it ends the call (`client_closed`).
 - `POST /api/v1/voice/calls/{callId}/hangup` — the user hangs up (`user_requested`).
-- ☐ `POST /api/v1/voice/calls/{callId}/microphone` — `{ "muted": true | false }`: mute or unmute the microphone of the surface that carries the call's audio, from that surface or from a companion display. The hub keeps the state and sends it as a `microphone` event (`muted`) on the call's event stream, which replays it on connect. The audio surface applies it to its microphone, and every page shows it. The audio surface sends its own mute and unmute this way too, so all of them agree. Refused: `404` for an unknown call or one that is over, `422` for a body without a boolean `muted`. The response is `202`, since the hub cannot know that the audio surface applied it. _Approved 2026-12-17 by ZK (large-screen Mute and Hang up; large-screen call controls, [WebUI-PRD.md → WCALL-AREQ9](../WebUI-PRD.md#wcall-areq9-a-large-screen-mode-readable-across-the-room-statusproposed))._
+- ☐ `POST /api/v1/voice/calls/{callId}/microphone` — `{ "muted": true | false }`: mute or unmute the microphone of the surface that carries the call's audio, from that surface or from a companion display. The hub keeps the state and sends it as a `microphone` event (`muted`) on the call's event stream, which replays it on connect. The audio surface applies it to its microphone, and every page shows it. The audio surface sends its own mute and unmute this way too, so all of them agree. Refused: `404` for an unknown call or one that is over, `422` for a body without a boolean `muted`. The response is `202`, since the hub cannot know that the audio surface applied it. _Approved 2026-12-17 by ZK (large-screen Mute and Hang up; large-screen call controls, [WebUI-PRD.md → WCALL-REQ9](../WebUI-PRD.md#wcall-req9-a-large-screen-mode-readable-across-the-room-statusproposed))._
 - `GET /api/v1/voice/calls/{callId}/verdicts` — the call's verdicts (one, or one per item of an inbox voice mode call), each with its number `n` (the item's; 1 for a call's one verdict), its text and its state (`to_confirm`, `confirmed`, `discarded`, `delegated`, or `failed` when the call engine could not write it, with its `error`; a failed verdict has nothing to confirm). The call's `verdict` event carries the same, again on each change.
 - `POST /api/v1/voice/calls/{callId}/verdicts/{n}` — `{ "action": "confirm" | "discard", "text"?: "..." }`; `confirm` with `text` confirms the edited verdict. The Manager relays a confirmed verdict ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)): to the call's `origin`, as a Manager turn in an origin conversation, or to an origin session's owning manager; with no origin it stays in the call's record. A second confirm, or a second discard, is a no-op; deciding a verdict the other way, or answering a failed one, is `409`; an unknown call or number is `404`. Each change reaches the call engine (`verdict_answer`), which keeps it in the call's record.
 - ☐ The hub ends a call itself when its call engine does not. A call hung up before its audio connected is over at once. After any other hang-up the hub waits 10 seconds for the engine to end the call, and then ends it with the hang-up's reason. A call has ended once its `ended` event is sent, and so has the inbox voice mode of an inbox call: its member can start the mode again at once. The event stream stays open for verdicts until the engine has no more to say, and at most 5 minutes after `ended` or the last verdict. A call engine that takes no frame for 10 seconds counts as lost, and its call ends then. A verdict can still be confirmed or discarded after the stream has closed, as long as the hub keeps the call; the change then no longer reaches the call engine. _Approved 2026-12-27 by the principles council (q-20261226T013713-13c590)._
-- `POST /api/v1/voice/inbox-mode` — start the inbox voice mode, naming the surface; returns the call's `callId`. `DELETE /api/v1/voice/inbox-mode` ends it at once ([Voice-Channel.md → The Inbox Voice Mode](../Voice-Channel.md#the-inbox-voice-mode)). Starting the mode raises the Manager event `inbox_item_brief_needed` for the first item, and each item becoming current raises it for the next ([Manager-Agent.md → FM-AREQ25](../Manager-Agent.md#fm-areq25-events-are-processed-by-short-lived-event-forks-seeded-from-the-journal-how-long-a-fork-lives-is-a-knob---loop-smart)); the hub asks the Manager by that event, not by a REST call (_Approved 2026-12-17 by ZK (inbox voice brief event and toggle)._).
+- `POST /api/v1/voice/inbox-mode` — start the inbox voice mode, naming the surface; returns the call's `callId`. `DELETE /api/v1/voice/inbox-mode` ends it at once ([Voice-Channel.md → The Inbox Voice Mode](../Voice-Channel.md#the-inbox-voice-mode)). Starting the mode raises the Manager event `inbox_item_brief_needed` for the first item, and each item becoming current raises it for the next ([Manager-Agent.md → FM-REQ25](../Manager-Agent.md#fm-req25-events-are-processed-by-short-lived-event-forks-seeded-from-the-journal-how-long-a-fork-lives-is-a-knob---loop-smart)); the hub asks the Manager by that event, not by a REST call (_Approved 2026-12-17 by ZK (inbox voice brief event and toggle)._).
 - `GET /api/v1/manager/inbox-items/{itemId}/brief` — the brief the Manager wrote for an inbox item, as a context resource in the call brief's template, as `GET /api/v1/manager/call-requests/{requestId}/brief` is for a call request. It carries the `item_revision` it describes and when it was written. `404` while no brief is written (_Approved 2026-12-17 by ZK (inbox voice brief event and toggle)._).
 - ☐ The hub keeps an item's brief for a day at most, and at most 64 briefs of one member, the newest ones. After that the answer is `404` again, until a later call of the inbox voice mode comes to the item and asks the Manager for a new one. _Approved 2026-12-27 by the principles council (q-20261226T013713-13c590)._
 - `POST /api/v1/voice/inbox-mode/next`, `/back` and `/skip` — the inbox voice mode's commands ([Voice-Channel.md → Moving between items](../Voice-Channel.md#moving-between-items)), from any of the call's surfaces, naming it.
 - `POST /api/v1/voice/calls/{callId}/display` — `{ "surface": "<id>" }`: show the call on that surface as its companion display; the surface's page opens `/calls/{callId}?display=large` ([Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities)). ✓ The hub tells the surface with a `display` event on the user's ring stream (`callId`, `title`, `surface`). A page subscribed as that surface (`?surface=<id>`) opens the call; every other page ignores it, and a surface that is not subscribed when it is sent does not get it later. Refused: `404` for an unknown call or one that is over; `422` for a surface the hub does not know, one declared with `screen: "none"`, or the surface that carries the call's audio. The response is `202`, since the hub cannot know that the page opened. _Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 5)._
 - `PUT /api/v1/voice/surfaces/{surfaceId}` — declare or correct a surface (`label`, capabilities); a capability left out keeps the one declared before, and a body `id` other than the path's is `422`, as is a `kind`, `screen` or input outside the lists of [Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities). `GET /api/v1/voice/surfaces` lists the user's, the one seen last first, each with `lastSeenAt` and ✓ `online` (a page is subscribed to the ring stream as that surface now, [Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities); _Approved 2026-12-12 by ZK (online surfaces)_). A response to a ring declares its surface the same way.
-- ☐ `GET /api/v1/voice/surfaces/{surfaceId}/display` — for a page that polls instead of subscribing to the ring stream ([WebUI-PRD.md → WCALL-AREQ9](../WebUI-PRD.md#wcall-areq9-a-large-screen-mode-readable-across-the-room-statusproposed), the display-only page): the call shown on that surface now, `{ "callId", "title" }`, or `204` when there is none. The hub keeps the latest `POST /voice/calls/{callId}/display` for each surface until that call is over. A poll counts the surface online for 10 s after it ([Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities)). `404` for a surface the hub does not know. _Approved 2026-12-17 by ZK (old-TV display page)._
+- ☐ `GET /api/v1/voice/surfaces/{surfaceId}/display` — for a page that polls instead of subscribing to the ring stream ([WebUI-PRD.md → WCALL-REQ9](../WebUI-PRD.md#wcall-req9-a-large-screen-mode-readable-across-the-room-statusproposed), the display-only page): the call shown on that surface now, `{ "callId", "title" }`, or `204` when there is none. The hub keeps the latest `POST /voice/calls/{callId}/display` for each surface until that call is over. A poll counts the surface online for 10 s after it ([Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities)). `404` for a surface the hub does not know. _Approved 2026-12-17 by ZK (old-TV display page)._
 - ☐ `GET /api/v1/voice/calls/{callId}/events` with `Accept: application/json` — the same events as the stream, for a page that polls: `{ "events": [...], "next": <n> }`, every event so far, or with `?after=<n>` only those after the `next` an earlier poll returned. _Approved 2026-12-17 by ZK (old-TV display page)._
 - Voice endpoints ([Voice-Apps.md → Pairing and signed requests](../Voice-Apps.md#pairing-and-signed-requests)). _Approved 2026-12-12 by ZK (VA-I1 pairing and signed requests)._
   - A server not configured for a single user answers `404 { "error", "code": "voice_endpoints_not_served" }` on every one of these routes ([Voice-Apps.md → Pairing and signed requests](../Voice-Apps.md#pairing-and-signed-requests), "Which hubs"). _Proposed 2026-12-25, pending approval._
@@ -8293,21 +8374,21 @@ Response `200 OK`:
 }
 ```
 
-<a id="areq-ledger-and-manager-conversations"></a>
+<a id="requirement-ledger-and-manager-conversations"></a>
 
 Decided (operator, 2026-11-18; amended for the operator's decisions of 2026-11-19;
 shapes by ux-ledger). The REST surface of
-[Manager-Agent.md → The AREQ Ledger](../Manager-Agent.md#the-areq-ledger)
-(`FM-AREQ39`..`FM-AREQ44`, `FM-AREQ50`),
+[Manager-Agent.md → The Requirements Ledger](../Manager-Agent.md#the-requirements-ledger)
+(`FM-REQ39`..`FM-REQ44`, `FM-REQ50`),
 [Manager-Agent.md → Manager Conversations](../Manager-Agent.md#manager-conversations)
-(`FM-AREQ45`..`FM-AREQ49`) and the home tree's active branches
-([WebUI-PRD.md → WHOME-AREQ2](../WebUI-PRD.md#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-active-branches)).
+(`FM-REQ45`..`FM-REQ49`) and the home tree's active branches
+([WebUI-PRD.md → WHOME-REQ2](../WebUI-PRD.md#whome-req2-the-left-sidebar-is-a-tree-conversations-then-active-branches)).
 The `ah agent areq` and `ah agent conversation`
 commands ([CLI/manager.md](../CLI/manager.md)) print the same shapes with
 `--json`. Field names are camelCase, timestamps RFC 3339 UTC, errors
 Problem+JSON.
 
-##### AREQ Ledger
+##### requirement Ledger
 
 The ledger is computed (level-triggered) from the spec files of every workspace
 repository on its agentic mainline and the active branches (proposed cards
@@ -8323,15 +8404,15 @@ through this API. Clients poll (suggested 15 s) and compare `revision`.
 and the terminal `rejected`, `superseded`, `withdrawn`.
 "Undelivered" = every stage from `approved` up to but excluding `shipped`.
 
-###### The AREQ key
+###### The requirement key
 
 Every entry has a `key`, used in URLs (URL-encode it; it contains `:`):
 
-- an AREQ on its repository's agentic mainline: `<repo>:<ID>`, e.g.
-  `agent-harbor:FM-AREQ39`;
-- an AREQ only on an active branch: `<repo>:<ID>@<branch>`.
+- a requirement on its repository's agentic mainline: `<repo>:<ID>`, e.g.
+  `agent-harbor:FM-REQ39`;
+- a requirement only on an active branch: `<repo>:<ID>@<branch>`.
 
-Every AREQ, proposed or not, is a card in a spec file, so every entry has an id.
+Every requirement, proposed or not, is a card in a spec file, so every entry has an id.
 (Until 2026-11-19 a proposal without a spec file had a `proposal:<slug>` key; the
 server answers such a key with `404`.)
 
@@ -8339,22 +8420,22 @@ server answers such a key with `404`.)
 
 ```text
 {
-  "key": "agent-harbor:FM-AREQ39",
-  "id": "FM-AREQ39",
+  "key": "agent-harbor:FM-REQ39",
+  "id": "FM-REQ39",
   "namespace": "FM",
   "repo": "agent-harbor",
   "specPath": "specs/Manager-Agent.md",  // governing spec file
   "title": "Every operator requirement can be found and followed to delivery",
-  "text": "From the moment a Manager proposes an AREQ ...",  // card body, Markdown, no heading line
+  "text": "From the moment a Manager proposes a requirement ...",  // card body, Markdown, no heading line
   "stage": "approved",
   "stageSince": "2026-11-18T01:12:00Z",   // null when unknown
   "stuck": false,
-  "supersededBy": null,                  // "FM-AREQ50" when stage = superseded
+  "supersededBy": null,                  // "FM-REQ50" when stage = superseded
   "global": true,                        // shown in every session's changes sidebar
   "branches": ["agents"],                // the agentic mainline and active branches whose spec files hold the card
   "milestones": [
     { "file": "milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org",
-      "id": "FM15", "title": "The AREQ Ledger", "status": "planned" }
+      "id": "FM15", "title": "The Requirements Ledger", "status": "planned" }
   ],
   "sessions": ["ux-ledger"],             // computed from the milestones, plus `areq track` journal entries
   "activeBranch": "manager-ux",          // its milestones files' landing target, or the branch it was proposed on; null on the mainline
@@ -8386,7 +8467,7 @@ server answers such a key with `404`.)
 }
 ```
 
-The AREQ shows `stage: "approved"` as soon as the approval is recorded. The server
+The requirement shows `stage: "approved"` as soon as the approval is recorded. The server
 then prepares the spec edit at once: one commit that flips the card in place from
 `[status:proposed]` to `[status:approved] [origin:developer] [approved-by:<person>/<role>]`
 (with the edited text, if any), on a branch `areq/approve-<id>` on top of the branch
@@ -8404,7 +8485,7 @@ Query (all optional, combinable):
 - `stage=<stage>` repeatable, or comma-separated;
 - `repo=<repo>`; `conversation=<conversationId>`;
 - `undelivered=true` (approved..reviewed..landed_on_mainline, not shipped/terminal);
-- `approvedByPolicy=true` (agent-added AREQs awaiting post-hoc review, FM-AREQ50);
+- `approvedByPolicy=true` (agent-added requirements awaiting post-hoc review, FM-REQ50);
 - `branch=<branch>`;
 - `stuck=true`;
 - `global=true` (only what the sidebar shows from every session);
@@ -8433,7 +8514,7 @@ Query (all optional, combinable):
 
 Body: `{ "title"?: string, "text"?: string }` (at least one).
 `200 AreqEntry`. Allowed while `stage = proposed`; `409 Conflict` for any other
-stage (its `detail` names the stage), except that an agent-added AREQ
+stage (its `detail` names the stage), except that an agent-added requirement
 (`provenance: "agent"`) may be edited too. The edited text is a spec edit of the
 card and lands the way approval's does, through the landing queue or a pull
 request into the branch that holds it
@@ -8442,7 +8523,7 @@ request into the branch that holds it
 which the operator struck on 2026-11-19.
 
 ☐ UI actions (2026-11-25, [UI-Actions-On-Session-Files.md](../UI-Actions-On-Session-Files.md)
-UIA-AREQ12): approve, reject and reword take `expect: { stage, title, text }` (the
+UIA-REQ12): approve, reject and reword take `expect: { stage, title, text }` (the
 card as the operator read it) and an `Idempotency-Key`. When a live session's
 workspace holds the card, the edit is applied there by the session's executor
 (the answer adds `appliedIn: { sessionId, path, version }` and
@@ -8466,7 +8547,7 @@ completely (no number can be assigned safely; `detail` names what failed). The M
 authentication as implemented). Approve, reject and reword are the operator's: they
 need an organization `owner` or `operator`, and a request carrying an agent session's
 credential (`AhSessionToken` or `AhSdkToken`) is refused with `403` whatever role the
-deployment grants. The conversation routes and the AREQ and active-branch reads
+deployment grants. The conversation routes and the requirement and active-branch reads
 are allowlisted on the daemon's token-only session listener for a live session's
 capability token, so a sandboxed Manager can use them. A conversation turn's author,
 and whether a caller may start or post as the Manager, derive from that token (its
@@ -8483,7 +8564,7 @@ contract) is refused on all of them, on a single-user daemon too. On a
 multi-tenant hub the same routes admit the Manager's session token, acting for
 the session's own organization and team with no user and no organization role;
 the four ledger reads (`GET /areqs`, `/areqs/{key}`, `/active-branches`,
-`/initiatives`) are refused (`403`) to a session token there, because the AREQ
+`/initiatives`) are refused (`403`) to a session token there, because the requirement
 ledger is one hub-wide ledger that is not tenant-scoped until FM25. (Recorded
 2026-11-26, option 1 of the Manager-marker issue; approved 2026-11-26 by
 operator, relayed by fm-mgr.)
@@ -8515,7 +8596,7 @@ or the task's for a request that names no session (☐ not implemented), and `ah
 - the target session is in the caller's organization (`404` otherwise, as for any
   caller), and the mandate in force for it, as this server reads it for the
   session's workspace
-  ([Manager-Agent.md → FM-AREQ8](../Manager-Agent.md#fm-areq8-drafted-and-automatic-answers-on-a-timeline)),
+  ([Manager-Agent.md → FM-REQ8](../Manager-Agent.md#fm-req8-drafted-and-automatic-answers-on-a-timeline)),
   must cover the act, with the categories read as the Manager's own consent
   boundary reads them: answering a question needs `questions` (or `all`), deciding a
   permission needs `permissions` (or `all`), and prompting the session needs
@@ -8547,7 +8628,7 @@ router is refused until it is listed. The allowlist
   streams are allowed because they only read;
 - creation as the ordinary CLI does it: `POST /tasks` and `POST /sessions`;
 - the Manager's own conversation routes (`/manager/conversations` and its `{id}`,
-  `turns`, `settle` and `reopen`), and the four AREQ ledger reads, which a multi-tenant hub
+  `turns`, `settle` and `reopen`), and the four requirement ledger reads, which a multi-tenant hub
   still refuses (`403`) as for a session token until FM25;
 - the seven acts above that the consent rule guards (enforced by `enforce_manager_consent` after this
   gate);
@@ -8575,7 +8656,7 @@ delete, branch, switch-os, model, continuations, shares and participants,
 dispatch and proposal decisions, a Manager decision's delivery, endpoint-approval decisions, and every read
 that returns a secret or a credential (credentials, vault, LLM proxy tokens, enrollment
 and bootstrap tokens) or a session's content (files, diffs, logs, recording, LLM traffic,
-shares). `ah inbox answer` and `ah inbox approve` (FM-AREQ54, approved 2026-11-26) add no route: both use
+shares). `ah inbox answer` and `ah inbox approve` (FM-REQ54, approved 2026-11-26) add no route: both use
 `POST /sessions/{id}/feedback/{request}/respond`, which is on the allowlist with its consent check
 (`permissions` when the request is a held permission gate, else `questions`). For a request that names no
 session (☐ not implemented; _approved 2026-12-27 by the principles council (q-20261225T024409-627735)_), `ah inbox answer` uses `POST /tasks/{id}/feedback/{fid}/respond`, which is on the allowlist too and
@@ -8621,7 +8702,7 @@ Body (optional): `{ "reason"?: string }`. `200 AreqEntry` with
 ```text
 {
   "id": "conv_01JD2X...",
-  "title": "AREQ ledger in the TUI",
+  "title": "requirement ledger in the TUI",
   "origin": "operator" | "event" | "schedule" | "split" | "agent",
   "originReason": null,                 // free text from the Manager for event/schedule
   "agent": "manager",                   // the journal-mode agent whose conversation this is: "manager" or a voice app's id
@@ -8639,7 +8720,7 @@ Body (optional): `{ "reason"?: string }`. `200 AreqEntry` with
   "turnCount": 4,
   "lastTurn": { "seq": 4, "author": "manager", "preview": "First 200 chars...", "at": "..." },
   "waiting": { "proposedAreqs": 2, "feedbackRequests": 0 },  // badge; feedbackRequests is 0 until forks link to the inbox
-  "summary": null,                      // written on expiry (FM-AREQ48), Markdown
+  "summary": null,                      // written on expiry (FM-REQ48), Markdown
   "currentSessionId": "s_01JD...",      // the session that answered the latest Manager turn, which takes the next message within conversation-stickiness-secs; null before one
   "sessionId": "s_conv_01JD...",        // the conversation's own session id, whose event stream is the fused stream
   "main": false,                        // the Manager's main conversation (one per Manager; never settled or hidden; listed first)
@@ -8670,7 +8751,7 @@ Its Manager turns wait on the asker, so their ending makes none either.
 ```
 
 _Approved 2026-12-17 by ZK (manager ask and the Secretary)._ `author: "agent"` is the
-asker's turn in an `agent` conversation. It starts no distillation session (FM-AREQ28
+asker's turn in an `agent` conversation. It starts no distillation session (FM-REQ28
 reads the operator's turns only). _Approved 2026-12-18 by ZK (manager ask and the Secretary)._ `bundle`, a `DecisionBundle`
 ([Manager-Agent.md → The decision bundle](../Manager-Agent.md#the-decision-bundle)):
 
@@ -8719,7 +8800,7 @@ first message becomes a `manager` turn. `201` `Conversation` (=
 `splitFrom`, or `splitFrom` unknown.
 
 _Approved 2026-12-17 by ZK (manager ask and the Secretary)_ (`ah manager ask`,
-FM-AREQ57), except the points marked ☐ pending. The body also takes
+FM-REQ57), except the points marked ☐ pending. The body also takes
 `"agent"?: string`, `"mandate"?: "answer"|"enhance"` (default `answer`; the value `enhance`: _Approved 2026-12-18 by ZK (manager ask and the Secretary)._) and
 `"asker"?: string` (_approved 2026-12-18 by ZK (manager ask and the Secretary)_).
 
@@ -8788,7 +8869,7 @@ requests whose `sessionId` is one of the conversation's forks (every turn's
 `forkSessionId` and `currentSessionId`), oldest first, filtered by `status` like the
 task-scoped list. Each item keeps its own `taskId`, and an answer goes to the task-scoped
 `POST /api/v1/tasks/{taskId}/feedback/{fid}/respond`, whose `200 { accepted: false, … }`
-the WebUI shows as a failure (AQA-AREQ2/3). `waiting.feedbackRequests` counts the same set.
+the WebUI shows as a failure (AQA-REQ2/3). `waiting.feedbackRequests` counts the same set.
 `404` for an unknown conversation. A server without the route answers `404`/`405`/`501` on
 it; the WebUI then shows, where the strip would be, that the conversation's questions
 cannot be listed here and to answer from the inbox (built:
@@ -8838,10 +8919,10 @@ and the Secretary)._ In an `agent` conversation a turn without `author: "manager
 `"bundle"?: DecisionBundle` comes with a `manager` turn of an `enhance` conversation,
 which requires it (`400` without it, and `400` for a bundle elsewhere). The Manager's
 `ah agent conversation` sends `author: "manager"` and its fork's session id. `201 Turn`. A turn in a settled or hidden conversation
-makes it `active` again (FM-AREQ46). The turn router decides where an
+makes it `active` again (FM-REQ46). The turn router decides where an
 operator turn goes
 ([Manager-Agent.md → The turn router](../Manager-Agent.md#the-turn-router);
-FM-AREQ27, FM-AREQ47). Within `conversation-stickiness-secs` it goes to the
+FM-REQ27, FM-REQ47). Within `conversation-stickiness-secs` it goes to the
 conversation's own session, while the journal items recorded since that session's seed stay
 under `conversation-stickiness-journal-tokens`. _Approved 2026-12-20 by ZK (FM27 journal volume and distillation verdict; q-20261220T225628-ed621d)._ Once the conversation has gone quiet, it goes to a
 fresh fork from the latest journal, whose kick-off prompt names the conversation
@@ -8854,9 +8935,9 @@ later turn and streams on the conversation's events.
 
 Body: `{ "note"?: string }`. `200 ConversationSummary`. `409 Conflict` for the
 main conversation, and while a
-proposed AREQ belongs to it; its `detail` names their keys (FM-AREQ46). An open feedback request of the
-conversation refuses it too (FM-AREQ46). ☐ Later (ux-ledger): the conversation's
-forks are not linked to the inbox yet, so v1 checks proposed AREQs only.
+proposed requirement belongs to it; its `detail` names their keys (FM-REQ46). An open feedback request of the
+conversation refuses it too (FM-REQ46). ☐ Later (ux-ledger): the conversation's
+forks are not linked to the inbox yet, so v1 checks proposed requirements only.
 
 ###### `POST /api/v1/manager/conversations/{id}/reopen` → `200 ConversationSummary`
 
@@ -8891,7 +8972,7 @@ planned campaign or a live session. `200`:
       "id": "branch:manager-ux",                // the branch name
       "title": "manager-ux",                    // the branch, with its repository when two repositories differ
       "state": "planned" | "running" | "completed",   // running first, then planned, then completed
-      "undeliveredAreqs": 4,                    // undelivered AREQs whose activeBranch is this branch
+      "undeliveredAreqs": 4,                    // undelivered requirements whose activeBranch is this branch
       "campaigns": [
         {
           "id": "agent-harbor:milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org",
@@ -8919,7 +9000,7 @@ count the deliverables for the circles") count the checkboxes of the plan's
 milestones' `*** Deliverables` sections: `- [x]` (or `- [X]`) is done, `- [ ]`
 and `- [-]` are not, and boxes elsewhere in a milestone do not count. The
 sidebar's pies count them
-([WebUI-PRD.md → WHOME-AREQ8](../WebUI-PRD.md#whome-areq8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count)).
+([WebUI-PRD.md → WHOME-REQ8](../WebUI-PRD.md#whome-req8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count)).
 Both are absent for a plan with no deliverable checkbox, and from older
 servers; the WebUI then counts its milestones. Built (`ah-areq-ledger`
 `milestones.rs`, `active_branches.rs`).
@@ -8933,8 +9014,8 @@ ux-home planned; every live session goes under its branch (no "Other sessions" g
 sidebar's data in the Manager-conversation and branch-session scopes, are owned by
 ux-changes and built on the review record (`crates/ah-rest-server/src/review_record.rs`).
 Their shapes are specified with the sidebar
-([Task-Details-Review-Sidebar.md → RS-AREQ10](../Task-Details-Review-Sidebar.md#rs-areq10-the-scope-follows-the-page-branches-for-the-manager-milestones-or-commits-for-a-branch)),
-not here. Their Requirements category (the AREQs) reads this ledger (`GET /api/v1/areqs`).
+([Task-Details-Review-Sidebar.md → RS-REQ10](../Task-Details-Review-Sidebar.md#rs-req10-the-scope-follows-the-page-branches-for-the-manager-milestones-or-commits-for-a-branch)),
+not here. Their Requirements category (the requirements) reads this ledger (`GET /api/v1/areqs`).
 
 #### TaskOrchestrationSDK
 
@@ -9079,7 +9160,7 @@ finished within the answer deadline (10 s by default) is answered `503` with a
 `Retry-After` header and problem type
 `https://docs.example.com/errors/inspection-in-progress`, extended with `code:
 "inspection_in_progress"` and `retryAfterSeconds`; the capture continues and a
-retry is answered from it. A read the hub relays for a daemon (the diff, participants, snapshot list, file list, file metadata and per-file diff) is not held for the answer deadline: while a capture runs, the daemon answers its `503 inspection_in_progress` at once and the hub relays it, so the hub's 5 s relay timeout never ends a read that a running capture would answer later (PLB-AREQ7 in `WebUI-Task-Page-Load-Budget.md`). Capture and retention rules, and the answer deadline,
+retry is answered from it. A read the hub relays for a daemon (the diff, participants, snapshot list, file list, file metadata and per-file diff) is not held for the answer deadline: while a capture runs, the daemon answers its `503 inspection_in_progress` at once and the hub relays it, so the hub's 5 s relay timeout never ends a read that a running capture would answer later (PLB-REQ7 in `WebUI-Task-Page-Load-Budget.md`). Capture and retention rules, and the answer deadline,
 are specified in [Session CLI](../CLI/session.md#ah-session-filesfilediff).
 
 Endpoints for TaskDetails page file browsing and diff viewing:
@@ -9237,11 +9318,11 @@ The following table maps "chat operations" onto the existing session endpoints:
 | Branch the conversation             | `POST /api/v1/sessions/{id}/branch` or `POST /api/v1/sessions/{id}/session-branch` for timeline branches   |
 | Attach files / images to a message  | Use workspace/upload APIs and reference those files from the text prompt; REST prompt bodies are text-only |
 | Available models / agents catalogue | [`GET /api/v1/agents`](#capability-discovery) and [`GET /api/v1/runtimes`](#capability-discovery)          |
-| Autocomplete (files, commands, …)   | [`GET /api/v1/autocomplete`](#composer-autocomplete) with `session_id` (proposed; WebUI-PRD WAC-AREQ6)     |
+| Autocomplete (files, commands, …)   | [`GET /api/v1/autocomplete`](#composer-autocomplete) with `session_id` (proposed; WebUI-PRD WAC-REQ6)      |
 
 **`POST /api/v1/sessions` in a hosted deployment.** The session is placed on a live executor of the caller's organization, serving the active team. A session bound to a task (`taskId`) prefers the executor the task already runs on. Nothing connected is `503`. `workspacePath` is a path on that executor and is not checked against the server's prefixes. The session is task-less unless `taskId` names a task; a task-less session's executor result ends the session, and it is recovered after a server restart like any placed session ([Hosted-Tenant-Isolation.md §Hosted session placement](../Hosted-Tenant-Isolation.md#hosted-session-placement)).
 
-**`POST /api/v1/sessions` with a name.** The body may carry `name` (the session's name, a slug of [Session-Handles.md](../Session-Handles.md) SH-AREQ2) and `replace` (default `false`). The store claims the name in this server's host scope when it writes the session's row; a session without one is given a generated name. A name a live session of the scope holds is refused with `409 Conflict`, the problem detail naming the session that holds it, and no session is created, unless `replace` is set, which moves the handle to the new session (SH-AREQ5). An invalid name is `400`, naming the rule it broke. `POST /api/v1/tasks` does not take a name yet.
+**`POST /api/v1/sessions` with a name.** The body may carry `name` (the session's name, a slug of [Session-Handles.md](../Session-Handles.md) SH-REQ2) and `replace` (default `false`). The store claims the name in this server's host scope when it writes the session's row; a session without one is given a generated name. A name a live session of the scope holds is refused with `409 Conflict`, the problem detail naming the session that holds it, and no session is created, unless `replace` is set, which moves the handle to the new session (SH-REQ5). An invalid name is `400`, naming the rule it broke. `POST /api/v1/tasks` does not take a name yet.
 
 Earlier drafts of this spec proposed a parallel `/sessions/{id}/chat/*` surface with its own messages, threads, attachments, suggestions, and per-session model catalogue endpoints; that surface has been retired in favor of consolidation on the session model above. The Manager-Followup popup in the WebUI is the canonical example of this consolidation: it submits via `appendContextFile` and surfaces results through the same SSE stream the rest of the Task Details page consumes.
 
@@ -9567,11 +9648,11 @@ workspace info/download/snapshot routes are not registered; clients should use
 `GET /api/v1/sessions/{id}`, the AgentHarborFS snapshot endpoints, and the
 workspace-preparation endpoints below instead.
 
-> **IDE launch is not a REST concern.** Opening an editor on the user's machine is intrinsically local: only the user's local OS, AH daemon, or browser can spawn a process there, and a remote/hosted server has no way to reach across the network to do so. The WebUI's "Open IDE" button is therefore wired to the [`agent-harbor://` URL scheme](../Handling-AH-URL-Scheme.md), not to a REST endpoint. The WebUI synthesizes the deep link from the session's metadata (workspace path, executor host, devcontainer config) — all of which is already available via `GET /api/v1/sessions/{id}`. In local mode the `agent-harbor://` handler (the Agent Harbor app) resolves the URL and launches the IDE, reading the session's machine and folder from the user's daemon rather than from the link ([Handling-AH-URL-Scheme.md](../Handling-AH-URL-Scheme.md) § "Opening the session's workspace in an editor", AUL-AREQ3, proposed); in remote/hosted mode the WebUI shows the SSH / Remote-Containers connection commands the user can paste locally. No server-side handler exists or is planned.
+> **IDE launch is not a REST concern.** Opening an editor on the user's machine is intrinsically local: only the user's local OS, AH daemon, or browser can spawn a process there, and a remote/hosted server has no way to reach across the network to do so. The WebUI's "Open IDE" button is therefore wired to the [`agent-harbor://` URL scheme](../Handling-AH-URL-Scheme.md), not to a REST endpoint. The WebUI synthesizes the deep link from the session's metadata (workspace path, executor host, devcontainer config) — all of which is already available via `GET /api/v1/sessions/{id}`. In local mode the `agent-harbor://` handler (the Agent Harbor app) resolves the URL and launches the IDE, reading the session's machine and folder from the user's daemon rather than from the link ([Handling-AH-URL-Scheme.md](../Handling-AH-URL-Scheme.md) § "Opening the session's workspace in an editor", AUL-REQ3, proposed); in remote/hosted mode the WebUI shows the SSH / Remote-Containers connection commands the user can paste locally. No server-side handler exists or is planned.
 
 #### Tool Execution Pipelines
 
-> **Status: Planned (unimplemented as of 2026-05).** The three endpoints below (`pipelines`, `steps`, `steps/.../stream`) are not yet handled by `ah-rest-server`. Per-step pipeline metadata is not captured today either: the `REC_PIPELINE_*` records `ah-agent-record.md` describes do not exist in the code (checked 2026-11-24). The per-stage counts the activity feed draws come from the `tool_result` event's `pipeline_stages` ([Command-Execution-Tracing.md CET-AREQ2 – CET-AREQ7](../Command-Execution-Tracing.md#pipeline-byte-counts), proposed). Clients that need pipeline inspection should consume the raw `events.ahr` file or the SSE `tool_execution` events until this surface is implemented.
+> **Status: Planned (unimplemented as of 2026-05).** The three endpoints below (`pipelines`, `steps`, `steps/.../stream`) are not yet handled by `ah-rest-server`. Per-step pipeline metadata is not captured today either: the `REC_PIPELINE_*` records `ah-agent-record.md` describes do not exist in the code (checked 2026-11-24). The per-stage counts the activity feed draws come from the `tool_result` event's `pipeline_stages` ([Command-Execution-Tracing.md CET-REQ2 – CET-REQ7](../Command-Execution-Tracing.md#pipeline-byte-counts), proposed). Clients that need pipeline inspection should consume the raw `events.ahr` file or the SSE `tool_execution` events until this surface is implemented.
 
 `ah agent record` captures shell pipelines (`cmd1 | cmd2 | …`) with per-step metadata. These REST endpoints expose that metadata so clients can inspect individual steps, stream their output, or present richer UI (e.g., per-step menus).
 
@@ -10017,7 +10098,7 @@ server. The REST API related to it must be feature complete"). The completion
 of every prompt composer (the WebUI's, the TUI's in remote mode, the editor
 integrations' `ah autocomplete`): the server tokenizes, sources, ranks and
 builds each replacement and the ghost text, so a client only shows and
-edits. Its behaviour by mode is [WebUI-PRD.md → WAC-AREQ2](../WebUI-PRD.md#wac-areq2-the-mode-decides-what-is-offered-and-what-it-completes-against).
+edits. Its behaviour by mode is [WebUI-PRD.md → WAC-REQ2](../WebUI-PRD.md#wac-req2-the-mode-decides-what-is-offered-and-what-it-completes-against).
 
 - `GET /api/v1/autocomplete` → `ComposerAutocompleteResponse`.
 
@@ -10154,7 +10235,7 @@ ghost: Option<ComposerGhostText>, indexing: bool }`. The TypeScript mirror
 
 Built (2026-11-25, branch `ux-gaps`; operator, 2026-11-24, as above). The operator's earlier prompts
 where a composer sends, for ↑ in an empty composer (Task-Entry-TUI-PRD §3.1
-`keys:history-prev`; WebUI-PRD WAC-AREQ4).
+`keys:history-prev`; WebUI-PRD WAC-REQ4).
 
 - `GET /api/v1/prompt-history?mode=&repository_id=&session_id=&workspace_id=&limit=`
   → `PromptHistoryResponse { items: [{ text, at, sessionId? }] }`, newest
@@ -10282,10 +10363,10 @@ The workspace catalog ([Workspace Repositories → Identity](../Workspace-Reposi
 - `DELETE /api/v1/workspaces/{id}/enrollment` → Revoke the enrollment; the workspace, its accepted source and revision (as history), and every task and session that references it remain. Needs `AdministerWorkspaces`. A workspace that is not enrolled is `409`.
 - `DELETE /api/v1/workspaces/{id}` → `200` with the deleted `Workspace` as it was. Removes the catalog row; needs `AdministerWorkspaces` (`403` otherwise); another team's workspace is `404`. Every task and session that referenced the workspace keeps its row and names the workspace by identity (`workspace_uid`; a session's integer `workspace_id` reference is released). Once the deletion has committed, the server emits a **workspace-deleted event** (`WorkspaceEvent::Deleted { org_id, team_id, workspace_id }`) to its in-process subscribers, so server state keyed by the workspace (EP5's owned schedules) is retired. The event is best-effort — a subscriber that lags, or another replica, misses it — so such state is also reconciled against the catalog periodically. The integer id is never issued again.
 - `GET /api/v1/workspaces/{id}/configuration` → `WorkspaceConfiguration { workspace, fragments: [{ fragmentName, document, enforced }] }`: a workspace of the caller's team and its DB workspace configuration layer, keyed by its identity. `ah` merges the fragments at the DB workspace scope when this server is the one the invoking user named, and records the `workspace` entry as this machine's enrollment record ([Workspaces → Where enrollment state lives](../Workspaces.md#where-enrollment-state-lives)). Any team member; another team's workspace is `404`.
-- `GET /api/v1/workspaces/{id}/starting-points` → `NamedStartingPointList { workspaceId, startingPoints: [{ name, originScope, originSource?, definition, valid, refusals: [{ field, reason, message }] }], diagnostics }`: the named starting-point definitions of the workspace's DB workspace layer ([Named Starting Points → Definition](../Named-Starting-Points.md#definition-serves-nsp-areq1-nsp-areq2-nsp-areq5)). `GET .../starting-points/{name}` → one `NamedStartingPoint`. `GET .../starting-points/{name}/resolution` → `NamedStartingPointResolution { workspaceId, name, definitionDigest, cacheKey, descriptor, selected, focus?, cacheMode, trackedRefs, snapshotId }`, planned from the snapshot the server recorded for the enrolled commit (never fetched; `409` when none was recorded, `422` for a refused definition or a selection that does not resolve). Any team member; another team's workspace is `404`.
+- `GET /api/v1/workspaces/{id}/starting-points` → `NamedStartingPointList { workspaceId, startingPoints: [{ name, originScope, originSource?, definition, valid, refusals: [{ field, reason, message }] }], diagnostics }`: the named starting-point definitions of the workspace's DB workspace layer ([Named Starting Points → Definition](../Named-Starting-Points.md#definition-serves-nsp-req1-nsp-req2-nsp-req5)). `GET .../starting-points/{name}` → one `NamedStartingPoint`. `GET .../starting-points/{name}/resolution` → `NamedStartingPointResolution { workspaceId, name, definitionDigest, cacheKey, descriptor, selected, focus?, cacheMode, trackedRefs, snapshotId }`, planned from the snapshot the server recorded for the enrolled commit (never fetched; `409` when none was recorded, `422` for a refused definition or a selection that does not resolve). Any team member; another team's workspace is `404`.
 - `GET /api/v1/workspaces/{id}/org-chart` → `WorkspaceOrgChartResponse { workspaceId, orgName?, templateName?, templateTitle?, autonomyMode, questionAutomation, roles, people, escalationChains, oracles, heartbeats, circuitBreaker, liveSources }`: the workspace's organizational topology, persistent agents, recurring heartbeats and spend circuit-breaker, a deterministic projection of its resolved database configuration (org, team and workspace layers) joined with the scheduler's state for the declared schedules and the spend ledger's measurement of the workspace's circuit breaker and each role's spend this month (`roles[].periodSpend`) ([Workspace Templates → REST API Contract](../Workspace-Templates.md#rest-api-contract-get-apiv1workspacesidorg-chart)). Any team member; another team's workspace is `404`; a resolved configuration that does not validate (a dangling role, an unknown mode, a schedule without a `cron`) is `422`. A workspace with no live state still answers its structure and declared cadences; `liveSources` says which of `scheduledTasks`, `oracleSessions` and `spendLedger` were consulted, and the matching `live` and spend fields are omitted, never zero-filled, when one was not (an unreadable ledger leaves the chart drawn with `spendLedger` false).
 - `POST /api/v1/workspaces/{id}/template` (`ApplyWorkspaceTemplateRequest { template, overrides?, connectors?, dryRun? }`) → `ApplyWorkspaceTemplateResponse { dryRun, plan, applied }`: the server-side `ah workspace init --template [--set k=v]… [--with c]… [--dry-run]` for a checkout the server hosts, writing `.agents/workspace.toml`, the template's directories and starter READMEs through the CLI's own planner and merge, and idempotent; `dryRun: true` returns the plan and writes nothing. `plan` and `applied` are the documents `ah workspace init --json` prints (snake_case keys), with `plan.root` `.` and `plan.configuration.path` `.agents/workspace.toml` so no host path leaves the server. The request names no path: the workspace is `{id}` and the server resolves its checkout itself, only when it hosts one whose `.ah-workspace` identity is `{id}` (a single-user server's `workspace_root`). Needs `AdministerWorkspaces` on the workspace's team (for a workspace in a personal profile, its owner or an organization operator); `403` otherwise, `400` for a malformed identity, a blank `template` or an override key that is empty or contains `=`, `404` for a workspace that is not the caller's team's (another team's or organization's is never revealed), `409` when the server does not host the workspace's checkout (always, in a multi-tenant deployment), `422` when the planner refuses the request (unknown template, refused override or connector, pinned key, a symlinked `.agents` / `.agents/workspace.toml` / `.ah-workspace` / template directory, an invalid merged organization), in which case nothing was written. It does not create `.ah-workspace`, enroll the workspace or read a vault. Full rules: [Workspace Templates → Server-Side Template Apply](../Workspace-Templates.md#server-side-template-apply).
-- `GET /api/v1/workspaces/{id}/index`, `GET .../issues`, `GET .../issues/{name}`, `GET .../areqs` and `GET .../areqs/{areqId}` → the workspace index, served from the daemon's in-memory index of the checkout the server hosts ([Agentic-Issue-Tracking.md → The Daemon's In-Memory Index](../Agentic-Issue-Tracking.md#the-daemons-in-memory-index); rules: [Workspace-Index.md](../Workspace-Index.md) WSIX-AREQ5 and WSIX-AREQ6). Any team member; `400` for a malformed identity, `404` for another team's workspace or a missing issue or card, `409` when the server does not host the checkout (always, multi-tenant). Every answer carries `revision` (a digest of the indexed files' paths and stamps) and `computedAt`. `WorkspaceIndexSummary { workspaceId, issues { live, total, byStatus, legacyMarkdown }, areqs { outstanding, total, byStatus, uncarded } }`; `WorkspaceIssueList { items: [WorkspaceIssue { name, path, title, status, statusText, recorded, observedIn, area }], truncated }`, newest recorded first; `WorkspaceIssueDetail` adds `text` (the org source, up to 256 KiB) and `truncated`; `WorkspaceAreqList { items: [WorkspaceAreq { id, title, specPath, line, status, statusTag, outstanding, text, milestones: [{ file, id, title, status }] }], truncated }`, in id order; `WorkspaceAreqDetail` adds `section { heading, startLine, text, truncated }`. Issue `status` is `filed`, `provisional`, `open`, `in_progress` or `nonconforming`; AREQ `status` is `proposed`, `approved`, `planned`, `implemented`, `rejected`, `superseded` or `withdrawn` (`ah_rest_api_contract::workspace_index`).
+- `GET /api/v1/workspaces/{id}/index`, `GET .../issues`, `GET .../issues/{name}`, `GET .../areqs` and `GET .../areqs/{areqId}` → the workspace index, served from the daemon's in-memory index of the checkout the server hosts ([Agentic-Issue-Tracking.md → The Daemon's In-Memory Index](../Agentic-Issue-Tracking.md#the-daemons-in-memory-index); rules: [Workspace-Index.md](../Workspace-Index.md) WSIX-REQ5 and WSIX-REQ6). Any team member; `400` for a malformed identity, `404` for another team's workspace or a missing issue or card, `409` when the server does not host the checkout (always, multi-tenant). Every answer carries `revision` (a digest of the indexed files' paths and stamps) and `computedAt`. `WorkspaceIndexSummary { workspaceId, issues { live, total, byStatus, legacyMarkdown }, requirements { outstanding, total, byStatus, uncarded } }`; `WorkspaceIssueList { items: [WorkspaceIssue { name, path, title, status, statusText, recorded, observedIn, area }], truncated }`, newest recorded first; `WorkspaceIssueDetail` adds `text` (the org source, up to 256 KiB) and `truncated`; `WorkspaceAreqList { items: [WorkspaceAreq { id, title, specPath, line, status, statusTag, outstanding, text, milestones: [{ file, id, title, status }] }], truncated }`, in id order; `WorkspaceAreqDetail` adds `section { heading, startLine, text, truncated }`. Issue `status` is `filed`, `provisional`, `open`, `in_progress` or `nonconforming`; requirement `status` is `proposed`, `approved`, `planned`, `implemented`, `rejected`, `superseded` or `withdrawn` (`ah_rest_api_contract::workspace_index`).
 - `POST /api/v1/workspaces/prepare` → Prepare a writable workspace on this REST server's executor side. The request/response bodies reuse `ah_core::workspace_prep` (`repoPath`, `startingPoint`, `workingCopyMode`, optional `fsSnapshots`, optional `taskId`) and return a prepared workspace with a remote host handle.
 - `POST /api/v1/workspaces/cleanup` → Clean up a workspace prepared by the REST endpoint using its cleanup token and execution path.
 
@@ -10954,7 +11035,7 @@ allowed_egress_hosts` name, in the sealed list's order; a static
   - **`vault`** is `readable`; `absent` when no vault is enrolled on the
     daemon's device (every credential is then `missing`); `locked` when the
     daemon cannot unlock it; `unreadable` when a sealed service credential
-    does not open or parse (a launch fails on the same vault). For `locked`
+    does not open or parse, or is another one than its object id says. For `locked`
     and `unreadable`, `vaultProblem` says why, never with a secret. The
     vault is not read for an Extension that declares no credentials of
     either role (`credentials` is empty and `vault` is `readable`).
@@ -11117,6 +11198,13 @@ partId, approved }] }`: each listed part's approval becomes exactly its
   local Extension to a scope's default set and publish one outward, as
   specified in EX5/EX6. An add-from-file records no approvals and stages no UI
   plugin: only an install through `POST /api/v1/extensions/install` does.
+  `DELETE /api/v1/extensions/{name}` removes one from a scope's default set
+  and, with `purge=true`, deletes its files from the store. Adding or removing
+  an Extension over REST needs the organization owner or operator role: any
+  other caller gets `403` and nothing is written. So does
+  `POST /api/v1/extensions/publish`, except for an Extension that carries
+  nothing but site packs, whose publication waits for a person's approval of
+  each pack instead (`specs/Extensions.md`, "Promotion and publication").
 
 Enablement/resolution response shape (as returned when a session is created or
 inspected):
@@ -11644,8 +11732,8 @@ SHA-256 of a token; its value appears once, in the issue response.
   `GET /api/v1/account-limits/{account_id}/history` and no other route (the unspent-limits-loss
   exporter, Loss Metrics LSM2b). `llm-usage:write` lets it post the
   usage records of the requests it serves to `POST /api/v1/llm-proxy/usage`
-  (LRC-AREQ1), and poll for and answer the context-breakdown asks of the
-  sessions it serves (LRC-AREQ4, below). Token listings carry the
+  (LRC-REQ1), and poll for and answer the context-breakdown asks of the
+  sessions it serves (LRC-REQ4, below). Token listings carry the
   `scopes`. The proxy reads it from a file only it can read
   (`--server-service-token-file`, mode `0600`).
 - `POST /api/v1/llm-proxy/tokens/introspect` (**proxy service token only**:
@@ -11707,7 +11795,7 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   (at most 500 items, unknown fields refused): the usage record of one request the
   proxy served under a capture session, or, without `record`, the notice that the
   capture session was opened. `seq` is the record's number in its capture session,
-  from 1 ([LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1),
+  from 1 ([LLM-Request-Capture.md LRC-REQ1](../LLM-Request-Capture.md#lrc-req1),
   "Record numbers"); a notice has none, and a proxy that predates it sends none. `token_sha256` is the SHA-256 of the device proxy token the
   capture session is bound to, as the proxy authenticated it; the item's owner is
   that token's issuing user (or, for a token issued without a user, its device).
@@ -11727,7 +11815,7 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   `llm_proxy_usage_bindings`) and reloads the bindings of the past day when it
   starts, so a restart does not cut a bound session's owner off its stream
   until the next item (operator decision, 2026-11-18: "Persist bindings in the
-  DB"; [LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1),
+  DB"; [LLM-Request-Capture.md LRC-REQ1](../LLM-Request-Capture.md#lrc-req1),
   "A binding outlasts a hub restart"). The stored time of the owner's last item
   is refreshed at most every ten minutes, and a binding's row is deleted when
   the binding goes. The hub keeps each session's records
@@ -11756,15 +11844,15 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   `windowHeaders` a JSON object of at most 64 string values in 8 KiB;
   `usage.raw_provider_usage_json` at most 16 KiB; the record at most 32 KiB). A
   producer reduces a record to these bounds instead of losing it, and marks what it
-  reduced ([LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1),
+  reduced ([LLM-Request-Capture.md LRC-REQ1](../LLM-Request-Capture.md#lrc-req1),
   "Records within the hub's bounds"). A body nested more than 127 levels deep
   is not read: the whole batch is refused with `400` and no `code`. The
   proxy posts them when it verifies tokens with this server
   (`--token-verifier server:URL`)
-  ([LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1)).
+  ([LLM-Request-Capture.md LRC-REQ1](../LLM-Request-Capture.md#lrc-req1)).
 
   **Stored records** (`llm-proxy.persist-usage`, off by default;
-  [LLM-Request-Capture.md LRC-AREQ7](../LLM-Request-Capture.md#lrc-areq7)).
+  [LLM-Request-Capture.md LRC-REQ7](../LLM-Request-Capture.md#lrc-req7)).
   With the setting on, the hub writes a post's records as rows of
   `llm_proxy_usage_records` with one batched `INSERT … ON CONFLICT DO NOTHING`
   in one transaction, and answers only after it commits. A row is unique on
@@ -11896,7 +11984,7 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   body. At most one ask is outstanding per session, 4 per owner and 256 per
   organization; past those the caller's ask is `429`. The hub keeps nothing of an
   ask or an answer past its delivery, and writes neither to a log
-  ([LLM-Request-Capture.md LRC-AREQ4](../LLM-Request-Capture.md#lrc-areq4)).
+  ([LLM-Request-Capture.md LRC-REQ4](../LLM-Request-Capture.md#lrc-req4)).
 
 #### Account Limits
 
@@ -11989,7 +12077,7 @@ weekly?: {state, at_ms}}`: when each account-wide window runs out at the
   optional on the wire in the same way
   ([Account-Limits-Dashboard.md § Pacing and the underutilization score](../Account-Limits-Dashboard.md#pacing-and-the-underutilization-score),
   "The ETA to a limit"). Every account also carries `runway {rolling_5h?:
-{state, at_ms, rate_pct_per_hour}, weekly?: {…}, binding}` (AL-AREQ13): how
+{state, at_ms, rate_pct_per_hour}, weekly?: {…}, binding}` (AL-REQ13): how
   long until each account-wide window needs rotating at the rate the whole
   fleet is using it now. `rate_pct_per_hour` is the fleet's burn rate of the
   window over the last 30 minutes (percentage points of the window per hour,
@@ -12000,7 +12088,7 @@ weekly?: {state, at_ms}}`: when each account-wide window runs out at the
   (`ah_account_limits::runways_with`) and clients render what is served, with
   no rate rule of their own; it is optional on the wire and is in the list,
   the one-account route and the SSE `snapshot`
-  ([Account-Limits-Dashboard.md § Runway](../Account-Limits-Dashboard.md#al-areq13)).
+  ([Account-Limits-Dashboard.md § Runway](../Account-Limits-Dashboard.md#al-req13)).
   From milestone AL48 an `anthropic` account also
   carries `five_hour_limit {state, reason?, verified, evidence?}` (`state` is
   `present`, `absent` or `unknown`) and `plan {tier, label, raw_tier?}`
@@ -12123,7 +12211,7 @@ windows, until_ms?, detail?, now_ms}`; `outcome` is `ok` or why no reading
 
 ##### Plan worth
 
-`GET /api/v1/account-limits/plan-worth` (AL-AREQ12, milestones M6 and M6b of the status-row plan)
+`GET /api/v1/account-limits/plan-worth` (AL-REQ12, milestones M6 and M6b of the status-row plan)
 → `200` `{ "now_ms", "rows": [PlanWorthRow] }` (`ah_rest_api_contract::PlanWorthList`; snake_case
 fields): one row per account, model class and speed mode that the plan-cost oracle prices
 ([Credentials-Management.md § Plan cost](../Credentials-Management.md#mas-plan-cost)), a data
@@ -12230,7 +12318,7 @@ M6b's: a client reads a server that predates them with `""`, `""`, `""`, `standa
     `https://docs.agent-harbor.com/errors/fleet-balance/forbidden` that names
     no executor, on both routes.
   - Both routes are **data endpoints** of the `account-limits` source
-    (SDS-AREQ5, decided 2026-12-06 by agent-upgrades), authenticated as the
+    (SDS-REQ5, decided 2026-12-06 by agent-upgrades), authenticated as the
     [Account Limits](#account-limits) routes are: a single-user daemon serves
     them to its UI credentials, a REST credential or a session token granted
     `account-limits`, answers a session token without that grant with `403`
@@ -12373,7 +12461,7 @@ runs_inline, href}`, with no options and so never a price
     Amended 2026-11-18 (operator, adopting the recommendation of
     § Hub/client version compatibility): within the supported window, a
     client reads an unknown value as unknown for that item instead
-    (HCC-AREQ3 rule 2).
+    (HCC-REQ3 rule 2).
 - **No row migration accompanies an added status.** Every session recorded
   before `finished` and `reclaimed` existed used the outcome statuses, and those
   keep exactly their previous meaning; the new values describe states those rows
@@ -12408,8 +12496,8 @@ that the other was a different build, and no test had run one build against
 the other.
 
 The decision is that a server and a client of different builds work together,
-for the fleet and for users who do not run the latest release. HCC-AREQ1 to
-HCC-AREQ6 turn it into requirements.
+for the fleet and for users who do not run the latest release. HCC-REQ1 to
+HCC-REQ6 turn it into requirements.
 
 **Operator's answers, 2026-11-18** (relayed by agent-upgrades), on the
 parameters this section first proposed:
@@ -12419,7 +12507,7 @@ parameters this section first proposed:
 > is upgraded and demonstrated to run stable for 3 days. […] Happy to take
 > your recommendation on everything else.
 
-So the window's length is the operator's own rule (HCC-AREQ1), and every other
+So the window's length is the operator's own rule (HCC-REQ1), and every other
 parameter below was the recommendation of agent-upgrades (pin-canary-spec),
 adopted by the operator in the same answer; each is marked "Decided
 (operator, 2026-11-18, adopting the recommendation)". The same answer makes
@@ -12428,28 +12516,28 @@ breaking-change tracking part of the release notes
 and has the release channels publish what this section needs
 ([Packaging.md § Release Metadata](../Packaging.md#release-metadata)).
 
-##### HCC-AREQ1: A supported version window, in both directions
+##### HCC-REQ1: A supported version window, in both directions
 
 ☐ Not met. Decided: servers and clients of different builds interoperate.
 
 A server serves every client whose build is inside the supported window, and
 a client works against every server inside the same window, whichever of the
 two is newer. Outside the window each side refuses the other with a clear
-message (HCC-AREQ4); it never misbehaves silently.
+message (HCC-REQ4); it never misbehaves silently.
 
 **The window**, decided by the operator on 2026-11-18 (quoted above):
 
 - **Users in the wild:** every release published in the previous 3 months,
   and never fewer than every patch release of the previous minor line. That
   is the minimum: a floor may stay further back, and advances only as
-  HCC-AREQ6 says.
+  HCC-REQ6 says.
 - **Internal pins:** every fleet pin until the entire fleet runs a newer pin
   and has run stable on it for 3 days. "The entire fleet" is every host in a
   ring of [Live-Upgrades.md § Canary Rollout](../Live-Upgrades.md#canary-rollout),
   the hub among them, so a host that lags (eli-pc, a Mac awaiting automatic
   deployment) holds the older pin's support. "Stable for 3 days" is the
   promotion gate of that section holding on every fleet host and the hub
-  for 72 consecutive hours (LU-AREQ16). Once it has, support for the older
+  for 72 consecutive hours (LU-REQ16). Once it has, support for the older
   pins may be dropped; it is not dropped by itself.
 
 Decided (operator, 2026-11-18, adopting the recommendation): the window is
@@ -12475,17 +12563,17 @@ and releases share one measure:
   3 months stays served.
 - A build raises `minPinRevision` to the revision of pin N only when, at the
   build's cut, the rollout record shows the entire fleet on N or newer and
-  the 3 days of LU-AREQ16 passed; the actions repository's CI checks it from
+  the 3 days of LU-REQ16 passed; the actions repository's CI checks it from
   the record (Live-Upgrades.md § Pin files).
 
 _Rationale:_ the operator's decision; pins are cut faster than every host can
 follow, a release cannot be withdrawn from users who installed it, and an
 internal pin needs support only while the fleet still runs it.
 
-_Observed by:_ the compatibility matrix (HCC-AREQ5) passes for the window's
+_Observed by:_ the compatibility matrix (HCC-REQ5) passes for the window's
 edges on every pin and every release.
 
-##### HCC-AREQ2: Each side learns the other's version and capabilities
+##### HCC-REQ2: Each side learns the other's version and capabilities
 
 ☐ Not met. Decided: be smart about compatibility, which needs each side to
 know what the other is.
@@ -12512,7 +12600,7 @@ what exists:
   one of `cli`, `daemon`, `recorder`, `follower`, `llm-proxy`, `executor`,
   `webui`, and the header `AH-Api-Revision: <revision>`. The session
   registration's daemon identity
-  ([Fleet-Observability.md FOBS-AREQ5](../Fleet-Observability.md#fobs-areq5-the-hub-knows-which-daemon-records-each-session))
+  ([Fleet-Observability.md FOBS-REQ5](../Fleet-Observability.md#fobs-req5-the-hub-knows-which-daemon-records-each-session))
   and the executor's `Hello{ executor_id, version, … }` gain the revision.
 - **Capabilities** are names `<area>.<feature>`, as the executors' capability
   names are. A client uses a feature that not every server in the window has
@@ -12520,12 +12608,12 @@ what exists:
   while a client inside the window could rely on it.
 - **What the server keeps.** The hub keeps, per connected client, its
   component, version, revision, address of origin (device id or credential
-  prefix, never a secret, FOBS-AREQ4) and last-seen time. It shows them in
+  prefix, never a secret, FOBS-REQ4) and last-seen time. It shows them in
   `GET /api/v1/direct-origins` and `ah hubs origins <NAME>`
   (Fleet-Observability.md § 4.3), extended from the machines that registered
   a session to every client component, and in a metric by component and
   revision. The canary gate (Live-Upgrades.md § Canary Rollout) and the
-  floor decision (HCC-AREQ6) read them.
+  floor decision (HCC-REQ6) read them.
 
 _Rationale:_ today `GET /api/v1/version` and the registration's daemon
 version are informational: no client reads the server's version to decide
@@ -12570,7 +12658,7 @@ _Observed by:_ a client against a server without a capability does not call
 the routes behind it; `ah hubs origins <NAME>` lists every connected client
 with its build.
 
-##### HCC-AREQ3: Additive changes within the window, breaking changes only across it
+##### HCC-REQ3: Additive changes within the window, breaking changes only across it
 
 ☐ Not met. Decided: be smart about compatibility.
 
@@ -12578,7 +12666,7 @@ Within the window a change to these protocols is **additive**: an older peer
 keeps working, unchanged, against the newer one. A change that is not
 additive ships only as a new, additive alternative beside the old form, and
 the old form is removed only once every floor inside the window is past it
-(HCC-AREQ6).
+(HCC-REQ6).
 
 Decided (operator, 2026-11-18, adopting the recommendation): the
 classification, per protocol.
@@ -12609,17 +12697,17 @@ Clients follow three rules so that additive changes stay additive:
    "Enum variants may be added within a version" above (operator,
    2026-11-18, adopting the recommendation).
 3. A client treats a timeout or a `5xx` from a server as a failure to back off
-   from (HCC-AREQ4), never as a reason to retry at once.
+   from (HCC-REQ4), never as a reason to retry at once.
 
 _Rationale:_ the usage-post timeouts of 2026-11-18 broke an older client
 without any change to a schema; a rule that covers only schemas would not have
 caught them.
 
-_Observed by:_ the matrix (HCC-AREQ5), and a contract check that compares the
+_Observed by:_ the matrix (HCC-REQ5), and a contract check that compares the
 generated OpenAPI document of a candidate with the one of the window's oldest
 build and fails on any non-additive difference.
 
-##### HCC-AREQ4: Against a peer it cannot fully serve, a side degrades or refuses clearly, and never spins
+##### HCC-REQ4: Against a peer it cannot fully serve, a side degrades or refuses clearly, and never spins
 
 ☐ Not met. Decided: be smart about compatibility; and, from the same message,
 "ah in general should note have high CPU usage" (the alerts that watch it are
@@ -12657,7 +12745,7 @@ _Observed by:_ a client against a server that refuses it, one that answers
 logs the cause, backs off as above, and stays under the CPU bound (a test
 that measures the client's CPU time over one minute).
 
-##### HCC-AREQ5: Every pin and every release is tested against the window's edges
+##### HCC-REQ5: Every pin and every release is tested against the window's edges
 
 ☐ Not met. Decided: be smart about compatibility.
 
@@ -12670,7 +12758,7 @@ Decided (operator, 2026-11-18, adopting the recommendation):
 
 - **Builds.** The candidate C; P, the current stable pin (or, for a release,
   the previous release); F, the oldest release inside the window
-  (HCC-AREQ1); and, when the fleet floor is below P, the oldest pin the
+  (HCC-REQ1); and, when the fleet floor is below P, the oldest pin the
   fleet window still covers.
   The old builds come from the binary cache at their pin's revision, so the
   matrix builds nothing old.
@@ -12683,10 +12771,10 @@ Decided (operator, 2026-11-18, adopting the recommendation):
   it; account-limit sync. Each step's outcome is the newer side's expected
   degradation, never an error the user cannot act on.
 - **Bounds checked on every pair:** no request slower than the older client's
-  own timeout; reconnects per minute and client CPU under HCC-AREQ4's bound;
+  own timeout; reconnects per minute and client CPU under HCC-REQ4's bound;
   no `5xx` from the server.
 - **Where it runs.** A `just test-hub-client-skew` recipe, run by
-  `just test-pin-compatibility` (so it is part of cutting every pin, LU-AREQ7)
+  `just test-pin-compatibility` (so it is part of cutting every pin, LU-REQ7)
   and by the release workflow. A failure blocks the pin or the release.
 
 _Rationale:_ pin 22's breakage of pin 21's clients was visible only on the
@@ -12696,7 +12784,7 @@ the hub and its clients.
 _Observed by:_ the recipe's report attached to each pin's lock message and
 each release.
 
-##### HCC-AREQ6: Users in the wild are told before support for their version ends
+##### HCC-REQ6: Users in the wild are told before support for their version ends
 
 ☐ Not met. Decided: "we cannot guarantee that agent harbor users in the wild
 will use the latest agent harbor version", and "at least 3 months of
@@ -12705,13 +12793,13 @@ supporting users in the wild".
 A release floor moves only by a release that says so, after a notice period,
 and a user whose client or server will fall outside the window learns it from
 Agent Harbor itself before it happens. (The fleet floor follows the fleet's
-own rule in HCC-AREQ1 and needs no notice: only the fleet runs internal pins.)
+own rule in HCC-REQ1 and needs no notice: only the fleet runs internal pins.)
 
 Decided (operator, 2026-11-18, adopting the recommendation):
 
 - The release floor advances only at a minor release, never at a patch
   release or a fleet pin, and only to a revision that every release
-  published in the previous 3 months has reached (HCC-AREQ1).
+  published in the previous 3 months has reached (HCC-REQ1).
 - The release that will advance it, and the one before it, say so in their
   release notes under "Breaking changes", with the revision and the release
   that the new floor equals. The release manager (Versioning-Strategy.md
@@ -12721,7 +12809,7 @@ Decided (operator, 2026-11-18, adopting the recommendation):
   fleet's own canary rollout, see before installing that a release will
   refuse their other builds.
 - A server lists, per client build, the clients it saw in the previous 30
-  days (HCC-AREQ2), so the operator of a server sees who a planned floor
+  days (HCC-REQ2), so the operator of a server sees who a planned floor
   would refuse before releasing it.
 - A client whose server announces (in `GET /api/v1/version`) a floor that
   will exclude it at the next minor release prints, at most once a day, one
@@ -12836,8 +12924,10 @@ claims that an endpoint exists.
 | implemented | POST /api/v1/agentharborfs/branches/{id}/prefetch            | none                                                                        | Warms imported branch blobs with prefix/glob/limit filters                                 |
 | implemented | GET /api/v1/tasks/{id}/feedback                              | ah feedback list --task <TASK_ID>                                           | -                                                                                          |
 | implemented | GET /api/v1/tasks/{id}/feedback/{fid}                        | ah feedback show <FEEDBACK_ID> --task <TASK_ID>                             | -                                                                                          |
+| implemented | PATCH /api/v1/tasks/{id}/feedback/{fid}/tags                 | ah feedback tag <FEEDBACK_ID> --task <TASK_ID> --add <TAG>                  | AFB-REQ8                                                                                   |
+| implemented | PATCH /api/v1/sessions/{id}/feedback/{request}/tags          | ah inbox tag <ITEM_ID> --add <TAG>                                          | AFB-REQ8; resolves the item's session and requestId                                        |
 | implemented | POST /api/v1/tasks/{id}/feedback/{fid}/respond               | ah feedback respond <FEEDBACK_ID> --task <TASK_ID>                          | -                                                                                          |
-| partial     | POST /api/v1/sessions/{id}/feedback/{rid}/respond            | - (WebUI question card; AQA-AREQ1)                                          | -                                                                                          |
+| partial     | POST /api/v1/sessions/{id}/feedback/{rid}/respond            | - (WebUI question card; AQA-REQ1)                                           | -                                                                                          |
 | implemented | DELETE /api/v1/tasks/{id}/feedback/{fid}                     | ah feedback withdraw <FEEDBACK_ID> --task <TASK_ID>                         | -                                                                                          |
 | implemented | GET /api/v1/tasks/{id}/feedback/{fid}/content                | ah feedback content list <FEEDBACK_ID> --task <TASK_ID>                     | -                                                                                          |
 | implemented | GET /api/v1/tasks/{id}/feedback/{fid}/content/{path}         | ah feedback content get <FEEDBACK_ID> <PATH> --task <TASK_ID>               | -                                                                                          |

@@ -134,7 +134,7 @@ read that one assembly, and a relaunch of the same launch (the delegated
 cgroup scope, the branch view) receives it rather than assembling again. A
 `--role` launch is assembled for its role. A launch without `--role` is
 delivered the base prompt too
-([Agent-Notification-Channel.md](Agent-Notification-Channel.md) ANC-AREQ4):
+([Agent-Notification-Channel.md](Agent-Notification-Channel.md) ANC-REQ4):
 its system text is the base prompt of its tier and the `target = "base"`
 fragments of the task's Extension set that name no role, its task turn the
 `target = "task"` fragments that name none; it has no role prompt and no

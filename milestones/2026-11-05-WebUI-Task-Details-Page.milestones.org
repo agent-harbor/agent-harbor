@@ -13,7 +13,7 @@
   :related_specs: [[file:../specs/WebUI-Task-Details-Page.md][WebUI-Task-Details-Page.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/Inbox-Prioritization.md][Inbox-Prioritization.md]]
   :END:
 
-  Each milestone cites the requirement it delivers (TDP-AREQn in
+  Each milestone cites the requirement it delivers (TDP-REQn in
   specs/WebUI-Task-Details-Page.md). Order of work per milestone: spec
   (done in M0), stories, failing tests, page change, adversarial review, push
   to agents. Tests are named so they can be found with grep.
@@ -28,7 +28,7 @@
 
 *** Deliverables
     - [x] Operator decisions written into WebUI-PRD.md with verbatim quotes and the departures table
-    - [x] TDP-AREQ1 to TDP-AREQ9 with design and observable checks in WebUI-Task-Details-Page.md
+    - [x] TDP-REQ1 to TDP-REQ9 with design and observable checks in WebUI-Task-Details-Page.md
 
 *** Verification
     - test_name: just lint-specs
@@ -39,7 +39,7 @@
 *** Key Source Files
 *** Outstanding Tasks
 
-** M1: Header (TDP-AREQ2, TDP-AREQ3, TDP-AREQ6, TDP-AREQ8, TDP-AREQ9)
+** M1: Header (TDP-REQ2, TDP-REQ3, TDP-REQ6, TDP-REQ8, TDP-REQ9)
    :PROPERTIES:
    :status: completed
    :depends_on: M0
@@ -95,7 +95,7 @@
 *** Key Source Files
 *** Outstanding Tasks
 
-** M2: Priority light (TDP-AREQ5)
+** M2: Priority light (TDP-REQ5)
    :PROPERTIES:
    :status: completed
    :depends_on: M1
@@ -118,7 +118,7 @@
 *** Key Source Files
 *** Outstanding Tasks
 
-** M3: Terminal view without Instructions Card (TDP-AREQ4)
+** M3: Terminal view without Instructions Card (TDP-REQ4)
    :PROPERTIES:
    :status: completed
    :depends_on: M1
@@ -142,7 +142,7 @@
 *** Key Source Files
 *** Outstanding Tasks
 
-** M4: Discreet activity strip on the top bar (TDP-AREQ7)
+** M4: Discreet activity strip on the top bar (TDP-REQ7)
    :PROPERTIES:
    :status: in_progress
    :depends_on: M1
@@ -183,7 +183,7 @@
 *** Key Source Files
 *** Outstanding Tasks
 
-** M5: Instant Next through warm items (TDP-AREQ1)
+** M5: Instant Next through warm items (TDP-REQ1)
    :PROPERTIES:
    :status: completed
    :depends_on: M1
@@ -232,7 +232,7 @@
 *** Key Source Files
 *** Outstanding Tasks
 
-** M6: Sidebars resize the terminal (TDP-AREQ10)
+** M6: Sidebars resize the terminal (TDP-REQ10)
    :PROPERTIES:
    :status: completed
    :depends_on: M3
@@ -241,7 +241,7 @@
 *** Deliverables
     - [x] The terminal pane takes the activity column's place and follows its width; the inline minimum width is gone (min-w-0 flex-1)
     - [x] The font is fixed (13 px; the browser never scales it, operator decision 2026-11-05). On every pane resize the panel counts the whole cells the pane holds (lib/terminal-layout.ts viewerGridForPane) and reports them as this viewer's size (TerminalPanel onViewerSize, page ViewModel terminalViewerSize); the pty is never resized from the page
-    - [x] The wire message that carries the viewer size to the terminal sizing work's minimum-of-active-viewers rule: the panel's `viewer` report on the terminal socket, from the same measurement (WebUI-Terminal-Size.md TSIZE-AREQ2); a warm page reports itself inactive
+    - [x] The wire message that carries the viewer size to the terminal sizing work's minimum-of-active-viewers rule: the panel's `viewer` report on the terminal socket, from the same measurement (WebUI-Terminal-Size.md TSIZE-REQ2); a warm page reports itself inactive
 
 *** Verification
     - test_name: tdp_areq10_sidebar_toggle_keeps_terminal_inside_column
@@ -265,7 +265,7 @@
 *** Key Source Files
 *** Outstanding Tasks
 
-** M7: Activity and Terminal switch by visibility (TDP-AREQ11)
+** M7: Activity and Terminal switch by visibility (TDP-REQ11)
    :PROPERTIES:
    :status: completed
    :depends_on: M3
@@ -289,7 +289,7 @@
 *** Key Source Files
 *** Outstanding Tasks
 
-** M8: Sessions sidebar keeps its list and follows the focus (TDP-AREQ12, TDP-AREQ13)
+** M8: Sessions sidebar keeps its list and follows the focus (TDP-REQ12, TDP-REQ13)
    :PROPERTIES:
    :status: completed
    :depends_on: M1
@@ -330,7 +330,7 @@
 *** Key Source Files
 *** Outstanding Tasks
 
-** M9: Next is a client-side route change (TDP-AREQ14)
+** M9: Next is a client-side route change (TDP-REQ14)
    :PROPERTIES:
    :status: completed
    :depends_on: M8
@@ -354,7 +354,7 @@
 *** Key Source Files
 *** Outstanding Tasks
 
-** M10: No infinite animation while the terminal is shown (TDP-AREQ15)
+** M10: No infinite animation while the terminal is shown (TDP-REQ15)
    :PROPERTIES:
    :status: in_progress
    :depends_on: M3

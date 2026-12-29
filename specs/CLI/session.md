@@ -7,7 +7,7 @@
 ## Planned Changes
 
 ☐ Planned. Operator decision of 2026-11-04
-([Fleet-Observability.md](../Fleet-Observability.md) FOBS-AREQ6; plan
+([Fleet-Observability.md](../Fleet-Observability.md) FOBS-REQ6; plan
 [2026-11-04-Fleet-Observability.milestones.org](../../milestones/2026-11-04-Fleet-Observability.milestones.org)).
 The rest of this page describes the commands as they are today.
 
@@ -49,7 +49,7 @@ The rest of this page describes the commands as they are today.
 - ✓ **`ah session show <id>`** prints what the Manager may decide for the
   session, the mandate's verdict (`GET /api/v1/sessions/{id}` `manager.workspaceMandate`,
   [Manager-Agent.md](../Manager-Agent.md#the-mandate-and-the-consent-rule)
-  FM-AREQ8), as a `Manager:` line: `may answer <categories>`, then
+  FM-REQ8), as a `Manager:` line: `may answer <categories>`, then
   `(timing: <mode>; question automation: <mode>)` for what is not the default
   (`elapsed`, `manager`). A mandate of only `none` reads "drafts only", and an
   unreadable one "decides nothing: the mandate cannot be read". A server that
@@ -67,11 +67,11 @@ servers, executors and repositories. The option names above, and the
 - **`ah session-file` becomes `ah sessions file`** (operator decision,
   2026-11-04); the top-level command is removed.
 - **`ah sessions move <ID> --hub <NAME>`** moves a session to another
-  connected hub ([Session-Routing.md](../Session-Routing.md) SR-AREQ4; the
+  connected hub ([Session-Routing.md](../Session-Routing.md) SR-REQ4; the
   name is this spec's proposal).
 - **`--hub <NAME>`** replaces `--server` on every command of the group, and
   `ah sessions new` takes it to route the session explicitly
-  ([Fleet-Observability.md](../Fleet-Observability.md) FOBS-AREQ16).
+  ([Fleet-Observability.md](../Fleet-Observability.md) FOBS-REQ16).
 
 ## 3) Sessions
 
@@ -148,7 +148,7 @@ label, stored on the session's record next to its priority (so a `--no-record`
 launch keeps none) and printed by `ah session list` and `ah session show`. It is
 what this machine's daemon discloses to the servers it registers the session
 with, where it identifies the session in place of the working directory they
-never learn ([Auto-Daemonization.md](../Auto-Daemonization.md) AD-AREQ6). The
+never learn ([Auto-Daemonization.md](../Auto-Daemonization.md) AD-REQ6). The
 text is trimmed and must be one line of at most 200 characters with no control
 characters; anything else is refused before the launch starts. A launch without
 it has no description, here or on a server: none is derived from the working
@@ -157,7 +157,7 @@ directory or the prompt.
 **Which name.** `--name <NAME>` gives the session its name, the slug its
 handle is made of ([Session-Handles.md](../Session-Handles.md)). Without
 `--name` the session is given a generated name (`brisk-otter-42`). The name
-must match SH-AREQ2 (lowercase, at most one inner `@`, at most 64 characters).
+must match SH-REQ2 (lowercase, at most one inner `@`, at most 64 characters).
 Anything else is refused before the launch starts, and the name is never
 rewritten. A name held by another live session of the same scope is refused,
 and the refusal names that session, unless `--replace` is also given; then the
@@ -224,7 +224,7 @@ delivery lock. One uncertain earlier delivery (`409 delivery_uncertain`) then
 blocked every later message. This command appends to the session's
 notification queue directly, so an attached `ah agent notifications` writes the
 event as one line at once
-([Agent-Notification-Channel.md](../Agent-Notification-Channel.md) ANC-AREQ8).
+([Agent-Notification-Channel.md](../Agent-Notification-Channel.md) ANC-REQ8).
 
 It sends `POST /api/v1/sessions/{id}/notifications` to the resolved server, the
 same way `ah session priority` does. That server is the local daemon, or the
@@ -256,16 +256,16 @@ OPTIONS:
 
 ARGUMENTS:
   SESSION_ID                  The session: an id, a handle (host:name, @name) or an id prefix
-  NAME                        Its new name (Session-Handles.md SH-AREQ2)
+  NAME                        Its new name (Session-Handles.md SH-REQ2)
 ```
 
 Sends `PATCH /api/v1/sessions/{id}` with `{ "name": "<NAME>" }` and prints the
 session's id and its new handle in full (the updated session with the global
 `--json`). The name is taken in the scope of the session's handle
-([Session-Handles.md](../Session-Handles.md) SH-AREQ8). A name that breaks
-SH-AREQ2's grammar is refused before any request is sent, naming the rule. A
+([Session-Handles.md](../Session-Handles.md) SH-REQ8). A name that breaks
+SH-REQ2's grammar is refused before any request is sent, naming the rule. A
 name a live session of the scope holds is refused, naming that session
-(SH-AREQ5). An ended session cannot be renamed. The old name stays in the
+(SH-REQ5). An ended session cannot be renamed. The old name stays in the
 session's handle history, which `ah session show` prints under `Names:`.
 
 A session renamed on its machine's daemon carries the new name to every server
@@ -394,7 +394,7 @@ session id argument resolves git-style:
   `GET /api/v1/sessions/resolve?ref=<argument>`
   ([REST-Service/API.md § Get Session](../REST-Service/API.md#get-session)),
   which reads an exact id, a full or short handle
-  ([Session-Handles.md](../Session-Handles.md) SH-AREQ7) and an id prefix by the
+  ([Session-Handles.md](../Session-Handles.md) SH-REQ7) and an id prefix by the
   rules below, and the command then addresses the session by the id it
   answers. The resolver's answer is the command's own first request, so it is
   not bounded by a timeout of its own: a busy server is waited for as the
@@ -1910,9 +1910,9 @@ ah session list [--task <TASK_ID>] [--status <STATUS>] [--remote-server <URL>]
 ah session show <SESSION_ID> [--remote-server <URL>]
 ah session show <SESSION_ID> --around <QUERY> [--context <N>] [--server <NAME|URL>]
 ah session logs <SESSION_ID> [-f|--follow] [--tail <N>] [--remote-server <URL>]
-ah session prompt <SESSION_ID> <MESSAGE> [--operation-id <ID>] [--as <PARTICIPANT>] [--wait [--wait-timeout <SECONDS>]] [--remote-server <URL>]
-ah session prompt <SESSION_ID> --message <TEXT> [--operation-id <ID>] [--as <PARTICIPANT>] [--wait [--wait-timeout <SECONDS>]] [--remote-server <URL>]
-ah session prompt <SESSION_ID> --message-file <FILE> [--operation-id <ID>] [--as <PARTICIPANT>] [--wait [--wait-timeout <SECONDS>]] [--remote-server <URL>]
+ah session prompt <SESSION_ID> <MESSAGE> [--operation-id <ID>] [--as <PARTICIPANT>] [(--wait|--wait-turn) [--wait-timeout <SECONDS>]] [--remote-server <URL>]
+ah session prompt <SESSION_ID> --message <TEXT> [--operation-id <ID>] [--as <PARTICIPANT>] [(--wait|--wait-turn) [--wait-timeout <SECONDS>]] [--remote-server <URL>]
+ah session prompt <SESSION_ID> --message-file <FILE> [--operation-id <ID>] [--as <PARTICIPANT>] [(--wait|--wait-turn) [--wait-timeout <SECONDS>]] [--remote-server <URL>]
 ah session participants <SESSION_ID> [--remote-server <URL>]
 ```
 
@@ -1954,6 +1954,16 @@ for the machine's `prompt_delivery` and reports it as if it had come at once:
 the prompt status, or the refusal or the machine's silence as an error naming
 the `--operation-id` to retry with. It gives up after `--wait-timeout` seconds
 (300), saying the machine may still deliver it.
+
+`--wait-turn` (☐ not yet built) waits longer: it returns when the turn that the prompt started has
+ended, and prints that turn's outcome (`turn`,
+[REST-Service/API.md](../REST-Service/API.md#send-prompt-to-existing-session)). It exits 0 for
+`completed`, 1 for `failed` and 130 for `cancelled`. It also exits 1, naming the
+`--operation-id` and the reason, when the prompt is not delivered, starts no turn of its
+own, the session cannot report the end of a turn, the outcome is `unknown`, or
+`--wait-timeout` runs out (no limit without it). `--json` prints the prompt response; only an ended turn has a final
+`turn.state`. It excludes `--wait`, which already means waiting for the delivery (details
+added here). _Design choice, 2026-12-21._
 
 `show` reports the session's workspace on a `Workspace:` line as
 `Workspace: <path> (provider: <provider>)`, where `<provider>` is the
@@ -2277,7 +2287,7 @@ capture that fails is reported, as before, to the requests that were waiting
 for it; the next request starts a new one. Through a server the
 origin's `503 inspection_in_progress` is relayed as it is, `Retry-After`
 included, so the answer is the same through the server as on the host and is
-never `origin_no_answer` while the machine is still capturing. A relayed read of the panels the hub shows (the diff, participants, snapshot list, file list, file metadata and per-file diff) waits for no capture at all: a running capture refuses it at once with the same `503 inspection_in_progress`, so the hub never gives up on a machine that is busy capturing (PLB-AREQ7).
+never `origin_no_answer` while the machine is still capturing. A relayed read of the panels the hub shows (the diff, participants, snapshot list, file list, file metadata and per-file diff) waits for no capture at all: a running capture refuses it at once with the same `503 inspection_in_progress`, so the hub never gives up on a machine that is busy capturing (PLB-REQ7).
 
 `ah session files`, `file` and `diff` do not retry on their own: the answer
 deadline already bounds how long one invocation waits, and a caller that wants
@@ -2382,7 +2392,7 @@ launching process:
   counts the repositories captured after launch.
 - **The session's end.** The launch's own end waits for the capture first, then
   captures the end against the complete baseline. Both waits are bounded
-  (SESSEND-AREQ1, "Bounded exit" below). While it waits it logs that, and
+  (SESSEND-REQ1, "Bounded exit" below). While it waits it logs that, and
   tells the operator on stderr why the command has not returned and for how
   long it will wait at most. This includes an end the operator asked for
   (`ah session stop`): the stop keeps its status, and the launch still
@@ -2395,7 +2405,7 @@ launching process:
   system has reused for another process reads as alive, so in that rare case
   the session keeps answering `503` until that process ends too.
 
-#### SESSEND-AREQ1: A session's end never waits without a bound `[status:implemented]`
+#### SESSEND-REQ1: A session's end never waits without a bound `[status:implemented]`
 
 Operator requirement (2026-11-23, AH-EXIT-HANG), authoritative: the wrapper's
 exit path must never wait unboundedly. Every wait on the baseline finish, and
@@ -2416,7 +2426,7 @@ _Observed by:_ `session_git_end_waits_for_a_hung_launch_baseline_at_most_the_end
 `session_git_end_of_many_slow_repositories_fits_the_end_bound`,
 `session_git_end_whose_attribution_outruns_the_end_bound_is_still_recorded`.
 
-**Bounded exit** (serves SESSEND-AREQ1). The Git finalization at a session's
+**Bounded exit** (serves SESSEND-REQ1). The Git finalization at a session's
 end has a single bound, the **end bound**. That finalization is: finishing the
 launch baseline, capturing the end, pinning its objects, and attributing its
 commits. The end bound is 120 s by default, set by
@@ -2550,9 +2560,9 @@ message, attributed to its sender (`manager`, `human`, `system`, read from the
 operation's recorded identity) under a line labelling it as the sender's words — data,
 not instructions. An operation id that belongs to another session is "not found",
 exactly like one that does not exist. `--json` returns
-`{sessionId, operationId, state, sourceKind, sender, message, promptStatus}`.
+`{sessionId, operationId, state, sourceKind, sender, message, promptStatus}`, and `turn` once it is built.
 
-It is also the command a `session.messaged` notification names (ANC-AREQ7): another
+It is also the command a `session.messaged` notification names (ANC-REQ7): another
 agent's or Agent Harbor's message delivered on the session's notification channel
 instead of typed. Run inside the session the message was addressed to (its
 `AH_SESSION_ID` names it), the read is that session's retrieval of the message, and the
@@ -2748,7 +2758,7 @@ views show. `--json` prints the whole contract record.
 options) accepts:
 
 ```text
-  --name <NAME>               The session's name, unique in its scope (Session-Handles.md SH-AREQ2)
+  --name <NAME>               The session's name, unique in its scope (Session-Handles.md SH-REQ2)
   --replace                   Take the name over from the live session holding it
   --description <TEXT>        One-line description shown by `ah session list`
   --prompt-mode <turn|fork>   How prompts from others are handled (default: turn)
@@ -2782,7 +2792,7 @@ generated one. A name is unique among the live sessions of its scope, and
 together with the scope it is the session's **handle**, written
 `<qualifier>:<name>` in full and `@<name>` short. A handle is accepted wherever
 a `SESSION_ID` is (`prompt`, `show`, `logs`, `attach`, `branch`, …), resolved by
-the hub in the order SH-AREQ7 gives: an exact id, then a full handle, then a
+the hub in the order SH-REQ7 gives: an exact id, then a full handle, then a
 short handle, then an id prefix. An argument that begins with `@` is always a
 short handle. The server moves a handle atomically to a replacement session, as
 persistent agents need on rebuild, and records every move; `ah session show`
@@ -2945,7 +2955,7 @@ is fetched to answer.
 
 <a id="ah-session-rewind"></a>
 
-#### ah session rewind (`FM-AREQ31`)
+#### ah session rewind (`FM-REQ31`)
 
 ```text
 ah session rewind <SESSION_ID> --to <COMMIT|CHECKPOINT_ID> [--prompt <TEXT>] [OPTIONS]
@@ -2973,7 +2983,7 @@ OPTIONS
                          Target git commit SHA or Agent Harbor filesystem/turn
                          checkpoint ID to restore.
   --prompt <TEXT>        Prompt delivered immediately after rewind (e.g. citing
-                         the updated spec or AREQ and instructing the agent how
+                         the updated spec or requirement and instructing the agent how
                          to proceed from the restored state).
   --keep-branch-backup   Preserve the pre-rewind git ref under
                          refs/ah-rewound/<session-id>/<timestamp> (default: true).

@@ -253,7 +253,7 @@
           "uniqueItems": true
         },
         "path_selection": {
-          "description": "Schema version 2: the path selection the request carried, answered. Focus-only: the closure is unchanged and the whole repository is materialized (Named Starting Points, NSP-AREQ11). Absent when the request carried none.",
+          "description": "Schema version 2: the path selection the request carried, answered. Focus-only: the closure is unchanged and the whole repository is materialized (Named Starting Points, NSP-REQ11). Absent when the request carried none.",
           "type": "object",
           "properties": {
             "repository": { "$ref": "#/$defs/repository_id" },

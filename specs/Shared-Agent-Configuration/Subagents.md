@@ -11,7 +11,7 @@ last_updated: 2026-12-06
 # Custom subagents
 
 > ☐ Proposed. Part of [Shared Agent Configuration](README.md). Serves
-> SAC-AREQ2 and SAC-AREQ3.
+> SAC-REQ2 and SAC-REQ3.
 
 A **subagent** is a named helper the main agent can delegate to, with its own
 prompt, tool set and model. Claude Code, Codex, Gemini CLI, Qwen Code, Copilot

@@ -4,13 +4,13 @@ This document consolidates all brand identity rules for Agent Harbor. It is the
 single source of truth for the name, logo, color palette, and usage guidelines
 across every surface (TUI, web, documentation, marketing).
 
-## Authoritative Requirements
+## Requirements
 
 Requirements the operator stated or confirmed
-([Spec-Driven-Development.md § Authoritative Requirements vs. Design](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
+([Spec-Driven-Development.md § Requirements vs. Design](../ah-lib/guides/Spec-Driven-Development.md#requirements-vs-design)).
 Only the operator changes them.
 
-### BSG-AREQ1: The app icon is brand cyan on navy
+### BSG-REQ1: The app icon is brand cyan on navy
 
 _Non-negotiable constraint. The operator's decision of 2026-11-05 on request
 R29 ("I don't like the icon of the app … they are barely legible when sitting
@@ -41,9 +41,9 @@ background, so it reads on any Dock.
 _Observed by:_ `test_master_matches_brand_style_guide` (the master uses
 exactly this table's colors).
 
-### BSG-AREQ2: The app icon is legible at Dock size
+### BSG-REQ2: The app icon is legible at Dock size
 
-_Stated 2026-11-05 with BSG-AREQ1. **The 4.5:1 threshold is proposed, not
+_Stated 2026-11-05 with BSG-REQ1. **The 4.5:1 threshold is proposed, not
 the operator's:** the operator stated no number, so the threshold is WCAG
 2.2 AA's text contrast, stricter than its 3:1 for graphics. The operator may
 raise it._
@@ -108,9 +108,9 @@ While the logo uses a 12-color gradient, the UI across all properties uses a sim
 
 ### App Icon
 
-_Serves: BSG-AREQ1, BSG-AREQ2._
+_Serves: BSG-REQ1, BSG-REQ2._
 
-One master, `scripts/app_icon/master.json`, holds the BSG-AREQ1 coloring;
+One master, `scripts/app_icon/master.json`, holds the BSG-REQ1 coloring;
 `scripts/app_icon/icon.py` holds the 12-dot geometry and renders it. Every icon
 asset is generated from them by `python3 -m scripts.app_icon.generate`
 (`scripts/generate-electron-icons.sh` runs it), and none is edited by hand:
@@ -132,7 +132,7 @@ Its badge disk uses the same dark slate family as the app icon's tile.
 To review a recoloring, render a contact sheet
 (`just app-icon-contact-sheet <candidates.json> <out>`): every candidate at
 Dock sizes on light and dark Docks, beside neighbouring app icons, with the
-BSG-AREQ2 contrast measured.
+BSG-REQ2 contrast measured.
 
 ### Logo Gradient (12 Colors)
 

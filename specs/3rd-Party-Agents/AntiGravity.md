@@ -530,7 +530,7 @@ These gaps are tracked in
 
 ### Credential switching
 
-Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-AREQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
+Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-REQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
 
 **Native login rewritten:** `~/.gemini/antigravity-cli/antigravity-oauth-token`, read only because agy's own keyring-unavailable marker is fresh (the run also hides the session bus). **Routing:** `HTTPS_PROXY` + `SSL_CERT_FILE`; Cloud Code, Unleash and the token endpoint answered by the probe and `llm-api-proxy test-server`. **Sessions:** `agy -p` and the TUI (theme and terms screens answered).
 
@@ -583,4 +583,4 @@ records for each version range.
 
 ## Cloud Sessions (Remote Agents)
 
-For Google Antigravity's cloud-hosted Remote Agents (`agy --remote-agent`, `antigravity.google.com`), including live-measured VM specs, quota mechanics, and the `aicode.googleapis.com` + Remote Control remote LLM proxy requirement (`RLP-AREQ9`), see [AntiGravity-Cloud.md](AntiGravity-Cloud.md) (verified 2026-12-14).
+For Google Antigravity's cloud-hosted Remote Agents (`agy --remote-agent`, `antigravity.google.com`), including live-measured VM specs, quota mechanics, and the `aicode.googleapis.com` + Remote Control remote LLM proxy requirement (`RLP-REQ9`), see [AntiGravity-Cloud.md](AntiGravity-Cloud.md) (verified 2026-12-14).

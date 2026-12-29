@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: UIK-M4 built 2026-12-18 (both monitors on the kit, the guard, the before/after review report); awaiting the operator's visual review, then ah milestone complete UIK-M4. The tui-kit package export (needs just repin-webui-deps) is deferred. UIK-M2's spec entry pending; UIK-M2b planned; UIK-M2c (audio, safe SVG) built, its spec entry (AFB-AREQ7) pending.
+  :next_steps: UIK-M4 built 2026-12-18 (both monitors on the kit, the guard, the before/after review report); awaiting the operator's visual review, then ah milestone complete UIK-M4. The tui-kit package export (needs just repin-webui-deps) is deferred. UIK-M2's spec entry pending; UIK-M2b planned; UIK-M2c (audio, safe SVG) built, its spec entry (AFB-REQ7) pending.
   :last_updated: 2026-12-18
   :current_milestone: UIK-M4
-  :executive_summary: The operator approved one UI kit behind question forms and extension pages (UIK-AREQ1 to UIK-AREQ5 and five design decisions, 2026-12-17): a shared token bridge and stylesheet, a Question Kit and an Extension Page Kit over it, and a TUI helper. Implementation next.
+  :executive_summary: The operator approved one UI kit behind question forms and extension pages (UIK-REQ1 to UIK-REQ5 and five design decisions, 2026-12-17): a shared token bridge and stylesheet, a Question Kit and an Extension Page Kit over it, and a TUI helper. Implementation next.
   :manager: @agy-cloud-mgr
   :landing_branch: agents
   :END:
@@ -40,7 +40,7 @@
   open question form does not follow a theme switch; the feedback kit's
   =--ah-warning= and =--ah-active= are named against the statuses they map
   to; plugin TUI frames use the terminal's 16 colours, which the TUI's
-  true-colour account theme (TCT-AREQ3) does not repaint.
+  true-colour account theme (TCT-REQ3) does not repaint.
 
   Executors: home-pc (this branch). The TUI compositor change in UIK-M3 is
   Rust in =ah-tui=; it needs a host with room for the crate's tests.
@@ -56,10 +56,10 @@
 
 *** Deliverables
     - [X] Ledger row R82 in milestones/2026-11-05-Operator-Requests-Ledger.milestones.org quotes the operator's words of 2026-12-16 16:26 and names the owner.
-    - [X] specs/Design-System/UI-Kit.md: UIK-AREQ1 to UIK-AREQ5 (proposed), the token contract, how the tokens arrive per context, the shared foundation, the Question Kit, the Extension Page Kit, ah-tui-kit, the authoring guide's outline, guards and compatibility.
+    - [X] specs/Design-System/UI-Kit.md: UIK-REQ1 to UIK-REQ5 (proposed), the token contract, how the tokens arrive per context, the shared foundation, the Question Kit, the Extension Page Kit, ah-tui-kit, the authoring guide's outline, guards and compatibility.
     - [X] Cross-references from Design-System.md, Agent-Feedback.md (§ The feedback kit), Plugin-Framework.md (§ The Frame Protocol) and Extensions.md.
-    - [X] The operator approves UIK-AREQ1 to UIK-AREQ5 and the design, or amends them; open decisions answered (approved 2026-12-17, question q-20261216T151459-f8cfcc, relayed by agy-cloud-mgr).
-    - [X] The decisions and the operator's note on script are written into the spec (§ Decisions, UIK-AREQ4, § Tones, § Compatibility).
+    - [X] The operator approves UIK-REQ1 to UIK-REQ5 and the design, or amends them; open decisions answered (approved 2026-12-17, question q-20261216T151459-f8cfcc, relayed by agy-cloud-mgr).
+    - [X] The decisions and the operator's note on script are written into the spec (§ Decisions, UIK-REQ4, § Tones, § Compatibility).
 
 *** Manual steps required
     - Done 2026-12-17: the operator reviewed the draft on origin/ah-ui-kit-wip and decided (verbatim ids): u0_approve = approve_and_build; u1_opt_in = root_class_ah_kit; u2_tui_colors = map_16_ansi; u3_scoping = build_prefix_layer; u4_legacy_vars = rename_breaking; u5_state = plugin_rerenders. With the note, verbatim: "Please note that I never meant to outlaw the use of JavaScript in extensions. FastHTML (the content inside custom question forms) also allows the use of JavaScript in general, although agents should rarely use it (only when the use of interactivity in the question form strongly enhances the expected decision making of the operator)."
@@ -74,7 +74,7 @@
 
 *** Spec Changes
     - spec: specs/Design-System/UI-Kit.md
-      sections: Authoritative requirements; The token contract; How the tokens arrive; The shared foundation; The Question Kit; The Extension Page Kit; Guards; Compatibility
+      sections: Requirements; The token contract; How the tokens arrive; The shared foundation; The Question Kit; The Extension Page Kit; Guards; Compatibility
       summary: New spec: one UI kit for question forms and extension pages, a shared foundation over the theme tokens and two layers, plus a TUI helper; the operator's five decisions and note on script applied.
       commits: b65a693a5e (draft on ah-ui-kit-wip); the approved text lands on agents with this plan
       approval: approved 2026-12-17 by operator (relayed by agy-cloud-mgr)
@@ -85,7 +85,7 @@
       approval: approved 2026-12-17 by operator (relayed by agy-cloud-mgr)
 
 *** Implementation Details
-    - The draft was reviewed on origin/ah-ui-kit-wip and changed only by the operator's decisions: the legacy status tokens, callout modifiers and button classes are renamed with no aliases (u4), and UIK-AREQ4 no longer forbids script; it says the kit needs none and quotes the operator's guidance on when a question form may use it.
+    - The draft was reviewed on origin/ah-ui-kit-wip and changed only by the operator's decisions: the legacy status tokens, callout modifiers and button classes are renamed with no aliases (u4), and UIK-REQ4 no longer forbids script; it says the kit needs none and quotes the operator's guidance on when a question form may use it.
     - "FastHTML" in the operator's note is the operator's name for a question form's content; the spec quotes it verbatim and defines nothing new under that name.
 
 *** Key Source Files
@@ -180,7 +180,7 @@
     - [X] The WebUI's feedback frame posts =ah.feedback.theme= on every theme change while a form is open (=FeedbackFormFrame.tsx=).
     - [X] The portable subset's allowlist admits the kit's new classes and ARIA state attributes; the templates validate.
     - [X] The rename with no aliases (spec § Tones, § Compatibility): =--ah-success=, =--ah-error=, =--ah-warning=, =--ah-active= become =--ah-tone-*=; the callout modifiers =ah-warning=, =ah-danger=, =ah-success= become =ah-tone-<state>=; =button.ah-primary= and =button.ah-danger= become =ah-btn-primary= and =ah-btn-danger=. Renamed together in =feedback-kit.css=, =feedback-kit.md=, the templates (=confirm-diff-diagram= uses =ah-danger=), =FEEDBACK_KIT_TOKENS= (now =UI_KIT_TOKENS=) and =ah-lib/guides/Authoring-Questions-For-Operators.md= if it names one.
-    - [X] =feedback-kit.md= points to the foundation's catalog, documents the tone classes, and states the script guidance of UIK-AREQ4 (rarely, only when interactivity strongly improves the operator's decision; such a form is not portable).
+    - [X] =feedback-kit.md= points to the foundation's catalog, documents the tone classes, and states the script guidance of UIK-REQ4 (rarely, only when interactivity strongly improves the operator's decision; such a form is not portable).
 
 *** Verification
     - test_name: feedback kit templates render unchanged
@@ -194,7 +194,7 @@
       falsifying_mutation: not posting ah.feedback.theme leaves the old fill and turns the test red (applied to FeedbackFormFrame.tsx 2026-12-17: the submit stayed rgb(143, 245, 255); restored)
       negative_control: a form that ignores the message keeps working on its opening theme (story IgnoresTheme: data-theme dark and its background unchanged after the switch, and it submits)
     - test_name: portable subset admits the kit
-      description: A form using every kit class validates as portable; adding an external script (src https://...) makes it non-portable. Amended 2026-12-18 by UIK-M2b (AFB-AREQ6, q-20261217T231142-49bb0b): inline and content-directory script and video are portable.
+      description: A form using every kit class validates as portable; adding an external script (src https://...) makes it non-portable. Amended 2026-12-18 by UIK-M2b (AFB-REQ6, q-20261217T231142-49bb0b): inline and content-directory script and video are portable.
       status: passing 2026-12-18 (just test-ui-kit, question-kit.test.ts; each template gives its declared verdict: portable-decision, chart-with-control and notice-video portable, compare-designs and confirm-diff-diagram not, with their violations)
       vacuity_guard: the form holds every class of the allowlist, and the allowlist names every class the kit CSS defines (at least 40)
       negative_control: a disallowed property, selector, at-rule, element, event handler and an old ah- class are each reported with their line
@@ -209,7 +209,7 @@
       status: passing 2026-12-17 (scripts/test-question-kit-visual.sh: the ah-danger callout has the plain callout's fill, var(--ah-warning) text the text colour, button.ah-danger the plain button's edge and colours, and it submits; jsdom half in question-kit.test.ts)
       negative_control: a callout with a tone class differs from the plain one
     - test_name: a question form's own script still runs
-      description: A template with an inline script runs it in the sandboxed iframe, is reported portable (amended 2026-12-18 by UIK-M2b, AFB-AREQ6: inline script is inside the portable subset; it was portable false before), and uses the kit's controls as a script-free form does.
+      description: A template with an inline script runs it in the sandboxed iframe, is reported portable (amended 2026-12-18 by UIK-M2b, AFB-REQ6: inline script is inside the portable subset; it was portable false before), and uses the kit's controls as a script-free form does.
       status: passing 2026-12-17 (scripts/test-question-kit-visual.sh, story ScriptedForm: chart-with-control in sandbox="allow-scripts" with an opaque origin draws two series through the kit and redraws on its slider, its submit fill equals the script-free KitForm's, it submits {"memoryBudgetMb":1536,"note":""}; question-kit.test.ts: the validator reports one violation, the script)
 
 *** Spec Changes
@@ -244,7 +244,7 @@
     - webui/app/scripts/ui-kit/build.ts, build-ui-kit.ts - buildFeedbackKit, inlineChartModule.
     - webui/app/src/__tests__/question-kit.test.ts - the unit guards; webui/app/scripts/question-kit-visual-check.ts, scripts/test-question-kit-visual.sh - the browser guards.
 
-** UIK-M2b: Portable subset allows `<video>` and author `<script>` (AFB-AREQ6 / R96)
+** UIK-M2b: Portable subset allows `<video>` and author `<script>` (AFB-REQ6 / R96)
    :PROPERTIES:
    :status: completed
    :depends_on: UIK-M2
@@ -252,7 +252,7 @@
    :END:
 
    Operator ruling on `q-20261217T231142-49bb0b` (2026-12-18): FastHTML must
-   support `<video>` and allow author `<script>` (AFB-AREQ6). Updates the
+   support `<video>` and allow author `<script>` (AFB-REQ6). Updates the
    portable-subset allowlist, generated `feedback-portable-subset.json`,
    validator, and kit template verdicts in `agent-harbor` (the native TUI
    `<video>` + sandboxed `<script>` renderer lives in `isonim-tui` FHA-M17).
@@ -272,13 +272,13 @@
 
 *** Spec Changes
     - spec: specs/Agent-Feedback.md
-      sections: AFB-AREQ6; The portable subset
+      sections: AFB-REQ6; The portable subset
       summary: The portable subset admits video and source from the content directory or data: URLs and inline or content-directory script; external script URLs stay violations; notice-video and scripted templates with allowed markup and CSS validate as portable.
       commits: 109b91b6b2
       approval: approved 2026-12-18 by operator (feedback q-20261217T231142-49bb0b)
     - spec: specs/Design-System/UI-Kit.md
       sections: Compatibility
-      summary: A question form's inline or content-directory script no longer makes it portable false; only an external script URL does (follows AFB-AREQ6).
+      summary: A question form's inline or content-directory script no longer makes it portable false; only an external script URL does (follows AFB-REQ6).
       commits: a6ca72e09a
       approval: approved 2026-12-18 by operator (feedback q-20261217T231142-49bb0b)
 
@@ -294,7 +294,7 @@
     - webui/app/src/__tests__/question-kit.test.ts - the uik_m2b suite and the template verdicts.
     - assets/feedback-kit/feedback-kit.md - the authors' reference.
 
-** UIK-M2c: Portable subset allows `<audio>` and safe inline/file `<svg>` (AFB-AREQ7 / R98)
+** UIK-M2c: Portable subset allows `<audio>` and safe inline/file `<svg>` (AFB-REQ7 / R98)
    :PROPERTIES:
    :status: in_progress
    :depends_on: UIK-M2
@@ -305,18 +305,18 @@
    support audio. If it can support SVG with reasonable performance through
    existing mature libraries, this is on the table too". Updates the
    portable-subset allowlist, the generated `feedback-portable-subset.json`
-   and the validator in `agent-harbor` (AFB-AREQ7); the native audio and SVG
+   and the validator in `agent-harbor` (AFB-REQ7); the native audio and SVG
    add-on modules of the FastHTML runtime live in `isonim-pm` FHA-M18.
 
 *** Deliverables
     - [X] `webui/shared/src/lib/feedback-portable-subset.ts` & `assets/feedback-kit/feedback-portable-subset.json` (via `just ui-kit-build`): admit `<audio>` and `<source>` with `controls`, `preload`, `muted`, `loop`, `src`, `type`, whose source is a file of the content directory or a `data:` URL (external `http:`, `https:`, `javascript:` sources stay violations).
-    - [X] The same allowlist admits inline `<svg>` restricted to the safe vector subset of AFB-AREQ7 (its elements and attributes, camelCase kept), and `<img>` showing an SVG file of the content directory or a `data:image/svg+xml` URL; inside `<svg>`, `script`, `foreignObject`, `animate*`, `set`, `filter`, `image` and `on*` attributes are violations.
+    - [X] The same allowlist admits inline `<svg>` restricted to the safe vector subset of AFB-REQ7 (its elements and attributes, camelCase kept), and `<img>` showing an SVG file of the content directory or a `data:image/svg+xml` URL; inside `<svg>`, `script`, `foreignObject`, `animate*`, `set`, `filter`, `image` and `on*` attributes are violations.
     - [X] `webui/app/src/__tests__/question-kit.test.ts`: the `notice-audio` and `inline-svg-diagram` fixtures (`webui/app/src/__tests__/fixtures/question-kit/`) validate as portable; negative controls for an external `<audio src="https://...">`, `<svg><foreignObject>`, `<svg><script>`, `<svg><filter>`, `<svg onclick>` and `<svg><image href="https://...">`.
 
 *** Spec Changes
     - spec: specs/Agent-Feedback.md
-      sections: AFB-AREQ7; The portable subset (Media & vector graphics, Observed by)
-      summary: The operator's R98 request recorded as AFB-AREQ7; the portable subset admits audio with content-directory or data: sources and the safe vector subset of SVG (inline and through img), names what is forbidden inside svg, and states that audio, video and SVG are add-on modules of the FastHTML runtime.
+      sections: AFB-REQ7; The portable subset (Media & vector graphics, Observed by)
+      summary: The operator's R98 request recorded as AFB-REQ7; the portable subset admits audio with content-directory or data: sources and the safe vector subset of SVG (inline and through img), names what is forbidden inside svg, and states that audio, video and SVG are add-on modules of the FastHTML runtime.
       commits: 72e677f09b
       approval: pending
 
@@ -349,7 +349,7 @@
     - [X] =client-runtime.ts= draws =figure[data-ah-chart]= after each morph with the shared chart module (bounded JSON, DOM calls).
     - [X] =js-libs/plugin-host/src/tui-kit.ts= (=ah-tui-kit=): tones, =seg=, =line=, =columns=, =stackedBar=, =kpis=, glyph sets, control stripping.
     - [X] =ah-tui='s plugin compositor maps the 16 colour indices of a plugin frame to the TUI theme's roles at the =truecolor= and =256= rungs and drops colour at =none=; the TUI sends the =theme= contribution event with =base=, =depth= and =glyphs=.
-    - [X] =ah-lib/guides/Authoring-Extension-Pages.md=, mirroring =Authoring-Questions-For-Operators.md= (spec § Authoring guide), including when script is warranted (UIK-AREQ4).
+    - [X] =ah-lib/guides/Authoring-Extension-Pages.md=, mirroring =Authoring-Questions-For-Operators.md= (spec § Authoring guide), including when script is warranted (UIK-REQ4).
 
 *** Verification
     - test_name: extension panel follows a theme switch
@@ -364,7 +364,7 @@
       negative_control: a valid spec in the same frame shape is drawn, while oversized (64 KiB+), non-JSON, markup, non-numeric, too many series and unknown-type specs leave only the figcaption
       falsifying_mutation: building the SVG with innerHTML makes the injected element appear and turns the test red
     - test_name: tui-kit output
-      description: tui-kit emits only the 16-colour SGR indices of TCT-AREQ2's mapping and the bold, dim and reverse attributes; lines never exceed the width; control characters never pass.
+      description: tui-kit emits only the 16-colour SGR indices of TCT-REQ2's mapping and the bold, dim and reverse attributes; lines never exceed the width; control characters never pass.
       status: passing 2026-12-18 (js-libs/plugin-host/tests/tui-kit.test.ts, 8 tests, in just test-ui-kit: 3000 seeded random rounds of line, columns, stackedBar and kpis over control, escape, wide, combining and emoji text)
       vacuity_guard: the random run cuts more than 100 lines with an ellipsis, feeds more than 100 inputs with wide or zero-width text, and sees every emitted SGR parameter (0, 1, 2, 7, 31-34)
       negative_control: the hostile input does carry ESC, BEL, CSI, CR, LF and RLO before the kit strips them
@@ -378,7 +378,7 @@
 *** Spec Changes
     - spec: specs/Design-System/UI-Kit.md
       sections: The Extension Page Kit; ah-tui-kit: the TUI side (tone table, helpers, palette parity table)
-      summary: Records what the build settled within the approved design: the extension layer's classes (ah-panel-meta, ah-panel-actions, ah-panel-section, ah-hide-narrow) and its 40 ch container query; each tone's SGR and TUI role; the reverse table of palette parity (5 and 6 take the warning and primary roles, 8 is muted as a foreground and the raised surface as a background); the interim rung (16 under a terminal theme, else truecolor) and glyphs (unicode) until TCT-AREQ4's ladder is detected.
+      summary: Records what the build settled within the approved design: the extension layer's classes (ah-panel-meta, ah-panel-actions, ah-panel-section, ah-hide-narrow) and its 40 ch container query; each tone's SGR and TUI role; the reverse table of palette parity (5 and 6 take the warning and primary roles, 8 is muted as a foreground and the raised surface as a background); the interim rung (16 under a terminal theme, else truecolor) and glyphs (unicode) until TCT-REQ4's ladder is detected.
       commits: 8cdd0b37bf
       approval: approved 2026-12-18 by operator (feedback q-20261218T030327-a45e72)
     - spec: specs/Plugin-Framework.md
@@ -390,7 +390,7 @@
 *** Implementation Details
     - The extension layer's source is assets/ui-kit/extension-kit.css, built by just ui-kit-build into assets/ui-kit/built/extension-kit.css (@layer ah-kit, :where(.ah-kit) prefix, no bridge rule of its own). app.tsx imports the scoped build and the layer after app.css; Storybook injects both in the one #ah-ui-kit-scoped style the leak check switches.
     - client-runtime.ts imports assets/ui-kit/ah-chart.js (typed by ah-chart.d.ts) and calls drawDeclaredCharts on the box after every morph, inside a try so a chart can never break a frame.
-    - The account theme of TCT-AREQ3 and the fallback ladder of TCT-AREQ4 are not built in ah-tui yet, so the palette-parity test uses solarized-dark, which is made from WebUI tokens exactly as account themes will be, and composites at each rung explicitly. plugin_color_depth and plugin_glyphs in plugin_panel.rs are the one place the ladder plugs in.
+    - The account theme of TCT-REQ3 and the fallback ladder of TCT-REQ4 are not built in ah-tui yet, so the palette-parity test uses solarized-dark, which is made from WebUI tokens exactly as account themes will be, and composites at each rung explicitly. plugin_color_depth and plugin_glyphs in plugin_panel.rs are the one place the ladder plugs in.
     - The plugin compositor in ah-plugin-protocol keeps composite_ansi_into_rect unchanged (no remap) and adds composite_ansi_into_rect_with(…, &FramePalette); ah-tui's LivePluginPanels and composite_plugin_tui_frame use the latter. The theme event is sent per contribution through the dashboard feed, like box reports, and again after a reconnect.
     - The package export @agent-harbor/plugin-host/tui-kit is not added here: a change to a workspace manifest needs a WebUI dependency repin (just repin-webui-deps, a Nix build of the Yarn cache), so it lands with UIK-M4, whose plugins are its first importers. The plugin host runs under tsx, so a first-party plugin can import the source module meanwhile.
     - The browser checks must run outside the driving session's process group on bare-002 (systemd-run --user --wait): twice a SIGTERM at the end of a run killed the session and the browser.

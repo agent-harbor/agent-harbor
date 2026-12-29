@@ -12,12 +12,12 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: The operator never sees a typed passphrase on the screen, can change the vault passphrase to one they remember, and never types it to add an account to the remote LLM proxy.
-  :related_specs: [[file:../specs/Credential-Automation.md][Credential-Automation.md]] (CRED-AREQs), [[file:../specs/CLI/credentials.md][CLI/credentials.md]] (§ ah credentials unlock / lock, VAULT UNLOCK ORDER; § mint; § push), [[file:../specs/Credential-Minting-and-Sync.md][Credential-Minting-and-Sync.md]] (pending removals), [[file:../specs/Remote-LLM-Proxy-Held-Login-Custody.md][Remote-LLM-Proxy-Held-Login-Custody.md]] (§ The proxy host's vault device)
+  :related_specs: [[file:../specs/Credential-Automation.md][Credential-Automation.md]] (CRED-REQs), [[file:../specs/CLI/credentials.md][CLI/credentials.md]] (§ ah credentials unlock / lock, VAULT UNLOCK ORDER; § mint; § push), [[file:../specs/Credential-Minting-and-Sync.md][Credential-Minting-and-Sync.md]] (pending removals), [[file:../specs/Remote-LLM-Proxy-Held-Login-Custody.md][Remote-LLM-Proxy-Held-Login-Custody.md]] (§ The proxy host's vault device)
   :END:
 
   The specs define the behaviour; this file only plans the work. The
   operator's decisions of 2026-11-25 are below in their own words; VP0
-  turns them into authoritative requirements in the specs, and the later
+  turns them into requirements in the specs, and the later
   milestones implement those requirements, not this text.
 
 ** The operator's decisions (2026-11-25), verbatim where quoted
@@ -90,8 +90,8 @@
    :END:
 
 *** Goal
-    Each of decisions 1-3 is an authoritative requirement in
-    =specs/Credential-Automation.md= (next free IDs after =CRED-AREQ10=),
+    Each of decisions 1-3 is a requirement in
+    =specs/Credential-Automation.md= (next free IDs after =CRED-REQ10=),
     stated as an outcome, with its detail in the CLI and sync specs, so
     VP1-VP4 can be reviewed against the specs alone.
 
@@ -99,7 +99,7 @@
     - [x] An AREQ: a passphrase or secret typed at any =ah= prompt on a
           terminal is never echoed; a non-terminal stdin is read as today.
           CLI/credentials.md says so where it describes prompts.
-    - [x] An AREQ and a CLI section for a passphrase-change command (name it
+    - [x] A requirement and a CLI section for a passphrase-change command (name it
           in the spec, e.g. =ah credentials passphrase change=): re-wraps
           this device's vault key (and every other passphrase-wrapped item
           of this store, such as the 2FA factor store) under a new
@@ -112,7 +112,7 @@
           every other device (and any shared =umk.json= copy) keeps its
           own wrapping and must be changed there too, and what happens to a
           device left on the old one.
-    - [x] An AREQ (or a clause of an existing one) that a store run by a
+    - [x] A requirement (or a clause of an existing one) that a store run by a
           service account, such as the remote LLM proxy's, can be given
           the passphrase non-interactively (=AH_VAULT_PASSPHRASE_FILE=,
           already read by =vault_unlock.rs=) so =mint=, =add=, =import=
@@ -125,8 +125,8 @@
 
 *** Spec Changes
     - spec: specs/Credential-Automation.md
-      sections: Overview; Implementation Status; Authoritative Requirements (CRED-AREQ11, CRED-AREQ12, CRED-AREQ13); The Vault Passphrase on a Device
-      summary: Adds CRED-AREQ11 (no echo of a secret typed at a prompt), CRED-AREQ12 (a per-device vault passphrase change, all or nothing) and CRED-AREQ13 (a service account's store gets its passphrase from AH_VAULT_PASSPHRASE_FILE; the default file is never read under AH_HOME), and the design that serves them: the shared prompt, the items re-wrapped, the staged change with its two-state journal (rolled back before the commit, finished after it), other devices.
+      sections: Overview; Implementation Status; Requirements (CRED-REQ11, CRED-REQ12, CRED-REQ13); The Vault Passphrase on a Device
+      summary: Adds CRED-REQ11 (no echo of a secret typed at a prompt), CRED-REQ12 (a per-device vault passphrase change, all or nothing) and CRED-REQ13 (a service account's store gets its passphrase from AH_VAULT_PASSPHRASE_FILE; the default file is never read under AH_HOME), and the design that serves them: the shared prompt, the items re-wrapped, the staged change with its two-state journal (rolled back before the commit, finished after it), other devices.
       commits: a939cf184f
       approval: approved 2026-11-25 by operator (relayed by fleet-proxy)
     - spec: specs/CLI/credentials.md
@@ -146,7 +146,7 @@
       approval: approved 2026-11-25 by operator (relayed by fleet-proxy)
     - spec: specs/Platform-Login-and-Credential-Sync.md
       sections: Unlock Paths
-      summary: One sentence and a link: each device changes its own passphrase without rotating the UMK (CRED-AREQ12).
+      summary: One sentence and a link: each device changes its own passphrase without rotating the UMK (CRED-REQ12).
       commits: a939cf184f
       approval: approved 2026-11-25 by operator (relayed by fleet-proxy)
 
@@ -158,10 +158,10 @@
     - Atomicity is staged files and a journal in two states: =prepared= is rolled back, =committed= (written after every item is in place) is finished, so an interruption before the commit leaves the old passphrase only and one after it leaves no old-passphrase wrapping behind. A single rename cannot do it: =umk.json= and =this-device.json= are both wrapped under the Root Unlock Key and must change together, and the factors and =.enc= files are separate files. An OS file lock (released when the process ends) excludes concurrent changes; a reader stats the journal and takes the lock only when one exists, so ordinary opens pay one =stat=. The recovery runs before a vault open, a 2FA factor read and a passphrase-encrypted registry credential read, since the last two do not always open the vault.
     - Re-wrapped items: =umk.json= (fresh Argon2id salt; Secret Key and costs kept), =this-device.json=, the 2FA factors, and the =.enc= registry credentials that the current passphrase opens (others are left and reported). A posted enrollment (=pending-enrollment.json=) refuses the change.
     - The command never writes a passphrase source; it names the one that supplied the old passphrase (=stale_source=).
-    - The default file stays unread under =AH_HOME= (kept, with the reasons now in the spec: it is the default store's own passphrase, and AH_HOME is the isolation tests rely on, CRED-AREQ10).
+    - The default file stays unread under =AH_HOME= (kept, with the reasons now in the spec: it is the default store's own passphrase, and AH_HOME is the isolation tests rely on, CRED-REQ10).
     - The VAULT UNLOCK ORDER in CLI/credentials.md did not list =AH_VAULT_PASSPHRASE_FILE=, the systemd credential (Q75) or the default file; it now lists them as =vault_unlock.rs= applies them.
     - Defect 2 has a third candidate cause found from reading: =--dry-run= never prompts, the proxy store has no non-interactive passphrase, and a locked vault withholds every agent login under the "rotating logins" wording.
-    - Review (2026-11-25), changes made to the implementer's draft: the journal gained the =committed= state (the draft's =.passphrase-old= files outlived a crash between the commit and their removal, leaving the old passphrase able to open a copy of the UMK, and needed a directory scan by every opener to find); openers no longer take the lock on every open; the recovery also guards the factor store and =.enc= reads; the spec now says a running daemon holds the old passphrase and is restarted; CRED-AREQ11 no longer promises piped input is read "as before" (the encrypted-account prompt trimmed all trailing whitespace; the shared prompt removes only the line terminator); a Planned Changes entry marks the new CLI behaviour unimplemented. The other decisions above were kept.
+    - Review (2026-11-25), changes made to the implementer's draft: the journal gained the =committed= state (the draft's =.passphrase-old= files outlived a crash between the commit and their removal, leaving the old passphrase able to open a copy of the UMK, and needed a directory scan by every opener to find); openers no longer take the lock on every open; the recovery also guards the factor store and =.enc= reads; the spec now says a running daemon holds the old passphrase and is restarted; CRED-REQ11 no longer promises piped input is read "as before" (the encrypted-account prompt trimmed all trailing whitespace; the shared prompt removes only the line terminator); a Planned Changes entry marks the new CLI behaviour unimplemented. The other decisions above were kept.
 
 *** Verification
     - The manager reviews the spec diff before VP1 starts.
@@ -174,7 +174,7 @@
    :END:
 
 *** Goal
-    The no-echo AREQ of VP0, at every prompt in =ah= that reads a
+    The no-echo requirement of VP0, at every prompt in =ah= that reads a
     passphrase, password or secret from a terminal.
 
 *** Deliverables
@@ -187,8 +187,8 @@
 
 *** Spec Changes
     - spec: specs/Credential-Automation.md
-      sections: Implementation Status; Authoritative Requirements (CRED-AREQ11); The Vault Passphrase on a Device → Secret prompts
-      summary: The vault passphrase row records CRED-AREQ11 as implemented by the shared prompt (row now ⚠: CRED-AREQ12 and CRED-AREQ13 are still planned). Review amendment: a secret that is a document rather than a line (the provider credential JSON of mint --from-stdin) is read to end-of-input, without echo on a terminal and whole from a pipe; before, CRED-AREQ11 required one line from every non-terminal stdin, which the codex and gemini mint never did, and their pasted JSON was echoed on a terminal.
+      sections: Implementation Status; Requirements (CRED-REQ11); The Vault Passphrase on a Device → Secret prompts
+      summary: The vault passphrase row records CRED-REQ11 as implemented by the shared prompt (row now ⚠: CRED-REQ12 and CRED-REQ13 are still planned). Review amendment: a secret that is a document rather than a line (the provider credential JSON of mint --from-stdin) is read to end-of-input, without echo on a terminal and whole from a pipe; before, CRED-REQ11 required one line from every non-terminal stdin, which the codex and gemini mint never did, and their pasted JSON was echoed on a terminal.
       commits: 808d6bf9c0
       approval: approved 2026-11-26 by operator (relayed by fleet-proxy)
     - spec: specs/CLI/credentials.md
@@ -304,7 +304,7 @@
    :END:
 
 *** Goal
-    The passphrase-change AREQ and CLI section of VP0.
+    The passphrase-change requirement and CLI section of VP0.
 
 *** Deliverables
     - [x] The command as specified, with =--json= output if the CLI
@@ -321,7 +321,7 @@
       approval: approved 2026-11-26 by operator (relayed by fleet-proxy)
     - spec: specs/Credential-Automation.md
       sections: Implementation Status
-      summary: The vault passphrase row records CRED-AREQ12 as implemented (VP2); CRED-AREQ13 is still planned.
+      summary: The vault passphrase row records CRED-REQ12 as implemented (VP2); CRED-REQ13 is still planned.
       commits: this commit (VP2, branch vault-pass-vp2)
       approval: editorial
 

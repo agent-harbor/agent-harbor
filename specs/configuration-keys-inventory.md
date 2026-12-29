@@ -376,7 +376,7 @@ values are refused (`third_party_repo_agent_config_forbidden`, `third_party_repo
   or `ah open` asks before it opens the popup. Its layer is the user's own file; the system
   and managed files may set or pin it; a lower-trust layer may only make it `"ask"`
   - **CLI**: `ah config set intents.from-links.session-popup ask`
-  - **Sources**: Intents.md ("Open a session popup", INT-AREQ4)
+  - **Sources**: Intents.md ("Open a session popup", INT-REQ4)
 
 ### 5. Logging/Debug Configuration (ah-logging crate)
 
@@ -560,7 +560,7 @@ Configuration keys (re-read on every scheduler tick):
   registry (`/api/v1/cloud-sessions`) this device shares its records with; empty is local only.
   User configuration only; a catalog name, never a URL
   - **Sources**: Configuration.md §"`[cloud]` Section", 3rd-Party-Agents/Claude-Code-Web.md
-    §"Registry (CLD-AREQ1)"
+    §"Registry (CLD-REQ1)"
 - `cloud.events.silent-after` (duration, default `30m`) - How long a running cloud session may show
   no new event before `ah cloud watch` publishes `cloud.silent`. User configuration only
 - `cloud.events.coordinator-command` (array of strings, default `ai --record-event …` when `ai` is
@@ -681,7 +681,7 @@ Configuration keys (under `[anti_halting.proxy_silence]`; `on_silence` is
 security-critical, the other three are not). The underscore spelling is the only
 one accepted, because the policy floor matches the literal dotted path:
 
-- `anti_halting.proxy_silence.enabled` (boolean, default `true`, Halt-Discovery HD-AREQ8) -
+- `anti_halting.proxy_silence.enabled` (boolean, default `true`, Halt-Discovery HD-REQ8) -
   Watch the session for silence: when the proxy has seen no LLM request for `threshold`,
   classify the silence by how the last exchange ended and raise one incident per silent
   period
@@ -748,7 +748,7 @@ resolves and floors them and passes them to the recorder, which owns the launch:
   - **Sources**: Halt-Discovery.md §"Investigation of silent sessions",
     ah-lib/guides/Recording-Issues.md
 - `anti_halting.proxy_silence.investigator.prompt_file` (string, default `""`,
-  Halt-Discovery HD-AREQ9) - A file of the operator's instructions, added to the
+  Halt-Discovery HD-REQ9) - A file of the operator's instructions, added to the
   investigation's task after Agent Harbor's own (which it does not lift); empty adds none.
   Tilde-expanded and absolute; a regular UTF-8 file with no NUL byte, not only whitespace,
   at most 32 KiB. Read by the
@@ -779,7 +779,7 @@ defaults and says so:
   overload resume, and a turn that ends after a hand-off then opens no episode. Trusted scopes
   only
   - **Sources**: Halt-Discovery.md §"Resuming after an overload the proxy could not absorb"
-    (HD-AREQ6), Configuration.md §"`[anti_halting.overload_resume]` Section"
+    (HD-REQ6), Configuration.md §"`[anti_halting.overload_resume]` Section"
 - `anti_halting.overload_resume.first_interval` (duration text, default `"2m"`) - The first
   wait after the stopped turn; the wait doubles after each wake. Needs a unit (a bare number
   is refused) and must be longer than zero and no longer than `max_interval`
@@ -800,7 +800,7 @@ Codex server overload. Please resume all work. (Sent automatically by Agent Harb
 record` declares it to the capture proxy of the command it records
   (`AH_OVERLOAD_MAX_TURN_HOLD_MS`, `llm-api-proxy`'s `OverloadPolicy::max_turn_hold_ms`), and
   only while the resume is on. Trusted scopes only
-  - **Sources**: Halt-Discovery.md §"One turn's hold is capped" (HD-AREQ7)
+  - **Sources**: Halt-Discovery.md §"One turn's hold is capped" (HD-REQ7)
 
 **Subsystem Config Type**: `OverloadResumeSettings` (inside `AntiHaltingSettings`)
 
@@ -1032,35 +1032,35 @@ Configuration keys:
   the records are kept in memory only. A highly available hub needs it on. Read from the same
   layers as `llm-proxy.allow-plain-http`
   - **Sources**: Configuration.md §"`[llm-proxy]` Section (server)", LLM-Request-Capture.md
-    LRC-AREQ7, REST-Service/API.md §"Remote LLM Proxy" (`POST /api/v1/llm-proxy/usage`)
+    LRC-REQ7, REST-Service/API.md §"Remote LLM Proxy" (`POST /api/v1/llm-proxy/usage`)
 - `llm-proxy.usage-retention-days` (integer ≥ 1, default 30) - With `persist-usage` on, the days
   a stored usage record is kept after it was written
   - **Sources**: Configuration.md §"`[llm-proxy]` Section (server)", LLM-Request-Capture.md
-    LRC-AREQ7
+    LRC-REQ7
 
 - `llm-proxy.capture-dir` (string, absolute path; default the user's cache directory,
   `~/.cache/agent-harbor/request-capture` on Linux) - The root of the local capture directories,
   one per session. Exported as `AH_REQUEST_CAPTURE_ROOT`. Read from the operator's layers only
-  - **Sources**: Configuration.md §"`[llm-proxy]` Section", LLM-Request-Capture.md LRC-AREQ8
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", LLM-Request-Capture.md LRC-REQ8
 - `llm-proxy.capture-max-bytes` (integer ≥ 1, default 2147483648) - The cap on the bodies a
   session's capture directory keeps for the recorder's fallback; oldest evicted first, each
   logged. Exported as `AH_REQUEST_CAPTURE_MAX_BYTES`; passed as `raw-tls-mitm-launch
 --capture-dir-max-bytes`. Read from the operator's layers only
-  - **Sources**: Configuration.md §"`[llm-proxy]` Section", LLM-Request-Capture.md LRC-AREQ8
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", LLM-Request-Capture.md LRC-REQ8
 - `llm-proxy.capture-total-max-bytes` (integer ≥ 1, default 10737418240, pending the operator's
   decision) - The cap on every session's capture directory under the root together; past it
   each launch removes the oldest closed sessions' directories first, each logged, never a live
   one. Exported as `AH_REQUEST_CAPTURE_TOTAL_MAX_BYTES`. Read from the operator's layers only
-  - **Sources**: Configuration.md §"`[llm-proxy]` Section", LLM-Request-Capture.md LRC-AREQ9
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", LLM-Request-Capture.md LRC-REQ9
 - `llm-proxy.capture-retention-days` (integer ≥ 1, default 30) - The days a closed session's
   capture directory is kept after its last write; the next launch removes it. Exported as
   `AH_REQUEST_CAPTURE_RETENTION_DAYS`. Read from the operator's layers only
-  - **Sources**: Configuration.md §"`[llm-proxy]` Section", LLM-Request-Capture.md LRC-AREQ8
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", LLM-Request-Capture.md LRC-REQ8
 - `llm-proxy.request-fixtures` (boolean, default `false`) - Keep each request's whole body in
   the session's `requests.jsonl` (`raw-tls-mitm-launch --request-fixtures`), and write the
   per-request `plaintext/` files (`--plaintext-artifacts`), which an ordinary session never writes. Exported as
   `AH_REQUEST_FIXTURES`. Read from the operator's layers only; refused under a third-party grant
-  - **Sources**: Configuration.md §"`[llm-proxy]` Section", LLM-Request-Capture.md LRC-AREQ8,
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", LLM-Request-Capture.md LRC-REQ8,
     Agent-Request-Fixtures.md
 
 **Subsystem Config Type**: `TomlLlmProxyConfig` → `ServerConfig::llm_proxy_allow_plain_http`,

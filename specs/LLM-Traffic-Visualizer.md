@@ -394,10 +394,10 @@ tools from which we can draw lessons from." The research and its sources:
 [docs/research/2026-11-19-LLM-Traffic-View-Design-Research.md](../docs/research/2026-11-19-LLM-Traffic-View-Design-Research.md).
 This replaces the [WebUI page](#webui-page) layout above wherever they
 differ. The view is the task page's LLM centre view
-([WebUI-Task-Details-Page.md → TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons))
+([WebUI-Task-Details-Page.md → TDP-REQ24](WebUI-Task-Details-Page.md#tdp-req24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons))
 and the `/traffic/{id}` page, one component.
 
-- **LTV-AREQ1: Master/detail sized by its container.** The view lays itself
+- **LTV-REQ1: Master/detail sized by its container.** The view lays itself
   out by its container's width, measured with a `ResizeObserver`:
   - narrow (under about 900 px, the usual centre column): the list on top
     and the detail below, with a splitter;
@@ -407,7 +407,7 @@ and the `/traffic/{id}` page, one component.
   still step through the exchanges. The list's scanning columns stay
   visible at every width.
 
-- **LTV-AREQ2: A dense list that answers the agent-loop questions.**
+- **LTV-REQ2: A dense list that answers the agent-loop questions.**
   - One line of 24 px per row.
   - Columns, highest priority first:
     1. the lane gutter;
@@ -438,7 +438,7 @@ and the `/traffic/{id}` page, one component.
     - a retried call.
   - Selecting a row marks the related rows: the exchange that carries this
     row's tool results, and the one whose tools it answers.
-- **LTV-AREQ3: One filter box in the sidebars' filter language**
+- **LTV-REQ3: One filter box in the sidebars' filter language**
   ([Encrypted-Chat-History-Database.md → filter language](Encrypted-Chat-History-Database.md#filter-language-shortcuts)).
   It replaces the search box, the selects and the checkboxes.
   - Sigils: `#thread`, `@model` and `!state`. The model, not the account,
@@ -451,7 +451,7 @@ and the `/traffic/{id}` page, one component.
   - Export (HAR, JSONL) and the columns live in an overflow menu on the
     shared popup surface.
   - The query is kept in the URL.
-- **LTV-AREQ4: The detail answers "what did this turn do" first.**
+- **LTV-REQ4: The detail answers "what did this turn do" first.**
   - A header line shows the number, thread, model, status, duration and the
     wait before the first byte, prompt tokens with the cached share and Δ,
     output tokens and cost.
@@ -463,13 +463,13 @@ and the `/traffic/{id}` page, one component.
     already appear at the bottom of the central column."). The feed or the
     terminal at an exchange's moment is the row's context menu (right click,
     or the menu key / `Shift+F10` on the selected row: **Show in GUI feed**,
-    **Show in TUI at this moment**) and the `g` / `T` keys (LTV-AREQ6).
+    **Show in TUI at this moment**) and the `g` / `T` keys (LTV-REQ6).
   - `◀ ▶` step within the same thread (as `K` / `J`); their tooltips name
     the exchange they open. At the thread's first or last exchange the
     arrow is disabled and looks it (faint, no hover). The operator,
     2026-11-21: "The details view also have some buttons for prev/next which
     doesn't seem to be working" — they must work wherever the view is shown
-    (the task page keeps the selection in its URL, LTV-AREQ7).
+    (the task page keeps the selection in its URL, LTV-REQ7).
   - Every cell of a row selects it on click, the lane gutter included; rows
     show a pointer and a hover tint (the operator, 2026-11-21: "It's
     surprising that I cannot click on the rows within the list").
@@ -505,9 +505,9 @@ and the `/traffic/{id}` page, one component.
        its facts and its raw event as JSON. It is the only place the feed's
        former details and raw-event steps are shown, and with no captured
        traffic the view lists the events alone
-       ([Activity-Feed-Presentation.md → AFP-AREQ1](Activity-Feed-Presentation.md#afp-areq1-nothing-is-lost-everything-collapsed-or-hidden-can-be-expanded)).
+       ([Activity-Feed-Presentation.md → AFP-REQ1](Activity-Feed-Presentation.md#afp-req1-nothing-is-lost-everything-collapsed-or-hidden-can-be-expanded)).
   - The Terminal tab is gone: the TUI button is the live seek.
-- **LTV-AREQ5: Huge bodies never render eagerly.**
+- **LTV-REQ5: Huge bodies never render eagerly.**
   - The list is virtualized past about 200 rows.
   - The detail is fetched on selection, with an LRU cache and neighbour
     prefetch.
@@ -515,7 +515,7 @@ and the `/traffic/{id}` page, one component.
     clamped, and arrays are paged by 100.
   - Text is shown in a virtualized line viewer past 200 KB. Past 5 MB the
     viewer offers "Download / Open raw" instead (default limits).
-- **LTV-AREQ6: Keyboard first, shared with the TUI** ([Terminal UI and
+- **LTV-REQ6: Keyboard first, shared with the TUI** ([Terminal UI and
   command](#terminal-ui-and-command)):
   - `j`/`k` and `J`/`K` step through all exchanges and through the same
     thread;
@@ -532,7 +532,7 @@ and the `/traffic/{id}` page, one component.
 
   They are listed in All shortcuts.
 
-- **LTV-AREQ7: Linked to the other views.**
+- **LTV-REQ7: Linked to the other views.**
   - LLM to GUI or TUI switches the centre view and focuses or seeks the
     moment, without navigating.
   - The feed's LLM-request card offers "Open in LLM".
@@ -540,7 +540,7 @@ and the `/traffic/{id}` page, one component.
     at or before it.
   - The view, the exchange and the query are kept in the URL
     (`?view=raw-llm&x=…&q=…`).
-- **LTV-AREQ8: States.**
+- **LTV-REQ8: States.**
   - First load shows skeleton rows. A detail that is loading keeps the
     previous detail, dimmed, under a progress line.
   - An empty capture keeps today's explanation, with the config line as a
@@ -550,11 +550,11 @@ and the `/traffic/{id}` page, one component.
   - A metadata-only capture shows a slim strip.
   - Errors show Retry.
   - Live sessions show `● live`, a Follow toggle and an "N new" pill.
-- **LTV-AREQ9: One look with the rest of the WebUI.** No native selects,
+- **LTV-REQ9: One look with the rest of the WebUI.** No native selects,
   checkboxes or underlined links. The tab strip is the page's own, every menu
   uses the shared popup surface, and the background is the one shared
   background.
-- **LTV-AREQ10: The provider's prompt cache is visible.** The operator,
+- **LTV-REQ10: The provider's prompt cache is visible.** The operator,
   2026-11-21: "It would be nice to visualize somehow what was cached and
   what wasn't (I mean the caching used by the LLM providers which affects the
   pricing)". Each place shows what the provider served from its prompt cache

@@ -131,6 +131,10 @@ pub(crate) async fn bounded_probe_output(
     // Run under a server, the probe is the server's child: it gets none of the
     // server's secrets (`ah_proc_contain::server_secrets`), and keeps the rest.
     ah_proc_contain::server_secrets::scrub_tokio(&mut command);
+    // A probe of Cursor CLI's name gets none of Cursor's credentials either:
+    // the program behind that name may be another one
+    // (`crate::cursor_identity`).
+    crate::cursor_identity::clean_probe_of_cursor_cli(&mut command);
     ah_proc_contain::bounded_output::output_within_async(command, timeout).await
 }
 
@@ -198,6 +202,9 @@ pub async fn version_of(binary: &Path, timeout: Duration) -> Result<String, Vers
         }
     }
     let mut command = crate::binary_resolver::agent_command(&binary.to_string_lossy());
+    // An npm shim is started as `node <entry>`: whether it runs Cursor CLI
+    // goes by its own name.
+    crate::cursor_identity::clean_probe_of_program_named(&mut command, binary);
     command.arg("--version");
     let output = match crate::version_probe_cache::cached_output(command, |command| {
         bounded_probe_output(command, timeout)

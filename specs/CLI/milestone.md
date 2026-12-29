@@ -127,8 +127,13 @@ DESCRIPTION
   *.milestones.org in the repository).
 
 OPTIONS
-  --run-tests           Also run tests referenced by verification criteria before
-                        closing (recommended in CI / autonomous runs)
+  --run-tests           Rerun, at HEAD, every verification entry whose status is
+                        not `pending`, and refuse to close when one fails or
+                        can't be run here (☐ the run, and
+                        loops passing the flag). Every
+                        orchestrator and loop closes with this flag. Without
+                        it, the gate trusts the recorded statuses, which only
+                        a person who closes by hand may do.
 
                         NOT IMPLEMENTED: `--diff-base <REV>` (also require the
                         milestone's review record to match
@@ -144,6 +149,15 @@ EXAMPLES
   ah milestone complete M2
   ah milestone complete M2 specs/MVP.milestones.org --run-tests
 ```
+
+**Autonomous closures run the tests (☐ planned).** A `passing` status says what an agent
+recorded, not what the code does now, and commits can follow it. So a closure by
+an orchestrator or a loop reruns the entries (`--run-tests`) in a clean checkout of `HEAD`, and a failure sends
+the milestone back to its implementer. A milestone whose tests need hardware or a
+platform that this host lacks isn't closed there: the gate names the entries it
+couldn't run, and another host or a person closes it. The entries run
+with the confinement of the agent that wrote them, because an entry can be a command
+that the agent chose. _Design choice, 2026-12-21._
 
 Completion checks the target milestone's records, including an already completed
 target. It uses the same layered approval policy as `check` and

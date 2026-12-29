@@ -1,9 +1,9 @@
 # Activity View Fidelity
 
-> **Status:** Draft. The areqs below record operator request R19 (2026-11-05,
+> **Status:** Draft. The requirements below record operator request R19 (2026-11-05,
 > relayed by the `agent-upgrades` manager). The operator stated the intent in
 > the words quoted under [Source](#source). No human has yet confirmed the
-> wording of the individual areqs, so each carries `[status:proposed]` until
+> wording of the individual requirements, so each carries `[status:proposed]` until
 > they do. Evidence: [Activity-View-Fidelity-Audit-2026-11-05.md](../docs/audits/Activity-View-Fidelity-Audit-2026-11-05.md).
 > Milestones: [Activity-View-Fidelity.milestones.org](../milestones/Activity-View-Fidelity.milestones.org).
 
@@ -23,22 +23,22 @@ quality of the preservation of the displayed information (typically our UI
 should show something similar to the native TUI, but with more geek/power-user-
 friendliness posture)."
 
-## Authoritative Requirements
+## Requirements
 
-Namespace `AFID`. Each areq applies to every activity view: the AH TUI Agent
+Namespace `AFID`. Each requirement applies to every activity view: the AH TUI Agent
 Activity view, the WebUI activity timeline and Electron.
 
-### AFID-AREQ1: The activity view preserves everything the native TUI shows `[status:proposed]`
+### AFID-REQ1: The activity view preserves everything the native TUI shows `[status:proposed]`
 
 For every state in [Native States](#native-states), each fact the agent's own
 TUI displays at that moment is also available in the activity view, in a form at
 least as detailed as the native one.
 _Why:_ the operator expects the activity view to be at least as informative as
 the screen it replaces. _Observed by:_ the per-state checklist test of
-AFID-AREQ5
+AFID-REQ5
 passing for every state and supported agent.
 
-### AFID-AREQ2: Power-user posture: more detail, never less `[status:proposed]`
+### AFID-REQ2: Power-user posture: more detail, never less `[status:proposed]`
 
 Where the native TUI abbreviates (collapsed tool output, a summarised sub-agent,
 a hidden argument, a rounded token count), the activity view gives access to the
@@ -49,7 +49,7 @@ _Why:_ the operator wants a "geek/power-user-friendly posture". _Observed by:_
 checklist items that name an expandable full value (see the per-state tables)
 and the test that expands it.
 
-### AFID-AREQ3: Nothing is dropped or truncated silently `[status:proposed]`
+### AFID-REQ3: Nothing is dropped or truncated silently `[status:proposed]`
 
 Content the view cannot show at once (cards that do not fit the viewport, output
 beyond a row budget, long lines) is marked as such (a count, an ellipsis with a
@@ -57,7 +57,7 @@ way to expand, or scrolling), never omitted without a trace.
 _Why:_ a reader cannot tell missing information from information that never
 existed. _Observed by:_ tests that overfill the viewport and assert the marker.
 
-### AFID-AREQ4: Order and attribution follow the native session `[status:proposed]`
+### AFID-REQ4: Order and attribution follow the native session `[status:proposed]`
 
 Events appear in the order the native session shows them. Each is attributed to
 its true source: the user, the assistant, a thought, a tool, or a named sub-agent.
@@ -66,7 +66,7 @@ presented as a thought, and a final reply is not presented as a thought.
 _Why:_ misattribution is information loss that looks like information.
 _Observed by:_ checklist items for order and source; sub-agent and tool-join tests.
 
-### AFID-AREQ5: Golden tests assert preservation, not last output `[status:proposed]`
+### AFID-REQ5: Golden tests assert preservation, not last output `[status:proposed]`
 
 A golden or snapshot test for an activity view pairs the activity capture with
 the native capture of the same moment, and asserts a checklist of facts derived
@@ -77,7 +77,7 @@ _Why:_ the existing goldens were accepted while losing information.
 _Observed by:_ the checklist harness (milestone AF-M1), and a test that
 deliberately drops a checklist item and expects a failure.
 
-### AFID-AREQ6: Every state is covered for every supported agent `[status:proposed]`
+### AFID-REQ6: Every state is covered for every supported agent `[status:proposed]`
 
 For each supported agent, each state in [Native States](#native-states) has a
 scenario with a native terminal capture and the paired checklist, or an
@@ -87,7 +87,7 @@ _Why:_ untested states are where information disappears unnoticed. _Observed
 by:_ the coverage test that reads the scenario directory and fails on a gap with
 no entry.
 
-### AFID-AREQ7: Indicators are truthful `[status:proposed]`
+### AFID-REQ7: Indicators are truthful `[status:proposed]`
 
 A value the view cannot know is shown as unknown, not as a plausible default.
 No hard-coded timestamps, no `0%` context without data, no `RUNNING` after the
@@ -120,7 +120,7 @@ agents without a capture are to be completed when that capture is recorded
 | `compaction`        | boundary marker, summary, token counts before and after                               | a boundary card with the summary and counts                                                       |
 | `plan_mode`         | plan text, approval request, mode indicator                                           | the plan in full, the mode in the header or status                                                |
 | `todos`             | list with per-item status                                                             | the list with statuses, updated in place                                                          |
-| `cost_context`      | tokens used, context percentage, cost                                                 | the same values, or "unknown" per AFID-AREQ7                                                      |
+| `cost_context`      | tokens used, context percentage, cost                                                 | the same values, or "unknown" per AFID-REQ7                                                       |
 | `idle`              | input box empty, completion summary (`Baked for 1s`)                                  | a completed marker with the duration, only where the turn hands control back to the user          |
 | `resumed`           | the restored transcript                                                               | the same transcript, same order                                                                   |
 | `final_reply`       | assistant message                                                                     | attributed as the assistant's reply, not a thought                                                |

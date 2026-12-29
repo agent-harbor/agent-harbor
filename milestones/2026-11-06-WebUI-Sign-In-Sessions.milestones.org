@@ -10,12 +10,12 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: A signed-out visit to any hub page reaches sign-in and comes back; a sign-in outlives hub restarts, lasts as long as the user chose, is Secure behind TLS, and is logged; set-password reaches the hub it names.
-  :related_specs: [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]] (WSIGN-AREQ1 to WSIGN-AREQ6), [[file:../specs/CLI/server.md][CLI/server.md]] (SETPW-AREQ1 to SETPW-AREQ4), [[file:../specs/Self-Hosted-Fleet.md][Self-Hosted-Fleet.md]] §3.9
+  :related_specs: [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]] (WSIGN-REQ1 to WSIGN-REQ6), [[file:../specs/CLI/server.md][CLI/server.md]] (SETPW-REQ1 to SETPW-REQ4), [[file:../specs/Self-Hosted-Fleet.md][Self-Hosted-Fleet.md]] §3.9
   :END:
 
   The operator's reports and decisions of 2026-11-05 and 2026-11-06. The work
   moved from the webui-term session (which keeps terminal sizing, TSIZE-*) to
-  the webui-signin session on 2026-11-06. The page design (WSIGN-AREQ2) is
+  the webui-signin session on 2026-11-06. The page design (WSIGN-REQ2) is
   tracked in [[file:2026-11-06-WebUI-Sign-In-Design.milestones.org][the sign-in design milestone]],
   also owned by webui-signin, with webui-taskpage reviewing the screenshots.
 
@@ -30,9 +30,9 @@
    :END:
 
 *** Deliverables
-    - [x] WSIGN-AREQ1 amended (how a single-user page knows, the error boundary, the fragment)
-    - [x] WSIGN-AREQ3 to WSIGN-AREQ6 in specs/WebUI-PRD.md
-    - [x] SETPW-AREQ1, SETPW-AREQ3 and SETPW-AREQ4 amended (the exact command, the login-link session)
+    - [x] WSIGN-REQ1 amended (how a single-user page knows, the error boundary, the fragment)
+    - [x] WSIGN-REQ3 to WSIGN-REQ6 in specs/WebUI-PRD.md
+    - [x] SETPW-REQ1, SETPW-REQ3 and SETPW-REQ4 amended (the exact command, the login-link session)
     - [x] Self-Hosted-Fleet.md §3.9 points to them
 
 *** Verification
@@ -40,7 +40,7 @@
       description: Markdown, spelling and prose lint of the specs passes
       status: pending
 
-** M1: Web sessions persist, slide and can be revoked (WSIGN-AREQ3, WSIGN-AREQ4)
+** M1: Web sessions persist, slide and can be revoked (WSIGN-REQ3, WSIGN-REQ4)
    :PROPERTIES:
    :status: completed
    :depends_on: M0
@@ -98,7 +98,7 @@
       description: the package tests of the changed crates pass
       status: pending
 
-** M2: Secure behind a trusted proxy; every outcome logged and counted (WSIGN-AREQ5, WSIGN-AREQ6)
+** M2: Secure behind a trusted proxy; every outcome logged and counted (WSIGN-REQ5, WSIGN-REQ6)
    :PROPERTIES:
    :status: completed
    :depends_on: M1
@@ -128,7 +128,7 @@
       file: crates/ah-rest-server/tests/webui_sessions.rs
       status: passed
 
-** M3: set-password reaches the hub; the one-time link signs the whole WebUI in (SETPW-AREQ1 to SETPW-AREQ4)
+** M3: set-password reaches the hub; the one-time link signs the whole WebUI in (SETPW-REQ1 to SETPW-REQ4)
    :PROPERTIES:
    :status: in_progress
    :depends_on: M1
@@ -167,7 +167,7 @@
       file: crates/ah-cli/src/webui.rs
       status: pending
 
-** M4: The sign-in gate in the WebUI (WSIGN-AREQ1)
+** M4: The sign-in gate in the WebUI (WSIGN-REQ1)
    :PROPERTIES:
    :status: in_progress
    :depends_on: M1

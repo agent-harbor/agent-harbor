@@ -1644,7 +1644,7 @@ msgid "Done ({$summary})"
 msgstr ""
 
 #. short: a short session id; host: the machine the session runs on.
-#: webui/shared/src/viewmodel/inbox-vm.ts:297
+#: webui/shared/src/viewmodel/inbox-vm.ts:298
 msgid "{$short} on {$host}"
 msgstr ""
 
@@ -1750,7 +1750,7 @@ msgstr ""
 msgid "5-hour reading"
 msgstr ""
 
-#: webui/shared/src/viewmodel/inbox-vm.ts:171
+#: webui/shared/src/viewmodel/inbox-vm.ts:172
 msgctxt "session priority"
 msgid "High"
 msgstr ""
@@ -2954,7 +2954,7 @@ msgid "OpenTelemetry export health for this installation. Refreshes every few se
 msgstr ""
 
 #. The prompt cache is warm; countdown: the time until it expires, e.g. 3:12 or 12m.
-#: webui/shared/src/viewmodel/inbox-vm.ts:222
+#: webui/shared/src/viewmodel/inbox-vm.ts:223
 msgctxt "prompt cache"
 msgid "warm {$countdown}"
 msgstr ""
@@ -3647,7 +3647,7 @@ msgstr ""
 msgid "No active links."
 msgstr ""
 
-#: webui/shared/src/viewmodel/inbox-vm.ts:217
+#: webui/shared/src/viewmodel/inbox-vm.ts:218
 msgctxt "prompt cache"
 msgid "likely warm"
 msgstr ""
@@ -3771,7 +3771,7 @@ msgstr ""
 msgid "Model B Wins"
 msgstr ""
 
-#: webui/shared/src/viewmodel/inbox-vm.ts:173
+#: webui/shared/src/viewmodel/inbox-vm.ts:174
 msgctxt "session priority"
 msgid "Low"
 msgstr ""
@@ -5971,7 +5971,7 @@ msgstr ""
 #: webui/shared/src/viewmodel/account-limits-vm.ts:2275
 #: webui/shared/src/viewmodel/account-picker-vm.ts:152
 #: webui/shared/src/viewmodel/approval-request-vm.ts:151
-#: webui/shared/src/viewmodel/inbox-vm.ts:142
+#: webui/shared/src/viewmodel/inbox-vm.ts:143
 msgid "{$minutes}m"
 msgstr ""
 
@@ -6478,7 +6478,7 @@ msgid "No diff data"
 msgstr ""
 
 #. The prompt cache is about to expire; countdown: the time left, e.g. 0:41.
-#: webui/shared/src/viewmodel/inbox-vm.ts:239
+#: webui/shared/src/viewmodel/inbox-vm.ts:240
 msgctxt "prompt cache"
 msgid "expiring {$countdown}"
 msgstr ""
@@ -6809,7 +6809,7 @@ msgid "{$dropped} items dropped"
 msgstr ""
 
 #. Compact time left: hours is a number of hours, mm two-digit minutes; h and m abbreviate hours and minutes.
-#: webui/shared/src/viewmodel/inbox-vm.ts:150
+#: webui/shared/src/viewmodel/inbox-vm.ts:151
 msgid "{$hours}h{$mm}m"
 msgstr ""
 
@@ -7181,7 +7181,7 @@ msgstr ""
 msgid "{$label} limit reset since; not read since"
 msgstr ""
 
-#: webui/shared/src/viewmodel/inbox-vm.ts:233
+#: webui/shared/src/viewmodel/inbox-vm.ts:234
 msgctxt "prompt cache"
 msgid "expiring"
 msgstr ""
@@ -9261,7 +9261,7 @@ msgctxt "delegation phase"
 msgid "Step"
 msgstr ""
 
-#: webui/shared/src/viewmodel/inbox-vm.ts:169
+#: webui/shared/src/viewmodel/inbox-vm.ts:170
 msgctxt "session priority"
 msgid "Urgent"
 msgstr ""
@@ -9568,7 +9568,7 @@ msgid "Session depth"
 msgstr ""
 
 #. excerpt: the start of a voice note’s transcript.
-#: webui/shared/src/viewmodel/inbox-vm.ts:73
+#: webui/shared/src/viewmodel/inbox-vm.ts:74
 msgid "Note · {$excerpt}"
 msgstr ""
 
@@ -9799,7 +9799,7 @@ msgid "Delete recorded changes?"
 msgstr ""
 
 #. title: the title of the call the verdict is for.
-#: webui/shared/src/viewmodel/inbox-vm.ts:80
+#: webui/shared/src/viewmodel/inbox-vm.ts:81
 msgid "Call verdict · {$title}"
 msgstr ""
 
@@ -10185,7 +10185,7 @@ msgstr ""
 msgid "The identity session is at or near expiry — re-login ahead of it."
 msgstr ""
 
-#: webui/shared/src/viewmodel/inbox-vm.ts:75
+#: webui/shared/src/viewmodel/inbox-vm.ts:76
 msgid "Note · couldn't transcribe"
 msgstr ""
 
@@ -10258,7 +10258,7 @@ msgid "New activity"
 msgstr ""
 
 #. title: the session’s title; host: the machine it runs on.
-#: webui/shared/src/viewmodel/inbox-vm.ts:287
+#: webui/shared/src/viewmodel/inbox-vm.ts:288
 msgid "{$title} ({$host})"
 msgstr ""
 
@@ -11293,7 +11293,7 @@ msgstr ""
 msgid "File edited"
 msgstr ""
 
-#: webui/shared/src/viewmodel/inbox-vm.ts:182
+#: webui/shared/src/viewmodel/inbox-vm.ts:183
 msgctxt "prompt cache"
 msgid "cold"
 msgstr ""

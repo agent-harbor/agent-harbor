@@ -628,7 +628,7 @@ as long as that state directory survives.
 
 The human-facing **device name** defaults to the hostname (`AH_DEVICE_NAME`
 when set, the same name a direct session's registration gives its host,
-[Auto-Daemonization.md](Auto-Daemonization.md) AD-AREQ6) and is what
+[Auto-Daemonization.md](Auto-Daemonization.md) AD-REQ6) and is what
 `ah login list`, the WebUI fleet view, and the tray tooltip display; it is
 settable with `ah login --device-name` and is never used as an identity.
 
@@ -2404,7 +2404,7 @@ State machine the server tracks per executor:
   `executor.unreachable` is raised for the executor's sessions, and leaving
   it (by a heartbeat, or after `Lost` by a reattach) raises
   `executor.recovered`
-  ([Fleet-Observability.md](Fleet-Observability.md) FOBS-AREQ11,
+  ([Fleet-Observability.md](Fleet-Observability.md) FOBS-REQ11,
   [Fleet-Monitoring.md](Fleet-Monitoring.md) § Events). There is no separate
   `offline` state.
 - **Thresholds are counts of missed heartbeats, not seconds.** `Stale` at
