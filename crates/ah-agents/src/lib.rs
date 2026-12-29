@@ -266,6 +266,10 @@ pub mod codex_hook_trust;
 #[cfg(feature = "cursor-cli")]
 pub mod cursor;
 
+/// Whether the program behind `cursor-agent` answers as Cursor CLI, asked
+/// before a launch, an ACP client or server, or a sign-in starts it.
+pub mod cursor_identity;
+
 /// Cursor's native session stores (CLI `store.db`, agent transcripts, the IDE's
 /// `state.vscdb`), read as session records.
 pub mod cursor_session;

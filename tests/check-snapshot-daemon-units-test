@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Test of scripts/check-snapshot-daemon-units.sh, the guard on the Linux
+# snapshot daemon's systemd units (specs/FS-Snapshots/FS-Snapshots-Overview.md,
+# "Mount Visibility"; specs/Packaging.md, "NixOS and Hosts with Nix").
+#
+# No mocks. The script runs unchanged, first on this tree, then on copies of
+# exactly the files it reads (placed at the same relative paths, so it finds
+# them from its own location), each copy broken in one way:
+#   tree        this checkout: must pass
+#   copy        an unbroken copy: must pass (the copy holds everything the
+#               script needs, so each failure below is the break's alone)
+#   no-installer the copy without install/lib/common.sh: must pass (the units
+#               no longer come from the installer)
+#   each break  must fail with the message that names it: the package config
+#               lost a unit, moved it, limited it to one format or lost its
+#               contents list altogether; the builder points ${SYSTEMD_DIR}
+#               elsewhere; a canonical unit is missing or empty; the service
+#               gains a namespacing directive; the package no longer installs
+#               the program ExecStart runs.
+# A break whose edit changes nothing is itself a test failure, so no case can
+# pass because its edit missed.
+#
+# The log of every run goes to a unique file; on success the test prints one
+# line, on failure the path and size of the log.
+
+# The sed expressions below are single-quoted on purpose: ${SYSTEMD_DIR} is the
+# package config's literal text.
+# shellcheck disable=SC2016
+set -uo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_REL=scripts/check-snapshot-daemon-units.sh
+INPUTS=(
+  "$SCRIPT_REL"
+  scripts/build-lightweight-packages.sh
+  packaging/nfpm/agent-harbor.yaml
+  packaging/systemd/ah-fs-snapshots-daemon.socket
+  packaging/systemd/ah-fs-snapshots-daemon.service
+  crates/ah-domain-types/src/workspace.rs
+  install/lib/common.sh
+)
+CONFIG=packaging/nfpm/agent-harbor.yaml
+SERVICE=packaging/systemd/ah-fs-snapshots-daemon.service
+SOCKET=packaging/systemd/ah-fs-snapshots-daemon.socket
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+log="$(mktemp "${TMPDIR:-/tmp}/check-snapshot-daemon-units-test.XXXXXX.log")"
+
+passed=0
+failed=0
+note() { printf '%s\n' "$*" >>"$log"; }
+ok() {
+  passed=$((passed + 1))
+  note "ok: $1"
+}
+not_ok() {
+  failed=$((failed + 1))
+  note "NOT OK: $1"
+}
+
+# fresh NAME: a new copy of the script's inputs; prints its root.
+fresh() {
+  local root="$work/$1" f
+  for f in "${INPUTS[@]}"; do
+    mkdir -p "$root/$(dirname "$f")"
+    cp -p "$REPO_ROOT/$f" "$root/$f"
+  done
+  printf '%s\n' "$root"
+}
+
+# run ROOT: the script of ROOT; sets RC and OUT (stdout and stderr together).
+run() {
+  OUT="$("$1/$SCRIPT_REL" 2>&1)"
+  RC=$?
+  note "--- $1 rc=$RC"
+  note "$OUT"
+}
+
+# expect_pass NAME ROOT
+expect_pass() {
+  run "$2"
+  if [[ "$RC" -eq 0 && "$OUT" == *"snapshot daemon units: OK"* ]]; then
+    ok "$1 passes"
+  else
+    not_ok "$1 should pass (rc=$RC)"
+  fi
+}
+
+# edit ROOT FILE SED-EXPR: edit FILE of ROOT in place; a no-op edit fails the case.
+edit() {
+  local target="$1/$2"
+  cp -p "$target" "$target.before"
+  sed -i -e "$3" "$target"
+  if cmp -s "$target" "$target.before"; then
+    rm -f "$target.before"
+    return 1
+  fi
+  rm -f "$target.before"
+}
+
+# expect_fail NAME MESSAGE FILE SED-EXPR: a fresh copy with FILE edited must
+# fail, and name MESSAGE.
+expect_fail() {
+  local name="$1" message="$2" root
+  root="$(fresh "$name")"
+  if ! edit "$root" "$3" "$4"; then
+    not_ok "$name: the edit changed nothing"
+    return
+  fi
+  run "$root"
+  if [[ "$RC" -ne 0 && "$OUT" == *"FAIL: $message"* ]]; then
+    ok "$name fails naming: $message"
+  else
+    not_ok "$name should fail naming: $message (rc=$RC)"
+  fi
+}
+
+expect_pass tree "$REPO_ROOT"
+expect_pass copy "$(fresh copy)"
+
+root="$(fresh no-installer)"
+rm -f "$root/install/lib/common.sh"
+expect_pass no-installer "$root"
+
+# The package config.
+expect_fail socket-not-packaged \
+  "the deb package does not install packaging/systemd/ah-fs-snapshots-daemon.socket" \
+  "$CONFIG" 's|^  - src: ${SYSTEMD_DIR}/ah-fs-snapshots-daemon.socket$|  - src: ${SYSTEMD_DIR}/other.socket|'
+expect_fail service-elsewhere \
+  "the rpm package does not install packaging/systemd/ah-fs-snapshots-daemon.service" \
+  "$CONFIG" 's|^    dst: /usr/lib/systemd/system/ah-fs-snapshots-daemon.service$|    dst: /etc/systemd/system/ah-fs-snapshots-daemon.service|'
+expect_fail socket-apk-only \
+  "the archlinux package does not install packaging/systemd/ah-fs-snapshots-daemon.socket" \
+  "$CONFIG" 's|^    dst: /usr/lib/systemd/system/ah-fs-snapshots-daemon.socket$|&\n    packager: apk|'
+expect_fail no-contents \
+  "no contents entries read from" \
+  "$CONFIG" 's|^contents:$|contents_moved:|'
+expect_fail launcher-missing \
+  "the packages do not install /usr/bin/ah-fs-snapshots-daemon" \
+  "$CONFIG" 's|^    dst: /usr/bin/ah-fs-snapshots-daemon$|    dst: /usr/bin/ah-fs-snapshots-daemon-moved|'
+expect_fail builder-systemd-dir \
+  "scripts/build-lightweight-packages.sh no longer expands \${SYSTEMD_DIR} to packaging/systemd" \
+  scripts/build-lightweight-packages.sh 's|packaging/systemd"$|packaging/systemd-moved"|'
+
+# The canonical units.
+expect_fail socket-empty \
+  "packaging/systemd/ah-fs-snapshots-daemon.socket has no directives" \
+  "$SOCKET" 's|^[^#].*$||'
+expect_fail service-namespaced \
+  "ah-fs-snapshots-daemon.service creates a private mount namespace" \
+  "$SERVICE" 's|^\[Service\]$|&\nProtectSystem=strict|'
+expect_fail service-private-mounts \
+  "ah-fs-snapshots-daemon.service sets PrivateMounts=yes" \
+  "$SERVICE" 's|^PrivateMounts=no$|PrivateMounts=yes|'
+
+root="$(fresh socket-missing)"
+rm -f "$root/$SOCKET"
+run "$root"
+if [[ "$RC" -ne 0 && "$OUT" == *"FAIL: missing canonical unit"*"ah-fs-snapshots-daemon.socket"* ]]; then
+  ok "socket-missing fails naming the missing unit"
+else
+  not_ok "socket-missing should fail naming the missing unit (rc=$RC)"
+fi
+
+if ((failed > 0)); then
+  echo "check-snapshot-daemon-units-test: $failed of $((passed + failed)) failed; log $log ($(wc -c <"$log") bytes)" >&2
+  exit 1
+fi
+echo "check-snapshot-daemon-units-test: $passed of $passed passed"
+rm -f "$log"

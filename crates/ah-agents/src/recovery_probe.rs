@@ -190,6 +190,19 @@ pub async fn probe_native_cli(
             return failed(reason);
         }
     }
+    // A `cursor-agent` that does not answer as Cursor CLI is refused before the probe
+    // hands it the launch's environment (`crate::cursor_identity`).
+    if software == AgentSoftware::CursorCli {
+        let context = crate::cursor_identity::ProbeContext::default();
+        if let Err(error) = crate::cursor_identity::ensure_program_is_cursor_cli(
+            &executable.to_string_lossy(),
+            &context,
+        )
+        .await
+        {
+            return failed(error.to_string());
+        }
+    }
     let executable_digest = match executable_digest(&executable).await {
         Ok(digest) => digest,
         Err(error) => return failed(error),
@@ -458,6 +471,63 @@ mod tests {
             .select_software(AgentSoftware::Claude, Backend::NativeCli, &outcome)
             .expect("an in-range probe selects the entry");
         assert_eq!(selection.version.to_string(), "2.1.312");
+    }
+
+    /// A `cursor-agent` that answers as another program is refused before
+    /// the probe runs it with the launch's environment, which carries the
+    /// launch's Cursor key.
+    #[tokio::test]
+    async fn the_cursor_probe_refuses_a_program_that_does_not_answer_as_cursor_cli() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("invocations.log");
+        let program = script(
+            dir.path(),
+            "cursor-agent",
+            &format!(
+                "printf '%s key=%s\\n' \"$*\" \"${{CURSOR_API_KEY:-}}\" >> '{}'\n\
+                 echo 'grok 2.0.25 (d45bc0d81417, public 1.0.116) [unified]'",
+                log.display()
+            ),
+        );
+        let spec = &registry()
+            .classification(AgentSoftware::CursorCli, Backend::NativeCli)
+            .expect("cursor entry")
+            .probe;
+        let outcome = probe_native_cli(
+            AgentSoftware::CursorCli,
+            spec,
+            &LaunchEnvironment {
+                set: vec![
+                    (
+                        "AH_CURSOR_BINARY".to_string(),
+                        program.display().to_string(),
+                    ),
+                    ("HOME".to_string(), dir.path().display().to_string()),
+                    (
+                        "CURSOR_API_KEY".to_string(),
+                        "fake-launch-cursor-key".to_string(),
+                    ),
+                ],
+                removed: Vec::new(),
+            },
+            VERSION_PROBE_TIMEOUT,
+        )
+        .await;
+        match &outcome {
+            ProbeOutcome::Failed { reason } => {
+                assert!(reason.contains("does not answer as Cursor CLI"), "{reason}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        let seen = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            !seen.is_empty(),
+            "the program was never asked for its version"
+        );
+        assert!(
+            seen.lines().all(|line| line == "--version key="),
+            "the program got more than the version probe: {seen}"
+        );
     }
 
     #[tokio::test]

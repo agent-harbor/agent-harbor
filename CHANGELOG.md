@@ -133,6 +133,19 @@ view of the same history going forward.
   before `--accounts-strategy`. If you set a default, launches may now
   start on a different account than before. See
   [Configuration](specs/Configuration.md).
+- **Cursor CLI is started only when `cursor-agent` answers as Cursor CLI.**
+  Before a launch, a sign-in, an ACP client or an ACP server starts
+  `cursor-agent`, Agent Harbor asks the program for its version, with no
+  Cursor credential in its environment. When it answers as another program
+  (the Grok package also installs a `cursor-agent`), the launch stops with
+  an error naming the program and its answer; name Cursor CLI's own
+  `cursor-agent` in `AH_CURSOR_BINARY` or put it first on `PATH`. `AH_CURSOR_BINARY` names
+  Cursor CLI, for the sign-in too, and a relative path in it is taken from
+  the directory `ah` runs in. Other version probes of `cursor-agent` get no
+  Cursor credential either. An enrolled executor asks a placed task's
+  `cursor-agent` the same way, as the session's user, and starts the program
+  it asked, also inside a workspace's `nix develop`. See
+  [Cursor CLI](specs/3rd-Party-Agents/Cursor-CLI.md#which-program-answers-as-cursor-agent).
 - **`llm-api-proxy proxy` closes unused client connections.** The proxy
   closes a connection that has had no request it serves open for 120
   seconds, and one that sends no request within 10 seconds; streamed answers

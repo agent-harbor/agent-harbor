@@ -2757,14 +2757,27 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn test_parse_real_claude_credentials() {
-        // Test with the real format from the user's example
-        let json_str = r#"{"claudeAiOauth":{"accessToken":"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","refreshToken":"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","expiresAt":1792443506258,"scopes":["user:inference"],"subscriptionType":null}}"#;
+        // The real format: a fixed prefix and a 95-character payload. The
+        // tokens are built at run time from an obviously fake payload, so the
+        // source holds no literal shaped like a real credential.
+        let payload = &"example".repeat(14)[..95];
+        let access_token = format!("{}-{payload}", ["sk", "ant", "oat01"].join("-"));
+        let refresh_token = format!("{}-{payload}", ["sk", "ant", "ort01"].join("-"));
+        assert_eq!(access_token.len(), "sk-ant-oat01-".len() + 95);
+        let json_str = serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": access_token,
+                "refreshToken": refresh_token,
+                "expiresAt": 1792443506258_u64,
+                "scopes": ["user:inference"],
+                "subscriptionType": null
+            }
+        })
+        .to_string();
 
-        let credentials: ClaudeCredentials = serde_json::from_str(json_str).unwrap();
-        assert_eq!(
-            credentials.claude_ai_oauth.access_token,
-            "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"
-        );
+        let credentials: ClaudeCredentials = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(credentials.claude_ai_oauth.access_token, access_token);
+        assert_eq!(credentials.claude_ai_oauth.refresh_token, refresh_token);
     }
 
     /// Verifies credentials retrieval from ~/.claude/.credentials.json.

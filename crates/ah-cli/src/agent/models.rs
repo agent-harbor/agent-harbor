@@ -115,7 +115,7 @@ impl AgentModelsArgs {
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| self.agent.cli_arg().to_string());
 
-            match probe_agent_models(&launch_cmd, &binary_name).await {
+            match probe_unless_another_program(&launch_cmd, &binary_name).await {
                 Ok((probed_models, agent_name)) => {
                     if !probed_models.is_empty() {
                         // ACP probing succeeded with models
@@ -230,7 +230,7 @@ impl AgentModelsArgs {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "acp".to_string());
 
-        match probe_agent_models(&launch_cmd, &binary_name).await {
+        match probe_unless_another_program(&launch_cmd, &binary_name).await {
             Ok((probed_models, agent_name)) => {
                 if probed_models.is_empty() {
                     return Ok(ModelsResult {
@@ -339,6 +339,22 @@ impl AgentModelsArgs {
              be valid (--model is passed through verbatim)."
         );
     }
+}
+
+/// The ACP model probe, unless the command runs what Agent Harbor takes for
+/// Cursor CLI and its program does not answer as Cursor CLI
+/// (`ah_agents::agent_init::refuse_another_program_named_cursor_agent`): that
+/// is a failed probe, and nothing else is started.
+async fn probe_unless_another_program(
+    launch_cmd: &AcpLaunchCommand,
+    binary_name: &str,
+) -> anyhow::Result<(Vec<ah_core::acp_probing::ModelInfo>, Option<String>)> {
+    let checked = ah_agents::agent_init::refuse_another_program_named_cursor_agent(
+        launch_cmd,
+        &ah_agents::agent_init::AgentInitConfig::new(),
+    )
+    .await?;
+    probe_agent_models(&checked, binary_name).await
 }
 
 #[cfg(test)]
