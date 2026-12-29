@@ -61,15 +61,12 @@
 
 * Expected
 
-  Not specified. Proposed: §3.3 item 2 fans out only to the executors the
-  caller may address: executors of the caller's tenant, and among them an
-  owner-scoped executor only when the caller is its owner or a member of a
-  team it is shared with (Executor-Enrollment.md § 2.4). The request
-  carries the server-issued scope (tenant, requesting principal and its
-  permitted teams), the executor checks it independently, and an executor
-  scans only native stores it can attribute to that scope; a store it
-  cannot attribute is not searched remotely. Remote-Mode.md points at §3.3
-  instead of restating the fan-out.
+  =specs/Federated-Session-Search.md= § 3.3, "Scope", states it: the server
+  asks only executors of the caller's authenticated tenant, an owner-scoped
+  executor only for its owner and the teams it is shared with, and stores
+  without a known owner are skipped. =specs/Remote-Mode.md= points there. This
+  record stays open until the fan-out is built with that scope and the test
+  under * Confirmation passes.
 
 * Evidence
 

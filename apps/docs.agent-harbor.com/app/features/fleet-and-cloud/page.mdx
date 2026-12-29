@@ -99,11 +99,18 @@ When your local machines are busy—or when a campaign requires clean, ephemeral
 Organizations that prefer to run their own infrastructure can deploy the **self-hosted Agent Harbor OSS edition** via prepared cloud images, Docker Compose, Kubernetes, NixOS / ReproOS modules, or directly from the `ah` binary:
 
 ```bash
-# Start a self-hosted Agent Harbor server
-ah server start --host 0.0.0.0 --port 8080
+# 1. On the server: create an API key in a file that only you can read
+(umask 077 && head -c 32 /dev/urandom | base64 > ~/ah-api-key)
 
-# Connect any workstation or executor to your self-hosted server
-ah login --server https://harbor.yourcompany.com
+# 2. Start the server with sign-in. It listens on 127.0.0.1:8080; an HTTPS
+#    proxy on the same machine serves harbor.yourcompany.com and forwards to it.
+#    It needs an ACP agent: goose on the PATH, or one you name with, for
+#    example, --acp-agent-cmd "opencode acp"
+AH_API_KEY_FILE=~/ah-api-key AH_DAEMON_ALLOWED_HOSTS=harbor.yourcompany.com \
+  ah server start --rest-port 8080
+
+# 3. On each workstation: copy the key file there, keep it private, and sign in
+ah login --server https://harbor.yourcompany.com --api-key-file ~/ah-api-key
 ```
 
 ### Connecting Clients to Multiple Hubs (`ah servers`)
@@ -112,7 +119,7 @@ Your CLI and Desktop App can connect to both `agent-harbor.com` and one or more 
 
 ```bash
 # Add and authenticate against a self-hosted hub
-ah servers add corp https://harbor.yourcompany.com
+ah servers add corp https://harbor.yourcompany.com --api-key-file ~/ah-api-key
 ah login --server corp
 
 # List configured hubs and switch the default profile

@@ -72,8 +72,8 @@ pub enum VaultFacts {
     Absent,
     /// The vault could not be unlocked; the reason holds no secret.
     Locked(String),
-    /// A sealed service credential did not open or parse; the reason names
-    /// the object id, never its content.
+    /// A sealed service credential did not open or parse, or is not the one its
+    /// object id stands for; the reason names the object id, never its content.
     Unreadable(String),
     /// Every sealed service credential, in object-id order.
     Read(Vec<SealedServiceCredential>),
@@ -159,9 +159,9 @@ impl VaultServiceCredentialFacts {
 }
 
 /// Open every sealed service credential of an unlocked `vault` and keep its
-/// facts. Any object that does not open or parse makes the whole read
-/// unreadable, as it makes a launch fail
-/// (`extensions_launch::open_service_secret_by_name`).
+/// facts. Any object that does not open or parse, or that holds another
+/// credential than its id says, makes the whole read unreadable: which
+/// credential it was meant to be is then not known.
 fn sealed_facts(vault: &mut ah_vault::Vault) -> VaultFacts {
     let ids = match vault.service_credential_ids() {
         Ok(ids) => ids,
@@ -182,7 +182,14 @@ fn sealed_facts(vault: &mut ah_vault::Vault) -> VaultFacts {
             }
         };
         match facts_of_payload(&bytes) {
-            Some(facts) => credentials.push(facts),
+            Some(facts) if ah_vault::svc_object_id(&facts.name, &facts.service) == id => {
+                credentials.push(facts);
+            }
+            Some(_) => {
+                return VaultFacts::Unreadable(
+                    ah_vault::VaultError::ServiceCredentialMismatch(id).to_string(),
+                );
+            }
             None => {
                 return VaultFacts::Unreadable(format!(
                     "the sealed service credential {id} is not a service credential payload"
@@ -275,6 +282,44 @@ mod tests {
             .seal_service_credential(name, service, &serde_json::to_vec(payload).expect("json"))
             .expect("seal");
         vault.lock();
+    }
+
+    /// An object that holds another credential than its id says makes the vault unreadable; the problem names
+    /// the id only. With the right credential saved again it is readable.
+    #[test]
+    fn an_object_that_holds_another_credential_is_not_reported_as_one() {
+        let dir = vault_dir();
+        let payload = |name: &str| serde_json::json!({"name": name, "service": "stripe", "kind": "api_key", "secret": "OTHER-SECRET"});
+        let mut vault = ah_vault::Vault::open(dir.path());
+        vault.unlock(PASS).expect("unlock");
+        vault
+            .seal_service_credential(
+                "wanted",
+                "stripe",
+                payload("another").to_string().as_bytes(),
+            )
+            .expect("seal");
+        vault.lock();
+        let read = || {
+            let facts =
+                VaultServiceCredentialFacts::new(dir.path().to_path_buf(), Some(PASS.into()));
+            (*facts.read()).clone()
+        };
+        let VaultFacts::Unreadable(problem) = read() else {
+            panic!("expected an unreadable vault");
+        };
+        assert!(
+            problem.contains(&ah_vault::svc_object_id("wanted", "stripe")),
+            "{problem}"
+        );
+        assert!(
+            !problem.contains("another") && !problem.contains("OTHER-SECRET"),
+            "{problem}"
+        );
+        seal(dir.path(), &payload("wanted"));
+        assert!(
+            matches!(read(), VaultFacts::Read(all) if all.len() == 1 && all[0].name == "wanted")
+        );
     }
 
     /// An OAuth bundle and a static key read back as their facts and nothing

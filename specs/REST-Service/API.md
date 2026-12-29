@@ -11035,7 +11035,7 @@ allowed_egress_hosts` name, in the sealed list's order; a static
   - **`vault`** is `readable`; `absent` when no vault is enrolled on the
     daemon's device (every credential is then `missing`); `locked` when the
     daemon cannot unlock it; `unreadable` when a sealed service credential
-    does not open or parse (a launch fails on the same vault). For `locked`
+    does not open or parse, or is another one than its object id says. For `locked`
     and `unreadable`, `vaultProblem` says why, never with a secret. The
     vault is not read for an Extension that declares no credentials of
     either role (`credentials` is empty and `vault` is `readable`).
@@ -11198,6 +11198,13 @@ partId, approved }] }`: each listed part's approval becomes exactly its
   local Extension to a scope's default set and publish one outward, as
   specified in EX5/EX6. An add-from-file records no approvals and stages no UI
   plugin: only an install through `POST /api/v1/extensions/install` does.
+  `DELETE /api/v1/extensions/{name}` removes one from a scope's default set
+  and, with `purge=true`, deletes its files from the store. Adding or removing
+  an Extension over REST needs the organization owner or operator role: any
+  other caller gets `403` and nothing is written. So does
+  `POST /api/v1/extensions/publish`, except for an Extension that carries
+  nothing but site packs, whose publication waits for a person's approval of
+  each pack instead (`specs/Extensions.md`, "Promotion and publication").
 
 Enablement/resolution response shape (as returned when a session is created or
 inspected):

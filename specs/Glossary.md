@@ -113,7 +113,7 @@ refer to the canonical term and include the legacy name in parentheses.
 
 **Output Chunk**
 
-- **Definition**: A byte slice from stdout/stderr emitted during a Process Execution.
+- **Definition**: A byte slice from stdout/stderr emitted during a Process Execution. It can contain a secret that the process printed ([Outbound-Secret-Shielding.md](Outbound-Secret-Shielding.md) § "Security and audit").
 - **Code**: `CommandChunk.data` with `is_stderr` flag.
 - **UI**: Updates output metrics, stderr gutter, and “last line” preview.
 

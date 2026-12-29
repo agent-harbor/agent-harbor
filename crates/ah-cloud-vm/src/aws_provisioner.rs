@@ -575,9 +575,9 @@ pub fn vault_may_hold_provisioner_credential(vault: &Vault) -> Result<bool, Prov
 /// `vault`, sorted. Each service credential under [`SERVICE`] is opened and
 /// only its `name`, `service` and `kind` are parsed: the secret is skipped by
 /// the parser and the decrypted bytes are wiped. A payload whose head does
-/// not parse, or whose name would not load back under its own id, is an
-/// error naming the object, so a damaged credential fails the launch loudly
-/// instead of being passed over for the legacy chain.
+/// not parse, or whose name and service are not the ones of its id, is an
+/// error naming the object and nothing in it, whatever its kind: the launch
+/// fails instead of passing it over for the legacy chain.
 fn provisioner_names_in(vault: &mut Vault) -> Result<Vec<String>, ProvisionerError> {
     #[derive(Deserialize)]
     struct Head {
@@ -594,23 +594,20 @@ fn provisioner_names_in(vault: &mut Vault) -> Result<Vec<String>, ProvisionerErr
         let bytes = Zeroizing::new(
             vault.open_object(id).map_err(|e| ProvisionerError::Vault(e.to_string()))?,
         );
-        let head: Head = serde_json::from_slice(&bytes).map_err(|e| {
-            ProvisionerError::Invalid(format!(
-                "the vault's service credential `{id}` is not the documented JSON: {e}"
-            ))
-        })?;
+        let not_that_one = || {
+            let error = ah_vault::VaultError::ServiceCredentialMismatch(id.clone());
+            ProvisionerError::Vault(error.to_string())
+        };
+        // The parser's own message can quote the payload, so it is not passed on.
+        let head: Head = serde_json::from_slice(&bytes).map_err(|_| not_that_one())?;
+        if ah_vault::svc_object_id(&head.name, &head.service) != *id {
+            return Err(not_that_one());
+        }
         if head.service != SERVICE
             || ServiceCredentialKind::parse(&head.kind)
                 != Some(ServiceCredentialKind::AwsProvisioner)
         {
             continue;
-        }
-        if ah_vault::svc_object_id(&head.name, SERVICE) != *id {
-            return Err(ProvisionerError::Invalid(format!(
-                "the vault's aws-provisioner credential `{id}` names itself `{}`, which is \
-                 not its id",
-                head.name
-            )));
         }
         names.push(head.name);
     }

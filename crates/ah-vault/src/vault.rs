@@ -1436,11 +1436,23 @@ impl Vault {
     /// decrypted plaintext bytes, for the launch-time injector only (the
     /// resolved secret is materialized into the sandbox as the Extra declares —
     /// env / keychain / config file — and never written to the repo). Requires
-    /// an unlocked session; a wrong UMK / tamper yields a crypto error. Thin
-    /// wrapper over [`open_object`](Self::open_object) keyed by
-    /// [`svc_object_id`].
+    /// an unlocked session; a wrong UMK / tamper yields a crypto error.
+    ///
+    /// The payload must name exactly this `name` and `service`; otherwise it is
+    /// not returned ([`VaultError::ServiceCredentialMismatch`]). The object id
+    /// alone does not say so: two pairs can have the same [`svc_object_id`].
     pub fn open_service_credential(&mut self, name: &str, service: &str) -> Result<Vec<u8>> {
-        self.open_object(&svc_object_id(name, service))
+        let id = svc_object_id(name, service);
+        let bytes = zeroize::Zeroizing::new(self.open_object(&id)?);
+        let is_this_one =
+            serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|payload| {
+                let sealed = |field: &str| payload.get(field).and_then(serde_json::Value::as_str);
+                sealed("name") == Some(name) && sealed("service") == Some(service)
+            });
+        if !is_this_one {
+            return Err(VaultError::ServiceCredentialMismatch(id));
+        }
+        Ok(bytes.to_vec())
     }
 
     /// Delete a previously sealed **named service credential**: remove its
@@ -1635,8 +1647,8 @@ impl Vault {
     ///
     /// # Errors
     ///
-    /// A locked vault, an object that does not open, or a matching payload
-    /// without a `secret` string.
+    /// A locked vault, an object that does not open, a matching payload stored
+    /// under another credential's id, or one without a `secret` string.
     pub fn service_secrets_named(&mut self, name: &str) -> Result<Vec<zeroize::Zeroizing<String>>> {
         let mut matches = Vec::new();
         for id in self.service_credential_ids()? {
@@ -1644,6 +1656,9 @@ impl Vault {
             let value: serde_json::Value = serde_json::from_slice(&bytes)?;
             if value.get("name").and_then(|v| v.as_str()) != Some(name) {
                 continue;
+            }
+            if !crate::object::service_payload_belongs_to(&value, &id) {
+                return Err(VaultError::ServiceCredentialMismatch(id));
             }
             // An AWS provisioner's secret is for the minting process alone:
             // this reader serves injectors and brokers, which never see it.

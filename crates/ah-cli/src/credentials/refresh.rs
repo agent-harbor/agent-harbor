@@ -325,10 +325,16 @@ pub async fn refresh_service_credential_via_primitive(
         .ok_or_else(|| anyhow!("service '{service}' has no refreshable provider-login flow"))?;
 
     // Mint the fresh secret by driving the provider login through the primitive.
-    let minted = adapter
+    let mut minted = adapter
         .extract_via_primitive(primitive, bound_profile, input)
         .await
         .with_context(|| format!("drive {service} provider login to mint a fresh credential"))?;
+    // A service credential is opened only when its payload names it.
+    let fields = minted
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("the {service} login did not return a credential object"))?;
+    fields.insert("name".to_string(), name.into());
+    fields.insert("service".to_string(), service.into());
     let plaintext = serde_json::to_vec(&minted).context("serialize minted service credential")?;
 
     // Write the minted secret back into the vault (the EX1 seal path).

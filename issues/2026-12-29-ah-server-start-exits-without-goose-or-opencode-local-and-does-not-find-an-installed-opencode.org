@@ -1,0 +1,48 @@
+#+TITLE: ah server start exits without goose or opencode-local, and does not find an installed opencode
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-29
+  :observed_in: ah 0.6.28-dev, Linux; the code is the same in agent-harbor =65d1a00464=
+  :area: =crates/ah-cli/src/agent/access_point.rs=, =crates/ah-domain-types/src/agent.rs=
+  :END:
+
+* Observed
+
+  On a host with OpenCode 2.6.7 on the PATH as =opencode=, and without =goose=,
+  =ah server start= ends at once with exit code 1:
+
+  #+begin_example
+  Error: no ACP agents configured; supply --acp-agent-cmd or enable standard agents
+  #+end_example
+
+  =--acp-standard-agents= is on by default, so its advice to enable them does
+  not help. With =--acp-agent-cmd <command>= the server starts.
+
+* Expected
+
+  - An installed =opencode= is found.
+  - =specs/CLI/server.md= says that =ah server start= without flags brings up a
+    complete loopback workstation. A server without an ACP agent can still
+    serve its REST API and the WebUI, so it starts, and says that ACP has no
+    agent. If an agent is to stay a requirement, the specification names it and
+    the message names the programs that were looked for.
+
+* Evidence
+
+  - =standard_agent_command= looks for =AgentSoftware::acp_binary_name= alone,
+    which is =opencode-local= for OpenCode: the name of the dev shell's alias.
+  - =OpenCode::new= in =crates/ah-agents/src/opencode.rs= and
+    =crates/ah-agents/src/binary_resolver.rs= look for =opencode= first and take
+    =opencode-local= as the fallback.
+  - =build_agent_commands= returns the error when its list is empty.
+
+* Suggested direction
+
+  Resolve OpenCode in =standard_agent_command= as the launcher does. Then decide
+  whether an empty list ends the start.
+
+* Related
+
+  - =issues/2026-12-10-opencode-spec-describes-opencode-local-as-a-build-of-a-vendor-opencode-submodule-that-does-not-exist.org=

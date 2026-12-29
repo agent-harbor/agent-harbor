@@ -64,16 +64,33 @@ ah agy --requires os=macos,arch=arm64 "Verify the macOS app bundle signature"
 If you run a self-hosted Agent Harbor server (`ah server start`) or manage headless build servers without interactive user logins:
 
 ```bash
-# 1. Start a self-hosted hub
-ah server start --host 0.0.0.0 --port 8080
+# 1. On the server: create an API key in a file that only you can read
+(umask 077 && head -c 32 /dev/urandom | base64 > ~/ah-api-key)
 
-# 2. Log in from your workstation
-ah login --server https://harbor.yourcompany.com
+# 2. Start the server with sign-in. It listens on 127.0.0.1:8080; an HTTPS
+#    proxy on the same machine serves harbor.yourcompany.com and forwards to it.
+#    It needs an ACP agent: goose on the PATH, or one you name with, for
+#    example, --acp-agent-cmd "opencode acp"
+AH_API_KEY_FILE=~/ah-api-key AH_DAEMON_ALLOWED_HOSTS=harbor.yourcompany.com \
+  ah server start --rest-port 8080
 
-# 3. (Optional) Mint a bootstrap token for a headless build server
-ah executors mint-token --server <server-name> --executor-id build-linux-01
+# 3. On each workstation: copy the key file there, keep it private, and sign in
+ah login --server https://harbor.yourcompany.com --api-key-file ~/ah-api-key
+```
 
-# 4. On build-linux-01: start the systemd / launchd / Windows enrollment service
+### Connect a Headless Build Server
+
+This needs a server that accepts executors on its fleet connection. [Headless PKI & Enterprise Enrollment](/guides/workflows/enrollment) describes how to set that up.
+
+```bash
+# 1. On your workstation: save the server under a name and sign in
+ah servers add corp https://harbor.yourcompany.com --api-key-file ~/ah-api-key
+ah login --server corp
+
+# 2. Mint a bootstrap token. The command prints the token and the fleet URL
+ah executors mint-token --server corp --executor-id build-linux-01
+
+# 3. On build-linux-01: start the systemd / launchd / Windows enrollment service
 #    and enroll the host unattended with the token
 sudo ah login service enable
 sudo ah login --server https://harbor.yourcompany.com --fleet-url <fleet-url> \
