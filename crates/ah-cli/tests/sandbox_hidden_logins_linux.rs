@@ -857,6 +857,20 @@ fn logins_written_while_the_sandbox_runs_are_hidden() {
             ),
             ("server-key", harness.path("ah/keys/someone.apikey")),
             ("setup-token", harness.path("ah/claude/setup-token")),
+            // The default configuration folder beside `AH_HOME`, which an
+            // `ah` run without `AH_HOME` writes to.
+            (
+                "default-folder-registry",
+                harness.path("home/.config/agent-harbor/credentials/keys/someone.json"),
+            ),
+            (
+                "default-folder-server-key",
+                harness.path("home/.config/agent-harbor/keys/someone.apikey"),
+            ),
+            (
+                "default-folder-setup-token",
+                harness.path("home/.config/agent-harbor/claude/setup-token"),
+            ),
         ];
         let probes = logins.each_ref().map(|(label, path)| Probe::hidden(label, path));
         check_after(&harness, launcher, &probes, || {

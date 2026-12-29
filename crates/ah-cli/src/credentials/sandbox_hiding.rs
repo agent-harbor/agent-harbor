@@ -374,10 +374,17 @@ pub(crate) fn tool_cache_is_hidden(
         .iter()
         .chain(hidden.iter().copied().flatten())
         .any(|place| is_in(place) || place.canonicalize().is_ok_and(|place| is_in(&place)))
-        || roots
-            .iter()
-            .filter_map(|root| root.canonicalize().ok())
-            .any(|root| dir.starts_with(&root) && resolved != dir)
+        || roots.iter().any(|root| {
+            // A link below the root, whichever name of the root `dir` is
+            // given by: the folder above `dir` that is the root, by any name.
+            let Ok(real_root) = root.canonicalize() else {
+                return false;
+            };
+            dir.ancestors()
+                .find(|folder| folder.canonicalize().is_ok_and(|folder| folder == real_root))
+                .and_then(|folder| dir.strip_prefix(folder).ok())
+                .is_some_and(|rest| resolved != real_root.join(rest))
+        })
 }
 
 /// The place `path` names, a file or a folder, with every link resolved. For
@@ -498,7 +505,7 @@ fn without_the_home(folder: PathBuf, home: Option<&Path>) -> Result<Vec<PathBuf>
 /// A configuration folder that can hold a registry and stored keys.
 struct ConfigFolder {
     path: PathBuf,
-    /// Whether its login folders are created when missing: in the one in use.
+    /// Whether its login folders are created when missing.
     create: bool,
 }
 
@@ -510,7 +517,11 @@ fn config_folders() -> Result<Vec<ConfigFolder>> {
     let account =
         ah_core::resolve_real_user_home().map(|home| home.join(".config").join("agent-harbor"));
     let mut folders: Vec<ConfigFolder> = Vec::new();
-    for (path, create) in [(used, true), (default, false), (account, false)] {
+    // Each is created: a login written into one during the session (an `ah`
+    // run elsewhere without `AH_HOME`) would otherwise appear uncovered. One
+    // whose location is another user's or not writable is left out with a
+    // warning ([`create_folder`]).
+    for (path, create) in [(used, true), (default, true), (account, true)] {
         let Some(path) = path else { continue };
         let path = std::path::absolute(path)?;
         if !folders.iter().any(|folder| folder.path == path) {
@@ -1218,6 +1229,57 @@ mod tests {
         assert!(
             !tool_cache_is_hidden(&folder, &[], None, Some(&named)),
             "the folder by its own name is shown"
+        );
+    }
+
+    /// A link in a state root is found whichever name of the root the cache
+    /// is given by, when a folder above the root is a link.
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_tool_cache_by_a_link_in_a_state_root_behind_a_linked_folder_is_hidden() {
+        let _env = EnvSnapshot::take();
+        let profile = profile();
+        std::env::remove_var("AH_HOME");
+        let folder = base(&profile).join("folder");
+        let real_parent = base(&profile).join("real-parent");
+        let root = real_parent.join("root");
+        std::fs::create_dir_all(&folder).expect("a folder elsewhere");
+        std::fs::create_dir_all(root.join("plain")).expect("a state root with a folder");
+        link(&folder, &root.join("linked"));
+        let parent_link = base(&profile).join("parent-link");
+        link(&real_parent, &parent_link);
+        let root_by_link = parent_link.join("root");
+        assert!(
+            tool_cache_is_hidden(&root_by_link.join("linked"), &[], None, Some(&root_by_link)),
+            "a link in the root, the root named through a linked folder"
+        );
+        assert!(
+            tool_cache_is_hidden(&root_by_link.join("linked"), &[], None, Some(&root)),
+            "a link in the root, the cache named through a linked folder"
+        );
+        let third_name = base(&profile).join("third-name");
+        link(&real_parent, &third_name);
+        assert!(
+            tool_cache_is_hidden(
+                &third_name.join("root/linked"),
+                &[],
+                None,
+                Some(&root_by_link)
+            ),
+            "a link in the root, the cache named through a third name of the root"
+        );
+        assert!(
+            !tool_cache_is_hidden(&root_by_link.join("plain"), &[], None, Some(&root_by_link)),
+            "a plain folder in the root is no link"
+        );
+        assert!(
+            !tool_cache_is_hidden(
+                &third_name.join("root/plain"),
+                &[],
+                None,
+                Some(&root_by_link)
+            ),
+            "nor by a third name"
         );
     }
 
