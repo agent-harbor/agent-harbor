@@ -232,7 +232,16 @@ echo "DEBUG: Mock log file exists=$(test -f "$TEST_RUN_DIR/mock-api-server.log" 
 # (kept in sync with PORT_ANNOUNCEMENT_PREFIX in crates/ah-rest-server/src/server.rs)
 PORT_ANNOUNCEMENT_PREFIX="[ah-rest-server] Server listening on port "
 MOCK_API_PORT=""
-for _ in {1..30}; do
+# On a heavily loaded host the server can need longer than the defaults; set
+# AH_MOCK_API_WAIT_SECONDS to wait longer, here and for the readiness probe below.
+MOCK_API_WAIT_SECONDS="${AH_MOCK_API_WAIT_SECONDS:-30}"
+case "$MOCK_API_WAIT_SECONDS" in
+*[!0-9]* | 0*)
+  echo "ERROR: AH_MOCK_API_WAIT_SECONDS must be a positive whole number of seconds, not '$MOCK_API_WAIT_SECONDS'." >&2
+  exit 1
+  ;;
+esac
+for _ in $(seq 1 "$MOCK_API_WAIT_SECONDS"); do
   # If the mock process we launched has already exited (e.g. it failed to bind),
   # stop immediately rather than waiting for an announcement that will never come.
   if ! kill -0 "$MOCK_API_PID" 2>/dev/null; then
@@ -249,7 +258,7 @@ if [ -z "$MOCK_API_PORT" ]; then
   if ! kill -0 "$MOCK_API_PID" 2>/dev/null; then
     echo "ERROR: the mock_server process exited before announcing a port." >&2
   else
-    echo "ERROR: the mock_server process is alive but never printed '$PORT_ANNOUNCEMENT_PREFIX<N>'." >&2
+    echo "ERROR: the mock_server process is alive but did not print '$PORT_ANNOUNCEMENT_PREFIX<N>' within ${MOCK_API_WAIT_SECONDS}s (AH_MOCK_API_WAIT_SECONDS)." >&2
   fi
   echo "--- mock-api-server.log ---" >&2
   tail -20 "$TEST_RUN_DIR/mock-api-server.log" >&2 2>/dev/null || true
@@ -277,7 +286,8 @@ export AH_E2E_ACCOUNT_LIMITS_HUB_CONFIG="$ACCOUNT_LIMITS_HUB_CONFIG"
 # requires an org_id query param (it 400s without one), so we pass a probe
 # org to elicit a clean 200.
 MOCK_READY=""
-for _ in {1..10}; do
+MOCK_READY_WAIT_SECONDS="${AH_MOCK_API_WAIT_SECONDS:-10}"
+for _ in $(seq 1 "$MOCK_READY_WAIT_SECONDS"); do
   if ! kill -0 "$MOCK_API_PID" 2>/dev/null; then
     break
   fi
@@ -293,7 +303,7 @@ if [ -z "$MOCK_READY" ]; then
   if ! kill -0 "$MOCK_API_PID" 2>/dev/null; then
     echo "ERROR: the mock_server process exited after announcing port $MOCK_API_PORT." >&2
   else
-    echo "ERROR: a server is answering on $MOCK_API_PORT but it is not our mock (no /__mock__ API)." >&2
+    echo "ERROR: port $MOCK_API_PORT did not answer /__mock__ within ${MOCK_READY_WAIT_SECONDS}s (AH_MOCK_API_WAIT_SECONDS), or it is not our mock." >&2
   fi
   echo "--- mock-api-server.log ---" >&2
   tail -20 "$TEST_RUN_DIR/mock-api-server.log" >&2 2>/dev/null || true
