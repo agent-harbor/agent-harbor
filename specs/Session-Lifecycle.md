@@ -80,7 +80,8 @@ A `Session` wraps:
    currently backing the session.
 3. **A liveness/restore state** (below).
 4. **A resume recipe** — how to materialize a live handle from durable state, reusing
-   `SessionForker` / `AgentExecutor::import_session` and the per-agent resume flags.
+   `SessionForker` and the per-agent resume flags. The resumed process starts from the native
+   session file the forker wrote into the fork's workspace.
 5. **A unified `deliver(message)`** — the single entry point that routes push-vs-resume.
 
 ### Session State
@@ -290,6 +291,31 @@ switch-os materialization) has nothing to run non-interactively and opens the se
 interactively, waiting for input. The resumed process is a new `RunningAgent` adopted by the same
 `Session` (same session id, continuous history). Whether a turn is served by the original
 process or a freshly resumed one is invisible above the `Session` boundary.
+
+**The session file a resume starts from.** The resumed process starts from the native session
+file `SessionForker` wrote into the fork's workspace: the launcher carries that one file into
+the home the agent runs in (`ah <agent> --resume-session-file`). The resume copies and packs
+nothing else from the workspace. A session whose agent has no adapter (`AgentExecutor`) is
+refused before any process starts.
+
+**Session archives.** `AgentExecutor::export_session` and `import_session` move an agent's state
+between homes as a gzip-compressed tar archive. Both go down from the home one directory at a
+time without following a symbolic link.
+
+- An export refuses a directory reached through a symbolic link, the home itself included.
+  Inside the directory it packs only directories and regular files with a single name, each
+  file read through a descriptor opened without following a link. Symbolic links, files with
+  another hard link and special files are left out, which is not an error. The archive is a new
+  file created exclusively: anything already at its path, a symbolic link included, fails the
+  export, and an export that fails removes the archive it created.
+- An import checks the whole archive before it writes anything. Only regular files and
+  directories whose paths stay inside the destination (no `..`, no absolute path) are accepted;
+  any other entry refuses the import and nothing is written. So do a path that appears twice and
+  a file where another entry needs a directory. What already stands in the destination is
+  checked before anything is written too: a link, file or special file where a directory goes,
+  or a directory or special file where a file goes, refuses the import. Each file is written as a new file and renamed over its
+  name, so whatever stood there, a symbolic link included, is replaced and never written
+  through.
 
 **The workspace a resume branches from.** A resumed session continues from its own workspace,
 never from the repository it was made from. The snapshot provider is the one that made the
