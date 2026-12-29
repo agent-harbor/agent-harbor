@@ -2160,6 +2160,8 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - =specs/Inbox-Prioritization.md= (`§Navigation`, `§Familiarity and Draft Answers`, `§CLI and Streaming`)
     - =specs/CLI/inbox.md= (`ah inbox list`, `ah inbox watch`, `ah inbox next`, `ah inbox prev`)
     - =specs/Agent-Activity-TUI-PRD.md= (`§Inbox and Progress in the Status Line`)
+    - =specs/REST-Service/API.md= (§ Inbox: `familiar`, `executiveSummary`, the interactions the server records; § Viewing heartbeat: `?attach=true` and the dwell)
+    - =specs/Configuration.md= and =specs/configuration-keys-inventory.md= (`inbox.familiarity-window`, `inbox.familiarity-dwell`)
     - =specs/WebUI-PRD.md= (`§Bell ‹ Prev / Next › Navigation`, `§TaskDetailsSessionView`)
 
 *** Deliverables
@@ -2168,8 +2170,18 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - [ ] Add `ah session attach <ID> --running` to attach to a running session's live TUI stream (`FM-AREQ18`), in `crates/ah-cli/src/session_cmd.rs`. The multiplexer focus cascade (`ah inbox next|prev --focus`, `inbox.navigation`) is moved to [[file:2026-10-14-Inbox-Prioritization.milestones.org][the Inbox-Prioritization plan]] (operator, 2026-11-17).
     - [ ] Update the per-session TUI status line in `crates/ah-tui/src/ui.rs` (`FM-AREQ17`):
       - Render the `M<done>/<total>` milestone progress indicator on the right (pressing `Enter` / clicking opens the popup overlay showing Milestones, Sessions, and the `FM5` Review Record). The `‹ N ›` inbox indicator is moved to [[file:2026-10-14-Inbox-Prioritization.milestones.org][the Inbox-Prioritization plan]] (operator, 2026-11-17).
+    - [ ] Record each operator's last interaction with each session in `crates/ah-rest-server/src/operator_familiarity.rs` (new): a message or answer the user sends (the user's-send path of `crates/ah-rest-server/src/manager_consent.rs`), a viewing heartbeat with `?attach=true` (sent by `ah session attach`, `crates/ah-cli/src/viewing_heartbeat.rs`), and a run of viewing heartbeats lasting `inbox.familiarity-dwell`. The keys `inbox.familiarity-window` (2h) and `inbox.familiarity-dwell` (20s) in `crates/ah-config-types/src/inbox.rs`, resolved in `crates/ah-rest-server/src/inbox.rs`.
+    - [ ] `familiar` and `executiveSummary { text, updatedAt }` on `InboxItem` (`crates/ah-rest-api-contract/src/types.rs`), filled per caller by `GET /api/v1/inbox` (`crates/ah-rest-server/src/handlers/inbox.rs`): the summary only on an unfamiliar item, from its task's plan `:executive_summary:` as the loop driver last wrote it; =public-repo/api/openapi.json= regenerated.
+    - [ ] WebUI: the task-details page's Inbox context strip puts the executive summary above the timeline only for an unfamiliar item, with its age (=webui/app/src/components/task-details/InboxItemStrip.tsx=, the mock server's inbox fixtures).
+    - [ ] Session TUI: a waiting item that opens for an unfamiliar session shows the summary, with its age, above the agent's messages: `AgentSessionViewModel::set_inbox_item` takes the item and `dashboard_inbox::unfamiliar_summary` decides the lead (`crates/ah-tui/src/view_model/agent_session_model.rs`, `crates/ah-tui/src/view_model/dashboard_inbox.rs`); the Agent Activity view draws it under its title row (`crates/ah-tui/src/view/agent_session_view.rs`).
+    - Follow-up, outside FM9 (2026-12-23): no production `InboxSource` is attached to the session viewer yet (`crates/ah-tui/src/live_keys.rs`), so nothing calls `set_inbox_item` in production. Attaching one belongs to `ah inbox` (Inbox-Prioritization M17, Proposed), which then passes the item it shows to `set_inbox_item`.
+    - Known limits, 2026-12-28, each a follow-up outside FM9:
+      - The WebUI sends viewing heartbeats only for a session that waits in the inbox, so time spent on a running session's page does not count; the TUI dashboard sends them for its focused card, so a card left focused for the dwell does. The spec means the task-details page in the foreground.
+      - `.ah/loop-state/loop-state.json` does not name its task. When two tasks ran in one workspace, the second one's item can lead with the first one's summary; the task list reads the same file the same way.
+      - A viewing heartbeat for a connected server's session is not relayed to that server, so viewing it in the WebUI does not make it familiar.
+      - `GET /api/v1/inbox` reads the loop state of each unfamiliar item, one after another, with no limit on the file's size.
     - [ ] Implement First-Glance Familiarity and Manager Draft Answer rendering (`FM-AREQ11`, `FM-AREQ22`, `FM-AREQ23`) in `crates/ah-rest-server/src/handlers/inbox.rs`, `webui/shared/src/components/Bell.tsx`, `webui/shared/src/components/TaskDetailsSessionView.tsx`, and `crates/ah-tui/src/ui.rs`:
-      - Compute `familiarity_tier` (`Active` <= 10m since last operator view/message, `Recent` <= 2h, `Cold` > 2h or never seen) and include the 1–2 sentence context summary (written by the agent on its own turn when posting the question so rendering costs 0 extra LLM tokens per `FM-AREQ11`) plus the `FM6` Manager `draft_answer` (answer text, rationale, citations, confidence badge, and 1-click **Accept Draft** / **Edit & Send** actions).
+      - Show the `FM6` Manager `draft_answer` (answer text, rationale, citations, confidence badge, and 1-click **Accept Draft** / **Edit & Send** actions).
       - Delete `webui/shared/src/components/InputRequiredModal.tsx` (and remove its export from `webui/shared/src/components/index.ts`), ensuring all entry points (`Bell.tsx` `‹ Prev` / `Next ›`, session cards) land on the unified task-details session view (`FM-AREQ23`).
 
 *** Verification
@@ -2183,6 +2195,47 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       description: Playwright E2E test against the WebUI mock server verifying header `‹ Prev` / `Next ›` (`Alt+[` / `Alt+]`) navigates directly to `TaskDetailsSessionView.tsx`, renders the familiarity summary for `Cold` items, and submits a Manager draft answer in 1 click (`FM-AREQ22`, `FM-AREQ23`).
       status: pending
       allowed_mocks: WebUI mock server, the established WebUI E2E harness
+    - test_name: test_message_keeps_session_familiar_for_the_window
+      file: crates/ah-rest-server/src/operator_familiarity_tests.rs
+      description: Unit test with explicit instants as the test clock (=specs/Inbox-Prioritization.md= § Testing Strategy, "Familiarity"). A message keeps a session familiar for exactly the window.
+      status: pending
+    - test_name: test_familiarity_is_per_reader_and_per_session
+      file: crates/ah-rest-server/src/operator_familiarity_tests.rs
+      description: Unit test. One reader's interaction leaves the session unfamiliar for another user and another organization, and leaves the reader's other sessions unfamiliar.
+      status: pending
+    - test_name: test_viewing_run_counts_once_it_lasts_the_dwell
+      file: crates/ah-rest-server/src/operator_familiarity_tests.rs
+      description: Unit test with explicit instants as the test clock. A heartbeat run counts once it lasts the dwell, at the heartbeat that reaches it.
+      status: pending
+      falsifying_mutation: Making `heartbeat` never record (the dwell rule removed) fails the dwell assertions.
+      negative_control: One heartbeat, or a 19 s run, records nothing.
+    - test_name: test_gap_between_heartbeats_ends_the_run
+      file: crates/ah-rest-server/src/operator_familiarity_tests.rs
+      description: Unit test with explicit instants as the test clock. A gap of more than 60 s between heartbeats starts a new run.
+      status: pending
+    - test_name: e2e_rest_inbox_items_carry_the_operators_memory
+      file: crates/ah-rest-server/tests/inbox_familiarity_rest.rs
+      description: The real server over loopback with the harness's manual clock. A never-interacted session's item is `familiar: false` and leads with its plan's summary. A terminal attach, 20 s of heartbeats and a delivered prompt each make a session familiar with no summary. One heartbeat does not, nor does a prompt the server answers with `accepted: false`. Two hours later every session is unfamiliar again.
+      status: pending
+      falsifying_mutation: Ignoring `?attach=true`, the dwell, or the user's send each fails that session's assertion.
+      negative_control: A session whose task has no summary carries none while unfamiliar.
+    - test_name: e2e_rest_an_agents_send_or_a_refused_answer_is_no_interaction
+      file: crates/ah-rest-server/tests/inbox_familiarity_rest.rs
+      description: The real server over loopback. A prompt delivered with an agent's session token, and a question's answer refused with `accepted: false`, leave the session unfamiliar; a heartbeat with an agent's credential is refused; the user's own heartbeat then makes the session familiar.
+      status: pending
+      vacuity_guard: The agent's prompt is accepted, so the server did deliver it.
+      falsifying_mutation: Recording a send without asking whose it is, or counting a refused answer as delivered, fails the unfamiliar assertion.
+    - test_name: e2e_webui_summary_leads_only_unfamiliar_items
+      file: webui/e2e-tests/tests/inbox-familiarity.spec.ts
+      description: Playwright against the WebUI mock server. **Next in inbox** to an unfamiliar item shows the executive summary with its age above the timeline, and to a familiar item shows none.
+      status: pending
+      allowed_mocks: WebUI mock server, the established WebUI E2E harness
+    - test_name: snapshot_tui_unfamiliar_item_leads_with_the_summary
+      file: crates/ah-tui/tests/snapshot_session_familiarity.rs
+      description: Ratatui `TestBackend` + `insta` golden snapshot of the session view opened on an unfamiliar and on a familiar waiting item, parsed from the JSON `GET /api/v1/inbox` serves.
+      status: pending
+      falsifying_mutation: `unfamiliar_summary` returning `None`, or the view not drawing the lead, fails the unfamiliar snapshot's assertions.
+      vacuity_guard: `FM-AREQ11`: the view model holds no client, so the guard asserts what that guarantees: a familiar item renders exactly what a session with no inbox item renders, and the unfamiliar render differs from it only by a lead row holding the label, the age and the server's summary verbatim.
 
 *** Modules to Study & Entry Points
     - =crates/ah-rest-server/src/handlers/inbox.rs= — Inbox REST handler
@@ -2192,6 +2245,14 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 *** Key Source Files
     - =crates/ah-rest-server/src/handlers/inbox.rs=
+    - =crates/ah-rest-server/src/operator_familiarity.rs= (new)
+    - =crates/ah-rest-server/src/operator_familiarity_tests.rs= (new)
+    - =crates/ah-rest-server/tests/inbox_familiarity_rest.rs= (new)
+    - =crates/ah-rest-server/src/manager_consent.rs=
+    - =crates/ah-cli/src/viewing_heartbeat.rs=
+    - =webui/app/src/components/task-details/InboxItemStrip.tsx=
+    - =crates/ah-tui/src/view/agent_session_view.rs=
+    - =crates/ah-tui/src/view_model/dashboard_inbox.rs=
     - =crates/ah-cli/src/inbox.rs= (new)
     - =crates/ah-cli/src/session_cmd.rs=
     - =crates/ah-cli/src/lib.rs=
