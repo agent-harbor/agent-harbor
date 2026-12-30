@@ -62,6 +62,7 @@ pub mod sandbox;
 pub mod sandbox_defaults;
 pub mod sandbox_profiles;
 pub mod screen_activity;
+pub mod secret_files;
 pub mod secret_shielding;
 pub mod semantic_index;
 pub mod server;
