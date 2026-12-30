@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use ah_scenario_format::agent_question::QuestionAgent;
 use ah_scenario_format::agent_question::tui::{
-    Keystroke, PromptContext, PromptKind, PromptStep, QuestionDriver, RecognizedKind,
+    InputLine, Keystroke, PromptContext, PromptKind, PromptStep, QuestionDriver, RecognizedKind,
     RecognizedQuestion, drive, keystrokes_to_bytes, recognize, review_step_visible,
 };
 use ah_scenario_format::{AgentQuestionData, ExpectedAnswer, QuestionKind, QuestionSpec, Scenario};
@@ -2974,4 +2974,533 @@ fn claude_agent_question_text_above_an_echo_is_no_picker() {
             "{cols}x{rows}"
         );
     }
+}
+
+/// `specs/Agent-Question-Automation.md` § Data-Consent Dialogs: agy's first-run "Terms of
+/// Service & Data Use" dialog is recognized as a data-consent dialog, ticked
+/// or not, and the question recognizer declines it, so no path that selects
+/// the focused option ever sees it. Controls: agy's settings-error dialog (the
+/// same `>` pointer, no consent row), a consent-like checkbox under an
+/// unrelated heading, and Gemini's sign-in screen (terms in its heading, no
+/// checkbox) are none.
+#[test]
+fn agy_data_consent_dialog_is_recognized() {
+    use ah_scenario_format::agent_question::tui::recognize_data_consent_dialog;
+    let screen = |text: &str| {
+        let mut parser = Parser::new(24, 80, 0);
+        parser.process(text.replace('\n', "\r\n").as_bytes());
+        parser
+    };
+    for (mark, ticked) in [("x", true), (" ", false), ("\u{2713}", true)] {
+        let text = format!(
+            "Terms of Service & Data Use\n------------------------------------------------\n  > [{mark}] Yes, I agree to help improve Antigravity CLI\n    [Previous]      [Done]\n  \u{2191}/\u{2193} Navigate \u{b7} enter Toggle\n"
+        );
+        let parser = screen(&text);
+        let dialog = recognize_data_consent_dialog(parser.screen(), InputLine::NotRead)
+            .unwrap_or_else(|| panic!("mark {mark:?}: the consent dialog is recognized"));
+        assert_eq!(dialog.heading, "Terms of Service & Data Use");
+        assert_eq!(dialog.ticked, ticked, "mark {mark:?}");
+        assert!(dialog.consent_row.contains("Yes, I agree to help improve Antigravity CLI"));
+        assert_eq!(
+            recognize(QuestionAgent::AntiGravity, parser.screen()),
+            None,
+            "mark {mark:?}: never a question"
+        );
+    }
+    // The question recognizer declines it for the agents that would read it
+    // as a multi-select question of theirs. Control: the same screen with
+    // another subject is their question.
+    let multi_select = |subject: &str| {
+        screen(&format!(
+            "{subject}\n\n\u{276f} [x] Share anonymous usage data\n  [ ] Improve the product\n\nUse \u{2191}/\u{2193} to move, Space to toggle, Enter to submit.\n"
+        ))
+    };
+    assert_eq!(
+        recognize(QuestionAgent::Gemini, multi_select("Data sharing").screen()),
+        None,
+        "a consent dialog is never a question"
+    );
+    let colours = screen(
+        "Colours\n\n\u{276f} [x] Teal\n  [ ] Amber\n\nUse \u{2191}/\u{2193} to move, Space to toggle, Enter to submit.\n",
+    );
+    assert!(
+        recognize(QuestionAgent::Gemini, colours.screen()).is_some(),
+        "control: the same layout about colours is a question"
+    );
+    let settings_error = "\u{26a0} Settings Error\n  settings file is malformed\nNothing has been written to your file yet.\n> Exit and fix manually\n  Continue with defaults this session\n  enter Confirm \u{b7} esc Exit\n";
+    assert_eq!(
+        recognize_data_consent_dialog(screen(settings_error).screen(), InputLine::NotRead),
+        None
+    );
+    let unrelated = "Choose your theme\n  > [x] I agree the dark theme is nicer\n";
+    assert_eq!(
+        recognize_data_consent_dialog(screen(unrelated).screen(), InputLine::NotRead),
+        None
+    );
+    let gemini = golden_parser("gemini_0_68_0_sign_in");
+    assert_eq!(
+        recognize_data_consent_dialog(gemini.screen(), InputLine::NotRead),
+        None
+    );
+
+    // Drawn in a frame, with another pointer and an unfamiliar mark: still
+    // the dialog, and the unfamiliar mark reads as ticked (fails closed).
+    let framed = "\u{250c}\u{2500}\u{2500}\u{2510}\n\u{2502} Terms of Service & Data Use \u{2502}\n\u{2502} \u{25b8} [\u{2022}] Yes, I agree to help improve Antigravity CLI \u{2502}\n\u{2502} \u{2191}/\u{2193} Navigate \u{b7} enter Toggle \u{2502}\n";
+    let dialog = recognize_data_consent_dialog(screen(framed).screen(), InputLine::NotRead)
+        .expect("framed dialog");
+    assert!(dialog.ticked);
+    let glyph =
+        "Data sharing\n  \u{2611} Share usage statistics to improve the product\n  enter Toggle\n";
+    assert!(
+        recognize_data_consent_dialog(screen(glyph).screen(), InputLine::NotRead)
+            .is_some_and(|d| d.ticked),
+        "a bracketless ticked box"
+    );
+    // Words are matched whole: "metadata used" names no data use, and a
+    // "disagree" row asks nothing.
+    let metadata = "The metadata used for the index\n  > [x] Improve the index\n";
+    assert_eq!(
+        recognize_data_consent_dialog(screen(metadata).screen(), InputLine::NotRead),
+        None
+    );
+    let disagree = "Terms of Service & Data Use\n  > [ ] I disagree\n";
+    assert_eq!(
+        recognize_data_consent_dialog(screen(disagree).screen(), InputLine::NotRead),
+        None
+    );
+    // A question about data sharing with a telemetry option has a heading
+    // and a consent checkbox: when unsure, the recorder waits for the person
+    // (§ Data-Consent Dialogs).
+    let question =
+        "How should data sharing work?\n\u{276f} [ ] Opt-in telemetry\n  [ ] Share nothing\n";
+    assert!(recognize_data_consent_dialog(screen(question).screen(), InputLine::NotRead).is_some());
+}
+
+/// § Data-Consent Dialogs, "hold when unsure": a screen that has two of the
+/// dialog's three parts (heading, consent checkbox, navigation footer) is held,
+/// whichever part is missing, and so is a checkbox alone that asks to share
+/// data, usage data or telemetry, or for consent. A box whose mark is more than
+/// one character (`✔︎`, the check with its presentation selector) reads as
+/// ticked. Controls: a heading alone (an agent's prose can mention data
+/// sharing), a checkbox that only agrees to something unrelated, and the
+/// dialog's buttons (`[Previous]`, `[Done]`) are not a checkbox.
+#[test]
+fn data_consent_near_matches_hold_when_unsure() {
+    use ah_scenario_format::agent_question::tui::recognize_data_consent_dialog;
+    let held = |what: &str, text: &str| {
+        let mut parser = Parser::new(24, 80, 0);
+        parser.process(text.replace('\n', "\r\n").as_bytes());
+        let dialog = recognize_data_consent_dialog(parser.screen(), InputLine::NotRead);
+        assert!(dialog.is_some(), "{what}: held when unsure");
+        dialog.unwrap()
+    };
+    let not_held = |what: &str, text: &str| {
+        let mut parser = Parser::new(24, 80, 0);
+        parser.process(text.replace('\n', "\r\n").as_bytes());
+        assert_eq!(
+            recognize_data_consent_dialog(parser.screen(), InputLine::NotRead),
+            None,
+            "{what}"
+        );
+    };
+    held(
+        "no footer",
+        "Terms of Service & Data Use\n  > [ ] Yes, I agree to help improve Antigravity CLI\n    [Previous]      [Done]\n",
+    );
+    held(
+        "no checkbox row",
+        "Terms of Service & Data Use\n  Review the terms before you continue.\n  \u{2191}/\u{2193} Navigate \u{b7} enter Toggle\n",
+    );
+    held(
+        "no heading",
+        "  > [x] Yes, I agree to help improve Antigravity CLI\n    [Previous]      [Done]\n  enter Toggle\n",
+    );
+    held(
+        "a sharing checkbox alone",
+        "  [x] Share anonymous usage data with the developers\n",
+    );
+    let wide_mark = held(
+        "a two-character mark",
+        "Terms of Service & Data Use\n  > [\u{2714}\u{fe0e}] Yes, I agree to help improve Antigravity CLI\n  enter Toggle\n",
+    );
+    assert!(wide_mark.ticked, "any mark reads as ticked");
+
+    not_held(
+        "a heading alone is prose, not a dialog",
+        "We reviewed the data use of the importer.\n",
+    );
+    not_held(
+        "a checkbox that agrees to something unrelated",
+        "  [x] I agree the dark theme is nicer\n",
+    );
+    not_held(
+        "the dialog's buttons are no checkbox",
+        "    [Previous]      [Done]\n",
+    );
+    // An agent's ordinary output and its own menus are not a dialog.
+    not_held(
+        "a transcript bullet is no ticked box",
+        "\u{25cf} I'll share the results and send the usage data report\n",
+    );
+    not_held(
+        "a bullet above a numbered question",
+        "\u{25cf} Let me improve the parser\n\n Which parser?\n\u{276f} 1. The first\n  2. The second\n\u{2191}/\u{2193} to navigate\n",
+    );
+    not_held(
+        "a question's header chip about sharing",
+        " \u{2610} Data sharing scope\n\n Who may read it?\n\u{276f} 1. The team\n  2. Everyone\n\u{2191}/\u{2193} to navigate\n",
+    );
+    not_held(
+        "a to-do list above the composer",
+        "  \u{2610} Add telemetry export\n  \u{2610} Share the report\n\u{2502} \u{276f} Try \"fix the tests\" \u{2502}\n",
+    );
+    // Control: under a heading a round mark is a box, and the dialog's own
+    // pointer and buttons below it are no composer.
+    held(
+        "round marks under a heading",
+        "Data sharing\n  \u{25cf} Share usage statistics\n  \u{25cb} Do not share\n",
+    );
+    held(
+        "focus on the dialog's button",
+        "  [x] Share anonymous usage data\n  \u{276f} [Done]\n",
+    );
+}
+
+/// The consent dialog `text` shows, given what the caller read of the agent's
+/// input line.
+fn data_consent(
+    text: &str,
+    input_line: InputLine,
+) -> Option<ah_scenario_format::agent_question::tui::DataConsentDialog> {
+    ah_scenario_format::agent_question::tui::recognize_data_consent_text(text, input_line)
+}
+
+/// § Data-Consent Dialogs, "The composer decides first": on a screen that
+/// shows the agent's input line nothing is a dialog, whichever way it would be
+/// recognized. Each screen here is held without its composer, so the composer
+/// is what makes the difference.
+#[test]
+fn a_composer_on_screen_rules_out_every_data_consent_form() {
+    let forms = [
+        (
+            "heading and bullet",
+            "How data sharing works\n\u{25cf} I will share it and improve the docs\n",
+        ),
+        (
+            "heading and box",
+            "Data sharing\n  \u{2610} Share the report\n",
+        ),
+        (
+            "heading and footer",
+            "Data sharing\n  Press up to navigate\n",
+        ),
+        ("a box alone", "  [ ] Share anonymous usage data\n"),
+        (
+            "a yes/no menu",
+            "Share your usage data?\n  1. Yes\n  2. No\n",
+        ),
+    ];
+    // Input lines told by their glyph: Claude Code's and codex's, agy's
+    // empty one, and Gemini's placeholder, framed and not.
+    let composers = [
+        "\u{276f}",
+        // With an edge above and below, whatever text it holds.
+        "\u{256d}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256e}\n\u{2502} > continue \u{2502}\n\u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256f}",
+        "\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\n > fix the parser\n   and its tests\n\u{2584}\u{2584}\u{2584}\u{2584}\u{2584}\u{2584}\u{2584}\u{2584}",
+        // A collapsed paste and a message that opens with a bracket.
+        "\u{276f} [Pasted text #1 +20 lines]",
+        "\u{276f} [agent message from a session, not typed",
+        "\u{276f} Try \"fix the tests\"",
+        "\u{203a} Ask Codex to do anything",
+        ">",
+        ">   Type your message or @path/to/file",
+        "\u{2502} > Type your message or @path/to/file \u{2502}",
+    ];
+    for (what, form) in forms {
+        assert!(
+            data_consent(form, InputLine::NotRead).is_some(),
+            "{what}: control"
+        );
+        for composer in composers {
+            assert_eq!(
+                data_consent(&format!("{form}\n{composer}\n"), InputLine::NotRead),
+                None,
+                "{what} above {composer:?}"
+            );
+        }
+        // An input line only the caller can read (OpenCode's bar, Cursor's
+        // block): it says so.
+        for read in [InputLine::Unframed, InputLine::Framed] {
+            assert_eq!(data_consent(form, read), None, "{what}: {read:?}");
+        }
+        // Codex's line stands alone between blank rows, also with a dialog's
+        // word in it.
+        for draft in [
+            "continue",
+            "yes, do that",
+            "1. fix the parser",
+            "[Pasted Content 1024 chars]",
+        ] {
+            let text = format!("{form}\n\u{203a} {draft}\n\n  model \u{b7} /work\n");
+            assert_eq!(
+                data_consent(&text, InputLine::Unframed),
+                None,
+                "{what} above {draft:?}"
+            );
+        }
+    }
+}
+
+/// A dialog draws its focus with the glyph of an input line: a pointer at a
+/// checkbox, a button or an answer is not the composer, also when the caller
+/// read an unframed input line (codex's is a bare `›`, so its reading takes any
+/// such row). A framed one is trusted.
+#[test]
+fn a_pointer_inside_the_dialog_is_no_composer() {
+    for focus in [
+        "\u{276f} Continue",
+        "\u{203a} [Done]",
+        "\u{203a} Not now",
+        "\u{276f} Yes, continue",
+        "\u{203a} [ ] Share crash reports",
+    ] {
+        let text = format!("  [x] Share anonymous usage data\n  {focus}\n");
+        for read in [InputLine::NotRead, InputLine::Unframed] {
+            let dialog = data_consent(&text, read);
+            assert!(
+                dialog.is_some_and(|dialog| dialog.ticked),
+                "{focus:?}, {read:?}"
+            );
+        }
+        assert_eq!(data_consent(&text, InputLine::Framed), None, "{focus:?}");
+    }
+    let menu = "Share your usage data?\n\n\u{203a} 1. Yes\n  2. No\n";
+    assert!(
+        data_consent(menu, InputLine::Unframed).is_some(),
+        "a numbered option in codex's look"
+    );
+}
+
+/// A checkbox with no heading is held only when its label asks for the data:
+/// an option of the agent's own multi-select question that names a topic is
+/// left to the question recognizer (the layouts of Gemini CLI and ZCode).
+#[test]
+fn a_question_that_names_telemetry_stays_a_question() {
+    let gemini = |option: &str| {
+        format!(
+            "Which parts should I build?\n\n\u{276f} [ ] {option}\n  [ ] Search\n\nUse \u{2191}/\u{2193} to move, Space to toggle, Enter to submit.\n"
+        )
+    };
+    for option in [
+        "Telemetry",
+        "Add telemetry export",
+        "Improve the parser",
+        "Send data to the bucket",
+        "Share the report",
+        "Agree on names",
+    ] {
+        let text = gemini(option);
+        assert_eq!(data_consent(&text, InputLine::NotRead), None, "{option:?}");
+        let mut parser = Parser::new(24, 80, 0);
+        parser.process(text.replace('\n', "\r\n").as_bytes());
+        assert!(
+            recognize(QuestionAgent::Gemini, parser.screen()).is_some(),
+            "{option:?}: still a question"
+        );
+    }
+    // Control: the same layout with a label that asks for the data.
+    for option in [
+        "Share usage data with the developers",
+        "Send crash reports",
+        "I agree to send diagnostics",
+        "Share your data to improve the product",
+    ] {
+        assert!(
+            data_consent(&gemini(option), InputLine::NotRead).is_some(),
+            "{option:?}: held"
+        );
+    }
+}
+
+/// The checkbox belongs to a heading at most eight rows above it, and every
+/// heading is tried: one the agent wrote above the dialog hides nothing.
+#[test]
+fn a_heading_reaches_eight_rows_and_the_first_does_not_hide_the_second() {
+    let box_after = |blank_rows: usize| {
+        format!(
+            "Data sharing\n{}  [ ] Improve the product\n",
+            "\n".repeat(blank_rows)
+        )
+    };
+    assert!(
+        data_consent(&box_after(7), InputLine::NotRead).is_some(),
+        "the eighth row"
+    );
+    assert_eq!(
+        data_consent(&box_after(8), InputLine::NotRead),
+        None,
+        "the ninth row"
+    );
+
+    let two = format!(
+        "I looked at data sharing\n{}Data use\n  [ ] Improve the product\n",
+        "\n".repeat(9)
+    );
+    assert_eq!(
+        data_consent(&two, InputLine::NotRead).map(|dialog| dialog.heading),
+        Some("Data use".to_string())
+    );
+}
+
+/// A heading and a checkbox above a numbered menu are held only when the box
+/// asks for the data or for consent: a to-do list under a line about data usage
+/// is the agent's output above its own permission prompt.
+#[test]
+fn a_to_do_list_above_a_permission_prompt_is_no_consent_dialog() {
+    let screen = |task: &str| {
+        format!(
+            "Data usage\n  \u{2610} {task}\n\n Do you want to proceed?\n \u{276f} 1. Yes\n   2. No\n"
+        )
+    };
+    for task in ["Improve chart", "Add analytics", "Share the report"] {
+        assert_eq!(
+            data_consent(&screen(task), InputLine::NotRead),
+            None,
+            "{task:?}"
+        );
+    }
+    for consent in [
+        "Share usage data with the developers",
+        "I agree to help improve it",
+    ] {
+        assert!(
+            data_consent(&screen(consent), InputLine::NotRead).is_some(),
+            "{consent:?}: control"
+        );
+    }
+}
+
+/// The marks and words of other dialogs of the kind: square boxes without
+/// brackets, radio buttons, and what a maker calls the data.
+#[test]
+fn other_marks_and_words_of_a_consent_box_are_read() {
+    for (mark, ticked) in [
+        ("\u{25fb}", false),
+        ("\u{25fc}", true),
+        ("(\u{2022})", true),
+        ("( )", false),
+    ] {
+        let text = format!("Data usage\n  {mark} Improve the product\n");
+        let dialog =
+            data_consent(&text, InputLine::NotRead).unwrap_or_else(|| panic!("{mark}: held"));
+        assert_eq!(dialog.ticked, ticked, "{mark}");
+    }
+    for ask in [
+        "Analytics",
+        "Diagnostics",
+        "Crash reports",
+        "Use my chats to train models",
+    ] {
+        let text = format!("Data collection\n  [ ] {ask}\n");
+        assert!(data_consent(&text, InputLine::NotRead).is_some(), "{ask}");
+    }
+    // Text in parentheses is no radio button.
+    for text in [
+        "Data usage\n  (see below) improve the product\n",
+        "Data usage\n  () => improve()\n",
+    ] {
+        assert_eq!(data_consent(text, InputLine::NotRead), None, "{text:?}");
+    }
+}
+
+/// A yes/no menu whose question asks for the person's data is held, numbered or
+/// not, and so is a `[y/N]` prompt. Controls: the agents' own yes/no questions
+/// about features that handle data, and a permission prompt whose command
+/// names it.
+#[test]
+fn a_yes_no_menu_that_asks_for_the_persons_data_is_held() {
+    for (what, text) in [
+        (
+            "numbered",
+            "Help us improve the tool\nShare your usage data with us?\n\n\u{276f} 1. Yes\n  2. No\n",
+        ),
+        (
+            "asked by the options",
+            "Updated terms\n\n\u{276f} 1. Accept terms and let us train on your chats\n  2. Not now\n",
+        ),
+        (
+            "without numbers",
+            "Send anonymous telemetry?\n\n  Yes\n\u{276f} No\n",
+        ),
+        ("a prompt", "Share usage data with the developers? [Y/n]\n"),
+        (
+            "a prompt on two rows",
+            "Would you like to share anonymous usage data to\nhelp improve the tool? (y/n):\n",
+        ),
+    ] {
+        assert!(
+            data_consent(text, InputLine::NotRead).is_some(),
+            "{what}: held"
+        );
+    }
+    for (what, text) in [
+        (
+            "a question about a feature",
+            "Should the exporter send data to the bucket?\n\n\u{276f} 1. Yes\n  2. No\n",
+        ),
+        (
+            "a question about training",
+            "Should I train the model on the new data?\n\n\u{276f} 1. Yes\n  2. No\n",
+        ),
+        (
+            "a list that is no yes/no menu",
+            "How should your usage data be shared?\n\n\u{276f} 1. As CSV\n  2. As JSON\n",
+        ),
+        (
+            "a permission prompt",
+            "  git commit -m \"share your usage data\"\n\n Do you want to proceed?\n \u{276f} 1. Yes\n   2. Yes, and don't ask again for: share your usage data\n   3. No\n",
+        ),
+        (
+            "a command to approve",
+            "  Run this command?\n\n  $ share your usage data\n\n\u{203a} 1. Yes, proceed (y)\n  2. No\n",
+        ),
+        (
+            "a folder-trust dialog",
+            " Security guide\n\n \u{276f} No, exit\n   Yes, I trust this folder\n",
+        ),
+        (
+            "a prompt about something else",
+            "Overwrite the data file? [y/N]\n",
+        ),
+    ] {
+        assert_eq!(
+            data_consent(text, InputLine::NotRead),
+            None,
+            "{what}: not held"
+        );
+    }
+}
+
+/// No captured question, approval or safety prompt of an agent is taken for a
+/// consent dialog.
+#[test]
+fn no_golden_screen_is_a_data_consent_dialog() {
+    use ah_scenario_format::agent_question::tui::recognize_data_consent_dialog;
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden-screens");
+    let mut read = 0;
+    for entry in std::fs::read_dir(&dir).expect("golden screens") {
+        let path = entry.expect("golden screen").path();
+        if path.extension().is_none_or(|extension| extension != "screen") {
+            continue;
+        }
+        let name = path.file_stem().expect("name").to_string_lossy().into_owned();
+        let parser = golden_parser(&name);
+        assert_eq!(
+            recognize_data_consent_dialog(parser.screen(), InputLine::NotRead),
+            None,
+            "{name}"
+        );
+        read += 1;
+    }
+    assert!(read > 30, "only {read} golden screens were read");
 }
