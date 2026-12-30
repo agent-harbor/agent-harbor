@@ -457,6 +457,7 @@
 
 *** Deliverables
     - [ ] Audit every agent vector list for zcode; live smoke policy documented
+    - [ ] Record in the spec the =stream-json= events of a refused tool, one per cause (=alwaysAsk=, an untrusted project hook, a hook block, no approval client); a cause that gives no event of its own is recorded as such. =parse_output= reports each refusal as a =warn= log event with the tool's name and the reason, and still reports the turn's result; a stream that ends with neither =turn.failed= nor =result= yields an error event (Zai-ZCode.md § Known issues and quirks)
     - [ ] Obligation 7's human path ([[file:../specs/3rd-Party-Agents/Zai-ZCode.md][Zai-ZCode.md]] § Agent-Question Automation, item 7): a =human_question_agent_test!= row for =AgentType::Zcode= in =matrix_native_tui.rs=, the real =zcode= picker answered by keys delivered through the recorder, its =Review answers= step included; tracked skip when the binary is absent. M12 closed with the Manager path only
 
 *** Verification
@@ -464,6 +465,10 @@
       description: Every extended matrix lists zcode or a tracked skip
       status: pending
       file: tests/e2e-tests/
+    - test_name: zcode_refused_tool_is_reported_and_the_turn_result_kept
+      description: For each distinct recorded event, a stream with a refused tool and a final result yields one =warn= log event naming the tool and the reason, then the result's output, and no error event. Controls: a stream without a refusal yields no =warn= event; one that ends at =turn.failed= yields the failure as an error event; one cut off before its =result= yields an error event
+      status: pending
+      file: crates/ah-agents/src/zcode.rs
     - test_name: e2e_native_tui_question_human_path_zcode
       description: The real ZCode TUI parks a genuine AskUserQuestion, the human answer delivered through the recorder answers it, and ZCode continues past the review step
       status: pending
