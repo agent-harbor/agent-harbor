@@ -30,6 +30,9 @@ use tempfile::TempDir;
 mod failure_log;
 use failure_log::FailureLog;
 
+#[path = "common/own_home.rs"]
+mod own_home;
+
 const SUITE: &str = "agent-config-sac-m6";
 
 /// The runner's own variables that would steer the launch elsewhere.
@@ -53,7 +56,6 @@ const AMBIENT: &[&str] = &[
     "AH_SNAPSHOT_CLEANUP_TOKEN",
     "AH_SESSION_ID",
     "AH_RECORDINGS_DIR",
-    "_AH_TEST_HOME",
     "ANTHROPIC_BASE_URL",
     "GOOGLE_GEMINI_BASE_URL",
 ];
@@ -148,6 +150,7 @@ exit 0
         for name in AMBIENT {
             command.env_remove(name);
         }
+        own_home::use_home(&mut command, &self.developer_home);
         command
             .arg(launcher)
             .args([
@@ -164,7 +167,6 @@ exit 0
             .arg(&self.repo)
             .arg("push the branch")
             .current_dir(&self.repo)
-            .env("HOME", &self.developer_home)
             .env("AH_HOME", &self.ah_home)
             .env("AH_CACHE_HOME", self.ah_home.join("cache"))
             .env("AH_DAEMON_DB_PATH", self.ah_home.join("daemon.db"))
