@@ -1148,16 +1148,11 @@ fn run_campaign_heartbeat_via_driver(
     server_url: &str,
     _autonomy_bias: f64,
     _workspace_root: &Path,
-    _ah_lib: &AhLib,
+    ah_lib: &AhLib,
 ) -> anyhow::Result<()> {
-    // Resolve the loop driver path (same logic as `ah implement`).
-    let driver_path = PathBuf::from("packages/loop-driver");
-    if !driver_path.join("dist/cli.js").exists() {
-        anyhow::bail!(
-            "Loop driver not found at packages/loop-driver/dist/cli.js. \
-             Has it been built? (cd packages/loop-driver && npm run build)"
-        );
-    }
+    // This ah's own loop driver, as `ah implement` runs it; never one in the
+    // working directory or above it.
+    let driver_path = crate::implement::loop_driver_dir(ah_lib)?;
 
     // For M4, running the heartbeat means: query the campaign REST server for
     // active sessions and fire a Manager heartbeat decision turn. We delegate

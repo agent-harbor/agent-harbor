@@ -75,6 +75,20 @@ without its packaged copy) refuses a relative path a running script yields to,
 naming it; it does not hand the path on as it stands, where the interpreter
 would look for it in the working directory.
 
+The loop driver follows the same rule. `ah implement` runs it when it keeps
+its native campaign (`--mode transparent`, or the backlog strategy), and
+`ah manager heartbeat --remote-server` runs it as well. It is the directory the
+person's own environment names in `AH_LOOP_DRIVER_DIR` (by its absolute path;
+a relative one is refused, an empty one is unset), or else this ah's own:
+`packages/loop-driver` beside the ah-lib above (in the directory that holds
+it). A `packages/loop-driver` in the working directory or in a directory above
+it does not run. `--mode transparent` copies this ah's own driver into a new
+directory of the run's own, readable by the person only, in their local data
+directory (`agent-harbor/workspace-driver/task-…`), never into the checkout;
+the copy loads the packages installed beside the driver it was copied from,
+not a `node_modules` of the checkout. An ah without a driver of its own says
+so and runs none.
+
 The command line can name a file instead of a workflow. Only something written
 as a path counts as one: absolute, or containing a separator (`./x.js`,
 `dir/x.js`). A bare name (`loop`, `x.js`) is always a workflow name, even when

@@ -309,6 +309,15 @@ fn shipped_root(ah_lib: &ah_lib_loader::AhLib) -> Option<ScriptRoot> {
     })
 }
 
+/// The loop driver of this ah's own installation, which `ah implement` and the
+/// Manager heartbeat run: `packages/loop-driver` beside the ah-lib its scripts
+/// come from ([`shipped_root`]). `None`: this ah has none. Neither the working
+/// directory nor a directory above it is looked at.
+pub(crate) fn shipped_loop_driver(ah_lib: &ah_lib_loader::AhLib) -> Option<PathBuf> {
+    let root = shipped_root(ah_lib)?;
+    Some(root.ah_lib.parent().unwrap_or(&root.ah_lib).join("packages/loop-driver"))
+}
+
 /// What the screen says of a script found under the root of this ah's own
 /// ah-lib.
 const SHIPPED: &str = "shipped with this ah";
