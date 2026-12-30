@@ -1,0 +1,91 @@
+#+TITLE: API.md's Inbox lacks blockingLive and questionPayload, and the rest-client lacks questionPayload
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-28
+  :observed_in: agent-harbor =agents= @ acd0f835cb (source read)
+  :area: =specs/REST-Service/API.md= § Inbox; =js-libs/rest-client/src/types.ts= (=InboxItem=); =crates/ah-rest-api-contract/src/types.rs= (=InboxItem=)
+  :spec: =specs/Inbox-Prioritization.md= § "Live blocking questions"
+  :kind: defect
+  :severity: low
+  :END:
+
+* Observed
+
+  =15c8292d2a= ("fix(inbox): native questions need positive proof; live
+  blocking questions lead", 2026-12-18) added two fields to the contract's
+  =InboxItem=:
+  - =blocking_live= (=blockingLive=), with a serde default, always
+    serialized;
+  - =question_payload= (=questionPayload=), optional.
+
+  =specs/Inbox-Prioritization.md= and =specs/CLI/inbox.md= describe both,
+  and =public-repo/api/openapi.json= lists both under =InboxItem=.
+  =2b6689751f= added =blockingLive= to the client's =InboxItem=. Two gaps
+  are left:
+  - =specs/REST-Service/API.md= § Inbox names neither field: not in its
+    example, not in its list of the item's fields.
+  - The client's hand-written =InboxItem= in
+    =js-libs/rest-client/src/types.ts= does not declare =questionPayload=,
+    so a WebUI typed against it cannot show the question a live blocking
+    item carries.
+
+* Expected
+
+  =specs/Inbox-Prioritization.md= § "Live blocking questions": "A
+  =blocked_question= item carries =blockingLive: true= when its session's
+  status is =running=". The same section says the item "carries
+  =questionPayload= when the server recorded the agent's question event".
+  =API.md= § Inbox is the wire reference that both clients read.
+
+* Evidence
+
+  Source read at =agents= @ acd0f835cb. Nothing was run.
+
+  - =crates/ah-rest-api-contract/src/types.rs=: =InboxItem= has
+    =blocking_live= with =#[serde(default)]= and =question_payload= with
+    =skip_serializing_if = "Option::is_none"=; =InboxQuestionPayload=
+    holds =kind=, =prompt=, =options=, =multi_select= and =native=.
+  - =public-repo/api/openapi.json=: the =InboxItem= schema lists both
+    =blockingLive= and =questionPayload= among its properties.
+  - =specs/REST-Service/API.md=: § Inbox names neither field.
+    =blockingLive= and =questionPayload= do not occur anywhere in the file.
+  - =js-libs/rest-client/src/types.ts=: =InboxItem= declares
+    =blockingLive?=. =questionPayload= does not occur in the file.
+  - =specs/Inbox-Prioritization.md= § "Live blocking questions" and
+    =specs/CLI/inbox.md= (its item fields) describe both fields.
+  - Inferred: that a WebUI typed against the client cannot show the
+    question. No WebUI code was read for it.
+
+* Suggested direction
+
+  - In =API.md= § Inbox, list =blockingLive= (a current server always
+    sends it; a server that predates it sends nothing, which a client reads
+    as =false=) and =questionPayload= (optional), each citing that section.
+  - In =types.ts=, add =questionPayload?: InboxQuestionPayload=, mirroring
+    the contract type. Its =kind= and =options= reuse the client's exported
+    =SessionAgentQuestionKind= and =SessionAgentQuestionOption=
+    (=js-libs/rest-client/src/types.ts=), which already mirror the types of
+    the same names in =crates/ah-domain-types/src/session_event.rs= that
+    the contract uses.
+
+  The client's types are copied from the contract by hand and drift
+  silently, as =ApprovalStepKind= did with =setup_plan=. A check that
+  compares the client's interface keys with =openapi.json= would catch
+  either kind of gap; generating the client types would remove it. Both
+  are choices for the client's owners.
+
+* Related
+
+  - =issues/2026-12-25-the-rest-clients-approval-step-kind-type-lacks-setup-plan.org=:
+    the same drift, in another type.
+
+* Confirmation
+
+  Not yet demonstrated. A check that compares the keys of the client's
+  =InboxItem= with the properties of =InboxItem= in
+  =public-repo/api/openapi.json= would report =questionPayload= as missing
+  at acd0f835cb. For =API.md=, a check that every property of that schema
+  is named in § Inbox would report both fields. Either failure, with its
+  command and output, would move this record to =open=.

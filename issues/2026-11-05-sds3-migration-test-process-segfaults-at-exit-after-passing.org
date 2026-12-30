@@ -81,6 +81,28 @@ double free or corruption (fasttop)
 Five further runs of the whole binary (8 tests each) passed, 40 of 40.
 Another test, another binary: the crash is not specific to =sds3_migration=.
 
+* Seen again 2026-12-30, with a backtrace (home-pc)
+
+=ah-local-db::sds3_migration a_target_minting_with_another_key_refuses_the_migration=
+printed =test ... ok= and then aborted with =double free or corruption
+(fasttop)=, one of 57 tests in a run without other failures. The core shows
+two threads at work:
+
+#+begin_example
+main thread:    exit -> __run_exit_handlers -> OPENSSL_cleanup
+                -> ossl_cleanup_thread -> init_thread_deregister
+                -> free -> abort
+another thread: start_thread -> __malloc_arena_thread_freeres -> free
+#+end_example
+
+So the double free is in the exit handler of the statically linked OpenSSL
+(=init_thread_deregister=), while another thread of the process is still
+ending. The likely cause is a race: a thread that ends frees its own OpenSSL
+thread data, and =OPENSSL_cleanup= frees the data of all threads. That the
+two frees hit the same block is not proven by the backtrace. A repair would
+join every thread that used SQLCipher before =main= returns, or keep
+OpenSSL's exit handler from running (=OPENSSL_INIT_NO_ATEXIT=).
+
 * Acceptance
 
 - Reproduce under a loop (for example 200 runs of the single test with and
