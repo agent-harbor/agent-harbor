@@ -5,9 +5,8 @@
 //!
 //! Every enum here mirrors one in the reference implementation
 //! (reprobuild `libs/repro_agent_protocol/src/repro_agent_protocol/types.nim`)
-//! with the same wire spellings and, where it matters, the same declaration
-//! order: grants sort by `CapabilityKind` declaration order first, so a
-//! reordered variant would change every `PlanId` a provider computes.
+//! with the same wire spellings. The declaration order never reaches the
+//! wire: a plan encodes its grants in the order of their text.
 //! An unknown spelling is a refusal, never a default (spec I-AGT-9).
 
 use crate::error::{Refusal, RefusalReason};
