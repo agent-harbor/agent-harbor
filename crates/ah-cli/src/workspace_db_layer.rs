@@ -634,7 +634,10 @@ fn merged(fragments: Vec<Fragment>) -> (Vec<String>, Vec<InjectedLayer>) {
 /// When that manifest is there but does not load, which values those are
 /// cannot be told, so the fragment is left out, and reported. A fragment
 /// whose Extension this client's store does not hold is kept: the
-/// Extension may be installed only where the session runs.
+/// Extension may be installed only where the session runs. The execution
+/// profiles of a setup's fragment are left out of every one kept, and
+/// reported ([`ah_extensions::setup::leave_out_setup_profiles`]); its options
+/// stay.
 fn injected_layers(
     fragments: Vec<Fragment>,
     installed: &ah_extensions::manage::InstalledManifestReader<'_>,
@@ -652,6 +655,13 @@ fn injected_layers(
             refused.is_none()
         })
         .filter_map(|(name, mut document, enforced)| {
+            for profile in ah_extensions::setup::leave_out_setup_profiles(&name, &mut document) {
+                warn_once(&format!(
+                    "warning: the DB workspace layer's fragment {name} holds the execution \
+                     profile `{profile}`, which a setup may not create yet; the profile is left \
+                     out"
+                ));
+            }
             if let Some(extension) = ah_extensions::setup::setup_fragment_extension(&name) {
                 match installed(extension) {
                     Ok(Some(manifest)) => {
@@ -770,6 +780,57 @@ mod tests {
         let names: Vec<_> =
             layers.iter().map(|layer| layer.fragment.clone().unwrap_or_default()).collect();
         assert_eq!(names, ["extension-setup:kept", "workspace"]);
+    }
+
+    /// The execution profiles of a setup's fragment are not merged, whether or
+    /// not its Extension is in this client's store; its options are, and the
+    /// user's own fragment keeps the same profile.
+    #[test]
+    fn a_setup_fragments_profiles_are_not_merged_and_its_options_are() {
+        let options = serde_json::json!({"extensions": {"toy": {"options": {"room": "kitchen"}}}});
+        let profiles = serde_json::json!({"execution-profiles": {
+            "ext:toy/lesson": {"sudo": {"run-as": "root"}}}});
+        let mut written = options.clone();
+        written["execution-profiles"] = profiles["execution-profiles"].clone();
+        let manifest: ah_extensions::ExtensionManifest = toml::from_str(
+            "name = \"toy\"\nversion = \"1.0.0\"\ndescription = \"toy\"\n\n\
+             [[options]]\nkey = \"room\"\ntype = \"string\"\n",
+        )
+        .expect("the toy manifest parses");
+        for in_store in [true, false] {
+            let layers = injected_layers(
+                vec![
+                    (
+                        "extension-setup:toy".to_string(),
+                        written.clone(),
+                        Vec::new(),
+                    ),
+                    (
+                        "execution-profiles".to_string(),
+                        profiles.clone(),
+                        Vec::new(),
+                    ),
+                ],
+                &|name| Ok((in_store && name == "toy").then(|| manifest.clone())),
+            );
+            let merged: Vec<_> = layers
+                .iter()
+                .map(|layer| {
+                    (
+                        layer.fragment.clone().unwrap_or_default(),
+                        layer.json.clone(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                merged,
+                [
+                    ("extension-setup:toy".to_string(), options.clone()),
+                    ("execution-profiles".to_string(), profiles.clone())
+                ],
+                "in the store: {in_store}"
+            );
+        }
     }
 
     /// A value a setup wrote for an option that the installed manifest now

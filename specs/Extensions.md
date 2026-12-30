@@ -2328,7 +2328,10 @@ An Extension without `[setup]`, or with a trivial one, is ready once its options
 **What a setup session may change:** the options its Extension declares, bindings, execution
 profiles and state-directory files its approved plan lists. _Approved 2026-12-28 by the Principles
 Council (design choice, reversible)._ Profiles it creates are named
-`ext:<extension>/<id>` and are always narrower than the install grant. **It may not:** grant
+`ext:<extension>/<id>` and are always narrower than the install grant. Nothing compares a
+profile with the install grant yet, so a setup creates no execution profile for now: a plan that
+holds an `execution_profile` operation is refused (§ "The setup plan and its operations").
+_Pending approval._ **It may not:** grant
 itself capabilities, credentials or network beyond the install grant; change inbound or voice
 authority policies; enroll voices or touch biometric profiles; install anything on a device; or
 touch another Extension's resources. The `extension-setup` profile has no repositories unless the
@@ -2353,7 +2356,10 @@ A setup plan is a list of **typed operations**, each one change with its target 
 | `state_file`        | a path relative to the Extension's state directory                                                                                                                               | the file's contents | restoring the file, or deleting the one it created |
 
 Bindings and credential references are not operations yet: a plan that names one is refused
-when it is submitted, and setup asks for them in its report instead.
+when it is submitted, and setup asks for them in its report instead. An `execution_profile`
+operation is refused too, when its plan is submitted and when it is applied, until the hub checks
+that the profile is narrower than the install grant; setup asks for the profile in its report
+instead. _Pending approval._
 
 **The keys a setup may write.** A `config_key` operation writes one option the Extension's
 installed manifest declares: its key is `extensions.<extension>.options.<key>`, every segment
@@ -2428,6 +2434,10 @@ never touches what the user or another subsystem set:
   A relaunch that reads the layers its launch recorded leaves out of them, too, a setup's
   fragment and a value that these rules leave out, and a setup's fragment whose Extension's
   installed manifest does not load. _Approved 2026-12-28 by the Principles Council (design choice, reversible)._
+  An execution profile in a setup's fragment, written before a plan could no longer hold one, is
+  left out of all of those layers, the recorded ones included, and reported; the Extension's
+  options in that fragment stay in force. The stored fragment keeps the profile, so reverting the
+  plan still removes it. _Pending approval._
 - **Before- and after-values.** For a fragment key, the before-value recorded is the key's value
   in that scope's assembled layer before the write. Reverting removes the key from the setup's
   fragment, so whatever the lower layers set shows again. The compare-and-swap compares the

@@ -2398,7 +2398,9 @@ pub fn fragment_scope_to_config_scope(scope: FragmentScope) -> Scope {
 /// ([`ah_extensions::setup::ignore_unwritable_setup_options`]). When that
 /// manifest is there but does not load, which values those are cannot be
 /// told, so the fragment is left out, and logged; one whose Extension the
-/// local store does not hold is kept.
+/// local store does not hold is kept. The execution profiles of a setup's
+/// fragment are left out of every one kept, and logged
+/// ([`ah_extensions::setup::leave_out_setup_profiles`]); its options stay.
 pub async fn assemble_db_injected_layers(
     db: &Database,
     selectors: &DbLayerSelectors<'_>,
@@ -2447,6 +2449,18 @@ pub(crate) async fn assemble_db_injected_layers_with(
                 continue;
             }
             let mut document = frag.document;
+            for profile in
+                ah_extensions::setup::leave_out_setup_profiles(&frag.fragment_name, &mut document)
+            {
+                tracing::warn!(
+                    fragment = %frag.fragment_name,
+                    scope = ?scope,
+                    scope_key = %key,
+                    profile = %profile,
+                    "a setup's configuration fragment holds an execution profile, which a setup \
+                     may not create yet; the profile is left out of the layer"
+                );
+            }
             if let Some(extension) =
                 ah_extensions::setup::setup_fragment_extension(&frag.fragment_name)
             {
@@ -5142,6 +5156,86 @@ mod toml_tests {
             ],
             "only the fragment whose manifest does not load is left out"
         );
+    }
+
+    /// The execution profiles of a setup's fragment, at the org scope where an
+    /// `execution_profile` operation wrote them, are left out of the layer;
+    /// its options stay, and the user's own fragment keeps the same profile.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_setup_fragments_profiles_are_not_injected_and_its_options_are() {
+        use ah_local_db::{Database as Db, NewConfigFragment};
+
+        let mut log = super::tests::TestLog::new(
+            "a_setup_fragments_profiles_are_not_injected_and_its_options_are",
+        );
+        let org = "55555555-5555-5555-5555-555555555555";
+        let db = Db::open_in_memory().await.expect("open in-memory db");
+        let store = ConfigFragmentsStore::new(db.pool());
+        let options =
+            serde_json::json!({ "extensions": { "toy": { "options": { "room": "kitchen" } } } });
+        let profiles = serde_json::json!({ "execution-profiles": {
+            "ext:toy/lesson": { "sudo": { "run-as": "root" } } } });
+        let mut written = options.clone();
+        written["execution-profiles"] = profiles["execution-profiles"].clone();
+        for (name, document) in [
+            ("extension-setup:toy", &written),
+            ("execution-profiles", &profiles),
+        ] {
+            store
+                .upsert_fragment(
+                    org,
+                    &NewConfigFragment {
+                        scope: FragmentScope::Org,
+                        scope_key: String::new(),
+                        fragment_name: name.to_string(),
+                        document: document.clone(),
+                        enforced: vec![],
+                        updated_by: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let layers = assemble_db_injected_layers_with(
+            &db,
+            &DbLayerSelectors {
+                org_id: org,
+                team_key: None,
+                workspace_key: None,
+                repo_key: None,
+            },
+            &|_: &str| Ok(None),
+        )
+        .await
+        .unwrap();
+        let of = |fragment: &str| {
+            layers
+                .iter()
+                .find(|layer| layer.fragment.as_deref() == Some(fragment))
+                .map(|layer| layer.json.clone())
+        };
+        log.record(&format!("setup layer: {:?}", of("extension-setup:toy")));
+        assert_eq!(
+            of("extension-setup:toy"),
+            Some(options),
+            "the setup's profile is left out, its option stays"
+        );
+        assert_eq!(
+            of("execution-profiles"),
+            Some(profiles),
+            "the user's own profile is injected"
+        );
+        // The stored fragment still holds the profile, so a revert removes it.
+        let stored = store
+            .list_fragments(org, FragmentScope::Org, "")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|frag| frag.fragment_name == "extension-setup:toy")
+            .expect("stored")
+            .document;
+        assert_eq!(stored, written);
     }
 
     /// A value a setup wrote for an option that the Extension's installed

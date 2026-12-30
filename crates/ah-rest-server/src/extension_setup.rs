@@ -790,6 +790,52 @@ mod tests {
         );
     }
 
+    /// An approved plan stored with an `execution_profile` operation, from before
+    /// a plan could no longer hold one, fails when it is applied: it writes
+    /// nothing, ends `failed`, and the failure names the profile.
+    #[tokio::test]
+    async fn an_approved_plan_creating_an_execution_profile_is_not_applied() {
+        let db = Database::open_in_memory().await.expect("open in-memory db");
+        let dir = tempfile::tempdir().unwrap();
+        let targets = SetupTargets {
+            db: &db,
+            org: "org-1",
+            extension: "toy",
+            state_root: dir.path(),
+        };
+        let store = ExtensionSetupStore::for_database(&db);
+        let manifest = toy_declaring("classification");
+        let profile = SetupOperation::ExecutionProfile {
+            id: "lesson".into(),
+            profile: json!({"sudo": {"run-as": "root"}}),
+        };
+        let plan = approved_plan(&store, "setup-profile", profile.clone()).await;
+        let outcome = apply_next(&targets, Ok(&manifest), &plan, &profile).await.unwrap();
+        assert!(
+            matches!(&outcome, Ok(ApplyOutcome::Failed { error, revert })
+                if error == "operation 0: a setup may not create the execution profile \
+                    `ext:toy/lesson` yet: the hub does not check yet that a profile is \
+                    narrower than the install grant"
+                    && revert.left.is_empty()),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            store.plan("org-1", "setup-profile").await.unwrap().expect("stored").state,
+            SetupPlanState::Failed
+        );
+        let (layer, _) = targets
+            .fragments()
+            .assemble_layer_document("org-1", FragmentScope::Org, "")
+            .await
+            .unwrap();
+        assert_eq!(
+            layer.get("execution-profiles"),
+            None,
+            "nothing written: {layer}"
+        );
+        assert!(store.records("org-1", "setup-profile").await.unwrap().is_empty());
+    }
+
     /// An option another fragment at the scope already holds (the user's own
     /// `extensions` fragment) is not written beside it: the operation fails
     /// under the failure rule, the plan ends `failed`, and the user's value

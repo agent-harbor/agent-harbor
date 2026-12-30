@@ -19,6 +19,9 @@
 //!   configuration fragment as it is merged into a layer, and
 //!   [`ignore_unwritable_setup_options`] takes out of it the values of options
 //!   the installed manifest now declares as `secret-ref` or `json`.
+//! - [`leave_out_setup_profiles`] takes the execution profiles out of a setup's
+//!   fragment as it is merged into a layer: a setup creates no profile until the
+//!   hub checks that it is narrower than the install grant.
 //! - [`plan_hash`] is the hash the plan's approval request is bound to.
 //!
 //! This module is pure: it neither reads nor writes configuration. The hub
@@ -236,8 +239,10 @@ fn writable_option(
 /// which [`validate_plan`] checks against the manifest when each plan is
 /// submitted and applied) and its own execution profiles
 /// (`execution-profiles."ext:<extension>/<id>"`, which an `execution_profile`
-/// operation writes). Any other key is named, and a layer leaves out a
-/// fragment this names.
+/// operation wrote before a plan could no longer hold one). Any other key is
+/// named, and a layer leaves out a fragment this names. A fragment this keeps
+/// still has its profiles taken out of every layer
+/// ([`leave_out_setup_profiles`]), and its options stay.
 pub fn refused_setup_fragment_key(name: &str, document: &serde_json::Value) -> Option<String> {
     let extension = setup_fragment_extension(name)?;
     let serde_json::Value::Object(document) = document else {
@@ -306,6 +311,37 @@ pub fn ignore_unwritable_setup_options(
             format!("{table}.{key}")
         })
         .collect()
+}
+
+/// Take the execution profiles out of the configuration fragment `name`, if it
+/// is a setup's own, and return them as dotted keys
+/// (`execution-profiles.ext:<extension>/<id>`).
+///
+/// A plan creates no execution profile ([`validate_plan`]) until the hub checks
+/// that a profile is narrower than the install grant, so a profile in a setup's
+/// fragment was written before that limit, and nothing shows that it is
+/// narrower. It is not brought into any layer, and the caller warns with the
+/// keys returned (`specs/Extensions.md` § "Where the operations write"). The
+/// Extension's options in the fragment stay. Only the layer's copy changes: the
+/// stored fragment still holds the profile, so reverting the plan removes it.
+pub fn leave_out_setup_profiles(name: &str, document: &mut serde_json::Value) -> Vec<String> {
+    let profiles_key = ah_config_types::execution_profiles::PROFILES_KEY;
+    if setup_fragment_extension(name).is_none() {
+        return Vec::new();
+    }
+    let Some(profiles) =
+        document.as_object_mut().and_then(|document| document.remove(profiles_key))
+    else {
+        return Vec::new();
+    };
+    match profiles {
+        // `serde_json`'s map is sorted (no `preserve_order`), so the keys
+        // reported do not depend on the table's key order.
+        serde_json::Value::Object(profiles) => {
+            profiles.keys().map(|profile| format!("{profiles_key}.{profile}")).collect()
+        }
+        _ => vec![profiles_key.to_string()],
+    }
 }
 
 /// The first key of `table` that `allowed` refuses, as `<prefix>.<key>`; the
@@ -401,6 +437,19 @@ pub fn validate_plan(
                 if !profile.is_object() {
                     return refuse(index, "a profile is a table".into());
                 }
+                // A profile a setup creates must be narrower than the install
+                // grant (`specs/Extensions.md` § "What a setup session may
+                // change"). Nothing compares the two yet, so nothing shows that
+                // a profile is narrower: a setup creates none, as it names no
+                // binding or credential reference.
+                return refuse(
+                    index,
+                    format!(
+                        "a setup may not create the execution profile `{}` yet: the hub does \
+                         not check yet that a profile is narrower than the install grant",
+                        profile_name(extension, id)
+                    ),
+                );
             }
             SetupOperation::StateFile { path, contents } => {
                 if !valid_state_path(path) {
@@ -501,10 +550,132 @@ mod tests {
     fn a_valid_plan_passes() {
         let plan = ops(json!([
             {"kind": "config_key", "scope": "org", "key": "extensions.toy.options.room", "value": "kitchen"},
-            {"kind": "execution_profile", "id": "lesson", "profile": {}},
             {"kind": "state_file", "path": "lessons/1.md", "contents": "A"}
         ]));
         assert_eq!(validate_plan("toy", &toy(), &plan), Ok(()));
+    }
+
+    /// A plan holding an `execution_profile` operation is refused, whatever the
+    /// profile holds, and the refusal names the profile and its operation; the
+    /// same plan without it passes. The hub runs this check when a plan is
+    /// submitted and again when it is applied.
+    #[test]
+    fn a_plan_creating_an_execution_profile_is_refused() {
+        let options = json!({"kind": "config_key", "scope": "org",
+            "key": "extensions.toy.options.room", "value": "kitchen"});
+        for profile in [
+            json!({}),
+            json!({"agent": "claude"}),
+            json!({"sandbox": {"mode": "none"}, "sudo": {"run-as": "root"}}),
+            json!({"network": {"allow": ["*"]}, "credential-refs": ["vault:x"]}),
+        ] {
+            let plan = ops(json!([
+                options.clone(),
+                {"kind": "execution_profile", "id": "lesson", "profile": profile.clone()}
+            ]));
+            assert_eq!(
+                validate_plan("toy", &toy(), &plan),
+                Err(PlanRefusal {
+                    index: 1,
+                    reason: "a setup may not create the execution profile `ext:toy/lesson` yet: \
+                             the hub does not check yet that a profile is narrower than the \
+                             install grant"
+                        .to_string(),
+                }),
+                "{profile}"
+            );
+        }
+        // Control: the plan without the profile passes.
+        assert_eq!(validate_plan("toy", &toy(), &ops(json!([options]))), Ok(()));
+    }
+
+    /// The execution profiles are taken out of a setup's fragment and named,
+    /// its options stay; another fragment keeps its profiles.
+    #[test]
+    fn a_setup_fragments_profiles_are_left_out_and_its_options_stay() {
+        let written = json!({
+            "extensions": {"toy": {"options": {"room": "kitchen"}}},
+            "execution-profiles": {
+                "ext:toy/lesson": {"sudo": {"run-as": "root"}},
+                "ext:toy/drill": {"agent": "claude"},
+            },
+        });
+        let mut document = written.clone();
+        assert_eq!(
+            leave_out_setup_profiles(&setup_fragment_name("toy"), &mut document),
+            [
+                "execution-profiles.ext:toy/drill",
+                "execution-profiles.ext:toy/lesson"
+            ]
+        );
+        assert_eq!(
+            document,
+            json!({"extensions": {"toy": {"options": {"room": "kitchen"}}}}),
+            "the options stay"
+        );
+        // A fragment of options only is left as it is.
+        let mut options = document.clone();
+        assert!(leave_out_setup_profiles(&setup_fragment_name("toy"), &mut options).is_empty());
+        assert_eq!(options, document);
+        // Control: the user's own fragment keeps its profiles.
+        let mut users = written.clone();
+        assert!(leave_out_setup_profiles("execution-profiles", &mut users).is_empty());
+        assert_eq!(users, written);
+    }
+
+    /// A name that holds a `.` is one name, never two: a key whose inner name
+    /// holds one is refused when a plan is submitted, and so is a value table
+    /// whose inner name holds one; a setup's fragment holding such a name is
+    /// left out of every layer. The plain spelling passes.
+    #[test]
+    fn a_value_whose_inner_name_holds_a_dot_is_refused() {
+        for (key, value) in [
+            ("extensions.toy", json!({"options.room": "kitchen"})),
+            ("extensions", json!({"toy.options": {"room": "kitchen"}})),
+            ("extensions.toy.options", json!({"room.x": "kitchen"})),
+            ("extensions.toy.options.room", json!({"a.b": "kitchen"})),
+        ] {
+            for scope in SCOPES {
+                assert!(
+                    refusal_at(scope, key, value.clone()).is_some(),
+                    "{key} = {value} at {scope:?}"
+                );
+            }
+        }
+        for (document, named) in [
+            (
+                json!({"extensions.toy": {"options": {"room": "kitchen"}}}),
+                "extensions.toy",
+            ),
+            (
+                json!({"extensions": {"toy.options": {"room": "kitchen"}}}),
+                "extensions.toy.options",
+            ),
+            (
+                json!({"extensions": {"toy": {"options.room": "kitchen"}}}),
+                "extensions.toy.options.room",
+            ),
+        ] {
+            assert_eq!(
+                refused_setup_fragment_key(&setup_fragment_name("toy"), &document),
+                Some(named.to_string()),
+                "{document}"
+            );
+        }
+        // Control: the plain spelling passes, as a key and as a fragment.
+        for scope in SCOPES {
+            assert_eq!(
+                refusal_at(scope, "extensions.toy.options.room", json!("kitchen")),
+                None
+            );
+        }
+        assert_eq!(
+            refused_setup_fragment_key(
+                &setup_fragment_name("toy"),
+                &json!({"extensions": {"toy": {"options": {"room": "kitchen"}}}})
+            ),
+            None
+        );
     }
 
     #[test]
@@ -907,6 +1078,7 @@ mod tests {
             json!({"kind": "config_key", "scope": "repo", "key": "extensions.toy.options.room", "value": "kitchen"}),
             json!({"kind": "execution_profile", "id": "Bad Id", "profile": {}}),
             json!({"kind": "execution_profile", "id": "ok", "profile": "not a table"}),
+            json!({"kind": "execution_profile", "id": "ok", "profile": {}}),
             json!({"kind": "state_file", "path": "../escape", "contents": ""}),
             json!({"kind": "state_file", "path": "/abs", "contents": ""}),
             json!({"kind": "state_file", "path": "a//b", "contents": ""}),

@@ -399,7 +399,9 @@ pub fn read_task_config_file(path: &Path) -> anyhow::Result<TaskConfigInputs> {
 /// (`ah_extensions::setup::ignore_unwritable_setup_options`): a relaunch
 /// resolves its Extensions from the store as it is now. When that manifest
 /// is there but does not load, which values those are cannot be told, so the
-/// setup's fragment is left out.
+/// setup's fragment is left out. The execution profiles of a setup's fragment
+/// are left out of every one kept
+/// (`ah_extensions::setup::leave_out_setup_profiles`); its options stay.
 ///
 /// # Errors
 ///
@@ -423,6 +425,16 @@ fn read_recorded_task_config(
                  may not write; the fragment is left out"
             );
             return false;
+        }
+        for profile in
+            ah_extensions::setup::leave_out_setup_profiles(&fragment, &mut layer.document)
+        {
+            tracing::warn!(
+                fragment = %fragment,
+                profile = %profile,
+                "the configuration a launch recorded holds a setup's execution profile, which a \
+                 setup may not create yet; the profile is left out"
+            );
         }
         let Some(extension) = ah_extensions::setup::setup_fragment_extension(&fragment) else {
             return true;
@@ -591,6 +603,12 @@ mod tests {
         };
         let options = serde_json::json!({"extensions": {"toy": {"options": {
             "room": "kitchen", "token": "vault-entry-the-setup-chose"}}}});
+        // A setup's fragment holding an execution profile, of an Extension not
+        // in the store.
+        let drill = serde_json::json!({"extensions": {"drill": {"options": {"room": "hall"}}}});
+        let mut with_profile = drill.clone();
+        with_profile["execution-profiles"] =
+            serde_json::json!({"ext:drill/lesson": {"sudo": {"run-as": "root"}}});
         let layer = |fragment: &str, document: &serde_json::Value| TaskDbLayer {
             scope: TaskDbScope::Workspace,
             document: document.clone(),
@@ -608,6 +626,7 @@ mod tests {
                     "extension-setup:broken",
                     &serde_json::json!({"extensions": {"broken": {"options": {"room": "hall"}}}}),
                 ),
+                layer("extension-setup:drill", &with_profile),
             ],
             ..TaskConfigInputs::empty()
         };
@@ -632,7 +651,13 @@ mod tests {
         // Under the manifest it launched with, the refused fragment and the
         // one whose manifest does not load are left out.
         let control = relaunch(toy_with_token("string"), true).await;
-        assert_eq!(control.db_layers, recorded.db_layers[..2]);
+        assert_eq!(control.db_layers[..2], recorded.db_layers[..2]);
+        // A setup's execution profile is left out, its options stay.
+        assert_eq!(
+            control.db_layers[2..],
+            [layer("extension-setup:drill", &drill)],
+            "the profile of a setup's fragment is left out"
+        );
         // Control: not in the store, `broken`'s fragment is read as recorded.
         let absent = relaunch(toy_with_token("string"), false).await;
         assert_eq!(
@@ -640,7 +665,8 @@ mod tests {
             [
                 recorded.db_layers[0].clone(),
                 recorded.db_layers[1].clone(),
-                recorded.db_layers[3].clone()
+                recorded.db_layers[3].clone(),
+                layer("extension-setup:drill", &drill)
             ]
         );
 
@@ -651,7 +677,7 @@ mod tests {
             "the setup's value for the secret-ref option is left out"
         );
         assert_eq!(
-            updated.db_layers[1..],
+            updated.db_layers[1..2],
             recorded.db_layers[1..2],
             "the user's own fragment is read as recorded, the refused one not at all"
         );
