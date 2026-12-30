@@ -56,7 +56,9 @@ paths the routers yield to (`@run-script ah-lib/dist/loops/rigid/plan.js`),
 resolve under one root, this ah's ah-lib:
 
 1. the ah-lib the person gave it: `--ah-lib <dir>`, or `ah-lib.path` from the
-   configuration ([Configuration](Configuration.md));
+   person's own settings, by its absolute path; never from a repository's or
+   workspace's configuration
+   ([Configuration.md § "`[ah-lib]` Section"](Configuration.md#ah-lib-section));
 2. otherwise, the copy packaged with this ah (`AH_LIB_DIR`, `AH_RUNTIME_ROOT`, or
    beside the executable, as the package launchers set it);
 3. otherwise, and only in a development build (build channel `dev`,
@@ -87,7 +89,17 @@ directory of the run's own, readable by the person only, in their local data
 directory (`agent-harbor/workspace-driver/task-…`), never into the checkout;
 the copy loads the packages installed beside the driver it was copied from,
 not a `node_modules` of the checkout. An ah without a driver of its own says
-so and runs none.
+so and runs none. The driver reads the Manager's prompt templates from this
+ah's ah-lib, which `ah` names to it in `AH_LIB_DIR`, else from the ah-lib
+installed beside it; never from the working directory.
+
+A loop script finds its prompts, playbooks and the packages it installs the
+same way: in the overlay the person named (`AH_LIB_OVERLAY_DIR`, which `ah
+exec` exports), then in the ah-lib the script belongs to, then in
+`AH_LIB_DIR`. A checkout's `.ah/ah-lib-overlay`, `.ah/program-authoring`,
+`ah-lib/` or `node_modules` is not consulted. The agentic and smart
+refinement campaigns render their supervisor's prompt from this ah's ah-lib
+in the same way (the one it was given, else the copy built into the binary).
 
 The command line can name a file instead of a workflow. Only something written
 as a path counts as one: absolute, or containing a separator (`./x.js`,

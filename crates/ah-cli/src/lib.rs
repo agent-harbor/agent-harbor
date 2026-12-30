@@ -477,6 +477,15 @@ impl Cli {
         screen: &mut dyn std::io::Write,
     ) -> ah_lib_loader::AhLib {
         let mut config = loaded.config.ah_lib_config.clone();
+        if self.ah_lib.is_none() {
+            if let Some(config) = config.as_mut() {
+                let (used, notice) = persons_ah_lib_path(config, &loaded.provenance);
+                config.path = used;
+                if let Some(line) = notice {
+                    let _ = writeln!(screen, "{line}");
+                }
+            }
+        }
         if self.ah_lib_overlay.is_none() {
             if let Some(config) = config.as_mut() {
                 let (used, notice) = trusted_overlay(config, &loaded.provenance);
@@ -492,11 +501,58 @@ impl Cli {
     }
 }
 
+/// The `ah-lib.path` this ah is given by the person's own settings, and the
+/// notice for a value it does not use. The ah-lib decides which workflow
+/// scripts and loop driver run, so only the layers a repository or workspace
+/// does not write count: the machine and managed files, the database layers
+/// of the organization and team, the user's file, the environment and
+/// `--config`. A repository's files, the workspace file (at any revision) and
+/// the workspace and repository database layers do not, and neither does a
+/// value whose layer nothing records. A configured value counts only as an
+/// absolute path: a relative one would name a directory in whichever checkout
+/// ah runs in. When such a value won the merge, the highest layer that counts
+/// with an absolute path gives the value instead, or none does.
+fn persons_ah_lib_path(
+    config: &crate::config::AhLibConfig,
+    provenance: &config_core::provenance::Provenance,
+) -> (Option<String>, Option<String>) {
+    const KEY: &str = "ah-lib.path";
+    let Some(value) = config.path.as_deref() else {
+        return (None, None);
+    };
+    let fallback = match ah_extensions::builtin::counted_ah_lib_path(value, provenance) {
+        Ok(path) => return (Some(path), None),
+        Err(fallback) => fallback,
+    };
+    let winner = provenance.winner.get(KEY).copied();
+    let instead = match &fallback {
+        Some((scope, path)) => format!(
+            "Using {path:?} from the {} configuration.",
+            scope.policy_tag()
+        ),
+        None => "Name it with --ah-lib, or set it in your user configuration.".to_string(),
+    };
+    let from = match winner {
+        Some(scope) => format!("from the {} configuration", scope.policy_tag()),
+        None => "(nothing records which configuration set it)".to_string(),
+    };
+    let reason = if winner.is_some_and(ah_extensions::builtin::may_set_ah_lib_path) {
+        "a configured ah-lib is given by its absolute path, since a relative one would name a \
+         directory in whichever checkout ah runs in"
+    } else {
+        "the ah-lib decides which workflow scripts run, and a repository's or workspace's \
+         configuration does not choose it"
+    };
+    let notice = format!("ah: not using ah-lib.path = {value:?} {from}: {reason}. {instead}");
+    (fallback.map(|(_, path)| path), Some(notice))
+}
+
 /// The `ah-lib.overlay-path` the trusted layers give, and the notice for a
-/// value an untrusted layer set that is not used. When an untrusted layer's
-/// value won the merge, the highest trusted layer that set the key gives the
-/// value instead, or none does. A value whose layer nothing records counts as
-/// an untrusted layer's.
+/// value that is not used. A value whose layer nothing records counts as an
+/// untrusted layer's. A configured value counts only as an absolute path: a
+/// relative one would name a directory in whichever checkout ah runs in. When
+/// a value that does not count won the merge, the highest trusted layer that
+/// set the key with an absolute path gives the value instead, or none does.
 fn trusted_overlay(
     config: &crate::config::AhLibConfig,
     provenance: &config_core::provenance::Provenance,
@@ -509,13 +565,16 @@ fn trusted_overlay(
     };
     let trusted =
         |scope: config_core::Scope| provenance.trust_tier(scope) != ConfigScopeTier::Untrusted;
+    let absolute = |path: &str| std::path::Path::new(path).is_absolute();
     let winner = provenance.winner.get(KEY).copied();
-    if winner.is_some_and(trusted) {
+    if winner.is_some_and(trusted) && absolute(value) {
         return (Some(value.to_string()), None);
     }
     let fallback = provenance.changes.get(KEY).and_then(|history| {
         history.iter().rev().find_map(|(scope, set)| {
-            set.as_str().filter(|_| trusted(*scope)).map(|path| (*scope, path.to_string()))
+            set.as_str()
+                .filter(|path| trusted(*scope) && absolute(path))
+                .map(|path| (*scope, path.to_string()))
         })
     });
     let instead = match &fallback {
@@ -526,6 +585,12 @@ fn trusted_overlay(
         None => "Name it with --ah-lib-overlay, or set it in your user configuration.".to_string(),
     };
     let notice = match winner {
+        Some(scope) if trusted(scope) => format!(
+            "ah: not using ah-lib.overlay-path = {value:?} from the {} configuration: a \
+             configured overlay is given by its absolute path, since a relative one would name a \
+             directory in whichever checkout ah runs in. {instead}",
+            scope.policy_tag()
+        ),
         Some(scope) => format!(
             "ah: not using ah-lib.overlay-path = {value:?} from the {} configuration: a \
              repository's file does not choose the prompts and playbooks ah uses. {instead}",
@@ -547,7 +612,7 @@ mod overlay_origin_tests {
     use config_core::provenance::Provenance;
     use serde_json::json;
 
-    use super::trusted_overlay;
+    use super::{persons_ah_lib_path, trusted_overlay};
 
     const KEY: &str = "ah-lib.overlay-path";
 
@@ -569,14 +634,18 @@ mod overlay_origin_tests {
         provenance
     }
 
-    /// Only a trusted layer's overlay is used. A value whose layer nothing
-    /// records is not, like a repository's; when a repository's value won,
-    /// the person's own value is used instead. The workspace file counts at
-    /// its enrolled revision only.
+    /// Only a trusted layer's overlay is used, and only as an absolute path. A
+    /// value whose layer nothing records is not, like a repository's; when a
+    /// repository's value won, the person's own value is used instead. The
+    /// workspace file counts at its enrolled revision only.
     #[test]
     #[serial_test::parallel(env)]
     fn only_a_trusted_layers_overlay_is_used() {
-        let (used, notice) = trusted_overlay(&overlay("/srv/overlay"), &Provenance::default());
+        // Absolute on every platform.
+        let at = |name: &str| std::env::temp_dir().join(name).display().to_string();
+        let (mine, theirs, same) = (at("mine"), at("theirs"), at("same"));
+
+        let (used, notice) = trusted_overlay(&overlay(&mine), &Provenance::default());
         assert_eq!(used, None, "an overlay of unknown origin is used");
         assert!(
             notice.as_deref().is_some_and(|line| line.contains("nothing records which")),
@@ -585,15 +654,15 @@ mod overlay_origin_tests {
 
         for scope in [Scope::User, Scope::Env, Scope::CliConfig, Scope::System] {
             assert_eq!(
-                trusted_overlay(&overlay("/srv/mine"), &set_by(&[(scope, "/srv/mine")])),
-                (Some("/srv/mine".to_string()), None),
+                trusted_overlay(&overlay(&mine), &set_by(&[(scope, mine.as_str())])),
+                (Some(mine.clone()), None),
                 "{scope:?}'s overlay is not used"
             );
         }
 
         for scope in [Scope::Repo, Scope::RepoUser, Scope::WorkspaceFile] {
             let (used, notice) =
-                trusted_overlay(&overlay("/srv/theirs"), &set_by(&[(scope, "/srv/theirs")]));
+                trusted_overlay(&overlay(&theirs), &set_by(&[(scope, theirs.as_str())]));
             assert_eq!(used, None, "{scope:?}'s overlay is used");
             let tag = scope.policy_tag();
             assert!(
@@ -604,21 +673,40 @@ mod overlay_origin_tests {
             );
         }
 
-        let mut enrolled = set_by(&[(Scope::WorkspaceFile, "/srv/enrolled")]);
+        let mut enrolled = set_by(&[(Scope::WorkspaceFile, theirs.as_str())]);
         enrolled.layer_tiers.insert(Scope::WorkspaceFile, ConfigScopeTier::Configured);
         assert_eq!(
-            trusted_overlay(&overlay("/srv/enrolled"), &enrolled),
-            (Some("/srv/enrolled".to_string()), None),
+            trusted_overlay(&overlay(&theirs), &enrolled),
+            (Some(theirs.clone()), None),
             "the enrolled workspace file's overlay is not used"
         );
 
-        let (used, notice) = trusted_overlay(
-            &overlay("/srv/theirs"),
-            &set_by(&[(Scope::User, "/srv/mine"), (Scope::Repo, "/srv/theirs")]),
+        // A relative value names a directory in whichever checkout ah runs
+        // in, so not even the person's own file gives one.
+        let (used, notice) =
+            trusted_overlay(&overlay("overlay"), &set_by(&[(Scope::User, "overlay")]));
+        assert_eq!(used, None, "a relative configured overlay is used");
+        assert!(
+            notice.as_deref().is_some_and(|line| line.contains("absolute path")),
+            "{notice:?}"
+        );
+        let (used, _) = trusted_overlay(
+            &overlay("overlay"),
+            &set_by(&[(Scope::User, mine.as_str()), (Scope::CliConfig, "overlay")]),
         );
         assert_eq!(
-            used.as_deref(),
-            Some("/srv/mine"),
+            used,
+            Some(mine.clone()),
+            "the person's absolute overlay is lost"
+        );
+
+        let (used, notice) = trusted_overlay(
+            &overlay(&theirs),
+            &set_by(&[(Scope::User, mine.as_str()), (Scope::Repo, theirs.as_str())]),
+        );
+        assert_eq!(
+            used,
+            Some(mine.clone()),
             "the person's overlay is lost under a repository's"
         );
         assert!(
@@ -629,20 +717,102 @@ mod overlay_origin_tests {
         );
 
         let (used, _) = trusted_overlay(
-            &overlay("/srv/same"),
-            &set_by(&[(Scope::User, "/srv/same"), (Scope::Repo, "/srv/same")]),
+            &overlay(&same),
+            &set_by(&[(Scope::User, same.as_str()), (Scope::Repo, same.as_str())]),
         );
-        assert_eq!(
-            used.as_deref(),
-            Some("/srv/same"),
-            "the same value from both is lost"
-        );
+        assert_eq!(used, Some(same.clone()), "the same value from both is lost");
 
         let none = crate::config::AhLibConfig {
             overlay_path: None,
-            ..overlay("/srv/overlay")
+            ..overlay(&mine)
         };
         assert_eq!(trusted_overlay(&none, &Provenance::default()), (None, None));
+    }
+
+    /// `ah-lib.path` counts from the person's own settings only: never from a
+    /// repository's or workspace's configuration, the workspace file at its
+    /// enrolled revision included, and not when nothing records its layer.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn only_the_persons_own_settings_give_the_ah_lib() {
+        const PATH: &str = "ah-lib.path";
+        // Absolute on every platform.
+        let opt = std::env::temp_dir().join("ah-lib").display().to_string();
+        let mine = std::env::temp_dir().join("mine").display().to_string();
+        let theirs = std::env::temp_dir().join("theirs").display().to_string();
+        let base = |path: &str| -> crate::config::AhLibConfig {
+            serde_json::from_value(json!({ "path": path })).expect("an [ah-lib] table")
+        };
+        let set_by = |layers: &[(Scope, &str)]| {
+            let mut provenance = Provenance::default();
+            for (scope, path) in layers {
+                provenance.winner.insert(PATH.to_string(), *scope);
+                provenance
+                    .changes
+                    .entry(PATH.to_string())
+                    .or_default()
+                    .push((*scope, json!(path)));
+            }
+            provenance
+        };
+
+        for scope in [
+            Scope::User,
+            Scope::Env,
+            Scope::CliConfig,
+            Scope::System,
+            Scope::DbOrg,
+        ] {
+            assert_eq!(
+                persons_ah_lib_path(&base(&opt), &set_by(&[(scope, opt.as_str())])),
+                (Some(opt.clone()), None),
+                "{scope:?}'s ah-lib is not used"
+            );
+        }
+
+        for scope in [
+            Scope::Repo,
+            Scope::RepoUser,
+            Scope::WorkspaceFile,
+            Scope::DbWorkspace,
+            Scope::DbRepo,
+        ] {
+            // Absolute, so that only the layer refuses it.
+            let mut provenance = set_by(&[(scope, theirs.as_str())]);
+            // Trusted for other keys at its enrolled revision; not for this one.
+            provenance.layer_tiers.insert(scope, ConfigScopeTier::Configured);
+            let (used, notice) = persons_ah_lib_path(&base(&theirs), &provenance);
+            assert_eq!(used, None, "{scope:?}'s ah-lib is used");
+            assert!(
+                notice.as_deref().is_some_and(|line| line.contains("not using ah-lib.path")
+                    && line.contains("configuration does not choose it")),
+                "{scope:?}: {notice:?}"
+            );
+        }
+
+        let (used, notice) = persons_ah_lib_path(&base(&opt), &Provenance::default());
+        assert_eq!(used, None, "an ah-lib of unknown origin is used");
+        assert!(notice.is_some());
+
+        let (used, notice) =
+            persons_ah_lib_path(&base("ah-lib"), &set_by(&[(Scope::User, "ah-lib")]));
+        assert_eq!(used, None, "a relative configured ah-lib is used");
+        assert!(
+            notice.as_deref().is_some_and(|line| line.contains("absolute path")),
+            "{notice:?}"
+        );
+
+        let (used, notice) = persons_ah_lib_path(
+            &base(&theirs),
+            &set_by(&[(Scope::User, mine.as_str()), (Scope::Repo, theirs.as_str())]),
+        );
+        assert_eq!(used, Some(mine.clone()));
+        assert!(
+            notice
+                .as_deref()
+                .is_some_and(|line| line.contains("from the user configuration")),
+            "{notice:?}"
+        );
     }
 }
 

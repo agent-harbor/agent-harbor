@@ -455,27 +455,77 @@ export function requireNamedAgent(args: ParsedArgs, handoff: string): string {
 }
 
 /**
+ * The ah-lib this loop script belongs to: the nearest directory above the
+ * script's own (`<ah-lib>/dist/loops`, or `<ah-lib>/loops` when run from
+ * source) that holds an ah-lib's `workflows/` and `review-agents/`.
+ */
+function ownAhLib(): string | undefined {
+  let dir = __dirname;
+  for (let depth = 0; depth < 3; depth++) {
+    if (
+      fs.existsSync(path.join(dir, 'workflows')) &&
+      fs.existsSync(path.join(dir, 'review-agents'))
+    ) {
+      return dir;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return undefined;
+}
+
+/**
+ * An environment value that names a directory by its absolute path. A relative
+ * one would be found in the working directory, so it does not count.
+ */
+function absoluteDir(value: string | undefined): string | undefined {
+  return value && path.isAbsolute(value) ? value : undefined;
+}
+
+/**
+ * The ah-lib base roots, highest first: `AH_LIB_DIR`, the ah-lib `ah` ran this
+ * script with (the person's `--ah-lib`, or this ah's own), then the ah-lib this
+ * script belongs to. Never an overlay, never the working directory.
+ */
+export function ahLibBaseRoots(): string[] {
+  const roots: string[] = [];
+  const given = absoluteDir(process.env.AH_LIB_DIR);
+  if (given) roots.push(given);
+  const own = ownAhLib();
+  if (own) roots.push(own);
+  return [...new Set(roots.map(root => path.resolve(root)))];
+}
+
+/**
  * Resolve a path inside the ah-lib asset tree (`agents/`, `skills/`,
  * `workflows/`, …).
  *
  * The resolution order mirrors the Rust `AhLib` loader's: overlay first, then
- * base, then the checkout. `ah exec` exports `AH_LIB_OVERLAY_DIR` and
- * `AH_LIB_DIR` from the operator's `--ah-lib-overlay` / `--ah-lib` so a loop
- * script picks up an overridden prompt template exactly as an in-process
- * consumer would; without that, an overlay would silently apply to `ah review`
- * but not to any workflow prompt.
+ * base. The overlay is the one the person named (`--ah-lib-overlay`, or their
+ * trusted configuration), which `ah exec` exports as `AH_LIB_OVERLAY_DIR`. The
+ * base roots are {@link ahLibBaseRoots}. Both environment values count only as
+ * absolute paths. Nothing is looked up in the working directory: it is the
+ * repository being worked on, and a prompt or playbook found there would be
+ * the repository's choice (`specs/Configuration.md` § "`[ah-lib]` Section"),
+ * so a checkout's `.ah/ah-lib-overlay`, `.ah/program-authoring` or `ah-lib/`
+ * is not consulted.
  */
 export function ahLibCandidates(...segments: string[]): string[] {
   const roots: string[] = [];
-  if (process.env.AH_LIB_OVERLAY_DIR) roots.push(process.env.AH_LIB_OVERLAY_DIR);
-  const authoringDir = path.join(process.cwd(), '.ah', 'program-authoring');
-  if (fs.existsSync(path.join(authoringDir, 'workflows'))) roots.push(authoringDir);
-  const localOverlay = path.join(process.cwd(), '.ah', 'ah-lib-overlay');
-  if (fs.existsSync(localOverlay)) roots.push(localOverlay);
-  if (process.env.AH_LIB_DIR) roots.push(process.env.AH_LIB_DIR);
-  roots.push(path.join(process.cwd(), 'ah-lib'));
-  roots.push(process.cwd());
-  return roots.map(root => path.join(root, ...segments));
+  const overlay = absoluteDir(process.env.AH_LIB_OVERLAY_DIR);
+  if (overlay) roots.push(overlay);
+  roots.push(...ahLibBaseRoots());
+  if (roots.length === 0) {
+    throw new Error(
+      `cannot find ${segments.join('/')}: this loop script is not inside an ah-lib and ` +
+        'AH_LIB_DIR is not set; it does not look in the working directory. Run it through ' +
+        '`ah exec`, or set AH_LIB_DIR to the ah-lib to use.',
+    );
+  }
+  return [...new Set(roots.map(root => path.resolve(root)))].map(root =>
+    path.join(root, ...segments),
+  );
 }
 
 export function ahLibPath(...segments: string[]): string {

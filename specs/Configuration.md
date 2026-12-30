@@ -4004,8 +4004,28 @@ give their agents, so a checkout does not choose it. Set by such a layer, the
 value is not used, and every command says so once, naming the value and the
 layer; the value of the highest trusted layer that set the key is used instead,
 if one did. A value whose layer the resolution does not record is treated the
-same way. The person names a checkout's overlay with `--ah-lib-overlay <dir>`, or sets
-it in their user configuration.
+same way. A configured value counts only as an absolute path, from a trusted
+layer too: a relative one would name a directory in whichever checkout ah runs
+in, so it is not used and every command says so; it is never resolved against
+the working directory. `--ah-lib-overlay` may be relative to the working
+directory the person typed it in, and ah passes it on as an absolute path. The
+person names a checkout's overlay with `--ah-lib-overlay <dir>`, or sets it in
+their user configuration by its absolute path.
+
+`ah-lib.path` chooses the ah-lib whose workflow scripts, loop driver and
+prompts this ah uses ([Graph-Workflows.md § "Which scripts run"](Graph-Workflows.md#which-scripts-run)),
+so only the person's own settings set it: `--ah-lib` on the command line, or
+the key in the user's file, the machine or managed file, the organization or
+team database layer, the environment or `--config`. A repository's own layers
+(`repo`, `repo-user`), the workspace file at any revision (the enrolled one
+included), and the workspace and repository database layers do not; nor does a
+value whose layer the resolution does not record. A configured value counts
+only as an absolute path, because a relative one would name a directory in
+whichever checkout ah runs in; `--ah-lib` may be relative to the working
+directory the person typed it in. A value that does not count is not used,
+every command says so once, naming the value and the layer, and the highest
+layer that may set the key gives the value instead, if one did. No directory
+above the working directory is searched for an ah-lib.
 
 ### `[prompts]` Section
 

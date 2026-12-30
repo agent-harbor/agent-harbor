@@ -1567,7 +1567,7 @@ impl SpecRefineArgs {
                 // `run_fixed_loop_via_engine`.
                 let routed = matches!(self.loop_mode, SpecRefineLoopMode::Agentic) && !self.dry_run;
                 if !routed {
-                    return self.run_agentic(config, &project_dir, &ledger_path).await;
+                    return self.run_agentic(config, ah_lib, &project_dir, &ledger_path).await;
                 }
                 self.run_supervisor_campaign_via_engine(config, ah_lib, &ledger_path).await
             }
@@ -1865,6 +1865,7 @@ impl SpecRefineArgs {
     async fn run_agentic(
         &self,
         config: &Config,
+        ah_lib: &AhLib,
         project_dir: &Path,
         ledger_path: &Path,
     ) -> Result<()> {
@@ -1878,7 +1879,7 @@ impl SpecRefineArgs {
             dunce::canonicalize(ledger_path).unwrap_or_else(|_| ledger_path.to_path_buf());
 
         let prompt = render_spec_refinement_driver_prompt(
-            &repo_root,
+            ah_lib,
             &project_name,
             &ledger_abs,
             &workspace,
@@ -5124,7 +5125,7 @@ fn agentic_completion_probe<'a>(
 /// substituted. Reuses the shared workflow-file extraction + substitution helpers
 /// from the `ah implement` agentic runtime so both driver prompts stay canonical.
 fn render_spec_refinement_driver_prompt(
-    repo_root: &Path,
+    ah_lib: &AhLib,
     project_name: &str,
     ledger_path: &Path,
     workspace: &Path,
@@ -5133,7 +5134,7 @@ fn render_spec_refinement_driver_prompt(
     domain: RefinementDomain,
     guidance: Option<&str>,
 ) -> Result<String> {
-    let raw = crate::implement::load_workflow_content(repo_root, domain.driver_workflow())?;
+    let raw = crate::implement::load_workflow_content(ah_lib, domain.driver_workflow())?;
     let body = crate::implement::extract_workflow_prompt(&raw).ok_or_else(|| {
         anyhow::anyhow!(
             "refinement driver workflow {} has no fenced ``` prompt block under `## Prompt`",
@@ -8147,6 +8148,46 @@ write-off transition.\n";
         );
     }
 
+    /// The refinement driver prompt comes from this ah's own ah-lib. A copy
+    /// in the checkout being refined, which is also the working directory, is
+    /// not read; naming the checkout's ah-lib with `--ah-lib` reads it.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_the_refinement_driver_prompt_is_not_the_checkouts() {
+        let checkout = tempfile::tempdir().unwrap();
+        let planted = checkout.path().join(RefinementDomain::Spec.driver_workflow());
+        std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
+        std::fs::write(&planted, "## Prompt\n```\nPLANTED DRIVER PROMPT\n```\n").unwrap();
+        let _env = crate::test_env::EnvSnapshot::take();
+        std::env::set_current_dir(checkout.path()).unwrap();
+
+        let render = |ah_lib: &AhLib| {
+            render_spec_refinement_driver_prompt(
+                ah_lib,
+                "demo",
+                &checkout.path().join("ledger.milestones.org"),
+                checkout.path(),
+                "claude",
+                false,
+                RefinementDomain::Spec,
+                None,
+            )
+            .expect("render the driver prompt")
+        };
+        let shipped = render(&AhLib::embedded());
+        assert!(
+            !shipped.contains("PLANTED DRIVER PROMPT"),
+            "the checkout's driver prompt was used:\n{shipped}"
+        );
+        assert!(shipped.contains("APPLY the accepted"), "{shipped}");
+
+        let given = AhLib::new_quiet(Some(checkout.path().join("ah-lib")), None);
+        assert!(
+            render(&given).contains("PLANTED DRIVER PROMPT"),
+            "the ah-lib the person gave is not read"
+        );
+    }
+
     /// M3: the rendered agentic driver prompt must tell the supervisor to APPLY
     /// accepted findings DIRECTLY with its own edit tools and to END ITS TURN
     /// NATURALLY — and must NOT instruct the default flow to call
@@ -8164,7 +8205,7 @@ write-off transition.\n";
         let ledger = repo_root.join(".spec-refinement/demo.milestones.org");
         let workspace = repo_root.clone();
         let rendered = render_spec_refinement_driver_prompt(
-            &repo_root,
+            &AhLib::embedded(),
             "demo",
             &ledger,
             &workspace,

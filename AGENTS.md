@@ -12,7 +12,10 @@ Top-level `ah` subcommands relevant to agent-driven work:
 - `ah research` — feature-discovery research; produces feature catalog.
 - `ah spec` — spec generation from a description plus features.
 - `ah implement` — execute a `.milestones.org` file end-to-end.
-- `ah review` — run code-review agents over a diff.
+- `ah review` — run code-review agents over a diff. This repository's review
+  instructions live in `.ah/ah-lib-overlay`, which `ah review` uses only when
+  named: run `ah --ah-lib-overlay .ah/ah-lib-overlay review …`, or set
+  `[ah-lib] overlay-path` to its absolute path in your user configuration.
 - `ah branch` — create / enter / list / delete filesystem branches.
 - `ah claude`, `ah codex`, `ah goose`, `ah grok`, `ah minimax-code`, `ah muse`, `ah opencode`,
   `ah zcode` —

@@ -188,30 +188,6 @@ impl AhLib {
         self.overlay_path.as_deref()
     }
 
-    /// Return a loader that uses `overlay_path` only when this loader does not
-    /// already have an explicit overlay and the path exists.
-    ///
-    /// This supports project-local ah-lib conventions without letting them
-    /// override a CLI/config-specified `--ah-lib-overlay`.
-    pub fn with_default_overlay_if_exists(&self, overlay_path: impl AsRef<Path>) -> Self {
-        if self.overlay_path.is_some() {
-            return self.clone();
-        }
-
-        let overlay_path = overlay_path.as_ref();
-        if !overlay_path.exists() {
-            return self.clone();
-        }
-
-        let lib = Self {
-            base_path: self.base_path.clone(),
-            overlay_path: Some(overlay_path.to_path_buf()),
-            base_given: self.base_given,
-        };
-        tracing::info!(path = %overlay_path.display(), "Using ah-lib overlay path");
-        lib
-    }
-
     /// Load a review agent prompt by name.
     ///
     /// The name should match the filename stem (e.g. `"Security-Reviewer"`
@@ -810,38 +786,6 @@ mod tests {
             Some("compiled into binary"),
             "built-in fallback must survive relocation away from the compile-time source tree; {}",
             failure_hint()
-        );
-    }
-
-    #[test]
-    fn default_overlay_is_used_only_without_explicit_overlay() {
-        let default_dir = tempfile::tempdir().unwrap();
-        let explicit_dir = tempfile::tempdir().unwrap();
-
-        std::fs::create_dir_all(default_dir.path().join("review-agents/fragments")).unwrap();
-        std::fs::write(
-            default_dir.path().join("review-agents/fragments/Project-Instructions.md"),
-            "default project instructions",
-        )
-        .unwrap();
-        std::fs::create_dir_all(explicit_dir.path().join("review-agents/fragments")).unwrap();
-        std::fs::write(
-            explicit_dir.path().join("review-agents/fragments/Project-Instructions.md"),
-            "explicit project instructions",
-        )
-        .unwrap();
-
-        let defaulted = AhLib::embedded().with_default_overlay_if_exists(default_dir.path());
-        assert_eq!(
-            defaulted.review_fragment("Project-Instructions").unwrap(),
-            "default project instructions"
-        );
-
-        let explicit = AhLib::new(None, Some(explicit_dir.path().to_path_buf()))
-            .with_default_overlay_if_exists(default_dir.path());
-        assert_eq!(
-            explicit.review_fragment("Project-Instructions").unwrap(),
-            "explicit project instructions"
         );
     }
 

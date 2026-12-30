@@ -125,6 +125,8 @@ impl Planted {
             .current_dir(&self.checkout)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join("config"))
+            // The user file under XDG_CONFIG_HOME on every platform.
+            .env("AH_USER_CONFIG_LOCATION", "xdg")
             .env("XDG_STATE_HOME", home.join("state"))
             .env("XDG_DATA_HOME", home.join("data"))
             .env("XDG_CACHE_HOME", home.join("cache"))
@@ -358,6 +360,41 @@ fn the_persons_own_overlay_is_used_beside_a_repositorys() {
     );
 }
 
+/// A relative `overlay-path`, even in the person's own file, would name a
+/// directory in whichever checkout ah runs in. A checkout that holds a
+/// directory of that name does not get it used: the value is refused, and the
+/// screen says so.
+#[test]
+fn a_relative_overlay_is_not_found_in_the_checkout() {
+    let planted = planted();
+    let relative = ".ah/ah-lib-overlay";
+    std::fs::create_dir_all(planted.checkout.join(relative).join("workflows"))
+        .expect("the checkout's overlay");
+    let home = planted.markers.parent().expect("temp root").join("home");
+    write(
+        &home.join("config/agent-harbor/config.toml"),
+        &format!("[ah-lib]\noverlay-path = {relative:?}\n"),
+    );
+    write(
+        &planted.checkout.join("overlay-probe.js"),
+        "console.log('OVERLAY=' + (process.env.AH_LIB_OVERLAY_DIR ?? '<unset>'));\n",
+    );
+    let output = planted.exec(true, &[], &["./overlay-probe.js"]);
+    let screen = shown(&output);
+
+    assert!(output.status.success(), "{screen}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("OVERLAY=<unset>"),
+        "a relative overlay was found in the checkout:\n{screen}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!("ah: not using ah-lib.overlay-path = {relative:?}"))
+            && stderr.contains("absolute path"),
+        "{screen}"
+    );
+}
+
 #[test]
 fn an_overlay_the_person_names_is_used() {
     let planted = planted();
@@ -373,6 +410,70 @@ fn an_overlay_the_person_names_is_used() {
     assert_eq!(Path::new(&seen), named.as_path(), "{screen}");
     assert!(
         !String::from_utf8_lossy(&output.stderr).contains("not using ah-lib.overlay-path"),
+        "{screen}"
+    );
+}
+
+/// A checkout that ships its own scripts AND a configuration naming its ah-lib
+/// (by its absolute path, and as a relative one) still runs this ah's scripts:
+/// a repository's configuration does not choose the ah-lib, and the screen
+/// says the value is not used.
+#[test]
+fn a_repositorys_configuration_does_not_choose_the_ah_lib() {
+    for value in [
+        // Filled in below: the checkout's ah-lib by its absolute path.
+        None,
+        Some("ah-lib"),
+    ] {
+        let planted = planted();
+        let named = planted.checkout.join("ah-lib");
+        let value = value.map_or_else(|| named.display().to_string(), str::to_string);
+        write(
+            &planted.checkout.join(".agents/config.toml"),
+            &format!("[ah-lib]\npath = {value:?}\n"),
+        );
+        let checkout = planted.checkout.to_str().expect("utf-8 temp path");
+        let output = planted.exec(true, &["--repo", checkout], &[WORKFLOW]);
+        let screen = shown(&output);
+
+        assert!(output.status.success(), "{value}: {screen}");
+        assert!(
+            !planted.ran("checkout-workflow") && !planted.ran("checkout-loop"),
+            "the ah-lib a repository's configuration named ran ({value}):\n{screen}"
+        );
+        assert!(
+            planted.ran("shipped-workflow") && planted.ran("shipped-loop"),
+            "{value}: {screen}"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!("ah: not using ah-lib.path = {value:?}"))
+                && stderr.contains("from the repo configuration"),
+            "{value}: {screen}"
+        );
+    }
+}
+
+/// Control: the same value in the person's own configuration is used.
+#[test]
+fn the_ah_lib_the_persons_configuration_names_runs() {
+    let planted = planted();
+    let home = planted.markers.parent().expect("temp root").join("home");
+    write(
+        &home.join("config/agent-harbor/config.toml"),
+        &format!(
+            "[ah-lib]\npath = {:?}\n",
+            planted.checkout.join("ah-lib").display().to_string()
+        ),
+    );
+    let output = planted.exec(true, &[], &[WORKFLOW]);
+    let screen = shown(&output);
+
+    assert!(output.status.success(), "{screen}");
+    assert!(planted.ran("checkout-workflow"), "{screen}");
+    assert!(!planted.ran("shipped-workflow"), "{screen}");
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("not using ah-lib.path"),
         "{screen}"
     );
 }

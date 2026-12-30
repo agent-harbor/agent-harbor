@@ -47,8 +47,22 @@ pub(crate) const SECURITY_SUITE_REVIEWERS: &[&str] = &[
     "security-lifecycle",
 ];
 
-pub(crate) fn review_ah_lib_for_repo(ah_lib: &AhLib, repo_root: &Path) -> AhLib {
-    ah_lib.with_default_overlay_if_exists(repo_root.join(".ah/ah-lib-overlay"))
+/// The notice for the reviewed repository's own `.ah/ah-lib-overlay`, which
+/// is not used: the repository under review does not choose its review's
+/// prompts or loop (`specs/CLI/review.md` § "PROMPT TEMPLATE AND PROJECT
+/// INSTRUCTION RULES"). `None` when there is no such directory, or when the
+/// person named an overlay (`--ah-lib-overlay`, or their own configuration).
+pub(crate) fn unnamed_repository_overlay(ah_lib: &AhLib, repo_root: &Path) -> Option<String> {
+    let overlay = repo_root.join(".ah/ah-lib-overlay");
+    if ah_lib.overlay_path().is_some() || !overlay.is_dir() {
+        return None;
+    }
+    Some(format!(
+        "ah review: not using {}: the repository under review does not choose the prompts or \
+         the loop of its review. To use it, name it: --ah-lib-overlay {}",
+        overlay.display(),
+        overlay.display()
+    ))
 }
 
 pub(crate) fn resolve_reviewers(common: &ReviewCommonArgs) -> Vec<String> {

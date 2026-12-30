@@ -103,6 +103,11 @@ impl Layout {
     /// `ah <args>` in the checkout, as a package runs it, with none of the
     /// host's own ah settings; `driver_dir` is the person's `AH_LOOP_DRIVER_DIR`.
     fn ah(&self, args: &[&str], driver_dir: Option<&Path>) -> Output {
+        self.command(args, driver_dir).reliable_output().expect("run ah")
+    }
+
+    /// The command [`Self::ah`] runs.
+    fn command(&self, args: &[&str], driver_dir: Option<&Path>) -> Command {
         let home = self.root.join("home");
         std::fs::create_dir_all(&home).expect("home");
         let mut command = Command::new(env!("CARGO_BIN_EXE_ah"));
@@ -118,6 +123,8 @@ impl Layout {
             .env_remove("IN_AGENT_SHELL")
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join("config"))
+            // The user file under XDG_CONFIG_HOME on every platform.
+            .env("AH_USER_CONFIG_LOCATION", "xdg")
             .env("XDG_STATE_HOME", home.join("state"))
             .env("XDG_DATA_HOME", home.join("data"))
             .env("XDG_CACHE_HOME", home.join("cache"))
@@ -125,15 +132,17 @@ impl Layout {
         if let Some(dir) = driver_dir {
             command.env("AH_LOOP_DRIVER_DIR", dir);
         }
-        command.reliable_output().expect("run ah")
+        command
     }
 
     fn implement(&self, driver_dir: Option<&Path>) -> Output {
-        self.implement_with(&[], driver_dir)
+        self.implement_with(&[], driver_dir, &[])
     }
 
-    fn implement_with(&self, extra: &[&str], driver_dir: Option<&Path>) -> Output {
-        let mut args = vec![
+    /// `ah <global> implement … <extra>`.
+    fn implement_with(&self, extra: &[&str], driver_dir: Option<&Path>, global: &[&str]) -> Output {
+        let mut args = global.to_vec();
+        args.extend_from_slice(&[
             "implement",
             "--file",
             "probe.milestones.org",
@@ -148,7 +157,7 @@ impl Layout {
             "--working-copy",
             "in-place",
             "--no-detach",
-        ];
+        ]);
         args.extend_from_slice(extra);
         self.ah(&args, driver_dir)
     }
@@ -282,7 +291,7 @@ fn transparent_mode_loads_this_ahs_own_driver_and_its_packages() {
         "planted",
     );
 
-    let output = layout.implement_with(&["--mode", "transparent"], None);
+    let output = layout.implement_with(&["--mode", "transparent"], None, &[]);
     let screen = shown(&output);
     assert!(
         !layout.ran("planted"),
@@ -306,4 +315,87 @@ fn transparent_mode_loads_this_ahs_own_driver_and_its_packages() {
         "the copy is not in the person's own data directory:\n{screen}"
     );
     assert!(output.status.success(), "{screen}");
+}
+
+/// A checkout that ships a loop driver AND a configuration naming its own
+/// ah-lib, beside which that driver sits, still runs this ah's driver: a
+/// repository's configuration does not choose the ah-lib.
+#[test]
+fn a_repositorys_configuration_does_not_choose_the_loop_driver() {
+    let layout = layout("checkout");
+    driver(
+        &layout.checkout.join("packages/loop-driver"),
+        &layout.markers,
+        "planted",
+    );
+    let named = layout.checkout.join("ah-lib");
+    std::fs::create_dir_all(&named).expect("the checkout's ah-lib");
+    write(
+        &layout.checkout.join(".agents/config.toml"),
+        &format!("[ah-lib]\npath = {:?}\n", named.display().to_string()),
+    );
+    let checkout = layout.checkout.display().to_string();
+    let output = layout.implement_with(&[], None, &["--repo", &checkout]);
+    let screen = shown(&output);
+    assert!(
+        !layout.ran("planted"),
+        "the loop driver beside the ah-lib a repository named ran:\n{screen}"
+    );
+    assert!(
+        layout.ran("installed"),
+        "this ah's own loop driver did not run:\n{screen}"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("not using ah-lib.path"),
+        "{screen}"
+    );
+}
+
+/// The driver reads the Manager's prompts from this ah's ah-lib, which `ah`
+/// names to it in `AH_LIB_DIR`, also when the package was found another way
+/// (`AH_RUNTIME_ROOT`) and in transparent mode, where the copy cannot find it
+/// from its own location.
+#[test]
+fn the_loop_driver_is_told_this_ahs_ah_lib() {
+    let layout = layout("checkout");
+    let installed = layout.root.join("package/share/agent-harbor/packages/loop-driver");
+    write(
+        &installed.join("dist/cli.js"),
+        &format!(
+            "require('fs').writeFileSync({:?}, process.env.AH_LIB_DIR ?? '<unset>');\n",
+            layout.markers.join("ah-lib-dir").to_str().expect("utf-8 temp path")
+        ),
+    );
+    let mut command = layout.command(
+        &[
+            "implement",
+            "--file",
+            "probe.milestones.org",
+            "--milestone-strategy",
+            "backlog",
+            "--remote-server",
+            "http://127.0.0.1:9",
+            "--agent",
+            "codex",
+            "--no-sandbox",
+            "--working-copy",
+            "in-place",
+            "--no-detach",
+            "--mode",
+            "transparent",
+        ],
+        None,
+    );
+    command
+        .env_remove("AH_LIB_DIR")
+        .env("AH_RUNTIME_ROOT", layout.root.join("package"));
+    let output = command.reliable_output().expect("run ah");
+    let screen = shown(&output);
+    let told = std::fs::read_to_string(layout.markers.join("ah-lib-dir"))
+        .unwrap_or_else(|_| panic!("the driver did not run:\n{screen}"));
+    assert_eq!(
+        Path::new(&told),
+        layout.packaged_ah_lib.as_path(),
+        "the driver was not told this ah's ah-lib:\n{screen}"
+    );
 }

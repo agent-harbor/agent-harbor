@@ -318,6 +318,12 @@ pub(crate) fn shipped_loop_driver(ah_lib: &ah_lib_loader::AhLib) -> Option<PathB
     Some(root.ah_lib.parent().unwrap_or(&root.ah_lib).join("packages/loop-driver"))
 }
 
+/// This ah's own ah-lib directory, absolute ([`shipped_root`]), for a program
+/// of ours that reads prompts from it (the loop driver). `None`: it has none.
+pub(crate) fn this_ahs_ah_lib(ah_lib: &ah_lib_loader::AhLib) -> Option<PathBuf> {
+    shipped_root(ah_lib).map(|root| root.ah_lib)
+}
+
 /// What the screen says of a script found under the root of this ah's own
 /// ah-lib.
 const SHIPPED: &str = "shipped with this ah";
@@ -1357,7 +1363,11 @@ impl ExecArgs {
             task_id,
             script_root: shipped,
             ah_lib_root,
-            ah_lib_overlay: ah_lib.overlay_path().map(Path::to_path_buf),
+            // `--ah-lib-overlay` as the person typed it, made absolute where
+            // they typed it, so a script that changes directory reads the same.
+            ah_lib_overlay: ah_lib.overlay_path().map(|overlay| {
+                std::path::absolute(overlay).unwrap_or_else(|_| overlay.to_path_buf())
+            }),
             ah_bin: std::env::current_exe().ok(),
         };
 

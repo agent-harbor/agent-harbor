@@ -21,6 +21,7 @@ import * as path from 'node:path';
 import * as fs from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { ahLibFileCandidates } from './utils.js';
 
 import type {
   ExecutionStrategy,
@@ -82,11 +83,7 @@ Run a single-session coding agent for one-off tasks.
 `.trim();
 
 async function findFile(relPath: string, baseDir: string): Promise<string> {
-  const candidates = [
-    path.join(process.cwd(), relPath),
-    path.join(baseDir, '../../../../', relPath),
-    path.join(baseDir, '../../../', relPath),
-  ];
+  const candidates = ahLibFileCandidates(relPath, baseDir);
   for (const candidate of candidates) {
     try {
       return await fs.readFile(candidate, 'utf8');

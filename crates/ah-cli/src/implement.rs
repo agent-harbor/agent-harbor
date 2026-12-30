@@ -612,6 +612,7 @@ impl ImplementArgs {
                 );
                 self.invoke_loop_driver_from(
                     &workspace_dir,
+                    ah_lib,
                     path,
                     self.milestones.as_deref(),
                     &api_url,
@@ -661,6 +662,7 @@ impl ImplementArgs {
         let driver_path = loop_driver_dir(ah_lib)?;
         self.invoke_loop_driver_from(
             &driver_path,
+            ah_lib,
             milestones_path,
             selected_milestones,
             api_url,
@@ -676,6 +678,7 @@ impl ImplementArgs {
     fn invoke_loop_driver_from(
         &self,
         driver_dir: &Path,
+        ah_lib: &ah_lib_loader::AhLib,
         milestones_path: &Path,
         selected_milestones: Option<&str>,
         api_url: &str,
@@ -742,6 +745,11 @@ impl ImplementArgs {
         // is first on PATH.
         if let Ok(bin) = std::env::current_exe() {
             cmd.env("AH_BIN", bin);
+        }
+        // The driver reads its Manager prompts from this ah's ah-lib, which it
+        // cannot find from its own location once transparent mode copied it.
+        if let Some(dir) = crate::exec_cmd::this_ahs_ah_lib(ah_lib) {
+            cmd.env("AH_LIB_DIR", dir);
         }
 
         println!("Running loop driver: node {}", cli_js.display());
@@ -1627,16 +1635,13 @@ fn print_dry_run(
 /// somewhere the compiler could not see the difference.
 #[allow(dead_code)]
 fn render_agentic_driver_prompt(
-    repo_root: &Path,
+    ah_lib: &ah_lib_loader::AhLib,
     milestone_file_path: &Path,
     workspace: &Path,
     agent: &str,
     pin_agent: bool,
 ) -> anyhow::Result<String> {
-    let raw = load_workflow_content(
-        repo_root,
-        "ah-lib/workflows/subagent-milestone-execution.md",
-    )?;
+    let raw = load_workflow_content(ah_lib, "ah-lib/workflows/subagent-milestone-execution.md")?;
     let body = extract_fenced_prompt(&raw).ok_or_else(|| {
         anyhow::anyhow!(
             "agentic driver workflow subagent-milestone-execution.md has no fenced ``` prompt \
@@ -1655,37 +1660,22 @@ fn render_agentic_driver_prompt(
     ))
 }
 
-/// Load an agentic driver workflow's markdown content.
+/// Load an agentic driver workflow's markdown content (`rel` is its path in
+/// an ah-lib, `ah-lib/` prefix allowed) from this ah's own ah-lib: the one it
+/// was given (`--ah-lib`, the person's `ah-lib.path`, the packaged copy) under
+/// the overlay the person named, else the copy embedded in the binary.
 ///
-/// Resolution order:
-/// 1. A filesystem copy under the target repo root, or CWD-relative — so a repo
-///    can vendor or patch its own driver prompt for local iteration.
-/// 2. The workflow EMBEDDED in the `ah` binary via `ah-lib-loader` (the
-///    canonical bundled asset, always present).
-///
-/// This lets `ah implement` and `ah spec refine --loop agentic` run in ANY
-/// repository: the driver workflow is a bundled part of `ah`, not something the
-/// target repo must vendor. (Previously this only looked under the target repo
-/// root + CWD, so running inside a submodule/sub-repo that has specs but no
-/// `ah-lib/` — e.g. the `platform` submodule — failed with "workflow not found".)
+/// The repository being worked on and the working directory are not looked
+/// in: the driver prompt directs a supervising agent, and a checkout's copy
+/// would be the repository's choice of it (`specs/Graph-Workflows.md` § "Which
+/// scripts run"). A checkout's copy is used by naming its ah-lib with
+/// `--ah-lib`.
 ///
 /// Reused by other agentic campaigns (e.g. `ah spec refine --loop agentic`).
-pub fn load_workflow_content(repo_root: &Path, rel: &str) -> anyhow::Result<String> {
-    for candidate in [repo_root.join(rel), PathBuf::from(rel)] {
-        if candidate.exists() {
-            return std::fs::read_to_string(&candidate).with_context(|| {
-                format!("failed to read driver workflow at {}", candidate.display())
-            });
-        }
-    }
-    // Fall back to the embedded ah-lib. Workflows are keyed by filename.
-    let name = Path::new(rel).file_name().and_then(|n| n.to_str()).unwrap_or(rel);
-    ah_lib_loader::AhLib::embedded().workflow(name).map_err(|e| {
-        anyhow::anyhow!(
-            "agentic driver workflow {rel:?} not found under repo root {} or CWD, and not in the \
-             embedded ah-lib: {e}",
-            repo_root.display()
-        )
+pub fn load_workflow_content(ah_lib: &ah_lib_loader::AhLib, rel: &str) -> anyhow::Result<String> {
+    let relative = rel.strip_prefix("ah-lib/").unwrap_or(rel);
+    ah_lib.load_path(relative).map_err(|e| {
+        anyhow::anyhow!("agentic driver workflow {rel:?} is not in this ah's ah-lib: {e}")
     })
 }
 
@@ -3504,8 +3494,14 @@ mod tests {
             return;
         }
         let ms = repo_root.join("milestones/Adaptive-Execution-Loops.milestones.org");
-        let prompt =
-            render_agentic_driver_prompt(&repo_root, &ms, &repo_root, "codex", false).unwrap();
+        let prompt = render_agentic_driver_prompt(
+            &ah_lib_loader::AhLib::embedded(),
+            &ms,
+            &repo_root,
+            "codex",
+            false,
+        )
+        .unwrap();
         assert!(
             prompt.contains(&ms.display().to_string()),
             "prompt must be pointed at the milestone file"
@@ -3524,37 +3520,39 @@ mod tests {
         assert!(prompt.contains("ah review"));
     }
 
-    // Regression: `ah implement` must run in ANY repo, including one that does
-    // NOT vendor `ah-lib/` (e.g. the `platform` submodule). The driver workflow
-    // resolves from the embedded ah-lib when absent from the repo, and a
-    // filesystem copy under the repo root wins for local iteration.
+    // The driver workflow comes from this ah's own ah-lib: the embedded copy
+    // when it was given none, and a checkout's copy only when the checkout's
+    // ah-lib is the one it was given (`--ah-lib`).
     #[test]
     #[serial_test::parallel(env)]
-    fn test_load_workflow_content_falls_back_to_embedded() {
+    fn test_load_workflow_content_reads_this_ahs_ah_lib() {
         let rel = "ah-lib/workflows/subagent-milestone-execution.md";
 
-        // A repo with no ah-lib/ still resolves the driver workflow (embedded).
-        let empty = tempfile::tempdir().unwrap();
-        let embedded = load_workflow_content(empty.path(), rel).unwrap();
+        let embedded = load_workflow_content(&ah_lib_loader::AhLib::embedded(), rel).unwrap();
         assert!(
             embedded.contains("## Prompt"),
             "embedded driver workflow must carry the `## Prompt` block"
         );
         assert!(embedded.contains("ah implement") && embedded.contains("ah review"));
 
-        // A filesystem copy under the repo root takes precedence over embedded.
-        let repo = tempfile::tempdir().unwrap();
-        let wf = repo.path().join(rel);
+        let checkout = tempfile::tempdir().unwrap();
+        let wf = checkout.path().join(rel);
         std::fs::create_dir_all(wf.parent().unwrap()).unwrap();
-        std::fs::write(&wf, "## Prompt\n```\nLOCAL OVERRIDE MARKER\n```\n").unwrap();
-        let overridden = load_workflow_content(repo.path(), rel).unwrap();
+        std::fs::write(&wf, "## Prompt\n```\nGIVEN AH-LIB MARKER\n```\n").unwrap();
+        let given = ah_lib_loader::AhLib::new_quiet(Some(checkout.path().join("ah-lib")), None);
         assert!(
-            overridden.contains("LOCAL OVERRIDE MARKER"),
-            "a repo-vendored workflow copy must win over the embedded asset"
+            load_workflow_content(&given, rel).unwrap().contains("GIVEN AH-LIB MARKER"),
+            "the ah-lib this ah was given is not read"
         );
 
         // An unknown workflow name is a clear error, not a silent empty prompt.
-        assert!(load_workflow_content(empty.path(), "ah-lib/workflows/does-not-exist.md").is_err());
+        assert!(
+            load_workflow_content(
+                &ah_lib_loader::AhLib::embedded(),
+                "ah-lib/workflows/does-not-exist.md"
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -3718,8 +3716,14 @@ mod tests {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         if repo_root.join("ah-lib/workflows/subagent-milestone-execution.md").exists() {
             let ms = repo_root.join("milestones/Adaptive-Execution-Loops.milestones.org");
-            let prompt =
-                render_agentic_driver_prompt(&repo_root, &ms, &repo_root, "codex", false).unwrap();
+            let prompt = render_agentic_driver_prompt(
+                &ah_lib_loader::AhLib::embedded(),
+                &ms,
+                &repo_root,
+                "codex",
+                false,
+            )
+            .unwrap();
             assert!(prompt.contains(&ms.display().to_string()));
             assert!(prompt.contains("ah implement"));
             assert!(prompt.contains("ah review"));

@@ -2717,10 +2717,13 @@ each declares its default enablement, which is the lowest-precedence value of it
   `ah sandbox` writes the embedded copies before it starts its workload, for a
   sandbox whose temporary directory is read-only too). One tier's
   manifest never describes another tier's payload. The chain is the one the
-  configuration's **trusted** layers select: `ah-lib.path` and
-  `ah-lib.overlay-path` from an untrusted layer (the in-tree repository files, a
-  workspace file not at its enrolled revision) are ignored for built-ins, so a
-  cloned repository cannot substitute one. The REST server resolves the packaged
+  configuration's **trusted** layers select: `ah-lib.overlay-path` from an
+  untrusted layer (the in-tree repository files, a workspace file not at its
+  enrolled revision) is ignored for built-ins, and `ah-lib.path` counts only
+  from the person's own settings, never from a repository's or workspace's
+  configuration ([Configuration.md § "`[ah-lib]` Section"](Configuration.md#ah-lib-section)),
+  so a cloned repository cannot substitute one. Either counts only as an
+  absolute path. The REST server resolves the packaged
   or embedded chain.
 - **Installed by default.** A built-in answers for its name wherever an installed
   Extension does — `info`, `options`, `enable`, launches and the server's task
