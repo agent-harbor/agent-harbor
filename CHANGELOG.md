@@ -210,11 +210,11 @@ view of the same history going forward.
   one whose version has a suffix, is reported without a warning; for one
   below 0.44 the output says that `zellij action list-panes` is missing and
   which version to install.
-- **An Extension's setup writes only the options its Extension declares.**
-  A setup plan's configuration keys are the Extension's own options,
-  `extensions.<name>.options.<option>`, each one its manifest declares and
-  not a `secret-ref` or `json` option. A plan that names any other setting
-  is refused when it is submitted, and again when it is applied. See
+- **The configuration keys an Extension's setup writes are the options its
+  Extension declares.** Each is `extensions.<name>.options.<option>` for an
+  option its manifest declares, and not a `secret-ref` or `json` option. A
+  plan that names any other setting is refused when it is submitted, and
+  again when it is applied. See
   [specs/Extensions.md](specs/Extensions.md#the-setup-plan-and-its-operations).
 
 ### Added

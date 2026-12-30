@@ -17,8 +17,15 @@
 //!   and its first operation is reverted;
 //! - an operation outside the approved plan, or out of its order, is refused,
 //!   and the plan's operations apply in order with their before-values;
+//! - while the Extension's folder is missing from the store and its install
+//!   record is there, as during an update, an operation is refused (409), and
+//!   while its manifest does not load it fails (500); each time nothing is
+//!   written, and the plan still applies afterwards;
 //! - the user changes one target; removing the Extension restores every
-//!   before-value the user did not change since and lists the changed one.
+//!   before-value the user did not change since and lists the changed one;
+//! - a plan still pending when the Extension is removed, approved afterwards,
+//!   fails and writes nothing: the install record decides, though the
+//!   folder stays.
 //!
 //! # Mocks
 //!
@@ -392,6 +399,49 @@ async fn extension_setup_plan_roundtrip() {
         None
     );
 
+    // The folder missing while the install record is there, as during an
+    // update: refused, nothing written, and the plan stays approved.
+    let store_dir = ah_home.join("extensions").join(EXT);
+    let aside = temp.path().join("store-aside");
+    assert!(
+        store_dir.is_dir(),
+        "the installed Extension's folder: {}",
+        store_dir.display()
+    );
+    std::fs::rename(&store_dir, &aside).unwrap();
+    let (status, body) = call(
+        &client,
+        client.post(&apply).json(&json!({"operation": ops[0]})),
+    )
+    .await;
+    std::fs::rename(&aside, &store_dir).unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        org_layer(&state).await.pointer("/extensions/setup-fixture/options/room"),
+        None
+    );
+
+    // The manifest there but not loading: 500, nothing written, and the plan
+    // stays approved.
+    let manifest_file = ["extension.toml", "extra.toml"]
+        .iter()
+        .map(|name| store_dir.join(name))
+        .find(|path| path.is_file())
+        .expect("the installed manifest");
+    let manifest_text = std::fs::read_to_string(&manifest_file).unwrap();
+    std::fs::write(&manifest_file, "this is not [a manifest").unwrap();
+    let (status, body) = call(
+        &client,
+        client.post(&apply).json(&json!({"operation": ops[0]})),
+    )
+    .await;
+    std::fs::write(&manifest_file, &manifest_text).unwrap();
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(
+        org_layer(&state).await.pointer("/extensions/setup-fixture/options/room"),
+        None
+    );
+
     // In order: each applies with its before-value.
     let mut done = false;
     for op in ops.as_array().unwrap() {
@@ -424,6 +474,17 @@ async fn extension_setup_plan_roundtrip() {
     assert_eq!(setup["plan"]["state"], "applied");
     assert_eq!(records[1]["before"], Value::Null, "a.md was absent");
     assert_eq!(records[2]["before"], json!("before-B"));
+
+    // A plan that is still pending when the Extension is removed.
+    let pending_ops = json!([
+        {"kind": "config_key", "scope": "org", "key": "extensions.setup-fixture.options.room", "value": "attic"}
+    ]);
+    let (status, pending) = call(
+        &client,
+        client.post(&plans).json(&json!({"operations": pending_ops})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{pending}");
 
     // The user changes a.md; removal restores the rest and lists a.md.
     std::fs::write(state_dir.join("notes/a.md"), "user-A").unwrap();
@@ -458,6 +519,39 @@ async fn extension_setup_plan_roundtrip() {
     assert_eq!(
         std::fs::read_to_string(state_dir.join("notes/a.md")).unwrap(),
         "user-A"
+    );
+
+    // The pending plan, approved after the removal, fails and writes nothing.
+    // The folder stays; the install record decides.
+    assert!(store_dir.is_dir(), "removal leaves the folder");
+    decide(
+        &state,
+        &ui_token,
+        pending["approvalRequestId"].as_str().unwrap(),
+    )
+    .await;
+    let (status, body) = call(
+        &client,
+        client
+            .post(api(&format!(
+                "/extensions/{EXT}/setup/plans/{}/apply",
+                pending["planId"].as_str().unwrap()
+            )))
+            .json(&json!({"operation": pending_ops[0]})),
+    )
+    .await;
+    assert_eq!(
+        (status, body["error"].clone()),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!("Extension setup-fixture is not installed")
+        ),
+        "{body}"
+    );
+    assert_eq!(
+        org_layer(&state).await.pointer("/extensions/setup-fixture/options/room"),
+        None,
+        "nothing is written"
     );
     serving.abort();
 }

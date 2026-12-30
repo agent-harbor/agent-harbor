@@ -389,9 +389,85 @@ pub fn read_task_config_file(path: &Path) -> anyhow::Result<TaskConfigInputs> {
     Ok(inputs)
 }
 
+/// Read the inputs a launch recorded in `path`, held to the rules the
+/// database layers are gathered under now (`specs/Extensions.md` § "Where
+/// the operations write"). A setup's own fragment that holds a key a setup
+/// may not write is left out
+/// (`ah_extensions::setup::refused_setup_fragment_key`). From one that is
+/// kept, a value is left out for an option that its Extension's manifest, as
+/// `installed` reads it now, declares as `secret-ref` or `json`
+/// (`ah_extensions::setup::ignore_unwritable_setup_options`): a relaunch
+/// resolves its Extensions from the store as it is now. When that manifest
+/// is there but does not load, which values those are cannot be told, so the
+/// setup's fragment is left out.
+///
+/// # Errors
+///
+/// As [`read_task_config_file`].
+fn read_recorded_task_config(
+    path: &Path,
+    installed: &InstalledManifest<'_>,
+) -> anyhow::Result<TaskConfigInputs> {
+    let mut inputs = read_task_config_file(path)?;
+    inputs.db_layers.retain_mut(|layer| {
+        let Some(fragment) = layer.fragment.clone() else {
+            return true;
+        };
+        if let Some(key) =
+            ah_extensions::setup::refused_setup_fragment_key(&fragment, &layer.document)
+        {
+            tracing::warn!(
+                fragment = %fragment,
+                key = %key,
+                "the configuration a launch recorded holds a setup's fragment with a key a setup \
+                 may not write; the fragment is left out"
+            );
+            return false;
+        }
+        let Some(extension) = ah_extensions::setup::setup_fragment_extension(&fragment) else {
+            return true;
+        };
+        match installed(extension) {
+            Ok(Some(manifest)) => {
+                for key in ah_extensions::setup::ignore_unwritable_setup_options(
+                    &fragment,
+                    &mut layer.document,
+                    &manifest,
+                ) {
+                    tracing::warn!(
+                        fragment = %fragment,
+                        key = %key,
+                        "the configuration a launch recorded holds a setup's value for an option \
+                         the Extension now declares as secret-ref or json; the value is ignored"
+                    );
+                }
+                true
+            }
+            Ok(None) => true,
+            Err(error) => {
+                tracing::warn!(
+                    fragment = %fragment,
+                    error = %error,
+                    "the Extension of a setup's fragment the launch recorded has a manifest that \
+                     does not load; the fragment is left out"
+                );
+                false
+            }
+        }
+    });
+    Ok(inputs)
+}
+
+/// How a relaunch reads an Extension's installed manifest
+/// ([`ah_extensions::manage::load_installed_manifest`] outside tests).
+type InstalledManifest<'a> = dyn Fn(&str) -> Result<Option<ah_extensions::ExtensionManifest>, ah_extensions::ExtensionError>
+    + Sync
+    + 'a;
+
 /// The inputs `session`'s task resolves: those its launch recorded in
-/// `launch_dir` (a running task keeps the resolution it launched with), else
-/// gathered now from its workspace path and `scope`.
+/// `launch_dir` (a running task keeps the resolution it launched with, held to
+/// the rules for a setup's fragment as the Extensions' manifests are now),
+/// else gathered now from its workspace path and `scope`.
 ///
 /// # Errors
 ///
@@ -403,9 +479,28 @@ pub async fn session_task_config(
     scope: &SessionConfigScope,
     launch_dir: &Path,
 ) -> anyhow::Result<TaskConfigInputs> {
+    session_task_config_with(
+        db,
+        session,
+        scope,
+        launch_dir,
+        &ah_extensions::manage::load_installed_manifest,
+    )
+    .await
+}
+
+/// [`session_task_config`], reading an Extension's installed manifest
+/// through `installed` (the local Extension store's, outside tests).
+pub(crate) async fn session_task_config_with(
+    db: &Database,
+    session: &ah_rest_api_contract::Session,
+    scope: &SessionConfigScope,
+    launch_dir: &Path,
+    installed: &InstalledManifest<'_>,
+) -> anyhow::Result<TaskConfigInputs> {
     let recorded = launch_dir.join(TASK_CONFIG_FILE_NAME);
     if recorded.is_file() {
-        match read_task_config_file(&recorded) {
+        match read_recorded_task_config(&recorded, installed) {
             Ok(inputs) => return Ok(inputs),
             Err(error) => tracing::warn!(
                 session_id = %session.id,
@@ -442,6 +537,127 @@ pub async fn resolve_task_configuration_blocking(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The manifest of the Extension `toy`: the string option `room` and the
+    /// option `token`, of type `token_type`.
+    fn toy_with_token(token_type: &str) -> ah_extensions::ExtensionManifest {
+        toml::from_str(&format!(
+            "name = \"toy\"\nversion = \"1.0.0\"\ndescription = \"toy\"\n\n\
+             [[options]]\nkey = \"room\"\ntype = \"string\"\n\n\
+             [[options]]\nkey = \"token\"\ntype = \"{token_type}\"\n"
+        ))
+        .expect("the toy manifest parses")
+    }
+
+    /// A relaunch reads the layers its launch recorded under the rules for a
+    /// setup's fragment, as the manifests are now. A setup's fragment holding
+    /// a key a setup may not write is left out. Once an update makes `token`
+    /// a `secret-ref` option, the value a setup wrote for it as a string is
+    /// left out too; the setup's other option stays, and the user's own
+    /// fragment keeps the same value. A setup's fragment whose Extension has a
+    /// manifest that does not load is left out, and kept when that Extension
+    /// is not in the store.
+    #[tokio::test]
+    async fn a_relaunch_reads_its_recorded_layers_under_the_setup_rules() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::open_in_memory().await.expect("open in-memory db");
+        let session: ah_rest_api_contract::Session = serde_json::from_value(serde_json::json!({
+            "id": "relaunch-1",
+            "task": { "prompt": "demo" },
+            "agent": {
+                "agent": { "software": "Claude", "version": "latest" },
+                "model": "sonnet"
+            },
+            "runtime": { "type": "local" },
+            "workspace": {
+                "snapshotProvider": "git",
+                "mountPath": dir.path(),
+                "continuousSnapshots": "on"
+            },
+            "vcs": { "repoUrl": null, "branch": null, "commit": null },
+            "status": "running",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z",
+            "links": {
+                "self": "/sessions/relaunch-1",
+                "events": "/sessions/relaunch-1/events",
+                "logs": "/sessions/relaunch-1/logs"
+            }
+        }))
+        .expect("a session");
+        let scope = SessionConfigScope {
+            org_id: "org-1".to_string(),
+            team_id: None,
+            workspace_uid: None,
+            repo_key: None,
+        };
+        let options = serde_json::json!({"extensions": {"toy": {"options": {
+            "room": "kitchen", "token": "vault-entry-the-setup-chose"}}}});
+        let layer = |fragment: &str, document: &serde_json::Value| TaskDbLayer {
+            scope: TaskDbScope::Workspace,
+            document: document.clone(),
+            fragment: Some(fragment.to_string()),
+        };
+        let recorded = TaskConfigInputs {
+            db_layers: vec![
+                layer("extension-setup:toy", &options),
+                layer("extensions", &options),
+                layer(
+                    "extension-setup:other",
+                    &serde_json::json!({"repo": {"llm-policy": {"classification": "open-source"}}}),
+                ),
+                layer(
+                    "extension-setup:broken",
+                    &serde_json::json!({"extensions": {"broken": {"options": {"room": "hall"}}}}),
+                ),
+            ],
+            ..TaskConfigInputs::empty()
+        };
+        write_task_config_file(dir.path(), &recorded).expect("write");
+        // `broken` has a manifest that does not load, or with `broken_in_store`
+        // false, is not in the store at all.
+        let relaunch = |manifest: ah_extensions::ExtensionManifest, broken_in_store: bool| {
+            let (db, session, scope, dir) = (&db, &session, &scope, dir.path());
+            async move {
+                session_task_config_with(db, session, scope, dir, &|name: &str| match name {
+                    "toy" => Ok(Some(manifest.clone())),
+                    "broken" if broken_in_store => Err(ah_extensions::ExtensionError::Validation(
+                        "a manifest that does not load".to_string(),
+                    )),
+                    _ => Ok(None),
+                })
+                .await
+                .expect("the recorded inputs")
+            }
+        };
+
+        // Under the manifest it launched with, the refused fragment and the
+        // one whose manifest does not load are left out.
+        let control = relaunch(toy_with_token("string"), true).await;
+        assert_eq!(control.db_layers, recorded.db_layers[..2]);
+        // Control: not in the store, `broken`'s fragment is read as recorded.
+        let absent = relaunch(toy_with_token("string"), false).await;
+        assert_eq!(
+            absent.db_layers,
+            [
+                recorded.db_layers[0].clone(),
+                recorded.db_layers[1].clone(),
+                recorded.db_layers[3].clone()
+            ]
+        );
+
+        let updated = relaunch(toy_with_token("secret-ref"), true).await;
+        assert_eq!(
+            updated.db_layers[0].document,
+            serde_json::json!({"extensions": {"toy": {"options": {"room": "kitchen"}}}}),
+            "the setup's value for the secret-ref option is left out"
+        );
+        assert_eq!(
+            updated.db_layers[1..],
+            recorded.db_layers[1..2],
+            "the user's own fragment is read as recorded, the refused one not at all"
+        );
+    }
 
     /// The inputs survive the file the executor writes and the launcher reads,
     /// and a file in another format is refused rather than misread.

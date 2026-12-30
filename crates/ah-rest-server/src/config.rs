@@ -5023,7 +5023,7 @@ mod toml_tests {
                 .await
                 .unwrap();
         }
-        let layers = assemble_db_injected_layers(
+        let layers = assemble_db_injected_layers_with(
             &db,
             &DbLayerSelectors {
                 org_id: org,
@@ -5031,6 +5031,7 @@ mod toml_tests {
                 workspace_key: Some("ws-1"),
                 repo_key: None,
             },
+            &|_| None,
         )
         .await
         .unwrap();

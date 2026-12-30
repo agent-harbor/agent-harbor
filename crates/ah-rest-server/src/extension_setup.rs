@@ -389,10 +389,50 @@ pub fn operations_of(plan: &SetupPlanRow) -> Result<Vec<SetupOperation>, SetupEr
         .map_err(|e| SetupError::Invalid(format!("stored plan: {e}")))
 }
 
+/// What an apply request finds of an Extension's setup now ([`setup_now`]).
+#[derive(Debug)]
+pub enum SetupNow {
+    /// Installed in the organization, with a manifest that declares `[setup]`.
+    Declared(Box<ah_extensions::ExtensionManifest>),
+    /// Gone: not installed in the organization, or installed with a manifest
+    /// that declares no `[setup]`. The text says which.
+    Gone(String),
+    /// Installed in the organization, but the store holds no manifest for it:
+    /// an update may be replacing its folder, or it was removed from the store.
+    Missing,
+    /// Installed in the organization, with a manifest that does not load. The
+    /// text says why.
+    Unloadable(String),
+}
+
+/// Decide [`SetupNow`] for `extension`. The organization's install record
+/// decides first (`recorded`: it names `extension` as installed); the
+/// manifest the store holds, read by `load` only then, decides the rest.
+pub fn setup_now<E: std::fmt::Display>(
+    extension: &str,
+    recorded: bool,
+    load: impl FnOnce() -> Result<Option<ah_extensions::ExtensionManifest>, E>,
+) -> SetupNow {
+    if !recorded {
+        return SetupNow::Gone(format!("Extension {extension} is not installed"));
+    }
+    match load() {
+        Ok(Some(manifest)) if manifest.setup.is_some() => SetupNow::Declared(Box::new(manifest)),
+        Ok(Some(_)) => SetupNow::Gone(format!("Extension {extension} declares no [setup]")),
+        Ok(None) => SetupNow::Missing,
+        Err(e) => SetupNow::Unloadable(e.to_string()),
+    }
+}
+
 /// Apply `operation` if it is the approved plan's next unapplied one.
+///
+/// `setup` is the Extension's manifest installed now, or the reason its setup
+/// is gone ([`SetupNow::Gone`]): the approved plan then fails like any other,
+/// whichever operation is named, and what it applied is reverted
+/// (`specs/Extensions.md` § "Applying").
 pub async fn apply_next(
     targets: &SetupTargets<'_>,
-    manifest: &ah_extensions::ExtensionManifest,
+    setup: Result<&ah_extensions::ExtensionManifest, &str>,
     plan: &SetupPlanRow,
     operation: &SetupOperation,
 ) -> Result<Result<ApplyOutcome, ApplyRefusal>, SetupError> {
@@ -403,6 +443,16 @@ pub async fn apply_next(
             ApplyRefusal::NotApproved(plan.state)
         }));
     }
+    let manifest = match setup {
+        Ok(manifest) => manifest,
+        Err(gone) => {
+            let revert = revert_plan(targets, plan, SetupPlanState::Failed).await?;
+            return Ok(Ok(ApplyOutcome::Failed {
+                error: gone.to_string(),
+                revert,
+            }));
+        }
+    };
     let operations = operations_of(plan)?;
     // The plan is held to what a setup may change when it is applied, as when
     // it was submitted. A plan that breaks it writes nothing more: the failure
@@ -708,7 +758,7 @@ mod tests {
 
         let refused = key_op("repositories.x.llm-policy.classification");
         let plan = approved_plan(&store, "setup-refused", refused.clone()).await;
-        let outcome = apply_next(&targets, &manifest, &plan, &refused).await.unwrap();
+        let outcome = apply_next(&targets, Ok(&manifest), &plan, &refused).await.unwrap();
         assert!(
             matches!(&outcome, Ok(ApplyOutcome::Failed { error, revert })
                 if error == "operation 0: a setup may not write \
@@ -733,7 +783,7 @@ mod tests {
         // path.
         let ordinary = key_op("extensions.toy.options.classification");
         let plan = approved_plan(&store, "setup-ordinary", ordinary.clone()).await;
-        let outcome = apply_next(&targets, &manifest, &plan, &ordinary).await.unwrap();
+        let outcome = apply_next(&targets, Ok(&manifest), &plan, &ordinary).await.unwrap();
         assert!(
             matches!(outcome, Ok(ApplyOutcome::Applied { done: true, .. })),
             "{outcome:?}"
@@ -781,7 +831,7 @@ mod tests {
 
         let held = room_in("ws-1");
         let plan = approved_plan(&store, "setup-held", held.clone()).await;
-        let outcome = apply_next(&targets, &manifest, &plan, &held).await.unwrap();
+        let outcome = apply_next(&targets, Ok(&manifest), &plan, &held).await.unwrap();
         assert!(
             matches!(&outcome, Ok(ApplyOutcome::Failed { error, revert })
                 if error == "writing config workspace ws-1: extensions.toy.options.room: \
@@ -817,7 +867,7 @@ mod tests {
         // Control: the same option in a workspace where no fragment holds it.
         let free = room_in("ws-2");
         let plan = approved_plan(&store, "setup-free", free.clone()).await;
-        let outcome = apply_next(&targets, &manifest, &plan, &free).await.unwrap();
+        let outcome = apply_next(&targets, Ok(&manifest), &plan, &free).await.unwrap();
         assert!(
             matches!(outcome, Ok(ApplyOutcome::Applied { done: true, .. })),
             "{outcome:?}"
@@ -825,10 +875,10 @@ mod tests {
     }
 
     /// An operation fails and names the key when the setup's fragment at its
-    /// scope holds a key a setup may not write (written before that rule):
-    /// the configuration leaves that fragment out, so the write would answer
-    /// "applied" for a value nothing reads. The fragment is left as it was;
-    /// the same operation applies where the setup's fragment holds none.
+    /// scope holds a key a setup may not write: the configuration leaves that
+    /// fragment out, so the write would answer "applied" for a value nothing
+    /// reads. The fragment is left as it was; the same operation applies where
+    /// the setup's fragment holds none.
     #[tokio::test]
     async fn an_operation_into_a_fragment_the_configuration_leaves_out_fails() {
         let db = Database::open_in_memory().await.expect("open in-memory db");
@@ -866,7 +916,7 @@ mod tests {
 
         let left_out = room_in("ws-1");
         let plan = approved_plan(&store, "setup-left-out", left_out.clone()).await;
-        let outcome = apply_next(&targets, &manifest, &plan, &left_out).await.unwrap();
+        let outcome = apply_next(&targets, Ok(&manifest), &plan, &left_out).await.unwrap();
         assert!(
             matches!(&outcome, Ok(ApplyOutcome::Failed { error, revert })
                 if error == "writing config workspace ws-1: extensions.toy.options.room: the \
@@ -898,7 +948,7 @@ mod tests {
         // Control: the same operation where the setup's fragment is clean.
         let clean = room_in("ws-2");
         let plan = approved_plan(&store, "setup-clean", clean.clone()).await;
-        let outcome = apply_next(&targets, &manifest, &plan, &clean).await.unwrap();
+        let outcome = apply_next(&targets, Ok(&manifest), &plan, &clean).await.unwrap();
         assert!(
             matches!(outcome, Ok(ApplyOutcome::Applied { done: true, .. })),
             "{outcome:?}"
@@ -940,7 +990,7 @@ mod tests {
         for (id, value) in [("setup-first", "kitchen"), ("setup-again", "study")] {
             let op = room(value);
             let plan = approved_plan(&store, id, op.clone()).await;
-            let outcome = apply_next(&targets, &manifest, &plan, &op).await.unwrap();
+            let outcome = apply_next(&targets, Ok(&manifest), &plan, &op).await.unwrap();
             assert!(
                 matches!(outcome, Ok(ApplyOutcome::Applied { done: true, .. })),
                 "{id}: {outcome:?}"
@@ -970,7 +1020,7 @@ mod tests {
             .unwrap();
         let op = room("hall");
         let plan = approved_plan(&store, "setup-over-the-user", op.clone()).await;
-        let outcome = apply_next(&targets, &manifest, &plan, &op).await.unwrap();
+        let outcome = apply_next(&targets, Ok(&manifest), &plan, &op).await.unwrap();
         assert!(
             matches!(&outcome, Ok(ApplyOutcome::Failed { error, revert })
                 if error == "writing config workspace ws-1: extensions.toy.options.room: \
@@ -992,6 +1042,139 @@ mod tests {
             layer_room(&targets).await,
             Some(json!("attic")),
             "the user's value stands"
+        );
+    }
+
+    /// When the Extension or its `[setup]` is gone, the next operation of an
+    /// approved plan fails it like any other failure: the operations it
+    /// applied are reverted and the plan ends `failed`.
+    #[tokio::test]
+    async fn a_plan_whose_setup_is_gone_fails_and_is_reverted() {
+        let db = Database::open_in_memory().await.expect("open in-memory db");
+        let dir = tempfile::tempdir().unwrap();
+        let targets = SetupTargets {
+            db: &db,
+            org: "org-1",
+            extension: "toy",
+            state_root: dir.path(),
+        };
+        let manifest = toy_declaring("room");
+        let store = ExtensionSetupStore::for_database(&db);
+        let room = SetupOperation::ConfigKey {
+            scope: SetupScope::Workspace,
+            scope_key: "ws-1".into(),
+            key: "extensions.toy.options.room".into(),
+            value: json!("kitchen"),
+        };
+        let notes = SetupOperation::StateFile {
+            path: "notes.md".into(),
+            contents: "A".into(),
+        };
+        let row = SetupPlanRow {
+            plan_id: "setup-gone".into(),
+            org_id: "org-1".into(),
+            extension: "toy".into(),
+            operations: serde_json::to_string(&[room.clone(), notes.clone()]).unwrap(),
+            plan_hash: "h".repeat(64),
+            approval_request_id: None,
+            state: SetupPlanState::Pending,
+            requested_by: "extension-setup:toy".into(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        store.create_plan(&row).await.unwrap();
+        assert!(
+            store
+                .transition(
+                    "org-1",
+                    "setup-gone",
+                    SetupPlanState::Pending,
+                    SetupPlanState::Approved
+                )
+                .await
+                .unwrap()
+        );
+        let plan = store.plan("org-1", "setup-gone").await.unwrap().expect("stored");
+        let outcome = apply_next(&targets, Ok(&manifest), &plan, &room).await.unwrap();
+        assert!(
+            matches!(outcome, Ok(ApplyOutcome::Applied { done: false, .. })),
+            "{outcome:?}"
+        );
+
+        // The Extension's `[setup]` is gone before the second operation.
+        let outcome = apply_next(
+            &targets,
+            Err("Extension toy declares no [setup]"),
+            &plan,
+            &notes,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(&outcome, Ok(ApplyOutcome::Failed { error, revert })
+                if error == "Extension toy declares no [setup]"
+                    && revert.reverted == ["config workspace ws-1: extensions.toy.options.room"]
+                    && revert.left.is_empty()),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            store.plan("org-1", "setup-gone").await.unwrap().expect("stored").state,
+            SetupPlanState::Failed
+        );
+        let (layer, _) = targets
+            .fragments()
+            .assemble_layer_document("org-1", FragmentScope::Workspace, "ws-1")
+            .await
+            .unwrap();
+        assert_eq!(
+            get_path(&layer, &p(&["extensions", "toy", "options", "room"])),
+            None,
+            "the applied option is reverted: {layer}"
+        );
+        assert!(
+            !state_dir(dir.path(), "toy").join("notes.md").exists(),
+            "nothing more is written"
+        );
+    }
+
+    /// The organization's install record decides first: without it the setup
+    /// is gone, and the store is not read. With it, the manifest decides: one
+    /// without `[setup]` is gone, a missing one is an update in progress, and
+    /// one that does not load is reported.
+    #[test]
+    fn the_install_record_then_the_manifest_decide_the_setup() {
+        let mut declaring = toy_declaring("room");
+        declaring.setup = Some(ah_extensions::setup::SetupSection {
+            prompt: "setup/setup.md".into(),
+            execution_profile: None,
+        });
+        let without = toy_declaring("room");
+        let decide =
+            |recorded: bool, loaded: Result<Option<ah_extensions::ExtensionManifest>, &str>| {
+                setup_now("toy", recorded, move || loaded)
+            };
+
+        assert!(
+            matches!(decide(true, Ok(Some(declaring))), SetupNow::Declared(m) if m.setup.is_some())
+        );
+        let unread = setup_now("toy", false, || -> Result<_, String> {
+            panic!("the store is not read without an install record")
+        });
+        assert!(
+            matches!(&unread, SetupNow::Gone(why) if why == "Extension toy is not installed"),
+            "{unread:?}"
+        );
+        let no_setup = decide(true, Ok(Some(without)));
+        assert!(
+            matches!(&no_setup, SetupNow::Gone(why) if why == "Extension toy declares no [setup]"),
+            "{no_setup:?}"
+        );
+        let missing = decide(true, Ok(None));
+        assert!(matches!(missing, SetupNow::Missing), "{missing:?}");
+        let unloadable = decide(true, Err("bad manifest"));
+        assert!(
+            matches!(&unloadable, SetupNow::Unloadable(why) if why == "bad manifest"),
+            "{unloadable:?}"
         );
     }
 

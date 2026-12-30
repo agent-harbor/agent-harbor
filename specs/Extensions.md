@@ -2385,6 +2385,9 @@ is refused like any other. _Approved 2026-12-28 by the Principles Council (desig
   the whole plan again first, against what a setup may change: a plan that lists an operation a
   setup may not make fails under the failure rule below, and the failure names that operation.
   _Approved 2026-12-28 by the Principles Council (design choice, reversible)._
+  When the Extension is not installed in the organization, or its installed manifest declares
+  no `[setup]`, the hub fails the plan under the failure rule, whichever operation is named.
+  _Approved 2026-12-28 by the Principles Council (design choice, reversible)._
   Before writing, the hub reads the target's **before-value** (or that it was absent) and
   records it with the **after-value**, under the owner key (part kind `setup`).
 - **Failing.** An operation that fails stops the plan: no later operation is applied, the
@@ -2418,6 +2421,9 @@ never touches what the user or another subsystem set:
   A value in a setup's fragment for an option that the Extension's installed manifest now
   declares as `secret-ref` or `json` is left out of those layers, and its key is reported.
   _Approved 2026-12-28 by the Principles Council (design choice, reversible)._
+  A relaunch that reads the layers its launch recorded leaves out of them, too, a setup's
+  fragment and a value that these rules leave out, and a setup's fragment whose Extension's
+  installed manifest does not load. _Approved 2026-12-28 by the Principles Council (design choice, reversible)._
 - **Before- and after-values.** For a fragment key, the before-value recorded is the key's value
   in that scope's assembled layer before the write. Reverting removes the key from the setup's
   fragment, so whatever the lower layers set shows again. The compare-and-swap compares the

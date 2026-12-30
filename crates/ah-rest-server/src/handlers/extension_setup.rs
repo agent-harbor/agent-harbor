@@ -40,7 +40,7 @@ use serde_json::{Value, json};
 use super::approvals::{approval_document, now_timestamp, timestamp};
 use crate::config::DeploymentMode;
 use crate::extension_setup::{
-    ApplyOutcome, ApplyRefusal, RecordView, SetupError, SetupTargets, operations_of,
+    ApplyOutcome, ApplyRefusal, RecordView, SetupError, SetupNow, SetupTargets, operations_of,
 };
 use crate::state::AppState;
 
@@ -95,6 +95,19 @@ fn declares_no_setup(extension: &str) -> Response {
     )
 }
 
+/// Whether the organization's install record names `extension` as installed.
+/// `Err` carries the refusal.
+async fn install_recorded(state: &AppState, org: &str, extension: &str) -> Result<bool, Response> {
+    let document = crate::extension_install::owner_document(&state.db, org)
+        .await
+        .map_err(internal)?;
+    Ok(document
+        .get("extensions")
+        .and_then(|e| e.get(extension))
+        .and_then(|e| e.get(ah_extensions::grants::INSTALLED_KEY))
+        .is_some())
+}
+
 /// The manifest of `extension`, if it is installed in the organization and
 /// declares `[setup]`. `Err` carries the refusal.
 async fn check_extension(
@@ -102,15 +115,7 @@ async fn check_extension(
     org: &str,
     extension: &str,
 ) -> Result<ah_extensions::ExtensionManifest, Response> {
-    let document = crate::extension_install::owner_document(&state.db, org)
-        .await
-        .map_err(internal)?;
-    let installed = document
-        .get("extensions")
-        .and_then(|e| e.get(extension))
-        .and_then(|e| e.get(ah_extensions::grants::INSTALLED_KEY))
-        .is_some();
-    if !installed {
+    if !install_recorded(state, org, extension).await? {
         return Err(error(
             StatusCode::NOT_FOUND,
             format!("Extension {extension} is not installed"),
@@ -363,9 +368,36 @@ pub async fn apply_operation(
     };
     // The plan is checked again against the manifest installed now: an option
     // it no longer declares, or no longer as a type a setup may write, is not
-    // written.
-    let Some(manifest) = setup_manifest(&extension) else {
-        return declares_no_setup(&extension);
+    // written. The organization's install record decides whether the
+    // Extension is installed. With it or its `[setup]` gone, the plan fails
+    // and what it applied is reverted, like any failed plan. A store folder
+    // that is missing (an update replaces it) or a manifest that does not
+    // load leaves the plan as it is.
+    let recorded = match install_recorded(&state, &org, &extension).await {
+        Ok(recorded) => recorded,
+        Err(refusal) => return refusal,
+    };
+    let setup = match crate::extension_setup::setup_now(&extension, recorded, || {
+        ah_extensions::manage::load_installed_manifest(&extension)
+    }) {
+        SetupNow::Declared(manifest) => Ok(*manifest),
+        SetupNow::Gone(why) => Err(why),
+        SetupNow::Missing => {
+            return error(
+                StatusCode::CONFLICT,
+                format!(
+                    "Extension {extension} is not in the store at the moment (an update may be \
+                     replacing it); try again, or install it again"
+                ),
+            );
+        }
+        SetupNow::Unloadable(why) => {
+            tracing::error!(extension, error = %why, "the installed manifest does not load");
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("the installed manifest of Extension {extension} does not load"),
+            );
+        }
     };
     let targets = SetupTargets {
         db: &state.db,
@@ -373,7 +405,8 @@ pub async fn apply_operation(
         extension: &extension,
         state_root: &root,
     };
-    match crate::extension_setup::apply_next(&targets, &manifest, &plan, &body.operation).await {
+    let setup = setup.as_ref().map_err(String::as_str);
+    match crate::extension_setup::apply_next(&targets, setup, &plan, &body.operation).await {
         Ok(Ok(ApplyOutcome::Applied { record, done })) => {
             Json(json!({ "record": record, "done": done })).into_response()
         }
