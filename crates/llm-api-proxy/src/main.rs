@@ -958,9 +958,17 @@ enum Commands {
         #[arg(long = "listen-fd")]
         listen_fd: Option<i32>,
 
-        /// Output directory for CA material, launcher metadata, captures, and child stdout/stderr.
+        /// Output directory for launcher metadata, captures, and child stdout/stderr, and for
+        /// the CA certificate when no `--trust-dir` is given. May be an inherited directory
+        /// descriptor, `/proc/self/fd/<n>` (Linux; `llm_api_proxy::trust_dir`).
         #[arg(long = "out-dir")]
         out_dir: PathBuf,
+        /// The one directory handed to the child: the CA certificate (`ca.pem`), the CA
+        /// bundle its trust variables name, and the shims' debug logs
+        /// (`AH_RAW_TLS_MITM_OUT_DIR`). Created if missing. Defaults to `--out-dir`;
+        /// required when `--out-dir` is an inherited descriptor, which the child cannot open.
+        #[arg(long = "trust-dir", conflicts_with = "remote_proxy")]
+        trust_dir: Option<PathBuf>,
 
         /// Origin route in HOST=UPSTREAM_BASE_URL[,backend=CUSTOM_BACKEND_BASE_URL] form.
         /// Repeat for multiple hosts. The custom backend receives only known
@@ -1943,6 +1951,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             host,
             listen_fd,
             out_dir,
+            trust_dir,
             routes,
             upstream_ca_cert,
             disable_http2,
@@ -2016,6 +2025,17 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             proxy_silence,
         } => {
             if let Some(remote_proxy) = remote_proxy {
+                // The relay launch hands its child the out-dir by name, so the
+                // out-dir is a path here, never a descriptor
+                // (`llm_api_proxy::trust_dir`).
+                if llm_api_proxy::trust_dir::names_a_descriptor(&out_dir) {
+                    return Err(format!(
+                        "--out-dir {} names a descriptor; with --remote-proxy it must be a \
+                         directory path",
+                        out_dir.display()
+                    )
+                    .into());
+                }
                 let exit_code = run_remote_relay_launch(
                     RemoteRelayCliArgs {
                         remote_proxy,
@@ -2057,6 +2077,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 host,
                 listen_fd,
                 out_dir,
+                trust_dir,
                 routes,
                 upstream_ca_cert,
                 !disable_http2,
@@ -4036,6 +4057,7 @@ async fn run_raw_tls_mitm_launch(
     host: String,
     listen_fd: Option<i32>,
     out_dir: PathBuf,
+    trust_dir: Option<PathBuf>,
     route_args: Vec<String>,
     upstream_ca_cert: Option<PathBuf>,
     enable_http2: bool,
@@ -4077,6 +4099,12 @@ async fn run_raw_tls_mitm_launch(
     // first, so that nothing this launch opens can be confused with it and
     // the agent this launch starts never inherits it.
     let inherited_listener = listen_fd.map(inherited_loopback_listener).transpose()?;
+    // An out-dir given as an inherited directory descriptor is the wrapper's
+    // alone: close-on-exec before anything is spawned, and refused while this
+    // process is dumpable (`llm_api_proxy::trust_dir`). Only the descriptor's
+    // flag changes here, so nothing above the trust-class check below has to
+    // be undone.
+    llm_api_proxy::trust_dir::withhold_inherited_out_dir(&out_dir, trust_dir.as_deref())?;
 
     // ---- THE SESSION TRUST CLASS IS RESOLVED FIRST, BEFORE ANY SIDE EFFECT ----
     //
@@ -4455,8 +4483,10 @@ async fn run_raw_tls_mitm_launch(
     // Owner-only from the capture root down (decision Q115).
     llm_api_proxy::capture_dir::create_private_dir_all(&out_dir)?;
     // Held until this launch returns, after the agent has exited, so the
-    // `/tmp` cleaner cannot delete `ca.pem` below while the session runs
-    // (`llm_api_proxy::capture_dir::hold_launch_dir`).
+    // `/tmp` cleaner cannot delete what the session records below it while
+    // the session runs, nor `ca.pem` when no trust directory is given (the
+    // trust directory has a hold of its own,
+    // `llm_api_proxy::capture_dir::hold_launch_dir`).
     let _launch_dir_hold = llm_api_proxy::capture_dir::hold_launch_dir_or_warn(&out_dir);
     // RAR1: profiles are validated before any CA material is written, so a bad
     // `--account-credential` refuses the launch without side effects.
@@ -4466,9 +4496,9 @@ async fn run_raw_tls_mitm_launch(
     // RLP-AREQ2/3: the listener's CA. On macOS the persistent device CA,
     // trusted at installation, when it loads and covers every routed host;
     // otherwise a per-session CA. Either way the signing key stays in this
-    // process: only `ca.pem` is written to `out_dir`, for the child's trust
-    // environment (`specs/Remote-LLM-Proxy-Trust.md` § CA trust and key
-    // custody).
+    // process: only `ca.pem` is written, to the trust directory, for the
+    // child's trust environment (`specs/Remote-LLM-Proxy-Trust.md` § CA trust
+    // and key custody; `llm_api_proxy::trust_dir`).
     let route_hosts: Vec<String> = routes.keys().cloned().collect();
     let listener_ca = match load_device_ca(device_ca, &route_hosts).await {
         Ok(ca) => ca,
@@ -4498,7 +4528,10 @@ async fn run_raw_tls_mitm_launch(
             )
         }
     };
-    let ca_cert_path = llm_api_proxy::mitm::write_ca_cert_to_dir(&ca_cert_pem, &out_dir)?;
+    // The child is handed the trust directory, never the out-dir itself when a
+    // trust directory is given (`llm_api_proxy::trust_dir`).
+    let trust_dir = llm_api_proxy::trust_dir::prepare_trust_dir(&out_dir, trust_dir.as_deref())?;
+    let ca_cert_path = llm_api_proxy::mitm::write_ca_cert_to_dir(&ca_cert_pem, trust_dir.path())?;
 
     let (capture_tx, capture_rx) = broadcast::channel(64);
     let capture_path = out_dir.join(llm_api_proxy::capture_dir::CAPTURE_LOG_FILE_NAME);
@@ -4967,7 +5000,7 @@ async fn run_raw_tls_mitm_launch(
         .stdout(stdout)
         .stderr(stderr)
         .env("AH_RAW_TLS_MITM_CA_CERT", &ca_cert_path)
-        .env("AH_RAW_TLS_MITM_OUT_DIR", &out_dir)
+        .env("AH_RAW_TLS_MITM_OUT_DIR", trust_dir.path())
         // Account Limits AL2c: the limit-ingest capability is this wrapper's
         // alone (`--account-limits-ingest`); the agent never inherits it.
         .env_remove(ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_URL_ENV)
@@ -5035,7 +5068,7 @@ async fn run_raw_tls_mitm_launch(
     // the remote-proxy launch so both produce the same environment.
     llm_api_proxy::trust_env::TrustEnv::build(
         &ca_cert_path,
-        &out_dir,
+        trust_dir.path(),
         llm_api_proxy::trust_env::TrustEnvFlags {
             node_extra_ca: inject_node_extra_ca,
             curl_ca: inject_curl_ca,
@@ -16374,6 +16407,63 @@ timeline:
             Commands::RawTlsMitmLaunch { disable_http2, .. } => assert!(disable_http2),
             _ => panic!("expected raw-tls-mitm-launch command"),
         }
+    }
+
+    /// `--trust-dir` parses beside an out-dir given as a descriptor, and is
+    /// absent without the flag (`llm_api_proxy::trust_dir`).
+    #[test]
+    fn raw_mitm_launch_parses_a_trust_dir_beside_a_descriptor_out_dir() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec![
+                "llm-api-proxy",
+                "raw-tls-mitm-launch",
+                "--origin",
+                "93.184.216.34:443",
+                "--out-dir",
+                "/proc/self/fd/9",
+            ];
+            args.extend_from_slice(extra);
+            args.extend_from_slice(&["--", "codex"]);
+            let cli = Cli::try_parse_from(args).expect("raw-tls-mitm-launch should parse");
+            let Commands::RawTlsMitmLaunch {
+                out_dir, trust_dir, ..
+            } = cli.command
+            else {
+                panic!("expected raw-tls-mitm-launch command");
+            };
+            (out_dir, trust_dir)
+        };
+        let (out_dir, trust_dir) = parse(&["--trust-dir", "/tmp/ah-launch/trust"]);
+        assert_eq!(out_dir, PathBuf::from("/proc/self/fd/9"));
+        assert_eq!(trust_dir, Some(PathBuf::from("/tmp/ah-launch/trust")));
+        assert_eq!(parse(&[]).1, None);
+    }
+
+    /// The relay launch hands its child the out-dir by name: `--trust-dir`
+    /// is refused beside `--remote-proxy`.
+    #[test]
+    fn raw_mitm_launch_refuses_a_trust_dir_with_remote_proxy() {
+        let error = Cli::try_parse_from([
+            "llm-api-proxy",
+            "raw-tls-mitm-launch",
+            "--out-dir",
+            "/tmp/ah-raw-mitm",
+            "--trust-dir",
+            "/tmp/ah-raw-mitm-trust",
+            "--remote-proxy",
+            "https://proxy.example.invalid:8443",
+            "--remote-proxy-ca",
+            "/tmp/ah-raw-mitm/ca.pem",
+            "--remote-proxy-ca-sha256",
+            "00",
+            "--remote-proxy-credential-fifo",
+            "/tmp/ah-raw-mitm/credential",
+            "--",
+            "codex",
+        ])
+        .err()
+        .expect("--trust-dir with --remote-proxy should be refused");
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     /// SAC-M16 (Proxy-Delivery.md § "Start and lifecycle"):
