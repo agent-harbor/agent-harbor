@@ -31,8 +31,8 @@ guide does not repeat it. Where the checklist and
    Decide by the most significant change the release ships, not by habit.
    A release that ships a new user-facing capability is a minor bump even
    when it also carries fixes. The 17 bumps from 0.6.0 to 0.6.17 were all
-   patch bumps (`git log --grep='Bump version'`). The release after v0.6.17
-   is 0.7.0, a minor bump, because it ships `ah` on Windows as a new feature
+   patch bumps (`git log --grep='Bump version'`). The release
+   that ships `ah` on Windows as a new feature is 0.7.0, a minor bump
    (operator decision of 2026-11-23, Zahary Karadjov). Record the choice and
    its reason in the release file's `* Introduction`.
 
@@ -194,8 +194,6 @@ Every release file uses these milestones, in this order. IDs are prefixed
 The [Release Checklist](../Release-Checklist.md) disagrees with the release
 tooling in these places. Until they are fixed, follow the tooling.
 
-- It says to tag `main`. Releases come from the refs in `release-refs.toml`
-  (step 1).
 - Its workflow overview and job graph leave out the Windows jobs
   (`build-windows-x64`, `build-windows-arm64`), the Linux arm64 jobs, Homebrew
   staging, `generate-install-script`, `nixpkgs-package-bump` and

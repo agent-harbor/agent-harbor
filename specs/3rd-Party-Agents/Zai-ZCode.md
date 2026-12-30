@@ -643,7 +643,12 @@ bootstrap` with Node 24.21.0 and pnpm 10.33.2 produce the runnable
 - No `--model` flag; model is file-configured.
 - `yolo` still refuses tools with `alwaysAsk`, untrusted project hooks or a
   hook block; a refused tool can still end with exit code `0` — AH must judge
-  success from events, not the exit status.
+  success from events, not the exit status. From `stream-json` output AH
+  reports a refused tool as a `warn` log event that names the tool and gives
+  the reason; an error event means that the turn failed. A refusal alone does
+  not fail the turn: the model reads it and may finish the work another way.
+  The turn failed when the stream has `turn.failed`, or ends without a
+  `result` record.
 - In headless `--prompt` there is no approval client: tools needing approval
   fail (`ZCode requested permissions to use <Tool>, but you haven't granted it
 yet.`; in `guarded`: `No permission client configured`). `AskUserQuestion`,

@@ -227,7 +227,7 @@ COMMON OPTIONS
   --no-sandbox            Disable sandbox (agent runs directly on host)
   --sandbox-type <KIND>   Deprecated: use --sandbox-profile <KIND>
   --print-sandbox-spec    Print the resolved sandbox spec and exit
-  --allow-network <BOOL>  Allow network access in sandbox (profile default: no)
+  --allow-network <BOOL>  Allow network access in sandbox (profile default: yes; ☐ the code still has no)
   --allow-containers <BOOL> Allow container access in sandbox (profile default: yes)
   --allow-vms <BOOL>     Allow VM workloads in sandbox (profile default: yes)
   --allow-kvm <BOOL>      Allow KVM access in sandbox (profile default: no)
