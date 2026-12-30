@@ -117,6 +117,19 @@ while it is disabled starts no run, and enabling it later does not start the
 missed one. A run with `republish_tag` needs it enabled too. Disable it again
 when the run has ended.
 
+A tag runs the `release.yml` of its own commit, not the newest one. Before you
+tag, check that the commit contains the order in which jobs may publish:
+
+```bash
+git merge-base --is-ancestor cc50c7b3e37a <commit> && echo "may be tagged"
+```
+
+If it prints nothing, do not tag that commit.
+
+Do not cancel the run, and do not push the same tag again, while a publishing job
+is running: the job stops in the middle of its upload. If it happens, run the
+workflow with `republish_tag` for that release right afterwards.
+
 ```bash
 # Ensure you're on the main branch
 git checkout main

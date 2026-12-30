@@ -419,9 +419,13 @@ sessions. The first case that matches decides:
   sessions of a conversation held under both are then copies under one
   key, and the next open merges them (§6.3).
 - **One stored email, two accounts.** Split it by `profile` rules where the
-  profiles tell the accounts apart. Finer splits are not supported. Map
-  what cannot be split to the account D1 and D5 support for most of its
-  conversations, or to an archive account, and record the case.
+  profiles tell the accounts apart. Finer splits are not supported. What
+  cannot be split goes to an account only when D1 or D5 shows that account
+  for every conversation the rule covers and neither names another account.
+  Otherwise it goes to an archive
+  account, and the case is recorded as unresolved. What most of the
+  conversations show decides nothing for the rest. _Design choice,
+  2026-12-21._
 - **`repair` versus `own`.** `repair` says the email was never this
   account's. Its sessions' sync rows are read again (§8), so the next read
   seals the right email into the payload, and the profiles it names record

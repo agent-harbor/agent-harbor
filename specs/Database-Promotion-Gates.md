@@ -579,8 +579,8 @@ retired genesis, at least one reset case.
    an older release of the lineage rests on the statement allow-list.
 3. **Resolved 2026-12-04 (operator): hosted PostgreSQL has a corpus and a
    three-release rollback test** ([§ Hosted rollback](#hosted-rollback)).
-   There is no import from a renamed retired database: a hosted database is
-   never flattened.
+   There is no import from a renamed retired database: a production database
+   is never flattened (DBISO-REQ21).
 4. **Resolved 2026-10-26 (operator, approved): the backfill carve-out of
    rule 3.** A migration may backfill a column it adds: an `UPDATE` of an
    existing table that sets only columns added by the same migration is

@@ -26,7 +26,9 @@ release_linux_arm64_skip_contract.py):
 4. A republish skips every build and `release-ref-check`. A skipped need skips
    the job that needs it, unless that job's `if:` calls always() or
    cancelled(), so every republish job with a need calls one of them.
-5. `just test-release-contracts` knows every contract test of the release
+5. A cancelled run moves no channel, even when every job it needs had already
+   succeeded: always() holds in a cancelled run, `!cancelled()` does not.
+6. `just test-release-contracts` knows every contract test of the release
    workflows (tests/release_contracts.py). Checked here because this runs in CI.
 
 Nothing is mocked: the checks read the repository's release.yml.
@@ -203,6 +205,24 @@ def the_tap_moves_only_after_the_repositories() -> None:
             assert runs == (result == "success"), f"in {what} the tap job runs={runs} with build-and-upload-repos {result}"
 
 
+def a_cancelled_run_moves_no_channel() -> None:
+    all_jobs = jobs()
+    republish = {"inputs.republish_tag": "v0.6.29", "github.event_name": "workflow_dispatch"}
+    moved = []
+    for name in sorted(REPUBLISH | {*MOVE_FIRST, "deploy-install-script", "publish"}):
+        condition = all_jobs[name]["if"]
+        ran = False
+        for what, inputs in (("a release", {}), ("a republish", republish)):
+            context = release_context("", {}) | inputs
+            if not holds(condition, context):
+                continue
+            ran = True
+            if holds(condition, context | {"cancelled()": "true"}):
+                moved.append(f"{name} in {what}")
+        assert ran, f"{name} runs in neither a release nor a republish (vacuous)"
+    assert not moved, f"a cancelled run still runs {moved}"
+
+
 def the_local_run_knows_every_release_contract() -> None:
     errors = list_errors()
     assert not errors, "tests/release_contracts.py: " + "; ".join(errors)
@@ -218,6 +238,7 @@ def main() -> int:
                  conditions_read_only_needed_jobs,
                  no_republish_job_is_skipped_with_the_builds,
                  the_tap_moves_only_after_the_repositories,
+                 a_cancelled_run_moves_no_channel,
                  the_local_run_knows_every_release_contract):
         try:
             case()
