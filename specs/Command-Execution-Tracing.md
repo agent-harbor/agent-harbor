@@ -1071,6 +1071,10 @@ recorder I/O or `getcwd` in `rr`'s pre-`execve` child, and preloading it into `s
     `CommandEnd`.
   - Pass-through and preload removal follow recorded session policy only; untrusted child
     environment variables (such as `RUNNING_UNDER_RR`) are never consulted.
+  - A program can leave the recording this way through its own file name: an executable called `rr`
+    counts as a debugger, whatever it does. A recording is evidence of what a session ran, not a
+    control over it. Refusing a command is the exec-time veto's task (§ 8), and pass-through is never
+    active in a process whose veto is armed.
 - **Veto-armed sessions (`AH_SAFETY_EXEC_VETO` armed in parent or child environment):**
   - § 8 remains strictly fail-closed: debugger target paths and child environment variables never
     suppress propagation or the exec-time veto.
