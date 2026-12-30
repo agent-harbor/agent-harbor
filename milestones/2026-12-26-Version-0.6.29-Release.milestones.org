@@ -24,7 +24,7 @@
   0.6.29 carries features and fixes; it is the first release cut from
   the =agents= branch since 0.6.19. The version is a patch release by
   the operator's decisions of 2026-12-14 to 2026-12-17, although the
-  guide's § 1 names 0.7.0 as the release after v0.6.17. 0.7.0 stays the
+  guide's § 1 makes a release with new features a minor bump. 0.7.0 stays the
   release that ships =ah= on Windows as a feature.
 
   The release is cut from the tip of =agents=. The exact commit is named when

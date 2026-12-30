@@ -55,7 +55,7 @@ Known gaps in the Linux realization, stated here rather than left to be discover
 ## Requirements
 
 Stated and confirmed by the developer on 2026-10-09 (SBP-REQ1 to SBP-REQ6); SBP-REQ7 is the operator's decision of 2026-12-09.
-SBP-REQ8 rests on that decision.
+SBP-REQ8 rests on that decision. The default sandbox's network is the operator's decision of 2026-12-04.
 
 ### SBP-REQ1: Define a sandbox configuration once, reuse it by name
 
@@ -336,6 +336,44 @@ place for others; which is which is the user's to say. Observed: under the
 and stops it, and is refused a session under `local`, a prompt to the user's own
 session and an attach; under `implementer` it is refused all of them; under
 `local` it starts a sub-session and steers nothing.
+
+### The default sandbox has the internet on
+
+The operator's decision of 2026-12-04: "The default in agent harbor should be
+using the local sandbox with internet on." When nothing selects another profile,
+a session that a person starts runs under the built-in `local` profile, and that profile has the
+network open (`network = "host"`). ☐ Not implemented yet: the code still gives
+`local` no network
+([issue](../issues/2026-12-30-the-default-local-sandbox-starts-without-the-internet.org)).
+The bullets marked _Design_ are design decisions, reversible, each with its reason.
+
+- **Only `local` changes.** `network` stays `none` for a profile that neither sets
+  it nor inherits it through `extends`, and `default-tight` and
+  `third_party_native_minimal_v1` keep their values. _Design:_ a profile for
+  untrusted content that forgets the field stays closed.
+- **Turning it off** takes `--allow-network no` for one launch or
+  `allow-network = false` in `[sandbox]` for all. The policy floor, a third-party
+  Extension's limits and, on Linux, `--allow-dynamic-domains` restrict it as before.
+- ☐ **Open: a profile that only a repository defines and that extends `local`.**
+  Until it is decided whether it takes over the open network, it has none, and it is
+  not refused for that.
+- **Outbound only.** The setting is for outbound connections; inbound ones need a
+  setting of their own. On Linux the host's loopback stays closed except for the
+  ports that [§ 7](Sandboxing/Local-Sandboxing-on-Linux.md#7-networking-requirements)
+  lists. The macOS and Windows specifications state what holds there.
+- **Work on untrusted content names a stricter profile.** With the network open, a
+  session can send out whatever it can read. A trigger binding, a scheduled task
+  or a delegated agent that reads input from outside the team therefore selects a
+  profile without open egress, such as `default-tight` or one that extends it.
+- ☐ **Triggers and scheduled tasks never get `local` by omission.** A trigger binding
+  or a scheduled task that names no profile runs under `default-tight`, or is
+  refused where the launch cannot run under it.
+
+Rationale: ordinary development fetches packages, documentation and repositories,
+and a default that blocks them makes people turn the sandbox off altogether.
+Observed: with no sandbox setting anywhere, a launched session opens a connection
+to a public host; the same launch with `--allow-network no`, or under
+`default-tight`, does not.
 
 ## Vocabulary
 

@@ -99,7 +99,7 @@ EVALUATING_RECIPES = ("record-electron-linux-x64-derivations", "unpack-electron-
 # Matched exactly (runs_exact_recipe), so the Nix bundler's `bundle-*-nix`
 # steps after the embed are not taken for them.
 NFPM_BUNDLE_RECIPES = tuple(f"bundle-{fmt}{kind}" for fmt in ("deb", "rpm", "apk", "archlinux")
-                            for kind in ("", "-fs", "-cli")) + tuple(
+                            for kind in ("", "-fs")) + tuple(
     f"bundle-ai-tools-{fmt}" for fmt in ("deb", "rpm", "apk", "arch"))
 # Every proxy variable curl reads, pointed at the discard port, which nothing
 # listens on: any download Nix attempts fails at once and never leaves the host.
@@ -453,7 +453,7 @@ def release_staging_runs_before_webui_embed(h):
         # last one is enough to show that none follows the embed.
         nfpm = [index for index, step in enumerate(job["steps"])
                 if any(runs_exact_recipe(step, recipe) for recipe in NFPM_BUNDLE_RECIPES)]
-        assert name != APP_CONSUMER or len(nfpm) == 16, f"{name}: {len(nfpm)} nFPM package steps, not 16"
+        assert name != APP_CONSUMER or len(nfpm) == 12, f"{name}: {len(nfpm)} nFPM package steps, not 12"
         staged = 0
         try:
             for index, step in enumerate(job["steps"]):
