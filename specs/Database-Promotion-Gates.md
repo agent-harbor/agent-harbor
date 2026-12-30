@@ -63,7 +63,8 @@ Serves: DBISO-REQ9, DBISO-REQ10, DBISO-REQ11, DBISO-REQ8, DBISO-REQ14.
    and triggers that do not reject writes valid under the previous schema,
    insert seed rows, and backfill a column it adds: an `UPDATE` that sets only
    columns added by the same migration (operator, 2026-10-26). Anything else
-   needs a flatten. The check is a statement
+   needs a flatten, which a root whose genesis runs in production cannot have
+   (DBISO-REQ21). The check is a statement
    allow-list over the normalized SQL; a trigger body containing `RAISE` is
    outside the list. The allow-list is necessary, not sufficient: a data
    rewrite expressed with allowed statements is caught by the
@@ -255,7 +256,7 @@ branch; it proves the tree is self-consistent, which the range check assumes.
 
 ## The flatten
 
-Serves: DBISO-REQ17, DBISO-REQ9, DBISO-REQ1, DBISO-REQ20.
+Serves: DBISO-REQ17, DBISO-REQ9, DBISO-REQ1, DBISO-REQ20, DBISO-REQ21.
 
 A **flatten** replaces a migration set with one new genesis migration and
 retires the old one ([Local-State-Isolation.md § Lineages and flattens](Local-State-Isolation.md#lineages-and-flattens)).
@@ -272,20 +273,43 @@ The operator's decision of 2026-10-25 for `agents` ("we'll keep nuking the
 databases and flatted the migrations") is the decision for each later
 flatten that ships with a rewrite on `agents` while it is a release ref
 ([§ Release refs outside the `dev` gates](#release-refs-outside-the-dev-gates)),
-so such a flatten is not recorded here again. Its commit message cites that
+so such a flatten is not recorded here again. The decision covers a root only
+until its genesis runs in production (below). The commit message cites that
 decision and names the released builds (release tags and fleet-pinned
 commits) whose migrations it rewrites; those are the builds whose base sets
 it generates ([§ The corpus](#the-corpus)). Any other flatten needs a decision
 of its own.
 
+**Never in production** (DBISO-REQ21). A flatten is a development-only
+practice. A root whose genesis runs in production is never flattened: from
+then on its schema moves only by forward migrations under the
+[rules](#rules). A genesis runs in production when a production deployment
+runs it, or when a production release has shipped with it: from that release
+on, the lineage's local stores (`daemon.sqlite`, `state.db`) on every machine
+that runs a released build are production databases too.
+
+The roots and geneses that run in production are listed in
+`crates/ah-local-db/migrations/production_geneses.toml`, one `[[production]]`
+table each, with `root` and `version` written as in `retired_geneses.toml`. A
+missing file lists nothing; a malformed one registers no flatten. A production
+deployment's genesis is listed in the commit that the deployment first runs,
+before the deployment is created. The first production release of a lineage
+lists the geneses of both its SQLite and its PostgreSQL root in the commit it
+ships from. An entry is never removed: the range check refuses a head that
+lacks an entry of the target tip. Registration refuses a flatten that would
+retire a listed genesis (see **Registered flatten** below), whatever else the
+commit contains, and `ah-migrate` refuses to reset a production deployment's
+database
+([Local-State-Recovery.md § The lineage reset](Local-State-Recovery.md#the-lineage-reset)).
+
 **Scope.**
 
-| Migration set                                           | Flattened | Why                                                                                                                                                                                                                                                                     |
-| ------------------------------------------------------- | --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `crates/ah-local-db/migrations` (SQLite)                | yes       | the daemon and state databases                                                                                                                                                                                                                                          |
-| `crates/ah-local-db/migrations/postgres`                | yes       | both backends move together ([Database-Migrations.md](../docs/Database-Migrations.md) rule 4); hosted databases are reset by `ah-migrate` ([Local-State-Recovery.md § The lineage reset](Local-State-Recovery.md#the-lineage-reset))                                    |
-| `crates/ah-notification-routing/migrations`             | no        | it has no tracking table and so no lineage to retire: its DDL is applied to an empty database and checked against the catalog on every start. Its tables live in `daemon.sqlite` and are reset with it and imported under its own policies; its four files stay, frozen |
-| `platform/` crates (`ah-billing`, `ah-breakage-ingest`) | no        | each owns its own PostgreSQL database and lineage in the platform repository; nothing local and nothing here touches them                                                                                                                                               |
+| Migration set                                           | Flattened | Why                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| ------------------------------------------------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `crates/ah-local-db/migrations` (SQLite)                | yes       | the daemon and state databases, until a production release of the lineage ships (DBISO-REQ21)                                                                                                                                                                                                                                                                                                                             |
+| `crates/ah-local-db/migrations/postgres`                | yes       | both backends move together ([Database-Migrations.md](../docs/Database-Migrations.md) rule 4) while no production deployment or release runs its genesis (DBISO-REQ21); after that the SQLite root may be flattened alone, until its own genesis is listed; the databases of development deployments are reset by `ah-migrate` ([Local-State-Recovery.md § The lineage reset](Local-State-Recovery.md#the-lineage-reset)) |
+| `crates/ah-notification-routing/migrations`             | no        | it has no tracking table and so no lineage to retire: its DDL is applied to an empty database and checked against the catalog on every start. Its tables live in `daemon.sqlite` and are reset with it and imported under its own policies; its four files stay, frozen                                                                                                                                                   |
+| `platform/` crates (`ah-billing`, `ah-breakage-ingest`) | no        | each owns its own PostgreSQL database and lineage in the platform repository; nothing local and nothing here touches them                                                                                                                                                                                                                                                                                                 |
 
 **What a flatten commit contains,** per flattened root:
 
@@ -297,7 +321,7 @@ of its own.
    `tests/fixtures/schema/lineage-<old genesis>-{sqlite,postgres}.snapshot`, pinned in the
    manifest by raw bytes, and `migration_policy.rs` re-derives the new
    genesis catalog on every run and compares.
-2. The deletion of every other file of the root.
+2. The deletion of every other migration file of the root.
 3. The old genesis appended to `crates/ah-local-db/tests/fixtures/retired_geneses.toml`
    (version, and every normalized checksum its genesis file had in any commit
    on `origin/agents`, plus, for `20260921000001`, the two raw-byte checksums
@@ -328,12 +352,15 @@ of its own.
 frozen files only when, for that root, the head holds exactly one genesis,
 above every version at the target tip, followed only by later migrations;
 `retired_geneses.toml` at the head lists the target tip's genesis version
-with the normalized checksum of the target tip's genesis file; and the
-lineage snapshot of the target tip's genesis for that root's backend
-(`lineage-<old genesis>-sqlite.snapshot` or `-postgres.snapshot`) is
-present. Anything else that touches a frozen file is refused. A flatten that
+with the normalized checksum of the target tip's genesis file; the lineage
+snapshot of the target tip's genesis for that root's backend
+(`lineage-<old genesis>-sqlite.snapshot` or `-postgres.snapshot`) is present;
+and `production_geneses.toml`, read at the target tip and at the head, lists
+none of the geneses that `retired_geneses.toml` at the head lists for that
+root. Anything else that touches a frozen file is refused. A flatten that
 misses a condition is reported as an unregistered flatten naming what is
-missing, together with each frozen file it deletes.
+missing, or the file and version of the listed genesis, together with each
+frozen file it deletes.
 
 **Order of landing.** The flatten lands on `agents` in one push with the
 lineage detection, classification and reset (DBISO-M3, DBISO-M4), never
@@ -577,8 +604,8 @@ install` installs), `release-refs.toml`,
 test-migration-range-check`) and `tests/migration_promotion_gate_contract.py`
   (`just test-migration-promotion-gate-contract`). The ancestry check in
   `release.yml` and `publish-release.yml` is DBISO-M1's.
-- The flatten: the new genesis files, `retired_geneses.toml`, the lineage
-  snapshots, `migration_policy.rs`.
+- The flatten: the new genesis files, `retired_geneses.toml`,
+  `production_geneses.toml`, the lineage snapshots, `migration_policy.rs`.
 - Fixture tooling: `tests/db-fixtures/` (workload, `readback.toml`,
   `fixtures.lock.toml`), the `just db-fixtures-generate`,
   `just db-fixtures-lock` and `just test-db-fixtures` recipes,
