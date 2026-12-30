@@ -2421,6 +2421,10 @@ never touches what the user or another subsystem set:
   A value in a setup's fragment for an option that the Extension's installed manifest now
   declares as `secret-ref` or `json` is left out of those layers, and its key is reported.
   _Approved 2026-12-28 by the Principles Council (design choice, reversible)._
+  A setup's fragment whose Extension has an installed manifest that does not load is left out
+  of those layers, and reported, since which of its values that rule leaves out cannot be
+  told; one whose Extension the store does not hold is kept. _Approved 2026-12-28 by the Principles
+  Council (design choice, reversible)._
   A relaunch that reads the layers its launch recorded leaves out of them, too, a setup's
   fragment and a value that these rules leave out, and a setup's fragment whose Extension's
   installed manifest does not load. _Approved 2026-12-28 by the Principles Council (design choice, reversible)._

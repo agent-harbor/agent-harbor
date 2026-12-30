@@ -460,9 +460,7 @@ fn read_recorded_task_config(
 
 /// How a relaunch reads an Extension's installed manifest
 /// ([`ah_extensions::manage::load_installed_manifest`] outside tests).
-type InstalledManifest<'a> = dyn Fn(&str) -> Result<Option<ah_extensions::ExtensionManifest>, ah_extensions::ExtensionError>
-    + Sync
-    + 'a;
+type InstalledManifest<'a> = ah_extensions::manage::InstalledManifestReader<'a>;
 
 /// The inputs `session`'s task resolves: those its launch recorded in
 /// `launch_dir` (a running task keeps the resolution it launched with, held to

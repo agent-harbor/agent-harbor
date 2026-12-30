@@ -380,6 +380,13 @@ pub fn load_installed_manifest(
     load_installed_manifest_in(&extensions_store_roots(), name)
 }
 
+/// How a caller reads an Extension's installed manifest, as
+/// [`load_installed_manifest`] does outside tests: `Ok(None)` when the store
+/// does not hold the Extension, `Err` when its manifest is there and does not
+/// load.
+pub type InstalledManifestReader<'a> =
+    dyn Fn(&str) -> Result<Option<crate::ExtensionManifest>, crate::ExtensionError> + Sync + 'a;
+
 /// [`load_installed_manifest`] over the store `roots`, searched in order with
 /// the manifest names [`store_dir_for`] accepts. A manifest path whose
 /// existence cannot be read (any error but "not found") is an error, so a

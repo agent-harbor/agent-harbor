@@ -82,9 +82,26 @@ fn state_root() -> Option<PathBuf> {
     ah_core::ah_base_config_dir()
 }
 
-/// The manifest of `extension` as installed, if it declares `[setup]`.
-fn setup_manifest(extension: &str) -> Option<ah_extensions::ExtensionManifest> {
-    ah_extensions::manage::installed_manifest(extension).filter(|manifest| manifest.setup.is_some())
+/// The manifest of `extension` as installed, when it declares `[setup]`.
+/// `Err` carries the refusal: a manifest that is there and does not load is
+/// reported as such, never as one without `[setup]`.
+#[allow(clippy::result_large_err)] // The refusal is the response itself, as in `recording.rs`.
+fn setup_manifest(extension: &str) -> Result<ah_extensions::ExtensionManifest, Response> {
+    match ah_extensions::manage::load_installed_manifest(extension) {
+        Ok(Some(manifest)) if manifest.setup.is_some() => Ok(manifest),
+        Ok(_) => Err(declares_no_setup(extension)),
+        Err(why) => Err(manifest_does_not_load(extension, &why)),
+    }
+}
+
+/// The failure of a setup request whose Extension's installed manifest is
+/// there and does not load.
+fn manifest_does_not_load(extension: &str, why: &dyn std::fmt::Display) -> Response {
+    tracing::error!(extension, error = %why, "the installed manifest does not load");
+    error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        format!("the installed manifest of Extension {extension} does not load"),
+    )
 }
 
 /// The refusal of a setup request for an Extension that declares no `[setup]`.
@@ -121,7 +138,7 @@ async fn check_extension(
             format!("Extension {extension} is not installed"),
         ));
     }
-    setup_manifest(extension).ok_or_else(|| declares_no_setup(extension))
+    setup_manifest(extension)
 }
 
 #[derive(Debug, Deserialize)]
@@ -391,13 +408,7 @@ pub async fn apply_operation(
                 ),
             );
         }
-        SetupNow::Unloadable(why) => {
-            tracing::error!(extension, error = %why, "the installed manifest does not load");
-            return error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("the installed manifest of Extension {extension} does not load"),
-            );
-        }
+        SetupNow::Unloadable(why) => return manifest_does_not_load(&extension, &why),
     };
     let targets = SetupTargets {
         db: &state.db,

@@ -2395,13 +2395,20 @@ pub fn fragment_scope_to_config_scope(scope: FragmentScope) -> Scope {
 /// ([`ah_extensions::setup::refused_setup_fragment_key`]). From one that is
 /// kept, the values of options the Extension's installed manifest now
 /// declares as `secret-ref` or `json` are left out, and their keys logged
-/// ([`ah_extensions::setup::ignore_unwritable_setup_options`]).
+/// ([`ah_extensions::setup::ignore_unwritable_setup_options`]). When that
+/// manifest is there but does not load, which values those are cannot be
+/// told, so the fragment is left out, and logged; one whose Extension the
+/// local store does not hold is kept.
 pub async fn assemble_db_injected_layers(
     db: &Database,
     selectors: &DbLayerSelectors<'_>,
 ) -> ah_local_db::Result<Vec<InjectedLayer>> {
-    assemble_db_injected_layers_with(db, selectors, &ah_extensions::manage::installed_manifest)
-        .await
+    assemble_db_injected_layers_with(
+        db,
+        selectors,
+        &ah_extensions::manage::load_installed_manifest,
+    )
+    .await
 }
 
 /// [`assemble_db_injected_layers`], reading an Extension's installed
@@ -2409,7 +2416,7 @@ pub async fn assemble_db_injected_layers(
 pub(crate) async fn assemble_db_injected_layers_with(
     db: &Database,
     selectors: &DbLayerSelectors<'_>,
-    installed: &(dyn Fn(&str) -> Option<ah_extensions::ExtensionManifest> + Sync),
+    installed: &ah_extensions::manage::InstalledManifestReader<'_>,
 ) -> ah_local_db::Result<Vec<InjectedLayer>> {
     let store = ConfigFragmentsStore::for_database(db);
     let mut layers = Vec::new();
@@ -2440,23 +2447,39 @@ pub(crate) async fn assemble_db_injected_layers_with(
                 continue;
             }
             let mut document = frag.document;
-            if let Some(manifest) =
+            if let Some(extension) =
                 ah_extensions::setup::setup_fragment_extension(&frag.fragment_name)
-                    .and_then(installed)
             {
-                for ignored in ah_extensions::setup::ignore_unwritable_setup_options(
-                    &frag.fragment_name,
-                    &mut document,
-                    &manifest,
-                ) {
-                    tracing::warn!(
-                        fragment = %frag.fragment_name,
-                        scope = ?scope,
-                        scope_key = %key,
-                        key = %ignored,
-                        "a setup's configuration fragment holds a value for an option the \
-                         Extension now declares as secret-ref or json; the value is ignored"
-                    );
+                match installed(extension) {
+                    Ok(Some(manifest)) => {
+                        for ignored in ah_extensions::setup::ignore_unwritable_setup_options(
+                            &frag.fragment_name,
+                            &mut document,
+                            &manifest,
+                        ) {
+                            tracing::warn!(
+                                fragment = %frag.fragment_name,
+                                scope = ?scope,
+                                scope_key = %key,
+                                key = %ignored,
+                                "a setup's configuration fragment holds a value for an option \
+                                 the Extension now declares as secret-ref or json; the value is \
+                                 ignored"
+                            );
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            fragment = %frag.fragment_name,
+                            scope = ?scope,
+                            scope_key = %key,
+                            error = %error,
+                            "the Extension of a setup's configuration fragment has an installed \
+                             manifest that does not load; the fragment is left out of the layer"
+                        );
+                        continue;
+                    }
                 }
             }
             layers.push(InjectedLayer::with_fragment_and_pins(
@@ -5031,7 +5054,7 @@ mod toml_tests {
                 workspace_key: Some("ws-1"),
                 repo_key: None,
             },
-            &|_| None,
+            &|_| Ok(None),
         )
         .await
         .unwrap();
@@ -5039,6 +5062,86 @@ mod toml_tests {
         names.sort();
         log.record(&format!("injected fragments: {names:?}"));
         assert_eq!(names, ["extension-setup:kept", "workspace"]);
+    }
+
+    /// A setup's fragment whose Extension has an installed manifest that does
+    /// not load is left out of the database layers, since which of its values
+    /// the manifest leaves out cannot be told. One whose Extension is not in
+    /// the local store is injected as it is, and so is the user's own
+    /// fragment.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_setup_fragment_whose_manifest_does_not_load_is_not_injected() {
+        use ah_local_db::{Database as Db, NewConfigFragment};
+
+        let mut log = super::tests::TestLog::new(
+            "a_setup_fragment_whose_manifest_does_not_load_is_not_injected",
+        );
+        let org = "55555555-5555-5555-5555-555555555555";
+        let db = Db::open_in_memory().await.expect("open in-memory db");
+        let store = ConfigFragmentsStore::new(db.pool());
+        fn options(extension: &str) -> serde_json::Value {
+            serde_json::json!({ "extensions": { extension: { "options": { "room": "hall" } } } })
+        }
+        for (name, document) in [
+            ("extension-setup:broken", options("broken")),
+            ("extension-setup:elsewhere", options("elsewhere")),
+            ("extensions", options("broken")),
+        ] {
+            store
+                .upsert_fragment(
+                    org,
+                    &NewConfigFragment {
+                        scope: FragmentScope::Workspace,
+                        scope_key: "ws-1".to_string(),
+                        fragment_name: name.to_string(),
+                        document,
+                        enforced: vec![],
+                        updated_by: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let layers = assemble_db_injected_layers_with(
+            &db,
+            &DbLayerSelectors {
+                org_id: org,
+                team_key: None,
+                workspace_key: Some("ws-1"),
+                repo_key: None,
+            },
+            &|name: &str| match name {
+                "broken" => Err(ah_extensions::ExtensionError::Validation(
+                    "a manifest that does not load".to_string(),
+                )),
+                _ => Ok(None),
+            },
+        )
+        .await
+        .unwrap();
+        let mut injected: Vec<_> = layers
+            .iter()
+            .map(|layer| {
+                (
+                    layer.fragment.clone().unwrap_or_default(),
+                    layer.json.clone(),
+                )
+            })
+            .collect();
+        injected.sort_by(|a, b| a.0.cmp(&b.0));
+        log.record(&format!("injected: {injected:?}"));
+        assert_eq!(
+            injected,
+            [
+                (
+                    "extension-setup:elsewhere".to_string(),
+                    options("elsewhere")
+                ),
+                ("extensions".to_string(), options("broken")),
+            ],
+            "only the fragment whose manifest does not load is left out"
+        );
     }
 
     /// A value a setup wrote for an option that the Extension's installed
@@ -5089,7 +5192,7 @@ mod toml_tests {
                 workspace_key: Some("ws-1"),
                 repo_key: None,
             },
-            &|name: &str| (name == "toy").then(|| updated.clone()),
+            &|name: &str| Ok((name == "toy").then(|| updated.clone())),
         )
         .await
         .unwrap();

@@ -618,7 +618,7 @@ fn fetch(first: &ConfigResult, target: &RestTargetArgs, uid: &str) -> Fetched {
 /// The layers of `fragments` ([`injected_layers`]) and the names of the
 /// fragments they merge, which the layer's report lists.
 fn merged(fragments: Vec<Fragment>) -> (Vec<String>, Vec<InjectedLayer>) {
-    let injected = injected_layers(fragments, &ah_extensions::manage::installed_manifest);
+    let injected = injected_layers(fragments, &ah_extensions::manage::load_installed_manifest);
     let names = injected.iter().filter_map(|layer| layer.fragment.clone()).collect();
     (names, injected)
 }
@@ -631,9 +631,13 @@ fn merged(fragments: Vec<Fragment>) -> (Vec<String>, Vec<InjectedLayer>) {
 /// kept, the values of options the Extension's manifest, as `installed`
 /// reads it, now declares as `secret-ref` or `json` are left out, and
 /// reported ([`ah_extensions::setup::ignore_unwritable_setup_options`]).
+/// When that manifest is there but does not load, which values those are
+/// cannot be told, so the fragment is left out, and reported. A fragment
+/// whose Extension this client's store does not hold is kept: the
+/// Extension may be installed only where the session runs.
 fn injected_layers(
     fragments: Vec<Fragment>,
-    installed: &dyn Fn(&str) -> Option<ah_extensions::ExtensionManifest>,
+    installed: &ah_extensions::manage::InstalledManifestReader<'_>,
 ) -> Vec<InjectedLayer> {
     fragments
         .into_iter()
@@ -647,23 +651,39 @@ fn injected_layers(
             }
             refused.is_none()
         })
-        .map(|(name, mut document, enforced)| {
-            if let Some(manifest) =
-                ah_extensions::setup::setup_fragment_extension(&name).and_then(installed)
-            {
-                for key in ah_extensions::setup::ignore_unwritable_setup_options(
-                    &name,
-                    &mut document,
-                    &manifest,
-                ) {
-                    warn_once(&format!(
-                        "warning: the DB workspace layer's fragment {name} holds a value for \
-                         `{key}`, an option its Extension now declares as secret-ref or json; \
-                         the value is ignored"
-                    ));
+        .filter_map(|(name, mut document, enforced)| {
+            if let Some(extension) = ah_extensions::setup::setup_fragment_extension(&name) {
+                match installed(extension) {
+                    Ok(Some(manifest)) => {
+                        for key in ah_extensions::setup::ignore_unwritable_setup_options(
+                            &name,
+                            &mut document,
+                            &manifest,
+                        ) {
+                            warn_once(&format!(
+                                "warning: the DB workspace layer's fragment {name} holds a value \
+                                 for `{key}`, an option its Extension now declares as secret-ref \
+                                 or json; the value is ignored"
+                            ));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        warn_once(&format!(
+                            "warning: the DB workspace layer's fragment {name} belongs to an \
+                             Extension whose installed manifest does not load ({error}); the \
+                             fragment is left out"
+                        ));
+                        return None;
+                    }
                 }
             }
-            InjectedLayer::with_fragment_and_pins(Scope::DbWorkspace, document, name, enforced)
+            Some(InjectedLayer::with_fragment_and_pins(
+                Scope::DbWorkspace,
+                document,
+                name,
+                enforced,
+            ))
         })
         .collect()
 }
@@ -745,7 +765,7 @@ mod tests {
                 ),
                 ("workspace".to_string(), policy("proprietary"), Vec::new()),
             ],
-            &|_| None,
+            &|_| Ok(None),
         );
         let names: Vec<_> =
             layers.iter().map(|layer| layer.fragment.clone().unwrap_or_default()).collect();
@@ -774,7 +794,7 @@ mod tests {
                 ),
                 ("extensions".to_string(), options.clone(), Vec::new()),
             ],
-            &|name| (name == "toy").then(|| updated.clone()),
+            &|name| Ok((name == "toy").then(|| updated.clone())),
         );
         let json: Vec<_> = layers.iter().map(|layer| layer.json.clone()).collect();
         assert_eq!(
@@ -783,6 +803,59 @@ mod tests {
                 serde_json::json!({"extensions": {"toy": {"options": {"room": "kitchen"}}}}),
                 options
             ]
+        );
+    }
+
+    /// A setup's fragment whose Extension has an installed manifest that does
+    /// not load is not merged, since which of its values the manifest leaves
+    /// out cannot be told. One whose Extension is not in this client's store
+    /// is merged as it is, and so is the user's own fragment.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_setup_fragment_whose_manifest_does_not_load_is_not_merged() {
+        fn options(extension: &str) -> serde_json::Value {
+            serde_json::json!({"extensions": {extension: {"options": {"room": "hall"}}}})
+        }
+        let layers = injected_layers(
+            vec![
+                (
+                    "extension-setup:broken".to_string(),
+                    options("broken"),
+                    Vec::new(),
+                ),
+                (
+                    "extension-setup:elsewhere".to_string(),
+                    options("elsewhere"),
+                    Vec::new(),
+                ),
+                ("extensions".to_string(), options("broken"), Vec::new()),
+            ],
+            &|name| match name {
+                "broken" => Err(ah_extensions::ExtensionError::Validation(
+                    "a manifest that does not load".to_string(),
+                )),
+                _ => Ok(None),
+            },
+        );
+        let merged: Vec<_> = layers
+            .iter()
+            .map(|layer| {
+                (
+                    layer.fragment.clone().unwrap_or_default(),
+                    layer.json.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            merged,
+            [
+                (
+                    "extension-setup:elsewhere".to_string(),
+                    options("elsewhere")
+                ),
+                ("extensions".to_string(), options("broken")),
+            ],
+            "only the fragment whose manifest does not load is left out"
         );
     }
 

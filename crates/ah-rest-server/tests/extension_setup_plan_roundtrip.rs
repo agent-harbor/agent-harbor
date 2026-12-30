@@ -19,8 +19,9 @@
 //!   and the plan's operations apply in order with their before-values;
 //! - while the Extension's folder is missing from the store and its install
 //!   record is there, as during an update, an operation is refused (409), and
-//!   while its manifest does not load it fails (500); each time nothing is
-//!   written, and the plan still applies afterwards;
+//!   while its manifest does not load it fails (500), and a plan submitted
+//!   then is refused for that manifest (500); each time nothing is written,
+//!   and the plan still applies afterwards;
 //! - the user changes one target; removing the Extension restores every
 //!   before-value the user did not change since and lists the changed one;
 //! - a plan still pending when the Extension is removed, approved afterwards,
@@ -435,8 +436,25 @@ async fn extension_setup_plan_roundtrip() {
         client.post(&apply).json(&json!({"operation": ops[0]})),
     )
     .await;
+    // A plan submitted meanwhile is refused for the manifest, which is there
+    // and does not load, not for a `[setup]` it would not declare.
+    let (submit_status, submit_body) = call(
+        &client,
+        client.post(&plans).json(&json!({"operations": [
+            {"kind": "state_file", "path": "ok", "contents": ""}
+        ]})),
+    )
+    .await;
     std::fs::write(&manifest_file, &manifest_text).unwrap();
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(
+        (submit_status, submit_body["error"].clone()),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!("the installed manifest of Extension setup-fixture does not load")
+        ),
+        "a plan submitted while the manifest does not load"
+    );
     assert_eq!(
         org_layer(&state).await.pointer("/extensions/setup-fixture/options/room"),
         None
