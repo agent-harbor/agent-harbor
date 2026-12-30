@@ -13,6 +13,7 @@
 pub mod account_standing;
 pub mod active_proxy;
 pub mod agent;
+pub mod agent_browser_profile_dirs;
 pub mod agent_config_delivery;
 pub mod agent_config_names;
 pub mod agent_harbor_state;

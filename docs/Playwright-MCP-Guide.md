@@ -29,6 +29,12 @@ PLAYWRIGHT_USER_DATA_DIR=~/.local/share/agent-browser-profiles/chatgpt-main/brow
   claude-with-playwright -p "Navigate to chatgpt.com and check login status"
 ```
 
+Inside an agent session (`AH_AGENT_SANDBOX=1`) without
+`PLAYWRIGHT_USER_DATA_DIR`, `scripts/playwright-mcp-server.sh` uses a
+throw-away profile and says so in one line on stderr. A session drives a
+signed-in profile through `ah browser`, which the daemon serves
+([Browser-Command.md](../specs/Browser-Automation/Browser-Command.md)).
+
 ---
 
 ## Manual Configuration
