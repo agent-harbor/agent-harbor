@@ -2413,6 +2413,11 @@ never touches what the user or another subsystem set:
   profiles is left out of the database layers the hub resolves a configuration from and of a
   client's DB workspace layer, and the first such key is reported.
   _Approved 2026-12-28 by the Principles Council (design choice, reversible)._
+  An operation that would leave such a key in the setup's fragment fails when it is applied,
+  and the failure names the key. _Approved 2026-12-28 by the Principles Council (design choice, reversible)._
+  A value in a setup's fragment for an option that the Extension's installed manifest now
+  declares as `secret-ref` or `json` is left out of those layers, and its key is reported.
+  _Approved 2026-12-28 by the Principles Council (design choice, reversible)._
 - **Before- and after-values.** For a fragment key, the before-value recorded is the key's value
   in that scope's assembled layer before the write. Reverting removes the key from the setup's
   fragment, so whatever the lower layers set shows again. The compare-and-swap compares the

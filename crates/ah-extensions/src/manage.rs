@@ -371,6 +371,14 @@ pub fn store_dir_for(name: &str) -> Option<PathBuf> {
     DirExtensionStore::new(extensions_store_roots()).extra_dir(name)
 }
 
+/// The manifest of the Extension `name` as the local store holds it, if it is
+/// there and loads.
+pub fn installed_manifest(name: &str) -> Option<crate::ExtensionManifest> {
+    store_dir_for(name)
+        .and_then(|dir| load_extension(dir).ok())
+        .map(|loaded| loaded.manifest)
+}
+
 /// Load and summarize an installed Extension's manifest.
 pub fn extension_info(name: &str) -> Result<ExtensionInfoData> {
     let dir = store_dir_for(name).ok_or_else(|| {

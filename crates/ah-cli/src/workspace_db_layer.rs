@@ -618,7 +618,7 @@ fn fetch(first: &ConfigResult, target: &RestTargetArgs, uid: &str) -> Fetched {
 /// The layers of `fragments` ([`injected_layers`]) and the names of the
 /// fragments they merge, which the layer's report lists.
 fn merged(fragments: Vec<Fragment>) -> (Vec<String>, Vec<InjectedLayer>) {
-    let injected = injected_layers(fragments);
+    let injected = injected_layers(fragments, &ah_extensions::manage::installed_manifest);
     let names = injected.iter().filter_map(|layer| layer.fragment.clone()).collect();
     (names, injected)
 }
@@ -627,8 +627,14 @@ fn merged(fragments: Vec<Fragment>) -> (Vec<String>, Vec<InjectedLayer>) {
 ///
 /// A setup's own fragment (`extension-setup:<extension>`) that holds a key a
 /// setup may not write is left out, and reported
-/// ([`ah_extensions::setup::refused_setup_fragment_key`]).
-fn injected_layers(fragments: Vec<Fragment>) -> Vec<InjectedLayer> {
+/// ([`ah_extensions::setup::refused_setup_fragment_key`]). From one that is
+/// kept, the values of options the Extension's manifest, as `installed`
+/// reads it, now declares as `secret-ref` or `json` are left out, and
+/// reported ([`ah_extensions::setup::ignore_unwritable_setup_options`]).
+fn injected_layers(
+    fragments: Vec<Fragment>,
+    installed: &dyn Fn(&str) -> Option<ah_extensions::ExtensionManifest>,
+) -> Vec<InjectedLayer> {
     fragments
         .into_iter()
         .filter(|(name, document, _)| {
@@ -641,7 +647,22 @@ fn injected_layers(fragments: Vec<Fragment>) -> Vec<InjectedLayer> {
             }
             refused.is_none()
         })
-        .map(|(name, document, enforced)| {
+        .map(|(name, mut document, enforced)| {
+            if let Some(manifest) =
+                ah_extensions::setup::setup_fragment_extension(&name).and_then(installed)
+            {
+                for key in ah_extensions::setup::ignore_unwritable_setup_options(
+                    &name,
+                    &mut document,
+                    &manifest,
+                ) {
+                    warn_once(&format!(
+                        "warning: the DB workspace layer's fragment {name} holds a value for \
+                         `{key}`, an option its Extension now declares as secret-ref or json; \
+                         the value is ignored"
+                    ));
+                }
+            }
             InjectedLayer::with_fragment_and_pins(Scope::DbWorkspace, document, name, enforced)
         })
         .collect()
@@ -710,22 +731,59 @@ mod tests {
     fn a_setup_fragment_holding_a_refused_key_is_not_merged() {
         let policy =
             |class: &str| serde_json::json!({"repo": {"llm-policy": {"classification": class}}});
-        let layers = injected_layers(vec![
-            (
-                "extension-setup:toy".to_string(),
-                policy("open-source"),
-                Vec::new(),
-            ),
-            (
-                "extension-setup:kept".to_string(),
-                serde_json::json!({"extensions": {"kept": {"options": {"room": "kitchen"}}}}),
-                Vec::new(),
-            ),
-            ("workspace".to_string(), policy("proprietary"), Vec::new()),
-        ]);
+        let layers = injected_layers(
+            vec![
+                (
+                    "extension-setup:toy".to_string(),
+                    policy("open-source"),
+                    Vec::new(),
+                ),
+                (
+                    "extension-setup:kept".to_string(),
+                    serde_json::json!({"extensions": {"kept": {"options": {"room": "kitchen"}}}}),
+                    Vec::new(),
+                ),
+                ("workspace".to_string(), policy("proprietary"), Vec::new()),
+            ],
+            &|_| None,
+        );
         let names: Vec<_> =
             layers.iter().map(|layer| layer.fragment.clone().unwrap_or_default()).collect();
         assert_eq!(names, ["extension-setup:kept", "workspace"]);
+    }
+
+    /// A value a setup wrote for an option that the installed manifest now
+    /// declares as `json` is left out of the setup's layer; its string option
+    /// stays, and the user's own fragment keeps the same value.
+    #[test]
+    fn a_setup_value_for_an_option_now_json_is_not_merged() {
+        let options = serde_json::json!({"extensions": {"toy": {"options": {
+            "room": "kitchen", "folders": "[\"/\"]"}}}});
+        let updated: ah_extensions::ExtensionManifest = toml::from_str(
+            "name = \"toy\"\nversion = \"2.0.0\"\ndescription = \"toy\"\n\n\
+             [[options]]\nkey = \"room\"\ntype = \"string\"\n\n\
+             [[options]]\nkey = \"folders\"\ntype = \"json\"\n",
+        )
+        .expect("the toy manifest parses");
+        let layers = injected_layers(
+            vec![
+                (
+                    "extension-setup:toy".to_string(),
+                    options.clone(),
+                    Vec::new(),
+                ),
+                ("extensions".to_string(), options.clone(), Vec::new()),
+            ],
+            &|name| (name == "toy").then(|| updated.clone()),
+        );
+        let json: Vec<_> = layers.iter().map(|layer| layer.json.clone()).collect();
+        assert_eq!(
+            json,
+            [
+                serde_json::json!({"extensions": {"toy": {"options": {"room": "kitchen"}}}}),
+                options
+            ]
+        );
     }
 
     /// The layer's report lists the fragments it merges, not one left out.

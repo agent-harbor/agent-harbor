@@ -25,7 +25,8 @@
 use std::path::{Path, PathBuf};
 
 use ah_extensions::setup::{
-    SetupOperation, SetupScope, profile_name, setup_fragment_name, validate_plan,
+    SetupOperation, SetupScope, profile_name, refused_setup_fragment_key, setup_fragment_name,
+    validate_plan,
 };
 use ah_local_db::{
     ConfigFragmentsStore, Database, ExtensionSetupStore, FragmentScope, NewConfigFragment,
@@ -206,6 +207,40 @@ impl SetupTargets<'_> {
         }
     }
 
+    /// Whether a fragment other than the setup's own, at the target's scope,
+    /// holds the target's key (never, for a file).
+    async fn held_elsewhere(&self, target: &Target) -> Result<bool, SetupError> {
+        let Target::Fragment {
+            scope,
+            scope_key,
+            path,
+        } = target
+        else {
+            return Ok(false);
+        };
+        let own = fragment_name(self.extension);
+        Ok(
+            self.fragments().list_fragments(self.org, *scope, scope_key).await?.iter().any(
+                |fragment| {
+                    fragment.fragment_name != own && get_path(&fragment.document, path).is_some()
+                },
+            ),
+        )
+    }
+
+    /// The setup's own fragment at `scope`, an empty table when there is none.
+    async fn own_document(
+        &self,
+        scope: FragmentScope,
+        scope_key: &str,
+    ) -> Result<Value, SetupError> {
+        Ok(self
+            .fragments()
+            .get_fragment(self.org, scope, scope_key, &fragment_name(self.extension))
+            .await?
+            .map_or_else(|| Value::Object(Default::default()), |f| f.document))
+    }
+
     /// Write `value` at the target in the setup's own place, or remove it.
     async fn write_own(
         &self,
@@ -221,10 +256,7 @@ impl SetupTargets<'_> {
             } => {
                 let store = self.fragments();
                 let name = fragment_name(self.extension);
-                let mut document = store
-                    .get_fragment(self.org, *scope, scope_key, &name)
-                    .await?
-                    .map_or_else(|| Value::Object(Default::default()), |f| f.document);
+                let mut document = self.own_document(*scope, scope_key).await?;
                 set_path(&mut document, path, value);
                 store
                     .upsert_fragment(
@@ -401,18 +433,38 @@ pub async fn apply_next(
     // is a file, a permission, a full disk), so the failure rule applies.
     let attempt = async {
         let before = targets.effective(&target).await?;
-        // Fragments in a layer own disjoint keys: a key the scope's layer holds
-        // and the setup's own fragment does not is another fragment's (the
-        // user's options, for one), and the operation fails rather than write
-        // beside it.
-        if matches!(target, Target::Fragment { .. })
-            && before.is_some()
-            && targets.own(&target).await?.is_none()
-        {
+        // Fragments in a layer own disjoint keys: a key another fragment at
+        // this scope holds (the user's options, for one) is that fragment's,
+        // also when the setup's own fragment still holds it from an earlier
+        // run, and the operation fails rather than write beside it.
+        if targets.held_elsewhere(&target).await? {
             return Err(SetupError::Write {
                 target: label.clone(),
                 message: "another fragment at this scope holds this key".into(),
             });
+        }
+        // A setup's fragment that holds a key a setup may not write is left
+        // out of every layer: the operation fails and names that key, rather
+        // than answer "applied" for a value nothing reads.
+        if let Target::Fragment {
+            scope,
+            scope_key,
+            path,
+        } = &target
+        {
+            let mut document = targets.own_document(*scope, scope_key).await?;
+            set_path(&mut document, path, Some(after.clone()));
+            if let Some(refused) =
+                refused_setup_fragment_key(&fragment_name(targets.extension), &document)
+            {
+                return Err(SetupError::Write {
+                    target: label.clone(),
+                    message: format!(
+                        "the setup's fragment at this scope holds `{refused}`, which a setup may \
+                         not write, so the fragment is left out of the configuration"
+                    ),
+                });
+            }
         }
         targets.write_own(&target, Some(after.clone()), &label).await?;
         Ok::<_, SetupError>(before)
@@ -769,6 +821,177 @@ mod tests {
         assert!(
             matches!(outcome, Ok(ApplyOutcome::Applied { done: true, .. })),
             "{outcome:?}"
+        );
+    }
+
+    /// An operation fails and names the key when the setup's fragment at its
+    /// scope holds a key a setup may not write (written before that rule):
+    /// the configuration leaves that fragment out, so the write would answer
+    /// "applied" for a value nothing reads. The fragment is left as it was;
+    /// the same operation applies where the setup's fragment holds none.
+    #[tokio::test]
+    async fn an_operation_into_a_fragment_the_configuration_leaves_out_fails() {
+        let db = Database::open_in_memory().await.expect("open in-memory db");
+        let dir = tempfile::tempdir().unwrap();
+        let targets = SetupTargets {
+            db: &db,
+            org: "org-1",
+            extension: "toy",
+            state_root: dir.path(),
+        };
+        let manifest = toy_declaring("room");
+        let stale = json!({"toy": {"room": "attic"}});
+        targets
+            .fragments()
+            .upsert_fragment(
+                "org-1",
+                &NewConfigFragment {
+                    scope: FragmentScope::Workspace,
+                    scope_key: "ws-1".into(),
+                    fragment_name: "extension-setup:toy".into(),
+                    document: stale.clone(),
+                    enforced: Vec::new(),
+                    updated_by: None,
+                },
+            )
+            .await
+            .unwrap();
+        let store = ExtensionSetupStore::for_database(&db);
+        let room_in = |scope_key: &str| SetupOperation::ConfigKey {
+            scope: SetupScope::Workspace,
+            scope_key: scope_key.into(),
+            key: "extensions.toy.options.room".into(),
+            value: json!("kitchen"),
+        };
+
+        let left_out = room_in("ws-1");
+        let plan = approved_plan(&store, "setup-left-out", left_out.clone()).await;
+        let outcome = apply_next(&targets, &manifest, &plan, &left_out).await.unwrap();
+        assert!(
+            matches!(&outcome, Ok(ApplyOutcome::Failed { error, revert })
+                if error == "writing config workspace ws-1: extensions.toy.options.room: the \
+                    setup's fragment at this scope holds `toy`, which a setup may not write, so \
+                    the fragment is left out of the configuration"
+                    && revert.left.is_empty()),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            store.plan("org-1", "setup-left-out").await.unwrap().expect("stored").state,
+            SetupPlanState::Failed
+        );
+        assert_eq!(
+            targets
+                .fragments()
+                .get_fragment(
+                    "org-1",
+                    FragmentScope::Workspace,
+                    "ws-1",
+                    "extension-setup:toy"
+                )
+                .await
+                .unwrap()
+                .map(|fragment| fragment.document),
+            Some(stale),
+            "nothing is written into the fragment"
+        );
+
+        // Control: the same operation where the setup's fragment is clean.
+        let clean = room_in("ws-2");
+        let plan = approved_plan(&store, "setup-clean", clean.clone()).await;
+        let outcome = apply_next(&targets, &manifest, &plan, &clean).await.unwrap();
+        assert!(
+            matches!(outcome, Ok(ApplyOutcome::Applied { done: true, .. })),
+            "{outcome:?}"
+        );
+    }
+
+    /// A re-run writes over the setup's own earlier value; once the user has
+    /// set the option in their own fragment at the scope, a re-run fails
+    /// although the setup's fragment still holds the key. The user's value
+    /// stands, and the setup's earlier value is left as it was.
+    #[tokio::test]
+    async fn a_rerun_over_an_option_the_user_set_since_fails() {
+        let db = Database::open_in_memory().await.expect("open in-memory db");
+        let dir = tempfile::tempdir().unwrap();
+        let targets = SetupTargets {
+            db: &db,
+            org: "org-1",
+            extension: "toy",
+            state_root: dir.path(),
+        };
+        let manifest = toy_declaring("room");
+        let store = ExtensionSetupStore::for_database(&db);
+        let room = |value: &str| SetupOperation::ConfigKey {
+            scope: SetupScope::Workspace,
+            scope_key: "ws-1".into(),
+            key: "extensions.toy.options.room".into(),
+            value: json!(value),
+        };
+        /// The option `room` in workspace `ws-1`'s layer, as the user sees it.
+        async fn layer_room(targets: &SetupTargets<'_>) -> Option<Value> {
+            let (layer, _) = targets
+                .fragments()
+                .assemble_layer_document("org-1", FragmentScope::Workspace, "ws-1")
+                .await
+                .unwrap();
+            get_path(&layer, &p(&["extensions", "toy", "options", "room"])).cloned()
+        }
+
+        for (id, value) in [("setup-first", "kitchen"), ("setup-again", "study")] {
+            let op = room(value);
+            let plan = approved_plan(&store, id, op.clone()).await;
+            let outcome = apply_next(&targets, &manifest, &plan, &op).await.unwrap();
+            assert!(
+                matches!(outcome, Ok(ApplyOutcome::Applied { done: true, .. })),
+                "{id}: {outcome:?}"
+            );
+        }
+        assert_eq!(
+            layer_room(&targets).await,
+            Some(json!("study")),
+            "the re-run's value"
+        );
+
+        let users = json!({"extensions": {"toy": {"options": {"room": "attic"}}}});
+        targets
+            .fragments()
+            .upsert_fragment(
+                "org-1",
+                &NewConfigFragment {
+                    scope: FragmentScope::Workspace,
+                    scope_key: "ws-1".into(),
+                    fragment_name: "extensions".into(),
+                    document: users,
+                    enforced: Vec::new(),
+                    updated_by: None,
+                },
+            )
+            .await
+            .unwrap();
+        let op = room("hall");
+        let plan = approved_plan(&store, "setup-over-the-user", op.clone()).await;
+        let outcome = apply_next(&targets, &manifest, &plan, &op).await.unwrap();
+        assert!(
+            matches!(&outcome, Ok(ApplyOutcome::Failed { error, revert })
+                if error == "writing config workspace ws-1: extensions.toy.options.room: \
+                    another fragment at this scope holds this key"
+                    && revert.left.is_empty()),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            store.plan("org-1", "setup-over-the-user").await.unwrap().expect("stored").state,
+            SetupPlanState::Failed
+        );
+        let (target, _) = target_of("toy", &op, dir.path());
+        assert_eq!(
+            targets.own(&target).await.unwrap(),
+            Some(json!("study")),
+            "the setup's earlier value is left as it was"
+        );
+        assert_eq!(
+            layer_room(&targets).await,
+            Some(json!("attic")),
+            "the user's value stands"
         );
     }
 

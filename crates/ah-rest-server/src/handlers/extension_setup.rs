@@ -84,10 +84,7 @@ fn state_root() -> Option<PathBuf> {
 
 /// The manifest of `extension` as installed, if it declares `[setup]`.
 fn setup_manifest(extension: &str) -> Option<ah_extensions::ExtensionManifest> {
-    ah_extensions::manage::store_dir_for(extension)
-        .and_then(|dir| ah_extensions::load_extension(dir).ok())
-        .map(|loaded| loaded.manifest)
-        .filter(|manifest| manifest.setup.is_some())
+    ah_extensions::manage::installed_manifest(extension).filter(|manifest| manifest.setup.is_some())
 }
 
 /// The refusal of a setup request for an Extension that declares no `[setup]`.

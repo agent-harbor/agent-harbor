@@ -16,7 +16,9 @@
 //!   change, and names the first operation it may not make. The configuration
 //!   keys a setup writes are the options its Extension's manifest declares.
 //! - [`refused_setup_fragment_key`] applies the same rule to a setup's
-//!   configuration fragment as it is merged into a layer.
+//!   configuration fragment as it is merged into a layer, and
+//!   [`ignore_unwritable_setup_options`] takes out of it the values of options
+//!   the installed manifest now declares as `secret-ref` or `json`.
 //! - [`plan_hash`] is the hash the plan's approval request is bound to.
 //!
 //! This module is pure: it neither reads nor writes configuration. The hub
@@ -149,6 +151,12 @@ pub fn setup_fragment_name(extension: &str) -> String {
     format!("{SETUP_FRAGMENT_PREFIX}{extension}")
 }
 
+/// The Extension whose setup owns the fragment `name`, if `name` is a setup's
+/// own fragment ([`SETUP_FRAGMENT_PREFIX`]).
+pub fn setup_fragment_extension(name: &str) -> Option<&str> {
+    name.strip_prefix(SETUP_FRAGMENT_PREFIX)
+}
+
 /// The section of the Extensions' configuration (`extensions.<name>.*`,
 /// `specs/Extensions.md` § "Reserved names").
 const EXTENSIONS: &str = "extensions";
@@ -231,7 +239,7 @@ fn writable_option(
 /// operation writes). Any other key is named, and a layer leaves out a
 /// fragment this names.
 pub fn refused_setup_fragment_key(name: &str, document: &serde_json::Value) -> Option<String> {
-    let extension = name.strip_prefix(SETUP_FRAGMENT_PREFIX)?;
+    let extension = setup_fragment_extension(name)?;
     let serde_json::Value::Object(document) = document else {
         return None;
     };
@@ -248,6 +256,56 @@ pub fn refused_setup_fragment_key(name: &str, document: &serde_json::Value) -> O
         }
         _ => Some(key.clone()),
     })
+}
+
+/// Take out of the configuration fragment `name`, if it is a setup's own, the
+/// value of every option that `manifest` (the Extension's manifest installed
+/// now) declares as `secret-ref` or `json`, and return their dotted keys.
+///
+/// A plan writes neither type ([`validate_plan`]), so such a value was written
+/// while the option had another type, and an update of the Extension changed
+/// it. The text a setup chose then is not a credential reference or a trusted
+/// `json` value now: it is ignored, and the caller warns with the keys
+/// returned (`specs/Extensions.md` § "Where the operations write"). Every
+/// other value is kept.
+pub fn ignore_unwritable_setup_options(
+    name: &str,
+    document: &mut serde_json::Value,
+    manifest: &ExtensionManifest,
+) -> Vec<String> {
+    let Some(extension) = setup_fragment_extension(name) else {
+        return Vec::new();
+    };
+    let Some(options) = document
+        .get_mut(EXTENSIONS)
+        .and_then(|extensions| extensions.get_mut(extension))
+        .and_then(|own| own.get_mut(OPTIONS))
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return Vec::new();
+    };
+    // Sorted, so the keys reported do not depend on the table's key order.
+    let mut unwritable: Vec<String> = options
+        .keys()
+        .filter(|key| {
+            manifest.option(key).is_some_and(|declared| {
+                matches!(
+                    declared.option_type,
+                    OptionType::SecretRef | OptionType::Json
+                )
+            })
+        })
+        .cloned()
+        .collect();
+    unwritable.sort();
+    let table = options_table(extension).join(".");
+    unwritable
+        .into_iter()
+        .map(|key| {
+            options.remove(&key);
+            format!("{table}.{key}")
+        })
+        .collect()
 }
 
 /// The first key of `table` that `allowed` refuses, as `<prefix>.<key>`; the
@@ -572,6 +630,92 @@ mod tests {
         );
     }
 
+    /// Sections of the configuration a setup does not write. The allow-list
+    /// refuses them as it refuses every key outside the options table; these
+    /// cases keep it so for each one by name.
+    const SECTIONS: [&str; 19] = [
+        "secret-shielding",
+        "llm-proxy",
+        "llm-provider",
+        "inbound-email",
+        "sandbox-profiles",
+        "auto-answer",
+        "command-execution-shell",
+        "prompts",
+        "remote-server",
+        "servers",
+        "service-base-url",
+        "step-up",
+        "branch",
+        "manager",
+        "ah-lib",
+        "spend",
+        "sudo",
+        "voice",
+        "org",
+    ];
+
+    /// `section` spelled with `-`, with `_` and in upper case, each bare and
+    /// with a key inside (`.x`).
+    fn spellings(section: &str) -> std::collections::BTreeSet<String> {
+        [
+            section.to_string(),
+            section.replace('-', "_"),
+            section.to_uppercase(),
+        ]
+        .into_iter()
+        .flat_map(|spelling| [format!("{spelling}.x"), spelling])
+        .collect()
+    }
+
+    #[test]
+    fn other_sections_are_refused_in_every_spelling_at_every_scope() {
+        let keys: std::collections::BTreeSet<String> =
+            SECTIONS.iter().flat_map(|section| spellings(section)).collect();
+        // 11 sections with a `-` have three spellings, the other 8 two; each
+        // bare and with `.x`.
+        assert_eq!(keys.len(), 11 * 3 * 2 + 8 * 2 * 2, "{keys:?}");
+        let cases: Vec<(&str, serde_json::Value)> =
+            keys.iter().map(|key| (key.as_str(), json!("on"))).collect();
+        assert_refused_everywhere(OUTSIDE, &cases);
+    }
+
+    /// An Extension named like a section writes only
+    /// `extensions.<name>.options.<option>`: the section's keys, and an
+    /// options table under the section, are refused.
+    #[test]
+    fn an_extension_named_like_a_section_writes_only_its_options() {
+        let plan = |key: &str| {
+            ops(json!([{"kind": "config_key", "scope": "org", "key": key, "value": "kitchen"}]))
+        };
+        for name in SECTIONS {
+            for key in [
+                format!("{name}.enabled"),
+                format!("{name}.room"),
+                format!("{name}.options.room"),
+            ] {
+                assert_eq!(
+                    validate_plan(name, &toy(), &plan(&key)).map_err(|refusal| refusal.reason),
+                    Err(format!(
+                        "a setup may not write `{key}`: a setup writes only an option its \
+                         manifest declares, `extensions.{name}.options.<option>`"
+                    )),
+                    "the Extension {name}"
+                );
+            }
+            // Control: its own declared option.
+            assert_eq!(
+                validate_plan(
+                    name,
+                    &toy(),
+                    &plan(&format!("extensions.{name}.options.room"))
+                ),
+                Ok(()),
+                "the Extension {name}"
+            );
+        }
+    }
+
     #[test]
     fn keys_beside_and_around_the_options_are_refused_at_every_scope() {
         assert_refused_everywhere(
@@ -713,6 +857,45 @@ mod tests {
             refused_setup_fragment_key("workspace", &json!({"repo": {"llm-policy": {}}})),
             None
         );
+    }
+
+    /// An option whose value a setup wrote while it had another type, and
+    /// that the installed manifest now declares as `secret-ref` or `json`, is
+    /// taken out of the setup's fragment and named; its other options stay,
+    /// and another fragment is not touched.
+    #[test]
+    fn options_the_manifest_now_declares_secret_ref_or_json_are_ignored() {
+        let written = json!({
+            "extensions": {"toy": {"options": {
+                "room": "kitchen",
+                "token": "vault-entry-the-setup-chose",
+                "folders": "[\"/\"]",
+            }}},
+            "execution-profiles": {"ext:toy/lesson": {"agent": "claude"}},
+        });
+        let mut document = written.clone();
+        let ignored =
+            ignore_unwritable_setup_options(&setup_fragment_name("toy"), &mut document, &toy());
+        assert_eq!(
+            ignored,
+            [
+                "extensions.toy.options.folders",
+                "extensions.toy.options.token"
+            ],
+            "{document}"
+        );
+        assert_eq!(
+            document,
+            json!({
+                "extensions": {"toy": {"options": {"room": "kitchen"}}},
+                "execution-profiles": {"ext:toy/lesson": {"agent": "claude"}},
+            }),
+            "the string option and the profile stay"
+        );
+        // Control: the user's own fragment keeps every value it holds.
+        let mut users = written.clone();
+        assert!(ignore_unwritable_setup_options("extensions", &mut users, &toy()).is_empty());
+        assert_eq!(users, written);
     }
 
     #[test]
