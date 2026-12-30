@@ -409,8 +409,8 @@ open(out + ".status", "w").write(str(run.returncode))
 /// with the stand-in Codex, and return what the installed hook printed.
 ///
 /// `AH_HOME` holds the daemon database and is **not** writable in the sandbox;
-/// only its `agents/` directory is (`--mount-rw`), because the launcher must
-/// write the agent's home there. That is the configuration in which the launch
+/// only the agent's home in it, `agents/codex/`, is (`--mount-rw`), because the
+/// launcher must write there. That is the configuration in which the launch
 /// works and the ledger stays out of the workload's reach — exactly where the
 /// hook's own drain write is denied. `declared_session` is given to `ah
 /// sandbox` as `--session-id`: the workload is declared to run as that
@@ -441,8 +441,8 @@ fn run_agent_in_static_sandbox(
     assert!(git.status.success(), "git init failed: {git:?}");
     let codex = fake_codex(&bin);
     let ah_home = ledger.database.parent().expect("AH_HOME").to_path_buf();
-    let agents = ah_home.join("agents");
-    std::fs::create_dir_all(&agents).expect("create the agents directory");
+    let agent_home = ah_home.join("agents").join("codex");
+    std::fs::create_dir_all(&agent_home).expect("create the agent's home");
     let path = std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
     )))
@@ -459,7 +459,7 @@ fn run_agent_in_static_sandbox(
             "disable",
             "--mount-rw",
         ])
-        .arg(&agents)
+        .arg(&agent_home)
         .args(declared_session.map(|session| format!("--session-id={session}")))
         .args([
             "--",

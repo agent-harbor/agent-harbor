@@ -122,6 +122,14 @@ view of the same history going forward.
 
 ### Changed
 
+- **A sandbox is not started while the registry's place is unclear.**
+  `ah sandbox` and `ah agent start` refuse to start a sandbox, and the
+  daemon refuses to read the credential registry, when
+  `credentials.storage-path` is a relative path, when a user or managed
+  configuration file cannot be read, or when an invalid one mentions
+  `storage-path`. Write `storage-path`
+  as an absolute path, or remove it to use the default place. See
+  [Credentials Management](specs/Credentials-Management.md).
 - **A voice endpoint recognises its hub by the hub link it is given.** The
   link says how the hub's certificate is checked (`#fp=` or `#public`), and
   an endpoint reaches its hub only that way; the pairing start is signed. An

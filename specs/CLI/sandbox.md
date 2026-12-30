@@ -216,6 +216,11 @@ OVERRIDES (every launching command; applied over the profile under its
   passes an already-resolved spec, the child reads and re-validates it and does
   not resolve again, and it conflicts with every flag above
   ([Sandbox-Spec § Crossing process boundaries](../Sandboxing/Sandbox-Spec.md#crossing-process-boundaries)).
+- `--configured-paths` is hidden and internal: a program that fills
+  `--mount-rw` and `--overlay` from a configuration or a task says so with it.
+  `ah sandbox` then does not take them for paths its user named, which decides
+  whether one agent's home may be opened
+  ([Local-Sandboxing-on-Linux § 5.2](../Sandboxing/Local-Sandboxing-on-Linux.md)).
 - Each command resolves against the configuration layers of the launch's
   repository: the global `--repo` (`ah sandbox`, `ah task create`, `ah ssh`) or
   `--cwd` (`ah agent start`, the direct launchers) when given, else the current

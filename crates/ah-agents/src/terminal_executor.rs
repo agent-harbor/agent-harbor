@@ -714,6 +714,10 @@ impl TerminalCommandExecutor {
             sandbox_args.push("yes".to_string());
         }
 
+        // The paths below are the configuration's, not a user's command line
+        // (`ah_cli::sandbox_selection::SandboxOverrideArgs::configured_paths`).
+        sandbox_args.push("--configured-paths".to_string());
+
         // Add RW paths if configured
         for rw_path in &sandbox_config.rw_paths {
             sandbox_args.push("--mount-rw".to_string());
@@ -3032,6 +3036,13 @@ mod tests {
         let executor = TerminalCommandExecutor::new(config);
 
         let (_cmd, args) = executor.build_sandboxed_command("ls", &[], None);
+
+        // `ah sandbox` must not take them for paths its user named.
+        assert!(
+            args.contains(&"--configured-paths".to_string()),
+            "Args should say that the paths are configured: {:?}",
+            args
+        );
 
         // Should have --mount-rw flags for each path
         let mount_rw_count = args.iter().filter(|a| *a == "--mount-rw").count();

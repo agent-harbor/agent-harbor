@@ -1486,6 +1486,16 @@ fn zfs_owned_agent_argv(
     Ok(owned_argv)
 }
 
+/// Whether the launched agent runs in a sandbox: by the spec the launching
+/// command resolved, else by the profile it names, where only `disabled` means
+/// none (`crate::agent_executor::sandbox_profile_selection_args`).
+fn runs_in_a_sandbox(params: &TaskLaunchParams) -> bool {
+    match params.sandbox_spec() {
+        Some(spec) => spec.backend.kind() != ah_domain_types::sandbox::SandboxKind::Disabled,
+        None => params.sandbox_profile() != Some(crate::agent_executor::DISABLED_SANDBOX_PROFILE),
+    }
+}
+
 /// The multiplexer's `ah branch create` (WA3b G1-3,
 /// [`crate::branch_ops::BranchCreate`]): its real choices are the working
 /// copy, the source, the provider (`disable` and an empty value mean
@@ -1863,6 +1873,7 @@ impl GenericLocalTaskManager {
 
         let output = std::process::Command::new(&ah_path)
             .args(create.args())
+            .args(crate::branch_ops::sandbox_arg(runs_in_a_sandbox(params)))
             .envs(create.env())
             // The branch-create parent is this long-lived daemon, not the
             // eventual agent. Registration starts an exact PID-bound worker.
@@ -5036,6 +5047,7 @@ mod tests {
 set -eu
 case "$1 $2" in
   "branch create")
+    printf '%s\n' "$@" > "$AH_FAKE_AH_CAPTURE.create"
     cwd=""
     while [ $# -gt 0 ]; do
       case "$1" in --cwd) cwd="$2"; shift ;; esac
@@ -5265,6 +5277,37 @@ esac
         })
         .await
         .expect("the session reaches a terminal state")
+    }
+
+    /// The command that creates a task session's workspace is told whether the
+    /// session runs in a sandbox: it does by default, and does not under the
+    /// profile `disabled`.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn branch_create_is_told_whether_the_task_runs_in_a_sandbox() {
+        let fixture =
+            GitWorktreeSessionFixture::new("branch_create_is_told_whether_the_task_is_sandboxed");
+        let told = |params: &crate::task_manager::TaskLaunchParams| {
+            super::GenericLocalTaskManager::prepare_workspace_inner(params, &fixture.repo)
+                .expect("prepare a Git worktree");
+            let args = fixture.dir_path().join("cleanup-argv.log.create");
+            let args = std::fs::read_to_string(args).expect("the command's arguments");
+            args.lines().any(|arg| arg == crate::branch_ops::FOR_SANDBOX_OPTION)
+        };
+        let params = fixture.launch_params("sandboxed-task");
+        assert!(
+            told(&params),
+            "a task in the default sandbox must be named as one"
+        );
+        let mut params = serde_json::to_value(fixture.launch_params("unsandboxed-task"))
+            .expect("the launch as JSON");
+        params["sandbox_profile"] = crate::agent_executor::DISABLED_SANDBOX_PROFILE.into();
+        let params = serde_json::from_value(params).expect("the launch from JSON");
+        assert!(
+            !told(&params),
+            "a task without a sandbox must not be named as a sandboxed one"
+        );
     }
 
     /// Git-Based-Snapshots.md § Cleanup: a worktree the task manager prepared

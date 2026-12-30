@@ -135,7 +135,7 @@ const CLAUDE_CREDENTIAL_PREFLIGHT_ERROR: &str = "The selected Claude credential 
 mod state_root;
 pub(crate) use state_root::ah_managed_state_root;
 #[cfg(target_os = "linux")]
-pub(crate) use state_root::{check_managed_home, own_session_dir_bindable};
+pub(crate) use state_root::{bind_extension_dirs, check_managed_home, own_session_dir_bindable};
 
 /// The executor that runs `agent` on this host, or `None` for the cloud agents,
 /// which are launched through ACP adapters rather than by `ah agent start`.
@@ -10085,6 +10085,8 @@ impl AgentStartArgs {
         };
 
         #[cfg(target_os = "linux")]
+        self.check_launch_places(attached_branch.as_ref())?;
+        #[cfg(target_os = "linux")]
         let delegated_cgroup_root = if self.sandboxed_locally() {
             Some(self.acquire_delegated_cgroup_root().await?)
         } else {
@@ -11305,6 +11307,14 @@ impl AgentStartArgs {
         } else {
             Vec::new()
         };
+        // The homes managed for agents and the credential registry, for the
+        // local sandbox to hide. Found before the scrub too: `AH_HOME` says
+        // where the homes and the configuration are.
+        #[cfg(target_os = "linux")]
+        let login_hiding = self
+            .sandboxed_locally()
+            .then(crate::credentials::sandbox_hiding::SandboxHiding::of_this_host)
+            .transpose()?;
         #[cfg(target_os = "macos")]
         let hidden_state_paths = scrub_internal_env_vars_after(|| {
             if self.sandboxed() {
@@ -12360,10 +12370,19 @@ impl AgentStartArgs {
                         workspace.working_copy != ah_fs_snapshots::WorkingCopyMode::InPlace
                     })
                     .map(|workspace| workspace.provider.clone());
-                extended_mount_rw.extend(crate::sandbox::live_git_binds(
+                let git_binds = crate::sandbox::live_git_binds(
                     &config.working_dir,
                     workspace_provider.as_ref(),
-                ));
+                );
+                // The repository root this launch grants for its working
+                // directory, named to the sandbox: inside a copy it counts as
+                // the session's own only as sandbox-core allows
+                // (`with_own_workspace_root`).
+                let own_workspace_root = match git_binds.as_slice() {
+                    [root] => Some(root.clone()),
+                    _ => None,
+                };
+                extended_mount_rw.extend(git_binds);
                 // SDS7: a directory data source granted read-write is a writable
                 // area; the read-only ones and the hidden ones are passed below.
                 extended_mount_rw.extend(self.directory_exposure.read_write.iter().cloned());
@@ -12375,6 +12394,27 @@ impl AgentStartArgs {
                 if let Some(exposure) = &projection_exposure {
                     hidden_paths.push(exposure.hidden_root.clone());
                     extended_mount_rw.extend(exposure.writable_homes.iter().cloned());
+                }
+                if let Some(hiding) = &login_hiding {
+                    // This launch's own homes are in `extended_mount_rw`
+                    // already; they alone may lie in a hidden folder.
+                    let mut own_homes = vec![config.home_dir.clone()];
+                    if let Some(exposure) = &projection_exposure {
+                        own_homes.extend(exposure.writable_homes.iter().cloned());
+                    }
+                    let granted = [
+                        self.mount_ro.as_slice(),
+                        self.sandbox_overlay_paths().as_slice(),
+                        self.directory_exposure.read_only.as_slice(),
+                    ]
+                    .concat();
+                    hiding.apply_to_launch(
+                        &config.working_dir,
+                        &own_homes,
+                        &granted,
+                        &mut hidden_paths,
+                        &mut extended_mount_rw,
+                    )?;
                 }
 
                 // M-S4 (a)+(b): the safety preflight measures this sandbox
@@ -12435,6 +12475,25 @@ impl AgentStartArgs {
                         ),
                     }
                 }
+                bind_extension_dirs(
+                    extras_teardown_guard.as_ref(),
+                    agent_harbor_state_root.as_deref(),
+                    &mut read_only_paths,
+                );
+
+                // What the spec's host view hides, apart from `hidden_paths`:
+                // the directory exposure's, the projection root's and the
+                // logins', which are covered first
+                // (`crate::sandbox::SandboxArgs::host_view_hidden`).
+                // `sandbox_hidden_paths` starts from the directory exposure's.
+                // A path in both belongs to `hidden_paths`.
+                let mut host_view_hidden = self.sandbox_hidden_paths(&[
+                    std::slice::from_ref(&config.working_dir),
+                    &extended_mount_rw,
+                    &ipc_endpoint_dirs,
+                    &read_only_paths,
+                ])?;
+                host_view_hidden.retain(|path| !hidden_paths.contains(path));
 
                 let mut sandbox = crate::sandbox::create_sandbox_from_args_with_cgroup_root(
                     extras_effective_allow_network,
@@ -12446,26 +12505,8 @@ impl AgentStartArgs {
                     &self.sandbox_overlay_paths(),
                     Some(&config.working_dir),
                     &ipc_endpoint_dirs,
-                    // The directory exposure's and the host-home projection's
-                    // hidden paths (`hidden_paths`), plus what the spec's
-                    // host view hides (`sandbox_hidden_paths`, which already
-                    // starts from the directory exposure's).
-                    &{
-                        let mut hidden = self.sandbox_hidden_paths(&[
-                            std::slice::from_ref(&config.working_dir),
-                            &extended_mount_rw,
-                            &ipc_endpoint_dirs,
-                            &read_only_paths,
-                        ])?;
-                        hidden.extend(
-                            hidden_paths
-                                .iter()
-                                .filter(|path| !hidden.contains(path))
-                                .cloned()
-                                .collect::<Vec<_>>(),
-                        );
-                        hidden
-                    },
+                    &hidden_paths,
+                    &host_view_hidden,
                     &read_only_paths,
                     &self.sandbox_blacklist(),
                     delegated_cgroup_root,
@@ -12474,8 +12515,15 @@ impl AgentStartArgs {
                     &self.sandbox_settings,
                     self.sandbox_mode().into(),
                     agent_harbor_daemon_dir.as_deref(),
+                    agent_harbor_state_root.as_deref(),
                 )?
                 .with_agent_harbor_state_root(agent_harbor_state_root.clone())
+                // Inside a path-preserving branch view the branch's copy is
+                // granted at its provider path too (above); it is this
+                // session's own copy, verified there.
+                .with_own_snapshot_copy(crate::branch_context::provider_path_to_keep_visible())
+                .with_own_workspace_root(own_workspace_root.clone())
+                .with_own_copy_origin(crate::branch_context::own_copy_origin())
                 // The agent's sandbox never outlives this launcher, even when
                 // it is `SIGKILL`ed: the setup helper and the PID-namespace
                 // init die with it, and the init's death kills the whole
