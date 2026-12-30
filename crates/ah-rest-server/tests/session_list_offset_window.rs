@@ -437,3 +437,244 @@ async fn test_a_background_pass_reads_only_the_sessions_in_its_status() {
         );
     }
 }
+
+/// HPA-AREQ4 / production WAL incident (2026-12-30): a page read by offset
+/// must cost its own rows even when the server holds recordings whose
+/// sessions are already persisted. Such a session is a legacy-recording
+/// *candidate*, but it already has a store row, so the legacy-recording
+/// append adds nothing and the store's window is the whole page. Before the
+/// fix any non-empty candidate set made the window decline, so a late page
+/// read the whole prefix again (~20,000 rows); on the hub that kept the main
+/// pool's write connections busy and the WAL from folding.
+///
+/// The three recorded sessions are persisted through the store's own insert
+/// (a full `SessionRecord`, as `rest_sessions_legacy_metadata.rs` does), not
+/// raw SQL, so the window guard finds them persisted by the SAME
+/// `existing_session_ids_for_team` the real hub uses — the fix cannot be
+/// green only in the test. Their recordings and their rows share a start
+/// older than any bulk row, so recording reconciliation moves nothing and
+/// they sort to the end, outside the page under test; the page and the whole
+/// list's cut are then identical and the ONLY difference the fix makes is the
+/// rows read.
+///
+/// Revert check: the window's `store_rows_only` argument back to
+/// `legacy_candidates.is_empty()` (sessions.rs): the page at 19,800 decodes
+/// ~20,003 rows and the bound fails ("an offset page with persisted
+/// recordings decoded only its own rows").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_an_offset_page_with_persisted_recordings_reads_only_its_rows() {
+    use ah_local_db::SessionStore as DbStore;
+
+    let _log = TestLog::new("offset-window-persisted-recordings");
+    let dir = tempfile::tempdir().expect("temp dir");
+
+    // Recordings written BEFORE the server state, as a hub started over
+    // existing recordings: the start-up backfill (`catch_up`) summarizes
+    // them. Their sessions are ALSO persisted below, so each is a
+    // legacy-recording candidate that already has a store row — the case the
+    // window must still read by offset.
+    let recordings = dir.path().join("recordings");
+    std::fs::create_dir_all(&recordings).expect("recordings dir");
+    let recorded_ids: Vec<String> = (0..3).map(|i| format!("recorded-{i:05}")).collect();
+    for session_id in &recorded_ids {
+        write_listable_recording(&recordings, session_id);
+    }
+
+    let state = hub(dir.path()).await;
+    insert_history(&state).await;
+
+    // Persist each recorded session through the store's own insert with a
+    // full record. `RECORDING_STARTED_AT_MS` is the recordings' own start
+    // (the metadata event's second), older than every bulk row, so the row
+    // and its recording agree and reconciliation leaves it last.
+    const RECORDING_STARTED_AT_MS: i64 = 1_700_000_000_000;
+    let tenant = ah_local_db::TenantContext::default();
+    let store = DbStore::new(state.db.pool(), &tenant);
+    for (index, session_id) in recorded_ids.iter().enumerate() {
+        store
+            .insert(&recorded_session_record(
+                session_id,
+                STATUSES[index % STATUSES.len()],
+                RECORDING_STARTED_AT_MS,
+            ))
+            .await
+            .expect("persist a recorded session through the store");
+    }
+
+    ah_rest_server::recording_summaries::catch_up(&state)
+        .await
+        .expect("summaries of the recordings written before the server started");
+
+    // The two sides of the window guard, by the production comparison: the
+    // candidates the recordings offer, and the ids the store already holds
+    // for this tenant/team. Printed in full so a green run shows the fix is
+    // not a test-only artifact — `existing_session_ids_for_team` recognizes
+    // every candidate under the hub's own org, team and id format.
+    let existing = state
+        .session_store
+        .existing_session_ids_for_team(&recorded_ids, ah_local_db::DEFAULT_TENANT_ID, None, true)
+        .await
+        .expect("the store's existence query");
+    let all_persisted = recorded_ids.iter().all(|id| existing.contains(id));
+    eprintln!(
+        "window-guard sides: tenant/org={:?} team=None id_format=plain-string candidates={recorded_ids:?} existing_session_ids_for_team={existing:?} all_persisted={all_persisted}",
+        ah_local_db::DEFAULT_TENANT_ID
+    );
+    assert!(
+        all_persisted,
+        "every recording candidate must be persisted for the window guard to open (candidates {recorded_ids:?}, store holds {existing:?})"
+    );
+
+    let total_rows = HISTORY + recorded_ids.len();
+    let (whole, whole_total) = list(
+        &state,
+        FilterQuery {
+            per_page: Some(0),
+            ..FilterQuery::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        whole.len(),
+        total_rows,
+        "the whole list holds every persisted session once (no recording-only duplicate)"
+    );
+    // The recorded sessions sort to the very end (their older recording
+    // start), outside the page under test; their order among themselves (the
+    // id tie-break on a shared second) does not matter.
+    let tail: std::collections::HashSet<&str> =
+        whole[HISTORY..].iter().map(|session| session.id.as_str()).collect();
+    let expected_tail: std::collections::HashSet<&str> =
+        recorded_ids.iter().map(String::as_str).collect();
+    assert_eq!(
+        tail, expected_tail,
+        "the recorded sessions sort last, outside the tested window"
+    );
+
+    let before = rows_read();
+    let (page, total) = list(&state, page_at(19_800)).await;
+    let read = rows_read() - before;
+    eprintln!(
+        "offset 19800 with persisted recordings: {} sessions, {read} rows read",
+        page.len()
+    );
+
+    let cut = &whole[19_800..20_000];
+    assert_eq!(
+        page.iter().map(|session| session.id.as_str()).collect::<Vec<_>>(),
+        cut.iter().map(|session| session.id.as_str()).collect::<Vec<_>>(),
+        "the page is the whole list's cut even with persisted recordings present"
+    );
+    assert_eq!(
+        as_json(&page),
+        as_json(cut),
+        "every field matches the whole list's cut"
+    );
+    assert_eq!(total, whole_total, "the total counts the whole list");
+    assert_eq!(
+        read,
+        u64::from(PER_PAGE),
+        "an offset page with persisted recordings decoded only its own rows (read {read})"
+    );
+}
+
+/// A full persisted `SessionRecord` as the store writes one (the shape
+/// `rest_sessions_legacy_metadata.rs` persists), so the recording's session
+/// is a legacy-recording candidate the store already holds.
+fn recorded_session_record(
+    session_id: &str,
+    status: &str,
+    started_at_ms: i64,
+) -> ah_local_db::SessionRecord {
+    let started_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(started_at_ms)
+        .expect("started timestamp")
+        .to_rfc3339();
+    ah_local_db::SessionRecord {
+        id: session_id.to_string(),
+        task_id: None,
+        role: None,
+        project_id: Some("offset-window-recorded".to_string()),
+        repo_id: None,
+        workspace_id: None,
+        agent_id: None,
+        runtime_id: None,
+        multiplexer_kind: None,
+        mux_session: None,
+        mux_window: None,
+        pane_left: None,
+        pane_right: None,
+        pid_agent: None,
+        status: status.to_string(),
+        log_path: None,
+        workspace_path: Some("/home/me/.cache/ah/git-worktrees/persisted".to_string()),
+        started_at,
+        ended_at: None,
+        agent_config: None,
+        runtime_config: None,
+        parent_session_ids: None,
+        continues_from: None,
+        forked_from_session_id: None,
+        forked_from_moment_id: None,
+        forked_from_snapshot_id: None,
+        agentharborfs_branch_id: None,
+        base_snapshot_id: None,
+        head_snapshot_id: None,
+        starting_point_selection_kind: None,
+        starting_point_artifact_identity: None,
+        starting_point_fallback_reason: None,
+        associated_account: None,
+        associated_provider: None,
+        account_lineage: Vec::new(),
+        effective_allowed_providers: None,
+        effective_allowed_accounts: None,
+        history_exposed_repositories: Vec::new(),
+        priority: Default::default(),
+        origin_front_end: Default::default(),
+        governing_data_sources: Vec::new(),
+    }
+}
+
+/// Write a minimal listable recording for `session_id` under `recordings`: a
+/// `session_metadata` orchestration event and a running status, as a
+/// reviewer's launcher emits at session start. Enough for the summaries fold
+/// to count the recording listable (an agent event, not stalled).
+fn write_listable_recording(recordings: &std::path::Path, session_id: &str) {
+    use ah_core::EventStoragePolicy;
+    use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+    use ah_rest_api_contract::SessionEvent;
+    use ah_rest_api_contract::types::{SessionOrchestrationEvent, SessionStatus};
+    use ah_rest_server::ahr_events::AhrEventWriterRegistry;
+    use serde_json::json;
+
+    let agent = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Claude,
+            version: "latest".to_string(),
+        },
+        model: "default".to_string(),
+        count: 1,
+        settings: Default::default(),
+        display_name: None,
+        acp_stdio_launch_command: None,
+        tier: None,
+    };
+    let registry =
+        AhrEventWriterRegistry::new(recordings.to_path_buf(), EventStoragePolicy::AhrOnly);
+    let payload = json!({
+        "agent": agent,
+        "workspace_path": "/home/me/.cache/ah/git-worktrees/persisted",
+    });
+    let metadata_event = SessionEvent::Orchestration(SessionOrchestrationEvent {
+        kind: b"session_metadata".to_vec(),
+        target_session_id: Some(session_id.as_bytes().to_vec()),
+        description: Some(b"Agent Harbor foreground session metadata".to_vec()),
+        payload: Some(serde_json::to_vec(&payload).expect("serialize metadata payload")),
+        timestamp: 1_700_000_000,
+    });
+    registry
+        .write_event(session_id, &metadata_event, 0)
+        .expect("write session_metadata event");
+    let status_event = SessionEvent::status(SessionStatus::Running, 1_700_000_001_000);
+    registry.write_event(session_id, &status_event, 1).expect("write status event");
+    registry.flush_session(session_id);
+}

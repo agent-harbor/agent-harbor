@@ -6484,7 +6484,7 @@ async fn list_sessions_body(
         &filters,
         from_roster,
         cursor.is_some(),
-        legacy_candidates.is_empty()
+        legacy_candidates.iter().all(|id| persisted_legacy_ids.contains(id))
             && crate::handlers::fleet_sessions::fleet_session_ids(&state, &filters).is_empty(),
         session_list_requests_full_reconciliation(&filters)
             || filtered_list_requires_recording_reconciliation,
