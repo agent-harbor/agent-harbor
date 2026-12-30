@@ -47,13 +47,13 @@ When a `v*` tag is pushed to the repository, the release workflow
 
 ### Code Preparation
 
-- [ ] All feature branches merged to `main`
-- [ ] All CI checks pass on `main` branch
+- [ ] The commit to release has landed on a branch that [`release-refs.toml`](../release-refs.toml) lists
 - [ ] CHANGELOG.md updated with release notes (if maintained)
 - [ ] Version numbers updated in relevant files:
   - [ ] `Cargo.toml` (workspace version)
   - [ ] `package.json` files (if applicable)
   - [ ] `Info.plist` (macOS app version)
+- [ ] An all-green [dry run](#dry-run-mode) of that commit, version bump included, has passed
 
 ### Secrets Verification
 
@@ -131,23 +131,26 @@ is running: the job stops in the middle of its upload. If it happens, run the
 workflow with `republish_tag` for that release right afterwards.
 
 ```bash
-# Ensure you're on the main branch
-git checkout main
-git pull origin main
+# Check out the commit that the dry run passed on
+git fetch origin
+git checkout --detach <commit>
+git submodule update --recursive
 
-# Create an annotated tag
-git tag -a v1.0.0 -m "Release v1.0.0"
+# Tag only if a branch that release-refs.toml lists contains the commit.
+# The tag's name comes from the version in that commit's Cargo.toml.
+scripts/check-release-ref-ancestry.sh --require-clean HEAD &&
+  just create-version-tag
 
 # Push the tag to trigger the release workflow
-git push origin v1.0.0
+git push origin vX.Y.Z
 ```
 
 **Tag naming conventions:**
 
-- `v1.0.0` - Stable release
-- `v1.0.0-rc1` - Release candidate (marked as pre-release)
-- `v1.0.0-beta1` - Beta release (marked as pre-release)
-- `v1.0.0-alpha1` - Alpha release (marked as pre-release)
+- `vX.Y.Z` - Release
+- `vX.Y.Z-rc1` - Release candidate (marked as pre-release)
+- `vX.Y.Z-beta1` - Beta release (marked as pre-release)
+- `vX.Y.Z-alpha1` - Alpha release (marked as pre-release)
 
 ### 2. Monitor the Release Workflow
 
@@ -214,14 +217,14 @@ package.
 
 ### GitHub Release
 
-- [ ] Release page created at `https://github.com/<org>/<repo>/releases/tag/v1.0.0`
+- [ ] Release page created at `https://github.com/<org>/<repo>/releases/tag/vX.Y.Z`
 - [ ] Release notes generated from commits
 - [ ] All expected artifacts attached:
-  - [ ] `agent-harbor_1.0.0_amd64.deb`
-  - [ ] `agent-harbor-1.0.0.x86_64.rpm`
-  - [ ] `Agent.Harbor-1.0.0.AppImage` (Electron, x64)
+  - [ ] `agent-harbor_X.Y.Z_amd64.deb`
+  - [ ] `agent-harbor-X.Y.Z.x86_64.rpm`
+  - [ ] `Agent.Harbor-X.Y.Z.AppImage` (Electron, x64)
   - [ ] No Nix-bundler `agent-harbor` .deb/.rpm and no Nix-bundler AppImage (none is built since BPP-M2n); `agent-harbor-fs-nix_*` is the only `-nix` asset
-  - [ ] `AgentHarbor-1.0.0.dmg`
+  - [ ] `AgentHarbor-X.Y.Z.dmg`
   - [ ] `ah-macos-arm64.tar.gz`
   - [ ] `ah-macos-x86_64.tar.gz` (if universal build)
 
@@ -302,8 +305,8 @@ ah --version
 ### macOS DMG
 
 - [ ] Download DMG from GitHub Release
-- [ ] Verify signature: `codesign --verify --deep --strict AgentHarbor-1.0.0.dmg`
-- [ ] Verify notarization: `spctl --assess --type open --context context:primary-signature AgentHarbor-1.0.0.dmg`
+- [ ] Verify signature: `codesign --verify --deep --strict AgentHarbor-X.Y.Z.dmg`
+- [ ] Verify notarization: `spctl --assess --type open --context context:primary-signature AgentHarbor-X.Y.Z.dmg`
 - [ ] Mount DMG and drag to Applications
 - [ ] Launch Agent Harbor.app from /Applications
 - [ ] Verify CLI symlink created at `/usr/local/bin/ah`
@@ -317,11 +320,11 @@ If critical issues are discovered after release:
 
 ```bash
 # Delete the release (keeps the tag)
-gh release delete v1.0.0
+gh release delete vX.Y.Z
 
 # Or delete both release and tag
-gh release delete v1.0.0 --cleanup-tag
-git push --delete origin v1.0.0
+gh release delete vX.Y.Z --cleanup-tag
+git push --delete origin vX.Y.Z
 ```
 
 ### 2. Revert Package Repositories
