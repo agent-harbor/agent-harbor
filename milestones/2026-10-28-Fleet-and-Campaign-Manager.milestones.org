@@ -5261,11 +5261,17 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       commits: pending
       approval: pending
 
+    - spec: specs/Negotiated-Access-Standard.md
+      sections: What max_requests counts
+      summary: Planned with slice 1: the operation of a gate that takes a number of requests from an entry's count for a child session, and how it refuses.
+      commits: pending
+      approval: pending
+
 *** Deliverables
-    - [ ] Slice 1: the launch request names, per limited entry, how many requests the child gets. The server takes them from the parent's count and records the child's entry in one database transaction, so that two launches at the same time never hand over more than is left. A part of zero, a part above the remainder, and an entry the parent doesn't hold are refused with the entry named, and no session starts.
-    - [ ] Slice 2: the child's entry carries the parent's =decision_id=, so that a new decision of the person ends both. The gate counts the child under its own session; what the child leaves unused doesn't flow back, also when its launch fails after the transaction (the audit row says so).
+    - [ ] Slice 1: the launch request names, per limited entry, how many requests the child gets. The gate that holds the parent's entry takes them from its count, in one step with its counting, or refuses and names the entry; only then does the server record the child's entry with that number. The parent's own requests and several launches at the same time therefore never use more than the limit together. A part of zero, a part above the remainder, and an entry the parent doesn't hold are refused with the entry named, and no session starts. When the gate doesn't answer, nothing is handed over and no session starts; when it is unclear whether the gate took the part, the part counts as used.
+    - [ ] Slice 2: the child's entry carries the parent's =decision_id=, so that a new decision of the person ends both. The gate counts the child under its own session; what the child leaves unused doesn't flow back, also when its launch fails after the gate took the part (the audit row says so).
     - [ ] Slice 3: every path that starts a child goes through the same function: the SDK's =spawnSession=, a workflow graph's nodes, =ah task= from inside a session, and the copy the server starts to handle an event. A path that names no part hands over nothing.
-    - [ ] Slice 4: the approval screen and =ah session show= say for each limited entry how much is left and how much was handed over to which session.
+    - [ ] Slice 4: the approval screen and =ah session show= say for each limited entry how much is left, as the gate reports it, and how much was handed over to which session.
 
 *** Verification
     - test_name: a_child_gets_exactly_the_part_its_parent_names
@@ -5278,7 +5284,17 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       description: Slice 1. With five left, two launches ask for four each at the same time; exactly one starts. Planned file: =crates/ah-rest-server/tests/limited_entry_handover.rs= (not created yet).
       status: pending
       allowed_mocks: none
-      falsifying_mutation: read the remainder outside the transaction
+      falsifying_mutation: the server reads the remainder first and tells the gate afterwards
+    - test_name: a_parent_that_keeps_working_during_a_hand_over_stays_within_its_limit
+      description: Slice 1. The parent sends requests through the gate while a launch takes a part; the requests let through and the part together never exceed the limit. Planned file: =crates/ah-rest-server/tests/limited_entry_handover.rs= (not created yet).
+      status: pending
+      allowed_mocks: none (the real gate and database)
+      falsifying_mutation: the server reads the remainder first and tells the gate afterwards
+      vacuity_guard: at least one of the parent's requests is counted between the start and the end of the launch
+    - test_name: a_gate_that_does_not_answer_hands_over_nothing
+      description: Slice 1. With the gate stopped before the taking, no session starts and the parent's count is unchanged; with the answer lost after the taking, no session starts and the part counts as used. Planned file: =crates/ah-rest-server/tests/limited_entry_handover.rs= (not created yet).
+      status: pending
+      falsifying_mutation: start the child with the requested part when the gate doesn't answer
     - test_name: a_new_decision_ends_the_childs_part_too
       description: Slice 2. The person renews the parent's approval; the child's next request under the old decision is held. Planned file: =crates/ah-rest-server/tests/limited_entry_handover.rs= (not created yet).
       status: pending
